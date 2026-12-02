@@ -23298,3 +23298,659 @@ piece   map   maps touch sib |  prot_min  prot_med  prot_max  prot% |  unmp_min 
    64   256    256   yes   0 |    1148.9    1295.3    1515.6   0.3% |    1398.7    1654.4    1921.0   0.4% |     818.2   12220.1
    64   256    256   yes   2 |    1181.5    1345.9    1505.2   0.3% |    1476.4    1741.4    2190.2   0.4% |     795.8   12828.2
 ```
+
+## `GuestRam` accessors: what the gate for watched pages costs (`guest_ram_gate`, `guest_ram_copy`, `ram_missing`, issue #2085)
+
+A `GuestRam` accessor used to touch guest memory with no check beyond its bounds. When the page was one a `MissingWatch` had refused (its resolver failed, or the watch ended first), the touch killed the thread with `SIGSEGV`, and the monitor with it. The accessors now return `Backend(EFAULT)` there. A reserved region that has had a watch carries a gate, one bit per host page, set while the page may be missing or refused; an accessor whose pages have a set bit asks the host for them (`MADV_POPULATE_READ`) before it touches them. This record is what that check costs where nothing is missing, which is nearly every call.
+
+Three benchmarks, each an existing or new `benches/` target of this crate:
+
+- **`guest_ram_gate`** (new). One invocation times five accessor calls on three regions of 16 MiB with every page in place: `mapped` (from a backing, cannot be watched), `reserved` (never watched: no gate) and `watched` (an active watch that has supplied every page: a gate with no bit set). The order of the three rotates across 15 measured repetitions after 2 unmeasured. The offsets walk the region in steps of 4160 bytes, within a 32 KiB window (in the first-level cache, so the check shows by itself) and across the whole region (each call also misses the cache). `refused` is an 8-byte read of a page whose resolver failed.
+- **`guest_ram_copy`**, unchanged. It copies through `GuestRam::read` and `GuestRam::write` on a `mapped` region, so it shows what the change costs a region with no gate. It cannot share a binary with its own earlier code, so it ran back to back at the two commits.
+- **`ram_missing`**, unchanged, the same way. Its `monitor` rows are an accessor's first touch of a missing page, which now goes through the gate and the host call; its `guest` rows are a vCPU's and do not reach an accessor.
+
+### Environment
+
+- **Commits:** `b61d38c6`, the head of the branch as pushed before the squash, and its base `adf367ab` on `main`. A clean checkout of each, each with its own target directory.
+- **Machine:** `Intel(R) Xeon(R) 6975P-C`, 96 vCPUs, 743 GiB RAM, a shared cloud VM with nested virtualisation, Linux `7.0.0-1017-aws` `x86_64`, 4 KiB pages. The 1-minute load average before an invocation was between 8.83 and 12.21. Nothing was pinned.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+
+### Command
+
+```bash
+cargo bench -p rvisor-kernel-platform --bench guest_ram_copy
+cargo bench -p rvisor-kernel-platform --bench ram_missing
+cargo bench -p rvisor-kernel-platform --bench guest_ram_gate
+```
+
+Three rounds. In each: `guest_ram_copy` at `adf367ab` and then at `b61d38c6`, `ram_missing` at `adf367ab` and then at `b61d38c6`, `guest_ram_gate` at `b61d38c6`.
+
+### Decision
+
+Ranges are the lowest and highest of the three rounds' medians. Per call means the bytes of a copy over its median rate.
+
+- **The accessors keep the check, in this shape: a test of the pages' bits inlined when they fall in one bitmap word, and a call out when they do not or a bit is set.**
+- **A region with no gate pays about half a nanosecond on the smallest copy and nothing measurable from 4 KiB.** `guest_ram_copy`, `read` at offset 0, `adf367ab` to `b61d38c6`: 64 B 3.11-3.16 ns to 3.67-3.68 ns a call; 512 B 11.64-11.67 to 11.89-11.98; 4 KiB 78.8-79.2 to 78.5-79.1; 64 KiB 1656-1678 to 1655-1674. `write` at offset 0: 64 B 8.82-8.85 to 9.07-9.21; 512 B 15.25-15.46 to 15.49-15.57; 4 KiB and 64 KiB overlap. At 64 B and 512 B the gap is wider than the spread in every round; from 4 KiB the ranges overlap and nothing is decided. In `guest_ram_gate` the four small calls on `reserved` and on `mapped` are within 0.06 ns of each other in the 32 KiB window, except that in the third round the two writes on `reserved` are 2.4 and 2.7 ns higher, which the other two rounds do not show and nothing here explains. So the load of the gate is not what a region without one pays. What it pays is in the accessor's entry: `read` saves five registers where it saved three (seen in the disassembly of the two bench binaries), for the call it may make.
+- **A watched region with every page in place pays 0.1 to 0.8 ns a call over a mapped one in the cache.** 32 KiB window, `mapped` to `watched`: `load_u16` 4.17-4.18 to 4.28-4.29 ns; `store_u32` 8.56-8.60 to 9.34-9.37; `read 64 B` 4.58-4.60 to 5.38-5.42; `write 64 B` 9.86-9.89 to 10.68-10.71; `read 8 KiB` overlaps. Across the whole region, where every call misses the cache, the same four are 2.3 to 3.2 ns apart (`load_u16` 7.28-7.51 to 10.01-10.29; `read 64 B` 10.49-10.78 to 13.48-13.79).
+- **The refusal costs about 169 ns**, a system call that fails: 168.6 to 169.7 ns for an 8-byte read of a refused page. Before this change the same read ended the process.
+- **A first touch of a missing page by an accessor is not shown to cost more.** `ram_missing`, `monitor` rows, nanoseconds a page, `adf367ab` and `b61d38c6`: `uffd_fill_4k` 7770-9377 and 8699-9430; `uffd_map_piece_4k` 37206-40062 and 38650-39266; `uffd_map_piece_256k` 680-728 and 665-700. The ranges overlap in each, so nothing is decided by them. The `guest` rows, which no accessor is part of, moved as much between the two commits as the `monitor` rows did.
+
+Shapes that were tried and measured worse on one side or the other. The first two are commits of the branch; the other two ran from the working tree and were never committed. One or two invocations each, on the same host on the same day, so they are claims, recorded so that nobody tries them again without a reason:
+
+| shape | `guest_ram_copy` `read` 64 B, offset 0 (base 3.1 ns) | `guest_ram_gate`, `watched` over `mapped`, 32 KiB |
+|---|---|---|
+| the whole check inlined in the accessor (`4cebbe82`) | 4.1 to 4.2 ns | +0.9 to +1.8 ns, over `reserved` (the bench had no `mapped` yet) |
+| the same after a plain test of `reserved` (`3ffcce8e`) | 3.8 ns | +1.6 to +2.0 ns |
+| the whole check out of line, called for every region with a gate | 3.7 ns | +2.2 to +2.7 ns |
+| the accessor's body passed as a closure to a slow path that does not return into it | 4.6 to 4.7 ns | +0.1 to +1.7 ns |
+
+In the first, `read` saves six registers and reserves stack on entry where the base saves three after its bounds check (seen in the disassembly); in the last the frame is larger still.
+
+### Not measured
+
+arm64 hardware (the only arm64 these ran on is the emulated harness, for the tests, never for a number); hosts with 16 KiB or 64 KiB pages, where a bitmap word covers more memory; a region with pages still missing beside the ones touched; accessors called from several threads at once; a virtio device's request path end to end; a `GuestRam` user that inlines the accessors (none does: they are not `#[inline]` and the workspace builds without link-time optimisation); bare metal.
+
+### Raw output
+
+Round 1, `guest_ram_copy` at `adf367ab` (`/proc/loadavg` before: `10.57 8.53 8.01 19/6769 1885068`):
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 10.57 8.53 8.01
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     6205881548 |     6161528239 |     6261360769 |     6.206 |       -
+read  |   0 | 64 B   | 524288 | word     |    20255879768 |    18242538809 |    20699796361 |    20.256 |   3.26x
+read  |   0 | 512 B  |  65536 | bytewise |     6868691848 |     6811984423 |     6931440684 |     6.869 |       -
+read  |   0 | 512 B  |  65536 | word     |    43861601266 |    42942802112 |    44719566058 |    43.862 |   6.39x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7540594615 |     7498503738 |     7598397459 |     7.541 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    51746633829 |    50750159188 |    52872266132 |    51.747 |   6.86x
+read  |   0 | 64 KiB |    512 | bytewise |     6394922245 |     6355269660 |     6453261861 |     6.395 |       -
+read  |   0 | 64 KiB |    512 | word     |    39049383090 |    38283343754 |    39769865417 |    39.049 |   6.11x
+read  |   0 | 1 MiB  |     32 | bytewise |     6232983602 |     6178100596 |     6275917612 |     6.233 |       -
+read  |   0 | 1 MiB  |     32 | word     |    25788308641 |    25148986753 |    26202158679 |    25.788 |   4.14x
+read  |   0 | 16 MiB |      2 | bytewise |     5238231070 |     5140535158 |     5280602479 |     5.238 |       -
+read  |   0 | 16 MiB |      2 | word     |    13698163382 |    13510101846 |    13792946508 |    13.698 |   2.62x
+read  |   3 | 64 B   | 524288 | bytewise |     6242805814 |     6180546100 |     6249562449 |     6.243 |       -
+read  |   3 | 64 B   | 524288 | word     |    12745361187 |    12113578954 |    13208451032 |    12.745 |   2.04x
+read  |   3 | 512 B  |  65536 | bytewise |     6884854275 |     6825258624 |     6925523613 |     6.885 |       -
+read  |   3 | 512 B  |  65536 | word     |    35942101762 |    35471676093 |    36314674061 |    35.942 |   5.22x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7553077163 |     7424603102 |     7594806427 |     7.553 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36248688252 |    35536479123 |    36493271660 |    36.249 |   4.80x
+read  |   3 | 64 KiB |    512 | bytewise |     6484119869 |     6436644164 |     6505846830 |     6.484 |       -
+read  |   3 | 64 KiB |    512 | word     |    26996518673 |    26424245670 |    27468171827 |    26.997 |   4.16x
+read  |   3 | 1 MiB  |     32 | bytewise |     6262751462 |     6041072789 |     6290683819 |     6.263 |       -
+read  |   3 | 1 MiB  |     32 | word     |    21482590836 |    21005154504 |    21856788226 |    21.483 |   3.43x
+read  |   3 | 16 MiB |      2 | bytewise |     5171835944 |     5082105219 |     5235582906 |     5.172 |       -
+read  |   3 | 16 MiB |      2 | word     |    13184535541 |    12829942929 |    13413493992 |    13.185 |   2.55x
+write |   0 | 64 B   | 524288 | bytewise |     4309996703 |     4234408079 |     4327914846 |     4.310 |       -
+write |   0 | 64 B   | 524288 | word     |     7231650575 |     7069244799 |     7274490658 |     7.232 |   1.68x
+write |   0 | 512 B  |  65536 | bytewise |     6448633378 |     6392859538 |     6515283263 |     6.449 |       -
+write |   0 | 512 B  |  65536 | word     |    33126994391 |    32171445884 |    33532367702 |    33.127 |   5.14x
+write |   0 | 4 KiB  |   8192 | bytewise |     7526152336 |     7389882066 |     7543724102 |     7.526 |       -
+write |   0 | 4 KiB  |   8192 | word     |    50895030541 |    46563669315 |    51649855615 |    50.895 |   6.76x
+write |   0 | 64 KiB |    512 | bytewise |     6143871003 |     6111860507 |     6183694305 |     6.144 |       -
+write |   0 | 64 KiB |    512 | word     |    37911356765 |    36983220323 |    38514878783 |    37.911 |   6.17x
+write |   0 | 1 MiB  |     32 | bytewise |     5907646196 |     4968322723 |     5962629999 |     5.908 |       -
+write |   0 | 1 MiB  |     32 | word     |    27125389244 |    26270388766 |    27486217339 |    27.125 |   4.59x
+write |   0 | 16 MiB |      2 | bytewise |     5120793092 |     5096092626 |     5176325396 |     5.121 |       -
+write |   0 | 16 MiB |      2 | word     |    14384523183 |    14147434319 |    14493553704 |    14.385 |   2.81x
+write |   3 | 64 B   | 524288 | bytewise |     4316043399 |     4274955307 |     4329599660 |     4.316 |       -
+write |   3 | 64 B   | 524288 | word     |     6414896654 |     6351424964 |     6485554876 |     6.415 |   1.49x
+write |   3 | 512 B  |  65536 | bytewise |     6471926063 |     6449809712 |     6514687466 |     6.472 |       -
+write |   3 | 512 B  |  65536 | word     |    31160756192 |    30399702838 |    31942182291 |    31.161 |   4.81x
+write |   3 | 4 KiB  |   8192 | bytewise |     7511650923 |     7437366913 |     7549097411 |     7.512 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50695106567 |    49831637351 |    52121122499 |    50.695 |   6.75x
+write |   3 | 64 KiB |    512 | bytewise |     6128945478 |     6093329856 |     6180672468 |     6.129 |       -
+write |   3 | 64 KiB |    512 | word     |    36511855809 |    35702205264 |    36889663353 |    36.512 |   5.96x
+write |   3 | 1 MiB  |     32 | bytewise |     5948076517 |     5870298411 |     5993709134 |     5.948 |       -
+write |   3 | 1 MiB  |     32 | word     |    26606513493 |    26157772510 |    27056076492 |    26.607 |   4.47x
+write |   3 | 16 MiB |      2 | bytewise |     5140780091 |     5101315312 |     5182044418 |     5.141 |       -
+write |   3 | 16 MiB |      2 | word     |    14395088041 |    14164179785 |    14502774829 |    14.395 |   2.80x
+load average at end: 10.68 8.59 8.03
+```
+
+Round 1, `guest_ram_copy` at `b61d38c6` (`/proc/loadavg` before: `10.68 8.59 8.03 9/6722 1886413`):
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 10.68 8.59 8.03
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     5911581470 |     5797262222 |     5987076403 |     5.912 |       -
+read  |   0 | 64 B   | 524288 | word     |    17385166583 |    16166766963 |    18094056173 |    17.385 |   2.94x
+read  |   0 | 512 B  |  65536 | bytewise |     6871516340 |     6725604713 |     6945692480 |     6.872 |       -
+read  |   0 | 512 B  |  65536 | word     |    42772396773 |    41432078887 |    43241529066 |    42.772 |   6.22x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7476894212 |     7135676049 |     7592297472 |     7.477 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    51756052190 |    49199686219 |    52893602532 |    51.756 |   6.92x
+read  |   0 | 64 KiB |    512 | bytewise |     6447471100 |     6396596050 |     6510773859 |     6.447 |       -
+read  |   0 | 64 KiB |    512 | word     |    39147607236 |    37858146042 |    39505082591 |    39.148 |   6.07x
+read  |   0 | 1 MiB  |     32 | bytewise |     6279086200 |     6127811641 |     6323240162 |     6.279 |       -
+read  |   0 | 1 MiB  |     32 | word     |    25800404294 |    25272676878 |    26179854863 |    25.800 |   4.11x
+read  |   0 | 16 MiB |      2 | bytewise |     5290618741 |     5209487996 |     5360216821 |     5.291 |       -
+read  |   0 | 16 MiB |      2 | word     |    14339476343 |    13893110466 |    14418023630 |    14.339 |   2.71x
+read  |   3 | 64 B   | 524288 | bytewise |     5927108142 |     5842874767 |     5992373279 |     5.927 |       -
+read  |   3 | 64 B   | 524288 | word     |     9967138630 |     9618049620 |    10568811038 |     9.967 |   1.68x
+read  |   3 | 512 B  |  65536 | bytewise |     6853794877 |     6716399220 |     6949943610 |     6.854 |       -
+read  |   3 | 512 B  |  65536 | word     |    35255399247 |    34231811078 |    35663727499 |    35.255 |   5.14x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7489699842 |     7364807673 |     7606367287 |     7.490 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36433557443 |    35218728221 |    36481011722 |    36.434 |   4.86x
+read  |   3 | 64 KiB |    512 | bytewise |     6492579894 |     6408392338 |     6528752486 |     6.493 |       -
+read  |   3 | 64 KiB |    512 | word     |    27207141844 |    26610206025 |    27701082470 |    27.207 |   4.19x
+read  |   3 | 1 MiB  |     32 | bytewise |     6277730527 |     6165839732 |     6352071837 |     6.278 |       -
+read  |   3 | 1 MiB  |     32 | word     |    22302327776 |    21854268542 |    22664746553 |    22.302 |   3.55x
+read  |   3 | 16 MiB |      2 | bytewise |     5234138988 |     5124949311 |     5290982471 |     5.234 |       -
+read  |   3 | 16 MiB |      2 | word     |    14043900751 |    13686044852 |    14167696346 |    14.044 |   2.68x
+write |   0 | 64 B   | 524288 | bytewise |     4218197452 |     4169322462 |     4244522538 |     4.218 |       -
+write |   0 | 64 B   | 524288 | word     |     6950679274 |     6893934139 |     7077217323 |     6.951 |   1.65x
+write |   0 | 512 B  |  65536 | bytewise |     6471165940 |     6385325473 |     6514956889 |     6.471 |       -
+write |   0 | 512 B  |  65536 | word     |    32893148150 |    31889997367 |    33003114965 |    32.893 |   5.08x
+write |   0 | 4 KiB  |   8192 | bytewise |     7451193799 |     7361559962 |     7521104952 |     7.451 |       -
+write |   0 | 4 KiB  |   8192 | word     |    50666630427 |    49585900844 |    51978374895 |    50.667 |   6.80x
+write |   0 | 64 KiB |    512 | bytewise |     6154105971 |     6073936930 |     6177417021 |     6.154 |       -
+write |   0 | 64 KiB |    512 | word     |    38335698674 |    37715720601 |    39029670263 |    38.336 |   6.23x
+write |   0 | 1 MiB  |     32 | bytewise |     5843025351 |     4548423193 |     6002785783 |     5.843 |       -
+write |   0 | 1 MiB  |     32 | word     |    26267242304 |    24311564255 |    26758069622 |    26.267 |   4.50x
+write |   0 | 16 MiB |      2 | bytewise |     5302179912 |     5189441724 |     5347686296 |     5.302 |       -
+write |   0 | 16 MiB |      2 | word     |    14641133227 |    14301827153 |    14727966712 |    14.641 |   2.76x
+write |   3 | 64 B   | 524288 | bytewise |     4169995532 |     4116147113 |     4183837607 |     4.170 |       -
+write |   3 | 64 B   | 524288 | word     |     6300672308 |     6204667439 |     6338231355 |     6.301 |   1.51x
+write |   3 | 512 B  |  65536 | bytewise |     6476160551 |     6413416739 |     6517615633 |     6.476 |       -
+write |   3 | 512 B  |  65536 | word     |    31209012307 |    30205053975 |    31452611253 |    31.209 |   4.82x
+write |   3 | 4 KiB  |   8192 | bytewise |     7494005476 |     7357835893 |     7539791471 |     7.494 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50714415048 |    49527275518 |    51795278994 |    50.714 |   6.77x
+write |   3 | 64 KiB |    512 | bytewise |     6161260102 |     6095289027 |     6180845520 |     6.161 |       -
+write |   3 | 64 KiB |    512 | word     |    36588376792 |    35821656269 |    36897532975 |    36.588 |   5.94x
+write |   3 | 1 MiB  |     32 | bytewise |     5961971025 |     5794863372 |     6022915288 |     5.962 |       -
+write |   3 | 1 MiB  |     32 | word     |    25872379274 |    24110807401 |    26418129182 |    25.872 |   4.34x
+write |   3 | 16 MiB |      2 | bytewise |     5286190419 |     5186460227 |     5339255225 |     5.286 |       -
+write |   3 | 16 MiB |      2 | word     |    14635092191 |    14242046305 |    14730507703 |    14.635 |   2.77x
+load average at end: 10.68 8.59 8.03
+```
+
+Round 1, `ram_missing` at `adf367ab` (`/proc/loadavg` before: `10.68 8.59 8.03 22/6702 1887687`):
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 10.68 8.59 8.03
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |         50.0 |         40.6 |         57.9 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      46622.4 |      44637.3 |      52446.9 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      54389.6 |      53542.4 |      60691.7 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      10635.5 |      10541.0 |      12744.0 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      30696.7 |      29560.7 |      40723.5 |    4096 |          - |           0
+monitor | baseline_private     |         17.5 |          8.1 |         28.4 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       9377.4 |       7787.5 |      12165.0 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      38577.1 |      37322.7 |      40227.7 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        680.3 |        636.3 |        818.6 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 10.09 8.55 8.02
+```
+
+Round 1, `ram_missing` at `b61d38c6` (`/proc/loadavg` before: `10.09 8.55 8.02 24/6825 1893979`):
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 10.09 8.55 8.02
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |         52.6 |         40.0 |         79.1 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      52721.9 |      46925.8 |      59585.9 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      61308.2 |      55859.7 |     106488.3 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      11994.7 |      10570.7 |      49329.0 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      34536.4 |      29923.4 |      36036.5 |    4096 |          - |           0
+monitor | baseline_private     |         26.1 |          7.9 |         39.5 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       9416.1 |       8828.9 |      13654.3 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      39266.3 |      37986.1 |      41080.4 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        665.1 |        645.0 |        769.1 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 11.20 8.89 8.15
+```
+
+Round 1, `guest_ram_gate` at `b61d38c6` (`/proc/loadavg` before: `11.20 8.89 8.15 9/6743 1903210`):
+
+```text
+=== GuestRam accessors: mapped, reserved and watched regions ===
+reps=15, warmup=2, region=16777216 bytes, stride=4160
+load average at start: 11.20 8.89 8.15
+op         | window |    iters | region   | median ns |    min ns |    max ns | vs mapped
+load_u16   | 32 KiB |  4000000 | mapped   |      4.18 |      4.15 |      4.23 |         -
+load_u16   | 32 KiB |  4000000 | reserved |      4.17 |      4.16 |      4.33 |  -0.02 ns
+load_u16   | 32 KiB |  4000000 | watched  |      4.29 |      4.27 |      4.34 |  +0.11 ns
+store_u32  | 32 KiB |  4000000 | mapped   |      8.60 |      8.57 |      8.66 |         -
+store_u32  | 32 KiB |  4000000 | reserved |      8.58 |      8.57 |      8.68 |  -0.01 ns
+store_u32  | 32 KiB |  4000000 | watched  |      9.37 |      9.35 |      9.42 |  +0.77 ns
+read 64 B  | 32 KiB |  4000000 | mapped   |      4.59 |      4.52 |      4.69 |         -
+read 64 B  | 32 KiB |  4000000 | reserved |      4.57 |      4.50 |      4.94 |  -0.02 ns
+read 64 B  | 32 KiB |  4000000 | watched  |      5.42 |      5.36 |      5.53 |  +0.82 ns
+write 64 B | 32 KiB |  4000000 | mapped   |      9.89 |      9.85 |      9.95 |         -
+write 64 B | 32 KiB |  4000000 | reserved |      9.90 |      9.86 |      9.95 |  +0.01 ns
+write 64 B | 32 KiB |  4000000 | watched  |     10.70 |     10.65 |     10.76 |  +0.81 ns
+read 8 KiB | 32 KiB |   400000 | mapped   |    151.49 |    151.10 |    152.31 |         -
+read 8 KiB | 32 KiB |   400000 | reserved |    151.85 |    151.02 |    152.70 |  +0.36 ns
+read 8 KiB | 32 KiB |   400000 | watched  |    152.10 |    151.26 |    153.22 |  +0.61 ns
+load_u16   | 16 MiB |  4000000 | mapped   |      7.32 |      7.25 |      9.09 |         -
+load_u16   | 16 MiB |  4000000 | reserved |      7.89 |      7.77 |      9.00 |  +0.57 ns
+load_u16   | 16 MiB |  4000000 | watched  |     10.01 |      9.83 |     11.40 |  +2.69 ns
+store_u32  | 16 MiB |  4000000 | mapped   |     13.13 |     13.07 |     13.80 |         -
+store_u32  | 16 MiB |  4000000 | reserved |     13.10 |     13.04 |     14.12 |  -0.03 ns
+store_u32  | 16 MiB |  4000000 | watched  |     15.50 |     15.36 |     16.21 |  +2.37 ns
+read 64 B  | 16 MiB |  4000000 | mapped   |     10.65 |     10.18 |     11.84 |         -
+read 64 B  | 16 MiB |  4000000 | reserved |     11.39 |     10.81 |     13.28 |  +0.74 ns
+read 64 B  | 16 MiB |  4000000 | watched  |     13.48 |     13.27 |     16.30 |  +2.83 ns
+write 64 B | 16 MiB |  4000000 | mapped   |     16.49 |     16.43 |     16.59 |         -
+write 64 B | 16 MiB |  4000000 | reserved |     16.63 |     16.51 |     16.70 |  +0.14 ns
+write 64 B | 16 MiB |  4000000 | watched  |     19.31 |     19.15 |     19.36 |  +2.82 ns
+read 8 KiB | 16 MiB |   400000 | mapped   |    225.60 |    225.01 |    231.68 |         -
+read 8 KiB | 16 MiB |   400000 | reserved |    225.90 |    225.23 |    231.93 |  +0.30 ns
+read 8 KiB | 16 MiB |   400000 | watched  |    226.32 |    225.66 |    228.84 |  +0.72 ns
+read 8 B   | -      |   400000 | refused  |    168.63 |    168.35 |    168.91 |         -
+load average at end: 9.71 8.75 8.12
+```
+
+Round 2, `guest_ram_copy` at `adf367ab` (`/proc/loadavg` before: `9.71 8.75 8.12 6/6674 1917880`):
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 9.71 8.75 8.12
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     6247357465 |     6228255170 |     6255792509 |     6.247 |       -
+read  |   0 | 64 B   | 524288 | word     |    20549182918 |    19845991787 |    20695634261 |    20.549 |   3.29x
+read  |   0 | 512 B  |  65536 | bytewise |     6933872816 |     6881832496 |     6955931340 |     6.934 |       -
+read  |   0 | 512 B  |  65536 | word     |    43970405470 |    43318958417 |    44746163407 |    43.970 |   6.34x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7592273422 |     7564564101 |     7609227197 |     7.592 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    51954874133 |    50856307092 |    52671996484 |    51.955 |   6.84x
+read  |   0 | 64 KiB |    512 | bytewise |     6549556416 |     6494839462 |     6563048482 |     6.550 |       -
+read  |   0 | 64 KiB |    512 | word     |    39585337310 |    38787753243 |    40208977581 |    39.585 |   6.04x
+read  |   0 | 1 MiB  |     32 | bytewise |     6312798784 |     6275709852 |     6334164500 |     6.313 |       -
+read  |   0 | 1 MiB  |     32 | word     |    27809168935 |    27099079076 |    28043047705 |    27.809 |   4.41x
+read  |   0 | 16 MiB |      2 | bytewise |     5487472961 |     5466745803 |     5507104868 |     5.487 |       -
+read  |   0 | 16 MiB |      2 | word     |    14284462941 |    14113806611 |    14357195792 |    14.284 |   2.60x
+read  |   3 | 64 B   | 524288 | bytewise |     6245005261 |     6139136353 |     6257682505 |     6.245 |       -
+read  |   3 | 64 B   | 524288 | word     |    12793582321 |    12193036606 |    13144008358 |    12.794 |   2.05x
+read  |   3 | 512 B  |  65536 | bytewise |     6907962274 |     6872107414 |     6953391491 |     6.908 |       -
+read  |   3 | 512 B  |  65536 | word     |    35977402099 |    34818843482 |    36314359648 |    35.977 |   5.21x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7579036196 |     7508692485 |     7601907498 |     7.579 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    35097640139 |    34291423269 |    35325809386 |    35.098 |   4.63x
+read  |   3 | 64 KiB |    512 | bytewise |     6526461647 |     6414587618 |     6568113993 |     6.526 |       -
+read  |   3 | 64 KiB |    512 | word     |    27200657593 |    26257355392 |    28140625839 |    27.201 |   4.17x
+read  |   3 | 1 MiB  |     32 | bytewise |     6330094501 |     6229648542 |     6358209249 |     6.330 |       -
+read  |   3 | 1 MiB  |     32 | word     |    23285809261 |    22810440703 |    23524336936 |    23.286 |   3.68x
+read  |   3 | 16 MiB |      2 | bytewise |     5385027044 |     5363051744 |     5420487350 |     5.385 |       -
+read  |   3 | 16 MiB |      2 | word     |    14107142947 |    13945098893 |    14177292034 |    14.107 |   2.62x
+write |   0 | 64 B   | 524288 | bytewise |     4327020200 |     4304087830 |     4333356536 |     4.327 |       -
+write |   0 | 64 B   | 524288 | word     |     7253757620 |     7221958397 |     7271218101 |     7.254 |   1.68x
+write |   0 | 512 B  |  65536 | bytewise |     6520171387 |     6500161562 |     6530446252 |     6.520 |       -
+write |   0 | 512 B  |  65536 | word     |    33570075655 |    31693784966 |    33582775863 |    33.570 |   5.15x
+write |   0 | 4 KiB  |   8192 | bytewise |     7533321734 |     7453903419 |     7549472777 |     7.533 |       -
+write |   0 | 4 KiB  |   8192 | word     |    50232313600 |    47776285589 |    51803035519 |    50.232 |   6.67x
+write |   0 | 64 KiB |    512 | bytewise |     6169486789 |     6120383255 |     6182550375 |     6.169 |       -
+write |   0 | 64 KiB |    512 | word     |    38098085923 |    37546655208 |    38778608592 |    38.098 |   6.18x
+write |   0 | 1 MiB  |     32 | bytewise |     5976712957 |     5079284193 |     6018470947 |     5.977 |       -
+write |   0 | 1 MiB  |     32 | word     |    26937957754 |    26357740808 |    27185848050 |    26.938 |   4.51x
+write |   0 | 16 MiB |      2 | bytewise |     5366142816 |     5345195392 |     5405699674 |     5.366 |       -
+write |   0 | 16 MiB |      2 | word     |    14641184335 |    14485594889 |    14706870949 |    14.641 |   2.73x
+write |   3 | 64 B   | 524288 | bytewise |     4331718567 |     4326112538 |     4336437795 |     4.332 |       -
+write |   3 | 64 B   | 524288 | word     |     6449132865 |     6388712569 |     6502607870 |     6.449 |   1.49x
+write |   3 | 512 B  |  65536 | bytewise |     6511581224 |     6459506936 |     6528140253 |     6.512 |       -
+write |   3 | 512 B  |  65536 | word     |    31655930859 |    30800158616 |    31945862010 |    31.656 |   4.86x
+write |   3 | 4 KiB  |   8192 | bytewise |     7534072750 |     7524498369 |     7548103978 |     7.534 |       -
+write |   3 | 4 KiB  |   8192 | word     |    51145059019 |    49898108286 |    51990052696 |    51.145 |   6.79x
+write |   3 | 64 KiB |    512 | bytewise |     6170291150 |     6148060932 |     6185005104 |     6.170 |       -
+write |   3 | 64 KiB |    512 | word     |    36771174330 |    36163677495 |    37312635247 |    36.771 |   5.96x
+write |   3 | 1 MiB  |     32 | bytewise |     5985968816 |     5955033104 |     6011085450 |     5.986 |       -
+write |   3 | 1 MiB  |     32 | word     |    26340629234 |    26172462718 |    26732615937 |    26.341 |   4.40x
+write |   3 | 16 MiB |      2 | bytewise |     5341589230 |     5300193309 |     5368947072 |     5.342 |       -
+write |   3 | 16 MiB |      2 | word     |    14637537380 |    14458430716 |    14699609888 |    14.638 |   2.74x
+load average at end: 9.71 8.75 8.12
+```
+
+Round 2, `guest_ram_copy` at `b61d38c6` (`/proc/loadavg` before: `9.71 8.75 8.12 6/6668 1919048`):
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 9.71 8.75 8.12
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     5966435189 |     5954161320 |     5980868739 |     5.966 |       -
+read  |   0 | 64 B   | 524288 | word     |    17458717019 |    15281104211 |    18294936489 |    17.459 |   2.93x
+read  |   0 | 512 B  |  65536 | bytewise |     6927503905 |     6882237599 |     6950050135 |     6.928 |       -
+read  |   0 | 512 B  |  65536 | word     |    43077264371 |    41913909833 |    43782735831 |    43.077 |   6.22x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7602468992 |     7512273164 |     7620863190 |     7.602 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    52198799042 |    50939612272 |    52879348575 |    52.199 |   6.87x
+read  |   0 | 64 KiB |    512 | bytewise |     6569570986 |     6517843518 |     6583345923 |     6.570 |       -
+read  |   0 | 64 KiB |    512 | word     |    39595800921 |    39000636946 |    40203726291 |    39.596 |   6.03x
+read  |   0 | 1 MiB  |     32 | bytewise |     6324316357 |     6211472806 |     6363356761 |     6.324 |       -
+read  |   0 | 1 MiB  |     32 | word     |    26569349909 |    26128970514 |    27043603360 |    26.569 |   4.20x
+read  |   0 | 16 MiB |      2 | bytewise |     5620256514 |     5600424207 |     5644418651 |     5.620 |       -
+read  |   0 | 16 MiB |      2 | word     |    14431380645 |    14296276003 |    14533668177 |    14.431 |   2.57x
+read  |   3 | 64 B   | 524288 | bytewise |     5992738225 |     5932109565 |     6002822296 |     5.993 |       -
+read  |   3 | 64 B   | 524288 | word     |    11664534071 |    11364825718 |    11940641322 |    11.665 |   1.95x
+read  |   3 | 512 B  |  65536 | bytewise |     6924758966 |     6890559107 |     6952227413 |     6.925 |       -
+read  |   3 | 512 B  |  65536 | word     |    35364902836 |    34959197430 |    35667253070 |    35.365 |   5.11x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7603483680 |     7573587718 |     7616894697 |     7.603 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36508876306 |    36052200559 |    36537817908 |    36.509 |   4.80x
+read  |   3 | 64 KiB |    512 | bytewise |     6568553723 |     6530689016 |     6584074492 |     6.569 |       -
+read  |   3 | 64 KiB |    512 | word     |    27829234834 |    27443033171 |    28236128888 |    27.829 |   4.24x
+read  |   3 | 1 MiB  |     32 | bytewise |     6345265837 |     6326795503 |     6367520409 |     6.345 |       -
+read  |   3 | 1 MiB  |     32 | word     |    22210652291 |    22039831981 |    22511851209 |    22.211 |   3.50x
+read  |   3 | 16 MiB |      2 | bytewise |     5533620758 |     5518040540 |     5557415843 |     5.534 |       -
+read  |   3 | 16 MiB |      2 | word     |    14217467591 |    14090460989 |    14302247778 |    14.217 |   2.57x
+write |   0 | 64 B   | 524288 | bytewise |     4257975639 |     4238876314 |     4263049943 |     4.258 |       -
+write |   0 | 64 B   | 524288 | word     |     7059547571 |     7026580840 |     7074518042 |     7.060 |   1.66x
+write |   0 | 512 B  |  65536 | bytewise |     6493424220 |     6474969588 |     6507991942 |     6.493 |       -
+write |   0 | 512 B  |  65536 | word     |    33047581246 |    32630594606 |    33061778439 |    33.048 |   5.09x
+write |   0 | 4 KiB  |   8192 | bytewise |     7541819993 |     7528195482 |     7553565150 |     7.542 |       -
+write |   0 | 4 KiB  |   8192 | word     |    51426860127 |    50580021194 |    52198961448 |    51.427 |   6.82x
+write |   0 | 64 KiB |    512 | bytewise |     6186144240 |     6171281857 |     6197966264 |     6.186 |       -
+write |   0 | 64 KiB |    512 | word     |    38150715786 |    37446760641 |    38884393599 |    38.151 |   6.17x
+write |   0 | 1 MiB  |     32 | bytewise |     6012925275 |     5291106785 |     6029653712 |     6.013 |       -
+write |   0 | 1 MiB  |     32 | word     |    28892883129 |    28466476350 |    29138569246 |    28.893 |   4.81x
+write |   0 | 16 MiB |      2 | bytewise |     5427189913 |     5395810767 |     5448445596 |     5.427 |       -
+write |   0 | 16 MiB |      2 | word     |    14622254005 |    14421227306 |    14719515983 |    14.622 |   2.69x
+write |   3 | 64 B   | 524288 | bytewise |     4182740813 |     4154261592 |     4192876850 |     4.183 |       -
+write |   3 | 64 B   | 524288 | word     |     6331805032 |     6237944186 |     6340786127 |     6.332 |   1.51x
+write |   3 | 512 B  |  65536 | bytewise |     6487093356 |     6459473362 |     6508411034 |     6.487 |       -
+write |   3 | 512 B  |  65536 | word     |    31114553197 |    30840215476 |    31488827869 |    31.115 |   4.80x
+write |   3 | 4 KiB  |   8192 | bytewise |     7533458732 |     7501076838 |     7552279857 |     7.533 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50960423181 |    49689584040 |    51556844861 |    50.960 |   6.76x
+write |   3 | 64 KiB |    512 | bytewise |     6186817201 |     6174327464 |     6198748295 |     6.187 |       -
+write |   3 | 64 KiB |    512 | word     |    36758082698 |    36281415772 |    36994392589 |    36.758 |   5.94x
+write |   3 | 1 MiB  |     32 | bytewise |     6009359752 |     5988884457 |     6039550501 |     6.009 |       -
+write |   3 | 1 MiB  |     32 | word     |    28173965321 |    27536111857 |    28440900326 |    28.174 |   4.69x
+write |   3 | 16 MiB |      2 | bytewise |     5422566046 |     5372664261 |     5456517140 |     5.423 |       -
+write |   3 | 16 MiB |      2 | word     |    14608834064 |    14501258050 |    14705446520 |    14.609 |   2.69x
+load average at end: 9.17 8.65 8.09
+```
+
+Round 2, `ram_missing` at `adf367ab` (`/proc/loadavg` before: `9.17 8.65 8.09 7/6650 1920110`):
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 9.17 8.65 8.09
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |         46.4 |         37.0 |         64.2 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      48619.4 |      45152.0 |      58434.4 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      55775.3 |      52482.1 |      58039.1 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      10779.6 |      10490.6 |      12101.3 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      32166.9 |      28807.0 |      33368.6 |    4096 |          - |           0
+monitor | baseline_private     |         21.3 |          7.3 |         35.0 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       9193.5 |       7274.7 |      12459.6 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      40061.6 |      37462.4 |      41940.2 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        728.0 |        646.5 |       1070.4 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 9.04 8.63 8.09
+```
+
+Round 2, `ram_missing` at `b61d38c6` (`/proc/loadavg` before: `9.04 8.63 8.09 29/6738 1928997`):
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 9.04 8.63 8.09
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |         51.5 |         41.8 |         68.5 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      48794.8 |      45315.8 |      53866.3 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      54359.6 |      53396.8 |      60979.9 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      10794.0 |      10553.6 |      10934.0 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      32048.6 |      28684.1 |      33193.0 |    4096 |          - |           0
+monitor | baseline_private     |         32.1 |         11.7 |         41.6 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       9430.4 |       8318.5 |      12725.3 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      38833.0 |      38330.4 |      41924.4 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        677.3 |        650.8 |        825.1 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 9.93 8.87 8.18
+```
+
+Round 2, `guest_ram_gate` at `b61d38c6` (`/proc/loadavg` before: `9.93 8.87 8.18 5/6670 1937558`):
+
+```text
+=== GuestRam accessors: mapped, reserved and watched regions ===
+reps=15, warmup=2, region=16777216 bytes, stride=4160
+load average at start: 9.93 8.87 8.18
+op         | window |    iters | region   | median ns |    min ns |    max ns | vs mapped
+load_u16   | 32 KiB |  4000000 | mapped   |      4.18 |      4.16 |      4.19 |         -
+load_u16   | 32 KiB |  4000000 | reserved |      4.16 |      4.15 |      4.18 |  -0.01 ns
+load_u16   | 32 KiB |  4000000 | watched  |      4.28 |      4.28 |      4.30 |  +0.10 ns
+store_u32  | 32 KiB |  4000000 | mapped   |      8.56 |      8.55 |      8.58 |         -
+store_u32  | 32 KiB |  4000000 | reserved |      8.56 |      8.55 |      8.58 |  -0.01 ns
+store_u32  | 32 KiB |  4000000 | watched  |      9.34 |      9.34 |      9.36 |  +0.78 ns
+read 64 B  | 32 KiB |  4000000 | mapped   |      4.60 |      4.51 |      4.73 |         -
+read 64 B  | 32 KiB |  4000000 | reserved |      4.54 |      4.47 |      4.61 |  -0.06 ns
+read 64 B  | 32 KiB |  4000000 | watched  |      5.38 |      5.33 |      5.42 |  +0.79 ns
+write 64 B | 32 KiB |  4000000 | mapped   |      9.86 |      9.85 |      9.89 |         -
+write 64 B | 32 KiB |  4000000 | reserved |      9.86 |      9.85 |      9.86 |  -0.00 ns
+write 64 B | 32 KiB |  4000000 | watched  |     10.71 |     10.69 |     10.74 |  +0.85 ns
+read 8 KiB | 32 KiB |   400000 | mapped   |    150.89 |    150.77 |    151.32 |         -
+read 8 KiB | 32 KiB |   400000 | reserved |    151.32 |    151.24 |    151.77 |  +0.43 ns
+read 8 KiB | 32 KiB |   400000 | watched  |    151.32 |    151.09 |    151.54 |  +0.43 ns
+load_u16   | 16 MiB |  4000000 | mapped   |      7.28 |      7.25 |      7.30 |         -
+load_u16   | 16 MiB |  4000000 | reserved |      7.81 |      7.75 |      7.86 |  +0.54 ns
+load_u16   | 16 MiB |  4000000 | watched  |     10.01 |      9.91 |     10.05 |  +2.73 ns
+store_u32  | 16 MiB |  4000000 | mapped   |     13.10 |     13.07 |     13.81 |         -
+store_u32  | 16 MiB |  4000000 | reserved |     13.18 |     13.08 |     13.83 |  +0.08 ns
+store_u32  | 16 MiB |  4000000 | watched  |     15.52 |     15.51 |     16.14 |  +2.43 ns
+read 64 B  | 16 MiB |  4000000 | mapped   |     10.49 |     10.44 |     10.54 |         -
+read 64 B  | 16 MiB |  4000000 | reserved |     11.32 |     11.22 |     11.35 |  +0.84 ns
+read 64 B  | 16 MiB |  4000000 | watched  |     13.62 |     13.59 |     13.67 |  +3.13 ns
+write 64 B | 16 MiB |  4000000 | mapped   |     16.49 |     16.35 |     16.54 |         -
+write 64 B | 16 MiB |  4000000 | reserved |     16.69 |     16.65 |     16.74 |  +0.21 ns
+write 64 B | 16 MiB |  4000000 | watched  |     19.33 |     19.32 |     19.40 |  +2.85 ns
+read 8 KiB | 16 MiB |   400000 | mapped   |    226.31 |    224.64 |    232.72 |         -
+read 8 KiB | 16 MiB |   400000 | reserved |    227.07 |    224.42 |    231.25 |  +0.76 ns
+read 8 KiB | 16 MiB |   400000 | watched  |    227.67 |    225.46 |    232.74 |  +1.36 ns
+read 8 B   | -      |   400000 | refused  |    169.71 |    168.85 |    170.02 |         -
+load average at end: 8.83 8.68 8.13
+```
+
+Round 3, `guest_ram_copy` at `adf367ab` (`/proc/loadavg` before: `8.83 8.68 8.13 29/6752 1945065`):
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 8.83 8.68 8.13
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     6250446042 |     6229117715 |     6262420678 |     6.250 |       -
+read  |   0 | 64 B   | 524288 | word     |    20476900469 |    19334191877 |    20680009417 |    20.477 |   3.28x
+read  |   0 | 512 B  |  65536 | bytewise |     6925397828 |     6748987132 |     6966281423 |     6.925 |       -
+read  |   0 | 512 B  |  65536 | word     |    43974208700 |    43482821047 |    44652676012 |    43.974 |   6.35x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7592738997 |     7469865024 |     7616497038 |     7.593 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    51752380218 |    51329074577 |    52876682021 |    51.752 |   6.82x
+read  |   0 | 64 KiB |    512 | bytewise |     6359456476 |     6293746924 |     6384509022 |     6.359 |       -
+read  |   0 | 64 KiB |    512 | word     |    39546986929 |    38839159981 |    39821594339 |    39.547 |   6.22x
+read  |   0 | 1 MiB  |     32 | bytewise |     6242311065 |     6158246583 |     6289008397 |     6.242 |       -
+read  |   0 | 1 MiB  |     32 | word     |    25431005813 |    24864841312 |    25937336560 |    25.431 |   4.07x
+read  |   0 | 16 MiB |      2 | bytewise |     5339019898 |     5306549473 |     5389001080 |     5.339 |       -
+read  |   0 | 16 MiB |      2 | word     |    14162918315 |    13929647757 |    14192211176 |    14.163 |   2.65x
+read  |   3 | 64 B   | 524288 | bytewise |     6236602740 |     6116272203 |     6253975922 |     6.237 |       -
+read  |   3 | 64 B   | 524288 | word     |    12766348470 |    12361137738 |    13297578734 |    12.766 |   2.05x
+read  |   3 | 512 B  |  65536 | bytewise |     6911710289 |     6783583349 |     6948125993 |     6.912 |       -
+read  |   3 | 512 B  |  65536 | word     |    35901876174 |    35049210740 |    36139917864 |    35.902 |   5.19x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7601285818 |     7545602024 |     7607245040 |     7.601 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36481289364 |    36293463388 |    36513842414 |    36.481 |   4.80x
+read  |   3 | 64 KiB |    512 | bytewise |     6477620797 |     6437607391 |     6487336671 |     6.478 |       -
+read  |   3 | 64 KiB |    512 | word     |    27222040856 |    26416423728 |    27816799791 |    27.222 |   4.20x
+read  |   3 | 1 MiB  |     32 | bytewise |     6231729932 |     6167778926 |     6319850694 |     6.232 |       -
+read  |   3 | 1 MiB  |     32 | word     |    21353235781 |    20971493786 |    21783217128 |    21.353 |   3.43x
+read  |   3 | 16 MiB |      2 | bytewise |     5274846393 |     5236310884 |     5321329703 |     5.275 |       -
+read  |   3 | 16 MiB |      2 | word     |    13829505340 |    13661521574 |    13945371289 |    13.830 |   2.62x
+write |   0 | 64 B   | 524288 | bytewise |     4329629269 |     4291910083 |     4339821469 |     4.330 |       -
+write |   0 | 64 B   | 524288 | word     |     7257325253 |     7146697746 |     7271769626 |     7.257 |   1.68x
+write |   0 | 512 B  |  65536 | bytewise |     6517521952 |     6415355357 |     6532976465 |     6.518 |       -
+write |   0 | 512 B  |  65536 | word     |    33477333700 |    32667413715 |    33550137582 |    33.477 |   5.14x
+write |   0 | 4 KiB  |   8192 | bytewise |     7533457041 |     7503967185 |     7551418140 |     7.533 |       -
+write |   0 | 4 KiB  |   8192 | word     |    51041274844 |    48628131608 |    51813594524 |    51.041 |   6.78x
+write |   0 | 64 KiB |    512 | bytewise |     6175842302 |     6161059863 |     6187640921 |     6.176 |       -
+write |   0 | 64 KiB |    512 | word     |    37960637021 |    37394595161 |    38603988053 |    37.961 |   6.15x
+write |   0 | 1 MiB  |     32 | bytewise |     5995544764 |     5065508069 |     6026619231 |     5.996 |       -
+write |   0 | 1 MiB  |     32 | word     |    27696875248 |    26664297526 |    28084639522 |    27.697 |   4.62x
+write |   0 | 16 MiB |      2 | bytewise |     5312829207 |     5264361061 |     5357197574 |     5.313 |       -
+write |   0 | 16 MiB |      2 | word     |    14455160672 |    14325823978 |    14573942019 |    14.455 |   2.72x
+write |   3 | 64 B   | 524288 | bytewise |     4305779556 |     4282146891 |     4332779078 |     4.306 |       -
+write |   3 | 64 B   | 524288 | word     |     6443370542 |     6347803468 |     6476575554 |     6.443 |   1.50x
+write |   3 | 512 B  |  65536 | bytewise |     6493688117 |     6392421095 |     6535787426 |     6.494 |       -
+write |   3 | 512 B  |  65536 | word     |    31594796351 |    30729274674 |    31944098072 |    31.595 |   4.87x
+write |   3 | 4 KiB  |   8192 | bytewise |     7495021551 |     7400247583 |     7548509811 |     7.495 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50191588373 |    49249007077 |    51357042715 |    50.192 |   6.70x
+write |   3 | 64 KiB |    512 | bytewise |     6178447560 |     6106023693 |     6188721673 |     6.178 |       -
+write |   3 | 64 KiB |    512 | word     |    36765171163 |    36499980420 |    36925103113 |    36.765 |   5.95x
+write |   3 | 1 MiB  |     32 | bytewise |     5970648928 |     5895395242 |     6031447462 |     5.971 |       -
+write |   3 | 1 MiB  |     32 | word     |    26999950916 |    26152981358 |    27542056213 |    27.000 |   4.52x
+write |   3 | 16 MiB |      2 | bytewise |     5293880751 |     5235866393 |     5344027409 |     5.294 |       -
+write |   3 | 16 MiB |      2 | word     |    14444370690 |    14068183314 |    14541320715 |    14.444 |   2.73x
+load average at end: 12.21 9.38 8.36
+```
+
+Round 3, `guest_ram_copy` at `b61d38c6` (`/proc/loadavg` before: `12.21 9.38 8.36 32/6752 1946728`):
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 12.21 9.38 8.36
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     5937997795 |     5849341561 |     5983713253 |     5.938 |       -
+read  |   0 | 64 B   | 524288 | word     |    17370136939 |    16482945966 |    18382132407 |    17.370 |   2.93x
+read  |   0 | 512 B  |  65536 | bytewise |     6869816865 |     6785457218 |     6933186547 |     6.870 |       -
+read  |   0 | 512 B  |  65536 | word     |    42753921565 |    41677088082 |    43259480052 |    42.754 |   6.22x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7606705258 |     7421136675 |     7624146288 |     7.607 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    52174936325 |    50911478832 |    53018548511 |    52.175 |   6.86x
+read  |   0 | 64 KiB |    512 | bytewise |     6501515496 |     6401742418 |     6520474208 |     6.502 |       -
+read  |   0 | 64 KiB |    512 | word     |    39381888133 |    38437404564 |    39887108834 |    39.382 |   6.06x
+read  |   0 | 1 MiB  |     32 | bytewise |     6321375862 |     6298237233 |     6359075628 |     6.321 |       -
+read  |   0 | 1 MiB  |     32 | word     |    26686564553 |    26073298641 |    27069849542 |    26.687 |   4.22x
+read  |   0 | 16 MiB |      2 | bytewise |     5506664728 |     5460253547 |     5522486058 |     5.507 |       -
+read  |   0 | 16 MiB |      2 | word     |    14303784183 |    14204064493 |    14373979978 |    14.304 |   2.60x
+read  |   3 | 64 B   | 524288 | bytewise |     5974075049 |     5903115835 |     6005283594 |     5.974 |       -
+read  |   3 | 64 B   | 524288 | word     |    10254489223 |     9691546824 |    11809215039 |    10.254 |   1.72x
+read  |   3 | 512 B  |  65536 | bytewise |     6858851021 |     6775872437 |     6958188779 |     6.859 |       -
+read  |   3 | 512 B  |  65536 | word     |    35326255680 |    34418543965 |    35656526886 |    35.326 |   5.15x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7602615407 |     7475584912 |     7619440700 |     7.603 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36442500136 |    36282945808 |    36677803732 |    36.443 |   4.79x
+read  |   3 | 64 KiB |    512 | bytewise |     6538436446 |     6528866816 |     6554799580 |     6.538 |       -
+read  |   3 | 64 KiB |    512 | word     |    27528566447 |    27217668788 |    27765677054 |    27.529 |   4.21x
+read  |   3 | 1 MiB  |     32 | bytewise |     6393715893 |     6266978748 |     6413077203 |     6.394 |       -
+read  |   3 | 1 MiB  |     32 | word     |    23011788298 |    22894578761 |    23226042957 |    23.012 |   3.60x
+read  |   3 | 16 MiB |      2 | bytewise |     5407197116 |     5372387271 |     5461920952 |     5.407 |       -
+read  |   3 | 16 MiB |      2 | word     |    14021371514 |    13910100799 |    14123781222 |    14.021 |   2.59x
+write |   0 | 64 B   | 524288 | bytewise |     4258684665 |     4188317324 |     4260465298 |     4.259 |       -
+write |   0 | 64 B   | 524288 | word     |     7059828297 |     6924151656 |     7075733881 |     7.060 |   1.66x
+write |   0 | 512 B  |  65536 | bytewise |     6507917470 |     6472465371 |     6517685263 |     6.508 |       -
+write |   0 | 512 B  |  65536 | word     |    32971884740 |    32718443061 |    33008926481 |    32.972 |   5.07x
+write |   0 | 4 KiB  |   8192 | bytewise |     7538585382 |     7514438357 |     7554855982 |     7.539 |       -
+write |   0 | 4 KiB  |   8192 | word     |    51420397793 |    50869645369 |    51960505940 |    51.420 |   6.82x
+write |   0 | 64 KiB |    512 | bytewise |     6183500582 |     6130719270 |     6200348467 |     6.184 |       -
+write |   0 | 64 KiB |    512 | word     |    38199403007 |    37394761859 |    38966080182 |    38.199 |   6.18x
+write |   0 | 1 MiB  |     32 | bytewise |     6045003838 |     5131205721 |     6068583845 |     6.045 |       -
+write |   0 | 1 MiB  |     32 | word     |    28029203324 |    27485564408 |    28170582882 |    28.029 |   4.64x
+write |   0 | 16 MiB |      2 | bytewise |     5371560774 |     5299832497 |     5412000797 |     5.372 |       -
+write |   0 | 16 MiB |      2 | word     |    14598734450 |    14430747582 |    14687500465 |    14.599 |   2.72x
+write |   3 | 64 B   | 524288 | bytewise |     4172357400 |     4028055573 |     4191375800 |     4.172 |       -
+write |   3 | 64 B   | 524288 | word     |     6293469517 |     6164846241 |     6346755279 |     6.293 |   1.51x
+write |   3 | 512 B  |  65536 | bytewise |     6461364028 |     6406428570 |     6504146888 |     6.461 |       -
+write |   3 | 512 B  |  65536 | word     |    31045892815 |    30293735487 |    31449280089 |    31.046 |   4.80x
+write |   3 | 4 KiB  |   8192 | bytewise |     7521946275 |     7430959778 |     7541867457 |     7.522 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50967389736 |    49644958928 |    51681756362 |    50.967 |   6.78x
+write |   3 | 64 KiB |    512 | bytewise |     6160453570 |     6078058408 |     6188366706 |     6.160 |       -
+write |   3 | 64 KiB |    512 | word     |    36641596423 |    36024138890 |    36971240064 |    36.642 |   5.95x
+write |   3 | 1 MiB  |     32 | bytewise |     5991391035 |     5883960478 |     6028529233 |     5.991 |       -
+write |   3 | 1 MiB  |     32 | word     |    27441305036 |    26620761769 |    27767124591 |    27.441 |   4.58x
+write |   3 | 16 MiB |      2 | bytewise |     5263929137 |     5066002884 |     5310644656 |     5.264 |       -
+write |   3 | 16 MiB |      2 | word     |    14590374234 |    14485538607 |    14657570126 |    14.590 |   2.77x
+load average at end: 12.21 9.38 8.36
+```
+
+Round 3, `ram_missing` at `adf367ab` (`/proc/loadavg` before: `12.21 9.38 8.36 10/6686 1948166`):
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 12.21 9.38 8.36
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |         39.2 |         35.7 |         50.4 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      45456.6 |      44034.3 |      56489.5 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      52752.6 |      51994.7 |      54361.1 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      10560.9 |      10505.5 |      10682.3 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      29293.3 |      28144.5 |      31008.7 |    4096 |          - |           0
+monitor | baseline_private     |         11.6 |          7.9 |         23.3 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       7769.6 |       7361.8 |       9996.9 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      37205.9 |      37016.3 |      37631.2 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        684.1 |        630.1 |        832.9 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 10.15 9.07 8.28
+```
+
+Round 3, `ram_missing` at `b61d38c6` (`/proc/loadavg` before: `10.15 9.07 8.28 5/6675 1954933`):
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 10.15 9.07 8.28
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |         39.4 |         36.6 |         66.2 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      47415.5 |      45258.9 |      56928.7 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      54446.4 |      52412.6 |      71989.6 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      10611.6 |      10530.5 |      10765.9 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      30386.3 |      28792.4 |      32044.4 |    4096 |          - |           0
+monitor | baseline_private     |         14.7 |          7.8 |         24.2 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       8698.8 |       7365.5 |      16163.2 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      38649.6 |      37220.6 |      40454.9 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        700.3 |        640.3 |        847.2 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 9.51 8.97 8.25
+```
+
+Round 3, `guest_ram_gate` at `b61d38c6` (`/proc/loadavg` before: `9.51 8.97 8.25 9/6672 1962275`):
+
+```text
+=== GuestRam accessors: mapped, reserved and watched regions ===
+reps=15, warmup=2, region=16777216 bytes, stride=4160
+load average at start: 9.51 8.97 8.25
+op         | window |    iters | region   | median ns |    min ns |    max ns | vs mapped
+load_u16   | 32 KiB |  4000000 | mapped   |      4.17 |      4.15 |      4.20 |         -
+load_u16   | 32 KiB |  4000000 | reserved |      4.16 |      4.15 |      4.25 |  -0.01 ns
+load_u16   | 32 KiB |  4000000 | watched  |      4.28 |      4.28 |      4.50 |  +0.11 ns
+store_u32  | 32 KiB |  4000000 | mapped   |      8.57 |      8.55 |      8.60 |         -
+store_u32  | 32 KiB |  4000000 | reserved |     10.97 |     10.70 |     11.02 |  +2.40 ns
+store_u32  | 32 KiB |  4000000 | watched  |      9.34 |      9.34 |      9.44 |  +0.77 ns
+read 64 B  | 32 KiB |  4000000 | mapped   |      4.58 |      4.51 |      4.84 |         -
+read 64 B  | 32 KiB |  4000000 | reserved |      4.57 |      4.50 |      4.92 |  -0.01 ns
+read 64 B  | 32 KiB |  4000000 | watched  |      5.39 |      5.35 |      5.57 |  +0.81 ns
+write 64 B | 32 KiB |  4000000 | mapped   |      9.86 |      9.85 |      9.91 |         -
+write 64 B | 32 KiB |  4000000 | reserved |     12.52 |     12.26 |     12.57 |  +2.66 ns
+write 64 B | 32 KiB |  4000000 | watched  |     10.68 |     10.68 |     10.71 |  +0.82 ns
+read 8 KiB | 32 KiB |   400000 | mapped   |    150.96 |    150.78 |    151.32 |         -
+read 8 KiB | 32 KiB |   400000 | reserved |    151.18 |    151.05 |    151.60 |  +0.22 ns
+read 8 KiB | 32 KiB |   400000 | watched  |    151.42 |    151.19 |    152.00 |  +0.46 ns
+load_u16   | 16 MiB |  4000000 | mapped   |      7.51 |      7.49 |      7.53 |         -
+load_u16   | 16 MiB |  4000000 | reserved |      8.06 |      7.99 |      8.10 |  +0.56 ns
+load_u16   | 16 MiB |  4000000 | watched  |     10.29 |     10.14 |     10.34 |  +2.78 ns
+store_u32  | 16 MiB |  4000000 | mapped   |     13.68 |     13.55 |     14.36 |         -
+store_u32  | 16 MiB |  4000000 | reserved |     14.29 |     14.23 |     14.95 |  +0.61 ns
+store_u32  | 16 MiB |  4000000 | watched  |     16.00 |     15.97 |     16.88 |  +2.32 ns
+read 64 B  | 16 MiB |  4000000 | mapped   |     10.78 |     10.74 |     10.82 |         -
+read 64 B  | 16 MiB |  4000000 | reserved |     11.59 |     11.54 |     11.64 |  +0.81 ns
+read 64 B  | 16 MiB |  4000000 | watched  |     13.79 |     13.75 |     13.86 |  +3.01 ns
+write 64 B | 16 MiB |  4000000 | mapped   |     16.96 |     16.82 |     17.01 |         -
+write 64 B | 16 MiB |  4000000 | reserved |     17.32 |     17.29 |     17.37 |  +0.36 ns
+write 64 B | 16 MiB |  4000000 | watched  |     19.91 |     19.88 |     19.95 |  +2.95 ns
+read 8 KiB | 16 MiB |   400000 | mapped   |    231.58 |    231.34 |    231.97 |         -
+read 8 KiB | 16 MiB |   400000 | reserved |    232.13 |    231.70 |    232.62 |  +0.55 ns
+read 8 KiB | 16 MiB |   400000 | watched  |    232.40 |    232.08 |    232.71 |  +0.82 ns
+read 8 B   | -      |   400000 | refused  |    168.68 |    168.46 |    168.99 |         -
+load average at end: 7.26 8.48 8.11
+```
