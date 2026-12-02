@@ -396,7 +396,8 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
 #[test]
 fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_terminal_exit() {
     let term = LeaderTerm(1);
-    let m1 = [0xC3; 32];
+    let mut m1 = [0; 32];
+    m1[31] = 0xC3;
     let mut log = ShardLog::in_memory(0, term);
     let job_id = log
         .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
