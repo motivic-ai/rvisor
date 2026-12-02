@@ -13,7 +13,7 @@ use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
     HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm,
     LeaseTerm, MESH_ID_BIT, PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
-    ShardId, WorkerId, format_worker_id, pack_shard_id,
+    ShardId, WorkerId, pack_shard_id,
 };
 
 const ADMIN: &str = "admin-locations";
@@ -169,9 +169,8 @@ fn a_placed_job_answers_its_worker_tunnel_epoch_and_networks() {
     assert_eq!(
         body,
         format!(
-            "{{\"environment_id\":7,\"epoch\":42,\"job_id\":\"{job}\",\"mesh_ids\":[{mesh_a},{mesh_b}],\"network_id\":{},\"region_id\":{REGION},\"tenant_id\":100,\"tunnel_addr\":\"10.0.0.7:7000\",\"worker_id\":\"{}\"}}\n",
+            "{{\"environment_id\":7,\"epoch\":42,\"job_id\":\"{job}\",\"mesh_ids\":[{mesh_a},{mesh_b}],\"network_id\":{},\"region_id\":{REGION},\"tenant_id\":100,\"tunnel_addr\":\"10.0.0.7:7000\",\"worker_id\":77}}\n",
             home(job),
-            format_worker_id(77),
         )
     );
     assert_ne!(home(job), 100, "the home network is not the tenant's id");

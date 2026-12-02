@@ -2,8 +2,6 @@
 //! edge that send traffic to it. Answered from the job's create and placement records and the
 //! worker's registration.
 
-use rvisor_protocol::format_worker_id;
-
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::{
@@ -66,10 +64,8 @@ pub(crate) fn handle_internal_location(
 
     let mut obj = JsonObject::new();
     obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
-    obj.insert(
-        "worker_id".into(),
-        JsonValue::from(format_worker_id(worker.worker_id).to_string()),
-    );
+    // A number, unlike the public routes: the switch compares it with the membership feed's id.
+    obj.insert("worker_id".into(), JsonValue::from(worker.worker_id));
     // A worker that announced no tunnel address cannot be reached by another worker's switch.
     if !worker.tunnel_addr.is_empty() {
         obj.insert("tunnel_addr".into(), JsonValue::from(worker.tunnel_addr));
