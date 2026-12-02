@@ -106,6 +106,21 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "restore request to first completed launch",
     ),
     (
+        "live_restore_to_ready_ms",
+        false,
+        "restore of the live checkpoint: request to the runtime's own ready",
+    ),
+    (
+        "live_restore_to_verified_ms",
+        false,
+        "restore of the live checkpoint: request to first full byte check passed",
+    ),
+    (
+        "restore_message_to_ready_ms",
+        false,
+        "the start message to ready, with the runtime's processes already started",
+    ),
+    (
         "helper_resume_ms",
         false,
         "the guest helper's resume inside the restore",
@@ -122,6 +137,7 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "cuda-checkpoint restore (host to device)",
     ),
     ("driver_unlock_ms", false, "cuda-checkpoint unlock"),
+    ("device_bytes", false, "device memory the probe allocated"),
     (
         "live_snapshot_bytes",
         false,
@@ -140,17 +156,22 @@ pub const METRICS: &[(&str, bool, &str)] = &[
     (
         "restore_disk_read_bytes",
         false,
-        "bytes the destination's processes read from storage (/proc/<pid>/io read_bytes)",
+        "bytes the destination's processes read from storage (/proc/<pid>/io read_bytes of those alive at the first full check: a lower bound)",
     ),
     (
         "restore_read_calls",
         false,
-        "read system calls of the destination's processes (/proc/<pid>/io syscr)",
+        "read system calls of the destination's processes (/proc/<pid>/io syscr, a lower bound likewise)",
     ),
     (
         "restore_read_call_bytes",
         false,
         "bytes those read calls returned (/proc/<pid>/io rchar)",
+    ),
+    (
+        "cache_dropped_bytes",
+        false,
+        "bytes of the files whose page cache was dropped before the restores",
     ),
     (
         "source_peak_rss_bytes",
@@ -163,7 +184,12 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "sum of VmHWM over the destination runtime's process tree",
     ),
     (
-        "clock_offset_ms",
+        "clock_offset_min_ms",
+        false,
+        "smallest (harness read time - probe wall clock) over the launches; negative is a probe clock ahead",
+    ),
+    (
+        "clock_offset_max_ms",
         false,
         "largest (harness read time - probe wall clock) over the launches",
     ),
@@ -383,11 +409,34 @@ pub struct GpuParityReport {
 }
 
 impl GpuParityReport {
-    /// True when every requested column produced every repeat without an error.
+    /// True when every requested column produced every repeat without an error, and every
+    /// score of every column has a value or a reason.
     pub fn passed(&self) -> bool {
         self.column_unavailable.is_empty()
             && !self.rows.is_empty()
             && self.rows.iter().all(|r| r.error.is_none())
+            && self.unexplained_scores().is_empty()
+    }
+
+    /// `(column, size, score)` for every score a column ran for and neither measured,
+    /// marked unavailable, nor failed.
+    pub fn unexplained_scores(&self) -> Vec<(String, u64, &'static str)> {
+        let mut ran: Vec<(&str, u64)> = self
+            .rows
+            .iter()
+            .map(|r| (r.column.as_str(), r.vram_bytes))
+            .collect();
+        ran.sort_unstable();
+        ran.dedup();
+        let mut out = Vec::new();
+        for (column, size) in ran {
+            for &(key, score, _) in METRICS {
+                if score && self.cell(column, size, key) == UNEXPLAINED {
+                    out.push((column.to_owned(), size, key));
+                }
+            }
+        }
+        out
     }
 
     fn samples(&self, column: &str, vram_bytes: u64, key: &str) -> Vec<f64> {
@@ -413,10 +462,12 @@ impl GpuParityReport {
                 return format!("unavailable: {reason}");
             }
             let score = METRICS.iter().any(|m| m.0 == key && m.1);
-            return if score && rows.iter().any(|r| r.error.is_some()) {
+            return if !score || rows.is_empty() {
+                String::new()
+            } else if rows.iter().any(|r| r.error.is_some()) {
                 "failed (see raw rows)".to_owned()
             } else {
-                String::new()
+                UNEXPLAINED.to_owned()
             };
         }
         samples.sort_by(f64::total_cmp);
@@ -654,29 +705,35 @@ fn log_snapshot(log: &StampedLog) -> Vec<(u64, String)> {
     log.lock().map(|l| l.clone()).unwrap_or_default()
 }
 
-fn clock_offset_ms(lines: &[(u64, String)]) -> Option<f64> {
-    lines
+fn set_clock_offsets(row: &mut RunRow, lines: &[(u64, String)]) {
+    let offsets: Vec<f64> = lines
         .iter()
         .filter_map(|(read_ns, l)| match parse_probe_line(l) {
-            ProbeLine::Op { real_done_ns, .. } => Some(*read_ns as f64 - real_done_ns as f64),
+            ProbeLine::Op { real_done_ns, .. } => {
+                Some((*read_ns as f64 - real_done_ns as f64) / 1e6)
+            }
             _ => None,
         })
-        .max_by(f64::total_cmp)
-        .map(|ns| ns / 1e6)
+        .collect();
+    if let Some(min) = offsets.iter().copied().min_by(f64::total_cmp) {
+        row.set("clock_offset_min_ms", min);
+    }
+    if let Some(max) = offsets.iter().copied().max_by(f64::total_cmp) {
+        row.set("clock_offset_max_ms", max);
+    }
 }
 
 fn ms_between(from_real_ns: u64, to_real_ns: u64) -> f64 {
     (to_real_ns as f64 - from_real_ns as f64) / 1e6
 }
 
-/// `fsync`s every file under `dir` modified at or after `since`, and the directories holding
-/// them. Returns the files and their total length.
-fn fsync_files_since(dir: &Path, since: SystemTime) -> Result<(Vec<PathBuf>, u64), String> {
-    let mut files = Vec::new();
-    let mut bytes = 0u64;
+/// Every file under `dir` with its length and modification time.
+type Listing = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
+
+fn list_files(dir: &Path) -> Result<Listing, String> {
+    let mut files = Listing::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(d) = pending.pop() {
-        let mut any = false;
         for entry in fs::read_dir(&d).map_err(|e| format!("read {}: {e}", d.display()))? {
             let entry = entry.map_err(|e| format!("read {}: {e}", d.display()))?;
             let meta = entry
@@ -684,20 +741,37 @@ fn fsync_files_since(dir: &Path, since: SystemTime) -> Result<(Vec<PathBuf>, u64
                 .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
             if meta.is_dir() {
                 pending.push(entry.path());
-            } else if meta.is_file() && meta.modified().is_ok_and(|m| m >= since) {
-                fs::File::open(entry.path())
-                    .and_then(|f| f.sync_all())
-                    .map_err(|e| format!("fsync {}: {e}", entry.path().display()))?;
-                bytes += meta.len();
-                files.push(entry.path());
-                any = true;
+            } else if meta.is_file() {
+                files.insert(entry.path(), (meta.len(), meta.modified().ok()));
             }
         }
-        if any {
-            fs::File::open(&d)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| format!("fsync {}: {e}", d.display()))?;
+    }
+    Ok(files)
+}
+
+/// `fsync`s every file under `dir` that `before` does not have as it is now, and the
+/// directories holding them. Returns those files and their total length.
+fn fsync_new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64), String> {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let mut dirs = Vec::new();
+    for (path, state) in list_files(dir)? {
+        if before.get(&path) == Some(&state) {
+            continue;
         }
+        fs::File::open(&path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("fsync {}: {e}", path.display()))?;
+        bytes += state.0;
+        dirs.extend(path.parent().map(Path::to_path_buf));
+        files.push(path);
+    }
+    dirs.sort();
+    dirs.dedup();
+    for d in dirs {
+        fs::File::open(&d)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("fsync {}: {e}", d.display()))?;
     }
     Ok((files, bytes))
 }
@@ -813,6 +887,7 @@ fn timed(mut cmd: Command, what: &str) -> Result<f64, String> {
 }
 
 const NO_NATIVE_SNAPSHOT: &str = "no process snapshot natively";
+const UNEXPLAINED: &str = "MISSING: no value and no reason";
 
 fn run_native(
     ckpt: &Path,
@@ -832,7 +907,7 @@ fn run_native(
     let mut cmd = Command::new(ckpt);
     cmd.args(["serve", &mib.to_string()]).env("CKPT_PTX", ptx);
     let (mut child, log) = spawn_logged(cmd)?;
-    wait_serving(&log)?;
+    row.set("device_bytes", wait_serving(&log)? as f64);
     let pid = child.inner_mut().id().to_string();
     let from_line = log_len(&log);
     let request = realtime_ns();
@@ -858,9 +933,7 @@ fn run_native(
         "live_interruption_ms",
         live_interruption_ms(&ops_of(&lines), request, ack)?,
     );
-    if let Some(ms) = clock_offset_ms(&lines) {
-        row.set("clock_offset_ms", ms);
-    }
+    set_clock_offsets(row, &lines);
     if let Some(b) = tree_peak_rss_bytes(child.inner_mut().id()) {
         row.set("source_peak_rss_bytes", b);
     }
@@ -894,7 +967,7 @@ fn snapshot(
     mode: SnapshotMode,
     seq: u64,
 ) -> Result<(WardenSnapshotCommitted, Taken), String> {
-    let since = SystemTime::now();
+    let before = list_files(blob_dir)?;
     let request = realtime_ns();
     session.send(
         &WardenControlMessage::Snapshot(WardenSnapshot {
@@ -915,7 +988,7 @@ fn snapshot(
         other => return Err(format!("unexpected {mode:?} snapshot reply: {other:?}")),
     };
     let ack = realtime_ns();
-    let (files, bytes) = fsync_files_since(blob_dir, since)?;
+    let (files, bytes) = fsync_new_files(blob_dir, &before)?;
     let durable = realtime_ns();
     verify_committed_gpu_manifest(store, &committed)?;
     let taken = Taken {
@@ -952,6 +1025,16 @@ fn set_stop_scores(row: &mut RunRow, stop: &Taken) {
     row.set("stop_to_durable_ms", ms_between(stop.request, stop.durable));
     row.set("stop_snapshot_bytes", stop.bytes as f64);
     row.set("stop_snapshot_files", stop.files.len() as f64);
+}
+
+/// The last launch completed at or before `real_ns`.
+fn last_seq_before(lines: &[(u64, String)], real_ns: u64) -> Result<u64, String> {
+    ops_of(lines)
+        .iter()
+        .rev()
+        .find(|op| op.2 <= real_ns)
+        .map(|op| op.0)
+        .ok_or_else(|| "no launch completed before the checkpoint request".to_owned())
 }
 
 fn last_seq(lines: &[(u64, String)]) -> Result<u64, String> {
@@ -1001,6 +1084,130 @@ fn wait_destination(log: &StampedLog, last_source_seq: u64) -> Result<(u64, u64)
     )
 }
 
+fn spawn_warden(
+    ctx: &WardenCtx<'_>,
+    tmp: &Path,
+    n: u32,
+) -> Result<(ChildGuard, ControlWardenSession), String> {
+    let broker_sock = tmp.join(format!("gpuio-{n}.sock"));
+    let broker = spawn_gpuio_broker(ctx.broker, &broker_sock)?;
+    let session = ControlWardenSession::spawn(
+        ctx.warden,
+        &tmp.join(format!("control-{n}.sock")),
+        &ctx.image.blob_dir,
+        &tmp.join(format!("exit-{n}.journal")),
+        &broker_sock,
+        ctx.driver,
+        ctx.gpu_spec,
+    )?;
+    Ok((broker, session))
+}
+
+/// One restore: the wall-clock request, the runtime's ready, the destination's first launch
+/// and its first full check, and the destination's log.
+struct Restored {
+    request: u64,
+    ready_ms: f64,
+    first_op: u64,
+    verified: u64,
+    lines: Vec<(u64, String)>,
+}
+
+/// Starts warden `n` from `manifest` and ends it once its first full check has passed. The
+/// request is taken before the broker and the warden are started, as a `runsc restore` cannot
+/// leave its own start out. The destination's first launch has to be after `floor_seq`. With
+/// `row`, the attribution of this restore goes into it.
+fn restore_warden(
+    ctx: &WardenCtx<'_>,
+    tmp: &Path,
+    n: u32,
+    job_id: JobId,
+    manifest: BlobId,
+    floor_seq: u64,
+    row: Option<&mut RunRow>,
+) -> Result<Restored, String> {
+    let request = realtime_ns();
+    let t0 = Instant::now();
+    let (mut broker, mut session) = spawn_warden(ctx, tmp, n)?;
+    let log = session.stdout_log();
+    let sent = Instant::now();
+    session.send(
+        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id,
+            worker_id: u64::from(n),
+            attempt: Attempt(n),
+            epoch: PlacementEpoch(u64::from(n)),
+            manifest,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: LEASE_MS,
+        }),
+        1,
+    )?;
+    match session.recv()? {
+        WardenControlMessage::Ready => {}
+        WardenControlMessage::Error { code, message } => {
+            return Err(format!(
+                "StartFromManifest failed ({code}): {message} (stderr: {})",
+                session.stderr_summary()
+            ));
+        }
+        other => return Err(format!("StartFromManifest expected Ready, got {other:?}")),
+    }
+    let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let message_to_ready_ms = sent.elapsed().as_secs_f64() * 1000.0;
+    let helper_ms = session.wait_helper_resume_ms(Duration::from_secs(2))?;
+    let (first_op, verified) = wait_destination(&log, floor_seq)?;
+    if let Some(row) = row {
+        row.set("restore_message_to_ready_ms", message_to_ready_ms);
+        row.set("helper_resume_ms", helper_ms);
+        let dest = session.pid();
+        if let Some(b) = tree_peak_rss_bytes(dest) {
+            row.set("restore_peak_rss_bytes", b);
+        }
+        if let Some(b) = tree_sum(dest, "io", "read_bytes:") {
+            row.set("restore_disk_read_bytes", b);
+        }
+        if let Some(n) = tree_sum(dest, "io", "syscr:") {
+            row.set("restore_read_calls", n);
+        }
+        if let Some(b) = tree_sum(dest, "io", "rchar:") {
+            row.set("restore_read_call_bytes", b);
+        }
+    }
+    session.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        2,
+    )?;
+    session.wait_exited()?;
+    drop(session);
+    broker.kill_and_wait();
+    Ok(Restored {
+        request,
+        ready_ms,
+        first_op,
+        verified,
+        lines: log_snapshot(&log),
+    })
+}
+
+fn set_restore_scores(row: &mut RunRow, stop: &Restored, live: &Restored) {
+    row.set("restore_to_ready_ms", stop.ready_ms);
+    row.set(
+        "restore_to_first_op_ms",
+        ms_between(stop.request, stop.first_op),
+    );
+    row.set(
+        "restore_to_verified_ms",
+        ms_between(stop.request, stop.verified),
+    );
+    row.set("live_restore_to_ready_ms", live.ready_ms);
+    row.set(
+        "live_restore_to_verified_ms",
+        ms_between(live.request, live.verified),
+    );
+}
+
 fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Result<(), String> {
     let tmp = TempDirGuard::new("rvisor-gpu-parity")?;
     let blob_dir = &ctx.image.blob_dir;
@@ -1019,22 +1226,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         })
         .map_err(|e| format!("put cold boot spec: {e}"))?;
 
-    let spawn = |n: u32| -> Result<(ChildGuard, ControlWardenSession), String> {
-        let broker_sock = tmp.path().join(format!("gpuio-{n}.sock"));
-        let broker = spawn_gpuio_broker(ctx.broker, &broker_sock)?;
-        let session = ControlWardenSession::spawn(
-            ctx.warden,
-            &tmp.path().join(format!("control-{n}.sock")),
-            blob_dir,
-            &tmp.path().join(format!("exit-{n}.journal")),
-            &broker_sock,
-            ctx.driver,
-            ctx.gpu_spec,
-        )?;
-        Ok((broker, session))
-    };
-
-    let (mut broker1, mut s1) = spawn(1)?;
+    let (mut broker1, mut s1) = spawn_warden(ctx, tmp.path(), 1)?;
     s1.send(
         &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
             job_id,
@@ -1056,14 +1248,14 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         }
     }
     let log1 = s1.stdout_log();
-    wait_serving(&log1)?;
+    row.set("device_bytes", wait_serving(&log1)? as f64);
 
     let from_line = log_len(&log1);
-    let (_, live) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Fork, 2)?;
+    let (live_committed, live) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Fork, 2)?;
     wait_served_after(&log1, from_line, live.durable)?;
     set_live_scores(row, &log_snapshot(&log1), &live)?;
 
-    let (committed, stop) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Stop, 3)?;
+    let (stop_committed, stop) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Stop, 3)?;
     set_stop_scores(row, &stop);
     if let Some(b) = tree_peak_rss_bytes(s1.pid()) {
         row.set("source_peak_rss_bytes", b);
@@ -1081,73 +1273,37 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     }
     s1.finish()?;
     broker1.kill_and_wait();
-    let source_lines = log_snapshot(&log1);
-    let last_source_seq = last_seq(&source_lines)?;
+    let mut lines = log_snapshot(&log1);
 
     if ctx.drop_cache {
         drop_page_cache(&stop.files, false)?;
+        drop_page_cache(&live.files, false)?;
+        row.set("cache_dropped_bytes", (stop.bytes + live.bytes) as f64);
+    } else {
+        row.set("cache_dropped_bytes", 0.0);
     }
-
-    let (mut broker2, mut s2) = spawn(2)?;
-    let log2 = s2.stdout_log();
-    let request = realtime_ns();
-    let t0 = Instant::now();
-    s2.send(
-        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
-            job_id,
-            worker_id: 2,
-            attempt: Attempt(2),
-            epoch: PlacementEpoch(2),
-            manifest: committed.manifest,
-            spec_blob: BlobId::ZERO,
-            mode: SpawnMode::Resume,
-            lease_deadline_ms: LEASE_MS,
-        }),
-        1,
-    )?;
-    match s2.recv()? {
-        WardenControlMessage::Ready => {}
-        WardenControlMessage::Error { code, message } => {
-            return Err(format!(
-                "StartFromManifest failed ({code}): {message} (stderr: {})",
-                s2.stderr_summary()
-            ));
-        }
-        other => return Err(format!("StartFromManifest expected Ready, got {other:?}")),
-    }
-    row.set("restore_to_ready_ms", t0.elapsed().as_secs_f64() * 1000.0);
-    row.set(
-        "helper_resume_ms",
-        s2.wait_helper_resume_ms(Duration::from_secs(2))?,
-    );
-    let (first_op, verified) = wait_destination(&log2, last_source_seq)?;
-    row.set("restore_to_first_op_ms", ms_between(request, first_op));
-    row.set("restore_to_verified_ms", ms_between(request, verified));
-    let mut all = source_lines;
-    all.extend(log_snapshot(&log2));
-    if let Some(ms) = clock_offset_ms(&all) {
-        row.set("clock_offset_ms", ms);
-    }
-    let dest = s2.pid();
-    if let Some(b) = tree_peak_rss_bytes(dest) {
-        row.set("restore_peak_rss_bytes", b);
-    }
-    if let Some(b) = tree_sum(dest, "io", "read_bytes:") {
-        row.set("restore_disk_read_bytes", b);
-    }
-    if let Some(n) = tree_sum(dest, "io", "syscr:") {
-        row.set("restore_read_calls", n);
-    }
-    if let Some(b) = tree_sum(dest, "io", "rchar:") {
-        row.set("restore_read_call_bytes", b);
-    }
-    s2.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+    let from_stop = restore_warden(
+        ctx,
+        tmp.path(),
         2,
+        job_id,
+        stop_committed.manifest,
+        last_seq(&lines)?,
+        Some(row),
     )?;
-    s2.wait_exited()?;
-    drop(s2);
-    broker2.kill_and_wait();
+    let from_live = restore_warden(
+        ctx,
+        tmp.path(),
+        3,
+        job_id,
+        live_committed.manifest,
+        last_seq_before(&lines, live.request)?,
+        None,
+    )?;
+    set_restore_scores(row, &from_stop, &from_live);
+    lines.extend(from_stop.lines);
+    lines.extend(from_live.lines);
+    set_clock_offsets(row, &lines);
     Ok(())
 }
 
@@ -1289,6 +1445,40 @@ impl RunscCtx {
         )
     }
 
+    /// Restores `image` into a new container `id` and deletes it once its first full check
+    /// has passed.
+    fn restore(
+        &self,
+        id: &str,
+        bundle: &Path,
+        image: &Path,
+        floor_seq: u64,
+    ) -> Result<Restored, String> {
+        let mut cmd = self.cmd();
+        cmd.args(["restore", "--detach", "--bundle"])
+            .arg(bundle)
+            .arg(format!("--image-path={}", image.display()))
+            .arg(id);
+        let request = realtime_ns();
+        let t0 = Instant::now();
+        // The container guard is declared after the child that started it, so it drops first.
+        let (mut restoring, log) = spawn_logged(cmd)?;
+        let mut guard = self.container(id);
+        if !wait_exit(&mut restoring, STEP_TIMEOUT, "runsc restore")? {
+            return Err("runsc restore failed".to_owned());
+        }
+        let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (first_op, verified) = wait_destination(&log, floor_seq)?;
+        guard.cleanup();
+        Ok(Restored {
+            request,
+            ready_ms,
+            first_op,
+            verified,
+            lines: log_snapshot(&log),
+        })
+    }
+
     fn checkpoint(&self, id: &str, image: &Path, leave_running: bool) -> Result<Taken, String> {
         let mut cmd = self.cmd();
         cmd.arg("checkpoint")
@@ -1342,13 +1532,13 @@ fn run_runsc(
     let (stop_dir, _stop_guard) = ctx.image_dir(&format!("stop-{seq}"))?;
     let id = |role: &str| format!("rvisor-parity-{}-{seq}-{role}", std::process::id());
 
-    // The container guards are declared after the children they end, so they drop first.
+    // The container guard is declared after the child that started it, so it drops first.
     let source = id("src");
     let mut run = ctx.cmd();
     run.args(["run", "--bundle"]).arg(&bundle).arg(&source);
     let (mut child, log) = spawn_logged(run)?;
     let mut source_guard = ctx.container(&source);
-    wait_serving(&log)?;
+    row.set("device_bytes", wait_serving(&log)? as f64);
 
     let from_line = log_len(&log);
     let live = ctx.checkpoint(&source, &live_dir, true)?;
@@ -1359,37 +1549,26 @@ fn run_runsc(
     set_stop_scores(row, &stop);
     source_guard.cleanup();
     wait_exit(&mut child, Duration::from_secs(60), "runsc run")?;
-    let source_lines = log_snapshot(&log);
-    let last_source_seq = last_seq(&source_lines)?;
+    let mut lines = log_snapshot(&log);
 
     if drop_cache {
         drop_page_cache(&stop.files, ctx.use_sudo)?;
+        drop_page_cache(&live.files, ctx.use_sudo)?;
+        row.set("cache_dropped_bytes", (stop.bytes + live.bytes) as f64);
+    } else {
+        row.set("cache_dropped_bytes", 0.0);
     }
-
-    let dest = id("dst");
-    let mut restore = ctx.cmd();
-    restore
-        .args(["restore", "--detach", "--bundle"])
-        .arg(&bundle)
-        .arg(format!("--image-path={}", stop_dir.display()))
-        .arg(&dest);
-    let request = realtime_ns();
-    let t0 = Instant::now();
-    let (mut restoring, log2) = spawn_logged(restore)?;
-    let mut dest_guard = ctx.container(&dest);
-    if !wait_exit(&mut restoring, STEP_TIMEOUT, "runsc restore")? {
-        return Err("runsc restore failed".to_owned());
-    }
-    row.set("restore_to_ready_ms", t0.elapsed().as_secs_f64() * 1000.0);
-    let (first_op, verified) = wait_destination(&log2, last_source_seq)?;
-    row.set("restore_to_first_op_ms", ms_between(request, first_op));
-    row.set("restore_to_verified_ms", ms_between(request, verified));
-    let mut all = source_lines;
-    all.extend(log_snapshot(&log2));
-    if let Some(ms) = clock_offset_ms(&all) {
-        row.set("clock_offset_ms", ms);
-    }
-    dest_guard.cleanup();
+    let from_stop = ctx.restore(&id("dst"), &bundle, &stop_dir, last_seq(&lines)?)?;
+    let from_live = ctx.restore(
+        &id("dst-live"),
+        &bundle,
+        &live_dir,
+        last_seq_before(&lines, live.request)?,
+    )?;
+    set_restore_scores(row, &from_stop, &from_live);
+    lines.extend(from_stop.lines);
+    lines.extend(from_live.lines);
+    set_clock_offsets(row, &lines);
     Ok(())
 }
 
@@ -1698,7 +1877,22 @@ mod tests {
             report.cell("runsc", 1 << 30, "live_interruption_ms"),
             "unavailable: not installed"
         );
-        assert_eq!(report.cell("native", 1 << 30, "restore_to_ready_ms"), "");
+        assert_eq!(
+            report.cell("native", 1 << 30, "restore_to_ready_ms"),
+            UNEXPLAINED
+        );
+        assert_eq!(
+            report.unexplained_scores(),
+            [
+                ("native".to_owned(), 1 << 30, "restore_to_ready_ms"),
+                ("native".to_owned(), 1 << 30, "restore_to_verified_ms")
+            ]
+        );
+        assert_eq!(
+            report.cell("runsc", 2 << 30, "live_interruption_ms"),
+            "unavailable: not installed"
+        );
+        assert_eq!(report.cell("warden", 2 << 30, "live_interruption_ms"), "");
         assert_eq!(
             report.cell("warden", 1 << 30, "restore_to_ready_ms"),
             "failed (see raw rows)"
@@ -1710,7 +1904,7 @@ mod tests {
         assert!(table.contains("| **score** live_interruption_ms | 900.0 [900.0 .. 900.0] (n=1) | unavailable: not installed | 5000.0 [4000.0 .. 5000.0] (n=2) |"));
         assert!(table.contains("column runsc unavailable: not installed\n"));
         assert!(table.contains(
-            "| **score** restore_to_ready_ms |  | unavailable: not installed | failed (see raw rows) |"
+            "| **score** restore_to_ready_ms | MISSING: no value and no reason | unavailable: not installed | failed (see raw rows) |"
         ));
         assert!(!table.contains("driver_lock_ms"));
         assert!(table.contains("| stop_snapshot_bytes |  | unavailable: not installed | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=1) |"));
@@ -1727,6 +1921,21 @@ mod tests {
         report.rows.retain(|r| r.error.is_none());
         assert!(!report.passed(), "an unavailable column is not a pass");
         report.column_unavailable.clear();
+        assert!(
+            !report.passed(),
+            "a score with neither a value nor a reason is not a pass"
+        );
+        for row in &mut report.rows {
+            row.lacks(
+                &[
+                    "stop_to_durable_ms",
+                    "restore_to_ready_ms",
+                    "restore_to_verified_ms",
+                ],
+                "not run in this test",
+            );
+        }
+        assert!(report.unexplained_scores().is_empty());
         assert!(report.passed());
         report.rows.clear();
         assert!(!report.passed(), "no rows is not a pass");
@@ -1747,18 +1956,27 @@ mod tests {
     }
 
     #[test]
-    fn fsync_files_since_takes_only_files_written_after_the_request() {
+    fn fsync_new_files_takes_what_is_new_or_changed_since_the_listing() {
         let tmp = TempDirGuard::new("rvisor-gpu-parity-test").unwrap();
         fs::create_dir_all(tmp.path().join("a/b")).unwrap();
         fs::write(tmp.path().join("a/old"), [0u8; 10]).unwrap();
-        thread::sleep(Duration::from_millis(30));
-        let since = SystemTime::now();
-        thread::sleep(Duration::from_millis(30));
+        fs::write(tmp.path().join("a/grows"), [0u8; 3]).unwrap();
+        let before = list_files(tmp.path()).unwrap();
+        // No sleep: a file written right after the listing still counts.
         fs::write(tmp.path().join("a/b/new"), [0u8; 7]).unwrap();
         fs::write(tmp.path().join("top"), [0u8; 5]).unwrap();
-        let (mut files, bytes) = fsync_files_since(tmp.path(), since).unwrap();
-        files.sort();
-        assert_eq!(files, [tmp.path().join("a/b/new"), tmp.path().join("top")]);
-        assert_eq!(bytes, 12);
+        fs::write(tmp.path().join("a/grows"), [0u8; 4]).unwrap();
+        let (files, bytes) = fsync_new_files(tmp.path(), &before).unwrap();
+        assert_eq!(
+            files,
+            [
+                tmp.path().join("a/b/new"),
+                tmp.path().join("a/grows"),
+                tmp.path().join("top")
+            ]
+        );
+        assert_eq!(bytes, 16);
+        let (again, _) = fsync_new_files(tmp.path(), &list_files(tmp.path()).unwrap()).unwrap();
+        assert!(again.is_empty());
     }
 }
