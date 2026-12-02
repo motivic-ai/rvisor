@@ -10218,11 +10218,58 @@ What this shows:
 - **One object is no longer limited to one commit at a time.** At 16 clients the shared-object rows go from 199 to 231 operations a second (135 to 140 for the removals) to 1,366 to 2,106, and at 64 clients from 145 to 236 to 4,438 to 7,941; the wait for the gate goes from 65 to 436 ms to under 0.4 ms. The ranges of base and head do not come near each other on any of these rows.
 - **One object now commits what one object per client commits**: `counter_add` at 64 clients is 7,147 to 7,941 on one counter against 7,153 to 7,659 on 64 counters. The limit is the Raft group: a commit shared by 16 or 64 writers takes 6.4 to 8.7 ms against 4.6 to 5.2 alone.
 - **Removals at one client are faster as well** (`queue_get_one_call` 128 to 129, then 187 to 198; commit 7.4 to 7.5 ms, then 4.7 to 5.0): with nobody waiting for the gate this is the replay scan, which on the base walked the queue for each removal on every member.
-- **A row that is lower on the head: one counter per client at 64 clients**, 7,153 to 7,659 against 7,677 to 8,395, with commit 8.2 to 8.8 ms against 7.5 to 8.2. The ranges touch but do not overlap and the head is lower in each of the three rounds. Not explained. Writes to different objects never waited for a gate, so they gain nothing from the change and now pay for its bookkeeping: an entry in the object's apply queue, a boxed closure, and one table of outstanding proposals behind a single mutex for all objects, which is the first suspect. The other rows at 1 and 16 clients on separate objects overlap.
+- **One counter per client at 64 clients: lower on the head in these three rounds, not in ten.** Here it is 7,153 to 7,659 against 7,677 to 8,395, the head lower in each round. Writes to different objects never waited for a gate, so they gain nothing and pay for the bookkeeping (a slot in the object's apply queue, a pending proposal looked up by token). That row alone was then run ten more times in alternation with the same two binaries (below): base 7,411 to 8,236, head 7,268 to 8,264, the head ahead in 3 rounds of 10, means 7,931 and 7,813. The spread of either is several times the gap between them, so no difference is established.
 
 What it does not show: anything across machines (loopback hides the network round trip that a commit adds on a fleet), arm64, or a quiet host. The single-run numbers posted on #1941 for `08ac91a8` agree with these.
 
-Decided: nothing yet. This is the measurement for the pull request; the row that got slower has to be explained or removed before it is marked ready.
+Decided: writes to one object share a commit (the shared-object rows). Nothing is decided about one object per client: the three rounds suggested a cost of a few percent at 64 clients and ten rounds do not confirm one.
+
+### Raw output, ten more alternated rounds of `counter_add_own_object` at 64 clients
+
+Same two binaries, later the same day: `shared_object --bench --ops counter_add_own_object --clients 64`, base then head, ten times.
+
+```text
+=== ROUND 1: base | load average (1 min): 3.42 ===
+counter_add_own_object clients=64  ops/s=    7411 client mean_us=    8635 p50_us=   8332 p99_us=  13732 | gate_us=       0 commit_us=   8471 rest_us=    164 | commits=14872 gate_waits=14869 errors=0
+=== ROUND 1: head | load average (1 min): 3.71 ===
+counter_add_own_object clients=64  ops/s=    7586 client mean_us=    8436 p50_us=   8222 p99_us=  12717 | gate_us=       0 commit_us=   8245 rest_us=    191 | commits=15204 gate_waits=15143 errors=0
+=== ROUND 2: base | load average (1 min): 3.71 ===
+counter_add_own_object clients=64  ops/s=    7760 client mean_us=    8246 p50_us=   7991 p99_us=  12161 | gate_us=       0 commit_us=   8058 rest_us=    189 | commits=15555 gate_waits=15533 errors=0
+=== ROUND 2: head | load average (1 min): 5.17 ===
+counter_add_own_object clients=64  ops/s=    7414 client mean_us=    8631 p50_us=   8718 p99_us=  11652 | gate_us=       0 commit_us=   8402 rest_us=    230 | commits=14865 gate_waits=14851 errors=0
+=== ROUND 3: base | load average (1 min): 5.17 ===
+counter_add_own_object clients=64  ops/s=    7615 client mean_us=    8404 p50_us=   8277 p99_us=  12389 | gate_us=       0 commit_us=   8246 rest_us=    157 | commits=15253 gate_waits=15231 errors=0
+=== ROUND 3: head | load average (1 min): 5.24 ===
+counter_add_own_object clients=64  ops/s=    7836 client mean_us=    8167 p50_us=   8006 p99_us=  12660 | gate_us=       0 commit_us=   7978 rest_us=    189 | commits=15702 gate_waits=15668 errors=0
+=== ROUND 4: base | load average (1 min): 5.86 ===
+counter_add_own_object clients=64  ops/s=    8236 client mean_us=    7770 p50_us=   7499 p99_us=  11371 | gate_us=       0 commit_us=   7563 rest_us=    206 | commits=16520 gate_waits=16517 errors=0
+=== ROUND 4: head | load average (1 min): 5.86 ===
+counter_add_own_object clients=64  ops/s=    8141 client mean_us=    7860 p50_us=   7597 p99_us=  10907 | gate_us=       0 commit_us=   7689 rest_us=    171 | commits=16294 gate_waits=16292 errors=0
+=== ROUND 5: base | load average (1 min): 5.87 ===
+counter_add_own_object clients=64  ops/s=    8129 client mean_us=    7872 p50_us=   7772 p99_us=  10676 | gate_us=       0 commit_us=   7706 rest_us=    166 | commits=16267 gate_waits=16240 errors=0
+=== ROUND 5: head | load average (1 min): 5.87 ===
+counter_add_own_object clients=64  ops/s=    8065 client mean_us=    7934 p50_us=   7843 p99_us=  10804 | gate_us=       0 commit_us=   7751 rest_us=    184 | commits=16137 gate_waits=16137 errors=0
+=== ROUND 6: base | load average (1 min): 6.76 ===
+counter_add_own_object clients=64  ops/s=    8194 client mean_us=    7810 p50_us=   7732 p99_us=  10956 | gate_us=       0 commit_us=   7599 rest_us=    211 | commits=16399 gate_waits=16396 errors=0
+=== ROUND 6: head | load average (1 min): 6.76 ===
+counter_add_own_object clients=64  ops/s=    8264 client mean_us=    7744 p50_us=   7727 p99_us=  10629 | gate_us=       0 commit_us=   7542 rest_us=    202 | commits=16555 gate_waits=16539 errors=0
+=== ROUND 7: base | load average (1 min): 6.78 ===
+counter_add_own_object clients=64  ops/s=    8011 client mean_us=    7988 p50_us=   7888 p99_us=  10912 | gate_us=       0 commit_us=   7784 rest_us=    204 | commits=16060 gate_waits=16049 errors=0
+=== ROUND 7: head | load average (1 min): 6.80 ===
+counter_add_own_object clients=64  ops/s=    7902 client mean_us=    8098 p50_us=   7969 p99_us=  11415 | gate_us=       0 commit_us=   7930 rest_us=    168 | commits=15830 gate_waits=15818 errors=0
+=== ROUND 8: base | load average (1 min): 6.80 ===
+counter_add_own_object clients=64  ops/s=    8064 client mean_us=    7936 p50_us=   7696 p99_us=  11004 | gate_us=       0 commit_us=   7789 rest_us=    147 | commits=16193 gate_waits=16177 errors=0
+=== ROUND 8: head | load average (1 min): 6.73 ===
+counter_add_own_object clients=64  ops/s=    7899 client mean_us=    8102 p50_us=   8175 p99_us=  10794 | gate_us=       0 commit_us=   7926 rest_us=    175 | commits=15814 gate_waits=15806 errors=0
+=== ROUND 9: base | load average (1 min): 6.73 ===
+counter_add_own_object clients=64  ops/s=    8034 client mean_us=    7965 p50_us=   7754 p99_us=  11229 | gate_us=       0 commit_us=   7778 rest_us=    187 | commits=16087 gate_waits=16087 errors=0
+=== ROUND 9: head | load average (1 min): 6.76 ===
+counter_add_own_object clients=64  ops/s=    7756 client mean_us=    8251 p50_us=   8146 p99_us=  11258 | gate_us=       0 commit_us=   8101 rest_us=    150 | commits=15552 gate_waits=15547 errors=0
+=== ROUND 10: base | load average (1 min): 6.78 ===
+counter_add_own_object clients=64  ops/s=    7856 client mean_us=    8146 p50_us=   8022 p99_us=  11875 | gate_us=       0 commit_us=   7996 rest_us=    149 | commits=15737 gate_waits=15737 errors=0
+=== ROUND 10: head | load average (1 min): 6.78 ===
+counter_add_own_object clients=64  ops/s=    7268 client mean_us=    8805 p50_us=   9005 p99_us=  12928 | gate_us=       0 commit_us=   8612 rest_us=    193 | commits=14557 gate_waits=14552 errors=0
+```
 
 ### Raw output, three alternated rounds (`base` `3304ebd0`, `head` `4c0e1610`)
 

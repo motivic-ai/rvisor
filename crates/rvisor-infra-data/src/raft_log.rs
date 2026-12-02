@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_log::raft::{
-    NodeId, PendingProposal, RaftError, RaftNode, ReplicatedLog, StateMachine,
+    MAX_PROPOSAL_BYTES, NodeId, PendingProposal, RaftError, RaftNode, ReplicatedLog, StateMachine,
 };
 use rvisor_protocol::LeaderTerm;
 
@@ -224,12 +224,27 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         }
     }
 
+    /// Refuse an entry the log would refuse for its size. Here the refusal is definite; the
+    /// log's own `RaftError::Wire` is not, because a node also stops with it after entries were
+    /// appended, and so it stays an unknown outcome in [`Self::map_propose_error`].
+    fn check_entry_len(len: usize) -> Result<(), DataError> {
+        if len > MAX_PROPOSAL_BYTES {
+            return Err(DataError::InvalidArgument(format!(
+                "a log entry of {len} bytes exceeds the limit of {MAX_PROPOSAL_BYTES}"
+            )));
+        }
+        Ok(())
+    }
+
     fn submit_pending(
         &self,
         payloads: Vec<Vec<u8>>,
         expected_term: Option<LeaderTerm>,
     ) -> Result<u64, DataError> {
         self.check_leader()?;
+        payloads
+            .iter()
+            .try_for_each(|p| Self::check_entry_len(p.len()))?;
         // A caller with no term of its own is pinned to the term at this moment, which still
         // refuses it if leadership changes before the actor takes the submission.
         let term = expected_term.unwrap_or_else(|| self.log.leader_term());
@@ -349,8 +364,9 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
     /// Clean pre-append rejections (`NotLeader`, `StaleLeaderTerm`, `InvalidConfig`,
     /// `ConfChangeInProgress`) are guaranteed not to be in the Raft log and delegate to
     /// [`Self::map_raft_error`] (so followers redirect clients with [`DataError::NotLeader`]).
-    /// `OutcomeUnknown`, `Timeout`, `NodeStopped`, `Io`, and any other uncertain error stay an
-    /// ambiguous [`DataError::Timeout`] so callers never falsely assume a write did not commit.
+    /// `OutcomeUnknown`, `Timeout`, `NodeStopped`, `Io`, `Wire` and any other uncertain error
+    /// stay an ambiguous [`DataError::Timeout`] so callers never falsely assume a write did not
+    /// commit. An entry over the size limit never gets here ([`Self::check_entry_len`]).
     pub(crate) fn map_propose_error(&self, err: RaftError) -> DataError {
         match err {
             RaftError::NotLeader { .. }
@@ -476,6 +492,7 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
 impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
         self.check_leader()?;
+        Self::check_entry_len(payload.len())?;
         let receipt = self
             .log
             .propose(payload.to_vec())
@@ -556,6 +573,9 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             return Ok(Vec::new());
         }
         self.check_leader()?;
+        payloads
+            .iter()
+            .try_for_each(|p| Self::check_entry_len(p.len()))?;
         let receipts = self
             .log
             .propose_batch(payloads.to_vec())
@@ -650,6 +670,45 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
 mod tests {
     use super::*;
     use rvisor_infra_log::raft::{ClusterConfig, RaftConfig, WalDurability};
+
+    #[test]
+    fn an_entry_over_the_log_limit_is_refused_before_it_is_proposed() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = ClusterConfig::voters_only(vec![(1, addr)]);
+        let raft_cfg = RaftConfig::new(1, cfg, WalDurability::InMemory, None);
+        let node = Arc::new(
+            RaftNode::spawn(raft_cfg, DataRaftStateMachine::default(), None).expect("spawn node"),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !node.is_leader() {
+            assert!(std::time::Instant::now() < deadline, "lone voter never led");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let log = RaftDataLog::from_node(Arc::clone(&node));
+        let last = node.last_index();
+
+        let big = vec![0u8; MAX_PROPOSAL_BYTES + 1];
+        for err in [
+            log.append(&big).unwrap_err(),
+            log.append_batch(&[b"ok".to_vec(), big.clone()])
+                .unwrap_err(),
+            log.append_enqueue(&big).unwrap_err(),
+            log.append_enqueue_prefixed(b"p", &big[1..]).unwrap_err(),
+            log.append_batch_enqueue(std::slice::from_ref(&big))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, DataError::InvalidArgument(_)),
+                "an oversized entry must be a definite refusal, got {err:?}"
+            );
+        }
+        assert_eq!(node.last_index(), last, "nothing may have been appended");
+        assert!(log.pending_proposals.lock().unwrap().is_empty());
+
+        let at_limit = vec![0u8; MAX_PROPOSAL_BYTES];
+        log.append(&at_limit).expect("an entry at the limit");
+        node.shutdown();
+    }
 
     #[test]
     fn raft_error_mapping_uses_peer_addr_table_and_fallback() {

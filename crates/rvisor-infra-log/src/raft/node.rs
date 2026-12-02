@@ -113,7 +113,8 @@ impl PendingProposal {
         }
     }
 
-    /// Wait up to the node's configured `default_timeout` for the batch to commit.
+    /// Wait up to the node's configured `default_timeout` for the batch to commit. The time is
+    /// counted from this call, not from the submission.
     pub fn wait(self) -> Result<Vec<CommitReceipt>, RaftError> {
         match self.inner {
             PendingProposalInner::Queued {
@@ -153,10 +154,15 @@ pub trait ReplicatedLog: Send + Sync {
     fn propose_batch(&self, payloads: Vec<Vec<u8>>) -> Result<Vec<CommitReceipt>, RaftError>;
     /// Queue a batch without waiting for its commit. Two calls made one after the other are
     /// appended in that order when both are accepted. `expected_term` is the term the caller
-    /// read when it started its sequence of submissions: once leadership has been lost, every
-    /// later submission of the sequence is refused, so no write commits over a refused one.
+    /// read when it started its sequence of submissions. A submission refused for its term
+    /// (`StaleLeaderTerm`) means every later submission pinned to that term is refused as well.
+    /// A submission refused as `NotLeader` while a leadership transfer is in progress, or for
+    /// its size (`Wire`), says nothing about later ones: when the transfer is abandoned the node
+    /// leads on in the same term and accepts them. A caller whose writes build on one another
+    /// has to cope with a refused write followed by an accepted one.
     ///
-    /// The default is for logs that have no queue: it proposes and waits.
+    /// The default is for a log with no queue of its own: it compares the term, then proposes
+    /// and waits, and nothing fences between the two. It is not a way to wrap a real node.
     fn submit_batch(
         &self,
         payloads: Vec<Vec<u8>>,
@@ -2166,11 +2172,7 @@ mod tests {
         assert_eq!(node.snapshot_index(), index);
     }
 
-    fn drain_queued_proposes<S: StateMachine>(
-        actor: &mut RaftActor<S>,
-        now_ms: u64,
-        effects: &mut Vec<RaftEffect>,
-    ) {
+    fn take_queued_proposes<S: StateMachine>(actor: &mut RaftActor<S>) -> Vec<QueuedPropose> {
         let mut proposes = Vec::new();
         while let Ok(ev) = actor.event_rx.try_recv() {
             if let ActorEvent::Cmd(NodeCmd::ProposeBatch {
@@ -2186,6 +2188,15 @@ mod tests {
                 });
             }
         }
+        proposes
+    }
+
+    fn drain_queued_proposes<S: StateMachine>(
+        actor: &mut RaftActor<S>,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) {
+        let proposes = take_queued_proposes(actor);
         actor.handle_coalesced_proposals(proposes, now_ms, effects);
         actor.drain_effects(now_ms, effects);
     }
@@ -2227,6 +2238,64 @@ mod tests {
             ]
         );
         node.shutdown();
+    }
+
+    /// One drain that holds more than `MAX_APPEND_ENTRIES_BYTES` of proposals is appended in
+    /// several chunks. The chunks keep the order of submission and every submission gets the
+    /// receipt of its own entry.
+    #[test]
+    fn submit_batch_keeps_order_across_the_chunks_of_one_drain() {
+        let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let cluster = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+        let config = RaftConfig::new(1, cluster, WalDurability::InMemory, None);
+        let step_ms = config.election_timeout_max_ms;
+        let (node, mut actor) = RaftNode::build(config, NoopStateMachine, Some(bound)).unwrap();
+
+        let mut effects = Vec::new();
+        let mut now_ms = 0;
+        while actor.core.applied_index() == 0 {
+            now_ms += step_ms;
+            assert!(now_ms <= 20 * step_ms, "lone voter never applied an entry");
+            actor.core.tick(now_ms, &mut effects);
+            actor.drain_effects(now_ms, &mut effects);
+        }
+
+        // Three of these fit in one chunk and a fourth does not: seven make three chunks.
+        let len = MAX_APPEND_ENTRIES_BYTES / 3 - 64;
+        let term = actor.core.current_term();
+        let pending: Vec<PendingProposal> = (0..7u8)
+            .map(|i| node.submit_batch(vec![vec![i; len]], term).unwrap())
+            .collect();
+        let proposes = take_queued_proposes(&mut actor);
+        assert_eq!(proposes.len(), 7);
+        actor.handle_coalesced_proposals(proposes, now_ms, &mut effects);
+        let appends = effects
+            .iter()
+            .filter(|e| matches!(e, RaftEffect::Persist(_)))
+            .count();
+        assert_eq!(appends, 3, "seven proposals of {len} bytes in one drain");
+        actor.drain_effects(now_ms, &mut effects);
+
+        let indices: Vec<u64> = pending
+            .into_iter()
+            .map(|p| {
+                let receipts = p.wait_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(receipts.len(), 1);
+                receipts[0].index
+            })
+            .collect();
+        assert!(
+            indices.windows(2).all(|w| w[0] + 1 == w[1]),
+            "receipts out of submission order: {indices:?}"
+        );
+        for (i, &index) in indices.iter().enumerate() {
+            let entry = actor.core.entry_at(index).expect("entry in the log");
+            assert_eq!(entry.payload.len(), len);
+            assert_eq!(
+                entry.payload[0], i as u8,
+                "entry {index} holds another payload"
+            );
+        }
     }
 
     #[test]
@@ -2322,6 +2391,20 @@ mod tests {
             during_transfer.wait(),
             Err(RaftError::NotLeader { .. })
         ));
+
+        // 6b. The transfer is abandoned: the node leads on in the same term and appends the
+        //     next submission pinned to it, although the one before was refused.
+        actor.core.abort_transfer_leadership();
+        let log_end_before = actor.core.last_log_index();
+        let after_abort = node
+            .submit_batch(vec![b"after-abort".to_vec()], elect_term)
+            .unwrap();
+        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+        assert!(matches!(
+            after_abort.wait_timeout(Duration::from_millis(5)),
+            Err(RaftError::Timeout)
+        ));
+        assert_eq!(actor.core.last_log_index(), log_end_before + 1);
 
         // 7. Losing leadership after append resolves previously-appended waiters with OutcomeUnknown.
         now_ms += 10;

@@ -443,6 +443,7 @@ enum PipelinedWalPayload<'a> {
     Batch(&'a [Vec<u8>]),
 }
 
+#[must_use = "a pending write holds a slot in its object's apply queue and a handle in the log until `finish_pipelined_commit` takes it"]
 enum PipelinedEnqueue<R> {
     Immediate(R),
     Pending {
