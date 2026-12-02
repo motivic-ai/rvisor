@@ -1547,3 +1547,163 @@ ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 35.16s
 ```
+
+## Vivid Job Disk: Disk Tree, Materialise, Private Copy and Capture (`job_disk`)
+
+What a Vivid job's root disk costs with the first mechanism (#1918): the image's disk is an `ExtentTree` in the blob store, it is materialised once per worker as a sparse file, each job gets a private copy of that file, and a capture stores the pages the job wrote. Two disks: 128 MiB with 32 MiB of data, and 2 GiB with 300 MiB of data.
+
+The `File` and `JobDisk` rows compare `JobDisk`'s read and write calls with the same calls on a plain file: two files made the same way from the same base, both warmed the same way, the same offsets, timed over 8 rounds in alternating order; each row is the median over the rounds with its range. An earlier version of this record compared two files in different states in a fixed order and drew conclusions from it; the review of the pull request showed those rows measured nothing, and they were replaced with this harness.
+
+### Command
+
+```sh
+cargo bench -p rvisor-worker-pager --bench job_disk
+```
+
+### Environment
+
+- **Commit:** `4dcbd41dedae60c2e81106adc105dff9e96be969` (`storage/vivid-job-disk`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **File system of the temporary directory:** ext4 (no reflinks)
+- **Host load:** printed at the start and end of each invocation in the raw output. It rose during the third invocation (load average 15.6 at its start, 20.7 at its end), and that invocation's large-disk rows are its slowest.
+- Three invocations back to back. Store and source are a `LocalDirStore` on the same file system, so every figure is page cache to page cache: no network, no pager daemon, and no durable sync except where the code under test calls one.
+
+### Summary (3 Invocations, median `[min..max]`)
+
+| Disk | Operation | ms |
+|---|---|---|
+| 2 GiB / 300 MiB | `write_disk_tree` | 253.49 `[249.23..344.07]` |
+| 2 GiB / 300 MiB | `materialize` | 141.64 `[140.04..246.38]` |
+| 2 GiB / 300 MiB | `JobDisk::create` (copy of the data runs, `reflinked=false`) | 111.46 `[96.93..138.10]` |
+| 2 GiB / 300 MiB | `capture`, 1 MiB written | 1.12 `[1.12..1.21]` |
+| 2 GiB / 300 MiB | `capture`, 64 MiB written | 48.66 `[48.12..52.48]` |
+| 2 GiB / 300 MiB | `capture`, 1024 MiB written | 787.98 `[785.36..895.89]` |
+| 128 MiB / 32 MiB | `write_disk_tree` | 28.12 `[28.07..28.14]` |
+| 128 MiB / 32 MiB | `materialize` | 18.16 `[16.76..19.38]` |
+| 128 MiB / 32 MiB | `JobDisk::create` | 10.55 `[10.50..11.16]` |
+| 128 MiB / 32 MiB | `capture`, 1 MiB written | 1.42 `[1.40..1.70]` |
+| 128 MiB / 32 MiB | `capture`, 64 MiB written | 52.03 `[51.69..55.00]` |
+
+`JobDisk` against `File`, ratio of the medians as each invocation prints it:
+
+| Disk | Operation | Invocation 1 | Invocation 2 | Invocation 3 |
+|---|---|---|---|---|
+| 2 GiB / 300 MiB | 4 KiB random write | -1.15% | +4.30% | +2.17% |
+| 128 MiB / 32 MiB | 4 KiB random write | -0.73% | +0.58% | +0.03% |
+| 2 GiB / 300 MiB | 64 KiB sequential read | +16.65% | +12.10% | +6.45% |
+| 128 MiB / 32 MiB | 64 KiB sequential read | +5.77% | +12.23% | +13.89% |
+
+### Reading
+
+- **The private copy is acceptable for the first slice and is the cost to beat.** On a file system without reflinks a job's disk cost 97 to 138 ms for 300 MiB of image data across the three invocations (the slowest under the highest load), and the copy allocates what the data needs (`copy_alloc=300.0MiB` of a 2 GiB disk). It is linear in the image's data by construction; larger images were not measured. This is the baseline the write layer over a lazily fetched base will be compared against, in the same run, before it replaces the copy. Nothing about the write layer is decided by this record.
+- **The reflink path was not measured.** The host's file system is ext4, so every `JobDisk::create` here is the copy (`reflinked=false`).
+- **A capture costs what the job wrote, not what the disk holds:** about 1.1 ms for 1 MiB written on a 2 GiB disk, about 50 ms for 64 MiB on either disk, 0.8 to 0.9 s for 1 GiB.
+- **Random writes through `JobDisk` are not measurably slower than through a plain file here.** The ratio is between -1.2% and +4.3%, and each side's range over its 8 rounds (for example 16.2 to 21.0 ms) is several times wider than the gap. No cost can be assigned to the written-page bitmap from this.
+- **Sequential reads through `JobDisk` came out 6% to 17% slower than through the plain file in all six comparisons, and this record does not explain it.** `JobDisk::read_at` is a bounds check and the same `pread` the baseline makes, which cannot account for 0.1 to 0.7 ms over a 32 or 64 MiB pass; each side's range over its rounds (for example 3.7 to 6.4 ms) is again wider than the gap. Nothing is decided from it. It is worth one look at what differs between the two files before a number for read overhead is quoted anywhere.
+- `write_disk_tree`, `materialize` and `JobDisk::create` on the larger disk were 38%, 76% and 42% slower in the third invocation than in the fastest; read the minimum and median, not the maximum.
+
+### Raw Output (All 3 Invocations)
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 12.94 10.47 9.19 3/8218 4184021
+temp dir: /tmp
+File vs JobDisk comparison (8 interleaved rounds, alternating order A B B A ...):
+  seq_read: two separate copies made via JobDisk::create from the same base, each warmed with 1 full 64KiB sequential read pass over the measured span, then timed over the same offset sequence.
+  rand_w4k: two separate copies made via JobDisk::create from the same base, each warmed with 1 full pass of the same PRNG 4KiB offset sequence (pre-allocating written extents and warming page cache/bitmap), then timed over that same offset sequence.
+  Comparison rows report median elapsed_ms, median MiB/s, [min..max]ms over rounds, and JobDisk/File median ratio.
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      28.12 |     1137.8 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      18.16 |     1762.6 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      10.50 |     3047.8 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       1.64 |    19560.3 | median [1.56..2.84]ms (8 rounds, 64KiB pread)
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.73 |    18493.7 | median [1.54..3.12]ms JobDisk/File=1.058x (+5.77%)
+128MiB/32MiB  | rand_w4k File (8192)         |       5.76 |     5559.9 | 1423322 ops/s median [5.62..7.73]ms (8 rounds)
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |       5.71 |     5600.6 | 1433759 ops/s median [5.64..8.10]ms JobDisk/File=0.993x (-0.73%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.42 |      705.4 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      52.03 |     1230.1 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     249.23 |     1203.7 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     141.64 |     2118.0 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |      96.93 |     3095.1 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       4.13 |    15487.5 | median [3.72..6.40]ms (8 rounds, 64KiB pread)
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.82 |    13276.6 | median [4.00..6.48]ms JobDisk/File=1.167x (+16.65%)
+2GiB/300MiB   | rand_w4k File (16384)        |      17.26 |     3708.5 | 949379 ops/s median [16.16..20.96]ms (8 rounds)
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      17.06 |     3751.6 | 960405 ops/s median [15.94..28.06]ms JobDisk/File=0.989x (-1.15%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.21 |      828.3 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      52.48 |     1219.6 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     785.36 |     1303.9 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 15.58 11.06 9.39 4/8232 4188763
+```
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 15.58 11.06 9.39 8/8240 4188835
+temp dir: /tmp
+File vs JobDisk comparison (8 interleaved rounds, alternating order A B B A ...):
+  seq_read: two separate copies made via JobDisk::create from the same base, each warmed with 1 full 64KiB sequential read pass over the measured span, then timed over the same offset sequence.
+  rand_w4k: two separate copies made via JobDisk::create from the same base, each warmed with 1 full pass of the same PRNG 4KiB offset sequence (pre-allocating written extents and warming page cache/bitmap), then timed over that same offset sequence.
+  Comparison rows report median elapsed_ms, median MiB/s, [min..max]ms over rounds, and JobDisk/File median ratio.
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      28.14 |     1137.2 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      16.76 |     1909.8 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      10.55 |     3034.2 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       1.50 |    21264.0 | median [1.45..2.81]ms (8 rounds, 64KiB pread)
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.69 |    18946.4 | median [1.44..3.11]ms JobDisk/File=1.122x (+12.23%)
+128MiB/32MiB  | rand_w4k File (8192)         |       5.56 |     5752.3 | 1472578 ops/s median [5.51..7.86]ms (8 rounds)
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |       5.60 |     5719.2 | 1464108 ops/s median [5.51..8.38]ms JobDisk/File=1.006x (+0.58%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.40 |      712.1 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      51.69 |     1238.3 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     253.49 |     1183.5 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     140.04 |     2142.3 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |     111.46 |     2691.6 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       4.21 |    15192.7 | median [3.88..6.29]ms (8 rounds, 64KiB pread)
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.72 |    13553.2 | median [4.03..6.43]ms JobDisk/File=1.121x (+12.10%)
+2GiB/300MiB   | rand_w4k File (16384)        |      19.30 |     3315.7 | 848827 ops/s median [16.93..23.24]ms (8 rounds)
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      20.13 |     3179.1 | 813851 ops/s median [16.92..25.69]ms JobDisk/File=1.043x (+4.30%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.12 |      889.1 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      48.12 |     1330.1 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     787.98 |     1299.5 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 15.58 11.06 9.39 25/8227 4192984
+```
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 15.58 11.06 9.39 3/8220 4193041
+temp dir: /tmp
+File vs JobDisk comparison (8 interleaved rounds, alternating order A B B A ...):
+  seq_read: two separate copies made via JobDisk::create from the same base, each warmed with 1 full 64KiB sequential read pass over the measured span, then timed over the same offset sequence.
+  rand_w4k: two separate copies made via JobDisk::create from the same base, each warmed with 1 full pass of the same PRNG 4KiB offset sequence (pre-allocating written extents and warming page cache/bitmap), then timed over that same offset sequence.
+  Comparison rows report median elapsed_ms, median MiB/s, [min..max]ms over rounds, and JobDisk/File median ratio.
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      28.07 |     1140.1 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      19.38 |     1651.6 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      11.16 |     2868.7 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       1.62 |    19783.9 | median [1.56..2.85]ms (8 rounds, 64KiB pread)
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.84 |    17370.7 | median [1.64..3.10]ms JobDisk/File=1.139x (+13.89%)
+128MiB/32MiB  | rand_w4k File (8192)         |       9.10 |     3515.9 | 900071 ops/s median [7.90..10.48]ms (8 rounds)
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |       9.10 |     3514.8 | 899793 ops/s median [7.34..10.47]ms JobDisk/File=1.000x (+0.03%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.70 |      586.9 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      55.00 |     1163.7 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     344.07 |      871.9 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     246.38 |     1217.6 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |     138.10 |     2172.4 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       4.65 |    13774.5 | median [4.01..6.74]ms (8 rounds, 64KiB pread)
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.95 |    12939.8 | median [4.05..6.83]ms JobDisk/File=1.065x (+6.45%)
+2GiB/300MiB   | rand_w4k File (16384)        |      16.19 |     3951.9 | 1011696 ops/s median [14.39..24.31]ms (8 rounds)
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      16.55 |     3868.1 | 990234 ops/s median [15.03..26.36]ms JobDisk/File=1.022x (+2.17%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.12 |      896.4 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      48.66 |     1315.3 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     895.89 |     1143.0 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 20.74 12.20 9.77 206/8786 9721
+```

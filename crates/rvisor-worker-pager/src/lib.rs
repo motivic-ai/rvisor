@@ -9,6 +9,7 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod external;
+pub mod job_disk;
 pub mod mtls;
 pub mod peer;
 pub mod presence;
@@ -34,6 +35,10 @@ pub use error::{ErrorCode, PagerError};
 pub use external::{
     ExternalCache, ExternalCacheStats, ExternalFetcher, ExternalRangeStoreFetcher,
     ResolvedExternalRange, SandboxRegistration, external_object_hash,
+};
+pub use job_disk::{
+    BaseDiskCache, DEFAULT_DISK_WINDOW_BYTES, DiskTreeWriteOptions, DiskTreeWriteStats, JobDisk,
+    MaterializeStats, materialize, write_disk_tree,
 };
 #[cfg(unix)]
 pub use mtls::SvidSighupReloader;

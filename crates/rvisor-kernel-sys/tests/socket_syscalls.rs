@@ -45,7 +45,7 @@ use rvisor_kernel_net::abi::{
     SOCK_STREAM, SOL_SOCKET, SandboxEpoch, net_errno,
 };
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, SandboxId, SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::iface::{ETH0_IFINDEX, IFF_UP, LO_IFINDEX};
 use rvisor_kernel_net::sockabi::{
@@ -402,7 +402,7 @@ struct SocketTestEnv {
 impl SocketTestEnv {
     fn new(arch: ArchKind, seq: u64) -> Self {
         let id = SandboxNetworkIdentity::new(
-            SandboxId::new(1, seq),
+            JobId::new(1, seq),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             Ipv4Addr::new(10, 0, 0, 1),
@@ -1799,7 +1799,7 @@ fn blocking_recv_wakeup_signal_interrupt_and_external_connect_completion() {
 
         // External peer NetStack at 10.0.0.2 with a TCP listener on port 9091.
         let peer_id = SandboxNetworkIdentity::new(
-            SandboxId::new(1, 232),
+            JobId::new(1, 232),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             Ipv4Addr::new(10, 0, 0, 2),
@@ -2127,7 +2127,7 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
 
     // External peer NetStack at 10.0.0.2 listening on TCP port 9095.
     let peer_id = SandboxNetworkIdentity::new(
-        SandboxId::new(1, 243),
+        JobId::new(1, 243),
         DEFAULT_PRIVATE_PREFIX,
         DEFAULT_CONTROL_PREFIX,
         Ipv4Addr::new(10, 0, 0, 2),

@@ -25,7 +25,7 @@ use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
     SOL_SOCKET, WaitToken, net_errno,
 };
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6};
 use rvisor_kernel_net::netlink::wire::NETLINK_ROUTE;
 use rvisor_kernel_net::netlink::{NetlinkAddr, NetlinkPortTable, NetlinkSocket};
@@ -179,7 +179,7 @@ impl TestSandbox {
         vfs.mount_root(&thread, root_mem.filesystem(), MountFlags::EMPTY)
             .unwrap();
         let fds = FdTable::with_default_limit();
-        let net = NetSubsystem::new_default(SandboxId::new(7, SEQ.fetch_add(1, Ordering::Relaxed)));
+        let net = NetSubsystem::new_default(JobId::new(7, SEQ.fetch_add(1, Ordering::Relaxed)));
         net.register_with_vfs(&vfs);
         Self {
             _domain: domain,
@@ -194,7 +194,7 @@ impl TestSandbox {
 
 fn new_test_stack() -> NetStack {
     static SEQ: AtomicU64 = AtomicU64::new(100);
-    NetStack::new_default(SandboxId::new(7, SEQ.fetch_add(1, Ordering::Relaxed)))
+    NetStack::new_default(JobId::new(7, SEQ.fetch_add(1, Ordering::Relaxed)))
 }
 
 #[test]

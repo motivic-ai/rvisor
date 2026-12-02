@@ -52,7 +52,7 @@ use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_net::abi::{AF_INET, IPPROTO_TCP, SandboxEpoch};
 use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId,
-    SandboxId, SandboxNetworkIdentity,
+    SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::nat::EgressPortBlock;
 use rvisor_kernel_net::stack::NetStack;
@@ -1746,7 +1746,7 @@ fn run_4layer_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_label
 
     // 7. Build external Internet peer NetStack (198.51.100.10:9090) TCP echo server.
     let peer_ident = SandboxNetworkIdentity::new(
-        SandboxId::new(99, next_job_seq()),
+        NetJobId::new(99, next_job_seq()),
         DEFAULT_PRIVATE_PREFIX,
         DEFAULT_CONTROL_PREFIX,
         peer_ip,
@@ -2004,7 +2004,7 @@ fn run_loopback_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_lab
     }
 
     let guest_stack = Arc::new(NetStack::new(
-        SandboxNetworkIdentity::new_default(SandboxId::new(2, next_job_seq())),
+        SandboxNetworkIdentity::new_default(NetJobId::new(2, next_job_seq())),
         4,
         TcpConfig::default(),
     ));
