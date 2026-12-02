@@ -3058,6 +3058,19 @@ mod linux_gpu_checkpoint_helper_tests {
                 .any(|l| l.contains("GPU checkpoint resume took")),
             "failed restore must not emit GPU checkpoint resume timing line, got: {stderr_lines:?}"
         );
+        for prefix in [
+            "rvisor-warden: GPU checkpoint resume failed after ",
+            "rvisor-warden: GPU checkpoint resume read: ",
+        ] {
+            assert_eq!(
+                stderr_lines
+                    .iter()
+                    .filter(|l| l.starts_with(prefix))
+                    .count(),
+                1,
+                "a failed restore reports how long the helper ran and what it read, got: {stderr_lines:?}"
+            );
+        }
     }
 
     #[test]

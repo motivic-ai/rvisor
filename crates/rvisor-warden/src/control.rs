@@ -606,16 +606,15 @@ fn start_sandbox_from_manifest(
     if let Some(ref remapping) = gpu_remapping {
         let before = sandbox.backing_stats();
         let resume_start = Instant::now();
-        if let Err(msg) =
-            crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping))
-        {
-            fence_gpu_proxy(&sandbox.installed_gpus_weak());
-            let _ = sandbox.send_sigkill();
-            drop(sandbox);
-            return Err(WardenError::Gpu(msg));
-        }
+        let resumed =
+            crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping));
         eprintln!(
-            "rvisor-warden: GPU checkpoint resume took {} ms",
+            "rvisor-warden: GPU checkpoint resume {} {} ms",
+            if resumed.is_ok() {
+                "took"
+            } else {
+                "failed after"
+            },
             resume_start.elapsed().as_millis()
         );
         let after = sandbox.backing_stats();
@@ -629,6 +628,12 @@ fn start_sandbox_from_manifest(
             after.zero_faults - before.zero_faults,
             after.warm_cache_hits - before.warm_cache_hits,
         );
+        if let Err(msg) = resumed {
+            fence_gpu_proxy(&sandbox.installed_gpus_weak());
+            let _ = sandbox.send_sigkill();
+            drop(sandbox);
+            return Err(WardenError::Gpu(msg));
+        }
     }
     Ok(sandbox)
 }
