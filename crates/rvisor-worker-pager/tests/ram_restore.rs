@@ -1113,6 +1113,15 @@ fn ram_restore_dedup_runs_and_multi_run_zero_gap_over_real_daemon() {
         RamRestorePlan::build(&dedup_tree, dedup_len as u64, &mut client_warm).unwrap();
     assert_eq!(backing.total_fetch_calls(), 0);
     assert_eq!(plan_warm.resident_pieces(), 2);
+    let files: Vec<&Arc<File>> = plan_warm
+        .pieces()
+        .iter()
+        .filter_map(|piece| match piece {
+            RamPiece::Resident { file, .. } => Some(file),
+            _ => None,
+        })
+        .collect();
+    assert!(Arc::ptr_eq(files[0], files[1]));
     let region_warm = Arc::new(TestRamRegion::new(dedup_len, EXTENT_PAGE_SIZE));
     plan_warm.apply_resident(&region_warm).unwrap();
     assert_eq!(region_warm.image(), expected_dedup);

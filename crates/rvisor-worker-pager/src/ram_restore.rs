@@ -17,7 +17,7 @@
 //!    concurrent faults to the same unit, and tracking [`RamRestoreCounters`] and bounded
 //!    first-touch order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io;
 use std::ops::Bound;
@@ -262,7 +262,7 @@ impl<S: BlobRangeSource + ?Sized> BlobRangeSource for &mut S {
 pub enum RamPiece {
     /// Zero-filled range; the reservation's anonymous zero pages stand.
     Zero { image_offset: u64, len: u64 },
-    /// Range already resident in a host cache file.
+    /// Range already resident in a host cache file. Pieces of one cache file share `file`.
     Resident {
         image_offset: u64,
         file: Arc<File>,
@@ -460,13 +460,8 @@ impl RamRestorePlan {
                                 let img_off = run.guest_offset + (hit_start - run_blob_start);
                                 let file_key =
                                     file_identity(&resolved.file).map(|id| (blob_id, id));
-                                builder.push_resident(
-                                    img_off,
-                                    Arc::new(resolved.file),
-                                    hit_start,
-                                    res_len,
-                                    file_key,
-                                );
+                                let file = builder.shared_file(resolved.file, file_key);
+                                builder.push_resident(img_off, file, hit_start, res_len, file_key);
                                 cur_blob = hit_end;
                             }
                         }
@@ -1409,9 +1404,18 @@ fn file_identity(file: &File) -> Option<(u64, u64)> {
 struct PlanBuilder {
     pieces: Vec<RamPiece>,
     last_resident_key: Option<(BlobId, (u64, u64))>,
+    files: HashMap<(BlobId, (u64, u64)), Arc<File>>,
 }
 
 impl PlanBuilder {
+    /// One descriptor per cache file: a later answer for the same file is closed here.
+    fn shared_file(&mut self, file: File, key: Option<(BlobId, (u64, u64))>) -> Arc<File> {
+        match key {
+            Some(key) => Arc::clone(self.files.entry(key).or_insert_with(|| Arc::new(file))),
+            None => Arc::new(file),
+        }
+    }
+
     fn push_zero(&mut self, image_offset: u64, len: u64) {
         if len == 0 {
             return;
