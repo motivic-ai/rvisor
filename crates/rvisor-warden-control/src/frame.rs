@@ -39,8 +39,9 @@ pub fn read_frame<R: Read>(
 ///
 /// Idle connections waiting for the first byte of the next frame tolerate
 /// `WouldBlock`/`TimedOut` indefinitely (polling `is_shutdown` between timeouts).
-/// Once the first byte of a frame arrives, the remaining header and payload bytes
-/// must complete within `frame_read_timeout`.
+/// Once the first byte of a frame arrives, no read for the rest of it starts after
+/// `frame_read_timeout`, however the earlier reads ended: the frame is given up at most
+/// one receive timeout of `reader` past the limit.
 pub(crate) fn read_frame_cancellable<R: Read, F: Fn() -> bool>(
     reader: &mut R,
     max_payload_len: usize,
@@ -64,8 +65,16 @@ fn read_frame_internal<R: Read, F: Fn() -> bool>(
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     let mut read_so_far = 0usize;
     let mut frame_started_at: Option<Instant> = None;
+    let late = |started: Option<Instant>| {
+        frame_read_timeout.is_some_and(|limit| started.is_some_and(|s| s.elapsed() >= limit))
+    };
 
     while read_so_far < FrameHeader::WIRE_LEN {
+        if late(frame_started_at) {
+            return Err(FrameError::ReadTimeout {
+                correlation_id: None,
+            });
+        }
         match reader.read(&mut hdr_buf[read_so_far..]) {
             Ok(0) => {
                 if read_so_far == 0 {
@@ -93,19 +102,9 @@ fn read_frame_internal<R: Read, F: Fn() -> bool>(
                 if is_shutdown() {
                     return Ok(None);
                 }
-                if let (Some(limit), Some(started)) = (frame_read_timeout, frame_started_at) {
-                    if started.elapsed() >= limit {
-                        return Err(FrameError::ReadTimeout {
-                            correlation_id: None,
-                        });
-                    }
-                    continue;
+                if frame_read_timeout.is_none() {
+                    return Err(FrameError::Io(err));
                 }
-                if frame_read_timeout.is_some() {
-                    // Idle between frames: keep waiting until bytes arrive or server shuts down.
-                    continue;
-                }
-                return Err(FrameError::Io(err));
             }
             Err(err) => return Err(FrameError::Io(err)),
         }
@@ -163,8 +162,12 @@ fn read_frame_internal<R: Read, F: Fn() -> bool>(
     frame[..FrameHeader::WIRE_LEN].copy_from_slice(&hdr_buf);
 
     let mut payload_read = 0usize;
-    let started = frame_started_at.unwrap_or_else(Instant::now);
     while payload_read < payload_len {
+        if late(frame_started_at) {
+            return Err(FrameError::ReadTimeout {
+                correlation_id: Some(header.correlation_id),
+            });
+        }
         match reader.read(&mut frame[FrameHeader::WIRE_LEN + payload_read..]) {
             Ok(0) => {
                 return Err(FrameError::Truncated {
@@ -186,15 +189,9 @@ fn read_frame_internal<R: Read, F: Fn() -> bool>(
                 if is_shutdown() {
                     return Ok(None);
                 }
-                if let Some(limit) = frame_read_timeout {
-                    if started.elapsed() >= limit {
-                        return Err(FrameError::ReadTimeout {
-                            correlation_id: Some(header.correlation_id),
-                        });
-                    }
-                    continue;
+                if frame_read_timeout.is_none() {
+                    return Err(FrameError::Io(err));
                 }
-                return Err(FrameError::Io(err));
             }
             Err(err) => return Err(FrameError::Io(err)),
         }
@@ -217,6 +214,60 @@ mod tests {
     use rvisor_protocol::{PROTOCOL_VERSION, WardenStatus, WardenTerminate};
 
     use super::*;
+
+    /// Hands out `fast` bytes at once, then one byte or one `Interrupted` per 10 ms.
+    struct Slow {
+        wire: Vec<u8>,
+        at: usize,
+        fast: usize,
+        interrupts: usize,
+    }
+
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut n = buf.len().min(self.fast.saturating_sub(self.at));
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+                if self.interrupts > 0 {
+                    self.interrupts -= 1;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                n = 1.min(self.wire.len() - self.at);
+            }
+            buf[..n].copy_from_slice(&self.wire[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn frame_deadline_holds_without_a_read_timeout() {
+        let mut wire = Vec::new();
+        let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 2500 });
+        write_frame(&mut wire, 7, &msg).unwrap();
+        assert!(wire.len() > FrameHeader::WIRE_LEN);
+        let read = |fast, interrupts, limit| {
+            let mut slow = Slow {
+                wire: wire.clone(),
+                at: 0,
+                fast,
+                interrupts,
+            };
+            read_frame_cancellable(&mut slow, 1024, Duration::from_millis(limit), || false)
+        };
+        fn timed_out<T>(r: Result<T, FrameError>, cid: Option<u64>) -> bool {
+            matches!(r, Err(FrameError::ReadTimeout { correlation_id }) if correlation_id == cid)
+        }
+
+        // No read of `Slow` ever times out.
+        assert!(timed_out(read(1, 0, 100), None));
+        assert!(timed_out(read(FrameHeader::WIRE_LEN, 0, 5), Some(7)));
+        assert!(timed_out(read(1, 30, 100), None));
+        assert!(timed_out(read(FrameHeader::WIRE_LEN, 30, 100), Some(7)));
+        assert!(
+            matches!(read(1, 2, 60_000), Ok(Some((h, m))) if h.correlation_id == 7 && m == msg)
+        );
+    }
 
     #[test]
     fn roundtrip_and_clean_eof() {
