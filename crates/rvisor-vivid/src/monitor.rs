@@ -7,7 +7,8 @@
 
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -72,6 +73,8 @@ pub struct MonitorConfig {
     pub exit_journal: PathBuf,
     /// Path to the uncompressed x86-64 ELF Linux kernel image.
     pub kernel: PathBuf,
+    /// Optional uncompressed cpio archive to load at boot.
+    pub initrd: Option<PathBuf>,
     /// Optional path to a writable root disk image (never created or copied).
     pub root_disk: Option<PathBuf>,
     /// Number of vCPUs (`1..=254`).
@@ -369,7 +372,14 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
             message: format!("memory_mib {} overflows byte count", config.memory_mib),
         })?;
 
+    let initrd = config
+        .initrd
+        .as_deref()
+        .map(|path| read_initrd(path, ram_bytes))
+        .transpose()?;
+
     let machine_cfg = MachineConfig {
+        initrd,
         extra_cmdline: config.cmdline.clone(),
         root_disk,
         ..machine_config(ram_bytes, config.vcpus)
@@ -388,6 +398,7 @@ fn machine_config(ram_bytes: u64, vcpus: u8) -> MachineConfig {
     MachineConfig {
         ram_bytes,
         vcpus,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: CONSOLE_OUTPUT_RING_BYTES,
@@ -399,6 +410,36 @@ fn machine_config(ram_bytes: u64, vcpus: u8) -> MachineConfig {
         agent_channel: None,
         extra: ExtraDevices::default(),
     }
+}
+
+/// Reads a regular file of at most `ram_bytes`. A pipe or a device is refused without waiting
+/// for it, so the read cannot outlast the start's lease on a writer that never comes.
+fn read_initrd(path: &Path, ram_bytes: u64) -> Result<Vec<u8>, StartFailure> {
+    const O_NONBLOCK: i32 = 0o4000;
+    let fail = |what: &dyn fmt::Display| StartFailure {
+        code: error_codes::IMAGE_RESOLVE_FAILED,
+        message: format!("failed to read initial RAM disk {}: {what}", path.display()),
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|err| fail(&err))?;
+    let meta = file.metadata().map_err(|err| fail(&err))?;
+    if !meta.is_file() {
+        return Err(fail(&"not a regular file"));
+    }
+    if meta.len() > ram_bytes {
+        return Err(start_failure_from_vivid(Error::InitrdTooLarge));
+    }
+    read_at_most(file, ram_bytes).map_err(|err| fail(&err))
+}
+
+/// The file can grow after its length was checked; what is read cannot.
+fn read_at_most(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn start_failure_from_vivid(err: Error) -> StartFailure {
@@ -468,6 +509,13 @@ mod tests {
     use crate::machine::FatalExit;
 
     use super::*;
+
+    #[test]
+    fn an_initial_ram_disk_that_grew_is_read_up_to_its_limit() {
+        let grown = [7u8; 65536];
+        assert_eq!(read_at_most(&grown[..], 4096).unwrap(), [7u8; 4096]);
+        assert_eq!(read_at_most(&grown[..1], 4096).unwrap(), [7u8]);
+    }
 
     #[test]
     fn exit_outcome_mappings() {

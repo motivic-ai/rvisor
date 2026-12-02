@@ -203,6 +203,7 @@ impl VividArch for X86_64 {
             &BootConfig {
                 ram_bytes: params.ram_bytes,
                 vcpus: params.vcpus,
+                initrd: params.initrd,
                 cmdline: &cmdline,
                 kernel,
             },
@@ -284,6 +285,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 32 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 0,
@@ -303,6 +305,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 32 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 64,
@@ -323,6 +326,7 @@ mod tests {
                 MachineConfig {
                     ram_bytes: 32 * 1024 * 1024,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 64,
