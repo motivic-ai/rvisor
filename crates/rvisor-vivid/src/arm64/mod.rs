@@ -16,5 +16,5 @@ pub use layout::{MAX_VCPUS, MAX_VIRTIO_DEVICES, ram_regions};
 pub use machine::{
     AgentChannelConfig, Arm64Machine, ConsoleConfig, ConsoleOutput, DEFAULT_OUTPUT_CAPACITY,
     ExitCounters, ExtraDevices, FatalExit, LazyMapped, MachineConfig, MachineExit, Mapped,
-    MappedMemory, MappedResolver, PreparedMachine,
+    MappedMemory, MappedResolver, MappedSink, PreparedMachine,
 };

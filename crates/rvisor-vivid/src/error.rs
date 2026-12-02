@@ -314,8 +314,6 @@ pub enum Error {
     MachineEnded,
     /// Operation requires the machine to be paused.
     NotPaused,
-    /// Saving or restoring a machine that has a mapped file is not implemented.
-    MappedFileNotSaved,
     /// Saved machine state did not start with the expected magic bytes.
     SnapshotBadMagic,
     /// Saved machine state carried an unsupported format version.
@@ -581,12 +579,6 @@ impl fmt::Display for Error {
             }
             Self::MachineEnded => write!(f, "machine has already ended"),
             Self::NotPaused => write!(f, "machine is not paused"),
-            Self::MappedFileNotSaved => {
-                write!(
-                    f,
-                    "a machine with a mapped file cannot be saved or restored"
-                )
-            }
             Self::SnapshotBadMagic => write!(f, "saved machine state has invalid magic"),
             Self::SnapshotUnsupportedVersion(v) => {
                 write!(f, "unsupported saved machine state version {v}")
