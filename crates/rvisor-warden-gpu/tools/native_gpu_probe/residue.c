@@ -2,6 +2,8 @@
 // what does overwriting all of it cost?
 //
 // Modes:
+//   residue verify <MiB|max>                 fill, then scan the same allocation: the control
+//                                            that shows a scan sees what a fill wrote
 //   residue fill <MiB|max> [exit|free|kill]  allocate, write a marker into every 4 KiB of it,
 //                                            print "FILLED ...", then exit without freeing
 //                                            (default), free first, or raise SIGKILL
@@ -140,7 +142,8 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     int whole = strcmp(mode, "sweep") == 0 || strcmp(mode, "scrub") == 0;
     if (argc < (whole ? 2 : 3)) {
-        printf("usage: residue fill|scan|reuse <MiB|max> [exit|free|kill] | residue sweep|scrub\n");
+        printf("usage: residue verify|fill|scan|reuse <MiB|max> [exit|free|kill] | residue "
+               "sweep|scrub\n");
         return 2;
     }
     const char *end = argc > 3 ? argv[3] : "exit";
@@ -170,6 +173,10 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "scan") == 0) {
         scan(dev, bytes, buf, &f);
         report("SCAN", &f);
+    } else if (strcmp(mode, "verify") == 0) {
+        fill(dev, bytes, buf);
+        scan(dev, bytes, buf, &f);
+        report("VERIFY", &f);
     } else if (strcmp(mode, "reuse") == 0) {
         fill(dev, bytes, buf);
         must(cuMemFree(dev), "cuMemFree");

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Does device memory written by one process come back to the next, and what does overwriting
-# all of it cost? Builds residue.c and runs, on GPU 0 with nothing else on it: a scan of fresh
-# memory; fill-and-scan pairs in two processes (the first exits without freeing, frees first,
+# all of it cost? Builds residue.c and runs, on GPU 0 with nothing else on it: a fill read back
+# from the same allocation (the control); a scan of fresh memory; fill-and-scan pairs in two processes (the first exits without freeing, frees first,
 # or is killed); fill, free and scan in one process; a fill followed by a scan of all that the
 # next process can allocate; and a fill followed by a scrub and that scan again. Prints one raw
 # report to stdout.
@@ -30,6 +30,7 @@ card
 step cc -O2 -I"$CUDA_HOME/include" "$SRC/residue.c" -o "$WORK/residue" -L"$CUDA_HOME/lib64/stubs" -lcuda || exit 1
 R=$WORK/residue
 
+step "$R" verify "$SIZE"
 step "$R" scan "$SIZE"
 for end in exit free kill; do
     step "$R" fill "$SIZE" "$end"
