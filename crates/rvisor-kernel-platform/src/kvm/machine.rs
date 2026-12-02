@@ -212,11 +212,37 @@ fn sort_and_dedup_tail(out: &mut Vec<DirtyPage>, start_len: usize) {
     }
 }
 
+fn push_slot_page(
+    slot: u32,
+    page: u64,
+    groups: &[Vec<u32>],
+    has_aliases: bool,
+    slots: &std::collections::HashMap<u32, RamSlotEntry>,
+    out: &mut Vec<DirtyPage>,
+) {
+    if has_aliases {
+        if let Some(group_slots) = groups
+            .iter()
+            .find(|group_slots| group_slots.contains(&slot))
+        {
+            for &alias_slot in group_slots {
+                out.push(DirtyPage {
+                    slot: alias_slot,
+                    page,
+                });
+            }
+        }
+    } else if slots.contains_key(&slot) {
+        out.push(DirtyPage { slot, page });
+    }
+}
+
 fn take_dirty_with(
     state: &mut RamSlotsState,
     out: &mut Vec<DirtyPage>,
     mut harvest_rings: impl FnMut(&mut dyn FnMut(u32, u64)) -> usize,
     mut reset_rings: impl FnMut() -> Result<usize, PlatformError>,
+    mut get_dirty_log: impl FnMut(u32, &RamSlotEntry, &mut dyn FnMut(u64)) -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
     if state.tracking != DirtyTrackingState::On {
         return Err(PlatformError::InvalidArgument);
@@ -239,21 +265,7 @@ fn take_dirty_with(
     let has_aliases = groups.len() < state.slots.len();
 
     let harvested = harvest_rings(&mut |slot, page| {
-        if has_aliases {
-            if let Some(group_slots) = groups
-                .iter()
-                .find(|group_slots| group_slots.contains(&slot))
-            {
-                for &alias_slot in group_slots {
-                    out.push(DirtyPage {
-                        slot: alias_slot,
-                        page,
-                    });
-                }
-            }
-        } else if state.slots.contains_key(&slot) {
-            out.push(DirtyPage { slot, page });
-        }
+        push_slot_page(slot, page, &groups, has_aliases, &state.slots, out);
     });
 
     // Reset KVM dirty rings before returning any pages so harvested pages
@@ -262,6 +274,23 @@ fn take_dirty_with(
         state.tracking = DirtyTrackingState::Failed;
         out.truncate(start_len);
         return Err(err);
+    }
+
+    // Drain backup bitmaps after ring reset so `pending_reset` stays exact on
+    // error and kernel out-of-vCPU writes are collected last (kvm-api.rst §8.29).
+    if state.dirty_ring_with_bitmap {
+        for (&slot, entry) in &state.slots {
+            if entry.read_only {
+                continue;
+            }
+            if let Err(err) = get_dirty_log(slot, entry, &mut |page| {
+                push_slot_page(slot, page, &groups, has_aliases, &state.slots, out);
+            }) {
+                state.tracking = DirtyTrackingState::Failed;
+                out.truncate(start_len);
+                return Err(err);
+            }
+        }
     }
 
     for group_slots in &groups {
@@ -346,19 +375,21 @@ impl<A: MachineArch + ?Sized> Machine<A> {
     ///
     /// May be called while vCPUs are inside [`VcpuFd::run`]. When `run` returns
     /// [`VmExit::DirtyRingFull`], the monitor calls `take_dirty` and runs the
-    /// vCPU again.
+    /// vCPU again. What `flush_to_guest_ram` writes is reported only by a
+    /// `take_dirty` made after it, so the last pass calls this after the flush.
     ///
     /// Returns [`PlatformError::InvalidArgument`] when tracking is off or in
-    /// the failed state. If resetting the dirty rings fails, `out` is truncated
-    /// to its length at entry, tracking enters the failed state, and the error
-    /// is returned. After any error from `take_dirty` or
-    /// [`Self::stop_dirty_tracking`], the set of pages written since the last
-    /// successful `take_dirty` is unknown: call [`Self::stop_dirty_tracking`]
-    /// until it succeeds (which also empties the rings if `run` returns
-    /// [`VmExit::DirtyRingFull`] in the failed state), then
-    /// [`Self::start_dirty_tracking`], and copy all RAM again.
+    /// the failed state. If resetting the dirty rings or reading a backup dirty
+    /// bitmap fails, `out` is truncated to its length at entry, tracking enters
+    /// the failed state, and the error is returned. After any error from
+    /// `take_dirty` or [`Self::stop_dirty_tracking`], the set of pages written
+    /// since the last successful `take_dirty` is unknown: call
+    /// [`Self::stop_dirty_tracking`] until it succeeds (which also empties the
+    /// rings if `run` returns [`VmExit::DirtyRingFull`] in the failed state),
+    /// then [`Self::start_dirty_tracking`], and copy all RAM again.
     pub fn take_dirty(&self, out: &mut Vec<DirtyPage>) -> Result<(), PlatformError> {
         let mut state = self.vm.lock_ram_slots();
+        let mut bitmap = Vec::new();
         take_dirty_with(
             &mut state,
             out,
@@ -369,6 +400,10 @@ impl<A: MachineArch + ?Sized> Machine<A> {
                     .sum()
             },
             || self.vm.reset_dirty_rings(),
+            |slot, entry, on_page| {
+                self.vm
+                    .get_slot_dirty_log(slot, entry, &mut bitmap, on_page)
+            },
         )
     }
 }
@@ -1473,6 +1508,7 @@ mod tests {
                 5
             },
             || Ok(2),
+            |_, _, _| panic!("backup bitmap must not be queried when disabled"),
         );
         assert_eq!(err, Err(PlatformError::Backend(EIO)));
         assert_eq!(state.tracking, DirtyTrackingState::Failed);
@@ -1505,7 +1541,13 @@ mod tests {
         let sentinel = DirtyPage { slot: 9, page: 9 };
         let mut out = vec![sentinel];
         assert_eq!(
-            take_dirty_with(&mut state, &mut out, |_| 0, || Ok(0)),
+            take_dirty_with(
+                &mut state,
+                &mut out,
+                |_| 0,
+                || Ok(0),
+                |_, _, _| panic!("backup bitmap must not be queried when disabled"),
+            ),
             Err(PlatformError::InvalidArgument)
         );
         assert_eq!(out, vec![sentinel]);
@@ -1529,6 +1571,7 @@ mod tests {
                 2
             },
             || Err(PlatformError::Backend(EIO)),
+            |_, _, _| panic!("backup bitmap must not be queried when disabled"),
         );
         assert_eq!(err, Err(PlatformError::Backend(EIO)));
         assert_eq!(state.tracking, DirtyTrackingState::Failed);
@@ -1549,6 +1592,7 @@ mod tests {
                     reset_called = true;
                     Ok(0)
                 },
+                |_, _, _| panic!("backup bitmap must not be queried when disabled"),
             ),
             Err(PlatformError::InvalidArgument)
         );
@@ -1708,6 +1752,7 @@ mod tests {
                     2
                 },
                 || Ok(2),
+                |_, _, _| panic!("backup bitmap must not be queried when disabled"),
             ),
             Ok(())
         );
@@ -1752,7 +1797,13 @@ mod tests {
         let mut out = prefix.clone();
 
         assert_eq!(
-            take_dirty_with(&mut state, &mut out, |_| 0, || Ok(0)),
+            take_dirty_with(
+                &mut state,
+                &mut out,
+                |_| 0,
+                || Ok(0),
+                |_, _, _| panic!("backup bitmap must not be queried when disabled"),
+            ),
             Ok(())
         );
         assert_eq!(state.pending_reset, 0);
@@ -1776,6 +1827,7 @@ mod tests {
                     5
                 },
                 || Ok(5),
+                |_, _, _| panic!("backup bitmap must not be queried when disabled"),
             ),
             Ok(())
         );
@@ -1793,11 +1845,189 @@ mod tests {
 
         let after_second = out.clone();
         assert_eq!(
-            take_dirty_with(&mut state, &mut out, |_| 0, || Ok(0)),
+            take_dirty_with(
+                &mut state,
+                &mut out,
+                |_| 0,
+                || Ok(0),
+                |_, _, _| panic!("backup bitmap must not be queried when disabled"),
+            ),
             Ok(())
         );
         assert_eq!(state.pending_reset, 0);
         assert_eq!(out, after_second);
+
+        drop(state);
+        drop(ram0);
+        drop(ram1);
+        host0.release_region(region0.id).expect("release region0");
+        host1.release_region(region1.id).expect("release region1");
+    }
+
+    #[test]
+    fn dirty_tracking_take_merges_backup_bitmap_with_ring_and_device_writes() {
+        let (host0, region0, ram0) = alloc_ram(4);
+        let (host1, region1, ram1) = alloc_ram(4);
+        let (host2, region2, ram2) = alloc_ram(2);
+        let mut state = RamSlotsState {
+            dirty_ring_with_bitmap: true,
+            ..RamSlotsState::default()
+        };
+        insert_slot(&mut state, 0, 0x0, &ram0, false);
+        insert_slot(&mut state, 1, 0x10000, &ram1, false);
+        insert_slot(&mut state, 2, 0x20000, &ram2, true);
+
+        assert_eq!(
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
+            Ok(())
+        );
+
+        let page_size = crate::sys::host_page_size() as u64;
+        ram0.write(page_size, &[0x11]).expect("ram0.write page 1");
+
+        let prefix = vec![DirtyPage { slot: 9, page: 9 }];
+        let mut out = prefix.clone();
+        let mut queried_slots = BTreeSet::new();
+        assert_eq!(
+            take_dirty_with(
+                &mut state,
+                &mut out,
+                |on_entry| {
+                    on_entry(0, 2);
+                    1
+                },
+                || Ok(1),
+                |slot, entry, on_page| {
+                    assert!(!entry.read_only);
+                    queried_slots.insert(slot);
+                    match slot {
+                        0 => {
+                            on_page(2);
+                            on_page(3);
+                        }
+                        1 => {
+                            on_page(0);
+                        }
+                        other => panic!("unexpected slot {other}"),
+                    }
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(queried_slots, [0, 1].into_iter().collect());
+        assert_eq!(&out[..prefix.len()], prefix.as_slice());
+        assert_eq!(
+            &out[prefix.len()..],
+            &[
+                DirtyPage { slot: 0, page: 1 },
+                DirtyPage { slot: 0, page: 2 },
+                DirtyPage { slot: 0, page: 3 },
+                DirtyPage { slot: 1, page: 0 },
+            ]
+        );
+
+        drop(state);
+        drop(ram0);
+        drop(ram1);
+        drop(ram2);
+        host0.release_region(region0.id).expect("release region0");
+        host1.release_region(region1.id).expect("release region1");
+        host2.release_region(region2.id).expect("release region2");
+    }
+
+    #[test]
+    fn dirty_tracking_take_reports_aliased_slots_for_backup_bitmap() {
+        let (host, region, ram) = alloc_ram(4);
+        let mut state = RamSlotsState {
+            dirty_ring_with_bitmap: true,
+            ..RamSlotsState::default()
+        };
+        insert_slot(&mut state, 0, 0x0, &ram, false);
+        insert_slot(&mut state, 1, 0x10000, &ram, false);
+
+        assert_eq!(
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
+            Ok(())
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            take_dirty_with(
+                &mut state,
+                &mut out,
+                |_| 0,
+                || Ok(0),
+                |slot, _, on_page| {
+                    if slot == 0 {
+                        on_page(2);
+                    }
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            out,
+            vec![
+                DirtyPage { slot: 0, page: 2 },
+                DirtyPage { slot: 1, page: 2 },
+            ]
+        );
+
+        drop(state);
+        drop(ram);
+        host.release_region(region.id).expect("release region");
+    }
+
+    #[test]
+    fn dirty_tracking_take_backup_bitmap_failure_enters_failed_and_truncates_out() {
+        let (host0, region0, ram0) = alloc_ram(4);
+        let (host1, region1, ram1) = alloc_ram(4);
+        let mut state = RamSlotsState {
+            dirty_ring_with_bitmap: true,
+            ..RamSlotsState::default()
+        };
+        insert_slot(&mut state, 0, 0x0, &ram0, false);
+        insert_slot(&mut state, 1, 0x10000, &ram1, false);
+
+        assert_eq!(
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
+            Ok(())
+        );
+
+        let sentinel = DirtyPage { slot: 7, page: 7 };
+        let mut out = vec![sentinel];
+        let mut calls = 0usize;
+        let err = take_dirty_with(
+            &mut state,
+            &mut out,
+            |on_entry| {
+                on_entry(0, 1);
+                1
+            },
+            || Ok(1),
+            |_, _, on_page| {
+                calls += 1;
+                if calls == 1 {
+                    on_page(2);
+                    Ok(())
+                } else {
+                    Err(PlatformError::Backend(EIO))
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(err, Err(PlatformError::Backend(EIO)));
+        assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(out, vec![sentinel]);
+
+        assert_eq!(
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
+            Ok(())
+        );
+        assert_eq!(state.tracking, DirtyTrackingState::Off);
 
         drop(state);
         drop(ram0);
