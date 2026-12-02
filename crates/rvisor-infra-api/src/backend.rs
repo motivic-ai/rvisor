@@ -425,6 +425,14 @@ impl LogBackend {
         }
     }
 
+    /// See `MultiShardBackend::query_job_fresh`. One log, remote or embedded, is its own authority.
+    pub(crate) fn query_job_fresh(&self, job_id: JobId) -> Result<JobQueryStatus, BackendError> {
+        match &self.inner {
+            LogBackendInner::Multi(ms) => ms.query_job_fresh(job_id),
+            LogBackendInner::Remote(_) | LogBackendInner::Embedded(_) => self.query_job(job_id),
+        }
+    }
+
     pub(crate) fn list_jobs_for_shard(
         &self,
         shard_id: ShardId,

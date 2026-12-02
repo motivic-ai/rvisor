@@ -4,9 +4,7 @@
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::{
-    ApiState, WorkerLookupError, backend_unavailable_response, parse_job_id, resolve_worker,
-};
+use crate::routes::{ApiState, backend_unavailable_response, parse_job_id};
 
 pub(crate) fn handle_internal_location(
     req: &HttpRequest,
@@ -27,7 +25,7 @@ pub(crate) fn handle_internal_location(
         Ok(id) => id,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
     };
-    let status = match state.backend.query_job(job_id) {
+    let status = match state.backend.query_job_fresh(job_id) {
         Ok(status) => status,
         Err(err) => return backend_unavailable_response(&err, true),
     };
@@ -54,12 +52,26 @@ pub(crate) fn handle_internal_location(
             ),
         );
     }
-    let worker = match resolve_worker(job_id, &placement, state) {
-        Ok(worker) => worker,
-        Err(WorkerLookupError::Backend(err)) => return backend_unavailable_response(&err, true),
-        Err(WorkerLookupError::NotFound(msg)) => {
-            return HttpResponse::error(true, 503, "Service Unavailable", "worker_not_found", &msg);
-        }
+    // The placement's worker id was assigned by the job's shard; another shard's scheduler may
+    // have given the same number to another worker, so only that shard's registrations count.
+    let workers = match state.backend.list_workers_for_shard(job_id.shard) {
+        Ok(workers) => workers,
+        Err(err) => return backend_unavailable_response(&err, true),
+    };
+    let Some(worker) = workers
+        .into_iter()
+        .find(|w| w.worker_id == placement.worker_id)
+    else {
+        return HttpResponse::error(
+            true,
+            503,
+            "Service Unavailable",
+            "worker_not_found",
+            &format!(
+                "job {job_id} is placed on worker {}, which is not registered with the job's shard",
+                placement.worker_id
+            ),
+        );
     };
 
     let mut obj = JsonObject::new();

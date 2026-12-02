@@ -5,10 +5,11 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
+    ApiBackend, ApiConfig, ApiServer, MultiShardConfig, ShardEndpoint, TenantQuotaMode,
+    TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::rpc::WorkerSummary;
-use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_infra_log::{LogServer, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
     HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm,
@@ -56,73 +57,15 @@ impl Fixture {
     fn job(&mut self, environment_id: u32, mesh_ids: [u64; 4]) -> JobId {
         let request = self.next_request;
         self.next_request += 1;
-        let create = JobCreateRequest {
-            record_version: RECORD_VERSION,
-            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-            kind: JobKind::Sandbox,
-            runtime: JobRuntime::Rvisor,
-            shape_class: 0,
-            tenant_id: 100,
-            request_id: [request; 16],
-            manifest_digest: [0; 32],
-            spec_digest: [request; 32],
-            cpu_millis: 1000,
-            memory_mib: 512,
-            deadline_unix_ms: u64::MAX,
-            flags: CreateFlags::new(
-                CreateMode::Create,
-                JobTier::OnDemand,
-                PreemptionOutcome::Move,
-                false,
-            ),
-            policy_id: 0,
-            affinity_hint: AffinityHint::default(),
-            job_id: JobId::ZERO,
-            batch_start_deadline_unix_ms: 0,
-            expected_incarnation: 0,
-            environment_id,
-            mesh_ids,
-            attribution_id: [0; 16],
-        };
-        self.log
-            .append_create(Some(TERM), create, 1_700_000_000_000)
-            .unwrap()
-            .job_id
+        create(&self.log, request, environment_id, mesh_ids)
     }
 
     fn worker(&self, worker_id: WorkerId, tunnel_addr: &str) {
-        self.log.register_worker(WorkerSummary {
-            worker_id,
-            identity: format!("worker-{worker_id}"),
-            listen_addr: "127.0.0.1:1".into(),
-            tunnel_addr: tunnel_addr.into(),
-            arch: HostArch::X86_64,
-            lease_term: LeaseTerm(1),
-            total_cpu_millis: 16_000,
-            free_cpu_millis: 16_000,
-            total_memory_mib: 32_768,
-            free_memory_mib: 32_768,
-            reclaimable: false,
-            draining: false,
-            active_jobs: 0,
-        });
+        register(&self.log, worker_id, tunnel_addr);
     }
 
     fn place(&self, job: JobId, worker_id: WorkerId, epoch: u64, network_id: u64) {
-        self.log
-            .append_placement(
-                TERM,
-                PlacementRecord::assigned(
-                    job,
-                    worker_id,
-                    Attempt(1),
-                    PlacementEpoch(epoch),
-                    network_id,
-                    0,
-                    1_000,
-                ),
-            )
-            .unwrap();
+        place(&self.log, job, worker_id, epoch, network_id);
     }
 
     fn request(&self, method: &str, path: &str, key: Option<&str>) -> (u16, String) {
@@ -132,6 +75,91 @@ impl Fixture {
     fn location(&self, job: JobId) -> (u16, String) {
         self.request("GET", &format!("/v1/internal/locations/{job}"), Some(ADMIN))
     }
+}
+
+fn create(log: &SharedShardLog, request: u8, environment_id: u32, mesh_ids: [u64; 4]) -> JobId {
+    let create = JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 0,
+        tenant_id: 100,
+        request_id: [request; 16],
+        manifest_digest: [0; 32],
+        spec_digest: [request; 32],
+        cpu_millis: 1000,
+        memory_mib: 512,
+        deadline_unix_ms: u64::MAX,
+        flags: CreateFlags::new(
+            CreateMode::Create,
+            JobTier::OnDemand,
+            PreemptionOutcome::Move,
+            false,
+        ),
+        policy_id: 0,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
+        environment_id,
+        mesh_ids,
+        attribution_id: [0; 16],
+    };
+    log.append_create(Some(TERM), create, 1_700_000_000_000)
+        .unwrap()
+        .job_id
+}
+
+// No `listen_addr`: the route answers the tunnel and needs no control address.
+fn register(log: &SharedShardLog, worker_id: WorkerId, tunnel_addr: &str) {
+    log.register_worker(WorkerSummary {
+        worker_id,
+        identity: format!("worker-{worker_id}"),
+        listen_addr: String::new(),
+        tunnel_addr: tunnel_addr.into(),
+        arch: HostArch::X86_64,
+        lease_term: LeaseTerm(1),
+        total_cpu_millis: 16_000,
+        free_cpu_millis: 16_000,
+        total_memory_mib: 32_768,
+        free_memory_mib: 32_768,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 0,
+    });
+}
+
+fn place(log: &SharedShardLog, job: JobId, worker_id: WorkerId, epoch: u64, network_id: u64) {
+    log.append_placement(
+        TERM,
+        PlacementRecord::assigned(
+            job,
+            worker_id,
+            Attempt(1),
+            PlacementEpoch(epoch),
+            network_id,
+            0,
+            1_000,
+        ),
+    )
+    .unwrap();
+}
+
+fn admin_api(backend: ApiBackend) -> ApiServer {
+    ApiServer::start(
+        ApiConfig::new("127.0.0.1:0".parse().unwrap(), backend).with_api_key(Some(ADMIN.into())),
+    )
+    .unwrap()
+}
+
+fn locate(api: &ApiServer, job: JobId) -> (u16, String) {
+    http(
+        api.local_addr(),
+        "GET",
+        &format!("/v1/internal/locations/{job}"),
+        Some(ADMIN),
+    )
 }
 
 fn http(addr: SocketAddr, method: &str, path: &str, key: Option<&str>) -> (u16, String) {
@@ -266,4 +294,77 @@ fn only_the_admin_key_reads_a_location() {
             .0,
         400
     );
+}
+
+#[test]
+fn a_worker_id_is_looked_up_only_in_the_jobs_shard() {
+    let far = pack_shard_id(63, 0).unwrap();
+    let near = pack_shard_id(REGION, 0).unwrap();
+    let far_log = SharedShardLog::new(ShardLog::in_memory(far, TERM));
+    let near_log = SharedShardLog::new(ShardLog::in_memory(near, TERM));
+    let api = admin_api(ApiBackend::EmbeddedMultiShard(vec![
+        (near, near_log.clone()),
+        (far, far_log.clone()),
+    ]));
+
+    // Each shard's scheduler numbers its own workers, so both have a worker 1.
+    register(&far_log, 1, "10.0.63.1:7000");
+    register(&near_log, 1, "10.0.3.1:7000");
+    let job = create(&far_log, 1, 0, [0; 4]);
+    place(&far_log, job, 1, 1, home(job));
+
+    let (status, body) = locate(&api, job);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""tunnel_addr":"10.0.63.1:7000""#), "{body}");
+    assert!(body.contains(r#""region_id":63,"#), "{body}");
+
+    far_log.unregister_worker(1);
+    let (status, body) = locate(&api, job);
+    assert_eq!(
+        status, 503,
+        "another shard's worker 1 is not this job's: {body}"
+    );
+    assert!(body.contains(r#""error":"worker_not_found""#), "{body}");
+}
+
+#[test]
+fn a_job_of_a_shard_this_api_does_not_serve_is_unavailable_not_absent() {
+    let near = pack_shard_id(REGION, 0).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(near, TERM));
+    let api = admin_api(ApiBackend::EmbeddedMultiShard(vec![(near, log)]));
+
+    let elsewhere = JobId::new(pack_shard_id(REGION, 1).unwrap(), 1);
+    let (status, body) = locate(&api, elsewhere);
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+}
+
+#[test]
+fn a_shard_with_several_log_endpoints_is_unavailable_since_either_may_lag() {
+    let shard = pack_shard_id(REGION, 0).unwrap();
+    let ahead = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    let behind = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    register(&ahead, 77, "10.0.0.7:7000");
+    let job = create(&ahead, 1, 0, [0; 4]);
+    place(&ahead, job, 77, 7, home(job));
+    let ahead = LogServer::bind("127.0.0.1:0", ahead).unwrap();
+    let behind = LogServer::bind("127.0.0.1:0", behind).unwrap();
+    let backend = |addrs| {
+        ApiBackend::MultiShard(MultiShardConfig::new(vec![ShardEndpoint::replicated(
+            shard, addrs,
+        )]))
+    };
+
+    for addrs in [
+        vec![ahead.local_addr(), behind.local_addr()],
+        vec![behind.local_addr(), ahead.local_addr()],
+    ] {
+        let (status, body) = locate(&admin_api(backend(addrs)), job);
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+    }
+
+    let (status, body) = locate(&admin_api(backend(vec![ahead.local_addr()])), job);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""epoch":7,"#), "{body}");
 }

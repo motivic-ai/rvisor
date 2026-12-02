@@ -1370,6 +1370,26 @@ impl MultiShardBackend {
         handle.query_job(job_id)
     }
 
+    /// A read of `job_id` that no later read of it can be older than, for a caller that acts on
+    /// "not found". Every endpoint of a shard answers from its own state, so with several
+    /// configured a failover can go back in time: refused until the log serves linearizable
+    /// reads. A shard that is not configured is refused too, since nothing here knows its jobs.
+    pub fn query_job_fresh(&self, job_id: JobId) -> Result<JobQueryStatus, BackendError> {
+        let shard = job_id.shard;
+        let handle = self
+            .shards
+            .get(&shard)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard}")))?;
+        if let ShardClientKind::Remote(replicas) = &handle.client
+            && replicas.replica_count() > 1
+        {
+            return Err(BackendError::new(format!(
+                "shard {shard} has several log endpoints and none serves a linearizable read"
+            )));
+        }
+        handle.query_job(job_id)
+    }
+
     /// Commit an exit on `record.job_id.shard` under `term`.
     pub fn append_exit(
         &self,
