@@ -5,18 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
+use rvisor_infra_svid::{DataGrantError, DataGrantVerifier};
 use rvisor_protocol::{JobId, LeaderTerm};
 
 use crate::auth::{
-    Caller, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
-    can_read_reserved, is_reserved_namespace,
+    Caller, GrantRule, JobGrant, authorize, authorize_blob_roots, authorize_reserved,
+    authorize_reserved_write, can_read_reserved, grant_rule, is_reserved_namespace,
 };
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
@@ -33,8 +34,8 @@ use crate::lock::{FrozenLock, LockObject};
 use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
-    DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader,
-    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED,
+    DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_GRANT, FLAG_STALE_OK,
+    FrameHeader, LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED,
     MAX_OBJECT_SCAN_LIMIT, MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode,
     negotiate_data_version,
 };
@@ -853,6 +854,12 @@ struct DurableTimingCounters {
     commit_ns: AtomicU64,
 }
 
+/// The keys that sign job grants and the audience a grant must name for this node.
+struct GrantCheck {
+    verifier: DataGrantVerifier,
+    audience: String,
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
@@ -868,6 +875,8 @@ pub struct DataService {
     /// outermost (before `entry.durable_gate`, `self.sessions`, and lock inner mutexes) and
     /// dropped before parking in `wait_until_retryable`.
     fenced_session_gate: Mutex<()>,
+    /// Set once when the node is given grant keys; from then on a `worker` peer needs a grant.
+    grant_check: OnceLock<GrantCheck>,
     remote_regions: RemoteRegionPool,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Mutex<u64>,
@@ -917,6 +926,7 @@ impl DataService {
             sessions: Mutex::new(SessionTable::new()),
             reaper: Arc::new(ReaperRegistry::new()),
             fenced_session_gate: Mutex::new(()),
+            grant_check: OnceLock::new(),
             remote_regions,
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
@@ -1212,6 +1222,7 @@ impl DataService {
             | Opcode::HeartbeatSession
             | Opcode::OpenObject
             | Opcode::ObjectScan
+            | Opcode::GrantPresent
             | Opcode::CancelStream
             | Opcode::BlobRoots => return false,
             _ => {}
@@ -2031,7 +2042,7 @@ impl DataService {
 
     fn lookup_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         object_id: u64,
         opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
@@ -2045,12 +2056,67 @@ impl DataService {
             }
             return Err(DataError::NotFound(format!("object {object_id} not found")));
         }
+        if let Caller::Job(grant) = caller {
+            grant.check_object(
+                opcode,
+                object_id,
+                entry.meta.kind,
+                &entry.meta.namespace,
+                self.clock.now_ms(),
+            )?;
+        }
         Ok(Arc::clone(entry))
+    }
+
+    /// Start checking job grants: `verifier` holds the signing keys, and a grant must name
+    /// `audience`. Returns `false` if the node already has them.
+    pub fn require_grants(&self, verifier: DataGrantVerifier, audience: impl Into<String>) -> bool {
+        self.grant_check
+            .set(GrantCheck {
+                verifier,
+                audience: audience.into(),
+            })
+            .is_ok()
+    }
+
+    /// Whether a `worker` peer needs a grant on this node.
+    pub fn grants_required(&self) -> bool {
+        self.grant_check.get().is_some()
+    }
+
+    /// Verify the signed grant a connection presented with `GrantPresent`.
+    pub fn verify_grant(&self, bytes: &[u8]) -> Result<JobGrant, DataError> {
+        let Some(check) = self.grant_check.get() else {
+            return Err(DataError::InvalidArgument(
+                "this node was not given grant keys".into(),
+            ));
+        };
+        let grant = check
+            .verifier
+            .verify(bytes, self.clock.now_ms())
+            .map_err(|err| match err {
+                DataGrantError::TooLarge | DataGrantError::Malformed(_) => {
+                    DataError::InvalidArgument(err.to_string())
+                }
+                _ => DataError::Unauthorized(err.to_string()),
+            })?;
+        if grant.audience != check.audience {
+            return Err(DataError::Unauthorized(format!(
+                "the grant is for audience '{}', not this node",
+                grant.audience
+            )));
+        }
+        if is_reserved_namespace(&grant.namespace) {
+            return Err(DataError::Unauthorized(
+                "a grant cannot name a reserved namespace".into(),
+            ));
+        }
+        Ok(JobGrant::new(grant))
     }
 
     fn lookup_object_kind(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         object_id: u64,
         expected: ObjectKind,
         opcode: Opcode,
@@ -2067,7 +2133,7 @@ impl DataService {
 
     fn lookup_lock_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         object_id: u64,
         opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
@@ -2169,7 +2235,7 @@ impl DataService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_ring_fetch_or_park<F, E>(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -2310,7 +2376,7 @@ impl DataService {
     pub fn dispatch_frame_for_caller(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         opcode: Opcode,
         flags: u16,
         stream_id: u64,
@@ -2350,7 +2416,7 @@ impl DataService {
     fn dispatch_frame_inner(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         opcode: Opcode,
         flags: u16,
         stream_id: u64,
@@ -2363,6 +2429,17 @@ impl DataService {
                 Err(DataError::Draining("server is shutting down".into())),
                 req_payload,
             );
+        }
+        if let Caller::Job(grant) = caller {
+            let refused = match grant_rule(opcode) {
+                GrantRule::Never => Err(DataError::Unauthorized(format!(
+                    "{opcode:?} is not available under a job's grant"
+                ))),
+                _ => grant.check_live(self.clock.now_ms()),
+            };
+            if let Err(err) = refused {
+                return (Err(err), req_payload);
+            }
         }
 
         // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
@@ -2434,6 +2511,9 @@ impl DataService {
                 .and_then(|()| self.handle_blob_roots(&req_payload, out)),
             Opcode::OpenObject => self.handle_open_object(caller, &req_payload, out),
             Opcode::ObjectScan => self.handle_object_scan(caller, &req_payload, out),
+            Opcode::GrantPresent => Err(DataError::InvalidArgument(
+                "GrantPresent is answered by the connection that receives it".into(),
+            )),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
@@ -2525,7 +2605,7 @@ impl DataService {
     ) -> bool {
         if self.log.is_replicated()
             || self.shutdown.load(Ordering::Relaxed)
-            || (flags & FLAG_CANCEL) != 0
+            || (flags & (FLAG_CANCEL | FLAG_GRANT)) != 0
         {
             return false;
         }
@@ -2558,7 +2638,7 @@ impl DataService {
     pub(crate) fn dispatch_durable_burst(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         frames: &mut Vec<BufferedBurstFrame>,
         out_results: &mut Vec<(FrameHeader, Result<Vec<u8>, DataError>)>,
     ) {
@@ -2659,7 +2739,7 @@ impl DataService {
 
     fn prepare_burst_frame(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         slot_idx: usize,
         frame: BufferedBurstFrame,
     ) -> BurstPrepareResult {
@@ -3618,7 +3698,7 @@ impl DataService {
 
     fn handle_create_or_open(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3626,6 +3706,16 @@ impl DataService {
         let req = CreateOrOpenReq::decode(&mut r)?;
         r.finish()?;
         authorize(caller, &req.namespace, Opcode::CreateOrOpenObject)?;
+        if let Caller::Job(grant) = caller {
+            // A job opens what its grant names and creates nothing.
+            if req.name.is_empty() {
+                return Err(DataError::Unauthorized(format!(
+                    "the grant for {} does not allow creating an object",
+                    grant.grant().job_id
+                )));
+            }
+            return self.open_named(caller, &req.namespace, &req.name, Some(req.kind), out);
+        }
         let resp = self.create_or_open_internal(req)?;
         resp.encode(out);
         Ok(())
@@ -3855,7 +3945,7 @@ impl DataService {
 
     fn handle_delete_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3877,6 +3967,21 @@ impl DataService {
                 }
                 out.write_u8(0);
                 return Ok(());
+            }
+            if let Caller::Job(grant) = caller {
+                match grant.check_object(
+                    Opcode::DeleteObject,
+                    object_id,
+                    entry.meta.kind,
+                    &entry.meta.namespace,
+                    self.clock.now_ms(),
+                ) {
+                    Err(DataError::NotFound(_)) => {
+                        out.write_u8(0);
+                        return Ok(());
+                    }
+                    checked => checked?,
+                }
             }
             Arc::clone(entry)
         };
@@ -3941,7 +4046,7 @@ impl DataService {
 
     fn handle_list_objects(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -4004,7 +4109,7 @@ impl DataService {
 
     fn handle_open_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -4028,18 +4133,30 @@ impl DataService {
                 DataError::InvalidArgument(format!("unknown object kind {kind_raw}"))
             })?)
         };
+        self.open_named(caller, namespace, name, expected_kind, out)
+    }
 
+    /// Answer the id of the object named `namespace/name`, never creating it. Under a job's
+    /// grant an object the grant does not name answers as one that does not exist.
+    fn open_named(
+        &self,
+        caller: Caller<'_>,
+        namespace: &str,
+        name: &str,
+        expected_kind: Option<ObjectKind>,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let not_found = || DataError::NotFound(format!("object '{namespace}/{name}' not found"));
         let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        let Some(object_id) = cat.get_by_name(namespace, name) else {
-            return Err(DataError::NotFound(format!(
-                "object '{namespace}/{name}' not found"
-            )));
-        };
-        let Some(entry) = cat.by_id.get(&object_id) else {
-            return Err(DataError::NotFound(format!(
-                "object '{namespace}/{name}' not found"
-            )));
-        };
+        let entry = cat
+            .get_by_name(namespace, name)
+            .and_then(|object_id| cat.by_id.get(&object_id))
+            .ok_or_else(not_found)?;
+        if let Caller::Job(grant) = caller
+            && !grant.names_object(entry.meta.object_id, entry.meta.kind, &entry.meta.namespace)
+        {
+            return Err(not_found());
+        }
         if let Some(expected) = expected_kind
             && entry.meta.kind != expected
         {
@@ -4056,7 +4173,19 @@ impl DataService {
                     entry.meta.reserved_namespace,
                     Opcode::OpenObject,
                 )
-                .is_ok();
+                .is_ok()
+                    && match caller {
+                        Caller::Job(grant) => grant
+                            .check_object(
+                                Opcode::FutureResolve,
+                                entry.meta.object_id,
+                                entry.meta.kind,
+                                &entry.meta.namespace,
+                                self.clock.now_ms(),
+                            )
+                            .is_ok(),
+                        _ => true,
+                    };
                 (read_token, if may_write { write_token } else { 0 })
             }
             _ => (0, 0),
@@ -4075,7 +4204,7 @@ impl DataService {
 
     fn handle_object_scan(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -4290,7 +4419,7 @@ impl DataService {
 
     fn handle_ring_append_owned(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
@@ -4400,7 +4529,7 @@ impl DataService {
     fn handle_ring_fetch(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -4451,7 +4580,7 @@ impl DataService {
 
     fn handle_ring_seek(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4481,7 +4610,7 @@ impl DataService {
 
     fn handle_ring_stats(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4515,7 +4644,7 @@ impl DataService {
 
     fn handle_queue_put_owned(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
@@ -4622,7 +4751,7 @@ impl DataService {
     fn handle_queue_get(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         stream_id: u64,
@@ -4753,7 +4882,7 @@ impl DataService {
 
     fn handle_queue_ack(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4818,7 +4947,7 @@ impl DataService {
 
     fn handle_queue_nack(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4849,7 +4978,7 @@ impl DataService {
 
     fn handle_queue_stats(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4882,7 +5011,7 @@ impl DataService {
 
     fn handle_queue_peek(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4924,7 +5053,7 @@ impl DataService {
 
     fn handle_dict_get(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4974,7 +5103,7 @@ impl DataService {
 
     fn handle_dict_put(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5063,7 +5192,7 @@ impl DataService {
 
     fn handle_dict_delete(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5121,7 +5250,7 @@ impl DataService {
 
     fn handle_dict_cas(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5235,7 +5364,7 @@ impl DataService {
 
     fn handle_dict_keys(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -5271,7 +5400,7 @@ impl DataService {
 
     fn handle_dict_scan(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -5313,7 +5442,7 @@ impl DataService {
 
     fn handle_dict_tx(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5439,7 +5568,7 @@ impl DataService {
 
     fn handle_dict_len(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -5465,7 +5594,7 @@ impl DataService {
 
     fn handle_dict_clear(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5517,7 +5646,7 @@ impl DataService {
 
     fn handle_counter_add(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5575,7 +5704,7 @@ impl DataService {
 
     fn handle_counter_get(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -5606,7 +5735,7 @@ impl DataService {
 
     fn handle_counter_set(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5655,7 +5784,7 @@ impl DataService {
 
     fn handle_counter_cas(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5721,7 +5850,7 @@ impl DataService {
     fn handle_lock_acquire(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -5849,7 +5978,7 @@ impl DataService {
 
     fn handle_lock_release(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5911,7 +6040,7 @@ impl DataService {
 
     fn handle_lock_renew(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5967,7 +6096,7 @@ impl DataService {
 
     fn handle_lock_check(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -6002,7 +6131,7 @@ impl DataService {
 
     fn handle_future_resolve(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -6060,7 +6189,7 @@ impl DataService {
     fn handle_future_await(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -6107,7 +6236,7 @@ impl DataService {
     fn handle_future_subscribe(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -6189,7 +6318,7 @@ impl DataService {
 
     fn handle_future_ack_notification(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -6237,7 +6366,7 @@ impl DataService {
 
     fn handle_sync_dict_delta(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -6330,7 +6459,7 @@ impl DataService {
 
     fn handle_sync_counter_delta(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -8371,7 +8500,7 @@ mod tests {
 
         let mut out = BinWriter::with_capacity(256);
 
-        let call_must_not_park = |caller: Caller, payload: &[u8], out: &mut BinWriter| {
+        let call_must_not_park = |caller: Caller<'_>, payload: &[u8], out: &mut BinWriter| {
             let mut parked = false;
             let res = svc
                 .try_ring_fetch_or_park::<_, ()>(
