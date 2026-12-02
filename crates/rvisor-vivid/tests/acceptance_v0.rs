@@ -5729,8 +5729,9 @@ mod x86_64_machine_tests {
 
         // Store a value in shell memory, open a 36-byte file on fd 3, read its first 12 bytes
         // via a child `dd` so offset 12 lives in the kernel open file description, and capture
-        // the pre-snapshot uptime. `tsc-early` is what Linux runs on until it has refined the TSC
-        // frequency, about a second into boot; the guest waits for the clocksource it will keep.
+        // the pre-snapshot uptime. Until Linux has refined the TSC frequency, about a second into
+        // boot, it runs on `refined-jiffies` and then `tsc-early`; the guest waits for one of the
+        // two clocksources it may keep.
         write_console_with_tail(
             &mut machine,
             b"MEM_VAL=vivid_mem_7391_keep\n\
@@ -5740,7 +5741,7 @@ mod x86_64_machine_tests {
               N=0\n\
               while [ $N -lt 10 ] \
               && read -r CS < /sys/devices/system/clocksource/clocksource0/current_clocksource \
-              && [ \"$CS\" = tsc-early ]; do sleep 1; N=$((N+1)); done\n\
+              && [ \"$CS\" != tsc ] && [ \"$CS\" != kvm-clock ]; do sleep 1; N=$((N+1)); done\n\
               read -r UP0 _ < /proc/uptime\n\
               CS0=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
               echo \"PR\"\"EP:P1=$P1:UP0=$UP0:CS0=$CS0:END\"\n",
