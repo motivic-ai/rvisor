@@ -8398,9 +8398,9 @@ NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B valu
     ./target/object_scan_base --only-create-or-open
     ./target/object_scan_new  --only-create-or-open
     ```
-- **Commits:** base `e7ba0803`; change `07ffef4f`. The tree that ran the alternating pairs and the first three full runs was this commit's before it was committed, without the reaper and small-catalog rows of the bench; the three further runs ran the bench as committed.
+- **Commits:** base `e7ba0803`; change `07ffef4f`. The tree that ran the alternating pairs and the first three full runs was this commit's before it was committed, without the reaper and small-catalog rows of the bench; the three further runs ran the bench as committed there. The three runs after the first review ran at `944a276a`, which changes how the bench measures those rows (below) and includes `main` up to `f725b5fc`.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`bench` profile, optimized).
-- **Machine:** x86-64 Intel(R) Xeon(R) Platinum 8488C (1 socket, 32 cores / 64 threads), 247 GiB RAM, Linux `7.0.0-1014-aws`. **Shared host:** 1-minute load average 11.00–12.34 during the alternating pairs and 7.69–10.62 during the three full runs.
+- **Machine:** x86-64 Intel(R) Xeon(R) Platinum 8488C (1 socket, 32 cores / 64 threads), 247 GiB RAM, Linux `7.0.0-1014-aws`. **Shared host:** 1-minute load average 11.00–12.34 during the alternating pairs and 7.69–10.62 during the three full runs, 4.39–8.89 during the three further runs, 6.32–7.61 during the three runs after the first review.
 - **What runs:** standalone in-memory `DataService` behind `DataServer` over loopback TCP (`127.0.0.1:0`).
   - Phase 1 seeds 1,000,000 named objects across 1,000 namespaces (1,000 objects per namespace; 50% `Dict`, 25% `Counter`, 25% `Ring` with `capacity = 1`). Seeding took `1,456.5–1,713.5 ms`, so the full 1,000,000-object default is kept.
   - Phase 2 seeds 500,000 named objects in `"ns500k"` (7-byte names so all 500,000 rows fit in one 16 MiB `ListObjects` frame: `16,000,004 <= 16,777,216` bytes) plus 500,000 objects across 500 other namespaces (`1,104.1–1,106.1 ms` to seed).
@@ -8440,9 +8440,9 @@ NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B valu
 
 ### What the numbers show and do not show
 
-- **Existing-name lookup (`CreateOrOpenObject` and `OpenObject`):** In the in-process model at 1,000,000 cold-cache random entries, `HashMap<String, BTreeMap<String, u64>>` costs ~595–599 ns/op versus ~422–436 ns/op for `HashMap<(String, String), u64>` (clone) and ~408–421 ns/op (zero-alloc) — about 165–180 ns extra per lookup, while beating `BTreeMap<(String, String), u64>` (~868–932 ns/op) by ~300 ns/op. Through the loopback TCP service, a single RPC round-trip is ~25 us, so the ~165 ns map difference disappears into transport and shared-host variance: across three alternating base/new pairs, `new / base` is `0.910–1.114` (median `0.996`), and p99 is `39.0–39.9 us` vs `38.3–45.2 us`. `OpenObject` matches `CreateOrOpenObject` existing (`146.6–153.4k ops/s`, p50 `24.7–24.9 us`, p99 `38.7–39.1 us`).
-- **Page latency vs `ListObjects`:** An `ObjectScan` page of 200 objects takes ~37–41 us p50 at start, middle, and end of both a 1,000-object namespace and a 500,000-object namespace (two `500k start` phases shifted to ~345–354 us p50 on this shared host, as whole phases do on this host in the crate's other loopback benchmarks, while Run 2 sat at `37.6 us`). On the same 500,000-object namespace in a 1,000,000-object catalog, `ListObjects` takes `483–495 ms` median (~12,700x slower per call) because it scans all 1,000,000 `by_id` entries and ships ~16 MiB in one frame.
-- **Writer contention during continuous scanning:** Four writer threads doing creates and deletes drop from `45.3–62.9k ops/s` (p50 `25.1–25.2 us`, p99 `367.7–438.1 us`) without a viewer to `26.1–28.0k ops/s` (p50 `25.5–26.0 us`, p99 `631.2–734.1 us`) while one viewer continuously walks `ObjectScan` at `1,431–2,484 pages/s`. Writers stay sub-millisecond at p99. Both rows carry a `max` of ~26–30 ms. The three further runs below measure where it comes from and separate the viewer from it.
+- **Existing-name lookup (`CreateOrOpenObject` and `OpenObject`):** In the in-process model at 1,000,000 cold-cache random entries, over the nine full runs in this entry, `HashMap<String, BTreeMap<String, u64>>` costs `592–653 ns/op` versus `422–458 ns/op` for `HashMap<(String, String), u64>` (clone) and `408–478 ns/op` (zero-alloc): `158–198 ns` more than the clone lookup, run by run. `BTreeMap<(String, String), u64>` costs `855–941 ns/op`. Through the loopback TCP service, a single RPC round-trip is ~25 us, so the map difference disappears into transport and shared-host variance: across three alternating base/new pairs, `new / base` is `0.910–1.114` (median `0.996`), and p99 is `39.0–39.9 us` vs `38.3–45.2 us`. `OpenObject` matches `CreateOrOpenObject` existing (`146.6–153.4k ops/s`, p50 `24.7–24.9 us`, p99 `38.7–39.1 us` in the first three runs).
+- **Page latency vs `ListObjects`:** Over the nine full runs, an `ObjectScan` page of 200 objects takes `37.1–50.4 us` p50 at the middle and end of a 500,000-object namespace and `28.1–59.0 us` at any cursor of a 1,000-object namespace. At the start cursor of the large namespace, which is the first phase after seeding, three runs show `345–356 us` and six `37.6–46.6 us`; whole phases shift like this on this shared host in the crate's other loopback benchmarks. On the same 500,000-object namespace in a 1,000,000-object catalog, `ListObjects` takes `483–543 ms` median, because it scans all 1,000,000 `by_id` entries and ships ~16 MiB in one frame.
+- **Writer contention during continuous scanning:** Four writer threads doing creates and deletes drop from `45.3–62.9k ops/s` (p50 `25.1–25.2 us`, p99 `367.7–438.1 us`) without a viewer to `26.1–28.0k ops/s` (p50 `25.5–26.0 us`, p99 `631.2–734.1 us`) while one viewer continuously walks `ObjectScan` at `1,431–2,484 pages/s`. Writers stay sub-millisecond at p99. Both rows carry a `max` of ~26–30 ms. The later runs below look at where it comes from.
 - **Not shown:** durability (`fdatasync` WAL or Raft quorum commits), mTLS overhead, worst-case kind-filter pages hitting the 4,096-examined cap on every page, queues with large numbers of unswept expired messages, arm64, or an idle host.
 
 ### Three further runs: the reaper's pass, and the churn rows on a small catalog
@@ -8459,16 +8459,34 @@ Added to the bench after the three runs above, and run three more times with the
 | Churn, 10,000 objects, one viewer | 121,654 ops/s (p99 70.5 us, max 5.0 ms) | 134,230 ops/s (p99 59.7 us, max 1.2 ms) | 127,410 ops/s (p99 61.3 us, max 5.1 ms) |
 | Viewer during churn, 10,000 objects | 15,660 pages/s (p50 58.2 us) | 10,527 pages/s (p50 38.8 us) | 21,188 pages/s (p50 41.3 us) |
 
-- One reaper tick takes `87–95 ms` at 1,000,000 objects, longer than the 25 ms between ticks, against `0.24–0.31 ms` at 10,000. It makes two passes over the catalog under its read lock (one filters rings, one clones every entry) and then visits every cloned entry outside the lock. This is the service as it is on `main`, not part of this change. The time under the lock was not measured separately; the `max` of `26–41 ms` on the churn rows at this size, against `1–5 ms` on the small catalog, is what a create or delete waiting out the cloning pass would show. Creates and deletes do `43.6–75.0k ops/s` at 1,000,000 objects against `130–150k ops/s` on the small catalog, with or without a viewer.
-- On the small catalog, where the reaper's pass is short, one viewer walking continuously leaves creates and deletes at `0.81`, `0.91` and `0.98` of their throughput without it (`121.7–134.2k` against `130.3–150.2k ops/s`; the two ranges overlap).
-- At 1,000,000 objects the same viewer leaves them at `0.47–0.70` (`30.7–34.9k` against `43.6–75.0k ops/s`). These runs do not separate how much of that is the viewer's own read lock and how much is its pages queueing with the writers behind the reaper's passes.
+These rows are kept as they ran. The first review found three things wrong with how they were measured: the tick was timed while the server's own reaper thread was also running, so calls collided (the `131.753 ms` maximum in run 3); the small catalog had 100 objects per namespace, so its viewer read half pages; and the viewer started before the writers. The statements below rest on the runs of the next section instead.
+
+### Three runs after the first review (`944a276a`)
+
+The bench now times the reaper tick before the server and its reaper thread start, gives the small catalog 10 namespaces of 1,000 objects so the viewer reads pages of 200, and starts the viewer on the same barrier as the writers. Same command, three runs (1-minute load `6.32–7.61`). The other rows are in the raw output at the end of this entry.
+
+| Row | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Reaper tick alone, 1,000,000-object catalog (median of 5 calls; range) | 107.394 ms (105.901–111.812) | 108.329 ms (105.040–112.571) | 109.847 ms (107.911–114.796) |
+| Reaper tick alone, 10,000-object catalog | 0.294 ms (0.285–0.525) | 0.326 ms (0.301–0.519) | 0.300 ms (0.277–0.551) |
+| Churn, 1,000,000 objects, no viewer | 35,312 ops/s (p99 469.9 us, max 41.5 ms) | 45,443 ops/s (p99 419.5 us, max 41.2 ms) | 52,862 ops/s (p99 411.9 us, max 41.4 ms) |
+| Churn, 1,000,000 objects, one viewer | 25,134 ops/s (p99 654.1 us, max 43.7 ms) | 27,639 ops/s (p99 665.6 us, max 44.9 ms) | 23,514 ops/s (p99 665.5 us, max 42.0 ms) |
+| Viewer / no viewer, 1,000,000 objects | 0.71 | 0.61 | 0.44 |
+| Churn, 10,000 objects, no viewer | 127,206 ops/s (p99 146.5 us, max 5.3 ms) | 141,919 ops/s (p99 49.4 us, max 5.2 ms) | 123,577 ops/s (p99 152.8 us, max 5.8 ms) |
+| Churn, 10,000 objects, one viewer | 114,790 ops/s (p99 308.9 us, max 5.3 ms) | 97,451 ops/s (p99 368.1 us, max 1.6 ms) | 109,745 ops/s (p99 338.7 us, max 1.1 ms) |
+| Viewer / no viewer, 10,000 objects | 0.90 | 0.69 | 0.89 |
+| Viewer during churn, 10,000 objects | 6,279 pages/s (p50 51.7 us) | 4,410 pages/s (p50 81.4 us) | 2,642 pages/s (p50 405.8 us) |
+
+- **The reaper's tick.** Timed alone, one `tick_reaper` call takes `105–115 ms` at 1,000,000 objects (medians `107.4–109.8 ms`), four times the 25 ms between ticks, and `0.28–0.55 ms` at 10,000. It makes two passes over the catalog under its read lock (one filters rings, one clones every entry) and then visits every cloned entry outside the lock; the time under the lock was not measured separately. This is the service as it is on `main`, not part of this change. The reviewer timed the same call alone on this branch before `main` was merged into it and got medians of `86.8–88.8 ms`; those runs and these were not made back to back, so the difference is not attributed here.
+- **The viewer's cost, small catalog.** With full pages, one viewer walking continuously leaves creates and deletes at `0.90`, `0.69` and `0.89` of their throughput (`97.5–114.8k` against `123.6–141.9k ops/s`; the ranges do not overlap) and raises their p99 from `49–153 us` to `309–368 us`. The half-page rows of the previous section (`0.81–0.98`, overlapping ranges) understated it.
+- **At 1,000,000 objects** creates and deletes do `35.3–52.9k ops/s` without a viewer and `23.5–27.6k` with one (`0.44–0.71`), with a `max` of `41–45 ms` either way against `1–6 ms` on the small catalog. No run has the reaper off, so these runs do not separate the reaper's passes, the viewer's read lock and the larger working set of the catalog from one another.
 
 ### Decision
 
-- **Adopted: `CatalogState.by_name` as a map from namespace to an ordered map of names**, replacing the hash map keyed by `(namespace, name)`. Opening an existing name through the service is unchanged within the spread (`new / base` `0.910`, `0.996`, `1.114` over three alternating pairs), and the model's extra `165–180 ns` per lookup is under 1 percent of a 25 us request. One structure owns the names; `ObjectScan` reads a page from it in `37–41 us` at any cursor in a 500,000-object namespace, where `ListObjects` takes `483–495 ms`.
-- **Rejected: one ordered map keyed by `(namespace, name)`.** In the model it costs `868–932 ns` per lookup against `595–599 ns`, and a lookup has to build an owned key or go through a borrow wrapper.
-- **Accepted cost:** a continuous viewer takes up to a fifth of create and delete throughput on a catalog small enough to measure it alone (ratios `0.81–0.98`, overlapping ranges). A dashboard asks for a page when a person does.
-- **Not decided here, and not caused by this change:** the reaper's pass over the whole catalog on every tick. At 1,000,000 objects it dominates create and delete throughput and the tail of every catalog write. It is tracked separately.
+- **Adopted: `CatalogState.by_name` as a map from namespace to an ordered map of names**, replacing the hash map keyed by `(namespace, name)`. Opening an existing name through the service is unchanged within the spread (`new / base` `0.910`, `0.996`, `1.114` over three alternating pairs), and the model's extra `158–198 ns` per lookup is under 1 percent of a 25 us request. One structure owns the names; `ObjectScan` reads a page from it in `37–50 us` p50 at the middle and end of a 500,000-object namespace, where `ListObjects` takes `483–543 ms`.
+- **Rejected: one ordered map keyed by `(namespace, name)`.** In the model it costs `855–941 ns` per lookup against `592–653 ns`, and a lookup has to build an owned key or go through a borrow wrapper.
+- **Accepted cost:** one viewer walking full pages continuously takes a tenth to a third of create and delete throughput on a 10,000-object catalog (ratios `0.69–0.90`) and raises their p99 from `49–153 us` to `309–368 us`. That is the worst case of the read, a walk that never pauses; a dashboard asks for a page when a person does.
+- **Not decided here, and not caused by this change:** the reaper's pass over the whole catalog on every tick, `105–115 ms` at 1,000,000 objects. Creates and deletes at that size do `35–53k ops/s` against `124–142k` on the small catalog, with maxima of `41–45 ms`; how much of that is the reaper was not isolated. It is tracked in #1802.
 
 ### Raw output, alternating base vs new pairs (`--only-create-or-open`)
 
@@ -8700,4 +8718,93 @@ MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   628.38 ms   628.4 ns/op   
 MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  940.87 ms   940.9 ns/op    1.06 M/s
 MODEL BTreeMap<(String,String),u64> [alt, clone]      926.53 ms   926.5 ns/op    1.08 M/s
 ===== END FURTHER FULL RUN 3 exit=0 (after: 8.89 6.78 6.60 7/4219 3928525) =====
+```
+
+### Raw output, the three runs after the first review (`944a276a`)
+
+```text
+===== REVIEW-FIX FULL RUN 1 (before: 7.57 7.16 6.68 8/4136 389681) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1460.3 ms
+Reaper tick, 1000000-object catalog              med  107.394 ms  (105.901-111.812, 5 calls)
+CreateOrOpenObject existing (4t, rand)           149907 ops/s  p50=   25.1us  p99=   39.2us  max=   606.6us  (n=100000)
+OpenObject existing (4t, rand)                   152567 ops/s  p50=   24.9us  p99=   38.5us  max=   553.4us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.8us  p99=   87.7us  max=   441.1us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.5us  p99=   53.1us  max=    55.7us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.4us  p99=   58.8us  max=   411.3us  (pages=300)
+Create+Delete churn (4t, no viewer)               35312 ops/s  p50=   25.1us  p99=  469.9us  max= 41531.8us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               25134 ops/s  p50=   25.7us  p99=  654.1us  max= 43725.6us  (n=40000)
+  viewer while writers ran                         1235 pg/s   p50=  415.3us  p99=29358.8us  max= 42897.8us  (pages=1965)
+Reaper tick, 10k catalog                         med    0.294 ms  (0.285-0.525, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     127206 ops/s  p50=   24.6us  p99=  146.5us  max=  5310.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     114790 ops/s  p50=   24.8us  p99=  308.9us  max=  5337.7us  (n=40000)
+  viewer while writers ran                         6279 pg/s   p50=   51.7us  p99=  609.3us  max=  4682.7us  (pages=2188)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1108.5 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=  355.6us  p99=  633.6us  max=   703.1us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.5us  p99=   50.8us  max=    54.5us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.1us  p99=   48.9us  max=    63.2us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 461.10ms  med= 490.52ms  max= 505.47ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     438.96 ms   439.0 ns/op    2.28 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       410.07 ms   410.1 ns/op    2.44 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   620.20 ms   620.2 ns/op    1.61 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  934.28 ms   934.3 ns/op    1.07 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      941.27 ms   941.3 ns/op    1.06 M/s
+===== END REVIEW-FIX FULL RUN 1 exit=0 (after: 7.61 7.23 6.71 11/4180 398110) =====
+===== REVIEW-FIX FULL RUN 2 (before: 7.61 7.23 6.71 19/4180 398111) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1465.4 ms
+Reaper tick, 1000000-object catalog              med  108.329 ms  (105.040-112.571, 5 calls)
+CreateOrOpenObject existing (4t, rand)           146298 ops/s  p50=   25.3us  p99=   40.2us  max=   638.6us  (n=100000)
+OpenObject existing (4t, rand)                   150120 ops/s  p50=   24.9us  p99=   39.0us  max=   574.1us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   59.0us  p99=  512.4us  max=   581.4us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   47.8us  p99=   64.0us  max=    68.1us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   48.3us  p99=   65.1us  max=    69.0us  (pages=300)
+Create+Delete churn (4t, no viewer)               45443 ops/s  p50=   25.1us  p99=  419.5us  max= 41209.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               27639 ops/s  p50=   25.6us  p99=  665.6us  max= 44902.6us  (n=40000)
+  viewer while writers ran                         1709 pg/s   p50=  301.4us  p99=  812.1us  max= 44868.5us  (pages=2474)
+Reaper tick, 10k catalog                         med    0.326 ms  (0.301-0.519, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     141919 ops/s  p50=   24.6us  p99=   49.4us  max=  5158.5us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)      97451 ops/s  p50=   24.8us  p99=  368.1us  max=  1649.6us  (n=40000)
+  viewer while writers ran                         4410 pg/s   p50=   81.4us  p99=  642.6us  max=  1514.8us  (pages=1810)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1108.0 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   40.8us  p99=  563.7us  max=   715.4us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.3us  p99=   51.7us  max=    54.0us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.4us  p99=   50.9us  max=    53.0us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 463.04ms  med= 501.07ms  max= 509.54ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     433.92 ms   433.9 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       415.49 ms   415.5 ns/op    2.41 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   591.81 ms   591.8 ns/op    1.69 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  854.52 ms   854.5 ns/op    1.17 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      896.07 ms   896.1 ns/op    1.12 M/s
+===== END REVIEW-FIX FULL RUN 2 exit=0 (after: 6.93 7.10 6.68 12/4146 403220) =====
+===== REVIEW-FIX FULL RUN 3 (before: 6.93 7.10 6.68 19/4145 403224) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1478.6 ms
+Reaper tick, 1000000-object catalog              med  109.847 ms  (107.911-114.796, 5 calls)
+CreateOrOpenObject existing (4t, rand)           145395 ops/s  p50=   25.2us  p99=   39.2us  max=   585.5us  (n=100000)
+OpenObject existing (4t, rand)                   152032 ops/s  p50=   24.9us  p99=   39.2us  max=   602.9us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.9us  p99=   53.0us  max=   226.7us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   40.0us  p99=   57.0us  max=   107.5us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.9us  p99=   55.6us  max=    57.8us  (pages=300)
+Create+Delete churn (4t, no viewer)               52862 ops/s  p50=   25.0us  p99=  411.9us  max= 41373.4us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               23514 ops/s  p50=   25.7us  p99=  665.5us  max= 41985.8us  (n=40000)
+  viewer while writers ran                         1243 pg/s   p50=  415.0us  p99=28302.6us  max= 42131.5us  (pages=2115)
+Reaper tick, 10k catalog                         med    0.300 ms  (0.277-0.551, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     123577 ops/s  p50=   24.7us  p99=  152.8us  max=  5779.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     109745 ops/s  p50=   24.6us  p99=  338.7us  max=  1062.2us  (n=40000)
+  viewer while writers ran                         2642 pg/s   p50=  405.8us  p99=  664.5us  max=  1221.8us  (pages=963)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1124.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   37.9us  p99=  306.0us  max=   399.0us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.4us  p99=   49.4us  max=    51.3us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.4us  p99=   50.0us  max=    50.8us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 457.38ms  med= 492.28ms  max= 493.47ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     433.89 ms   433.9 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       410.53 ms   410.5 ns/op    2.44 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   612.48 ms   612.5 ns/op    1.63 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  886.64 ms   886.6 ns/op    1.13 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      903.26 ms   903.3 ns/op    1.11 M/s
+===== END REVIEW-FIX FULL RUN 3 exit=0 (after: 6.32 6.95 6.64 4/4134 408356) =====
 ```
