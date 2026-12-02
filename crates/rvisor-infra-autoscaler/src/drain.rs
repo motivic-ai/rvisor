@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use rvisor_infra_scheduler::check_host_guardrails;
 use rvisor_protocol::{
     BlobId, Digest, HostProbe, JobId, JobRuntime, JobTier, LeaseTerm, PlacementEpoch,
-    PreemptionOutcome, ShapeClassId, TenantId, WorkerId,
+    PreemptionOutcome, ShapeClassId, TenantId, WorkerId, format_worker_id,
 };
 
 use crate::cloud::{CloudDriver, CloudInstanceId, NoticeSource};
@@ -679,7 +679,7 @@ impl DrainOrchestrator {
         if !ack.accepted {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} rejected drain cordon",
-                source.worker_id
+                format_worker_id(source.worker_id)
             )));
         }
 
@@ -715,7 +715,7 @@ impl DrainOrchestrator {
         if source.reclaimable {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} is reclaimable and cannot host JobTier::OnDemand workloads",
-                source.worker_id
+                format_worker_id(source.worker_id)
             )));
         }
 
@@ -755,7 +755,9 @@ impl DrainOrchestrator {
         {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} lacks sufficient preemptible spot capacity: available ({freed_cpu} mCPU, {freed_mem} MiB) < needed ({} mCPU, {} MiB)",
-                source.worker_id, demand.needed_cpu_millis, demand.needed_memory_mib
+                format_worker_id(source.worker_id),
+                demand.needed_cpu_millis,
+                demand.needed_memory_mib
             )));
         }
 
@@ -796,14 +798,14 @@ impl DrainOrchestrator {
         let Some(ref instance_id) = source.instance_id else {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} has no cloud instance_id for termination confirmation",
-                source.worker_id
+                format_worker_id(source.worker_id)
             )));
         };
         let conf = driver.confirm_terminated(instance_id)?;
         if !conf.confirmed_terminated {
             return Err(AutoscalerError::Drain(format!(
                 "refusing no-notice recovery for worker {} ({}): cloud state is {:?} (not confirmed terminated)",
-                source.worker_id,
+                format_worker_id(source.worker_id),
                 instance_id.as_str(),
                 conf.state
             )));

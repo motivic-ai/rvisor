@@ -4,7 +4,7 @@ use std::fmt;
 
 use rvisor_protocol::{
     Attempt, ExitReason, JobId, JobKind, JobRuntime, LeaderTerm, PlacementEpoch, RequestId,
-    ShardId, WireError, WorkerId,
+    ShardId, WireError, WorkerId, format_worker_id,
 };
 
 /// Reason an exit's result blob is rejected by [`crate::ShardLog::append_exit_with_result`].
@@ -164,6 +164,15 @@ pub enum LogError {
     Io(std::io::Error),
 }
 
+fn placement_text((worker, attempt, epoch): (WorkerId, Attempt, PlacementEpoch)) -> String {
+    format!(
+        "(worker={}, attempt={}, epoch={})",
+        format_worker_id(worker),
+        attempt.0,
+        epoch.0
+    )
+}
+
 impl fmt::Display for LogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -263,14 +272,10 @@ impl fmt::Display for LogError {
                 got_epoch,
             } => write!(
                 f,
-                "move intent mismatch for {}: expected (worker={}, attempt={}, epoch={}), got (worker={}, attempt={}, epoch={})",
+                "move intent mismatch for {}: expected {}, got {}",
                 job_id,
-                expected_worker,
-                expected_attempt.0,
-                expected_epoch.0,
-                got_worker,
-                got_attempt.0,
-                got_epoch.0
+                placement_text((*expected_worker, *expected_attempt, *expected_epoch)),
+                placement_text((*got_worker, *got_attempt, *got_epoch))
             ),
             Self::NoOpenMoveIntent(id) => {
                 write!(f, "no open move intent for {}", id)
@@ -281,8 +286,10 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "stale exit for {}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
-                job_id, got.0, got.1.0, got.2.0
+                "stale exit for {}: expected={}, got={}",
+                job_id,
+                expected.map_or_else(|| "none".to_owned(), placement_text),
+                placement_text(*got)
             ),
             Self::UnexpectedExitResult {
                 job_id,
@@ -421,7 +428,7 @@ mod tests {
                     got_attempt: Attempt(2),
                     got_epoch: PlacementEpoch(4),
                 },
-                "move intent mismatch for job-001g000000000005: expected (worker=8, attempt=1, epoch=3), got (worker=9, attempt=2, epoch=4)",
+                "move intent mismatch for job-001g000000000005: expected (worker=worker-0000000000008, attempt=1, epoch=3), got (worker=worker-0000000000009, attempt=2, epoch=4)",
             ),
             (
                 LogError::NoOpenMoveIntent(id),
@@ -433,7 +440,15 @@ mod tests {
                     expected: None,
                     got,
                 },
-                "stale exit for job-001g000000000005: expected=None, got=(worker=9, attempt=2, epoch=4)",
+                "stale exit for job-001g000000000005: expected=none, got=(worker=worker-0000000000009, attempt=2, epoch=4)",
+            ),
+            (
+                LogError::StaleExit {
+                    job_id: id,
+                    expected: Some((8, Attempt(1), PlacementEpoch(3))),
+                    got,
+                },
+                "stale exit for job-001g000000000005: expected=(worker=worker-0000000000008, attempt=1, epoch=3), got=(worker=worker-0000000000009, attempt=2, epoch=4)",
             ),
             (
                 LogError::UnexpectedExitResult {
