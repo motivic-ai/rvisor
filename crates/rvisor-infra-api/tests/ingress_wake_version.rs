@@ -17,7 +17,7 @@ use rvisor_infra_api::{
     IngressWakeupRequest, IngressWakeupResult, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{Attempt, JobId, LeaderTerm, PlacementEpoch, PlacementRecord};
 
 const ADMIN_KEY: &str = "wake-version-admin-key-01";
 const TENANT_ID: u64 = 10;
@@ -1671,13 +1671,23 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
 
+    // Create real sandboxes owned by tenant 10 so B3 tenant validation genuinely passes.
+    let job1_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
+    assert_eq!(job1_resp.status, 201, "body={}", job1_resp.body);
+    let job1 = json_str(&job1_resp.body, "job_id").unwrap();
+    let job2_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
+    assert_eq!(job2_resp.status, 201, "body={}", job2_resp.body);
+    let job2 = json_str(&job2_resp.body, "job_id").unwrap();
+
     // 1. Create hostname A with full non-default pool settings and one replica.
     let create_a = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-shared","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19301","state":"ready","reported_load_score":3}]}}"#,
+        &format!(
+            r#"{{"hostname":"a.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-shared","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{{"job_id":"{job1}","endpoint":"127.0.0.1:19301","state":"ready","reported_load_score":3}}]}}}}"#
+        ),
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);
 
@@ -1723,7 +1733,9 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-shared","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19301","state":"ready"},{"job_id":"0:2","endpoint":"127.0.0.1:19302","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"b.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-shared","replicas":[{{"job_id":"{job1}","endpoint":"127.0.0.1:19301","state":"ready"}},{{"job_id":"{job2}","endpoint":"127.0.0.1:19302","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(up_b.status, 201, "body={}", up_b.body);
     let v_up = json_u64(&up_b.body, "directory_version").unwrap();
@@ -1789,9 +1801,15 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         json_u64(&lookup("b.apps.rvisor.local").body, "network_id"),
         Some(77)
     );
+    // Restore tenant 10's own network_id before tenant 10 empties replicas omitting `network_id`.
+    patch_via("a.apps.rvisor.local", r#""network_id":10"#);
+    assert_eq!(
+        json_u64(&lookup("b.apps.rvisor.local").body, "network_id"),
+        Some(10)
+    );
 
-    // 5. Explicit `"replicas": []` empties both hostnames (also works for tenant caller
-    //    omitting `network_id`).
+    // 5. Explicit `"replicas": []` empties both hostnames (works for tenant caller
+    //    omitting `network_id` when the service is on the caller's owned network).
     let empty_resp = http_req(
         addr,
         Some(&key_a),
@@ -1976,4 +1994,607 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
         "body={}",
         wake_b.body
     );
+}
+
+fn parse_job_id(s: &str) -> JobId {
+    let (shard, seq) = s.split_once(':').expect("job_id shard:seq");
+    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+}
+
+#[test]
+fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    for (tid, name) in [(10u64, "alpha"), (20u64, "beta")] {
+        tenants
+            .create_tenant(TenantRecord::new(tid, name, TenantQuotaMode::HomeShard))
+            .unwrap();
+    }
+    let key_a = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let key_b = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
+
+    let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
+        )
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_tenants(tenants)
+        .with_ingress(dir.clone()),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // Create one real sandbox for tenant 10 (unplaced -> default network 10) and one for tenant 20.
+    let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
+    assert_eq!(job_a_resp.status, 201, "body={}", job_a_resp.body);
+    let job_a = json_str(&job_a_resp.body, "job_id").unwrap();
+
+    let job_b_resp = http_req(addr, Some(&key_b), "POST", "/v1/sandboxes", "{}");
+    assert_eq!(job_b_resp.status, 201, "body={}", job_b_resp.body);
+    let job_b = json_str(&job_b_resp.body, "job_id").unwrap();
+    shared_log
+        .append_placement(
+            LeaderTerm(1),
+            PlacementRecord::assigned(
+                parse_job_id(&job_b),
+                1,
+                Attempt(1),
+                PlacementEpoch(1),
+                2002,
+                0,
+            ),
+        )
+        .unwrap();
+
+    let lookup = |host: &str| {
+        http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!("/v1/ingress/lookup?host={host}"),
+            "",
+        )
+    };
+
+    // Case (a1): Admin writes a foreign tenant's replica on tenant 10's service;
+    // tenant 10 omits both `network_id` and `replicas` when adding a second host.
+    // Must be refused without revealing tenant 20's job_id.
+    let seed_foreign_rep = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        &format!(
+            r#"{{"hostname":"a1.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-foreign-rep","network_id":10,"replicas":[{{"job_id":"{job_b}","endpoint":"127.0.0.1:19501","state":"ready"}}]}}}}"#
+        ),
+    );
+    assert_eq!(
+        seed_foreign_rep.status, 201,
+        "body={}",
+        seed_foreign_rep.body
+    );
+    let v_before_a1 = dir.directory_version();
+    let r_a1 = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b1.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-rep"}}"#,
+    );
+    assert_eq!(
+        r_a1.status, 403,
+        "case (a1) must reject inherited foreign replica; body={}",
+        r_a1.body
+    );
+    assert!(
+        r_a1.body.contains("replicas"),
+        "expected refusal naming replicas; body={}",
+        r_a1.body
+    );
+    assert!(
+        !r_a1.body.contains(&job_b),
+        "must not leak foreign job_id {job_b}; body={}",
+        r_a1.body
+    );
+    assert_eq!(lookup("b1.apps.rvisor.local").status, 404);
+    assert_eq!(dir.directory_version(), v_before_a1);
+
+    // Case (a2): Admin writes a nonexistent replica on tenant 10's service;
+    // tenant 10 omits both fields. Response must match (a1) so existence is not revealed.
+    let seed_missing_rep = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"0:9999","endpoint":"127.0.0.1:19502","state":"ready"}]}}"#,
+    );
+    assert_eq!(
+        seed_missing_rep.status, 201,
+        "body={}",
+        seed_missing_rep.body
+    );
+    let r_a2 = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b2.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-missing-rep"}}"#,
+    );
+    assert_eq!(
+        r_a2.status, 403,
+        "case (a2) must reject inherited nonexistent replica; body={}",
+        r_a2.body
+    );
+    assert_eq!(
+        r_a2.body, r_a1.body,
+        "foreign vs nonexistent inherited replica must produce identical body"
+    );
+    assert!(!r_a2.body.contains("0:9999"), "body={}", r_a2.body);
+    assert_eq!(lookup("b2.apps.rvisor.local").status, 404);
+
+    // Case (a3): Admin writes a foreign network_id (77) on tenant 10's service (with tenant 10's own job);
+    // tenant 10 omits both `network_id` and `replicas`.
+    let seed_foreign_net = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        &format!(
+            r#"{{"hostname":"a3.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-foreign-net","network_id":77,"replicas":[{{"job_id":"{job_a}","endpoint":"127.0.0.1:19503","state":"ready"}}]}}}}"#
+        ),
+    );
+    assert_eq!(
+        seed_foreign_net.status, 201,
+        "body={}",
+        seed_foreign_net.body
+    );
+    let v_before_a3 = dir.directory_version();
+    let r_a3 = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b3.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net"}}"#,
+    );
+    assert_eq!(
+        r_a3.status, 403,
+        "case (a3) must reject inherited foreign network_id; body={}",
+        r_a3.body
+    );
+    assert!(r_a3.body.contains("network_id"), "body={}", r_a3.body);
+    assert_eq!(lookup("b3.apps.rvisor.local").status, 404);
+    assert_eq!(dir.directory_version(), v_before_a3);
+
+    // Case (b): On that same service with network_id=77, tenant 10 PUTs `"replicas": []`
+    // omitting `network_id`. Must still be refused because resolved network_id (77) != 10.
+    let r_b = http_req(
+        addr,
+        Some(&key_a),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b3.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net","replicas":[]}}"#,
+    );
+    assert_eq!(
+        r_b.status, 403,
+        "case (b) must reject inherited network_id with empty replicas; body={}",
+        r_b.body
+    );
+    assert!(r_b.body.contains("network_id"), "body={}", r_b.body);
+    assert_eq!(lookup("b3.apps.rvisor.local").status, 404);
+    assert_eq!(dir.directory_version(), v_before_a3);
+
+    // Case (a4): Foreign network_id with already-empty replicas, tenant omits both fields.
+    let seed_foreign_net_empty = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"a4.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-foreign-net-empty","network_id":77,"replicas":[]}}"#,
+    );
+    assert_eq!(
+        seed_foreign_net_empty.status, 201,
+        "body={}",
+        seed_foreign_net_empty.body
+    );
+    let r_a4 = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b4.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net-empty"}}"#,
+    );
+    assert_eq!(
+        r_a4.status, 403,
+        "case (a4) must reject inherited foreign network_id on empty pool; body={}",
+        r_a4.body
+    );
+    assert!(r_a4.body.contains("network_id"), "body={}", r_a4.body);
+    assert_eq!(lookup("b4.apps.rvisor.local").status, 404);
+
+    // Positive check: tenant 10 overriding both fields to its own network & empty replicas succeeds.
+    let r_ok = http_req(
+        addr,
+        Some(&key_a),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b3.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net","network_id":10,"replicas":[]}}"#,
+    );
+    assert_eq!(r_ok.status, 201, "body={}", r_ok.body);
+}
+
+#[test]
+fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
+    let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        )
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_ingress(dir.clone()),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    let seed = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth_mode":"public","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
+    );
+    assert_eq!(seed.status, 201, "body={}", seed.body);
+    let v0 = dir.directory_version();
+
+    let bad_targets: &[(&str, &str)] = &[
+        (
+            "network_id string",
+            r#""service_id":"svc-types","network_id":"abc""#,
+        ),
+        (
+            "network_id bool",
+            r#""service_id":"svc-types","network_id":true"#,
+        ),
+        (
+            "network_id negative",
+            r#""service_id":"svc-types","network_id":-1"#,
+        ),
+        (
+            "network_id float",
+            r#""service_id":"svc-types","network_id":1.5"#,
+        ),
+        (
+            "network_id array",
+            r#""service_id":"svc-types","network_id":[]"#,
+        ),
+        (
+            "network_id object",
+            r#""service_id":"svc-types","network_id":{}"#,
+        ),
+        (
+            "target.tenant_id string",
+            r#""service_id":"svc-types","tenant_id":"10""#,
+        ),
+        (
+            "target.tenant_id bool",
+            r#""service_id":"svc-types","tenant_id":true"#,
+        ),
+        (
+            "target.tenant_id negative",
+            r#""service_id":"svc-types","tenant_id":-1"#,
+        ),
+        ("service_id number", r#""service_id":123"#),
+        ("service_id bool", r#""service_id":true"#),
+        (
+            "balancing_policy number",
+            r#""service_id":"svc-types","balancing_policy":123"#,
+        ),
+        (
+            "balancing_policy bool",
+            r#""service_id":"svc-types","balancing_policy":true"#,
+        ),
+        (
+            "balancing_policy array",
+            r#""service_id":"svc-types","balancing_policy":[]"#,
+        ),
+        (
+            "balancing_policy.kind number",
+            r#""service_id":"svc-types","balancing_policy":{"kind":123}"#,
+        ),
+        (
+            "balancing_policy.key number",
+            r#""service_id":"svc-types","balancing_policy":{"kind":"bounded_consistent_hash","key":123}"#,
+        ),
+        (
+            "balancing_policy.key bool",
+            r#""service_id":"svc-types","balancing_policy":{"kind":"bounded_consistent_hash","key":true}"#,
+        ),
+        (
+            "balancing_policy.load_bound string",
+            r#""service_id":"svc-types","balancing_policy":{"kind":"bounded_consistent_hash","load_bound":"125"}"#,
+        ),
+        (
+            "scale_from_zero string",
+            r#""service_id":"svc-types","scale_from_zero":"true""#,
+        ),
+        (
+            "scale_from_zero number",
+            r#""service_id":"svc-types","scale_from_zero":1"#,
+        ),
+        (
+            "drain_timeout_ms string",
+            r#""service_id":"svc-types","drain_timeout_ms":"5000""#,
+        ),
+        (
+            "drain_timeout_ms bool",
+            r#""service_id":"svc-types","drain_timeout_ms":true"#,
+        ),
+        (
+            "drain_timeout_ms negative",
+            r#""service_id":"svc-types","drain_timeout_ms":-1"#,
+        ),
+        (
+            "hold_timeout_ms string",
+            r#""service_id":"svc-types","hold_timeout_ms":"5000""#,
+        ),
+        (
+            "hold_timeout_ms bool",
+            r#""service_id":"svc-types","hold_timeout_ms":true"#,
+        ),
+        (
+            "hold_timeout_ms negative",
+            r#""service_id":"svc-types","hold_timeout_ms":-1"#,
+        ),
+        (
+            "max_held string",
+            r#""service_id":"svc-types","max_held":"16""#,
+        ),
+        (
+            "max_held bool",
+            r#""service_id":"svc-types","max_held":true"#,
+        ),
+        (
+            "max_held negative",
+            r#""service_id":"svc-types","max_held":-1"#,
+        ),
+        (
+            "auth_mode number",
+            r#""service_id":"svc-types","auth_mode":123"#,
+        ),
+        (
+            "auth_mode bool",
+            r#""service_id":"svc-types","auth_mode":true"#,
+        ),
+        (
+            "replicas string",
+            r#""service_id":"svc-types","replicas":"[]""#,
+        ),
+        (
+            "replicas object",
+            r#""service_id":"svc-types","replicas":{}"#,
+        ),
+        (
+            "replicas bool",
+            r#""service_id":"svc-types","replicas":true"#,
+        ),
+        (
+            "replica item string",
+            r#""service_id":"svc-types","replicas":["not-an-object"]"#,
+        ),
+        (
+            "replica.job_id number",
+            r#""service_id":"svc-types","replicas":[{"job_id":123,"endpoint":"127.0.0.1:8080"}]"#,
+        ),
+        (
+            "replica.endpoint number",
+            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":8080}]"#,
+        ),
+        (
+            "replica.state number",
+            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","state":123}]"#,
+        ),
+        (
+            "replica.state bool",
+            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","state":true}]"#,
+        ),
+        (
+            "replica.reported_load_score string",
+            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","reported_load_score":"5"}]"#,
+        ),
+        (
+            "replica.reported_load_score negative",
+            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","reported_load_score":-1}]"#,
+        ),
+    ];
+
+    for method in ["POST", "PUT"] {
+        for &(label, fields) in bad_targets {
+            let body = format!(
+                r#"{{"hostname":"typed-bad.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool",{fields}}}}}"#
+            );
+            let resp = http_req(addr, Some(ADMIN_KEY), method, "/v1/ingress/routes", &body);
+            assert_eq!(
+                resp.status, 400,
+                "method={method} case={label} expected 400, got {} body={}",
+                resp.status, resp.body
+            );
+            assert_eq!(
+                dir.directory_version(),
+                v0,
+                "method={method} case={label} must not advance directory_version"
+            );
+        }
+    }
+
+    let lookup_bad = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=typed-bad.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(lookup_bad.status, 404);
+    assert_eq!(dir.directory_version(), v0);
+}
+
+#[test]
+fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prior_tenant() {
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        )
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    let create_a = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"0:77","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
+    );
+    assert_eq!(create_a.status, 201, "body={}", create_a.body);
+
+    // Admin moves the service's only hostname from tenant 10 to tenant 20 with a patch
+    // omitting all optional pool fields. Tenant 20 must start from defaults, not tenant 10's pool.
+    let move_to_b = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"move.apps.rvisor.local","tenant_id":20,"target":{"kind":"replica_pool","service_id":"svc-reown"}}"#,
+    );
+    assert_eq!(move_to_b.status, 201, "body={}", move_to_b.body);
+
+    let lookup = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=move.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(lookup.status, 200, "body={}", lookup.body);
+    assert_eq!(json_u64(&lookup.body, "tenant_id"), Some(20));
+    assert_eq!(json_u64(&lookup.body, "network_id"), Some(20));
+    assert!(
+        lookup.body.contains(r#""kind":"round_robin""#),
+        "{}",
+        lookup.body
+    );
+    assert!(
+        lookup.body.contains(r#""scale_from_zero":false"#),
+        "{}",
+        lookup.body
+    );
+    assert_eq!(json_u64(&lookup.body, "drain_timeout_ms"), Some(10_000));
+    assert!(!lookup.body.contains("hold_timeout_ms"), "{}", lookup.body);
+    assert!(!lookup.body.contains("max_held"), "{}", lookup.body);
+    assert_eq!(
+        json_str(&lookup.body, "auth_mode").as_deref(),
+        Some("bearer_token")
+    );
+    assert!(lookup.body.contains(r#""replicas":[]"#), "{}", lookup.body);
+    assert!(!lookup.body.contains("0:77"), "{}", lookup.body);
+    assert!(!lookup.body.contains("127.0.0.1:19777"), "{}", lookup.body);
+}
+
+#[test]
+fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner_pool() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    for (tid, name) in [(10u64, "alpha"), (20u64, "beta")] {
+        tenants
+            .create_tenant(TenantRecord::new(tid, name, TenantQuotaMode::HomeShard))
+            .unwrap();
+    }
+    let key_a = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let key_b = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
+        )
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // Tenant A creates a real sandbox placed on network 1001 and registers `svc-owned-by-a`.
+    let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
+    assert_eq!(job_a_resp.status, 201, "body={}", job_a_resp.body);
+    let job_a = json_str(&job_a_resp.body, "job_id").unwrap();
+    shared_log
+        .append_placement(
+            LeaderTerm(1),
+            PlacementRecord::assigned(
+                parse_job_id(&job_a),
+                1,
+                Attempt(1),
+                PlacementEpoch(1),
+                1001,
+                0,
+            ),
+        )
+        .unwrap();
+
+    let create_a = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        &format!(
+            r#"{{"hostname":"a-own.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-owned-by-a","network_id":1001,"replicas":[{{"job_id":"{job_a}","endpoint":"127.0.0.1:19888","state":"ready"}}]}}}}"#
+        ),
+    );
+    assert_eq!(create_a.status, 201, "body={}", create_a.body);
+
+    // Tenant B posts routes for tenant A's `service_id` with omitted fields.
+    // Must get the existing service ownership refusal, before any check that could name A's jobs,
+    // and without leaking A's job_id or network_id.
+    for (host, target_body) in [
+        (
+            "b-steal1.apps.rvisor.local",
+            r#"{"kind":"replica_pool","service_id":"svc-owned-by-a","network_id":20}"#,
+        ),
+        (
+            "b-steal2.apps.rvisor.local",
+            r#"{"kind":"replica_pool","service_id":"svc-owned-by-a"}"#,
+        ),
+    ] {
+        let body = format!(r#"{{"hostname":"{host}","target":{target_body}}}"#);
+        let resp = http_req(addr, Some(&key_b), "POST", "/v1/ingress/routes", &body);
+        assert_eq!(resp.status, 403, "host={host} body={}", resp.body);
+        assert!(
+            resp.body.contains("already owned by another tenant"),
+            "host={host} expected ownership refusal, got body={}",
+            resp.body
+        );
+        assert!(
+            !resp.body.contains(&job_a),
+            "host={host} leaked tenant A job_id {job_a}; body={}",
+            resp.body
+        );
+        assert!(
+            !resp.body.contains("1001"),
+            "host={host} leaked tenant A network_id 1001; body={}",
+            resp.body
+        );
+        let lookup = http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!("/v1/ingress/lookup?host={host}"),
+            "",
+        );
+        assert_eq!(lookup.status, 404, "host={host} must not have been written");
+    }
 }
