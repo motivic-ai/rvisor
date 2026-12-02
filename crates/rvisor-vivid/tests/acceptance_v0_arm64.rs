@@ -1733,7 +1733,10 @@ fn linux_config(
         root_disk: Some(file_disk(root, false)),
         output_capacity: 0,
         agent_channel,
-        extra: ExtraDevices { disks },
+        extra: ExtraDevices {
+            disks,
+            ..Default::default()
+        },
     }
 }
 
