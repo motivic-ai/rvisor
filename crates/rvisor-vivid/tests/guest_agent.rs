@@ -400,8 +400,10 @@ fn debugfs(tool: &Path, image: &Path, request: &str) -> Vec<u8> {
 #[test]
 fn guest_agent_switches_from_initrd_to_overlay_root() {
     let Some(fixture) = fixture() else { return };
+    let named = std::env::var_os("RVISOR_VIVID_FIXTURE").is_some();
     for name in ["vmlinux", "initrd.cpio"] {
         if !fixture.join(name).try_exists().unwrap() {
+            assert!(!named, "the named fixture has no {name}");
             eprintln!("skipping guest agent test: fixture has no {name}");
             return;
         }
@@ -460,6 +462,11 @@ fn guest_agent_switches_from_initrd_to_overlay_root() {
     assert_eq!(
         exec(&["/busybox", "echo", "from lower"]),
         exited(0, b"from lower\n", b"")
+    );
+    assert_eq!(
+        exec(&["/busybox", "cat", "/sys/block/vda/ro"]),
+        exited(0, b"1\n", b""),
+        "the lower must be attached read-only",
     );
     assert_eq!(
         exec(&[
