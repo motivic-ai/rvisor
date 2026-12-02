@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-use rvisor_protocol::{HostArch, JobId, JobRuntime, JobTier, WorkerId};
+use rvisor_protocol::{GpuClass, HostArch, JobId, JobRuntime, JobTier, WorkerId};
 
 /// Minimum and default requested/limit vCPU in milli-vCPUs (`0.125 vCPU`).
 pub const MIN_VCPUS_MILLIS: u32 = 125;
@@ -99,6 +99,8 @@ pub struct JobPlacementConstraints {
     pub gpu_kind: Option<String>,
     /// Number of required GPUs (`0` for CPU-only jobs).
     pub gpu_count: u16,
+    /// Optional exact GPU class required (e.g. for GPU snapshot restore).
+    pub gpu_exact_class: Option<GpuClass>,
     /// Target scheduling region.
     pub region: String,
     /// When `true`, job must be non-bursting and placed exclusively onto
@@ -121,6 +123,7 @@ impl Default for JobPlacementConstraints {
             min_cpu_perf_score: 0.0,
             gpu_kind: None,
             gpu_count: 0,
+            gpu_exact_class: None,
             region: "us-east-1".to_string(),
             sensitive: false,
         }
@@ -187,7 +190,7 @@ impl JobPlacementConstraints {
                 self.min_cpu_perf_score,
             ));
         }
-        if self.gpu_count > 0 && self.gpu_kind.is_none() {
+        if self.gpu_count > 0 && self.gpu_kind.is_none() && self.gpu_exact_class.is_none() {
             return Err(ConstraintError::GpuCountWithoutKind(self.gpu_count));
         }
         if self.region.is_empty() {
@@ -809,7 +812,9 @@ impl WorkerCapacityLedger {
         let snap = self.snapshot(estimator, now_unix_ms);
 
         if constraints.gpu_count > 0 {
-            if self.profile.gpu_kind != constraints.gpu_kind {
+            if constraints.gpu_exact_class.is_none()
+                && self.profile.gpu_kind != constraints.gpu_kind
+            {
                 return Err(FeasibilityReject::GpuMismatch);
             }
             if snap.gpu_free < constraints.gpu_count {

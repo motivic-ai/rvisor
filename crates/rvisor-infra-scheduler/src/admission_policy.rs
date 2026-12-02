@@ -775,6 +775,10 @@ impl AmiCatalogFilterHook {
             return Vec::new();
         };
 
+        if ctx.constraints.gpu_count > 0 && ctx.constraints.gpu_exact_class.is_some() {
+            return Vec::new();
+        }
+
         let effective_sensitive = resolved.sensitive || ctx.constraints.sensitive;
         // Sensitive jobs must NEVER burst.
         if effective_sensitive && ctx.constraints.is_bursting() {
