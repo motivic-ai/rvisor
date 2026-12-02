@@ -8,7 +8,7 @@ use crate::mmio::MmioTransportState;
 use crate::queue::{MAX_QUEUE_SIZE, QueueState};
 use crate::serial::Serial8250State;
 
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 const MAX_SNAPSHOT_TRANSPORTS: usize = 32;
 const MAX_SNAPSHOT_QUEUES: usize = 2;
@@ -46,6 +46,7 @@ pub(crate) struct DecodedSnapshot<'a> {
     pub config: MachineSnapshotConfig,
     pub platform_config: &'a [u8],
     pub isa_state: &'a [u8],
+    pub machine_view: &'a [u8],
     pub devices: DeviceSnapshotState,
 }
 
@@ -164,6 +165,7 @@ pub(crate) fn encode_snapshot(
     platform_config: &[u8],
     isa_state: &[u8],
     devices: &DeviceSnapshotState,
+    machine_view: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let cfg_sec = encode_config_section(config)?;
     let dev_sec = encode_devices_section(devices)?;
@@ -171,7 +173,8 @@ pub(crate) fn encode_snapshot(
     let mut out = Vec::with_capacity(
         magic.len()
             + 4
-            + 16
+            + 20
+            + machine_view.len()
             + cfg_sec.len()
             + platform_config.len()
             + isa_state.len()
@@ -183,6 +186,7 @@ pub(crate) fn encode_snapshot(
     push_section(&mut out, platform_config)?;
     push_section(&mut out, isa_state)?;
     push_section(&mut out, &dev_sec)?;
+    push_section(&mut out, machine_view)?;
     Ok(out)
 }
 
@@ -493,6 +497,7 @@ pub(crate) fn decode_snapshot<'a>(
     let platform_config = r.read_section()?;
     let isa_state = r.read_section()?;
     let dev_sec = r.read_section()?;
+    let machine_view = r.read_section()?;
     r.finish("trailing bytes after snapshot sections")?;
 
     let config = decode_config_section(cfg_sec, max_vcpus)?;
@@ -506,6 +511,7 @@ pub(crate) fn decode_snapshot<'a>(
     Ok(DecodedSnapshot {
         config,
         platform_config,
+        machine_view,
         isa_state,
         devices,
     })
@@ -737,6 +743,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &devices,
+            b"view",
         )
         .expect("encode with disk");
         let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
@@ -744,6 +751,7 @@ mod tests {
         assert_eq!(decoded.config, cfg);
         assert_eq!(decoded.platform_config, platform_cfg.as_slice());
         assert_eq!(decoded.isa_state, isa.as_slice());
+        assert_eq!(decoded.machine_view, b"view");
         assert_eq!(decoded.devices, devices);
 
         let mut cfg_no_disk = cfg.clone();
@@ -756,6 +764,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &dev_no_disk,
+            b"view",
         )
         .expect("encode without disk");
         let decoded2 = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob2)
@@ -767,8 +776,15 @@ mod tests {
     #[test]
     fn snapshot_decoder_rejects_other_architecture_magic() {
         let (cfg, platform_cfg, isa, devices) = sample_with_disk();
-        let other_blob = encode_snapshot(OTHER_ARCH_MAGIC, &cfg, &platform_cfg, &isa, &devices)
-            .expect("encode other arch");
+        let other_blob = encode_snapshot(
+            OTHER_ARCH_MAGIC,
+            &cfg,
+            &platform_cfg,
+            &isa,
+            &devices,
+            b"view",
+        )
+        .expect("encode other arch");
         assert_eq!(
             decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &other_blob),
             Err(Error::SnapshotBadMagic)
@@ -779,6 +795,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &devices,
+            b"view",
         )
         .expect("encode host arch");
         assert_eq!(
@@ -796,6 +813,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &devices,
+            b"view",
         )
         .expect("encode");
 
@@ -823,7 +841,7 @@ mod tests {
             Err(Error::SnapshotBadMagic)
         );
 
-        for ver in [0u32, 2, u32::MAX] {
+        for ver in [0u32, 1, 3, u32::MAX] {
             let mut bad_ver = blob.clone();
             bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
             assert_eq!(
@@ -842,12 +860,13 @@ mod tests {
             &platform_cfg,
             &isa,
             &devices,
+            b"view",
         )
         .expect("encode");
 
-        // Oversized top-level section length prefixes (all 4 sections).
+        // Oversized top-level section length prefixes (all 5 sections).
         let mut pos = 12usize;
-        for sec_idx in 0..4 {
+        for sec_idx in 0..5 {
             let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("u32")) as usize;
             for bad_len in [u32::MAX, u32::MAX - 1, (blob.len() as u32) + 1] {
                 let mut tampered = blob.clone();
@@ -1006,6 +1025,7 @@ mod tests {
                 &platform_cfg,
                 &isa,
                 &devices,
+                b"view",
             )
             .expect("encode");
             assert_eq!(
@@ -1023,6 +1043,7 @@ mod tests {
                 &platform_cfg,
                 &isa,
                 &devices,
+                b"view",
             )
             .expect("encode");
             let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
@@ -1046,6 +1067,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &devices,
+            b"view",
         )
         .expect("encode with agent");
         let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
@@ -1090,6 +1112,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &no_disk_devs,
+            b"view",
         )
         .expect("encode no disk with agent");
         let decoded2 = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob2)
@@ -1108,6 +1131,7 @@ mod tests {
                 &platform_cfg,
                 &isa,
                 &devices,
+                b"view",
             )
             .expect("encode");
             assert_eq!(
@@ -1171,6 +1195,7 @@ mod tests {
                 &platform_cfg,
                 &isa,
                 &devices,
+                b"view",
             )
             .expect("encode");
             let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
@@ -1181,9 +1206,15 @@ mod tests {
             // One transport per configured device: a state with one fewer is refused.
             let mut short = devices.clone();
             short.transports.pop();
-            let short_blob =
-                encode_snapshot(HostArch::SNAPSHOT_MAGIC, &cfg, &platform_cfg, &isa, &short)
-                    .expect("encode short");
+            let short_blob = encode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                &cfg,
+                &platform_cfg,
+                &isa,
+                &short,
+                b"view",
+            )
+            .expect("encode short");
             assert_eq!(
                 decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &short_blob),
                 Err(Error::SnapshotMalformed("virtio transport count mismatch"))
@@ -1200,6 +1231,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &devices,
+            b"view",
         )
         .expect("encode");
         // ram, vcpus, two console capacities, console queue, root flag, root disk.
@@ -1242,6 +1274,7 @@ mod tests {
             &platform_cfg,
             &isa,
             &devices,
+            b"view",
         )
         .expect("encode");
         let section = config_section(&blob).to_vec();
@@ -1382,6 +1415,7 @@ mod tests {
                 &platform_cfg,
                 &isa,
                 &devices,
+                b"view",
             )
             .expect("encode");
             let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
@@ -1406,9 +1440,15 @@ mod tests {
             // One transport per configured device: a state with one fewer is refused.
             let mut short = devices.clone();
             short.transports.pop();
-            let short_blob =
-                encode_snapshot(HostArch::SNAPSHOT_MAGIC, &cfg, &platform_cfg, &isa, &short)
-                    .expect("encode short");
+            let short_blob = encode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                &cfg,
+                &platform_cfg,
+                &isa,
+                &short,
+                b"view",
+            )
+            .expect("encode short");
             assert_eq!(
                 decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &short_blob),
                 Err(Error::SnapshotMalformed("virtio transport count mismatch")),
@@ -1427,6 +1467,7 @@ mod tests {
                 &platform_cfg,
                 &isa,
                 &devices,
+                b"view",
             )
             .expect("encode");
             let section = config_section(&blob).to_vec();

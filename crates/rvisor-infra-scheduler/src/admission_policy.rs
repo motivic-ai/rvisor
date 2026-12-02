@@ -194,6 +194,8 @@ impl VerifiedWorkerProfile {
     ) -> Option<WorkerHardwareProfile> {
         let arch = self.host_arch()?;
         Some(WorkerHardwareProfile {
+            vivid: false,
+            vivid_partial_restore: false,
             worker_id,
             arch,
             cpu_caps: self.observed_cpu_caps_mask,

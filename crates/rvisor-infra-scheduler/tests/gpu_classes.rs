@@ -130,6 +130,7 @@ fn sample_job_request() -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -463,6 +464,8 @@ fn gpu_worker_ledger(
     sensitive_numa_isolated: bool,
 ) -> WorkerCapacityLedger {
     WorkerCapacityLedger::new(WorkerHardwareProfile {
+        vivid: false,
+        vivid_partial_restore: false,
         worker_id,
         arch: HostArch::X86_64,
         cpu_caps: cpu_caps::X86_AVX512_AI,

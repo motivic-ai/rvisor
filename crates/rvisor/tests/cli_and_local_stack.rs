@@ -567,11 +567,18 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         "expected the worker's id in `rvisor ls`, got:\n{ls_stdout}"
     );
 
-    let resumed = run_cli(
-        &url,
-        None,
-        &["--json", "create", "--mode", "resume", "--job-id", &job_id],
+    // Only a stopped job is resumed: a running one is refused, and so is one that exited.
+    let resume = ["--json", "create", "--mode", "resume", "--job-id", &job_id];
+    let refused = run_cli(&url, None, &resume);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("HTTP 409 (conflict)"),
+        "expected conflict for a running job, got: {}",
+        String::from_utf8_lossy(&refused.stderr)
     );
+    let stopped = run_cli(&url, None, &["snapshot", &job_id, "--mode", "stop"]);
+    assert!(stopped.status.success());
+    let resumed = run_cli(&url, None, &resume);
     assert!(
         resumed.status.success(),
         "resume failed: {}",
@@ -585,6 +592,18 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         .unwrap()
         .to_owned();
     assert_eq!(resumed_id, job_id);
+    assert!(
+        run_cli(&url, None, &["terminate", &job_id])
+            .status
+            .success()
+    );
+    let refused = run_cli(&url, None, &resume);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("resume_conflict"),
+        "expected resume_conflict for a terminated job, got: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
 
     // 3. CLI usage error returns exit code 2 (and preserves --job-id flag name in error).
     let missing_val = run_cli(&url, None, &["create", "--job-id"]);
@@ -1366,17 +1385,27 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     assert!(String::from_utf8_lossy(&cloned_text.stdout).contains("job_id:"));
 
     // 3. Stop-mode snapshot transitions sandbox to `stopped`, then `resume` restores same job_id.
-    let snap_stop = run_cli(
-        &url,
-        None,
-        &["--json", "snapshot", &job_id, "--mode", "stop"],
-    );
+    let stop = ["--json", "snapshot", &job_id, "--mode", "stop"];
+    let snap_stop = run_cli(&url, None, &stop);
     assert!(
         snap_stop.status.success(),
         "snapshot stop failed: {}",
         String::from_utf8_lossy(&snap_stop.stderr)
     );
     let stop_digest = json_str(&snap_stop, "manifest_digest");
+    let repeat = run_cli(&url, None, &stop);
+    assert_eq!(json_str(&repeat, "manifest_digest"), stop_digest);
+    assert_eq!(
+        json_str(&repeat, "snapshot_id"),
+        json_str(&snap_stop, "snapshot_id")
+    );
+    let snapshot_refused = |mode: &str, code: &str| {
+        let out = run_cli(&url, None, &["snapshot", &job_id, "--mode", mode]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!("HTTP 409 ({code})")), "{stderr}");
+    };
+    snapshot_refused("fork", "not_running");
     let stopped_info = run_cli(&url, None, &["--json", "get", &job_id]);
     assert_eq!(json_str(&stopped_info, "state"), "stopped");
     assert_eq!(json_str(&stopped_info, "last_snapshot"), stop_digest);
@@ -1395,6 +1424,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     assert_eq!(json_str(&resumed, "state"), "running");
 
     // 3b. `rvisor snapshot delete <hex64>` deletes the manifest and returns 404 on repeat.
+    let stop_digest = json_str(&run_cli(&url, None, &stop), "manifest_digest");
     let del_ok = run_cli(&url, None, &["--json", "snapshot", "delete", &stop_digest]);
     assert!(
         del_ok.status.success(),
@@ -1408,6 +1438,22 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
             .code(),
         Some(3)
     );
+    snapshot_refused("stop", "stop_not_recorded");
+    let info = run_cli(&url, None, &["--json", "get", &job_id]);
+    assert_eq!(json_str(&info, "state"), "stopped");
+    assert_eq!(json_str(&info, "last_snapshot"), stop_digest);
+
+    assert!(
+        run_cli(&url, None, &["terminate", &job_id])
+            .status
+            .success()
+    );
+    for mode in ["stop", "fork"] {
+        snapshot_refused(mode, "not_running");
+        let info = run_cli(&url, None, &["--json", "get", &job_id]);
+        assert_eq!(json_str(&info, "state"), "exited");
+        assert_eq!(json_str(&info, "last_snapshot"), stop_digest);
+    }
 
     // 4. Error cases: missing --manifest-digest on clone, invalid snapshot mode, missing ID on resume.
     assert_eq!(run_cli(&url, None, &["clone"]).status.code(), Some(2));
