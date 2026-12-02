@@ -639,8 +639,6 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
 #[cfg(unix)]
 #[test]
 fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempDir::new("local-up-data");
     let bin_dir = tmp.path().join("bin");
     let addr_file = tmp.path().join("api.addr");
@@ -659,10 +657,14 @@ fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
           shift\n\
         done\n\
         exec python3 -c \"import socket, sys, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{h}:{p}\\n'); time.sleep(60)\" \"$addr_file\"\n";
-    fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
-    let mut perms = fs::metadata(&fake_data).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+    // Written by a child, so no other test's forked child holds it open for writing (`ETXTBSY`).
+    let wrote = Command::new("sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+        .arg(&fake_data)
+        .arg(script)
+        .status()
+        .expect("run sh");
+    assert!(wrote.success(), "write fake rvisor-infra-data");
 
     let mut stack = ChildGuard::new(
         Command::new(rvisor_bin())
