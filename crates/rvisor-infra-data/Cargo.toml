@@ -86,3 +86,7 @@ harness = false
 [[bench]]
 name = "shared_object"
 harness = false
+
+[[bench]]
+name = "job_grant"
+harness = false
