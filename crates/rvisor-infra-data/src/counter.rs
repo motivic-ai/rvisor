@@ -14,6 +14,9 @@ pub enum CounterCasPreview {
     Mismatch(i64),
 }
 
+pub(crate) const MAX_PIPELINED_DELTA: i64 = 1 << 36;
+
+#[derive(Clone)]
 struct CounterInner {
     consistency: Consistency,
     region_id: u32,
@@ -31,6 +34,20 @@ struct CounterInner {
 }
 
 impl CounterInner {
+    fn add(&mut self, delta: i64) -> Result<i64, DataError> {
+        let cur = self.current_value();
+        let next = self.check_bounds(cur, i128::from(cur) + i128::from(delta))?;
+        match self.consistency {
+            Consistency::Global => {
+                self.global_value = next;
+            }
+            Consistency::Regional => {
+                self.apply_delta_regional(i128::from(delta))?;
+            }
+        }
+        Ok(self.current_value())
+    }
+
     fn current_value(&self) -> i64 {
         match self.consistency {
             Consistency::Global => self.global_value,
@@ -208,8 +225,7 @@ impl CounterObject {
         }
         let cur = g.current_value();
         let max_cur = i64::MAX / 4;
-        let max_delta = 1i64 << 36;
-        if cur.saturating_abs() > max_cur || delta.saturating_abs() > max_delta {
+        if cur.saturating_abs() > max_cur || delta.saturating_abs() > MAX_PIPELINED_DELTA {
             return false;
         }
         if g.consistency == Consistency::Regional {
@@ -272,18 +288,16 @@ impl CounterObject {
     }
 
     pub fn add(&self, delta: i64) -> Result<i64, DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let cur = g.current_value();
-        let next = g.check_bounds(cur, i128::from(cur) + i128::from(delta))?;
-        match g.consistency {
-            Consistency::Global => {
-                g.global_value = next;
-            }
-            Consistency::Regional => {
-                g.apply_delta_regional(i128::from(delta))?;
-            }
-        }
-        Ok(g.current_value())
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(delta)
+    }
+
+    /// Preview successive frames against the same bounds and PN slots as live apply.
+    pub(crate) fn preview_burst(&self) -> impl FnMut(i64) -> Result<i64, DataError> + use<> {
+        let mut state = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
+        move |delta| state.add(delta)
     }
 
     pub fn set(&self, value: i64) -> Result<(i64, i64), DataError> {

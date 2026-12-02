@@ -1409,6 +1409,8 @@ struct GrantCheck {
 pub struct DataService {
     cfg: DataServiceConfig,
     durable_timing: DurableTimingCounters,
+    #[cfg(test)]
+    before_burst_gate: OnceLock<Box<dyn Fn(u64, bool) + Send + Sync>>,
     log: Arc<dyn DataLog>,
     spiller: BlobSpiller,
     clock: Arc<dyn Clock>,
@@ -1469,6 +1471,8 @@ impl DataService {
         let svc = Self {
             cfg,
             durable_timing: DurableTimingCounters::default(),
+            #[cfg(test)]
+            before_burst_gate: OnceLock::new(),
             log,
             spiller,
             clock,
@@ -2472,8 +2476,18 @@ impl DataService {
         &self,
         entry: &'a ObjectEntry,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
+        self.durable_gate_with(entry, || {
+            entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner())
+        })
+    }
+
+    fn durable_gate_with<'a>(
+        &self,
+        entry: &'a ObjectEntry,
+        lock: impl FnOnce() -> MutexGuard<'a, DurableGate>,
+    ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
         let started = self.cfg.time_durable_writes.then(Instant::now);
-        let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = lock();
         if let Some(started) = started {
             let t = &self.durable_timing;
             t.gate_waits.fetch_add(1, Ordering::Relaxed);
@@ -3696,12 +3710,7 @@ impl DataService {
                 if !durable || entry.is_remote_global(&self.cfg.region_name) {
                     return BurstPrepareResult::FallbackSync(frame);
                 }
-                let PrimitiveBody::Counter(ref counter) = entry.body else {
-                    unreachable!();
-                };
-                if !counter.is_safe_to_pipeline_add(delta)
-                    || delta.saturating_abs() > (i64::MAX / 256)
-                {
+                if delta.saturating_abs() > crate::counter::MAX_PIPELINED_DELTA {
                     return BurstPrepareResult::FallbackSync(frame);
                 }
                 BurstPrepareResult::Pipelineable(PreparedBurstItem {
@@ -3880,9 +3889,77 @@ impl DataService {
         }
     }
 
+    fn burst_gate<'e>(
+        &self,
+        entry: &'e ObjectEntry,
+        pending_drains: &mut Vec<PendingBurstDrain<'_>>,
+        max_sync_tok: &mut u64,
+        outputs: &SharedBurstOutputs,
+    ) -> Result<MutexGuard<'e, DurableGate>, DataError> {
+        self.durable_gate_with(entry, || {
+            if !pending_drains.is_empty() {
+                match entry.durable_gate.try_lock() {
+                    Ok(gate) => return gate,
+                    Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        // Even distinct gates can form a cycle through another burst's slots.
+                        self.commit_burst_drains(pending_drains, max_sync_tok, outputs);
+                    }
+                }
+            }
+            entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner())
+        })
+    }
+
+    fn prepare_burst_run_under_gate<'e>(
+        &self,
+        entry: &'e ObjectEntry,
+        run: &mut Vec<PreparedBurstItem>,
+        pending_drains: &mut Vec<PendingBurstDrain<'_>>,
+        max_sync_tok: &mut u64,
+        outputs: &SharedBurstOutputs,
+    ) -> Result<Option<MutexGuard<'e, DurableGate>>, DataError> {
+        // A queue reserves sequence numbers while encoding. Dict and ring encoding
+        // only needs the frame, so keep it outside their gates.
+        let counter = match &entry.body {
+            PrimitiveBody::Queue(_) => {
+                return self
+                    .burst_gate(entry, pending_drains, max_sync_tok, outputs)
+                    .map(Some);
+            }
+            PrimitiveBody::Counter(counter) => counter,
+            _ => return Ok(None),
+        };
+        let mut gate = self.burst_gate(entry, pending_drains, max_sync_tok, outputs)?;
+        let pending = entry.pending_applies.pending_count();
+        // All frames met the delta cap. At 64 frames per slot and at most 65536
+        // slots including this one, their combined magnitude is at most 2^58.
+        if counter.is_safe_to_pipeline_add_with_pending(0, pending) {
+            return Ok(Some(gate));
+        }
+        if pending != 0 && !pending_drains.is_empty() {
+            drop(gate);
+            self.commit_burst_drains(pending_drains, max_sync_tok, outputs);
+            gate = self.durable_gate(entry)?;
+        }
+        entry.pending_applies.wait_empty(self)?;
+        let mut preview = counter.preview_burst();
+        run.retain(|item| {
+            let BurstOpAction::CounterAdd { delta } = item.action else {
+                unreachable!()
+            };
+            if let Err(err) = preview(delta) {
+                outputs.lock().unwrap_or_else(|e| e.into_inner())[item.slot_idx] = Some(Err(err));
+                return false;
+            }
+            true
+        });
+        Ok(Some(gate))
+    }
+
     fn enqueue_same_object_burst_run<'a>(
         &'a self,
-        run: Vec<PreparedBurstItem>,
+        mut run: Vec<PreparedBurstItem>,
         shared_outputs: &SharedBurstOutputs,
         pending_drains: &mut Vec<PendingBurstDrain<'a>>,
         max_sync_tok: &mut u64,
@@ -3892,8 +3969,11 @@ impl DataService {
         }
         let entry = Arc::clone(&run[0].entry);
         let object_id = entry.meta.object_id;
+        #[cfg(test)]
+        if let Some(hook) = self.before_burst_gate.get() {
+            hook(object_id, !pending_drains.is_empty());
+        }
         let inline = self.inline_wal_values();
-        let slot_indices: Vec<usize> = run.iter().map(|item| item.slot_idx).collect();
 
         enum ApplyTask {
             CounterAdd {
@@ -3925,26 +4005,26 @@ impl DataService {
             },
         }
 
-        // Only QueuePut requires `durable_gate` during WAL encoding (to reserve contiguous
-        // sequence numbers in WAL order). All other primitives encode WAL bytes BEFORE acquiring
-        // `durable_gate` so concurrent burst threads don't serialize on encoding/allocation.
-        let needs_gate_for_encode = entry.meta.kind == ObjectKind::Queue;
-        let acquire_gate = || {
-            self.durable_gate(&entry)
-                .inspect_err(|err| {
-                    let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
-                    for &idx in &slot_indices {
-                        outs[idx] = Some(Err(err.clone()));
-                    }
-                })
-                .ok()
+        let maybe_gate = match self.prepare_burst_run_under_gate(
+            &entry,
+            &mut run,
+            pending_drains,
+            max_sync_tok,
+            shared_outputs,
+        ) {
+            Ok(gate) => gate,
+            Err(err) => {
+                let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
+                for item in run {
+                    outs[item.slot_idx] = Some(Err(err.clone()));
+                }
+                return;
+            }
         };
-        let maybe_gate = if needs_gate_for_encode {
-            let Some(gate) = acquire_gate() else { return };
-            Some(gate)
-        } else {
-            None
-        };
+        if run.is_empty() {
+            return;
+        }
+        let slot_indices: Vec<usize> = run.iter().map(|item| item.slot_idx).collect();
 
         let mut wal_payloads = Vec::with_capacity(if entry.meta.kind == ObjectKind::Counter {
             1
@@ -4130,9 +4210,15 @@ impl DataService {
 
         let _gate = match maybe_gate {
             Some(g) => g,
-            None => match acquire_gate() {
-                Some(gate) => gate,
-                None => return,
+            None => match self.burst_gate(&entry, pending_drains, max_sync_tok, shared_outputs) {
+                Ok(gate) => gate,
+                Err(err) => {
+                    let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
+                    for idx in slot_indices {
+                        outs[idx] = Some(Err(err.clone()));
+                    }
+                    return;
+                }
             },
         };
         if let Err(err) = self.ensure_object_logged(&entry) {
@@ -9095,6 +9181,8 @@ mod tests {
                 .collect()
         }
     }
+
+    mod burst_schedules;
 
     /// One failed sync: the batch is cut off the log and reported not applied. Two (the cut
     /// fails too): reported unknown, and a restart does replay it.
