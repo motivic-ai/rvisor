@@ -328,11 +328,12 @@ jobs:
             exit 0
           fi
           # The step above hides a passing test's output, and a Vivid test that finds no KVM or
-          # no fixture passes. Rerun the boot tests with output so a skipped guest is visible.
+          # no fixture passes, as does a partial-restore test that finds no kernel-mode userfaultfd.
+          # Rerun those tests with output so a skipped one is visible.
           cargo nextest run -p rvisor-vivid --no-capture --no-tests=fail \
-            -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
-          if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
-            echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
+            -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu|restore_partial_)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
+          if grep -Eq "skipping (Vivid|restore_partial)" "$RUNNER_TEMP/vivid-boot.log"; then
+            echo "::error::A Vivid test skipped on a runner that has /dev/kvm and the fixture."
             exit 1
           fi
           for test in \
