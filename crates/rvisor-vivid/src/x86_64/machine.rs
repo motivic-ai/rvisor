@@ -260,8 +260,10 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_zero_console_capacities() {
+    fn build_rejects_invalid_console_config() {
         use std::io::Cursor;
+
+        use crate::console::DEFAULT_INPUT_QUEUE_SIZE;
 
         let bad_out = X86_64Machine::build(
             MachineConfig {
@@ -271,6 +273,7 @@ mod tests {
                 console: ConsoleConfig {
                     output_capacity: 0,
                     input_capacity: 64,
+                    input_queue_size: DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: None,
                 output_capacity: 0,
@@ -287,6 +290,7 @@ mod tests {
                 console: ConsoleConfig {
                     output_capacity: 64,
                     input_capacity: 0,
+                    input_queue_size: DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: None,
                 output_capacity: 0,
@@ -294,5 +298,30 @@ mod tests {
             &mut Cursor::new(Vec::<u8>::new()),
         );
         assert!(matches!(bad_in, Err(Error::Device(_))));
+
+        for bad_q in [0u16, 1, 3, 15, 17, 512, u16::MAX] {
+            let err = X86_64Machine::build(
+                MachineConfig {
+                    ram_bytes: 32 * 1024 * 1024,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console: ConsoleConfig {
+                        output_capacity: 64,
+                        input_capacity: 64,
+                        input_queue_size: bad_q,
+                    },
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(Vec::<u8>::new()),
+            )
+            .err()
+            .expect("invalid input_queue_size must fail build");
+            assert!(matches!(err, Error::Device(_)));
+            assert!(
+                err.to_string().contains("input_queue_size"),
+                "error for {bad_q} must name input_queue_size, got: {err}"
+            );
+        }
     }
 }
