@@ -923,21 +923,15 @@ fn remove_entry_race_concurrent_revalidate_and_recreate() {
 #[test]
 fn remove_entry_race_revalidate_purge_still_accounts_the_removal() {
     let mut env = TestEnv::new(true);
-    let nlink = |env: &TestEnv, path: &[u8]| {
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, path)
-            .unwrap()
-            .nlink
-    };
+    let nlink =
+        |env: &TestEnv, path: &[u8]| env.vfs.stat(&env.thread, env.fs_ctx, path).unwrap().nlink;
 
     env.vfs
         .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
         .unwrap();
     assert_eq!(nlink(&env, b"/vol"), 3);
     purge_after_backing_remove(&env, b"/vol/sub");
-    env.vfs
-        .rmdir(&env.thread, env.fs_ctx, b"/vol/sub")
-        .unwrap();
+    env.vfs.rmdir(&env.thread, env.fs_ctx, b"/vol/sub").unwrap();
     assert_eq!(nlink(&env, b"/vol"), 2);
 
     let fd = env.open_excl(b"/vol/foo").unwrap();
@@ -946,11 +940,7 @@ fn remove_entry_race_revalidate_purge_still_accounts_the_removal() {
     env.vfs
         .unlink(&env.thread, env.fs_ctx, b"/vol/foo")
         .unwrap();
-    let open_nlink = env
-        .vfs
-        .fstat(&env.thread, &env.fd_table, fd)
-        .unwrap()
-        .nlink;
+    let open_nlink = env.vfs.fstat(&env.thread, &env.fd_table, fd).unwrap().nlink;
     assert_eq!(open_nlink, 0);
     assert!(
         !env.backing

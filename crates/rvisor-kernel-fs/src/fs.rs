@@ -3053,7 +3053,14 @@ impl Filesystem {
         // For RPC-backed filesystems, validate local preconditions under a brief lock,
         // release all locks and epoch pins, and invoke `remove_entry_in_backing` before
         // mutating local tables.
-        let mut prechecked: Option<(Handle<Dentry>, Handle<Inode>, Handle<Inode>, bool)> = None;
+        #[derive(Clone, Copy)]
+        struct Prechecked {
+            child: Handle<Dentry>,
+            parent_inode: Handle<Inode>,
+            child_inode: Handle<Inode>,
+            child_is_dir: bool,
+        }
+        let mut prechecked: Option<Prechecked> = None;
         if self.has_backing_mutations
             && let Some(backing) = &self.backing
         {
@@ -3121,7 +3128,12 @@ impl Filesystem {
                 drop(parent_guard);
                 (
                     self.read_inode_meta(parent_inode)?.ino,
-                    (child_h, parent_inode, child_inode, child_is_dir),
+                    Prechecked {
+                        child: child_h,
+                        parent_inode,
+                        child_inode,
+                        child_is_dir,
+                    },
                 )
             };
             backing.remove_entry_in_backing(thread, parent_ino, name, expect_dir)?;
@@ -3131,11 +3143,11 @@ impl Filesystem {
         // the removal still counts once against the prechecked inodes. A replaced name
         // belongs to its new entry, so the backing hears nothing about it.
         let account_prechecked = |name_is_free: bool| {
-            if let Some((_, parent_inode, child_inode, child_is_dir)) = prechecked {
+            if let Some(p) = prechecked {
                 let (parent_ino, child_ino) =
-                    self.account_removed_entry(parent_inode, child_inode, child_is_dir);
+                    self.account_removed_entry(p.parent_inode, p.child_inode, p.child_is_dir);
                 if name_is_free && let Some(backing) = &self.backing {
-                    backing.on_entry_removed(parent_ino, name, child_ino, child_is_dir);
+                    backing.on_entry_removed(parent_ino, name, child_ino, p.child_is_dir);
                 }
             }
         };
@@ -3170,13 +3182,12 @@ impl Filesystem {
                 if !is_dir(pmode) {
                     return Err(Errno::ENOTDIR);
                 }
-                let child = self
-                    .find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash);
+                let child =
+                    self.find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash);
                 match (child, prechecked) {
-                    (Some(ch), Some((expected, ..))) if ch == expected => (p_ino, ch),
+                    (Some(ch), Some(p)) if ch == p.child => (p_ino, ch),
                     (Some(ch), None) => (p_ino, ch),
                     (replaced, Some(_)) => {
-                        drop(pin);
                         account_prechecked(replaced.is_none());
                         return Ok(());
                     }
