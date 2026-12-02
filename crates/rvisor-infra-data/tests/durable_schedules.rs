@@ -235,6 +235,10 @@ impl DataLog for ScheduledLog {
         Ok((0, token))
     }
     fn proposal_timeout(&self) -> Duration {
+        if thread::current().name() == Some("deadline-predecessor-wait") {
+            self.second_entered.store(true, Ordering::Release);
+            return Duration::from_secs(5);
+        }
         if self.hold_receipt_unresolved.load(Ordering::Acquire) {
             Duration::from_millis(100)
         } else {
@@ -2512,4 +2516,96 @@ fn an_empty_fetch_only_stores_a_missing_named_cursor() {
         matches!(existing, Err(DataError::NotLeader { .. })),
         "{existing:?}"
     );
+}
+
+fn stop_get_waiting_for_uncommitted_put(cancel: bool) {
+    // A parked head is polled. A writer still waiting on its receipt needs an explicit wake.
+    for parked in [true, false] {
+        let (log, server, mut control, _) = setup_server(ObjectKind::Queue, false, false);
+        let (sid, _) = control.open_session(60_000, "reader").unwrap();
+        let id = control
+            .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Queue, "poll", sid))
+            .unwrap()
+            .object_id;
+        let mut writer = client(&server);
+        log.hold_receipt_unresolved.store(parked, Ordering::Release);
+        *log.next_action.lock().unwrap() = Action::HoldCommit;
+        let put = thread::spawn(move || writer.queue_put_batch(id, &["pending"], true));
+        let until = Instant::now() + Duration::from_secs(3);
+        while !(put.is_finished() || log.entered.load(Ordering::Acquire)) && Instant::now() < until
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let svc = server.service().clone();
+        let get = thread::Builder::new()
+            .name("deadline-predecessor-wait".into())
+            .spawn(move || {
+                let mut request = BinWriter::new();
+                request.write_u64(id);
+                request.write_str("reader");
+                request.write_u32(1);
+                request.write_u32(20);
+                request.write_u64(60_000);
+                request.write_u8(1);
+                let mut out = BinWriter::new();
+                let answer = svc
+                    .dispatch_frame(
+                        Opcode::QueueGet,
+                        rvisor_infra_data::FLAG_DURABLE,
+                        95,
+                        request.into_vec(),
+                        &mut out,
+                    )
+                    .0;
+                (answer, out.into_vec())
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !log.second_entered.load(Ordering::Acquire) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let until = Instant::now() + Duration::from_millis(500);
+        let stopped = if cancel {
+            Ok(server.service().cancel_stream(95))
+        } else {
+            control.close_session(sid).map(|removed| removed == 1)
+        };
+        while !get.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let prompt = get.is_finished() && Instant::now() < until;
+        let pending = log.uncommitted.lock().unwrap().is_some();
+        log.release.store(true, Ordering::Release);
+        let put = join(put);
+        let (answer, body) = join(get);
+        assert!(
+            log.second_entered.load(Ordering::Acquire),
+            "get missed its deadline wait"
+        );
+        assert!(
+            stopped.unwrap() && prompt && pending,
+            "parked={parked}, prompt={prompt}, pending={pending}"
+        );
+        if parked {
+            assert!(matches!(put, Err(DataError::Timeout(_))), "{put:?}");
+        } else {
+            put.unwrap();
+        }
+        if cancel {
+            assert!(matches!(answer, Err(DataError::Cancelled(_))), "{answer:?}");
+        } else {
+            answer.unwrap();
+            assert_eq!(body, 0u32.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn cancellation_wakes_the_get_waiting_for_an_uncommitted_put() {
+    stop_get_waiting_for_uncommitted_put(true);
+}
+
+#[test]
+fn close_wakes_the_get_waiting_for_an_uncommitted_put() {
+    stop_get_waiting_for_uncommitted_put(false);
 }

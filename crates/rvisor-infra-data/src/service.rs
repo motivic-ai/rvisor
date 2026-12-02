@@ -519,11 +519,15 @@ impl DurableApplyQueue {
         }
         if drained > 0 {
             self.pending_count.fetch_sub(drained, Ordering::Release);
-            if guard.slots.is_empty()
-                && std::mem::take(&mut guard.watched)
+            if guard.watched
+                && !guard
+                    .slots
+                    .iter()
+                    .any(|slot| slot.status == ApplySlotStatus::Parked)
                 && let Some(registry) = self.registry.upgrade()
             {
                 registry.remove(self);
+                guard.watched = false;
             }
             if guard.waiters > 0 {
                 self.cv.notify_all();
@@ -576,6 +580,13 @@ impl DurableApplyQueue {
                 guard.watched = true;
             }
             self.drain_front(&mut guard, 0);
+        }
+    }
+
+    fn wake_waiters(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.waiters > 0 {
+            self.cv.notify_all();
         }
     }
 
@@ -745,6 +756,16 @@ impl ApplyQueues {
     fn parked_apply_mark(&self) -> Option<u64> {
         let mark = self.parked_applies.load(Ordering::Acquire);
         mark.is_multiple_of(PARKED_APPLY_STARTED).then_some(mark)
+    }
+
+    fn collect_deltas<T>(&self, collect: impl FnOnce() -> T) -> Option<T> {
+        let mark = self.parked_apply_mark()?;
+        let deltas = collect();
+        #[cfg(test)]
+        if let Some(pause) = parked_export::AFTER_COLLECT.take() {
+            pause();
+        }
+        (self.parked_apply_mark() == Some(mark)).then_some(deltas)
     }
 
     fn parked_apply_started(&self) {
@@ -1181,7 +1202,10 @@ impl ObjectEntry {
     fn close_and_wake(&self) {
         match &self.body {
             PrimitiveBody::Ring(r) => r.close_and_wake(),
-            PrimitiveBody::Queue(q) => q.close_and_wake(),
+            PrimitiveBody::Queue(q) => {
+                q.close_and_wake();
+                self.pending_applies.wake_waiters();
+            }
             PrimitiveBody::Lock(l) => l.close_and_wake(),
             PrimitiveBody::Future(f) => f.close_and_wake(),
             PrimitiveBody::Dict(_) | PrimitiveBody::Counter(_) => {}
@@ -1191,7 +1215,10 @@ impl ObjectEntry {
     fn wake_waiters(&self) {
         match &self.body {
             PrimitiveBody::Ring(r) => r.wake_waiters(),
-            PrimitiveBody::Queue(q) => q.wake_waiters(),
+            PrimitiveBody::Queue(q) => {
+                q.wake_waiters();
+                self.pending_applies.wake_waiters();
+            }
             PrimitiveBody::Lock(l) => l.wake_waiters(),
             PrimitiveBody::Future(f) => f.wake_waiters(),
             PrimitiveBody::Dict(_) | PrimitiveBody::Counter(_) => {}
@@ -1497,6 +1524,12 @@ struct GrantCheck {
     audience: String,
 }
 
+#[derive(Default)]
+struct LocalRecovery {
+    snapshot_index: u64,
+    unattached: HashSet<u64>,
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
@@ -1518,7 +1551,7 @@ pub struct DataService {
     grant_check: OnceLock<GrantCheck>,
     remote_regions: RemoteRegionPool,
     /// Unattached CREATEs on the current recovery base. None after serving starts or on Raft.
-    recovery_unattached: Mutex<Option<HashSet<u64>>>,
+    local_recovery: Mutex<Option<LocalRecovery>>,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Arc<Mutex<u64>>,
     apply_queues: Arc<ApplyQueues>,
@@ -1567,7 +1600,7 @@ impl DataService {
             durable_timing: DurableTimingCounters::default(),
             #[cfg(test)]
             before_burst_or_add_gate: OnceLock::new(),
-            recovery_unattached: Mutex::new((!log.is_replicated()).then(HashSet::new)),
+            local_recovery: Mutex::new((!log.is_replicated()).then(LocalRecovery::default)),
             log,
             spiller,
             clock,
@@ -1624,11 +1657,11 @@ impl DataService {
     /// Finish local recovery before accepting requests, after any snapshot restore and replay.
     pub fn start_serving(&self) -> Result<(), DataError> {
         let mut recovery = self
-            .recovery_unattached
+            .local_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(unattached) = recovery.as_ref() {
-            for &id in unattached {
+        if let Some(base) = recovery.as_ref() {
+            for &id in &base.unattached {
                 if let Ok(entry) = self.lookup_object_unchecked(id) {
                     self.delete_local_session_object(&entry)?;
                 }
@@ -1767,7 +1800,7 @@ impl DataService {
             self.settle_catalog(true)?;
         }
         let mut recovery = self
-            .recovery_unattached
+            .local_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -1787,7 +1820,12 @@ impl DataService {
         // A compacted prefix can contain the fenced OPEN that owns a CREATE in this tail.
         let mut unattached = recovery
             .as_mut()
-            .filter(|_| entries.first().is_some_and(|entry| entry.index == 1));
+            .filter(|base| {
+                entries
+                    .first()
+                    .is_some_and(|entry| entry.index == base.snapshot_index.saturating_add(1))
+            })
+            .map(|base| &mut base.unattached);
         for entry in entries {
             if entry.index <= max_applied {
                 continue;
@@ -2476,17 +2514,6 @@ impl DataService {
         let mut deferred = false;
 
         for entry in snapshot {
-            let Some(mark) = self.apply_queues.parked_apply_mark() else {
-                deferred = true;
-                continue;
-            };
-            let whole = || {
-                #[cfg(test)]
-                if let Some(pause) = parked_export::AFTER_COLLECT.take() {
-                    pause();
-                }
-                self.apply_queues.parked_apply_mark() == Some(mark)
-            };
             let mut all_ok = !any_blackout;
             let mut send = |recovering: bool, to_region: &dyn Fn(&str) -> bool| {
                 for region in &active_peers {
@@ -2506,19 +2533,6 @@ impl DataService {
                 PrimitiveBody::Dict(dict) => {
                     // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers,
                     // and the full anti-entropy set for any `Recovering` peers.
-                    let dirty = dict
-                        .has_dirty_deltas()
-                        .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
-                        .flatten()
-                        .filter(|(_, deltas)| !deltas.is_empty());
-                    let full = (!recovering_peers.is_empty())
-                        .then(|| dict.export_deltas(true, false, &self.spiller).ok())
-                        .flatten()
-                        .filter(|deltas| !deltas.is_empty());
-                    if (dirty.is_some() || full.is_some()) && !whole() {
-                        deferred = true;
-                        continue;
-                    }
                     let send_dict = |region: &str, deltas: &[DictDeltaEntry]| {
                         self.remote_regions
                             .send_dict_delta(
@@ -2530,28 +2544,36 @@ impl DataService {
                             )
                             .is_ok()
                     };
-                    if let Some((_, deltas)) = &dirty {
-                        send(false, &|region| send_dict(region, deltas));
+                    let Some(dirty) = self.apply_queues.collect_deltas(|| {
+                        dict.has_dirty_deltas()
+                            .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
+                            .flatten()
+                            .filter(|(_, deltas)| !deltas.is_empty())
+                    }) else {
+                        deferred = true;
+                        continue;
+                    };
+                    let dirty_gen = dirty.map(|(gen_at_collect, deltas)| {
+                        send(false, &|region| send_dict(region, &deltas));
+                        gen_at_collect
+                    });
+                    if !recovering_peers.is_empty() {
+                        let Some(full) = self
+                            .apply_queues
+                            .collect_deltas(|| dict.export_deltas(true, false, &self.spiller).ok())
+                        else {
+                            deferred = true;
+                            continue;
+                        };
+                        if let Some(deltas) = full.filter(|deltas| !deltas.is_empty()) {
+                            send(true, &|region| send_dict(region, &deltas));
+                        }
                     }
-                    if let Some(deltas) = &full {
-                        send(true, &|region| send_dict(region, deltas));
-                    }
-                    if all_ok && let Some((snap_gen, _)) = dirty {
+                    if all_ok && let Some(snap_gen) = dirty_gen {
                         dict.clear_dirty_up_to(snap_gen);
                     }
                 }
                 PrimitiveBody::Counter(counter) => {
-                    let dirty = counter
-                        .is_dirty()
-                        .then(|| counter.export_delta_with_gen())
-                        .filter(|(_, slots)| !slots.is_empty());
-                    let full = (!recovering_peers.is_empty())
-                        .then(|| counter.export_delta(false))
-                        .filter(|slots| !slots.is_empty());
-                    if (dirty.is_some() || full.is_some()) && !whole() {
-                        deferred = true;
-                        continue;
-                    }
                     let send_counter = |region: &str, slots: &[CounterDeltaSlot]| {
                         self.remote_regions
                             .send_counter_delta(
@@ -2563,13 +2585,32 @@ impl DataService {
                             )
                             .is_ok()
                     };
-                    if let Some((_, slots)) = &dirty {
-                        send(false, &|region| send_counter(region, slots));
+                    let Some(dirty) = self.apply_queues.collect_deltas(|| {
+                        counter
+                            .is_dirty()
+                            .then(|| counter.export_delta_with_gen())
+                            .filter(|(_, slots)| !slots.is_empty())
+                    }) else {
+                        deferred = true;
+                        continue;
+                    };
+                    let dirty_gen = dirty.map(|(gen_at_collect, deltas)| {
+                        send(false, &|region| send_counter(region, &deltas));
+                        gen_at_collect
+                    });
+                    if !recovering_peers.is_empty() {
+                        let Some(full) = self
+                            .apply_queues
+                            .collect_deltas(|| counter.export_delta(false))
+                        else {
+                            deferred = true;
+                            continue;
+                        };
+                        if !full.is_empty() {
+                            send(true, &|region| send_counter(region, &full));
+                        }
                     }
-                    if let Some(slots) = &full {
-                        send(true, &|region| send_counter(region, slots));
-                    }
-                    if all_ok && let Some((snap_gen, _)) = dirty {
+                    if all_ok && let Some(snap_gen) = dirty_gen {
                         counter.clear_dirty_up_to(snap_gen);
                     }
                 }
@@ -3388,6 +3429,7 @@ impl DataService {
     }
 
     /// Primary wire request dispatcher (default `conn_id = 0` for direct in-process callers).
+    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
     pub fn dispatch_frame(
         &self,
         opcode: Opcode,
@@ -3421,6 +3463,7 @@ impl DataService {
     }
 
     /// Connection-scoped wire request dispatcher carrying the connection's verified [`Caller`].
+    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_frame_for_caller(
         &self,
@@ -5196,25 +5239,25 @@ impl DataService {
                 .durable_gate(&entry)
                 .and_then(|_gate| self.ensure_object_logged(&entry))
         {
-            {
-                // A writer that found the entry in the catalog may be at its gate. Refuse it,
-                // unless its CREATE committed or a timed-out append can still commit.
+            let err = {
                 let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
-                if *entry
+                let logged = *entry
                     .wal_create_mu
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    || entry.create_append_timed_out.load(Ordering::Relaxed)
+                    .unwrap_or_else(|e| e.into_inner());
+                let err = if (logged || entry.create_append_timed_out.load(Ordering::Relaxed))
+                    && !matches!(err, DataError::Timeout(_))
                 {
-                    return Err(match err {
-                        DataError::Timeout(_) => err,
-                        _ => DataError::Timeout(format!(
-                            "object creation may already be logged: {err}"
-                        )),
-                    });
+                    DataError::Timeout(format!("object creation may already be logged: {err}"))
+                } else {
+                    err
+                };
+                if logged {
+                    return Err(err);
                 }
                 gate.retired = Some(Retirement::Deleted);
-            }
+                err
+            };
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cat.by_id.get(&entry.meta.object_id)
                 && Arc::ptr_eq(existing, &entry)
@@ -6147,6 +6190,7 @@ impl DataService {
         // (piggybacking any pending WAL_CMD_QUEUE_EXPIRE_SEQS) -> pop from `ready` ONLY AFTER WAL
         // commit succeeds! Drop `durable_gate` before waiting!
         if fast_acked && durable {
+            let cancelled = || cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire));
             let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
             let deadline = if clamped_wait == 0 {
                 None
@@ -6158,6 +6202,9 @@ impl DataService {
                 let predecessor;
                 let maybe_enqueued = {
                     let gate = self.durable_gate(&entry)?;
+                    if cancelled() {
+                        return Err(DataError::Cancelled("queue get cancelled".into()));
+                    }
                     predecessor = (!waited_in_flight)
                         .then(|| entry.pending_applies.last_order_key())
                         .flatten();
@@ -6241,12 +6288,16 @@ impl DataService {
                         let settled = entry.pending_applies.wait_until(
                             self,
                             Instant::now() + self.log.proposal_timeout(),
-                            |inner| inner.slots.front().is_none_or(|slot| slot.order_key > key),
+                            |inner| {
+                                inner.slots.front().is_none_or(|slot| slot.order_key > key)
+                                    || cancelled()
+                                    || queue.is_closed()
+                            },
                         );
                         if queue.is_closed() || self.is_shutdown() {
                             break;
                         }
-                        if cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        if cancelled() {
                             return Err(DataError::Cancelled("queue get cancelled".into()));
                         }
                         settled?;
@@ -8112,6 +8163,10 @@ impl DataService {
         last_applied_index: u64,
         last_applied_term: LeaderTerm,
     ) -> Result<FrozenDataSnapshot, DataError> {
+        #[cfg(test)]
+        if let Some(pause) = parked_export::BEFORE_CAPTURE_MARK.take() {
+            pause();
+        }
         let mark = self.apply_queues.snapshot_mark()?;
         let (next_object_id, live_entries): (u64, Vec<Arc<ObjectEntry>>) = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
@@ -8212,6 +8267,11 @@ impl DataService {
                 "parked write applied during snapshot capture".into(),
             ));
         }
+        if last_applied_index < *self.applied_index.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(DataError::Timeout(
+                "snapshot index is behind the service's applied index".into(),
+            ));
+        }
         Ok(FrozenDataSnapshot {
             last_applied_index,
             last_applied_term,
@@ -8244,7 +8304,7 @@ impl DataService {
     /// no longer has.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
         let mut recovery = self
-            .recovery_unattached
+            .local_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -8256,7 +8316,7 @@ impl DataService {
     fn restore_snapshot_unlocked(
         &self,
         bytes: &[u8],
-        unattached: Option<&mut HashSet<u64>>,
+        recovery: Option<&mut LocalRecovery>,
     ) -> Result<(u64, LeaderTerm), DataError> {
         if bytes.len() < 40 {
             return Err(DataError::InvalidFrame(format!(
@@ -8459,8 +8519,9 @@ impl DataService {
             old.close_and_wake();
         }
 
-        if let Some(unattached) = unattached {
-            unattached.clear();
+        if let Some(base) = recovery {
+            base.snapshot_index = last_applied_index;
+            base.unattached.clear();
         }
         Ok((last_applied_index, last_applied_term))
     }

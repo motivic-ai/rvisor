@@ -88,7 +88,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0003` `OpenSession`:
   - Req: `ttl_ms: u64, label: str`
   - Resp: `session_id: u64, expires_at_ms: u64`
-  - On a local log, an ordinary session ends at restart and a fenced session survives. Log order identifies the owner of a session-bound object. Recovery attaches it to the session open at its CREATE. When a server takes the service after any snapshot restore and replay, it logs one DELETE for each surviving object that a replay from index 1 on the current base found without an open session of its number at CREATE. A later OPEN can reuse the number (#2276). The same recovery rule applies to WALs written before this change.
+  - On a local log, an ordinary session ends at restart and a fenced session survives. Log order identifies the owner of a session-bound object. Recovery attaches it to the session open at its CREATE. Replay from index 1 or from the record immediately after a restored snapshot identifies objects with no open session of their number at CREATE. A restore clears earlier candidates. The first server to take the service logs one DELETE for each candidate still present. A later OPEN can reuse the number (#2276). The same recovery rule applies to WALs written before this change.
 - `0x0004` `HeartbeatSession`:
   - Req: `session_id: u64, ttl_ms: u64`
   - Resp: `expires_at_ms: u64`
@@ -99,7 +99,7 @@ Requests refused after the WAL has failed (anything written once the server has 
   - Req: `kind: u8, namespace: str, name: str` (empty `name` => ephemeral), `session_id: u64` (owner session if ephemeral; `0` allowed for standalone ephemeral with server default TTL), `consistency: u8, durable_default: u8, capacity: u64` (`0` = server default 65536), `max_bytes: u64` (`0` = server default 64 MiB), `ttl_ms: u64` (default lock/visibility TTL, `0` = server default 30_000), `obj_flags: u32` (bit 0 = `single_reader` for Queue), `min_val: opt_i64, max_val: opt_i64` (Counter bounds), `home_region: str` (empty = local region)
   - Resp: `object_id: u64, created: u8, kind: u8, consistency: u8, read_token: u128, write_token: u128`
   - If creation of the name is in flight, a caller allowed to create waits for that creation to be decided. In Raft mode it can be refused with `NotLeader`. A job grant uses the `OpenObject` lookup and sees a pending name as absent.
-  - An opener can commit a pending CREATE and then answer `KindMismatch` if it requested another kind. If the publisher's gate or append fails after a helper logged CREATE or timed out appending it, the publisher answers `Timeout`. A fresh open finds the object if its CREATE committed.
+  - An opener can commit a pending CREATE and then answer `KindMismatch` if it requested another kind. If the publisher's gate or append fails, it answers `Timeout` when CREATE is known to be logged or an append of it timed out. The publisher keeps a known logged entry and rolls back its own unconfirmed entry. If that CREATE commits later, a named open can find the object once the serving catalog reflects the commit.
 - `0x0007` `DeleteObject`:
   - Req: `object_id: u64`
   - Resp: `deleted: u8`
@@ -155,6 +155,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0202` `QueueGet`:
   - Req: `object_id: u64, consumer_id: str, max_items: u32, wait_ms: u32, visibility_timeout_ms: u64` (`0` = queue default), `auto_ack: u8`
   - Resp: `count: u32` + `count * (delivery_id: u64, seq: u64, attempts: u32, payload: bytes)` (`delivery_id == 0` when auto-acked or `single_reader` fast path)
+  - For a durable auto-ack or single-reader long poll, cancellation and queue close wake a get waiting for an earlier put at its poll deadline. Close ends that wait empty. The get checks cancellation under the object gate before each selection and answers `Cancelled` if set.
   - A failed ACK that releases a refused lease checks the message's maximum wait at release, using the queue's monotonic clock floor. An expired message counts once in `total_expired` and adds zero to `total_redelivered`.
 - `0x0203` `QueueAck`:
   - Req: `object_id: u64, count: u32` + `count * delivery_id: u64`

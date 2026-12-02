@@ -3631,12 +3631,13 @@ fn pipelined_durable_burst_mixed_sign_regional_counter_survives_restart() {
         let mut body = vec![0u8; hdr.payload_len as usize];
         reader.read_exact(&mut body).unwrap();
     }
-    let live = svc.encode_snapshot(0, LeaderTerm(0)).unwrap();
+    let tail = svc.log().last_index();
+    let live = svc.encode_snapshot(tail, LeaderTerm(0)).unwrap();
     srv.shutdown();
     drop(c);
     drop(svc);
 
-    let recovered = open_svc().encode_snapshot(0, LeaderTerm(0)).unwrap();
+    let recovered = open_svc().encode_snapshot(tail, LeaderTerm(0)).unwrap();
     assert_eq!(
         live, recovered,
         "regional counter totals differ after WAL replay"

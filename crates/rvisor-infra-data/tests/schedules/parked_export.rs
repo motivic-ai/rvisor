@@ -8,6 +8,7 @@ use std::thread;
 
 type Hook = Box<dyn FnOnce() + Send>;
 thread_local! {
+    pub(super) static BEFORE_CAPTURE_MARK: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(super) static AFTER_CAPTURE_ENTRY: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(super) static AFTER_COLLECT: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(super) static AFTER_EXPIRY: Cell<Option<Hook>> = const { Cell::new(None) };
@@ -125,13 +126,16 @@ impl Source {
         }
     }
 
-    fn reconnect(&self, target: u64) {
+    fn reconnect(&self, target: u64) -> bool {
         self.partition(false);
         let until = Instant::now() + WAIT;
         while self.nodes.iter().any(|n| n.applied_index() < target) {
-            assert!(Instant::now() < until, "late write did not commit");
+            if Instant::now() >= until {
+                return false;
+            }
             thread::sleep(Duration::from_millis(5));
         }
+        true
     }
 
     fn late_pair(&mut self) {
@@ -142,7 +146,7 @@ impl Source {
                 .dict_put(self.dict, &[("a", "A"), ("b", "B")], true),
             Err(DataError::Timeout(_))
         ));
-        self.reconnect(target);
+        assert!(self.reconnect(target), "late write did not commit");
         let dict = self.dict;
         let follower = &self.nodes[(self.leader + 1) % 3];
         let observed = follower
@@ -233,6 +237,11 @@ fn overlapping_parked_applies_stay_visible_until_the_last_finishes() {
     registry.parked_apply_started();
     registry.parked_apply_started();
     assert_eq!(registry.parked_apply_mark(), None);
+    assert!(
+        registry
+            .collect_deltas(|| panic!("collected during a parked apply"))
+            .is_none()
+    );
     registry.parked_apply_finished();
     assert_eq!(registry.parked_apply_mark(), None);
     registry.parked_apply_finished();
@@ -294,7 +303,7 @@ fn snapshot_between_piggybacked_expiry_and_put_is_refused() {
         src.client.queue_put_batch(q, &["replacement"], true),
         Err(DataError::Timeout(_))
     ));
-    src.reconnect(target);
+    assert!(src.reconnect(target), "late write did not commit");
     let service = src.server.service().clone();
     let term = src.nodes[src.leader].leader_term();
     let (tx, rx) = mpsc::channel();
@@ -443,7 +452,7 @@ fn sleeping_consumer_receives_late_put_and_completed_state_can_be_exported() {
         src.client.queue_put_batch(q, &["late"], true),
         Err(DataError::Timeout(_))
     ));
-    src.reconnect(target);
+    assert!(src.reconnect(target), "late write did not commit");
     src.server.service().tick_reaper();
     let got = got.join().unwrap();
     assert_eq!(
@@ -460,4 +469,217 @@ fn sleeping_consumer_receives_late_put_and_completed_state_can_be_exported() {
     assert_eq!((stats.queued, stats.total_acked), (0, 1));
     assert_eq!(src.server.service().sync_cross_region_once(), 1);
     assert_eq!(keys(peer.service(), peer_id), [b"a"]);
+}
+
+// Replay from the position actually encoded in the image, including on the unpatched control.
+fn replay_counter(image: Vec<u8>, log: &dyn DataLog, id: u64) -> (usize, i64) {
+    use rvisor_infra_log::raft::StateMachine;
+    let mut replica = DataRaftStateMachine::default();
+    replica.restore_snapshot(&image).unwrap();
+    let suffix = log.replay_from(replica.last_applied_index() + 1).unwrap();
+    for record in &suffix {
+        assert!(
+            replica
+                .apply(record.index, record.term, &record.payload)
+                .is_empty()
+        );
+    }
+    let entry = replica.service().lookup_object_unchecked(id).unwrap();
+    let PrimitiveBody::Counter(counter) = &entry.body else {
+        unreachable!()
+    };
+    (suffix.len(), counter.get())
+}
+
+fn stale_counter_capture(pause_before_mark: bool) {
+    let (peer, _) = peer();
+    let mut src = Source::new(&peer.bound_addr().to_string());
+    let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "export", "counter");
+    req.durable_default = true;
+    let id = src.client.create_or_open(&req).unwrap().object_id;
+    src.partition(true);
+    assert!(matches!(
+        src.client.counter_add(id, 7, true),
+        Err(DataError::Timeout(_))
+    ));
+    let node = &src.nodes[src.leader];
+    let (index, term) = (node.applied_index(), node.leader_term());
+    let service = src.server.service();
+    let resolve = || {
+        let committed = src.reconnect(index + 1);
+        service.tick_reaper();
+        committed
+    };
+    let stale = if pause_before_mark {
+        let (hook, at_cut, release) = pause();
+        thread::scope(|scope| {
+            let capture = scope.spawn(move || {
+                BEFORE_CAPTURE_MARK.set(Some(hook));
+                service.encode_snapshot(index, term)
+            });
+            let entered = at_cut.recv_timeout(WAIT);
+            let committed = entered.is_ok() && resolve();
+            let released = release.send(());
+            let image = capture.join().unwrap();
+            entered.unwrap();
+            released.unwrap();
+            assert!(committed, "late add did not commit");
+            image
+        })
+    } else {
+        assert!(resolve(), "late add did not commit");
+        service.encode_snapshot(index, term)
+    };
+    let fresh = src.capture().unwrap();
+    // Give the fresh image a real suffix too.
+    src.client
+        .dict_put(src.dict, &[("later", "value")], true)
+        .unwrap();
+    let log = service.log().as_ref();
+    assert_eq!(replay_counter(fresh, log, id), (1, 7));
+    let stale = stale.map(|image| replay_counter(image, log, id));
+    assert!(matches!(stale, Err(DataError::Timeout(_))), "{stale:?}");
+}
+
+#[test]
+fn snapshot_refuses_an_index_sampled_before_a_late_add() {
+    stale_counter_capture(false);
+}
+
+#[test]
+fn snapshot_refuses_a_late_add_settled_before_its_first_mark() {
+    stale_counter_capture(true);
+}
+
+#[test]
+fn snapshot_after_the_last_parked_put_can_pass_a_waiting_put() {
+    let (peer, _) = peer();
+    let mut src = Source::new(&peer.bound_addr().to_string());
+    src.late_pair();
+    let node = &src.nodes[src.leader];
+    let (index, term) = (node.applied_index(), node.leader_term());
+    let entry = src
+        .server
+        .service()
+        .lookup_object_unchecked(src.dict)
+        .unwrap();
+    src.partition(true);
+    let id = src.dict;
+    let mut writer = DataClient::connect(src.server.bound_addr()).unwrap();
+    writer.set_timeouts(Some(WAIT), Some(WAIT)).unwrap();
+    let put = thread::spawn(move || writer.dict_put(id, &[("later", "value")], true));
+    let until = Instant::now() + WAIT;
+    while Instant::now() < until {
+        let submitted = {
+            let queue = entry.pending_applies.inner.lock().unwrap();
+            queue.slots.len() == 2 && queue.slots[1].sync_tok != 0
+        };
+        if submitted {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    src.server.service().tick_reaper();
+    let waiting = {
+        let queue = entry.pending_applies.inner.lock().unwrap();
+        queue.slots.len() == 1 && queue.slots[0].status == ApplySlotStatus::Waiting
+    };
+    let committed = node.applied_index();
+    let image = src.server.service().encode_snapshot(index, term);
+    src.partition(false);
+    let written = put.join().unwrap();
+    written.unwrap();
+    assert!(waiting);
+    assert_eq!(committed, index);
+    assert_eq!(snapshot_keys(image, id).unwrap(), [b"a", b"b"]);
+}
+
+#[test]
+fn recovering_peer_gets_a_key_committed_during_the_steady_send() {
+    let (steady, steady_id) = peer();
+    let (recovering, recovering_id) = peer();
+    let mut cfg = source_config(&steady.bound_addr().to_string());
+    cfg.remote_regions
+        .insert("recovering".into(), recovering.bound_addr().to_string());
+    let (source, mut client) = serve_without_reaper(
+        DataService::open(
+            cfg,
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(ManualClock::new(1000)),
+        )
+        .unwrap(),
+    );
+    let id = client.create_or_open(&dict_req()).unwrap().object_id;
+    client.dict_put(id, &[("seed", "S")], true).unwrap();
+    let service = source.service();
+    service.set_remote_region_health("recovering", RegionHealth::Recovering);
+    // The incoming merge holds a reference to the steady peer's entry while waiting for its gate.
+    let entry = steady.service().lookup_object_unchecked(steady_id).unwrap();
+    let gate = entry.durable_gate.lock().unwrap();
+    let idle_refs = Arc::strong_count(&entry);
+    let sync = thread::spawn({
+        let service = service.clone();
+        move || service.sync_cross_region_once()
+    });
+    let until = Instant::now() + WAIT;
+    let at_peer = loop {
+        if Arc::strong_count(&entry) > idle_refs {
+            break true;
+        }
+        if Instant::now() >= until {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let put = client.dict_put(id, &[("later", "value")], true);
+    drop(gate);
+    let sent = sync.join().unwrap();
+    assert!(at_peer);
+    put.unwrap();
+    assert_eq!(sent, 2);
+    assert_eq!(keys(steady.service(), steady_id), [b"seed"]);
+    assert_eq!(
+        service.remote_region_health("recovering"),
+        Some(RegionHealth::Healthy)
+    );
+    assert_eq!(
+        keys(recovering.service(), recovering_id),
+        [b"later".as_slice(), b"seed"]
+    );
+}
+
+#[test]
+fn parked_apply_during_full_collection_keeps_the_dirty_seed_and_recovery() {
+    let (peer, id) = peer();
+    let mut src = Source::new(&peer.bound_addr().to_string());
+    src.client
+        .dict_put(src.dict, &[("seed", "S")], true)
+        .unwrap();
+    src.late_pair();
+    let service = src.server.service();
+    service.set_remote_region_health("away", RegionHealth::Recovering);
+    let resolver = service.clone();
+    AFTER_COLLECT.set(Some(Box::new(move || {
+        AFTER_COLLECT.set(Some(Box::new(move || resolver.tick_reaper())));
+    })));
+    let sent = service.sync_cross_region_once();
+    let entry = service.lookup_object_unchecked(src.dict).unwrap();
+    let PrimitiveBody::Dict(dict) = &entry.body else {
+        unreachable!()
+    };
+    let (_, dirty) = dict.export_dirty_deltas_with_gen(&service.spiller).unwrap();
+    assert_eq!(sent, 0);
+    assert!(keys(peer.service(), id).is_empty());
+    assert_eq!(
+        service.remote_region_health("away"),
+        Some(RegionHealth::Recovering)
+    );
+    assert!(dirty.iter().any(|delta| delta.key == b"seed"));
+    assert_eq!(service.sync_cross_region_once(), 1);
+    assert_eq!(keys(peer.service(), id), [b"a".as_slice(), b"b", b"seed"]);
+    assert_eq!(
+        service.remote_region_health("away"),
+        Some(RegionHealth::Healthy)
+    );
 }

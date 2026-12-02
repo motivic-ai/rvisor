@@ -11284,7 +11284,7 @@ What this shows:
 - The first sitting's 20 complete rows had two with ranges apart, both with the head behind (`dict_put` at 8 clients, `queue_put` at 16); neither is apart in the second sitting.
 - In the two sittings where the base ran first in every round the head had the higher ops/s in 25 of 60 and 37 of 90 pairs; with the order swapped, 32 of 60. The swapped order was run for the get workloads only.
 - One binary's rows move by more than any of these gaps from round to round on this host (`counter_add_own_object` at 8 clients on the head in the second sitting: 896 to 4,473).
-- No write timed out in any completed run (`errors=0` in all 470 rows), so nothing was parked: this measures the path every acknowledged write takes.
+- No write timed out in any counted interval (`errors=0` in all 470 rows), so nothing was parked while a row was being measured: the rows measure the path every acknowledged write takes. The bench discards each row's warm-up and starts its error count after it, so a timeout in a warm-up would not show here.
 
 What it does not show: the cost of a parked write's apply (two atomic updates and a weak-reference upgrade), of a refused or successful snapshot (the registry's mutex twice), or of the regional round's two reads per object, none of which this benchmark runs; anything across machines, arm64, or a quiet host.
 
