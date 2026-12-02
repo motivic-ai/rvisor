@@ -9,8 +9,8 @@ use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::ExitRecord;
 use crate::{
     CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, JOIN_GPU_CLASSES_VERSION,
-    MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION, WireError,
-    is_supported_version,
+    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SPAWN_BARE_PROTOCOL_VERSION,
+    SPAWN_TENANT_PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
 /// A session version, or a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
@@ -654,6 +654,8 @@ pub struct ConsoleReadResponse {
 /// All worker API messages framed with [`FrameHeader`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerMessage {
+    ExecRequest(crate::WorkerExecRequest),
+    ExecResponse(crate::WorkerExecResponse),
     JoinRequest(JoinRequest),
     JoinResponse(JoinResponse),
     SpawnBatch(SpawnBatch),
@@ -693,6 +695,8 @@ pub enum WorkerMessage {
 }
 
 impl WorkerMessage {
+    const MSG_EXEC_REQ: u16 = 25;
+    const MSG_EXEC_RESP: u16 = 26;
     const MSG_JOIN_REQ: u16 = 1;
     const MSG_JOIN_RESP: u16 = 2;
     const MSG_SPAWN_BATCH: u16 = 3;
@@ -994,6 +998,28 @@ impl WorkerMessage {
                 if version < CONSOLE_PROTOCOL_VERSION =>
             {
                 return Err(WireError::UnsupportedVersion(version));
+            }
+            Self::ExecRequest(m) => {
+                if version < PROTOCOL_VERSION {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                payload.extend_from_slice(&m.request_id);
+                put_u64(&mut payload, m.issued_unix_ms);
+                m.exec.encode(&mut payload)?;
+                payload.extend_from_slice(&m.auth);
+                Self::MSG_EXEC_REQ
+            }
+            Self::ExecResponse(m) => {
+                if version < PROTOCOL_VERSION {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                m.result.encode(&mut payload)?;
+                Self::MSG_EXEC_RESP
             }
             Self::ConsoleAttachRequest(m) => {
                 put_u64(&mut payload, m.leader_term.0);
@@ -1535,6 +1561,24 @@ impl WorkerMessage {
                     manifest,
                     dirty_bytes,
                     message,
+                })
+            }
+            Self::MSG_EXEC_REQ if version >= PROTOCOL_VERSION => {
+                Self::ExecRequest(crate::WorkerExecRequest {
+                    leader_term: LeaderTerm(cur.get_u64()?),
+                    lease_term: LeaseTerm(cur.get_u64()?),
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    epoch: PlacementEpoch(cur.get_u64()?),
+                    request_id: cur.get_array::<16>()?,
+                    issued_unix_ms: cur.get_u64()?,
+                    exec: crate::WardenExec::decode(&mut cur)?,
+                    auth: cur.get_array::<PEER_AUTH_LEN>()?,
+                })
+            }
+            Self::MSG_EXEC_RESP if version >= PROTOCOL_VERSION => {
+                Self::ExecResponse(crate::WorkerExecResponse {
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    result: crate::WardenExecResult::decode(&mut cur)?,
                 })
             }
             Self::MSG_CONSOLE_ATTACH_REQ if version >= CONSOLE_PROTOCOL_VERSION => {

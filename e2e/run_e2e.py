@@ -1224,11 +1224,16 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def run_m2_tier(*, strict: bool) -> list[CaseResult]:
+def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
     results: list[CaseResult] = []
 
+    def start() -> rvisor.Sandbox:
+        if ubuntu:
+            return rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], env={"BASE": "inherited"})
+        return rvisor.Sandbox()
+
     def case_exec_basic() -> str:
-        with rvisor.Sandbox() as sb:
+        with start() as sb:
             res = sb.exec("echo", "rvisor-m2-ok", env={"E2E_ENV": "1"}, workdir="/tmp")
             if res.exit_code != 0:
                 raise AssertionError(f"exec failed with exit_code={res.exit_code}: {res.stderr}")
@@ -1237,13 +1242,39 @@ def run_m2_tier(*, strict: bool) -> list[CaseResult]:
             return f"stdout={res.stdout.strip()!r}"
 
     def case_exec_with_snapshot() -> str:
-        with rvisor.Sandbox() as sb:
-            res = sb.exec("echo", "snap-step", snapshot=True)
+        with start() as sb:
+            if ubuntu:
+                res = sb.exec("/bin/sh", "-c", "echo saved > /tmp/checkpoint", snapshot=True)
+            else:
+                res = sb.exec("echo", "snap-step", snapshot=True)
             if res.exit_code != 0:
                 raise AssertionError(f"exec snapshot failed: {res}")
             if not res.snapshot_id:
                 raise AssertionError("exec(..., snapshot=True) returned empty snapshot_id")
+            if ubuntu:
+                with rvisor.Sandbox(image=rvisor.Image.from_snapshot(res.snapshot_id), wait_ready=True) as clone:
+                    restored = clone.exec("/bin/sh", "-c", 'printf "%s:" "$BASE"; cat /tmp/checkpoint', timeout=10)
+                    if (restored.exit_code, restored.stdout) != (0, "inherited:saved\n"):
+                        raise AssertionError(f"restored exec lost environment or checkpointed file: {restored}")
             return f"snapshot_id={res.snapshot_id}"
+
+    def case_guest_exec() -> str:
+        with start() as sb:
+            result = sb.exec(
+                "/bin/sh", "-c",
+                'printf "%s|%s|%s" "$BASE" "$KEY" "$PWD" > marker; cat marker; echo error >&2; exit 23',
+                env={"KEY": "two words"}, workdir="/tmp", timeout=10,
+            )
+            expected = "inherited|two words|/tmp"
+            if (result.exit_code, result.stdout, result.stderr) != (23, expected, "error\n"):
+                raise AssertionError(f"unexpected guest result: {result}")
+            read = sb.exec("cat", "/tmp/marker", timeout=10)
+            if read.exit_code != 0 or read.stdout != expected:
+                raise AssertionError(f"second exec lost sandbox state: {read}")
+            return f"exit=23, separate streams, shared state on {sb.id}"
+
+    if ubuntu:
+        results.append(_run_case("m2", "exec_guest_process", case_guest_exec, strict=strict))
 
     for name, fn in [
         ("exec_basic", case_exec_basic),
@@ -2839,6 +2870,7 @@ _CLIENT_ENV_KEYS = (
     "RVISOR_RPC_URL",
     "RVISOR_SPEC_DIGEST",
     "RVISOR_SHELL_SPEC_DIGEST",
+    "RVISOR_UBUNTU_IMAGE_ID",
 )
 
 
@@ -3934,7 +3966,8 @@ def main(argv: list[str] | None = None) -> int:
                 if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers)
                 else None
             )
-            want_local_shell = bool(args.shell or args.ubuntu_tarball or ("shell" in tiers and args.local_mode != "sim"))
+            needs_guest_root = "shell" in tiers or ("m2" in tiers and args.worker != "null")
+            want_local_shell = bool(args.shell or args.ubuntu_tarball or (needs_guest_root and args.local_mode != "sim"))
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
@@ -3982,7 +4015,12 @@ def main(argv: list[str] | None = None) -> int:
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
         if "m2" in tiers:
-            all_results.extend(run_m2_tier(strict=args.strict))
+            ubuntu = bool(
+                (local_stack.ubuntu_image_id if local_stack else None)
+                or client_env.get("RVISOR_UBUNTU_IMAGE_ID")
+                or (not args.self_test and os.environ.get("RVISOR_UBUNTU_IMAGE_ID"))
+            )
+            all_results.extend(run_m2_tier(strict=args.strict, ubuntu=ubuntu))
         if "m3" in tiers:
             all_results.extend(run_m3_tier(strict=args.strict))
         if "m5" in tiers:
