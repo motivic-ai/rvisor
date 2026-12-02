@@ -737,6 +737,7 @@ fn tiny_config(vcpus: u8) -> MachineConfig {
     MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -1359,6 +1360,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1411,6 +1413,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init vivid.exit=reboot"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1478,6 +1481,7 @@ fn every_configured_vcpu_comes_online_in_the_guest() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus,
+                initrd: None,
                 extra_cmdline: String::from(
                     "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot",
                 ),
@@ -1550,6 +1554,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1643,6 +1648,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1743,6 +1749,7 @@ fn linux_config(
     MachineConfig {
         ram_bytes: GUEST_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::from("init=/sbin/vivid-init"),
         console: ConsoleConfig {
             output_capacity: 64 * 1024,
@@ -3963,6 +3970,7 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
@@ -4183,7 +4191,7 @@ fn make_block(
 }
 
 fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 5] {
-    let mut pos = 12usize;
+    let mut pos = 44usize;
     let mut bounds = [(0usize, 0usize); 5];
     for slot in &mut bounds {
         let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("section len")) as usize;
@@ -4926,6 +4934,7 @@ fn snapshot_and_restore_round_trip_across_cuts() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 2,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 256 * 1024,
@@ -5344,6 +5353,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 2,
+                initrd: None,
                 extra_cmdline: String::from(extra_cmdline),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -5373,6 +5383,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
@@ -5836,6 +5847,82 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     );
 }
 
+#[test]
+fn restore_checks_machine_view_before_ram() {
+    use rvisor_kernel_platform::kvm::machine::MachineMismatch;
+    use sha2::Digest;
+
+    if !kvm_available() {
+        return;
+    }
+    let image = build_arm64_image(0, 0x1000, 0, &[Asm64::b_rel(0)], &[]);
+    let mut machine = Arm64Machine::start(tiny_config(2), &mut Cursor::new(image)).unwrap();
+    machine.pause().unwrap();
+    let state = machine.save_state().unwrap();
+    let mut ram = Vec::new();
+    machine.save_ram(&mut ram).unwrap();
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+
+    let (start, end) = snapshot_section_bounds(&state)[4];
+    let view = &state[start..end];
+    let id_count = u32::from_le_bytes(view[32..36].try_into().unwrap()) as usize;
+    let count_offset = 36 + id_count * 8;
+    let first = count_offset + 4;
+    assert_ne!(
+        u32::from_le_bytes(view[count_offset..first].try_into().unwrap()),
+        0
+    );
+    let id = u64::from_le_bytes(view[first..first + 8].try_into().unwrap());
+    let host = u64::from_le_bytes(view[first + 8..first + 16].try_into().unwrap());
+    let mut changed = state.clone();
+    changed[start + first + 8] ^= 1;
+    let digest = sha2::Sha256::digest([&state[..8], &changed[start..end]].concat());
+    changed[12..44].copy_from_slice(&digest);
+    let expected = Error::SnapshotMachineMismatch(MachineMismatch::Register {
+        id,
+        saved: host ^ 1,
+        host,
+    });
+
+    let mut reader = CountingReader::new(&ram);
+    assert_eq!(
+        Arm64Machine::restore(tiny_config(2), &changed, &mut reader).err(),
+        Some(expected)
+    );
+    assert_eq!(reader.bytes_read, 0);
+
+    // The piece passes planning, but mmap would refuse the write-only descriptor.
+    let dir = TempDir::new("restore-before-ram");
+    let file = File::create(dir.path().join("ram")).unwrap();
+    let page = dirty_page_bytes();
+    file.set_len(page).unwrap();
+    let pieces = [RamPiece {
+        image_offset: 0,
+        file: file.as_fd(),
+        file_offset: 0,
+        len: page,
+    }];
+    assert_eq!(
+        Arm64Machine::restore_mapped(tiny_config(2), &changed, &pieces).err(),
+        Some(expected)
+    );
+
+    let mut prepared = false;
+    let partial = Arm64Machine::restore_partial(tiny_config(2), &changed, &[], |_| {
+        prepared = true;
+        Ok(|_, _| Ok(()))
+    });
+    assert_eq!(partial.err(), Some(expected));
+    assert!(!prepared);
+
+    let mut restored = Arm64Machine::restore(tiny_config(2), &state, &mut Cursor::new(ram))
+        .unwrap()
+        .start()
+        .unwrap();
+    assert_eq!(restored.stop(), MachineExit::Stopped);
+}
+
 // ---------------------------------------------------------------------------
 // Test 13: Refusals for running saves, config mismatches, and malformed blobs
 // ---------------------------------------------------------------------------
@@ -5852,6 +5939,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
     let base_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 2,
+        initrd: None,
         extra_cmdline: String::from("foo=bar"),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -5969,6 +6057,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -6005,7 +6094,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         );
     };
 
-    for cut in [0usize, 4, 11, 16, state.len() / 2, state.len() - 1] {
+    for cut in [0usize, 4, 11, 16, 43, 44, state.len() / 2, state.len() - 1] {
         check_restore_err(
             &state[..cut],
             &|e| matches!(e, Error::SnapshotTruncated),
@@ -6029,7 +6118,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         "x86-64 magic on arm64",
     );
 
-    for ver in [0u32, 1, 3, u32::MAX] {
+    for ver in [0u32, 1, 2, 4, u32::MAX] {
         let mut bad_ver = state.clone();
         bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
         check_restore_err(
@@ -6092,6 +6181,7 @@ fn restore_raises_a_device_interrupt_the_saved_state_still_holds() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 2,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 64 * 1024,
@@ -6339,6 +6429,7 @@ fn mapped_restore_isolates_siblings_preserves_image_and_matches_reader() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -6557,6 +6648,7 @@ fn mapped_restore_over_sparse_image_reads_holes_as_zero_and_keeps_writes_private
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -6677,6 +6769,7 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -7412,6 +7505,7 @@ fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
