@@ -47,13 +47,14 @@ const DEV_DOCKERFILE: &str = "docker/dev.Dockerfile";
 const MUSL_ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
 const MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
 
-/// Alpine's `busybox-static` from v3.21, an end-of-life branch whose mirror no longer changes.
+/// Alpine's `busybox-static` from v3.21. The mirror keeps only the newest revision of a
+/// package: when Alpine rebuilds it, this name and both checksums have to follow.
 const BUSYBOX_APK_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main";
-const BUSYBOX_APK: &str = "busybox-static-1.37.0-r14.apk";
+const BUSYBOX_APK: &str = "busybox-static-1.37.0-r15.apk";
 const BUSYBOX_APK_SHA256_AARCH64: &str =
-    "6fd7ea97062beb51fa785ba858f823e1dfe4daf6bfa91ff4d5359b1061988c69";
+    "47e3f057ab7742f95245a61d9bd0908f67bcb5660777b9dbab03de1c8eb51b76";
 const BUSYBOX_APK_SHA256_X86_64: &str =
-    "feef45f02f31ee30b6b47eed9b643a0f99e63a21a08a90e7c680066a712405bd";
+    "70b3e33622ef605102f3d0d589ff8bc3aa7f7b10438348f7e78b867225f5f92c";
 /// Canonical's `ubuntu-base` tarball for 24.04.5, the last point release Canonical plans for 24.04.
 const UBUNTU_BASE_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release";
 const UBUNTU_BASE_SHA256_ARM64: &str =
