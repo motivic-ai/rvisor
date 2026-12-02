@@ -17,7 +17,8 @@ use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot
 use crate::x86_64::layout::{KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, ram_regions, virtio_mmio_addr};
 
 pub use crate::machine::{
-    AgentChannelConfig, ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit,
+    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, MachineConfig,
+    MachineExit,
 };
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 
@@ -285,6 +286,7 @@ mod tests {
                 root_disk: None,
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );
@@ -303,6 +305,7 @@ mod tests {
                 root_disk: None,
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );
@@ -322,6 +325,7 @@ mod tests {
                     root_disk: None,
                     output_capacity: 0,
                     agent_channel: None,
+                    extra: Default::default(),
                 },
                 &mut Cursor::new(Vec::<u8>::new()),
             )
