@@ -96,10 +96,19 @@ fn with_worker<T>(
         };
         renew(&mut peer, &join);
         accepted(&mut peer);
-        let result = test(&mut peer, join);
-        shared.stop.store(true, Ordering::Release);
-        result
+        // Also when the test panics, so its failure is reported instead of a reader that
+        // never ends.
+        let _stop = StopOnDrop(shared);
+        test(&mut peer, join)
     })
+}
+
+struct StopOnDrop<'a>(&'a SchedulerShared);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Release);
+    }
 }
 
 // The producer timestamps its blocking operation before notifying us. Hold the
@@ -394,7 +403,7 @@ fn session_backlog() {
         accepted(peer);
         let line = lines.recv_timeout(LIMIT).unwrap().unwrap();
         let prefix = format!(
-            "rvisor-infra-scheduler: worker {}: handing a frame to its full session backlog of 4096 frames took ",
+            "rvisor-infra-scheduler: worker {}: handing a frame to its full session backlog of 262144 frames took ",
             join.worker_id
         );
         let wait = line
@@ -403,6 +412,40 @@ fn session_backlog() {
             .strip_suffix("; no lease renewal was read meanwhile")
             .unwrap();
         duration_field(wait);
+    });
+}
+
+#[test]
+fn a_renewal_behind_a_burst_of_reports_is_answered_while_the_session_thread_is_held() {
+    let (shared, _lines, _starts) = fixture(|_| {});
+    with_worker(&shared, |peer, join| {
+        let first = ReplySlot::new();
+        shared
+            .lock_state()
+            .pending_terminates
+            .insert((join.worker_id, join.lease_term, 1), first.clone());
+        let response = TerminateResponse {
+            job_id: JobId::ZERO,
+            status: TerminateStatus::Delivered,
+        };
+        // The session clones the first waiter, then blocks delivering its reply.
+        let pin = first.state.lock().unwrap();
+        write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), 1).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while Arc::strong_count(&first) != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "session did not reach first waiter"
+            );
+            thread::yield_now();
+        }
+        // More reports than a worker of 12,500 jobs sends when they all exit and are terminated.
+        for corr in 2..=32_768 {
+            write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), corr).unwrap();
+        }
+        renew(peer, &join);
+        accepted(peer);
+        drop(pin);
     });
 }
 
@@ -477,7 +520,7 @@ fn session_backlog_waits_add_up_ahead_of_a_renewal() {
             .unwrap();
         assert!(frames.parse::<u64>().unwrap() >= 2, "{line}");
         duration_field(
-            rest.strip_suffix(" in all for room in its full session backlog of 4096 frames")
+            rest.strip_suffix(" in all for room in its full session backlog of 262144 frames")
                 .unwrap(),
         );
     });
