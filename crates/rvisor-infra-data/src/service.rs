@@ -1242,9 +1242,11 @@ impl DataService {
             let term = self.log.leader_term().0;
             if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
                 // A leader in sync has nothing to take from the log. The index it reports is
-                // one its objects have reached: wait for the applies behind it.
+                // one its objects have reached: every write at or below it had a slot or a
+                // gate when the index was read, and the walk waits for those.
+                let reached = *self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
                 self.settle_catalog(false);
-                return Ok(*self.applied_index.lock().unwrap_or_else(|e| e.into_inner()));
+                return Ok(reached);
             }
             return self.recover_leadership_locked(term);
         }
@@ -2781,7 +2783,7 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
-        if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
+        if !self.log.is_replicated() {
             return self.dispatch_frame_inner(
                 conn_id,
                 caller,
@@ -2791,6 +2793,32 @@ impl DataService {
                 req_payload,
                 out,
             );
+        }
+        if !is_replicated_mutating_opcode(opcode) {
+            let (res, payload) = self.dispatch_frame_inner(
+                conn_id,
+                caller,
+                opcode,
+                flags,
+                stream_id,
+                req_payload,
+                out,
+            );
+            // A barrier that succeeded in a later term says nothing for a catalog synchronized
+            // in an earlier one.
+            let term = ADMITTED_TERM.replace(0);
+            if term != 0
+                && res.is_ok()
+                && (self.log.leader_term().0 != term
+                    || self.synced_leader_term.load(Ordering::Acquire) != term)
+            {
+                out.clear();
+                return (
+                    Err(self.leadership_error("leadership changed during the read")),
+                    payload,
+                );
+            }
+            return (res, payload);
         }
         // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
         // object) was judged on local state, which a deposed leader may hold stale.
@@ -2848,10 +2876,11 @@ impl DataService {
             } else if is_replicated_read_opcode(opcode) {
                 if self.log.is_leader() {
                     // ReadIndex: a deposed leader still believes it leads until check_quorum fires.
-                    let synced = self.ensure_leader_synced().and_then(|_| {
+                    let synced = self.ensure_leader_synced().and_then(|term| {
                         if stale_ok {
                             Ok(())
                         } else {
+                            ADMITTED_TERM.set(term);
                             self.log.linearize_barrier().map(drop)
                         }
                     });
@@ -4111,6 +4140,52 @@ impl DataService {
         Ok(())
     }
 
+    /// Whether the entry's creation has yet to reach the log. Its id is handed to nobody until
+    /// it has: a later request carries the number alone, and the number of a creation that did
+    /// not commit is given to the next one.
+    fn creation_pending(&self, entry: &ObjectEntry) -> bool {
+        !entry.logged_in_wal_fast.load(Ordering::Acquire)
+            && entry.meta.remote_object_id.is_none()
+            && (!entry.meta.ephemeral || entry.meta.durable_default || self.log.is_replicated())
+    }
+
+    fn open_existing(
+        &self,
+        entry: &ObjectEntry,
+        req: &CreateOrOpenReq,
+    ) -> Result<CreateOrOpenResp, DataError> {
+        if self.creation_pending(entry) {
+            // Wait at the gate behind the creation, or log it in its place.
+            match self
+                .durable_gate(entry)
+                .and_then(|_gate| self.ensure_object_logged(entry))
+            {
+                Err(DataError::NotFound(_)) if self.log.is_replicated() => {
+                    return Err(self.leadership_error("the object's creation did not commit"));
+                }
+                other => other?,
+            }
+        }
+        if entry.meta.kind != req.kind {
+            return Err(DataError::KindMismatch(format!(
+                "object '{}/{}' already exists with kind {:?}, requested {:?}",
+                req.namespace, req.name, entry.meta.kind, req.kind
+            )));
+        }
+        let (read_token, write_token) = match &entry.body {
+            PrimitiveBody::Future(f) => f.tokens(),
+            _ => (0, 0),
+        };
+        Ok(CreateOrOpenResp {
+            object_id: entry.meta.object_id,
+            created: false,
+            kind: entry.meta.kind,
+            consistency: entry.meta.consistency,
+            read_token,
+            write_token,
+        })
+    }
+
     pub fn create_or_open_internal(
         &self,
         mut req: CreateOrOpenReq,
@@ -4152,28 +4227,13 @@ impl DataService {
 
         // Fast check for existing named object.
         if !ephemeral {
-            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing_id) = cat.get_by_name(&req.namespace, &req.name)
-                && let Some(entry) = cat.by_id.get(&existing_id)
-            {
-                if entry.meta.kind != req.kind {
-                    return Err(DataError::KindMismatch(format!(
-                        "object '{}/{}' already exists with kind {:?}, requested {:?}",
-                        req.namespace, req.name, entry.meta.kind, req.kind
-                    )));
-                }
-                let (read_token, write_token) = match &entry.body {
-                    PrimitiveBody::Future(f) => f.tokens(),
-                    _ => (0, 0),
-                };
-                return Ok(CreateOrOpenResp {
-                    object_id: entry.meta.object_id,
-                    created: false,
-                    kind: entry.meta.kind,
-                    consistency: entry.meta.consistency,
-                    read_token,
-                    write_token,
-                });
+            let existing = {
+                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.get_by_name(&req.namespace, &req.name)
+                    .and_then(|id| cat.by_id.get(&id).cloned())
+            };
+            if let Some(entry) = existing {
+                return self.open_existing(&entry, &req);
             }
         }
 
@@ -4227,26 +4287,10 @@ impl DataService {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if !ephemeral
                 && let Some(existing_id) = cat.get_by_name(&req.namespace, &req.name)
-                && let Some(existing) = cat.by_id.get(&existing_id)
+                && let Some(existing) = cat.by_id.get(&existing_id).cloned()
             {
-                if existing.meta.kind != req.kind {
-                    return Err(DataError::KindMismatch(format!(
-                        "object '{}/{}' already exists with kind {:?}, requested {:?}",
-                        req.namespace, req.name, existing.meta.kind, req.kind
-                    )));
-                }
-                let (rt, wt) = match &existing.body {
-                    PrimitiveBody::Future(f) => f.tokens(),
-                    _ => (0, 0),
-                };
-                return Ok(CreateOrOpenResp {
-                    object_id: existing.meta.object_id,
-                    created: false,
-                    kind: existing.meta.kind,
-                    consistency: existing.meta.consistency,
-                    read_token: rt,
-                    write_token: wt,
-                });
+                drop(cat);
+                return self.open_existing(&existing, &req);
             }
 
             // Publication must precede the settler's catalog walk or follow the replacement.
@@ -4474,6 +4518,7 @@ impl DataService {
                     (allow_reserved || !e.meta.reserved_namespace)
                         && (namespace.is_empty() || e.meta.namespace == namespace)
                         && filter_kind.is_none_or(|k| e.meta.kind == k)
+                        && !self.creation_pending(e)
                 })
                 .map(|e| e.meta.clone())
                 .collect()
@@ -4538,7 +4583,11 @@ impl DataService {
                 "object '{namespace}/{name}' not found"
             )));
         };
-        let Some(entry) = cat.by_id.get(&object_id) else {
+        let Some(entry) = cat
+            .by_id
+            .get(&object_id)
+            .filter(|e| !self.creation_pending(e))
+        else {
             return Err(DataError::NotFound(format!(
                 "object '{namespace}/{name}' not found"
             )));
@@ -4639,7 +4688,11 @@ impl DataService {
                     prefix_exhausted = true;
                     break;
                 }
-                let Some(entry) = cat.by_id.get(&object_id) else {
+                let Some(entry) = cat
+                    .by_id
+                    .get(&object_id)
+                    .filter(|e| !self.creation_pending(e))
+                else {
                     continue;
                 };
                 let matches_kind = filter_kind.is_none_or(|k| entry.meta.kind == k);
