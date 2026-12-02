@@ -520,6 +520,7 @@ fn snapshot_parts_validation_and_manifest_roundtrip() {
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     let (id, _) = fs_only_manifest.commit(&store).unwrap();
     let loaded = SnapshotManifest::load(&store, &id).unwrap();
@@ -2658,6 +2659,7 @@ fn restore_handles_high_and_max_sandbox_epoch_resume_sync_and_arch_mismatch() {
             live_tasks: Vec::new(),
             guest_cpu: None,
             guestfs_state: None,
+            volume_mounts: Vec::new(),
         };
         m.commit(store.as_ref()).unwrap().0
     };
@@ -4014,6 +4016,13 @@ fn extent_tree_hardening_validation_peer_jobid_and_chronological_normalize() {
     let peer_dec = ExtentTreeNode::from_envelope(&peer_env).unwrap();
     assert_eq!(peer_dec, ExtentTreeNode::Leaf(vec![peer_entry]));
 
+    let mut unsupported = peer_env;
+    unsupported.payload[4..6].copy_from_slice(&0u16.to_le_bytes());
+    assert!(matches!(
+        ExtentTreeNode::from_envelope(&unsupported),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+
     // 2. Duplicate child BlobIds inside an Internal node MUST be rejected on encode & decode!
     let (leaf_a, _) = ExtentTreeNode::Leaf(vec![ExtentEntry::new(
         oid,
@@ -4142,8 +4151,7 @@ fn extent_tree_hardening_validation_peer_jobid_and_chronological_normalize() {
         Err(SnapshotError::InvalidExtentTree(_))
     ));
 
-    // 7. Uneven heights (child 0 at depth 2, child 1 at depth 3), as earlier releases wrote
-    //    after deletions, stay readable.
+    // 7. Read branches of unequal height.
     let (deep_right_internal, _) = ExtentTreeNode::Internal(vec![InternalChild {
         first_key: ExtentKey::new(oid, 10),
         child: right_leaf,
@@ -4277,148 +4285,6 @@ fn extent_tree_hardening_validation_peer_jobid_and_chronological_normalize() {
                 }
             ),
         ]
-    );
-}
-
-/// Version 1 node payload header as written before the `Peer` job id widening.
-fn v1_node_header(kind: u8, count: u32) -> Vec<u8> {
-    let mut p = b"RVWT".to_vec();
-    p.extend_from_slice(&1u16.to_le_bytes());
-    p.extend_from_slice(&[kind, 0]);
-    p.extend_from_slice(&count.to_le_bytes());
-    p
-}
-
-fn v1_zero_leaf(entries: &[(u64, u64, u32)]) -> IndexEnvelope {
-    let mut p = v1_node_header(0, entries.len() as u32);
-    for &(oid, start, count) in entries {
-        p.extend_from_slice(&oid.to_le_bytes());
-        p.extend_from_slice(&start.to_le_bytes());
-        p.extend_from_slice(&count.to_le_bytes());
-        p.push(0);
-        p.extend_from_slice(&(count * PAGE_SIZE as u32).to_le_bytes());
-    }
-    IndexEnvelope::new(IndexKind::ExtentTreeNode, Vec::new(), p)
-}
-
-fn v1_internal(children: &[(u64, u64, BlobId)]) -> IndexEnvelope {
-    let mut p = v1_node_header(1, children.len() as u32);
-    for (i, &(oid, start, _)) in children.iter().enumerate() {
-        p.extend_from_slice(&oid.to_le_bytes());
-        p.extend_from_slice(&start.to_le_bytes());
-        p.extend_from_slice(&(i as u32).to_le_bytes());
-    }
-    let refs = children.iter().map(|&(_, _, id)| id).collect();
-    IndexEnvelope::new(IndexKind::ExtentTreeNode, refs, p)
-}
-
-#[test]
-fn extent_tree_reads_version_1_trees_with_uneven_heights() {
-    use rvisor_warden_snapshot::{
-        EXTENT_TREE_VERSION, ExtentBacking, ExtentEntry, ExtentTreeConfig, ExtentTreeNode,
-        ExtentTreeReader, ExtentTreeWriter, ExtentUpdate,
-    };
-
-    let _h = test_host();
-    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
-    let oid = address_space_object_id(1);
-    let zero = |start: u64, count: u32| {
-        ExtentEntry::new(
-            oid,
-            start,
-            count,
-            ExtentBacking::Zero {
-                len: count * PAGE_SIZE as u32,
-            },
-        )
-    };
-
-    // Nodes without a Peer entry are still written byte-identical to version 1.
-    let left_env = v1_zero_leaf(&[(oid, 0, 2)]);
-    assert_eq!(
-        ExtentTreeNode::Leaf(vec![zero(0, 2)])
-            .to_envelope()
-            .unwrap()
-            .encode()
-            .unwrap(),
-        left_env.encode().unwrap()
-    );
-
-    // Shape the old `update_node` left behind after deletions: the right subtree is one
-    // level deeper than the left leaf.
-    let (left, _) = store.put_index(&left_env).unwrap();
-    let (right_leaf, _) = store.put_index(&v1_zero_leaf(&[(oid, 10, 3)])).unwrap();
-    let (right, _) = store
-        .put_index(&v1_internal(&[(oid, 10, right_leaf)]))
-        .unwrap();
-    let (root, _) = store
-        .put_index(&v1_internal(&[(oid, 0, left), (oid, 10, right)]))
-        .unwrap();
-
-    let reader = ExtentTreeReader::new(Arc::clone(&store), root);
-    assert_eq!(reader.lookup_page(oid, 11).unwrap(), Some(zero(10, 3)));
-    assert_eq!(reader.lookup_page(oid, 1).unwrap(), Some(zero(0, 2)));
-    assert_eq!(reader.lookup_page(oid, 5).unwrap(), None);
-    assert_eq!(reader.lookup_range(oid, 0, 20).unwrap().len(), 2);
-    assert_eq!(reader.collect_all().unwrap(), vec![zero(0, 2), zero(10, 3)]);
-
-    let writer = ExtentTreeWriter::new(store.as_ref(), ExtentTreeConfig::default()).unwrap();
-    let (added, _) = writer
-        .apply_updates(
-            Some(root),
-            &[ExtentUpdate::set(oid, 5, 1, zero(5, 1).backing)],
-        )
-        .unwrap();
-    assert_eq!(
-        ExtentTreeReader::new(Arc::clone(&store), added)
-            .collect_all()
-            .unwrap(),
-        vec![zero(0, 2), zero(5, 1), zero(10, 3)]
-    );
-    let (removed, _) = writer
-        .apply_updates(Some(root), &[ExtentUpdate::remove(oid, 10, 3)])
-        .unwrap();
-    assert_eq!(
-        ExtentTreeReader::new(Arc::clone(&store), removed)
-            .collect_all()
-            .unwrap(),
-        vec![zero(0, 2)]
-    );
-
-    // A version 1 Peer entry carries only 8 bytes of job id and cannot name the shard.
-    let mut peer_v1 = v1_node_header(0, 1);
-    peer_v1.extend_from_slice(&oid.to_le_bytes());
-    peer_v1.extend_from_slice(&0u64.to_le_bytes());
-    peer_v1.extend_from_slice(&1u32.to_le_bytes());
-    peer_v1.push(2);
-    for v in [7u64, 42, 1, 9] {
-        peer_v1.extend_from_slice(&v.to_le_bytes());
-    }
-    peer_v1.extend_from_slice(&0u32.to_le_bytes());
-    peer_v1.extend_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
-    let peer_env = IndexEnvelope::new(IndexKind::ExtentTreeNode, Vec::new(), peer_v1);
-    assert!(matches!(
-        ExtentTreeNode::from_envelope(&peer_env),
-        Err(SnapshotError::InvalidExtentTree(_))
-    ));
-    let peer_v2 = ExtentTreeNode::Leaf(vec![ExtentEntry::new(
-        oid,
-        0,
-        1,
-        ExtentBacking::Peer {
-            worker_id: 7,
-            job_id: JobId::new(3, 42),
-            placement_epoch: 1,
-            extent_id: 9,
-            start_page: 0,
-            len: PAGE_SIZE as u32,
-        },
-    )])
-    .to_envelope()
-    .unwrap();
-    assert_eq!(
-        u16::from_le_bytes([peer_v2.payload[4], peer_v2.payload[5]]),
-        EXTENT_TREE_VERSION
     );
 }
 

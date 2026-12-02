@@ -8,7 +8,7 @@
 //! difference is the server runtime and framing.
 //!
 //! ```sh
-//! cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-infra-data --bench rvrp
 //! ```
 
 use std::env;
@@ -570,8 +570,6 @@ fn row(label: &str, unit: &str, proto: Proto, r: Res) {
     );
 }
 
-#[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn rvdt_vs_rvrp_same_run() {
     const DURABLE: &[Proto] = &[Proto::Rvdt, Proto::Rvrp, Proto::RvrpWorker];
     const LONG_POLL: &[Proto] = &[
@@ -948,8 +946,6 @@ fn run_fanout_once(proto: Proto, total_conns: usize) -> FanoutRes {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn rvdt_vs_rvrp_fanout_scaling() {
     let trials = env::var("RVRP_BENCH_TRIALS")
         .ok()
@@ -1245,8 +1241,6 @@ fn print_stage_stats(mode: &str, proto: Proto, st: &mut StageStats) {
     );
 }
 
-#[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn rvdt_vs_rvrp_longpoll_stages() {
     const CYCLES: usize = 1_500;
     println!("=== rvisor-infra-data: Step 7 — Long-Poll RingFetch Wake Stage Breakdown ===");
@@ -1261,6 +1255,30 @@ fn rvdt_vs_rvrp_longpoll_stages() {
         ] {
             let mut st = run_longpoll_stages(proto, guaranteed_parked, CYCLES);
             print_stage_stats(mode, proto, &mut st);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    match args.as_slice() {
+        [] => {
+            rvdt_vs_rvrp_same_run();
+            rvdt_vs_rvrp_fanout_scaling();
+            rvdt_vs_rvrp_longpoll_stages();
+        }
+        [case] if case == "rvdt_vs_rvrp_same_run" => rvdt_vs_rvrp_same_run(),
+        [case] if case == "rvdt_vs_rvrp_fanout_scaling" => rvdt_vs_rvrp_fanout_scaling(),
+        [case] if case == "rvdt_vs_rvrp_longpoll_stages" => rvdt_vs_rvrp_longpoll_stages(),
+        _ => {
+            eprintln!(
+                "unknown rvrp bench argument: {}\nvalid cases: rvdt_vs_rvrp_same_run, rvdt_vs_rvrp_fanout_scaling, rvdt_vs_rvrp_longpoll_stages",
+                args.join(" ")
+            );
+            std::process::exit(1);
         }
     }
 }

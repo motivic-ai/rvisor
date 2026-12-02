@@ -902,10 +902,7 @@ fn handle_put_alias(
         Ok(o) => o,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
     };
-    let Some(job_id_str) = get_non_null(&obj, "job_id")
-        .or_else(|| get_non_null(&obj, "sandbox_id"))
-        .and_then(JsonValue::as_str)
-    else {
+    let Some(job_id_str) = get_non_null(&obj, "job_id").and_then(JsonValue::as_str) else {
         return HttpResponse::error(
             true,
             400,
