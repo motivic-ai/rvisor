@@ -237,10 +237,9 @@ struct WorkerHub {
     state: Mutex<WorkerState>,
     cv: Condvar,
     has_uds_jobs: AtomicBool,
-    // The number of ioctls a worker is executing, and `FENCED` from a fence until the next
-    // activation. No ioctl starts while fenced, and a new epoch is published only at `FENCED`
-    // with a count of zero. Every ioctl writes it, and the workers read the fields around it
-    // while they spin.
+    // Counts admitted ioctls, including those whose execution has not yet started.
+    // FENCED blocks admission. Activation requires fenced zero and clears the bit.
+    // Every ioctl writes the gate, and workers read the fields around it while they spin.
     gate: Gate,
     max_uds_queue: usize,
 }

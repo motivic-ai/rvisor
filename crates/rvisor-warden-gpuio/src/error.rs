@@ -38,7 +38,7 @@ pub enum BrokerErrorCode {
     AlreadyActive = 12,
     /// Invalid request arguments (unaligned offset, unsupported flags, missing FD, etc.).
     InvalidArgument = 13,
-    /// Bounded ioctl ring or worker queue is temporarily saturated.
+    /// Ioctl capacity is busy, or active attach is blocked by a pending commit or fenced ioctls.
     Busy = 14,
     /// Unknown transient mapping ID.
     MappingNotFound = 15,
@@ -114,7 +114,8 @@ pub enum BrokerError {
     AlreadyActive,
     /// Invalid argument passed to a broker operation.
     InvalidArgument(String),
-    /// Bounded ioctl ring or worker pool is full.
+    /// An arena range, ring slot or queue entry is unavailable, or active attach must wait
+    /// for a pending standby commit or for ioctls of the fenced epoch.
     Busy,
     /// Transient mapping handle does not exist.
     MappingNotFound(u64),
@@ -272,7 +273,10 @@ impl fmt::Display for BrokerError {
             Self::NotStandby => write!(f, "only a standby warden may call CommitActive"),
             Self::AlreadyActive => write!(f, "an active warden is already attached"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
-            Self::Busy => write!(f, "broker ioctl worker pool or ring is saturated"),
+            Self::Busy => write!(
+                f,
+                "ioctl resources are busy, or a pending commit or fenced ioctl prevents active attach"
+            ),
             Self::MappingNotFound(id) => write!(f, "transient mapping {id} not found"),
             Self::ArenaAddressMismatch { expected, detail } => write!(
                 f,

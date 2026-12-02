@@ -111,9 +111,9 @@ impl GpuioBrokerTransport {
         &self.client
     }
 
-    /// Atomically promotes this `Standby` connection to `Active`, increments
-    /// the broker epoch, demotes the previous active warden, and installs the
-    /// fresh epoch's SHM ioctl ring.
+    /// Demotes the previous active warden and waits for running ioctls with no active.
+    /// On success the broker advances the epoch and grants this standby the new ring.
+    /// A broker `CommitDrainTimeout` returns `ETIMEDOUT` and leaves the standby in place.
     pub fn commit_active(&self) -> Result<u64, PassthroughError> {
         self.client
             .commit_active()

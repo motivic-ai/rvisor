@@ -19,14 +19,14 @@
 //! - **Two-phase live warden upgrade & last-detach teardown:**
 //!   - `Standby` wardens may inspect state (`GetState`, `Ping`, `ExportFd`), receive no
 //!     SHM ioctl ring before commit, and are rejected with [`BrokerError::StandbyRestricted`]
-//!     on any mutating call before `CommitActive`.
+//!     on active-only operations before `CommitActive`.
 //!   - `CommitActive` demotes the old warden, revokes its SHM ring and rejects queued
 //!     ioctls. Once its running ioctls finish, the broker advances the epoch and grants the
 //!     standby a fresh ring. On [`BrokerError::CommitDrainTimeout`] the broker has no active
 //!     and the standby may retry or detach. Open descriptors, arena contents and latched
 //!     poll events survive the handover.
-//!   - The broker exits cleanly and closes all host descriptors as soon as the last attached
-//!     warden (`Active` or `Standby`) detaches or disconnects abruptly.
+//!   - When the last attached warden (`Active` or `Standby`) detaches or disconnects abruptly,
+//!     the broker starts teardown. It joins its workers and handlers, closes host descriptors and exits.
 //!
 //! ## Platform Support
 //!
