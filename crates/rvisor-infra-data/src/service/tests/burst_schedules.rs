@@ -375,6 +375,17 @@ fn large_deltas_cannot_use_the_small_delta_headroom() {
 }
 
 #[test]
+fn a_synchronous_frame_follows_the_run_before_it() {
+    let dir = fresh_dir("burst-order");
+    let node = start(&dir.0);
+    let large = crate::counter::MAX_PIPELINED_DELTA + 1;
+    assert_eq!(
+        node.pipelined_counter_adds([(node.counter, 1), (node.counter, large)].into_iter()),
+        [Ok(1), Ok(1 + large)]
+    );
+}
+
+#[test]
 fn failed_sync_leaves_both_near_limit_adds_at_the_applied_value() {
     let dir = fresh_dir("burst-partial-sync");
     let mut node = start(&dir.0);
