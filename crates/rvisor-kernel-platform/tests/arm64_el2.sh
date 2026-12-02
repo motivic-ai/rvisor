@@ -93,6 +93,9 @@ for name in ${required[@]+"${required[@]}"}; do
     echo "$name"
 done > "$root/el2/required"
 : > "$root/el2/runs"
+# The guest's verdict carries this, so that no line a test prints can be taken for it.
+token=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+echo "$token" > "$root/el2/token"
 cp "$busybox" "$root/bin/busybox"
 ln -s busybox "$root/bin/sleep"
 if [ -n "${EL2_FILES:-}" ]; then
@@ -138,7 +141,8 @@ while read -r name; do
     /bin/busybox grep -q -x -F -- "$name" /el2/runs ||
         { echo "arm64_el2: required test did not run: $name"; rc=1; }
 done < /el2/required
-echo "el2-exit=$rc"
+read -r token < /el2/token
+echo "el2-exit=$rc $token"
 /bin/busybox poweroff -f
 EOF
 } > "$root/init"
@@ -163,6 +167,5 @@ if [ -n "${EL2_DENY:-}" ] && grep -n -F -- "$EL2_DENY" "$work/console.txt" >&2; 
     echo "arm64_el2: the guest's output contains '$EL2_DENY'" >&2
     rc=1
 fi
-# The guest's own verdict is the last such line; a test's output cannot follow it.
-[ "$(grep -x 'el2-exit=[0-9]*' "$work/console.txt" | tail -n 1)" = el2-exit=0 ] || rc=1
+grep -q -x -F -- "el2-exit=0 $token" "$work/console.txt" || rc=1
 exit "$rc"
