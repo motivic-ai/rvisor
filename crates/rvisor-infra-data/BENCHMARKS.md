@@ -8003,9 +8003,9 @@ Added to the bench after the three runs above, and run three more times with the
 | Churn, 10,000 objects, one viewer | 121,654 ops/s (p99 70.5 us, max 5.0 ms) | 134,230 ops/s (p99 59.7 us, max 1.2 ms) | 127,410 ops/s (p99 61.3 us, max 5.1 ms) |
 | Viewer during churn, 10,000 objects | 15,660 pages/s (p50 58.2 us) | 10,527 pages/s (p50 38.8 us) | 21,188 pages/s (p50 41.3 us) |
 
-- One reaper tick walks the whole catalog several times under the catalog's read lock and takes `87–95 ms` at 1,000,000 objects, longer than the 25 ms between ticks, against `0.24–0.31 ms` at 10,000. This is the service as it is on `main`, not part of this change. At 1,000,000 objects creates and deletes therefore wait behind a read lock that is held most of the time, with or without a viewer: `43.6–75.0k ops/s` there against `130–150k ops/s` on the small catalog.
+- One reaper tick takes `87–95 ms` at 1,000,000 objects, longer than the 25 ms between ticks, against `0.24–0.31 ms` at 10,000. It makes two passes over the catalog under its read lock (one filters rings, one clones every entry) and then visits every cloned entry outside the lock. This is the service as it is on `main`, not part of this change. The time under the lock was not measured separately; the `max` of `26–41 ms` on the churn rows at this size, against `1–5 ms` on the small catalog, is what a create or delete waiting out the cloning pass would show. Creates and deletes do `43.6–75.0k ops/s` at 1,000,000 objects against `130–150k ops/s` on the small catalog, with or without a viewer.
 - On the small catalog, where the reaper's pass is short, one viewer walking continuously leaves creates and deletes at `0.81`, `0.91` and `0.98` of their throughput without it (`121.7–134.2k` against `130.3–150.2k ops/s`; the two ranges overlap).
-- At 1,000,000 objects the same viewer leaves them at `0.47–0.70` (`30.7–34.9k` against `43.6–75.0k ops/s`). These runs do not separate how much of that is the viewer's own read lock and how much is its pages queueing with the writers behind the reaper's.
+- At 1,000,000 objects the same viewer leaves them at `0.47–0.70` (`30.7–34.9k` against `43.6–75.0k ops/s`). These runs do not separate how much of that is the viewer's own read lock and how much is its pages queueing with the writers behind the reaper's passes.
 
 ### Decision
 
