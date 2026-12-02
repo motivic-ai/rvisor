@@ -43,6 +43,13 @@ pub const MAX_DICT_SCAN_LIMIT: u32 = 200;
 /// Maximum value preview bytes returned per entry by `DictScan` (larger values are clamped to it).
 pub const MAX_DICT_SCAN_PREVIEW_BYTES: u32 = 4096;
 
+/// Maximum number of objects returned by one `ObjectScan` page (`limit == 0` uses this value;
+/// larger limits are clamped to it).
+pub const MAX_OBJECT_SCAN_LIMIT: u32 = 200;
+
+/// Maximum number of names examined under the catalog lock by one `ObjectScan` page.
+pub const MAX_OBJECT_SCAN_EXAMINED: usize = 4096;
+
 /// Maximum messages returned by a single `QueuePeek` response (`limit == 0` uses this value; larger
 /// values are clamped to it).
 pub const MAX_QUEUE_PEEK_LIMIT: u32 = 200;
@@ -183,6 +190,8 @@ pub enum Opcode {
     CancelStream = 0x0009,
     BlobRoots = 0x000A,
     SessionOpenFenced = 0x000B,
+    OpenObject = 0x000C,
+    ObjectScan = 0x000D,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -246,6 +255,8 @@ impl Opcode {
             0x0009 => Some(Self::CancelStream),
             0x000A => Some(Self::BlobRoots),
             0x000B => Some(Self::SessionOpenFenced),
+            0x000C => Some(Self::OpenObject),
+            0x000D => Some(Self::ObjectScan),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),
@@ -656,6 +667,17 @@ impl BinWriter {
     }
 
     #[inline]
+    pub fn write_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            None => self.write_u8(0),
+            Some(v) => {
+                self.write_u8(1);
+                self.write_str(v);
+            }
+        }
+    }
+
+    #[inline]
     pub fn write_opt_i64(&mut self, v: Option<i64>) {
         match v {
             None => self.write_u8(0),
@@ -823,6 +845,17 @@ impl<'a> BinReader<'a> {
     #[inline]
     pub fn read_opt_bytes(&mut self) -> Result<Option<Vec<u8>>, DataError> {
         Ok(self.read_opt_bytes_slice()?.map(<[u8]>::to_vec))
+    }
+
+    #[inline]
+    pub fn read_opt_str_slice(&mut self) -> Result<Option<&'a str>, DataError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_str_slice()?)),
+            other => Err(DataError::InvalidFrame(format!(
+                "invalid opt_str tag {other}"
+            ))),
+        }
     }
 
     #[inline]
@@ -1239,6 +1272,22 @@ pub struct ObjectSummary {
     pub consistency: Consistency,
     pub namespace: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectScanEntry {
+    pub object_id: u64,
+    pub kind: ObjectKind,
+    pub consistency: Consistency,
+    pub name: String,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectScanResp {
+    pub done: bool,
+    pub cursor: String,
+    pub entries: Vec<ObjectScanEntry>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

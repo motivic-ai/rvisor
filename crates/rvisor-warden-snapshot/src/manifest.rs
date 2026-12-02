@@ -13,7 +13,7 @@
 //! dropping a parent snapshot immediately makes parent-only blobs collectable
 //! (Issue #100).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rvisor_blob::{BlobId, BlobMeta, BlobSlice, BlobStore, IndexEnvelope, IndexKind, split_fixed};
 use rvisor_kernel_table::Handle;
@@ -32,7 +32,9 @@ pub const SNAPSHOT_MANIFEST_MAGIC: [u8; 4] = *b"RVSM";
 /// Current wire version for [`SnapshotManifest`] payloads. Version 2 added
 /// [`CapturedTaskState::process`] to every live task record. Version 3 marks
 /// image-root snapshots, preventing older restorers from treating image files as anonymous memory.
-pub const SNAPSHOT_MANIFEST_VERSION: u16 = 3;
+/// Version 4 adds the volume-mounts section (written only when non-empty).
+pub const SNAPSHOT_MANIFEST_VERSION: u16 = 4;
+pub(crate) const LAST_VERSION_WITHOUT_VOLUME_MOUNTS: u16 = 3;
 pub(crate) const LAST_VERSION_WITHOUT_IMAGE_FILES: u16 = 2;
 /// Filesystem root whose blob is a complete RVIM image index.
 pub const RVIM_FS_KIND: &str = "image_rvim";
@@ -310,6 +312,15 @@ pub struct CapturedTaskState {
     pub process: ProcessSnapshotState,
 }
 
+/// A mounted shared volume recorded in a version 4 [`SnapshotManifest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeMountManifestEntry {
+    pub volume_id: u64,
+    pub mount_path: String,
+    pub read_only: bool,
+    pub state_blob: Option<BlobId>,
+}
+
 /// Complete snapshot manifest persisted as [`IndexEnvelope`] of kind
 /// [`IndexKind::Manifest`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -357,6 +368,8 @@ pub struct SnapshotManifest {
     /// transactions across snapshot/restore (Issue #659). `None` for legacy manifests or
     /// snapshots with no guestfs state to carry.
     pub guestfs_state: Option<Vec<u8>>,
+    /// Mounted shared volumes (present iff `format_version >= 4`).
+    pub volume_mounts: Vec<VolumeMountManifestEntry>,
 }
 
 impl SnapshotManifest {
@@ -431,6 +444,38 @@ impl SnapshotManifest {
                 self.arch,
                 guest_cpu.arch()
             )));
+        }
+
+        if self.format_version > LAST_VERSION_WITHOUT_VOLUME_MOUNTS {
+            if self.volume_mounts.is_empty() {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "manifest version {} requires a non-empty volume_mounts section",
+                    self.format_version
+                )));
+            }
+        } else if !self.volume_mounts.is_empty() {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "volume_mounts needs manifest version {} or later, got {}",
+                LAST_VERSION_WITHOUT_VOLUME_MOUNTS + 1,
+                self.format_version
+            )));
+        }
+
+        let mut seen_mount_paths = HashSet::with_capacity(self.volume_mounts.len());
+        for vm in &self.volume_mounts {
+            validate_volume_mount_path(&vm.mount_path)?;
+            if !seen_mount_paths.insert(vm.mount_path.as_str()) {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "duplicate volume mount path {:?}",
+                    vm.mount_path
+                )));
+            }
+            if vm.state_blob == Some(BlobId::ZERO) {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "volume mount {:?} has zero state_blob",
+                    vm.mount_path
+                )));
+            }
         }
 
         Ok(())
@@ -589,6 +634,18 @@ impl SnapshotManifest {
         if let Some(ref guestfs_state) = self.guestfs_state {
             write_len_u32(&mut p, guestfs_state.len(), "guestfs_state")?;
             p.extend_from_slice(guestfs_state);
+        }
+
+        // Mounted shared volumes (present iff format_version >= 4)
+        if self.format_version > LAST_VERSION_WITHOUT_VOLUME_MOUNTS {
+            write_len_u32(&mut p, self.volume_mounts.len(), "volume_mounts")?;
+            for vm in &self.volume_mounts {
+                p.extend_from_slice(&vm.volume_id.to_le_bytes());
+                write_str(&mut p, &vm.mount_path, "volume_mount.mount_path")?;
+                p.push(u8::from(vm.read_only));
+                let state_ref = refs.intern_opt(vm.state_blob)?;
+                p.extend_from_slice(&state_ref.to_le_bytes());
+            }
         }
 
         Ok(IndexEnvelope::new(IndexKind::Manifest, refs.into_vec(), p))
@@ -815,6 +872,37 @@ impl SnapshotManifest {
             None
         };
 
+        let volume_mounts = if format_version > LAST_VERSION_WITHOUT_VOLUME_MOUNTS {
+            let count = r.read_u32()? as usize;
+            if count == 0 {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "manifest version {format_version} has empty volume_mounts section"
+                )));
+            }
+            if count > r.remaining() / 17 {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "volume_mounts count {count} exceeds payload size"
+                )));
+            }
+            let mut mounts = Vec::with_capacity(count);
+            for _ in 0..count {
+                let volume_id = r.read_u64()?;
+                let mount_path = r.read_str()?;
+                let read_only = read_bool(&mut r, "volume_mount.read_only")?;
+                let state_blob =
+                    resolve_opt_ref(&env.refs, r.read_u32()?, "volume_mount.state_blob")?;
+                mounts.push(VolumeMountManifestEntry {
+                    volume_id,
+                    mount_path,
+                    read_only,
+                    state_blob,
+                });
+            }
+            mounts
+        } else {
+            Vec::new()
+        };
+
         if r.remaining() != 0 {
             return Err(SnapshotError::InvalidManifest(format!(
                 "SnapshotManifest has {} trailing bytes",
@@ -845,6 +933,7 @@ impl SnapshotManifest {
             live_tasks,
             guest_cpu,
             guestfs_state,
+            volume_mounts,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -1624,4 +1713,19 @@ fn decode_captured_task_state(
         private_state,
         process: decode_process_state(r)?,
     })
+}
+
+fn validate_volume_mount_path(path: &str) -> Result<(), SnapshotError> {
+    if !path.starts_with('/')
+        || path.ends_with('/')
+        || path.as_bytes().contains(&0)
+        || path[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "volume mount path {path:?} must be absolute and normalised"
+        )));
+    }
+    Ok(())
 }

@@ -422,6 +422,15 @@ impl FileLocks {
         self.active.load(Ordering::Relaxed) != 0
     }
 
+    /// Whether any lock is held in lock space `space` (for example `fs.id().raw()`).
+    pub fn any_in_space(&self, space: u64) -> bool {
+        if !self.any() {
+            return false;
+        }
+        let st = self.state.lock().unwrap();
+        st.files.keys().any(|k| k.space == space)
+    }
+
     fn run<R>(&self, op: impl FnOnce(&mut State, &mut Vec<Handle<Task>>) -> R) -> R {
         let mut wake = Vec::new();
         let res = {

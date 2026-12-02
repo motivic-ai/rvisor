@@ -2500,3 +2500,141 @@ fn blob_roots_answers_api_and_data_nodes_only_on_mtls() {
         .expect("a listener without TLS applies no check");
     plain.shutdown();
 }
+
+#[test]
+fn open_object_and_object_scan_role_rules_on_mtls() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-scan-roles"),
+    );
+    let handle =
+        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::new(DataService::in_memory()), srv_cfg)
+            .expect("bind_tcp_tls")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+    let connect = |role: &SvidRole| {
+        DataClient::connect_tcp_tls_default_name(addr, make_client_cfg(&authority, role))
+            .expect("connect")
+    };
+
+    // Seed one object in reserved namespace `rvisor.control` and one in ordinary `tenant-a`.
+    let mut api = connect(&SvidRole::api(REGION_US, "api-1"));
+    let ctrl_dict = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            RESERVED_NS,
+            "secret-ctrl-dict",
+        ))
+        .expect("api creates in rvisor.control");
+    let tenant_dict = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "tenant-a",
+            "app-dict",
+        ))
+        .expect("api creates in tenant-a");
+
+    // In `rvisor.control`: `api` and `autoscaler` may OpenObject and ObjectScan.
+    for role in [
+        SvidRole::api(REGION_US, "api-2"),
+        SvidRole::autoscaler(REGION_US, "as-1"),
+    ] {
+        let mut cli = connect(&role);
+        let opened = cli
+            .open_object(RESERVED_NS, "secret-ctrl-dict", Some(ObjectKind::Dict))
+            .expect("api/autoscaler may open_object in rvisor.control");
+        assert_eq!(opened.object_id, ctrl_dict.object_id);
+        assert!(!opened.created);
+
+        let scan = cli
+            .object_scan(RESERVED_NS, None, "", None, 10)
+            .expect("api/autoscaler may object_scan in rvisor.control");
+        assert!(scan.done);
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].object_id, ctrl_dict.object_id);
+    }
+
+    // In `rvisor.control`: `worker` gets Unauthorized for both OpenObject and ObjectScan
+    // (including for nonexistent names; error must not echo the object name).
+    let mut worker = connect(&SvidRole::worker(REGION_US, "w-1"));
+    let err_open = worker
+        .open_object(RESERVED_NS, "secret-ctrl-dict", None)
+        .expect_err("worker open_object in rvisor.control must fail");
+    assert_unauthorized_for_role(&err_open, "worker", "secret-ctrl-dict");
+
+    let err_open_missing = worker
+        .open_object(RESERVED_NS, "no-such-obj", None)
+        .expect_err("worker open_object missing in rvisor.control must fail Unauthorized");
+    assert_unauthorized_for_role(&err_open_missing, "worker", "no-such-obj");
+
+    let err_scan = worker
+        .object_scan(RESERVED_NS, None, "", None, 10)
+        .expect_err("worker object_scan in rvisor.control must fail");
+    assert_unauthorized_for_role(&err_scan, "worker", "secret-ctrl-dict");
+
+    // In an ordinary namespace (`tenant-a`): every admitted role may OpenObject and ObjectScan.
+    let all_roles = [
+        SvidRole::api(REGION_US, "api-3"),
+        SvidRole::autoscaler(REGION_US, "as-2"),
+        SvidRole::worker(REGION_US, "w-2"),
+        SvidRole::switch(REGION_US, "sw-1"),
+        SvidRole::edge(REGION_US, "edge-1"),
+        SvidRole::scheduler(REGION_US, "sched-1"),
+        SvidRole::log(REGION_US, "0", "log-1"),
+        SvidRole::membership(REGION_US, "mem-1"),
+    ];
+    for role in &all_roles {
+        let mut cli = connect(role);
+        let opened = cli
+            .open_object("tenant-a", "app-dict", None)
+            .expect("ordinary namespace open_object allowed");
+        assert_eq!(opened.object_id, tenant_dict.object_id);
+        let scan = cli
+            .object_scan("tenant-a", None, "", None, 10)
+            .expect("ordinary namespace object_scan allowed");
+        assert!(scan.done);
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].object_id, tenant_dict.object_id);
+    }
+
+    // A Future in `rvisor.control`: a role that may only read there gets no write token.
+    let ctrl_fut = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            RESERVED_NS,
+            "secret-fut",
+        ))
+        .expect("api creates a future in rvisor.control");
+    assert_ne!(ctrl_fut.read_token, 0);
+    assert_ne!(ctrl_fut.write_token, 0);
+    let by_api = connect(&SvidRole::api(REGION_US, "api-4"))
+        .open_object(RESERVED_NS, "secret-fut", None)
+        .expect("api opens the future");
+    assert_eq!(by_api.read_token, ctrl_fut.read_token);
+    assert_eq!(by_api.write_token, ctrl_fut.write_token);
+    let by_autoscaler = connect(&SvidRole::autoscaler(REGION_US, "as-3"))
+        .open_object(RESERVED_NS, "secret-fut", None)
+        .expect("autoscaler opens the future");
+    assert_eq!(by_autoscaler.read_token, ctrl_fut.read_token);
+    assert_eq!(by_autoscaler.write_token, 0);
+
+    // In an ordinary namespace every role gets both tokens, as from `CreateOrOpenObject`.
+    let tenant_fut = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            "tenant-a",
+            "app-fut",
+        ))
+        .expect("api creates a future in tenant-a");
+    let by_worker = worker
+        .open_object("tenant-a", "app-fut", None)
+        .expect("worker opens the tenant future");
+    assert_eq!(by_worker.read_token, tenant_fut.read_token);
+    assert_eq!(by_worker.write_token, tenant_fut.write_token);
+
+    drop(worker);
+    drop(api);
+    handle.shutdown();
+}
