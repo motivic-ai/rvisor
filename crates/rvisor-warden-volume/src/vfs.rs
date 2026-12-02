@@ -1258,14 +1258,35 @@ impl FsBacking for VolumeFsBacking {
         match self.state.mount.lookup(cached.parent_vol_ino, &cached.name) {
             Ok(raw_fresh) => {
                 let fresh = self.state.mount.effective_attr(raw_fresh);
-                fresh.inode == cached.vol_ino
-                    && fresh.kind == cached.attr.kind
-                    && fresh.size == cached.attr.size
+                if fresh.inode != cached.vol_ino
+                    || fresh.kind != cached.attr.kind
+                    || fresh.mode != cached.attr.mode
+                    || fresh.uid != cached.attr.uid
+                    || fresh.gid != cached.attr.gid
+                {
+                    return false;
+                }
+                if fresh.size == cached.attr.size
                     && fresh.mtime_unix_ms == cached.attr.mtime_unix_ms
-                    && fresh.mode == cached.attr.mode
-                    && fresh.uid == cached.attr.uid
-                    && fresh.gid == cached.attr.gid
                     && fresh.nlink == cached.attr.nlink
+                {
+                    return true;
+                }
+                if fresh.kind != VolFileKind::Directory {
+                    return false;
+                }
+                // A directory's link count, size and mtime change whenever an entry under it
+                // does, the mount's own included. That does not make what is cached under it
+                // stale, so the record takes the new values and the dentry stays.
+                let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(meta) = guard.entry_meta.get_mut(&ino)
+                    && meta.vol_ino == cached.vol_ino
+                    && meta.parent_vol_ino == cached.parent_vol_ino
+                    && meta.name == cached.name
+                {
+                    meta.attr = fresh;
+                }
+                true
             }
             Err(_) => false,
         }
@@ -3893,10 +3914,13 @@ mod tests {
 
         let entry = create_live_dir(&backing, &thread, b"reval_dir", h_old);
 
+        // A link count or mtime change alone does not make a directory stale; a mode change does.
         transport.mutate_attr(entry.ino, |a| {
             a.mtime_unix_ms += 10;
             a.nlink += 1;
         });
+        assert!(backing.revalidate(&thread, entry.ino));
+        transport.mutate_attr(entry.ino, |a| a.mode = 0o700);
         assert!(!backing.revalidate(&thread, entry.ino));
 
         let (looked, _) = backing
@@ -4256,7 +4280,8 @@ mod tests {
             .unwrap();
         let dir_ino = sb_a.vfs.fstat(&thread_a, &sb_a.fds, dir_fd).unwrap().ino;
 
-        // Mount B creates a file under `/vol/dir`, bumping `/vol/dir`'s mtime.
+        // Mount B creates a file under `/vol/dir`, and the directory's mode changes at the
+        // service; the mode change is what makes mount A's cached `/vol/dir` stale.
         let rfd = sb_b
             .vfs
             .open(
@@ -4269,6 +4294,7 @@ mod tests {
             )
             .unwrap();
         sb_b.vfs.close(&thread_b, &sb_b.fds, rfd).unwrap();
+        transport.mutate_attr(dir_ino, |a| a.mode = 0o750);
 
         let hit_between = UnitLatch::new();
         let release_walker = UnitLatch::new();
