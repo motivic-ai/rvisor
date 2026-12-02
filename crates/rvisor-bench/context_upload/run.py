@@ -97,10 +97,14 @@ def _aggregate_numbers(values: list[float]) -> dict[str, float]:
     }
 
 
-def rotate_cell_order(pairs: list[tuple[str, str]], repeat: int) -> list[tuple[str, str]]:
+def rotate_cell_order(
+    pairs: list[tuple[str, str]], repeat: int, repeats: int
+) -> list[tuple[str, str]]:
+    """Start each repeat further along; with fewer repeats than cells the starts are spread out."""
     if not pairs:
         return []
-    shift = repeat % len(pairs)
+    stride = max(1, len(pairs) // max(1, repeats))
+    shift = (repeat * stride) % len(pairs)
     return pairs[shift:] + pairs[:shift]
 
 
@@ -179,6 +183,9 @@ def _stop_process(
         proc.wait()
 
 
+RECEIVER_START_TIMEOUT_S = 60.0
+
+
 class ServerProcess:
     """Tracked local or remote-shell receiver subprocess with fresh store and guaranteed cleanup."""
 
@@ -191,62 +198,47 @@ class ServerProcess:
         remote_shell: list[str] | None = None,
         remote_listen: str | None = None,
         remote_dir: str | None = None,
+        start_timeout: float = RECEIVER_START_TIMEOUT_S,
     ) -> None:
+        self._start_timeout = start_timeout
         self._server_bin = str(server_bin)
         self._store_dir = store_dir
         self._log_path = log_path
         self._remote_shell = list(remote_shell) if remote_shell is not None else None
         self._remote_listen = remote_listen
         self._remote_dir = remote_dir
-        self._remote_store_dir: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_fh: Any = None
         self._drain_thread: threading.Thread | None = None
         self.url: str = ""
         self.pid: int | None = None
 
-    def _run_remote(self, script: str, *, timeout: float = 30.0) -> str:
-        assert self._remote_shell is not None
-        proc = subprocess.Popen(
-            [*self._remote_shell, script],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            out, err = proc.communicate(timeout=timeout)
-        except BaseException:
-            _stop_process(proc)
-            raise
-        if proc.returncode != 0:
-            msg = err.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"remote shell command failed (exit {proc.returncode}): {msg}")
-        return out.decode("utf-8", errors="replace")
-
     def __enter__(self) -> ServerProcess:
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        remote = self._remote_shell is not None
         try:
             if self._remote_shell is not None:
                 assert self._remote_dir is not None and self._remote_listen is not None
                 base_dir = self._remote_dir.rstrip("/") or "/"
-                prefix = f"{base_dir}/" if base_dir != "/" else "/"
-                template = f"{prefix}rvisor-ctx-store.XXXXXX"
-                mk_cmd = f"mkdir -p -- {shlex.quote(base_dir)} && mktemp -d {shlex.quote(template)}"
-                created = self._run_remote(mk_cmd).strip()
-                stem = f"{prefix}rvisor-ctx-store."
-                if not created.startswith(stem) or not created[len(stem) :].isalnum():
-                    raise RuntimeError(f"unexpected remote store path from mktemp: {created!r}")
-                self._remote_store_dir = created
+                template = f"{base_dir.rstrip('/')}/rvisor-ctx-store.XXXXXX"
+                # The wrapper makes the store and removes it, with the receiver, when its input
+                # ends: both go when this process or the connection does, however that happens.
                 wrapper = (
                     "set -u\n"
-                    f"{shlex.quote(self._server_bin)} --store {shlex.quote(created)} "
+                    "pid= store=\n"
+                    "cleanup() {\n"
+                    "  trap '' INT TERM HUP\n"
+                    '  if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi\n'
+                    '  if [ -n "$store" ]; then rm -rf -- "$store"; fi\n'
+                    "}\n"
+                    "trap 'cleanup; exit 0' INT TERM HUP\n"
+                    f"mkdir -p -- {shlex.quote(base_dir)} || exit 3\n"
+                    f"store=$(mktemp -d {shlex.quote(template)}) || exit 3\n"
+                    f'{shlex.quote(self._server_bin)} --store "$store" '
                     f"--listen {shlex.quote(self._remote_listen)} </dev/null &\n"
                     "pid=$!\n"
                     "printf 'pid=%s\\n' \"$pid\"\n"
                     "exec >/dev/null\n"
-                    "cleanup() { kill -TERM \"$pid\" 2>/dev/null || true; "
-                    "wait \"$pid\" 2>/dev/null || true; }\n"
-                    "trap 'cleanup; exit 0' INT TERM HUP\n"
                     "while IFS= read -r _line; do :; done\n"
                     "cleanup\n"
                 )
@@ -271,35 +263,34 @@ class ServerProcess:
                 stderr=self._log_fh,
                 stdin=stdin_opt,
             )
-            if self._remote_shell is None:
+            if not remote:
                 self.pid = self._proc.pid
 
-            assert self._proc.stdout is not None
-            while not self.url or (self._remote_shell is not None and self.pid is None):
-                line = self._proc.stdout.readline()
-                if not line:
-                    _stop_process(
-                        self._proc,
-                        close_stdin=self._remote_shell is not None,
-                        graceful_timeout=5.0 if self._remote_shell is not None else 0.0,
-                    )
-                    rc = self._proc.returncode
-                    raise RuntimeError(
-                        f"receiver exited before printing listening= (exit {rc}); "
-                        f"see {self._log_path.name}"
-                    )
-                self._log_fh.write(line)
-                self._log_fh.flush()
-                text = line.decode("utf-8", errors="replace").strip()
-                if text.startswith("listening="):
-                    addr = text.split("=", 1)[1].strip()
-                    if not addr:
-                        raise RuntimeError("empty listening= address from receiver")
-                    self.url = f"http://{addr}"
-                elif self._remote_shell is not None and text.startswith("pid="):
-                    self.pid = int(text.split("=", 1)[1].strip())
-                else:
-                    raise RuntimeError(f"unexpected stdout line from receiver: {text!r}")
+            # What the other side prints goes to the log, never into an error message.
+            failed = RuntimeError(
+                f"receiver did not report listening= within {self._start_timeout:g} s; "
+                f"see {self._log_path.name}"
+            )
+            watchdog = threading.Timer(self._start_timeout, self._stop, args=(self._proc,))
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                assert self._proc.stdout is not None
+                while not self.url or (remote and self.pid is None):
+                    line = self._proc.stdout.readline()
+                    if not line:
+                        raise failed
+                    self._log_fh.write(line)
+                    self._log_fh.flush()
+                    key, _, value = line.decode("utf-8", errors="replace").strip().partition("=")
+                    if key == "listening" and value:
+                        self.url = f"http://{value}"
+                    elif remote and key == "pid" and value.isdigit():
+                        self.pid = int(value)
+                    else:
+                        raise failed
+            finally:
+                watchdog.cancel()
 
             self._drain_thread = threading.Thread(
                 target=_drain_stream, args=(self._proc.stdout, self._log_fh), daemon=True
@@ -310,39 +301,30 @@ class ServerProcess:
             raise
         return self
 
+    def _stop(self, proc: subprocess.Popen[bytes]) -> None:
+        remote = self._remote_shell is not None
+        # A remote wrapper is given time to remove a store of some gigabytes.
+        _stop_process(proc, close_stdin=remote, graceful_timeout=120.0 if remote else 0.0)
+
     def __exit__(self, *exc: object) -> None:
         proc = self._proc
         self._proc = None
-        remote_store = self._remote_store_dir
-        self._remote_store_dir = None
-        try:
-            if proc is not None:
-                _stop_process(
-                    proc,
-                    close_stdin=self._remote_shell is not None,
-                    graceful_timeout=10.0 if self._remote_shell is not None else 0.0,
-                )
-            if self._drain_thread is not None:
-                self._drain_thread.join(timeout=2.0)
-                self._drain_thread = None
-            elif proc is not None and proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            if self._log_fh is not None:
-                try:
-                    self._log_fh.close()
-                except Exception:
-                    pass
-                self._log_fh = None
-        finally:
-            if remote_store is not None and self._remote_shell is not None:
-                try:
-                    self._run_remote(f"rm -rf -- {shlex.quote(remote_store)}")
-                except Exception:
-                    if not exc or exc[0] is None:
-                        raise
+        if proc is not None:
+            self._stop(proc)
+        if self._drain_thread is not None:
+            self._drain_thread.join(timeout=2.0)
+            self._drain_thread = None
+        elif proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
 
 
 @contextmanager
@@ -631,7 +613,9 @@ def format_table(doc: Mapping[str, Any]) -> str:
     elif receiver == "local":
         recv_label = doc.get("receiver_basename") or "local"
     else:
-        recv_label = doc.get("receiver_basename") or "external"
+        recv_label = "external"
+        if doc.get("store_is_fresh_acknowledged"):
+            recv_label += "(one store for every cell, declared fresh)"
 
     lines = [
         f"tree={doc['tree']} scale={doc['scale']} seed={doc['seed']} repeats={repeats} "
@@ -725,8 +709,11 @@ def run_benchmark(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"run.py: {exc}", file=sys.stderr)
             return 2
-        if not args.remote_dir:
-            print("run.py: --remote-shell requires --remote-dir", file=sys.stderr)
+        if not args.remote_dir or not args.remote_dir.startswith("/"):
+            print(
+                "run.py: --remote-shell requires --remote-dir, an absolute path on the remote host",
+                file=sys.stderr,
+            )
             return 2
         receiver_mode = "remote"
     elif args.server:
@@ -779,7 +766,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         warm_tree_pages(tree_dir)
 
         for repeat in range(args.repeats):
-            order = rotate_cell_order(base_pairs, repeat)
+            order = rotate_cell_order(base_pairs, repeat, args.repeats)
             repeat_orders.append([[v, c] for v, c in order])
             for variant, conn_mode in order:
                 tag = f"r{repeat}-{variant.replace('/', '_')}-{conn_mode}"
@@ -819,7 +806,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                 mtimes_shifted = mtimes_shifted or shifted
                                 if scenario not in ("cold", "unchanged"):
                                     warm_tree_pages(tree_dir)
+                                t_wait = time.perf_counter()
                                 wait_out_the_second()
+                                unmeasured_wait_s = time.perf_counter() - t_wait
 
                                 result = _invoke_worker(
                                     server_url=active_url,
@@ -857,6 +846,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                         "listing_tree_digest": l_tree,
                                         "manifest_file_digests_sha256": m_files,
                                         "listing_file_digests_sha256": l_files,
+                                        "unmeasured_wait_s": unmeasured_wait_s,
                                         "python_version": python_version,
                                         "receiver": receiver_mode,
                                         "receiver_listen_kind": listen_kind,

@@ -46,7 +46,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/context_upload/run.py \
   --out ./results.json
 ```
 
-Run a single cell against an already-running receiver (`--server` is refused whenever `repeats * len(variants) * len(conn_modes) > 1` unless `--store-is-fresh` is passed, because the harness cannot empty an external store between cells):
+For each cell the remote command runs one small POSIX shell script: it makes a store with `mktemp -d` under `--remote-dir` (an absolute path), starts the receiver on it, and when its standard input ends (the cell is done, the harness was interrupted or killed, or the connection dropped) stops the receiver and removes that store. The harness itself removes nothing on the other machine. A receiver that has not printed `listening=` within 60 s is stopped and the run fails; what the other side prints is written to the cell's `server-*.log` in the run directory and is never repeated in an error message.
+
+Run a single cell against an already-running receiver (`--server` is refused whenever `repeats * len(variants) * len(conn_modes) > 1` unless `--store-is-fresh` is passed, because the harness cannot empty an external store between cells; with that flag the table's first line says `receiver=external(one store for every cell, declared fresh)`):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/context_upload/run.py \
@@ -63,7 +65,7 @@ Generated deterministically from `--seed` using a hash-based counter stream (`ha
 - `small`: 20,000 compressible source-like text files of 1 to 8 KiB in 400 directories (~78 MiB at `--scale 1.0`).
 - `mixed`: 40 incompressible files of 4 to 64 MiB plus 2,000 compressible source-like files (~1.0 GiB at `--scale 1.0`).
 
-After tree generation and after every restore or mutation, every file in the tree is read once unmeasured to prime the host page cache before any timed upload. Within each repeat `r`, the `(variant, conn_mode)` execution order rotates deterministically starting at index `r % count` and is recorded per repeat in `repeat_orders` in the JSON output.
+After tree generation and after every restore or mutation, every file in the tree is read once unmeasured to prime the host page cache before any timed upload. Within each repeat `r` of `R`, the `(variant, conn_mode)` execution order rotates deterministically, starting at index `(r * max(1, count // R)) % count`: one further along each repeat when there are at least as many repeats as cells, and spread evenly over the cells when there are fewer (with three repeats of ten cells the starts are cells 0, 3 and 6). The order is recorded per repeat in `repeat_orders` in the JSON output. Each run record carries `unmeasured_wait_s`, the time slept before that upload (see below), which is in no timer.
 
 Scenarios run in cumulative order for each `(variant, conn_mode)` against an isolated receiver and store in local and `--remote-shell` modes (whereas `--server` shares one external store unless run as a single cell), with every upload executed in a fresh child Python process (only the on-disk stat cache persists for `digests/cache`):
 

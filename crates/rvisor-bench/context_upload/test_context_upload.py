@@ -753,10 +753,18 @@ class ContextUploadUnitTests(unittest.TestCase):
 
                     # 4. Edit in the same second as the scan -> rehashed on the next run;
                     #    unchanged tree hashes nothing on the run after next.
-                    sec_s = _wait_next_second()
-                    f_a.write_bytes(b"same-sec-edit")
-                    r_scan = upload_digests(client, tree, stat_cache_path=cache_path)
-                    self.assertGreaterEqual(r_scan.files_hashed, 1)
+                    # The edit and the scan must share a second; under a stall they may not, so
+                    # the pair is repeated until the cache says they did.
+                    for _ in range(8):
+                        sec_s = _wait_next_second()
+                        f_a.write_bytes(b"same-sec-edit")
+                        r_scan = upload_digests(client, tree, stat_cache_path=cache_path)
+                        self.assertGreaterEqual(r_scan.files_hashed, 1)
+                        scan_ns = json.loads(cache_path.read_text(encoding="utf-8"))["scan_start_ns"]
+                        if scan_ns // 1_000_000_000 == os.stat(f_a).st_ctime_ns // 1_000_000_000:
+                            break
+                    else:
+                        self.fail("no edit and scan within one second in eight attempts")
                     # Push cache file mtime into the future to verify min(scan_start_ns, cache_mtime_ns).
                     future_ns = (sec_s + 5) * 1_000_000_000
                     os.utime(cache_path, ns=(future_ns, future_ns))
@@ -978,9 +986,17 @@ class ContextUploadUnitTests(unittest.TestCase):
     def test_rotation_context_id_checks_and_run_dir_cleanup_on_failure(self) -> None:
         run_py = str(_HERE / "run.py")
         pairs = [("tar/none", "fresh"), ("tar/none", "warm"), ("digests/nocache", "fresh")]
-        self.assertEqual(rotate_cell_order(pairs, 0), pairs)
-        self.assertEqual(rotate_cell_order(pairs, 1), [pairs[1], pairs[2], pairs[0]])
-        self.assertEqual(rotate_cell_order(pairs, 4), [pairs[1], pairs[2], pairs[0]])
+        self.assertEqual(rotate_cell_order(pairs, 0, 5), pairs)
+        self.assertEqual(rotate_cell_order(pairs, 1, 5), [pairs[1], pairs[2], pairs[0]])
+        self.assertEqual(rotate_cell_order(pairs, 4, 5), [pairs[1], pairs[2], pairs[0]])
+        # Fewer repeats than cells: the starts are spread over the cells, not bunched at the front.
+        ten = [(f"v{i}", "fresh") for i in range(10)]
+        self.assertEqual([rotate_cell_order(ten, r, 3)[0][0] for r in range(3)], ["v0", "v3", "v6"])
+        self.assertEqual([rotate_cell_order(ten, r, 2)[0][0] for r in range(2)], ["v0", "v5"])
+        self.assertEqual(
+            sorted(rotate_cell_order(ten, r, 20)[0][0] for r in range(20)),
+            sorted([f"v{i}" for i in range(10)] * 2),
+        )
 
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-rot-") as td:
             base_dir = Path(td)
@@ -1019,6 +1035,10 @@ class ContextUploadUnitTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 doc = json.loads(out_json.read_text(encoding="utf-8"))
+                # Every upload is preceded by the wait into the next second, outside its timers.
+                for rec in doc["runs"]:
+                    self.assertGreater(rec["unmeasured_wait_s"], 0.04)
+                    self.assertLess(rec["total_wall_s"], rec["unmeasured_wait_s"] + 30.0)
                 base_order = [
                     ["tar/none", "fresh"],
                     ["tar/none", "warm"],
@@ -1179,6 +1199,114 @@ class ContextUploadUnitTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(rcap["recv_pid"], 0)
             self.assertEqual(list(remote_root.iterdir()), [])
+
+
+    def _stand_in_receiver(self, base: Path, body: str) -> Path:
+        path = base / f"receiver-{len(list(base.iterdir()))}.sh"
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        os.chmod(path, stat.S_IRWXU)
+        return path
+
+    def test_remote_wrapper_removes_its_store_when_the_harness_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-kill-") as td:
+            base = Path(td)
+            remote_root = base / "remote-scratch"
+            receiver = self._stand_in_receiver(
+                base, 'touch "$2/marker"\necho listening=127.0.0.1:1\nexec sleep 120\n'
+            )
+            holder = (
+                "import sys, time\n"
+                f"sys.path.insert(0, {str(_HERE)!r})\n"
+                "from pathlib import Path\n"
+                "from run import ServerProcess\n"
+                "srv = ServerProcess(sys.argv[1], None, Path(sys.argv[2]), remote_shell=['sh', '-c'],\n"
+                "                    remote_listen='127.0.0.1:0', remote_dir=sys.argv[3])\n"
+                "srv.__enter__()\n"
+                "print(srv.pid, flush=True)\n"
+                "time.sleep(120)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder, str(receiver), str(base / "kill.log"), str(remote_root)],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                receiver_pid = int(proc.stdout.readline())
+                stores = list(remote_root.iterdir())
+                self.assertEqual(len(stores), 1)
+                self.assertTrue((stores[0] / "marker").is_file())
+                proc.kill()
+                proc.wait(timeout=30)
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(receiver_pid, 0)
+                        alive = True
+                    except ProcessLookupError:
+                        alive = False
+                    if not alive and not list(remote_root.iterdir()):
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive, "the receiver outlived the harness")
+                self.assertEqual(list(remote_root.iterdir()), [])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
+
+    def test_receiver_that_never_listens_or_prints_something_else_fails_without_quoting_it(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-start-") as td:
+            base = Path(td)
+            silent = self._stand_in_receiver(base, "echo told-on-stderr-only >&2\nexec sleep 120\n")
+            chatty = self._stand_in_receiver(base, "echo private-host-name\nexec sleep 120\n")
+            no_dir = self._stand_in_receiver(base, "exec sleep 120\n")
+            cases = (
+                ("silent local", silent, False, base / "unused"),
+                ("silent remote", silent, True, base / "scratch-silent"),
+                ("chatty local", chatty, False, base / "unused"),
+                ("chatty remote", chatty, True, base / "scratch-chatty"),
+                ("remote directory cannot be made", no_dir, True, silent / "under-a-file"),
+            )
+            for name, receiver, remote, remote_root in cases:
+                with self.subTest(name):
+                    log = base / f"{name.replace(' ', '-')}.log"
+                    kw: dict[str, Any] = {"start_timeout": 1.0}
+                    if remote:
+                        kw.update(remote_shell=["sh", "-c"], remote_listen="127.0.0.1:0", remote_dir=str(remote_root))
+                    srv = ServerProcess(receiver, None if remote else base / "store", log, **kw)
+                    t0 = time.monotonic()
+                    with self.assertRaises(RuntimeError) as ctx:
+                        with srv:
+                            self.fail("the receiver must not count as started")
+                    self.assertLess(time.monotonic() - t0, 30.0)
+                    message = str(ctx.exception)
+                    self.assertIn(log.name, message)
+                    for private in ("private-host-name", "told-on-stderr-only", str(base)):
+                        self.assertNotIn(private, message)
+                    if "chatty" in name:
+                        self.assertIn("private-host-name", log.read_text(encoding="utf-8"))
+                    self.assertIsNone(srv._proc)
+                    if remote and remote_root.is_dir():
+                        self.assertEqual(list(remote_root.iterdir()), [])
+
+        run_py = str(_HERE / "run.py")
+        proc = subprocess.run(
+            [sys.executable, run_py, "--tree", "small", "--scale", "0.001", "--remote-shell", "sh -c",
+             "--remote-bin", "/bin/true", "--remote-listen", "127.0.0.1", "--remote-dir", "relative/dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("absolute", proc.stderr)
+
+        header = format_table(
+            {"tree": "small", "scale": 0.01, "seed": 1, "repeats": 2, "python_version": "3.14.0",
+             "receiver": "external", "store_is_fresh_acknowledged": True, "cells": []}
+        ).splitlines()[0]
+        self.assertIn("one store for every cell", header)
 
 
 _SERVER_BIN = os.environ.get("RVISOR_CONTEXT_SERVER_BIN")
@@ -1364,6 +1492,8 @@ class LiveReceiverTests(unittest.TestCase):
                     "0.001",
                     "--repeats",
                     "1",
+                    "--variants",
+                    "tar/none,digests/cache",
                     "--run-dir",
                     str(local_dir),
                 ],
@@ -1386,6 +1516,8 @@ class LiveReceiverTests(unittest.TestCase):
                     "0.001",
                     "--repeats",
                     "1",
+                    "--variants",
+                    "tar/none,digests/cache",
                     "--remote-shell",
                     "sh -c",
                     "--remote-bin",
