@@ -491,7 +491,7 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
         )
         .unwrap();
     logs[2]
-        .record_manifest_owner(resume_target, [0xA1; 32])
+        .record_manifest_owner(resume_target, [0xA1; 32], 1)
         .unwrap();
     logs[2]
         .append_exit(

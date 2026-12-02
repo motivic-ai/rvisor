@@ -771,6 +771,7 @@ impl ShardLog {
         leader_term: LeaderTerm,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Option<WalRecord>, LogError> {
         if self.state_machine_version < SHARD_SM_VERSION_V2 {
             return Err(LogError::UnsupportedCapability {
@@ -813,6 +814,7 @@ impl ShardLog {
                 tenant_id,
                 manifest,
                 job_id,
+                capture_incarnation,
             },
         }))
     }
@@ -823,30 +825,33 @@ impl ShardLog {
         tenant_id: TenantId,
         manifest: Digest,
         job_id: JobId,
+        capture_incarnation: u64,
     ) {
         self.log_index = log_index;
         self.manifest_owners.insert((tenant_id, manifest));
         if let Some(entry) = self.jobs.get_mut(&job_id.sequence)
             && entry.state != JobState::Exited
+            && entry.incarnation == capture_incarnation
         {
             entry.last_snapshot = Some(manifest);
             entry.last_snapshot_incarnation = entry.incarnation;
         }
     }
 
-    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on
-    /// and `job_id`'s `last_snapshot` is updated to `Some(manifest)` unless the job's exit is
-    /// already recorded at its current incarnation.
-    /// The tenant is read from the job's create record, never taken from the caller.
-    /// Returns `false` (and writes nothing) when the pair is already recorded AND `last_snapshot`
-    /// would not change.
+    /// Record the tenant's ownership of a snapshot captured in `capture_incarnation`.
+    /// Update the job's pointer if that incarnation is still current and has not exited.
+    /// Returns `false` if ownership and the current snapshot are already recorded, or if
+    /// the job has exited and the tenant already owns the manifest.
     pub fn record_manifest_owner(
         &mut self,
         leader_term: LeaderTerm,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<bool, LogError> {
-        let Some(rec) = self.prepare_record_manifest_owner(leader_term, job_id, manifest)? else {
+        let Some(rec) =
+            self.prepare_record_manifest_owner(leader_term, job_id, manifest, capture_incarnation)?
+        else {
             return Ok(false);
         };
         if let Some(wal) = &mut self.wal {
@@ -856,9 +861,16 @@ impl ShardLog {
             tenant_id,
             manifest,
             job_id,
+            capture_incarnation,
         } = rec.payload
         {
-            self.apply_record_manifest_owner_committed(rec.log_index, tenant_id, manifest, job_id);
+            self.apply_record_manifest_owner_committed(
+                rec.log_index,
+                tenant_id,
+                manifest,
+                job_id,
+                capture_incarnation,
+            );
         }
         Ok(true)
     }
@@ -1956,12 +1968,14 @@ impl ShardLog {
                 tenant_id,
                 manifest,
                 job_id,
+                capture_incarnation,
             } => {
                 self.apply_record_manifest_owner_committed(
                     record.log_index,
                     *tenant_id,
                     *manifest,
                     *job_id,
+                    *capture_incarnation,
                 );
             }
             WalPayload::RemoveManifestOwner {
@@ -2178,6 +2192,7 @@ impl ShardLog {
                 tenant_id,
                 manifest,
                 job_id,
+                capture_incarnation,
             } => {
                 if manifest == [0u8; 32] {
                     return Err(LogError::Corruption(format!(
@@ -2195,7 +2210,13 @@ impl ShardLog {
                         "WAL manifest owner for unknown job {job_id:?} at index {idx}"
                     )));
                 }
-                self.apply_record_manifest_owner_committed(idx, tenant_id, manifest, job_id);
+                self.apply_record_manifest_owner_committed(
+                    idx,
+                    tenant_id,
+                    manifest,
+                    job_id,
+                    capture_incarnation,
+                );
             }
             WalPayload::RemoveManifestOwner {
                 tenant_id,
