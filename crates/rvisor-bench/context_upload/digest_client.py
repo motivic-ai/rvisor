@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
-import stat
 import struct
+import time
 from typing import Any, Iterator
 
-from trees import blob_digest_file
+from trees import WalkEntry, blob_digest_file, walk_tree
 from wire import (
     MAX_CONTEXT_ENTRIES,
     MAX_JSON_BODY_BYTES,
@@ -22,37 +22,36 @@ from wire import (
     UploadResult,
     WireClient,
     WireError,
+    coalesce_chunks,
     probe_server_cpu_us,
+    require_upload_headers,
 )
 
 STREAM_CHUNK_SIZE = 65536
-_STAT_CACHE_VERSION = 1
+_STAT_CACHE_VERSION = 2
+
+CacheRecord = tuple[int, int, int, int, int, str]  # (size, mtime_ns, ctime_ns, dev, ino, digest)
 
 
-def _is_racy_mtime(file_mtime_ns: int, cache_mtime_ns: int) -> bool:
-    """Apply git's racy-clean rule: do not trust entries modified in or after the cache's tick."""
-    if cache_mtime_ns <= 0:
+def _is_racy(mtime_ns: int, ctime_ns: int, cutoff_ns: int) -> bool:
+    if cutoff_ns <= 0:
         return True
-    if file_mtime_ns >= cache_mtime_ns:
-        return True
-    # Whole-second filesystems report nsec == 0: same whole second as the cache is racy.
-    if (file_mtime_ns % 1_000_000_000 == 0) and (
-        file_mtime_ns // 1_000_000_000 >= cache_mtime_ns // 1_000_000_000
-    ):
-        return True
-    return False
+    cutoff_s = cutoff_ns // 1_000_000_000
+    return (mtime_ns // 1_000_000_000) >= cutoff_s or (ctime_ns // 1_000_000_000) >= cutoff_s
 
 
 class StatCache:
-    """On-disk (path -> size, mtime_ns, ino, digest) cache with git's racy-clean check."""
+    """On-disk (path -> size, mtime_ns, ctime_ns, dev, ino, digest) cache."""
 
     def __init__(
         self,
-        entries: dict[str, tuple[int, int, int, str]] | None = None,
+        entries: dict[str, CacheRecord] | None = None,
         cache_mtime_ns: int = 0,
+        scan_start_ns: int = 0,
     ) -> None:
-        self._entries: dict[str, tuple[int, int, int, str]] = entries or {}
+        self._entries: dict[str, CacheRecord] = entries or {}
         self.cache_mtime_ns = cache_mtime_ns
+        self.scan_start_ns = scan_start_ns
 
     @classmethod
     def load(cls, path: str | Path) -> StatCache:
@@ -66,42 +65,50 @@ class StatCache:
             return cls()
         if not isinstance(raw, dict) or raw.get("version") != _STAT_CACHE_VERSION:
             return cls()
+        scan_start_ns = raw.get("scan_start_ns")
+        if type(scan_start_ns) is not int or scan_start_ns <= 0:
+            return cls()
         raw_entries = raw.get("entries")
         if not isinstance(raw_entries, dict):
             return cls()
-        parsed: dict[str, tuple[int, int, int, str]] = {}
+        parsed: dict[str, CacheRecord] = {}
         for rel, vals in raw_entries.items():
             if (
                 isinstance(rel, str)
                 and isinstance(vals, list)
-                and len(vals) == 4
-                and isinstance(vals[0], int)
-                and isinstance(vals[1], int)
-                and isinstance(vals[2], int)
-                and isinstance(vals[3], str)
-                and len(vals[3]) == 64
+                and len(vals) == 6
+                and all(type(v) is int for v in vals[:5])
+                and isinstance(vals[5], str)
+                and len(vals[5]) == 64
             ):
-                parsed[rel] = (vals[0], vals[1], vals[2], vals[3])
-        return cls(entries=parsed, cache_mtime_ns=st.st_mtime_ns)
+                parsed[rel] = (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+        return cls(entries=parsed, cache_mtime_ns=st.st_mtime_ns, scan_start_ns=scan_start_ns)
 
-    def lookup(self, rel_path: str, st: os.stat_result) -> str | None:
-        rec = self._entries.get(rel_path)
+    def lookup(self, entry: WalkEntry) -> str | None:
+        rec = self._entries.get(entry.path)
         if rec is None:
             return None
-        size, mtime_ns, ino, digest = rec
-        if st.st_size != size or st.st_mtime_ns != mtime_ns or st.st_ino != ino:
+        size, mtime_ns, ctime_ns, dev, ino, digest = rec
+        if (
+            entry.size != size
+            or entry.mtime_ns != mtime_ns
+            or entry.ctime_ns != ctime_ns
+            or entry.dev != dev
+            or entry.ino != ino
+        ):
             return None
-        if _is_racy_mtime(st.st_mtime_ns, self.cache_mtime_ns):
+        if _is_racy(entry.mtime_ns, entry.ctime_ns, min(self.scan_start_ns, self.cache_mtime_ns)):
             return None
         return digest
 
     @staticmethod
-    def save(path: str | Path, entries: dict[str, tuple[int, int, int, str]]) -> None:
+    def save(path: str | Path, entries: dict[str, CacheRecord], scan_start_ns: int) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             {
                 "version": _STAT_CACHE_VERSION,
+                "scan_start_ns": scan_start_ns,
                 "entries": {k: list(v) for k, v in entries.items()},
             },
             separators=(",", ":"),
@@ -116,93 +123,18 @@ class StatCache:
             raise
 
 
-@dataclass(frozen=True)
-class _ScannedEntry:
-    path: str
-    full_path: Path
-    kind: str  # "file" | "dir" | "symlink"
-    mode: int
-    mtime: int
-    mtime_ns: int
-    size: int
-    ino: int
-    target: str | None = None
-
-
-def _scan_tree(tree_dir: str | Path) -> list[_ScannedEntry]:
-    root = Path(tree_dir)
-    entries: list[_ScannedEntry] = []
-    stack: list[tuple[Path, str]] = [(root, "")]
-    while stack:
-        cur, prefix = stack.pop()
-        with os.scandir(cur) as it:
-            for de in it:
-                rel = f"{prefix}/{de.name}" if prefix else de.name
-                st = os.lstat(de.path)
-                mode = stat.S_IMODE(st.st_mode)
-                mtime = st.st_mtime_ns // 1_000_000_000
-                if stat.S_ISDIR(st.st_mode):
-                    entries.append(
-                        _ScannedEntry(
-                            path=rel,
-                            full_path=Path(de.path),
-                            kind="dir",
-                            mode=mode,
-                            mtime=mtime,
-                            mtime_ns=st.st_mtime_ns,
-                            size=0,
-                            ino=st.st_ino,
-                        )
-                    )
-                    stack.append((Path(de.path), rel))
-                elif stat.S_ISREG(st.st_mode):
-                    entries.append(
-                        _ScannedEntry(
-                            path=rel,
-                            full_path=Path(de.path),
-                            kind="file",
-                            mode=mode,
-                            mtime=mtime,
-                            mtime_ns=st.st_mtime_ns,
-                            size=st.st_size,
-                            ino=st.st_ino,
-                        )
-                    )
-                elif stat.S_ISLNK(st.st_mode):
-                    entries.append(
-                        _ScannedEntry(
-                            path=rel,
-                            full_path=Path(de.path),
-                            kind="symlink",
-                            mode=mode,
-                            mtime=mtime,
-                            mtime_ns=st.st_mtime_ns,
-                            size=0,
-                            ino=st.st_ino,
-                            target=os.readlink(de.path),
-                        )
-                    )
-                else:
-                    raise ValueError(f"unsupported file type at {rel!r}: mode={oct(st.st_mode)}")
-    entries.sort(key=lambda e: e.path.encode("utf-8"))
-    return entries
-
-
 def batch_missing_digests(
     digests: list[str],
     *,
     max_digests: int = MAX_MISSING_DIGESTS,
     max_json_bytes: int = MAX_JSON_BODY_BYTES,
 ) -> list[list[str]]:
-    """Deduplicate digests and split them into batches under server limits."""
     seen: set[str] = set()
     unique: list[str] = []
     for d in digests:
         if d not in seen:
             seen.add(d)
             unique.append(d)
-
-    # Each entry in {"digests":["<64hex>",...]} is 67 bytes plus 16 bytes wrapper.
     max_by_bytes = max(1, (max_json_bytes - 64) // 67)
     limit = min(max_digests, max_by_bytes)
     return [unique[i : i + limit] for i in range(0, len(unique), limit)]
@@ -215,7 +147,6 @@ def batch_put_files(
     max_total_bytes: int = MAX_PUT_FILES_TOTAL_BYTES,
     max_file_bytes: int = MAX_PUT_FILE_BYTES,
 ) -> list[list[tuple[Path, int]]]:
-    """Partition files to upload into PUT /v1/contexts/files batches under server limits."""
     batches: list[list[tuple[Path, int]]] = []
     cur: list[tuple[Path, int]] = []
     cur_bytes = 0
@@ -235,48 +166,22 @@ def batch_put_files(
     return batches
 
 
-def iter_files_stream(
-    files: list[tuple[Path, int]],
-    *,
-    timer: PhaseTimer | None = None,
-    chunk_size: int = STREAM_CHUNK_SIZE,
+def _raw_files_chunks(
+    files: list[tuple[Path, int]], timer: PhaseTimer | None, chunk_size: int
 ) -> Iterator[bytes]:
-    """Stream <u32_le len><bytes> frames without buffering large files whole.
-
-    Fails loudly if any file changes size while being read.
-    """
-    pending = bytearray()
-
-    def _emit(data: bytes) -> Iterator[bytes]:
-        if not data:
-            return
-        if not pending and len(data) >= chunk_size:
-            yield data
-            return
-        pending.extend(data)
-        if len(pending) >= chunk_size:
-            out = bytes(pending)
-            pending.clear()
-            yield out
-
+    use_read = (lambda: timer.use("read")) if timer is not None else nullcontext
     for path, expected_size in files:
         if expected_size < 0 or expected_size > MAX_PUT_FILE_BYTES:
             raise ValueError(
                 f"invalid file length {expected_size} for {path} (limit {MAX_PUT_FILE_BYTES})"
             )
-        yield from _emit(struct.pack("<I", expected_size))
+        yield struct.pack("<I", expected_size)
         total_read = 0
-        if timer is not None:
-            with timer.use("read"):
-                fh = open(path, "rb")
-        else:
+        with use_read():
             fh = open(path, "rb")
         try:
             while True:
-                if timer is not None:
-                    with timer.use("read"):
-                        block = fh.read(chunk_size)
-                else:
+                with use_read():
                     block = fh.read(chunk_size)
                 if not block:
                     break
@@ -285,7 +190,7 @@ def iter_files_stream(
                     raise RuntimeError(
                         f"file grew while streaming {path}: expected {expected_size}, read {total_read}"
                     )
-                yield from _emit(block)
+                yield block
         finally:
             fh.close()
         if total_read != expected_size:
@@ -293,9 +198,14 @@ def iter_files_stream(
                 f"file shrunk while streaming {path}: expected {expected_size}, read {total_read}"
             )
 
-    if pending:
-        yield bytes(pending)
-        pending.clear()
+
+def iter_files_stream(
+    files: list[tuple[Path, int]],
+    *,
+    timer: PhaseTimer | None = None,
+    chunk_size: int = STREAM_CHUNK_SIZE,
+) -> Iterator[bytes]:
+    return coalesce_chunks(_raw_files_chunks(files, timer, chunk_size), chunk_size)
 
 
 def upload_digests(
@@ -305,7 +215,6 @@ def upload_digests(
     stat_cache_path: str | Path | None = None,
     cpu_us_before: int | None = None,
 ) -> UploadResult:
-    """Upload tree_dir via missing -> files -> commit, optionally using an on-disk stat cache."""
     if cpu_us_before is None:
         cpu_us_before = (
             client.last_cpu_us
@@ -316,46 +225,41 @@ def upload_digests(
 
     timer = PhaseTimer("walk")
     cache = StatCache.load(stat_cache_path) if stat_cache_path is not None else None
-    scanned = _scan_tree(tree_dir)
+    scan_start_ns = time.time_ns()
+    scanned = walk_tree(tree_dir)
     if len(scanned) > MAX_CONTEXT_ENTRIES:
         raise RuntimeError(
             f"tree has {len(scanned)} entries, exceeding limit of {MAX_CONTEXT_ENTRIES}"
         )
 
     file_digests: dict[str, str] = {}
-    new_cache_entries: dict[str, tuple[int, int, int, str]] = {}
+    new_cache_entries: dict[str, CacheRecord] = {}
     files_hashed = 0
-    regular_entries: list[_ScannedEntry] = []
+    regular_entries: list[WalkEntry] = []
 
     for entry in scanned:
         if entry.kind != "file":
             continue
         regular_entries.append(entry)
-        cached_digest: str | None = None
-        if cache is not None:
-            rec = cache._entries.get(entry.path)
-            if (
-                rec is not None
-                and entry.size == rec[0]
-                and entry.mtime_ns == rec[1]
-                and entry.ino == rec[2]
-                and not _is_racy_mtime(entry.mtime_ns, cache.cache_mtime_ns)
-            ):
-                cached_digest = rec[3]
-        if cached_digest is not None:
-            digest = cached_digest
+        cached = cache.lookup(entry) if cache is not None else None
+        if cached is not None:
+            digest = cached
         else:
-            digest, _ = blob_digest_file(
-                entry.full_path, expected_size=entry.size, timer=timer
-            )
+            digest, _ = blob_digest_file(entry.full_path, expected_size=entry.size, timer=timer)
             files_hashed += 1
         file_digests[entry.path] = digest
-        new_cache_entries[entry.path] = (entry.size, entry.mtime_ns, entry.ino, digest)
+        new_cache_entries[entry.path] = (
+            entry.size,
+            entry.mtime_ns,
+            entry.ctime_ns,
+            entry.dev,
+            entry.ino,
+            digest,
+        )
 
     missing_set: set[str] = set()
     if regular_entries:
-        all_digests = [file_digests[e.path] for e in regular_entries]
-        for batch in batch_missing_digests(all_digests):
+        for batch in batch_missing_digests([file_digests[e.path] for e in regular_entries]):
             with timer.use("send"):
                 body = json.dumps({"digests": batch}, separators=(",", ":")).encode("utf-8")
             resp = client.request(
@@ -372,6 +276,7 @@ def upload_digests(
                     status=resp.status,
                     body=resp.body,
                 )
+            require_upload_headers(resp, "POST /v1/contexts/missing")
             with timer.use("wait"):
                 doc = resp.json()
             missing_list = doc.get("missing")
@@ -381,10 +286,7 @@ def upload_digests(
 
     files_to_send: list[tuple[Path, int]] = []
     sent_digests: set[str] = set()
-    files_sent = 0
-    file_bytes_sent = 0
-    files_skipped = 0
-    file_bytes_skipped = 0
+    files_sent = file_bytes_sent = files_skipped = file_bytes_skipped = 0
 
     for entry in regular_entries:
         digest = file_digests[entry.path]
@@ -400,7 +302,6 @@ def upload_digests(
     for batch in batch_put_files(files_to_send):
         expected_count = len(batch)
         expected_bytes = sum(sz for _, sz in batch)
-        # Do not set Transfer-Encoding: http.client sets chunked automatically for iterables.
         resp = client.request(
             "PUT",
             "/v1/contexts/files",
@@ -414,6 +315,7 @@ def upload_digests(
                 status=resp.status,
                 body=resp.body,
             )
+        require_upload_headers(resp, "PUT /v1/contexts/files")
         with timer.use("wait"):
             doc = resp.json()
         if doc.get("stored") != expected_count or doc.get("bytes") != expected_bytes:
@@ -426,39 +328,21 @@ def upload_digests(
     with timer.use("send"):
         manifest_entries: list[dict[str, Any]] = []
         for entry in scanned:
+            item: dict[str, Any] = {
+                "path": entry.path,
+                "mode": entry.mode & 0o7777,
+                "mtime": entry.mtime,
+                "kind": entry.kind,
+            }
             if entry.kind == "file":
-                manifest_entries.append(
-                    {
-                        "path": entry.path,
-                        "mode": entry.mode & 0o7777,
-                        "mtime": entry.mtime,
-                        "kind": "file",
-                        "size": entry.size,
-                        "digest": file_digests[entry.path],
-                    }
-                )
-            elif entry.kind == "dir":
-                manifest_entries.append(
-                    {
-                        "path": entry.path,
-                        "mode": entry.mode & 0o7777,
-                        "mtime": entry.mtime,
-                        "kind": "dir",
-                    }
-                )
-            else:
-                manifest_entries.append(
-                    {
-                        "path": entry.path,
-                        "mode": entry.mode & 0o7777,
-                        "mtime": entry.mtime,
-                        "kind": "symlink",
-                        "target": entry.target,
-                    }
-                )
-        commit_body = json.dumps(
-            {"entries": manifest_entries}, separators=(",", ":")
-        ).encode("utf-8")
+                item["size"] = entry.size
+                item["digest"] = file_digests[entry.path]
+            elif entry.kind == "symlink":
+                item["target"] = entry.target
+            manifest_entries.append(item)
+        commit_body = json.dumps({"entries": manifest_entries}, separators=(",", ":")).encode(
+            "utf-8"
+        )
         if len(commit_body) > MAX_JSON_BODY_BYTES:
             raise RuntimeError(
                 f"commit JSON body ({len(commit_body)} bytes) exceeds limit of {MAX_JSON_BODY_BYTES} bytes"
@@ -487,17 +371,16 @@ def upload_digests(
             status=resp.status,
             body=resp.body,
         )
+    cpu_us, _ = require_upload_headers(resp, "POST /v1/contexts/commit")
     with timer.use("wait"):
         doc = resp.json()
     context_id = doc.get("context")
     if not isinstance(context_id, str) or len(context_id) != 64:
         raise WireError(f"invalid context id in commit response: {doc!r}", status=resp.status)
-    if resp.cpu_us is None:
-        raise WireError("POST /v1/contexts/commit response missing x-rvisor-cpu-us header")
 
     if stat_cache_path is not None:
         with timer.use("walk"):
-            StatCache.save(stat_cache_path, new_cache_entries)
+            StatCache.save(stat_cache_path, new_cache_entries, scan_start_ns)
 
     total_wall_s, total_cpu_s, phases = timer.finish()
     return UploadResult(
@@ -506,9 +389,9 @@ def upload_digests(
         wire_bytes_received=client.bytes_received,
         requests=client.requests,
         reconnects=client.reconnects,
-        server_cpu_us=max(0, resp.cpu_us - cpu_us_before),
+        server_cpu_us=max(0, cpu_us - cpu_us_before),
         server_cpu_before_us=cpu_us_before,
-        server_cpu_after_us=resp.cpu_us,
+        server_cpu_after_us=cpu_us,
         store_put_bytes=client.total_store_put_bytes,
         files_sent=files_sent,
         file_bytes_sent=file_bytes_sent,

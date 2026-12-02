@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import os
+from contextlib import nullcontext
 from pathlib import Path
 import platform
-import stat
 import tarfile
 from typing import Any, Iterator
 
+from trees import WalkEntry, walk_tree
 from wire import (
     MAX_CONTEXT_ENTRIES,
     PhaseTimer,
     UploadResult,
     WireClient,
     WireError,
+    coalesce_chunks,
     probe_server_cpu_us,
+    require_upload_headers,
 )
 
 STREAM_CHUNK_SIZE = 65536
@@ -24,7 +25,6 @@ TAR_CODECS: tuple[str, ...] = ("none", "zstd-1", "zstd-3")
 
 
 def zstd_available() -> tuple[bool, str | None]:
-    """Return (available, reason_if_unavailable) for Python stdlib compression.zstd."""
     try:
         import compression.zstd  # type: ignore[import-not-found]  # noqa: F401
     except ImportError:
@@ -41,71 +41,6 @@ def codec_available(codec: str) -> tuple[bool, str | None]:
     if codec in ("zstd-1", "zstd-3"):
         return zstd_available()
     return False, f"unknown tar codec {codec!r}"
-
-
-@dataclass(frozen=True)
-class WalkEntry:
-    path: str
-    full_path: Path
-    kind: str  # "file" | "dir" | "symlink"
-    mode: int
-    mtime: int
-    size: int
-    target: str | None = None
-
-
-def walk_tree(tree_dir: str | Path) -> list[WalkEntry]:
-    """Walk tree_dir (excluding root) and return entries sorted by UTF-8 path bytes."""
-    root = Path(tree_dir)
-    entries: list[WalkEntry] = []
-    stack: list[tuple[Path, str]] = [(root, "")]
-    while stack:
-        cur, prefix = stack.pop()
-        with os.scandir(cur) as it:
-            for de in it:
-                rel = f"{prefix}/{de.name}" if prefix else de.name
-                st = os.lstat(de.path)
-                mode = stat.S_IMODE(st.st_mode)
-                mtime = st.st_mtime_ns // 1_000_000_000
-                if stat.S_ISDIR(st.st_mode):
-                    entries.append(
-                        WalkEntry(
-                            path=rel,
-                            full_path=Path(de.path),
-                            kind="dir",
-                            mode=mode,
-                            mtime=mtime,
-                            size=0,
-                        )
-                    )
-                    stack.append((Path(de.path), rel))
-                elif stat.S_ISREG(st.st_mode):
-                    entries.append(
-                        WalkEntry(
-                            path=rel,
-                            full_path=Path(de.path),
-                            kind="file",
-                            mode=mode,
-                            mtime=mtime,
-                            size=st.st_size,
-                        )
-                    )
-                elif stat.S_ISLNK(st.st_mode):
-                    entries.append(
-                        WalkEntry(
-                            path=rel,
-                            full_path=Path(de.path),
-                            kind="symlink",
-                            mode=mode,
-                            mtime=mtime,
-                            size=0,
-                            target=os.readlink(de.path),
-                        )
-                    )
-                else:
-                    raise ValueError(f"unsupported file type at {rel!r}: mode={oct(st.st_mode)}")
-    entries.sort(key=lambda e: e.path.encode("utf-8"))
-    return entries
 
 
 def _tar_header_bytes(entry: WalkEntry) -> bytes:
@@ -132,67 +67,49 @@ def _tar_header_bytes(entry: WalkEntry) -> bytes:
     return ti.tobuf(tarfile.PAX_FORMAT, encoding="utf-8", errors="strict")
 
 
+def _raw_tar_chunks(
+    entries: list[WalkEntry], timer: PhaseTimer | None, chunk_size: int
+) -> Iterator[bytes]:
+    use_read = (lambda: timer.use("read")) if timer is not None else nullcontext
+    for entry in entries:
+        yield _tar_header_bytes(entry)
+        if entry.kind != "file":
+            continue
+        expected = entry.size
+        total_read = 0
+        with use_read():
+            fh = open(entry.full_path, "rb")
+        try:
+            while True:
+                with use_read():
+                    block = fh.read(chunk_size)
+                if not block:
+                    break
+                total_read += len(block)
+                if total_read > expected:
+                    raise RuntimeError(
+                        f"file grew while reading {entry.path}: expected {expected}, read {total_read}"
+                    )
+                yield block
+        finally:
+            fh.close()
+        if total_read != expected:
+            raise RuntimeError(
+                f"file shrunk while reading {entry.path}: expected {expected}, read {total_read}"
+            )
+        pad = (-expected) & 511
+        if pad:
+            yield b"\x00" * pad
+    yield b"\x00" * 1024
+
+
 def iter_tar_stream(
     entries: list[WalkEntry],
     *,
     timer: PhaseTimer | None = None,
     chunk_size: int = STREAM_CHUNK_SIZE,
 ) -> Iterator[bytes]:
-    """Stream a deterministic PAX tar archive in fixed-size chunks without buffering the whole archive."""
-    pending = bytearray()
-
-    def _emit(data: bytes) -> Iterator[bytes]:
-        if not data:
-            return
-        if not pending and len(data) >= chunk_size:
-            yield data
-            return
-        pending.extend(data)
-        if len(pending) >= chunk_size:
-            out = bytes(pending)
-            pending.clear()
-            yield out
-
-    for entry in entries:
-        yield from _emit(_tar_header_bytes(entry))
-        if entry.kind == "file":
-            expected = entry.size
-            total_read = 0
-            if timer is not None:
-                with timer.use("read"):
-                    fh = open(entry.full_path, "rb")
-            else:
-                fh = open(entry.full_path, "rb")
-            try:
-                while True:
-                    if timer is not None:
-                        with timer.use("read"):
-                            block = fh.read(chunk_size)
-                    else:
-                        block = fh.read(chunk_size)
-                    if not block:
-                        break
-                    total_read += len(block)
-                    if total_read > expected:
-                        raise RuntimeError(
-                            f"file grew while reading {entry.path}: expected {expected}, read {total_read}"
-                        )
-                    yield from _emit(block)
-            finally:
-                fh.close()
-            if total_read != expected:
-                raise RuntimeError(
-                    f"file shrunk while reading {entry.path}: expected {expected}, read {total_read}"
-                )
-            pad = (-expected) & 511
-            if pad:
-                yield from _emit(b"\x00" * pad)
-
-    # Standard 1024-byte EOF zero blocks.
-    pending.extend(b"\x00" * 1024)
-    if pending:
-        yield bytes(pending)
-        pending.clear()
+    return coalesce_chunks(_raw_tar_chunks(entries, timer, chunk_size), chunk_size)
 
 
 def iter_encoded_tar_stream(
@@ -202,11 +119,9 @@ def iter_encoded_tar_stream(
     timer: PhaseTimer | None = None,
     chunk_size: int = STREAM_CHUNK_SIZE,
 ) -> Iterator[bytes]:
-    """Stream the tar archive either raw or zstd-compressed at level 1 or 3."""
     if codec == "none":
         yield from iter_tar_stream(entries, timer=timer, chunk_size=chunk_size)
         return
-
     if codec == "zstd-1":
         level = 1
     elif codec == "zstd-3":
@@ -220,20 +135,14 @@ def iter_encoded_tar_stream(
 
     import compression.zstd as std_zstd  # type: ignore[import-not-found]
 
+    use_compress = (lambda: timer.use("compress")) if timer is not None else nullcontext
     compressor: Any = std_zstd.ZstdCompressor(level=level)
     for raw_chunk in iter_tar_stream(entries, timer=timer, chunk_size=chunk_size):
-        if timer is not None:
-            with timer.use("compress"):
-                out = compressor.compress(raw_chunk)
-        else:
+        with use_compress():
             out = compressor.compress(raw_chunk)
         if out:
             yield out
-
-    if timer is not None:
-        with timer.use("compress"):
-            tail = compressor.flush()
-    else:
+    with use_compress():
         tail = compressor.flush()
     if tail:
         yield tail
@@ -246,7 +155,6 @@ def upload_tar(
     codec: str = "none",
     cpu_us_before: int | None = None,
 ) -> UploadResult:
-    """Upload tree_dir via a single chunked PUT /v1/contexts/tar request."""
     ok, reason = codec_available(codec)
     if not ok:
         raise RuntimeError(reason or f"codec {codec!r} unavailable")
@@ -266,17 +174,9 @@ def upload_tar(
             f"tree has {len(entries)} entries, exceeding limit of {MAX_CONTEXT_ENTRIES}"
         )
 
-    files_sent = 0
-    file_bytes_sent = 0
-    for e in entries:
-        if e.kind == "file":
-            files_sent += 1
-            file_bytes_sent += e.size
-
-    # Do not set Transfer-Encoding: http.client sets chunked automatically for iterables.
-    headers: dict[str, str] = {}
-    if codec.startswith("zstd"):
-        headers["Content-Encoding"] = "zstd"
+    files_sent = sum(1 for e in entries if e.kind == "file")
+    file_bytes_sent = sum(e.size for e in entries if e.kind == "file")
+    headers = {"Content-Encoding": "zstd"} if codec.startswith("zstd") else {}
 
     resp = client.request(
         "PUT",
@@ -292,13 +192,12 @@ def upload_tar(
             status=resp.status,
             body=resp.body,
         )
+    cpu_us, _ = require_upload_headers(resp, "PUT /v1/contexts/tar")
     with timer.use("wait"):
         doc = resp.json()
     context_id = doc.get("context")
     if not isinstance(context_id, str) or len(context_id) != 64:
         raise WireError(f"invalid context id in tar response: {doc!r}", status=resp.status)
-    if resp.cpu_us is None:
-        raise WireError("PUT /v1/contexts/tar response missing x-rvisor-cpu-us header")
 
     total_wall_s, total_cpu_s, phases = timer.finish()
     return UploadResult(
@@ -307,9 +206,9 @@ def upload_tar(
         wire_bytes_received=client.bytes_received,
         requests=client.requests,
         reconnects=client.reconnects,
-        server_cpu_us=max(0, resp.cpu_us - cpu_us_before),
+        server_cpu_us=max(0, cpu_us - cpu_us_before),
         server_cpu_before_us=cpu_us_before,
-        server_cpu_after_us=resp.cpu_us,
+        server_cpu_after_us=cpu_us,
         store_put_bytes=client.total_store_put_bytes,
         files_sent=files_sent,
         file_bytes_sent=file_bytes_sent,

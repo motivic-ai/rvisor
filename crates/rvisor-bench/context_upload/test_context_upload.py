@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-import hashlib
+import copy
+import io
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from typing import Any, Callable
 
@@ -19,17 +25,30 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from digest_client import StatCache, iter_files_stream, upload_digests
-from run import ServerProcess
+from digest_client import (
+    StatCache,
+    batch_missing_digests,
+    batch_put_files,
+    iter_files_stream,
+    upload_digests,
+)
+from run import (
+    ServerProcess,
+    _parse_remote_listen,
+    _verify_listing,
+    format_table,
+    rotate_cell_order,
+)
 from tar_client import (
     iter_encoded_tar_stream,
     iter_tar_stream,
     upload_tar,
-    walk_tree,
     zstd_available,
 )
 from trees import (
     BASE_MTIME,
+    TreeManifest,
+    WalkEntry,
     blob_digest_bytes,
     blob_digest_file,
     generate_tree,
@@ -40,6 +59,8 @@ from trees import (
     restore_tree_to_base,
     scan_tree_manifest,
     verify,
+    walk_tree,
+    warm_tree_pages,
 )
 from wire import (
     PHASE_SUM_TOLERANCE_S,
@@ -47,6 +68,15 @@ from wire import (
     WireClient,
     WireError,
 )
+
+
+def _wait_next_second() -> int:
+    target = int(time.time()) + 1
+    while True:
+        now = time.time()
+        if now >= target + 0.02:
+            return int(now)
+        time.sleep(min(0.05, max(0.005, target + 0.02 - now)))
 
 
 def _read_exact(conn: socket.socket, buf: bytearray, n: int) -> bytes:
@@ -80,8 +110,11 @@ class _CountingFakeServer:
     def __init__(
         self,
         handler: Callable[[str, str, dict[str, str], bytes], tuple[int, dict[str, Any], int, bool]],
+        *,
+        omit_headers: Callable[[str, str], set[str]] | None = None,
     ) -> None:
         self._handler = handler
+        self._omit_headers = omit_headers
         self._sock = socket.create_server(("127.0.0.1", 0))
         self._sock.settimeout(0.2)
         self.host, self.port = self._sock.getsockname()
@@ -111,14 +144,11 @@ class _CountingFakeServer:
     def _serve_conn(self, conn: socket.socket) -> None:
         conn.settimeout(5.0)
         buf = bytearray()
-        rx_total = 0
 
         def _recv_into_buf() -> bool:
-            nonlocal rx_total
             chunk = conn.recv(65536)
             if not chunk:
                 return False
-            rx_total += len(chunk)
             with self._lock:
                 self.total_bytes_received += len(chunk)
             buf.extend(chunk)
@@ -164,7 +194,6 @@ class _CountingFakeServer:
                         size_hex = size_line[:-2].decode("ascii").split(";", 1)[0].strip()
                         chunk_len = int(size_hex, 16)
                         if chunk_len == 0:
-                            # Consume trailing CRLF after 0-chunk.
                             if _until(b"\r\n") is None:
                                 return
                             break
@@ -175,8 +204,7 @@ class _CountingFakeServer:
                         if _exact(2) is None:
                             return
                 elif "content-length" in headers:
-                    cl = int(headers["content-length"])
-                    data = _exact(cl)
+                    data = _exact(int(headers["content-length"]))
                     if data is None:
                         return
                     body.extend(data)
@@ -191,16 +219,18 @@ class _CountingFakeServer:
                 )
                 close_conn = force_close or headers.get("connection", "").lower() == "close"
                 body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-                resp_head = (
-                    f"HTTP/1.1 {status} OK\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body_bytes)}\r\n"
-                    f"Connection: {'close' if close_conn else 'keep-alive'}\r\n"
-                    f"x-rvisor-cpu-us: {cpu_val}\r\n"
-                    f"x-rvisor-store-put-bytes: {store_put}\r\n"
-                    f"\r\n"
-                ).encode("ascii")
-                wire = resp_head + body_bytes
+                omitted = self._omit_headers(method, path) if self._omit_headers else set()
+                hdr_lines = [
+                    f"HTTP/1.1 {status} OK",
+                    "Content-Type: application/json",
+                    f"Content-Length: {len(body_bytes)}",
+                    f"Connection: {'close' if close_conn else 'keep-alive'}",
+                ]
+                if "x-rvisor-cpu-us" not in omitted:
+                    hdr_lines.append(f"x-rvisor-cpu-us: {cpu_val}")
+                if "x-rvisor-store-put-bytes" not in omitted:
+                    hdr_lines.append(f"x-rvisor-store-put-bytes: {store_put}")
+                wire = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii") + body_bytes
                 with self._lock:
                     self.total_bytes_sent += len(wire)
                 conn.sendall(wire)
@@ -239,7 +269,7 @@ class _FaultProxy:
         host, port_s = upstream_url[len("http://") :].split(":", 1)
         self._up_host = host
         self._up_port = int(port_s)
-        self._mode = mode  # "truncate_tar" | "kill_mid_tar"
+        self._mode = mode
         self._kill_cb = kill_cb
         self._sock = socket.create_server(("127.0.0.1", 0))
         self._sock.settimeout(0.2)
@@ -275,7 +305,6 @@ class _FaultProxy:
 
             if path == "/v1/contexts/tar" and method == "PUT":
                 if self._mode == "kill_mid_tar":
-                    # Read only the first chunk from client, then stop upstream receiver and drop socket.
                     if headers.get("transfer-encoding", "").lower() == "chunked":
                         size_line = _read_until(client, buf, b"\r\n")
                         sz = int(size_line[:-2].decode("ascii").split(";", 1)[0], 16)
@@ -296,7 +325,6 @@ class _FaultProxy:
                                 break
                             raw_body.extend(_read_exact(client, buf, sz))
                             _read_exact(client, buf, 2)
-                    # Truncate the tar payload in half and forward cleanly to real serve-contexts.
                     half = bytes(raw_body[: max(1, len(raw_body) // 2)])
                     with socket.create_connection((self._up_host, self._up_port), timeout=5.0) as up:
                         up_req = (
@@ -315,7 +343,6 @@ class _FaultProxy:
                     client.sendall(bytes(resp))
                     return
 
-            # Pass through non-tar requests (such as CPU probe) directly to real serve-contexts.
             body = b""
             if "content-length" in headers:
                 body = _read_exact(client, buf, int(headers["content-length"]))
@@ -352,6 +379,55 @@ class _FaultProxy:
         self.close()
 
 
+def _make_fake_manifest_server(
+    base_manifest: TreeManifest,
+    seed: int,
+    *,
+    ctx_id_fn: Callable[[str, int], str],
+) -> _CountingFakeServer:
+    """Fake server that records tar/commit uploads and returns exact listings for run.py tests."""
+    # Precompute expected listings for small tree scenarios in cumulative order.
+    scenario_entries: list[list[dict[str, Any]]] = []
+    with tempfile.TemporaryDirectory(prefix="rvisor-ctx-sim-") as sim_td:
+        sim_tree = Path(sim_td) / "tree"
+        m = generate_tree(base_manifest.tree, sim_tree, seed=seed, scale=base_manifest.scale)
+        scenario_entries.append([e.to_dict() for e in m.entries])  # cold
+        scenario_entries.append([e.to_dict() for e in m.entries])  # unchanged
+        m, _ = mutate_small_file(sim_tree, m, seed)
+        scenario_entries.append([e.to_dict() for e in m.entries])  # small_edit
+        m, _ = mutate_all_mtimes(sim_tree, m, seed)
+        scenario_entries.append([e.to_dict() for e in m.entries])  # mtimes
+
+    state = {"upload_idx": 0, "listings": {}}
+
+    def _handler(
+        method: str, path: str, _hdrs: dict[str, str], body: bytes
+    ) -> tuple[int, dict[str, Any], int, bool]:
+        if path == "/v1/contexts/missing":
+            return 200, {"missing": []}, 0, False
+        if path == "/v1/contexts/files":
+            off, stored, total = 0, 0, 0
+            while off < len(body):
+                (n,) = struct.unpack_from("<I", body, off)
+                off += 4 + n
+                stored += 1
+                total += n
+            return 200, {"stored": stored, "bytes": total}, total, False
+        if path in ("/v1/contexts/tar", "/v1/contexts/commit"):
+            idx = state["upload_idx"]
+            state["upload_idx"] += 1
+            scen_idx = idx % len(scenario_entries)
+            cid = ctx_id_fn(path, idx)
+            state["listings"][cid] = scenario_entries[scen_idx]
+            return 200, {"context": cid}, len(body), False
+        if method == "GET" and path.startswith("/v1/contexts/") and path.endswith("/listing"):
+            cid = path[len("/v1/contexts/") : -len("/listing")]
+            return 200, {"entries": state["listings"][cid]}, 0, False
+        return 404, {"error": "not found"}, 0, False
+
+    return _CountingFakeServer(_handler)
+
+
 class ContextUploadUnitTests(unittest.TestCase):
     def test_blob_digest_vectors(self) -> None:
         vectors = [
@@ -375,8 +451,7 @@ class ContextUploadUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-det-") as td:
             root = Path(td)
             for kind, scale in (("small", 0.001), ("mixed", 0.001)):
-                d1 = root / f"{kind}-1"
-                d2 = root / f"{kind}-2"
+                d1, d2 = root / f"{kind}-1", root / f"{kind}-2"
                 m1 = generate_tree(kind, d1, seed=42, scale=scale)
                 m2 = generate_tree(kind, d2, seed=42, scale=scale)
                 self.assertEqual(m1.to_dict(), m2.to_dict())
@@ -391,21 +466,15 @@ class ContextUploadUnitTests(unittest.TestCase):
             tree_dir = Path(td) / "mixed"
             base = generate_tree("mixed", tree_dir, seed=7, scale=0.001)
             verify(tree_dir, base)
+            warm_tree_pages(tree_dir)
 
-            # 1. small_edit
             m_small, info_small = mutate_small_file(tree_dir, base, seed=7)
             verify(tree_dir, m_small)
-            diffs = [
-                (a, b)
-                for a, b in zip(base.entries, m_small.entries)
-                if a != b
-            ]
+            diffs = [(a, b) for a, b in zip(base.entries, m_small.entries) if a != b]
             self.assertEqual(len(diffs), 1)
             self.assertEqual(diffs[0][0].path, info_small["path"])
             self.assertNotEqual(diffs[0][0].digest, diffs[0][1].digest)
 
-            # 2. middle_edit (same length, 16 bytes flipped in middle)
-            orig_mid_path = None
             m_mid, info_mid = mutate_large_middle(tree_dir, m_small, seed=7)
             verify(tree_dir, m_mid)
             orig_mid_path = info_mid["path"]
@@ -415,36 +484,31 @@ class ContextUploadUnitTests(unittest.TestCase):
             self.assertEqual(diffs[0][0].size, diffs[0][1].size)
             self.assertNotEqual(diffs[0][0].digest, diffs[0][1].digest)
 
-            # 3. front_grow (prepended 16 bytes, suffix matches original bytes)
-            before_grow_bytes = (tree_dir / [p for p in base.large_files if p != orig_mid_path][0]).read_bytes()
+            before_grow = (
+                tree_dir / [p for p in base.large_files if p != orig_mid_path][0]
+            ).read_bytes()
             m_grow, info_grow = mutate_large_front_grow(tree_dir, m_mid, seed=7)
             verify(tree_dir, m_grow)
             diffs = [(a, b) for a, b in zip(m_mid.entries, m_grow.entries) if a != b]
             self.assertEqual(len(diffs), 1)
             self.assertEqual(diffs[0][0].path, info_grow["path"])
             self.assertEqual(diffs[0][1].size, diffs[0][0].size + info_grow["prepended_bytes"])
-            after_grow_bytes = (tree_dir / info_grow["path"]).read_bytes()
             if info_grow["path"] != orig_mid_path:
-                self.assertEqual(after_grow_bytes[info_grow["prepended_bytes"] :], before_grow_bytes)
+                after_grow = (tree_dir / info_grow["path"]).read_bytes()
+                self.assertEqual(after_grow[info_grow["prepended_bytes"] :], before_grow)
 
-            # 4. mtimes (all mtimes shifted, no sizes/digests changed)
             m_times, info_times = mutate_all_mtimes(tree_dir, m_grow, seed=7)
             verify(tree_dir, m_times)
             self.assertEqual(info_times["changed_entries"], len(m_grow.entries))
             for a, b in zip(m_grow.entries, m_times.entries):
-                self.assertEqual(a.path, b.path)
-                self.assertEqual(a.kind, b.kind)
-                self.assertEqual(a.mode, b.mode)
-                self.assertEqual(a.size, b.size)
-                self.assertEqual(a.digest, b.digest)
+                self.assertEqual((a.path, a.kind, a.mode, a.size, a.digest), (b.path, b.kind, b.mode, b.size, b.digest))
                 self.assertEqual(b.mtime, a.mtime + info_times["delta_s"])
 
-            # Restore back to base and verify exact equality.
             mutated = {info_small["path"], info_mid["path"], info_grow["path"]}
             restore_tree_to_base(tree_dir, base, mutated, mtimes_shifted=True)
             verify(tree_dir, base)
 
-    def test_tar_stream_byte_identical_across_directories(self) -> None:
+    def test_tar_stream_headers_order_mtime_truncation_and_size_checks(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-tar-") as td:
             d1 = Path(td) / "alpha" / "tree"
             d2 = Path(td) / "beta" / "nested" / "tree"
@@ -462,15 +526,91 @@ class ContextUploadUnitTests(unittest.TestCase):
                 z2 = b"".join(iter_encoded_tar_stream(walk_tree(d2), codec="zstd-1"))
                 self.assertEqual(z1, z2)
 
+            # Edge-case tree: order, uid/gid/uname/gname, sub-second mtime truncation, >100B, non-ASCII, symlink, empty dir/file.
+            edge = Path(td) / "edge"
+            long_dir = edge / ("long_" + "x" * 60) / ("sub_" + "y" * 60)
+            long_dir.mkdir(parents=True)
+            (edge / "empty-dir").mkdir()
+            (edge / "caf\u00e9").mkdir()
+            f_exec = edge / "a.sh"
+            f_subsec = edge / "b.txt"
+            f_empty = edge / "empty.txt"
+            f_long = long_dir / "deep.txt"
+            f_uni = edge / "caf\u00e9" / "\u0444\u0430\u0439\u043b.txt"
+            f_exec.write_bytes(b"#!/bin/sh\n")
+            f_subsec.write_bytes(b"subsecond mtime test")
+            f_empty.write_bytes(b"")
+            f_long.write_bytes(b"deep payload")
+            f_uni.write_bytes(b"unicode payload")
+            os.symlink("b.txt", edge / "link.txt")
+            os.chmod(f_exec, 0o755)
+            os.chmod(f_subsec, 0o644)
+            subsec_ns = BASE_MTIME * 1_000_000_000 + 987_654_321
+            os.utime(f_subsec, ns=(subsec_ns, subsec_ns))
+
+            walked = walk_tree(edge)
+            raw_edge = b"".join(iter_tar_stream(walked))
+            with tarfile.open(fileobj=io.BytesIO(raw_edge), mode="r:") as tf:
+                members = tf.getmembers()
+                names = [m.name for m in members]
+                self.assertEqual(names, sorted(names, key=lambda s: s.encode("utf-8")))
+                self.assertEqual(names, [e.path for e in walked])
+                by_name = {m.name: m for m in members}
+                for m in members:
+                    self.assertEqual(m.uid, 0)
+                    self.assertEqual(m.gid, 0)
+                    self.assertEqual(m.uname, "")
+                    self.assertEqual(m.gname, "")
+                self.assertEqual(by_name["b.txt"].mtime, BASE_MTIME)
+                self.assertNotIn("mtime", by_name["b.txt"].pax_headers)
+                self.assertEqual(by_name["a.sh"].mode, 0o755)
+                self.assertTrue(by_name["empty-dir"].isdir())
+                self.assertEqual(by_name["empty.txt"].size, 0)
+                self.assertTrue(by_name["link.txt"].issym())
+                self.assertEqual(by_name["link.txt"].linkname, "b.txt")
+                self.assertIn("caf\u00e9/\u0444\u0430\u0439\u043b.txt", by_name)
+                long_rel = str(f_long.relative_to(edge))
+                self.assertGreater(len(long_rel), 100)
+                self.assertIn(long_rel, by_name)
+
+            # Shrink and grow detection during tar streaming.
+            real_entry = [e for e in walked if e.path == "b.txt"][0]
+            shrunk = WalkEntry(
+                real_entry.path,
+                real_entry.full_path,
+                "file",
+                real_entry.mode,
+                real_entry.mtime,
+                real_entry.mtime_ns,
+                real_entry.ctime_ns,
+                real_entry.size + 5,
+                real_entry.dev,
+                real_entry.ino,
+            )
+            grown = WalkEntry(
+                real_entry.path,
+                real_entry.full_path,
+                "file",
+                real_entry.mode,
+                real_entry.mtime,
+                real_entry.mtime_ns,
+                real_entry.ctime_ns,
+                real_entry.size - 5,
+                real_entry.dev,
+                real_entry.ino,
+            )
+            with self.assertRaisesRegex(RuntimeError, "shrunk"):
+                b"".join(iter_tar_stream([shrunk]))
+            with self.assertRaisesRegex(RuntimeError, "grew"):
+                b"".join(iter_tar_stream([grown]))
+
     def test_files_framing_and_size_change_detection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-frm-") as td:
             root = Path(td)
-            f_empty = root / "empty.bin"
-            f_small = root / "small.bin"
-            f_big = root / "big.bin"
+            f_empty, f_small, f_big = root / "empty.bin", root / "small.bin", root / "big.bin"
             f_empty.write_bytes(b"")
             f_small.write_bytes(b"hello world")
-            big_data = bytes(range(256)) * 600  # 153,600 bytes (> 64 KiB)
+            big_data = bytes(range(256)) * 600
             f_big.write_bytes(big_data)
 
             framed = b"".join(
@@ -485,70 +625,173 @@ class ContextUploadUnitTests(unittest.TestCase):
             )
             self.assertEqual(framed, expected)
 
-            # Shrunk or grown file vs stat length must fail loudly.
             with self.assertRaises(RuntimeError):
                 b"".join(iter_files_stream([(f_small, 20)]))
             with self.assertRaises(RuntimeError):
                 b"".join(iter_files_stream([(f_small, 5)]))
 
-    def test_stat_cache_behavior_and_racy_window(self) -> None:
+    def test_batch_missing_digests_and_batch_put_files_limits(self) -> None:
+        digests = [f"{i:064x}" for i in range(10)]
+        dup_digests = digests + digests[:4]
+
+        by_count = batch_missing_digests(dup_digests, max_digests=3, max_json_bytes=1_000_000)
+        self.assertEqual([len(b) for b in by_count], [3, 3, 3, 1])
+        self.assertEqual([d for b in by_count for d in b], digests)
+
+        max_json = 270  # (270 - 64) // 67 == 3
+        by_bytes = batch_missing_digests(dup_digests, max_digests=100, max_json_bytes=max_json)
+        self.assertEqual([len(b) for b in by_bytes], [3, 3, 3, 1])
+        for b in by_bytes:
+            encoded = json.dumps({"digests": b}, separators=(",", ":")).encode("utf-8")
+            self.assertLessEqual(len(encoded), max_json)
+
+        files = [(Path(f"f{i}"), sz) for i, sz in enumerate([40, 40, 40, 20, 10])]
+        by_fcount = batch_put_files(files, max_count=2, max_total_bytes=10_000, max_file_bytes=1000)
+        self.assertEqual([len(b) for b in by_fcount], [2, 2, 1])
+
+        by_fbytes = batch_put_files(files, max_count=100, max_total_bytes=100, max_file_bytes=1000)
+        self.assertEqual([[sz for _, sz in b] for b in by_fbytes], [[40, 40], [40, 20, 10]])
+        for b in by_fbytes:
+            self.assertLessEqual(sum(sz for _, sz in b), 100)
+
+        with self.assertRaises(ValueError):
+            batch_put_files([(Path("too-big"), 101)], max_file_bytes=100)
+
+    def test_verify_listing_catches_all_mismatches(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-list-") as td:
+            root = Path(td)
+            (root / "dir").mkdir()
+            (root / "a.txt").write_bytes(b"hello")
+            os.symlink("a.txt", root / "link")
+            entries = scan_tree_manifest(root)
+            manifest = TreeManifest("small", 1, 1.0, entries, ["a.txt"], [], {})
+            good = [e.to_dict() for e in entries]
+            _verify_listing(good, manifest, context_id="0" * 64, label="ok")
+
+            file_idx = next(i for i, e in enumerate(good) if e["kind"] == "file")
+            sym_idx = next(i for i, e in enumerate(good) if e["kind"] == "symlink")
+
+            mutations: list[tuple[str, Callable[[list[dict[str, Any]]], None]]] = [
+                ("mode", lambda l: l[file_idx].__setitem__("mode", l[file_idx]["mode"] ^ 0o111)),
+                ("mtime", lambda l: l[file_idx].__setitem__("mtime", l[file_idx]["mtime"] + 1)),
+                ("kind", lambda l: l[file_idx].__setitem__("kind", "dir")),
+                ("size", lambda l: l[file_idx].__setitem__("size", l[file_idx]["size"] + 1)),
+                ("digest", lambda l: l[file_idx].__setitem__("digest", "f" * 64)),
+                ("target", lambda l: l[sym_idx].__setitem__("target", "other.txt")),
+                ("missing", lambda l: l.pop()),
+                ("extra", lambda l: l.append(copy.deepcopy(l[0]))),
+            ]
+            for name, mut in mutations:
+                bad = copy.deepcopy(good)
+                mut(bad)
+                pat = "listing entry count mismatch" if name in ("missing", "extra") else "listing mismatch"
+                with self.subTest(mutation=name):
+                    with self.assertRaisesRegex(RuntimeError, pat):
+                        _verify_listing(bad, manifest, context_id="0" * 64, label=name)
+
+    def test_stat_cache_v2_rules_and_racy_window(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-cache-") as td:
             root = Path(td)
             tree = root / "tree"
             tree.mkdir()
             cache_path = root / "stat-cache.json"
 
-            f_a = tree / "a.txt"
-            f_b = tree / "b.txt"
+            f_a, f_b = tree / "a.txt", tree / "b.txt"
             f_a.write_bytes(b"aaaa")
             f_b.write_bytes(b"bbbb")
             old_t = BASE_MTIME
             os.utime(f_a, (old_t, old_t))
             os.utime(f_b, (old_t, old_t))
 
+            # Old v1 cache format must be ignored cleanly, not misread.
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "entries": {"a.txt": [4, old_t * 1_000_000_000, 1, "0" * 64]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(StatCache.load(cache_path)._entries, {})
+
             seen_commits: list[list[dict[str, Any]]] = []
 
             def _handler(
-                method: str, path: str, _hdrs: dict[str, str], body: bytes
+                _method: str, path: str, _hdrs: dict[str, str], body: bytes
             ) -> tuple[int, dict[str, Any], int, bool]:
                 if path == "/v1/contexts/missing":
                     return 200, {"missing": []}, 0, False
                 if path == "/v1/contexts/commit":
-                    doc = json.loads(body.decode("utf-8"))
-                    seen_commits.append(doc["entries"])
+                    seen_commits.append(json.loads(body.decode("utf-8"))["entries"])
                     return 200, {"context": "a" * 64}, 0, False
                 return 404, {"error": "not found"}, 0, False
 
+            # Advance past file creation second so files' ctime_ns is strictly older than scan_start_ns.
+            _wait_next_second()
+
             with _CountingFakeServer(_handler) as srv:
                 with WireClient(srv.url) as client:
-                    # 1. Cold cache: both files hashed.
+                    # 1. Cold cache (old v1 ignored): both files hashed.
                     r1 = upload_digests(client, tree, stat_cache_path=cache_path)
                     self.assertEqual(r1.files_hashed, 2)
 
-                    # 2. Unchanged tree (files older than cache): hashes nothing.
+                    # 2. Unchanged tree: hashes nothing.
                     r2 = upload_digests(client, tree, stat_cache_path=cache_path)
                     self.assertEqual(r2.files_hashed, 0)
 
-                    # 3. Changed file: only changed file is rehashed.
-                    f_a.write_bytes(b"changed-content")
-                    os.utime(f_a, (old_t + 5, old_t + 5))
-                    r3 = upload_digests(client, tree, stat_cache_path=cache_path)
-                    self.assertEqual(r3.files_hashed, 1)
-
-                    # 4. Same-size same-mtime rewrite INSIDE racy window (file mtime == cache mtime):
-                    #    cache must NOT trust it and must rehash f_b and send the new digest.
-                    racy_ns = os.stat(f_b).st_mtime_ns
-                    os.utime(cache_path, ns=(racy_ns, racy_ns))
+                    # 3. Same-size rewrite with mtime restored: ctime_ns changed, so MUST rehash.
+                    orig_mtime_ns = os.stat(f_b).st_mtime_ns
                     with open(f_b, "r+b") as fh:
                         fh.seek(0)
                         fh.write(b"CCCC")
-                    os.utime(f_b, ns=(racy_ns, racy_ns))
-                    r4 = upload_digests(client, tree, stat_cache_path=cache_path)
-                    self.assertGreaterEqual(r4.files_hashed, 1)
+                    os.utime(f_b, ns=(orig_mtime_ns, orig_mtime_ns))
+                    r3 = upload_digests(client, tree, stat_cache_path=cache_path)
+                    self.assertEqual(r3.files_hashed, 1)
                     b_entry = [e for e in seen_commits[-1] if e["path"] == "b.txt"][0]
                     self.assertEqual(b_entry["digest"], blob_digest_bytes(b"CCCC"))
 
-                    # 5. Deleted file removed from cache; new file hashed and cached.
+                    # 4. Edit in the same second as the scan -> rehashed on the next run;
+                    #    unchanged tree hashes nothing on the run after next.
+                    sec_s = _wait_next_second()
+                    f_a.write_bytes(b"same-sec-edit")
+                    r_scan = upload_digests(client, tree, stat_cache_path=cache_path)
+                    self.assertGreaterEqual(r_scan.files_hashed, 1)
+                    # Push cache file mtime into the future to verify min(scan_start_ns, cache_mtime_ns).
+                    future_ns = (sec_s + 5) * 1_000_000_000
+                    os.utime(cache_path, ns=(future_ns, future_ns))
+
+                    _wait_next_second()
+                    r_next = upload_digests(client, tree, stat_cache_path=cache_path)
+                    self.assertGreaterEqual(r_next.files_hashed, 1)
+                    # Now cache holds scan_start_ns in S+1 while f_a/f_b times are <= S: run after next hashes 0.
+                    r_after_next = upload_digests(client, tree, stat_cache_path=cache_path)
+                    self.assertEqual(r_after_next.files_hashed, 0)
+
+                    # 5. ctime/device/inode mismatch invalidates lookup.
+                    loaded = StatCache.load(cache_path)
+                    a_walk = [e for e in walk_tree(tree) if e.path == "a.txt"][0]
+                    self.assertIsNotNone(loaded.lookup(a_walk))
+                    wrong_ctime = WalkEntry(
+                        a_walk.path, a_walk.full_path, a_walk.kind, a_walk.mode,
+                        a_walk.mtime, a_walk.mtime_ns, a_walk.ctime_ns - 1, a_walk.size,
+                        a_walk.dev, a_walk.ino,
+                    )
+                    wrong_dev = WalkEntry(
+                        a_walk.path, a_walk.full_path, a_walk.kind, a_walk.mode,
+                        a_walk.mtime, a_walk.mtime_ns, a_walk.ctime_ns, a_walk.size,
+                        a_walk.dev + 1, a_walk.ino,
+                    )
+                    wrong_ino = WalkEntry(
+                        a_walk.path, a_walk.full_path, a_walk.kind, a_walk.mode,
+                        a_walk.mtime, a_walk.mtime_ns, a_walk.ctime_ns, a_walk.size,
+                        a_walk.dev, a_walk.ino + 1,
+                    )
+                    self.assertIsNone(loaded.lookup(wrong_ctime))
+                    self.assertIsNone(loaded.lookup(wrong_dev))
+                    self.assertIsNone(loaded.lookup(wrong_ino))
+
+                    # 6. Deleted file removed from cache; new file hashed and cached.
                     f_a.unlink()
                     f_c = tree / "c.txt"
                     f_c.write_bytes(b"new-file")
@@ -560,27 +803,22 @@ class ContextUploadUnitTests(unittest.TestCase):
                     self.assertIn("b.txt", loaded._entries)
                     self.assertIn("c.txt", loaded._entries)
 
-    def test_socket_byte_counts_phase_sums_reconnect_and_409(self) -> None:
+    def test_socket_byte_counts_phase_sums_reconnect_409_and_missing_headers(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-wire-") as td:
             tree = Path(td) / "tree"
             generate_tree("small", tree, seed=3, scale=0.0005)
-            close_next = {"flag": False}
             return_409 = {"flag": False}
 
             def _handler(
-                method: str, path: str, _hdrs: dict[str, str], body: bytes
+                _method: str, path: str, _hdrs: dict[str, str], body: bytes
             ) -> tuple[int, dict[str, Any], int, bool]:
                 if path == "/v1/contexts/tar":
                     return 200, {"context": "1" * 64}, len(body), False
                 if path == "/v1/contexts/missing":
                     doc = json.loads(body.decode("utf-8"))
-                    force_close = close_next["flag"]
-                    close_next["flag"] = False
-                    return 200, {"missing": doc["digests"]}, 0, force_close
+                    return 200, {"missing": doc["digests"]}, 0, False
                 if path == "/v1/contexts/files":
-                    off = 0
-                    stored = 0
-                    total = 0
+                    off, stored, total = 0, 0, 0
                     while off < len(body):
                         (n,) = struct.unpack_from("<I", body, off)
                         off += 4 + n
@@ -594,11 +832,9 @@ class ContextUploadUnitTests(unittest.TestCase):
                 return 404, {"error": "not found"}, 0, False
 
             with _CountingFakeServer(_handler) as srv:
-                # Tar upload byte counts + phase sum check.
                 with WireClient(srv.url) as client:
                     cpu0 = client.warm_connection()
-                    srv_rx0 = srv.total_bytes_received
-                    srv_tx0 = srv.total_bytes_sent
+                    srv_rx0, srv_tx0 = srv.total_bytes_received, srv.total_bytes_sent
                     res_tar = upload_tar(client, tree, codec="none", cpu_us_before=cpu0)
                     self.assertEqual(res_tar.wire_bytes_sent, srv.total_bytes_received - srv_rx0)
                     self.assertEqual(res_tar.wire_bytes_received, srv.total_bytes_sent - srv_tx0)
@@ -606,11 +842,9 @@ class ContextUploadUnitTests(unittest.TestCase):
                     self.assertEqual(res_tar.server_cpu_us, 250)
                     self._assert_phase_sums(res_tar)
 
-                # Digest upload byte counts + phase sum check.
                 with WireClient(srv.url) as client:
                     cpu0 = client.warm_connection()
-                    srv_rx0 = srv.total_bytes_received
-                    srv_tx0 = srv.total_bytes_sent
+                    srv_rx0, srv_tx0 = srv.total_bytes_received, srv.total_bytes_sent
                     res_dig = upload_digests(client, tree, cpu_us_before=cpu0)
                     self.assertEqual(res_dig.wire_bytes_sent, srv.total_bytes_received - srv_rx0)
                     self.assertEqual(res_dig.wire_bytes_received, srv.total_bytes_sent - srv_tx0)
@@ -618,7 +852,6 @@ class ContextUploadUnitTests(unittest.TestCase):
                     self.assertEqual(res_dig.server_cpu_us, 750)
                     self._assert_phase_sums(res_dig)
 
-                # 409 Conflict must fail loudly with missing digest in error message.
                 return_409["flag"] = True
                 with WireClient(srv.url) as client:
                     with self.assertRaises(WireError) as ctx:
@@ -627,8 +860,28 @@ class ContextUploadUnitTests(unittest.TestCase):
                     self.assertIn("f" * 64, str(ctx.exception))
                 return_409["flag"] = False
 
-            # Idle-closed socket reconnect check: server accepts, answers once with keep-alive
-            # header then immediately closes the socket (simulating idle timeout).
+            # Missing x-rvisor-store-put-bytes or x-rvisor-cpu-us on each upload route must fail naming the route.
+            for route, fn in (
+                ("PUT /v1/contexts/tar", lambda c: upload_tar(c, tree, codec="none", cpu_us_before=100)),
+                ("POST /v1/contexts/missing", lambda c: upload_digests(c, tree, cpu_us_before=100)),
+                ("PUT /v1/contexts/files", lambda c: upload_digests(c, tree, cpu_us_before=100)),
+                ("POST /v1/contexts/commit", lambda c: upload_digests(c, tree, cpu_us_before=100)),
+            ):
+                method_want, path_want = route.split(" ", 1)
+                for missing_hdr in ("x-rvisor-store-put-bytes", "x-rvisor-cpu-us"):
+                    with self.subTest(route=route, missing_hdr=missing_hdr):
+                        with _CountingFakeServer(
+                            _handler,
+                            omit_headers=lambda m, p, mw=method_want, pw=path_want, h=missing_hdr: (
+                                {h} if m == mw and p == pw else set()
+                            ),
+                        ) as srv:
+                            with WireClient(srv.url) as client:
+                                with self.assertRaises(WireError) as ctx:
+                                    fn(client)
+                                self.assertIn(route, str(ctx.exception))
+                                self.assertIn(missing_hdr, str(ctx.exception))
+
             self._test_idle_reconnect_counts_one()
 
     def _test_idle_reconnect_counts_one(self) -> None:
@@ -659,7 +912,6 @@ class ContextUploadUnitTests(unittest.TestCase):
                         f"x-rvisor-store-put-bytes: 0\r\n\r\n"
                     ).encode("ascii") + body
                     conn.sendall(resp)
-                    # Close immediately after first response without telling client!
                     conn.shutdown(socket.SHUT_RDWR)
                 finally:
                     conn.close()
@@ -686,27 +938,247 @@ class ContextUploadUnitTests(unittest.TestCase):
         self.assertAlmostEqual(wall_sum, res.total_wall_s, delta=PHASE_SUM_TOLERANCE_S)
         self.assertAlmostEqual(cpu_sum, res.total_cpu_s, delta=PHASE_SUM_TOLERANCE_S)
 
-    def test_run_py_external_server_requires_repeats_one_or_flag(self) -> None:
+    def test_external_server_refused_for_multi_cell_and_remote_listen_parsing(self) -> None:
         run_py = str(_HERE / "run.py")
-        proc = subprocess.run(
-            [
-                sys.executable,
-                run_py,
-                "--tree",
-                "small",
-                "--scale",
-                "0.001",
-                "--repeats",
-                "2",
-                "--server",
-                "http://127.0.0.1:1",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        # Multi-variant/conn at repeats=1 must be refused without --store-is-fresh.
+        for extra in (
+            ["--repeats", "1"],
+            ["--repeats", "1", "--variants", "tar/none,digests/nocache", "--conn", "fresh"],
+            ["--repeats", "2", "--variants", "tar/none", "--conn", "fresh"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, run_py, "--tree", "small", "--scale", "0.001", "--server", "http://127.0.0.1:1", *extra],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=f"args={extra} stderr={proc.stderr}")
+            self.assertIn("--store-is-fresh", proc.stderr)
+
+        self.assertEqual(_parse_remote_listen("127.0.0.1"), ("127.0.0.1:0", "loopback"))
+        self.assertEqual(_parse_remote_listen("::1"), ("[::1]:0", "loopback"))
+        self.assertEqual(_parse_remote_listen("10.1.2.3"), ("10.1.2.3:0", "non-loopback"))
+        with self.assertRaises(ValueError):
+            _parse_remote_listen("127.0.0.1:8080")
+
+        table = format_table(
+            {
+                "tree": "small",
+                "scale": 0.01,
+                "seed": 1,
+                "repeats": 1,
+                "python_version": "3.14.0",
+                "receiver": "remote",
+                "receiver_listen_kind": "non-loopback",
+                "cells": [],
+            }
         )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("--store-is-fresh", proc.stderr)
+        self.assertIn("receiver=remote(non-loopback)", table.splitlines()[0])
+
+    def test_rotation_context_id_checks_and_run_dir_cleanup_on_failure(self) -> None:
+        run_py = str(_HERE / "run.py")
+        pairs = [("tar/none", "fresh"), ("tar/none", "warm"), ("digests/nocache", "fresh")]
+        self.assertEqual(rotate_cell_order(pairs, 0), pairs)
+        self.assertEqual(rotate_cell_order(pairs, 1), [pairs[1], pairs[2], pairs[0]])
+        self.assertEqual(rotate_cell_order(pairs, 4), [pairs[1], pairs[2], pairs[0]])
+
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-rot-") as td:
+            base_dir = Path(td)
+            base_manifest = generate_tree("small", base_dir / "ref", seed=1, scale=0.0005)
+
+            # 1. Rotation recorded in JSON and followed in execution order.
+            with _make_fake_manifest_server(
+                base_manifest, 1, ctx_id_fn=lambda _p, idx: f"{idx % 4:064x}"
+            ) as srv:
+                out_json = base_dir / "rot.json"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        run_py,
+                        "--tree",
+                        "small",
+                        "--scale",
+                        "0.0005",
+                        "--seed",
+                        "1",
+                        "--repeats",
+                        "3",
+                        "--variants",
+                        "tar/none,digests/nocache",
+                        "--conn",
+                        "fresh,warm",
+                        "--server",
+                        srv.url,
+                        "--store-is-fresh",
+                        "--out",
+                        str(out_json),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                doc = json.loads(out_json.read_text(encoding="utf-8"))
+                base_order = [
+                    ["tar/none", "fresh"],
+                    ["tar/none", "warm"],
+                    ["digests/nocache", "fresh"],
+                    ["digests/nocache", "warm"],
+                ]
+                self.assertEqual(
+                    doc["repeat_orders"],
+                    [base_order, base_order[1:] + base_order[:1], base_order[2:] + base_order[:2]],
+                )
+                for r in range(3):
+                    cold_order = [
+                        [rec["variant"], rec["conn_mode"]]
+                        for rec in doc["runs"]
+                        if rec["repeat"] == r and rec["scenario"] == "cold"
+                    ]
+                    self.assertEqual(cold_order, doc["repeat_orders"][r])
+
+            # 2. Cross-variant context_id mismatch fails loudly.
+            with _make_fake_manifest_server(
+                base_manifest,
+                1,
+                ctx_id_fn=lambda p, _idx: ("a" * 64) if p == "/v1/contexts/tar" else ("b" * 64),
+            ) as srv:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        run_py,
+                        "--tree",
+                        "small",
+                        "--scale",
+                        "0.0005",
+                        "--seed",
+                        "1",
+                        "--repeats",
+                        "1",
+                        "--variants",
+                        "tar/none,digests/nocache",
+                        "--conn",
+                        "fresh",
+                        "--server",
+                        srv.url,
+                        "--store-is-fresh",
+                        "--run-dir",
+                        str(base_dir / "xvar"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("context id mismatch", proc.stderr)
+
+            # 3. Cross-repeat context_id mismatch fails loudly AND cleans up auto-created run_dir.
+            with _make_fake_manifest_server(
+                base_manifest,
+                1,
+                ctx_id_fn=lambda _p, idx: ("a" * 64) if idx < 4 else ("c" * 64),
+            ) as srv:
+                isolated_tmp = base_dir / "tmp-clean"
+                isolated_tmp.mkdir()
+                env = dict(os.environ, TMPDIR=str(isolated_tmp))
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        run_py,
+                        "--tree",
+                        "small",
+                        "--scale",
+                        "0.0005",
+                        "--seed",
+                        "1",
+                        "--repeats",
+                        "2",
+                        "--variants",
+                        "tar/none",
+                        "--conn",
+                        "fresh",
+                        "--server",
+                        srv.url,
+                        "--store-is-fresh",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=env,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("context id mismatch", proc.stderr)
+                self.assertEqual(list(isolated_tmp.iterdir()), [])
+
+    def test_keyboard_interrupt_waiting_for_listening_leaves_no_receiver(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-int-") as td:
+            base = Path(td)
+            fake_bin = base / "slow-receiver.sh"
+            fake_bin.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+            os.chmod(fake_bin, stat.S_IRWXU)
+
+            # Local ServerProcess interrupted while waiting for listening=.
+            srv = ServerProcess(fake_bin, base / "store-local", base / "local.log")
+            captured: dict[str, int] = {}
+
+            def _interrupt_local() -> None:
+                deadline = time.monotonic() + 5.0
+                while srv._proc is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if srv._proc is not None:
+                    captured["pid"] = srv._proc.pid
+                    time.sleep(0.05)
+                    os.kill(os.getpid(), signal.SIGINT)
+
+            t = threading.Thread(target=_interrupt_local, daemon=True)
+            t.start()
+            with self.assertRaises(KeyboardInterrupt):
+                with srv:
+                    pass
+            t.join(timeout=5.0)
+            self.assertIn("pid", captured)
+            self.assertIsNone(srv._proc)
+            self.assertIsNone(srv._log_fh)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(captured["pid"], 0)
+
+            # Remote-shell ServerProcess interrupted while waiting for listening=.
+            remote_root = base / "remote-scratch"
+            remote_root.mkdir()
+            rsrv = ServerProcess(
+                fake_bin,
+                None,
+                base / "remote.log",
+                remote_shell=["sh", "-c"],
+                remote_listen="127.0.0.1:0",
+                remote_dir=str(remote_root),
+            )
+            rcap: dict[str, int] = {}
+
+            def _interrupt_remote() -> None:
+                deadline = time.monotonic() + 5.0
+                while (rsrv._proc is None or rsrv.pid is None) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if rsrv._proc is not None and rsrv.pid is not None:
+                    rcap["shell_pid"] = rsrv._proc.pid
+                    rcap["recv_pid"] = rsrv.pid
+                    time.sleep(0.05)
+                    os.kill(os.getpid(), signal.SIGINT)
+
+            t2 = threading.Thread(target=_interrupt_remote, daemon=True)
+            t2.start()
+            with self.assertRaises(KeyboardInterrupt):
+                with rsrv:
+                    pass
+            t2.join(timeout=5.0)
+            self.assertIn("recv_pid", rcap)
+            self.assertIsNone(rsrv._proc)
+            self.assertIsNone(rsrv._log_fh)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(rcap["shell_pid"], 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(rcap["recv_pid"], 0)
+            self.assertEqual(list(remote_root.iterdir()), [])
 
 
 _SERVER_BIN = os.environ.get("RVISOR_CONTEXT_SERVER_BIN")
@@ -747,6 +1219,13 @@ class LiveReceiverTests(unittest.TestCase):
                 if not p.is_symlink():
                     os.utime(p, (mt, mt))
 
+    def _collect_wrapper_pids(self, run_dir: Path) -> list[int]:
+        pids: list[int] = []
+        for log in sorted(run_dir.glob("server-*.log")):
+            for m in re.finditer(r"^pid=(\d+)\s*$", log.read_text(encoding="utf-8", errors="replace"), re.M):
+                pids.append(int(m.group(1)))
+        return pids
+
     def test_same_context_id_listing_unchanged_and_single_file_edit(self) -> None:
         assert _SERVER_BIN is not None
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-live-") as td:
@@ -754,27 +1233,22 @@ class LiveReceiverTests(unittest.TestCase):
             tree = base / "tree"
             self._build_special_tree(tree)
             expected_entries = [e.to_dict() for e in scan_tree_manifest(tree)]
+            _wait_next_second()
 
             with (
                 ServerProcess(_SERVER_BIN, base / "store-tar", base / "tar.log") as srv_tar,
                 ServerProcess(_SERVER_BIN, base / "store-dig", base / "dig.log") as srv_dig,
             ):
                 with WireClient(srv_tar.url) as c_tar, WireClient(srv_dig.url) as c_dig:
-                    # 1. Cold upload by both transports -> identical context_id and exact listing.
                     r_tar_cold = upload_tar(c_tar, tree, codec="none")
-                    r_dig_cold = upload_digests(
-                        c_dig, tree, stat_cache_path=base / "cache.json"
-                    )
+                    r_dig_cold = upload_digests(c_dig, tree, stat_cache_path=base / "cache.json")
                     self.assertEqual(r_tar_cold.context_id, r_dig_cold.context_id)
                     self.assertGreater(r_tar_cold.store_put_bytes, 0)
                     self.assertGreater(r_dig_cold.store_put_bytes, 0)
 
-                    list_tar = c_tar.get_listing(r_tar_cold.context_id)
-                    list_dig = c_dig.get_listing(r_dig_cold.context_id)
-                    self.assertEqual(list_tar, expected_entries)
-                    self.assertEqual(list_dig, expected_entries)
+                    self.assertEqual(c_tar.get_listing(r_tar_cold.context_id), expected_entries)
+                    self.assertEqual(c_dig.get_listing(r_dig_cold.context_id), expected_entries)
 
-                    # Also verify zstd-1/zstd-3 produce the same context_id when available.
                     z_ok, _ = zstd_available()
                     if z_ok:
                         r_z1 = upload_tar(c_tar, tree, codec="zstd-1")
@@ -784,11 +1258,8 @@ class LiveReceiverTests(unittest.TestCase):
                         self.assertEqual(r_z1.store_put_bytes, 0)
                         self.assertEqual(r_z3.store_put_bytes, 0)
 
-                    # 2. Unchanged tree -> 0 file data by digests, 0 store bytes by both.
                     r_tar_same = upload_tar(c_tar, tree, codec="none")
-                    r_dig_same = upload_digests(
-                        c_dig, tree, stat_cache_path=base / "cache.json"
-                    )
+                    r_dig_same = upload_digests(c_dig, tree, stat_cache_path=base / "cache.json")
                     self.assertEqual(r_tar_same.context_id, r_tar_cold.context_id)
                     self.assertEqual(r_dig_same.context_id, r_dig_cold.context_id)
                     self.assertEqual(r_tar_same.store_put_bytes, 0)
@@ -797,13 +1268,10 @@ class LiveReceiverTests(unittest.TestCase):
                     self.assertEqual(r_dig_same.file_bytes_sent, 0)
                     self.assertEqual(r_dig_same.files_hashed, 0)
 
-                    # 3. Edit one file -> digests sends exactly 1 file, both agree on new context_id.
                     (tree / "sub" / "hello.txt").write_bytes(b"updated hello context!\n")
                     os.utime(tree / "sub" / "hello.txt", (BASE_MTIME + 50, BASE_MTIME + 50))
                     r_tar_edit = upload_tar(c_tar, tree, codec="none")
-                    r_dig_edit = upload_digests(
-                        c_dig, tree, stat_cache_path=base / "cache.json"
-                    )
+                    r_dig_edit = upload_digests(c_dig, tree, stat_cache_path=base / "cache.json")
                     self.assertEqual(r_tar_edit.context_id, r_dig_edit.context_id)
                     self.assertNotEqual(r_tar_edit.context_id, r_tar_cold.context_id)
                     self.assertEqual(r_dig_edit.files_sent, 1)
@@ -815,8 +1283,6 @@ class LiveReceiverTests(unittest.TestCase):
         run_py = str(_HERE / "run.py")
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-fail-") as td:
             base = Path(td)
-
-            # 1. Truncated tar forwarded to real serve-contexts -> run.py exits non-zero.
             with ServerProcess(_SERVER_BIN, base / "store-trunc", base / "trunc.log") as srv:
                 with _FaultProxy(srv.url, mode="truncate_tar") as proxy:
                     proc = subprocess.run(
@@ -848,12 +1314,10 @@ class LiveReceiverTests(unittest.TestCase):
                 f"expected clear truncated-tar error in stderr, got: {proc.stderr!r}",
             )
 
-            # 2. Server stopped mid-upload -> run.py exits non-zero with clear message.
             with ServerProcess(_SERVER_BIN, base / "store-kill", base / "kill.log") as srv:
-                def _stop_server() -> None:
-                    srv.__exit__(None, None, None)
-
-                with _FaultProxy(srv.url, mode="kill_mid_tar", kill_cb=_stop_server) as proxy:
+                with _FaultProxy(
+                    srv.url, mode="kill_mid_tar", kill_cb=lambda: srv.__exit__(None, None, None)
+                ) as proxy:
                     proc = subprocess.run(
                         [
                             sys.executable,
@@ -880,12 +1344,17 @@ class LiveReceiverTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("error", proc.stderr.lower())
 
-    def test_run_py_end_to_end_tiny_tree(self) -> None:
+    def test_run_py_local_and_remote_shell_parity_and_cleanup(self) -> None:
         assert _SERVER_BIN is not None
         run_py = str(_HERE / "run.py")
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-e2e-") as td:
-            run_dir = Path(td) / "run"
-            proc = subprocess.run(
+            base = Path(td)
+            local_dir = base / "local-run"
+            remote_dir = base / "remote-run"
+            remote_scratch = base / "remote-scratch"
+            remote_scratch.mkdir()
+
+            p_local = subprocess.run(
                 [
                     sys.executable,
                     run_py,
@@ -896,24 +1365,141 @@ class LiveReceiverTests(unittest.TestCase):
                     "--repeats",
                     "1",
                     "--run-dir",
-                    str(run_dir),
+                    str(local_dir),
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}\nstdout: {proc.stdout}")
-            doc = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
-            self.assertEqual(doc["tree"], "small")
-            self.assertEqual(doc["receiver_basename"], os.path.basename(_SERVER_BIN))
-            self.assertGreater(len(doc["runs"]), 0)
-            self.assertGreater(len(doc["cells"]), 0)
-            for rec in doc["runs"]:
+            self.assertEqual(p_local.returncode, 0, msg=p_local.stderr)
+            doc_local = json.loads((local_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc_local["receiver"], "local")
+            self.assertEqual(doc_local["receiver_basename"], os.path.basename(_SERVER_BIN))
+
+            p_remote = subprocess.run(
+                [
+                    sys.executable,
+                    run_py,
+                    "--tree",
+                    "small",
+                    "--scale",
+                    "0.001",
+                    "--repeats",
+                    "1",
+                    "--remote-shell",
+                    "sh -c",
+                    "--remote-bin",
+                    _SERVER_BIN,
+                    "--remote-listen",
+                    "127.0.0.1",
+                    "--remote-dir",
+                    str(remote_scratch),
+                    "--run-dir",
+                    str(remote_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_remote.returncode, 0, msg=p_remote.stderr)
+            raw_json = (remote_dir / "results.json").read_text(encoding="utf-8")
+            self.assertNotIn("sh -c", raw_json)
+            self.assertNotIn("sh -c", p_remote.stdout)
+            self.assertIn("receiver=remote(loopback)", p_remote.stdout.splitlines()[0])
+
+            doc_remote = json.loads(raw_json)
+            self.assertEqual(doc_remote["receiver"], "remote")
+            self.assertEqual(doc_remote["receiver_listen_kind"], "loopback")
+            self.assertIsNone(doc_remote["receiver_basename"])
+
+            for doc in (doc_local, doc_remote):
+                hashed = {
+                    (r["scenario"], r["conn_mode"]): r["files_hashed"]
+                    for r in doc["runs"]
+                    if r["variant"] == "digests/cache"
+                }
+                for conn in ("fresh", "warm"):
+                    self.assertEqual(hashed[("unchanged", conn)], 0)
+                    self.assertEqual(hashed[("small_edit", conn)], 1)
+
+            local_ctx = {c["scenario"]: c["context_id"] for c in doc_local["cells"]}
+            remote_ctx = {c["scenario"]: c["context_id"] for c in doc_remote["cells"]}
+            self.assertEqual(remote_ctx, local_ctx)
+            for rec in doc_remote["runs"]:
                 self.assertEqual(rec["manifest_tree_digest"], rec["listing_tree_digest"])
                 self.assertEqual(
                     rec["manifest_file_digests_sha256"], rec["listing_file_digests_sha256"]
                 )
                 self.assertIsNotNone(rec["peak_rss_bytes"])
+
+            pids = self._collect_wrapper_pids(remote_dir)
+            self.assertGreater(len(pids), 0)
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+            self.assertEqual(list(remote_scratch.iterdir()), [])
+
+    def test_remote_shell_sigint_leaves_no_receiver_or_store(self) -> None:
+        assert _SERVER_BIN is not None
+        run_py = str(_HERE / "run.py")
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-sigint-") as td:
+            base = Path(td)
+            run_dir = base / "run"
+            scratch = base / "remote-scratch"
+            scratch.mkdir()
+
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    run_py,
+                    "--tree",
+                    "small",
+                    "--scale",
+                    "0.01",
+                    "--repeats",
+                    "2",
+                    "--remote-shell",
+                    "sh -c",
+                    "--remote-bin",
+                    _SERVER_BIN,
+                    "--remote-listen",
+                    "127.0.0.1",
+                    "--remote-dir",
+                    str(scratch),
+                    "--run-dir",
+                    str(run_dir),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 20.0
+                started = False
+                while time.monotonic() < deadline and proc.poll() is None:
+                    for log in run_dir.glob("server-*.log"):
+                        txt = log.read_text(encoding="utf-8", errors="replace")
+                        if "pid=" in txt and "listening=" in txt:
+                            started = True
+                            break
+                    if started:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(started, "remote receiver never reported pid= and listening=")
+                proc.send_signal(signal.SIGINT)
+                _out, _err = proc.communicate(timeout=20.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+            self.assertEqual(proc.returncode, 130)
+            pids = self._collect_wrapper_pids(run_dir)
+            self.assertGreater(len(pids), 0)
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+            self.assertEqual(list(scratch.iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import signal
 import statistics
@@ -26,8 +28,6 @@ if str(_HERE) not in sys.path:
 from digest_client import upload_digests
 from tar_client import codec_available, upload_tar
 from trees import (
-    ManifestEntry,
-    TreeManifest,
     generate_tree,
     manifest_fingerprint,
     mutate_all_mtimes,
@@ -35,6 +35,9 @@ from trees import (
     mutate_large_middle,
     mutate_small_file,
     restore_tree_to_base,
+    TreeManifest,
+    wait_out_the_second,
+    warm_tree_pages,
 )
 from wire import (
     PHASES,
@@ -78,16 +81,12 @@ def _format_ms(seconds: float) -> str:
     ms = seconds * 1000.0
     if ms >= 1000.0:
         return f"{ms:.0f}"
-    if ms >= 10.0:
-        return f"{ms:.1f}"
-    return f"{ms:.2f}"
+    return f"{ms:.1f}" if ms >= 10.0 else f"{ms:.2f}"
 
 
 def _format_stat(stats: Mapping[str, float], fmt: Any, show_range: bool) -> str:
     med = fmt(stats["median"])
-    if not show_range:
-        return med
-    return f"{med} ({fmt(stats['min'])}..{fmt(stats['max'])})"
+    return f"{med} ({fmt(stats['min'])}..{fmt(stats['max'])})" if show_range else med
 
 
 def _aggregate_numbers(values: list[float]) -> dict[str, float]:
@@ -96,6 +95,40 @@ def _aggregate_numbers(values: list[float]) -> dict[str, float]:
         "min": float(min(values)),
         "max": float(max(values)),
     }
+
+
+def rotate_cell_order(pairs: list[tuple[str, str]], repeat: int) -> list[tuple[str, str]]:
+    if not pairs:
+        return []
+    shift = repeat % len(pairs)
+    return pairs[shift:] + pairs[:shift]
+
+
+def _parse_remote_listen(raw: str) -> tuple[str, str]:
+    s = raw.strip()
+    if not s:
+        raise ValueError("--remote-listen must not be empty")
+    if s.startswith("["):
+        if s.endswith("]:0"):
+            host = s[1:-3]
+        elif s.endswith("]"):
+            host = s[1:-1]
+        else:
+            raise ValueError(f"invalid --remote-listen {raw!r} (port must be omitted or 0)")
+    elif s.count(":") == 1:
+        host, port = s.split(":", 1)
+        if port != "0":
+            raise ValueError(f"invalid --remote-listen {raw!r} (port must be omitted or 0)")
+    else:
+        host = s
+    if not host:
+        raise ValueError(f"invalid --remote-listen {raw!r}")
+    try:
+        is_loop = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_loop = host.lower() == "localhost"
+    bind = f"[{host}]:0" if ":" in host else f"{host}:0"
+    return bind, ("loopback" if is_loop else "non-loopback")
 
 
 def _drain_stream(stream: Any, log_fh: Any) -> None:
@@ -112,89 +145,204 @@ def _drain_stream(stream: Any, log_fh: Any) -> None:
             pass
 
 
-class ServerProcess:
-    """Tracked receiver subprocess with fresh store dir and guaranteed cleanup."""
+def _stop_process(
+    proc: subprocess.Popen[Any],
+    *,
+    close_stdin: bool = False,
+    graceful_timeout: float = 0.0,
+) -> None:
+    if close_stdin and proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if proc.poll() is None and graceful_timeout > 0:
+        try:
+            proc.wait(timeout=graceful_timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+    else:
+        proc.wait()
 
-    def __init__(self, server_bin: str | Path, store_dir: Path, log_path: Path) -> None:
+
+class ServerProcess:
+    """Tracked local or remote-shell receiver subprocess with fresh store and guaranteed cleanup."""
+
+    def __init__(
+        self,
+        server_bin: str | Path,
+        store_dir: Path | None,
+        log_path: Path,
+        *,
+        remote_shell: list[str] | None = None,
+        remote_listen: str | None = None,
+        remote_dir: str | None = None,
+    ) -> None:
         self._server_bin = str(server_bin)
         self._store_dir = store_dir
         self._log_path = log_path
+        self._remote_shell = list(remote_shell) if remote_shell is not None else None
+        self._remote_listen = remote_listen
+        self._remote_dir = remote_dir
+        self._remote_store_dir: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_fh: Any = None
         self._drain_thread: threading.Thread | None = None
         self.url: str = ""
+        self.pid: int | None = None
 
-    def __enter__(self) -> ServerProcess:
-        self._store_dir.mkdir(parents=True, exist_ok=True)
-        self._log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._log_fh = open(self._log_path, "wb")
-        self._proc = subprocess.Popen(
-            [
-                self._server_bin,
-                "--store",
-                str(self._store_dir),
-                "--listen",
-                "127.0.0.1:0",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=self._log_fh,
+    def _run_remote(self, script: str, *, timeout: float = 30.0) -> str:
+        assert self._remote_shell is not None
+        proc = subprocess.Popen(
+            [*self._remote_shell, script],
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         try:
-            assert self._proc.stdout is not None
-            first_line = self._proc.stdout.readline()
-            if not first_line:
-                rc = self._proc.wait(timeout=5)
-                raise RuntimeError(
-                    f"receiver exited before printing listening= (exit {rc}); "
-                    f"see {self._log_path.name}"
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:
+            _stop_process(proc)
+            raise
+        if proc.returncode != 0:
+            msg = err.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"remote shell command failed (exit {proc.returncode}): {msg}")
+        return out.decode("utf-8", errors="replace")
+
+    def __enter__(self) -> ServerProcess:
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self._remote_shell is not None:
+                assert self._remote_dir is not None and self._remote_listen is not None
+                base_dir = self._remote_dir.rstrip("/") or "/"
+                prefix = f"{base_dir}/" if base_dir != "/" else "/"
+                template = f"{prefix}rvisor-ctx-store.XXXXXX"
+                mk_cmd = f"mkdir -p -- {shlex.quote(base_dir)} && mktemp -d {shlex.quote(template)}"
+                created = self._run_remote(mk_cmd).strip()
+                stem = f"{prefix}rvisor-ctx-store."
+                if not created.startswith(stem) or not created[len(stem) :].isalnum():
+                    raise RuntimeError(f"unexpected remote store path from mktemp: {created!r}")
+                self._remote_store_dir = created
+                wrapper = (
+                    "set -u\n"
+                    f"{shlex.quote(self._server_bin)} --store {shlex.quote(created)} "
+                    f"--listen {shlex.quote(self._remote_listen)} </dev/null &\n"
+                    "pid=$!\n"
+                    "printf 'pid=%s\\n' \"$pid\"\n"
+                    "exec >/dev/null\n"
+                    "cleanup() { kill -TERM \"$pid\" 2>/dev/null || true; "
+                    "wait \"$pid\" 2>/dev/null || true; }\n"
+                    "trap 'cleanup; exit 0' INT TERM HUP\n"
+                    "while IFS= read -r _line; do :; done\n"
+                    "cleanup\n"
                 )
-            self._log_fh.write(first_line)
-            self._log_fh.flush()
-            text = first_line.decode("utf-8", errors="replace").strip()
-            if not text.startswith("listening="):
-                raise RuntimeError(f"unexpected first stdout line from receiver: {text!r}")
-            addr = text.split("=", 1)[1].strip()
-            self.url = f"http://{addr}"
+                cmd = [*self._remote_shell, wrapper]
+                stdin_opt: Any = subprocess.PIPE
+            else:
+                assert self._store_dir is not None
+                self._store_dir.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    self._server_bin,
+                    "--store",
+                    str(self._store_dir),
+                    "--listen",
+                    "127.0.0.1:0",
+                ]
+                stdin_opt = subprocess.DEVNULL
+
+            self._log_fh = open(self._log_path, "wb")
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=self._log_fh,
+                stdin=stdin_opt,
+            )
+            if self._remote_shell is None:
+                self.pid = self._proc.pid
+
+            assert self._proc.stdout is not None
+            while not self.url or (self._remote_shell is not None and self.pid is None):
+                line = self._proc.stdout.readline()
+                if not line:
+                    _stop_process(
+                        self._proc,
+                        close_stdin=self._remote_shell is not None,
+                        graceful_timeout=5.0 if self._remote_shell is not None else 0.0,
+                    )
+                    rc = self._proc.returncode
+                    raise RuntimeError(
+                        f"receiver exited before printing listening= (exit {rc}); "
+                        f"see {self._log_path.name}"
+                    )
+                self._log_fh.write(line)
+                self._log_fh.flush()
+                text = line.decode("utf-8", errors="replace").strip()
+                if text.startswith("listening="):
+                    addr = text.split("=", 1)[1].strip()
+                    if not addr:
+                        raise RuntimeError("empty listening= address from receiver")
+                    self.url = f"http://{addr}"
+                elif self._remote_shell is not None and text.startswith("pid="):
+                    self.pid = int(text.split("=", 1)[1].strip())
+                else:
+                    raise RuntimeError(f"unexpected stdout line from receiver: {text!r}")
+
             self._drain_thread = threading.Thread(
-                target=_drain_stream,
-                args=(self._proc.stdout, self._log_fh),
-                daemon=True,
+                target=_drain_stream, args=(self._proc.stdout, self._log_fh), daemon=True
             )
             self._drain_thread.start()
-        except Exception:
-            self.__exit__(None, None, None)
+        except BaseException:
+            self.__exit__(*sys.exc_info())
             raise
         return self
 
-    def __exit__(self, *_exc: object) -> None:
+    def __exit__(self, *exc: object) -> None:
         proc = self._proc
         self._proc = None
-        if proc is not None:
-            if proc.poll() is None:
+        remote_store = self._remote_store_dir
+        self._remote_store_dir = None
+        try:
+            if proc is not None:
+                _stop_process(
+                    proc,
+                    close_stdin=self._remote_shell is not None,
+                    graceful_timeout=10.0 if self._remote_shell is not None else 0.0,
+                )
+            if self._drain_thread is not None:
+                self._drain_thread.join(timeout=2.0)
+                self._drain_thread = None
+            elif proc is not None and proc.stdout is not None:
                 try:
-                    proc.terminate()
+                    proc.stdout.close()
                 except OSError:
                     pass
+            if self._log_fh is not None:
                 try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    proc.wait()
-            else:
-                proc.wait()
-        if self._drain_thread is not None:
-            self._drain_thread.join(timeout=2.0)
-            self._drain_thread = None
-        if self._log_fh is not None:
-            try:
-                self._log_fh.close()
-            except Exception:
-                pass
-            self._log_fh = None
+                    self._log_fh.close()
+                except Exception:
+                    pass
+                self._log_fh = None
+        finally:
+            if remote_store is not None and self._remote_shell is not None:
+                try:
+                    self._run_remote(f"rm -rf -- {shlex.quote(remote_store)}")
+                except Exception:
+                    if not exc or exc[0] is None:
+                        raise
 
 
 @contextmanager
@@ -209,7 +357,6 @@ def _verify_listing(
     context_id: str,
     label: str,
 ) -> tuple[str, str, str, str]:
-    """Compare server listing against manifest; fail loudly on any mismatch."""
     expected = [e.to_dict() for e in manifest.entries]
     if len(listing_entries) != len(expected):
         raise RuntimeError(
@@ -230,7 +377,6 @@ def _verify_listing(
 
 
 def _run_upload_worker(args: argparse.Namespace) -> int:
-    """Child-process entry point executing a single upload with clean interpreter state."""
     url = args.server_url
     tree_dir = Path(args.tree_dir)
     variant = args.variant
@@ -238,21 +384,17 @@ def _run_upload_worker(args: argparse.Namespace) -> int:
     stat_cache = Path(args.stat_cache) if args.stat_cache else None
 
     with WireClient(url, timeout=600.0) as client:
-        if conn_mode == "warm":
-            cpu_before = client.warm_connection()
-        else:
-            cpu_before = probe_server_cpu_us(url, timeout=60.0)
-
-        if variant == "tar/none":
-            res = upload_tar(client, tree_dir, codec="none", cpu_us_before=cpu_before)
-        elif variant == "tar/zstd-1":
-            res = upload_tar(client, tree_dir, codec="zstd-1", cpu_us_before=cpu_before)
-        elif variant == "tar/zstd-3":
-            res = upload_tar(client, tree_dir, codec="zstd-3", cpu_us_before=cpu_before)
-        elif variant == "digests/nocache":
-            res = upload_digests(
-                client, tree_dir, stat_cache_path=None, cpu_us_before=cpu_before
+        cpu_before = (
+            client.warm_connection()
+            if conn_mode == "warm"
+            else probe_server_cpu_us(url, timeout=60.0)
+        )
+        if variant.startswith("tar/"):
+            res = upload_tar(
+                client, tree_dir, codec=variant.split("/", 1)[1], cpu_us_before=cpu_before
             )
+        elif variant == "digests/nocache":
+            res = upload_digests(client, tree_dir, stat_cache_path=None, cpu_us_before=cpu_before)
         elif variant == "digests/cache":
             if stat_cache is None:
                 raise RuntimeError("digests/cache requires --stat-cache")
@@ -294,21 +436,12 @@ def _invoke_worker(
         cmd.extend(["--stat-cache", str(stat_cache)])
 
     proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL
     )
     try:
         stdout_b, stderr_b = proc.communicate()
     except BaseException:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        _stop_process(proc)
         raise
 
     if proc.returncode != 0:
@@ -360,8 +493,7 @@ def _resolve_variants(requested: list[str] | None) -> tuple[list[str], dict[str,
         if v not in ALL_VARIANTS:
             raise ValueError(f"unknown variant {v!r}; expected one of {', '.join(ALL_VARIANTS)}")
         if v.startswith("tar/"):
-            codec = v.split("/", 1)[1]
-            ok, reason = codec_available(codec)
+            ok, reason = codec_available(v.split("/", 1)[1])
             if not ok:
                 unavailable[v] = reason or "unavailable"
                 continue
@@ -377,8 +509,7 @@ def _build_cells(
 ) -> list[dict[str, Any]]:
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for rec in runs:
-        key = (rec["scenario"], rec["variant"], rec["conn_mode"])
-        grouped.setdefault(key, []).append(rec)
+        grouped.setdefault((rec["scenario"], rec["variant"], rec["conn_mode"]), []).append(rec)
 
     scalar_fields = (
         "total_wall_s",
@@ -404,14 +535,13 @@ def _build_cells(
                 recs = grouped.get((scenario, variant, conn_mode))
                 if not recs:
                     continue
-                metrics: dict[str, dict[str, float]] = {}
-                for field in scalar_fields:
-                    vals = [float(r[field]) for r in recs if r.get(field) is not None]
-                    if vals:
-                        metrics[field] = _aggregate_numbers(vals)
-                phase_metrics: dict[str, dict[str, dict[str, float]]] = {}
-                for phase in PHASES:
-                    phase_metrics[phase] = {
+                metrics = {
+                    field: _aggregate_numbers(vals)
+                    for field in scalar_fields
+                    if (vals := [float(r[field]) for r in recs if r.get(field) is not None])
+                }
+                phase_metrics = {
+                    phase: {
                         "wall_s": _aggregate_numbers(
                             [float(r["phases"][phase]["wall_s"]) for r in recs]
                         ),
@@ -419,6 +549,8 @@ def _build_cells(
                             [float(r["phases"][phase]["cpu_s"]) for r in recs]
                         ),
                     }
+                    for phase in PHASES
+                }
                 cells.append(
                     {
                         "scenario": scenario,
@@ -434,7 +566,6 @@ def _build_cells(
 
 
 def format_table(doc: Mapping[str, Any]) -> str:
-    """Format aggregated cells into a single fixed-width summary table."""
     repeats = int(doc["repeats"])
     show_range = repeats > 1
     headers = [
@@ -453,19 +584,15 @@ def format_table(doc: Mapping[str, Any]) -> str:
     ]
     rows: list[list[str]] = []
     for cell in doc["cells"]:
-        m = cell["metrics"]
-        p = cell["phases"]
-        phase_str = "/".join(
-            _format_ms(p[name]["wall_s"]["median"]) for name in PHASES
-        )
+        m, p = cell["metrics"], cell["phases"]
+        phase_str = "/".join(_format_ms(p[name]["wall_s"]["median"]) for name in PHASES)
         rss_str = (
             f"{m['peak_rss_bytes']['median'] / (1024 * 1024):.1f}"
             if "peak_rss_bytes" in m
             else "-"
         )
         sent_skip = (
-            f"{int(round(m['files_sent']['median']))}/"
-            f"{int(round(m['files_skipped']['median']))}"
+            f"{int(round(m['files_sent']['median']))}/{int(round(m['files_skipped']['median']))}"
         )
         rows.append(
             [
@@ -494,26 +621,27 @@ def format_table(doc: Mapping[str, Any]) -> str:
             widths[i] = max(widths[i], len(col))
 
     def _fmt_row(cols: list[str]) -> str:
-        parts = []
-        for i, col in enumerate(cols):
-            if i < 3:
-                parts.append(col.ljust(widths[i]))
-            else:
-                parts.append(col.rjust(widths[i]))
-        return "  ".join(parts)
+        return "  ".join(
+            col.ljust(widths[i]) if i < 3 else col.rjust(widths[i]) for i, col in enumerate(cols)
+        )
 
-    lines: list[str] = [
+    receiver = doc.get("receiver")
+    if receiver == "remote":
+        recv_label = f"remote({doc.get('receiver_listen_kind') or 'unknown'})"
+    elif receiver == "local":
+        recv_label = doc.get("receiver_basename") or "local"
+    else:
+        recv_label = doc.get("receiver_basename") or "external"
+
+    lines = [
         f"tree={doc['tree']} scale={doc['scale']} seed={doc['seed']} repeats={repeats} "
-        f"python={doc['python_version']} receiver={doc['receiver_basename'] or 'external'}",
+        f"python={doc['python_version']} receiver={recv_label}",
     ]
-    unavail = doc.get("unavailable_variants") or {}
-    if unavail:
-        for name, reason in unavail.items():
-            lines.append(f"unavailable: {name} ({reason})")
+    for name, reason in (doc.get("unavailable_variants") or {}).items():
+        lines.append(f"unavailable: {name} ({reason})")
     lines.append(_fmt_row(headers))
     lines.append("  ".join("-" * w for w in widths))
-    for row in rows:
-        lines.append(_fmt_row(row))
+    lines.extend(_fmt_row(row) for row in rows)
     return "\n".join(lines)
 
 
@@ -534,25 +662,19 @@ def run_benchmark(args: argparse.Namespace) -> int:
         print("run.py: --scale must be > 0", file=sys.stderr)
         return 2
 
-    if args.server and args.server_bin:
-        print("run.py: pass either --server or --server-bin, not both", file=sys.stderr)
+    explicit_modes = sum(bool(x) for x in (args.server, args.server_bin, args.remote_shell))
+    if explicit_modes > 1:
+        print("run.py: pass only one of --server, --server-bin, or --remote-shell", file=sys.stderr)
         return 2
-
-    server_url: str | None = args.server
-    server_bin: str | None = args.server_bin or (
-        None if server_url else os.environ.get("RVISOR_CONTEXT_SERVER_BIN")
-    )
-    if not server_url and not server_bin:
+    if not args.remote_shell and any((args.remote_bin, args.remote_listen, args.remote_dir)):
         print(
-            "run.py: set --server-bin / RVISOR_CONTEXT_SERVER_BIN or pass --server URL",
+            "run.py: --remote-bin, --remote-listen, and --remote-dir require --remote-shell",
             file=sys.stderr,
         )
         return 2
 
     requested_variants = (
-        [v.strip() for v in args.variants.split(",") if v.strip()]
-        if args.variants
-        else None
+        [v.strip() for v in args.variants.split(",") if v.strip()] if args.variants else None
     )
     try:
         variants, unavailable = _resolve_variants(requested_variants)
@@ -564,31 +686,74 @@ def run_benchmark(args: argparse.Namespace) -> int:
         return 2
 
     conn_modes = (
-        [c.strip() for c in args.conn.split(",") if c.strip()]
-        if args.conn
-        else list(ALL_CONN_MODES)
+        [c.strip() for c in args.conn.split(",") if c.strip()] if args.conn else list(ALL_CONN_MODES)
     )
     for c in conn_modes:
         if c not in ALL_CONN_MODES:
             print(f"run.py: unknown connection mode {c!r} (expected fresh or warm)", file=sys.stderr)
             return 2
 
-    if server_url:
-        if args.repeats > 1 and not args.store_is_fresh:
+    server_url: str | None = None
+    server_bin: str | None = None
+    remote_shell_argv: list[str] | None = None
+    remote_bin: str | None = None
+    remote_listen_bind: str | None = None
+    listen_kind: str | None = None
+    receiver_basename: str | None = None
+
+    if args.remote_shell:
+        try:
+            remote_shell_argv = shlex.split(args.remote_shell)
+        except ValueError as exc:
+            print(f"run.py: invalid --remote-shell: {exc}", file=sys.stderr)
+            return 2
+        if not remote_shell_argv:
+            print("run.py: --remote-shell must not be empty", file=sys.stderr)
+            return 2
+        remote_bin = args.remote_bin or os.environ.get("RVISOR_CONTEXT_SERVER_BIN")
+        if not remote_bin:
             print(
-                "run.py: --server cannot empty the remote store between repeats; "
-                "use --repeats 1 or pass --store-is-fresh to acknowledge",
+                "run.py: --remote-shell requires --remote-bin or RVISOR_CONTEXT_SERVER_BIN",
                 file=sys.stderr,
             )
             return 2
-        if len(variants) * len(conn_modes) > 1:
+        if not args.remote_listen:
+            print("run.py: --remote-shell requires --remote-listen", file=sys.stderr)
+            return 2
+        try:
+            remote_listen_bind, listen_kind = _parse_remote_listen(args.remote_listen)
+        except ValueError as exc:
+            print(f"run.py: {exc}", file=sys.stderr)
+            return 2
+        if not args.remote_dir:
+            print("run.py: --remote-shell requires --remote-dir", file=sys.stderr)
+            return 2
+        receiver_mode = "remote"
+    elif args.server:
+        server_url = args.server
+        receiver_mode = "external"
+        total_cells = args.repeats * len(variants) * len(conn_modes)
+        if total_cells > 1 and not args.store_is_fresh:
             print(
-                "run.py: note: external --server store is shared across variants/connection modes",
+                "run.py: --server shares one store across cells "
+                f"(repeats*variants*conn={total_cells} > 1); "
+                "use a single cell, --remote-shell, or pass --store-is-fresh",
                 file=sys.stderr,
             )
+            return 2
+    else:
+        server_bin = args.server_bin or os.environ.get("RVISOR_CONTEXT_SERVER_BIN")
+        if not server_bin:
+            print(
+                "run.py: set --server-bin / RVISOR_CONTEXT_SERVER_BIN, --remote-shell, or --server URL",
+                file=sys.stderr,
+            )
+            return 2
+        receiver_mode = "local"
+        receiver_basename = os.path.basename(server_bin)
+        listen_kind = "loopback"
 
     scenarios = SMALL_SCENARIOS if args.tree == "small" else MIXED_SCENARIOS
-    receiver_basename = os.path.basename(server_bin) if server_bin else None
     python_version = platform.python_version()
 
     owns_run_dir = args.run_dir is None
@@ -600,106 +765,114 @@ def run_benchmark(args: argparse.Namespace) -> int:
 
     out_path = Path(args.out) if args.out else (run_dir / "results.json")
     scratch_dir = Path(tempfile.mkdtemp(prefix=f"rvisor-ctx-scratch-{os.getpid()}-"))
-    cleanup_run_dir = owns_run_dir and args.out is not None
 
     all_runs: list[dict[str, Any]] = []
-    expected_context_ids: dict[tuple[int, str], str] = {}
+    expected_context_ids: dict[str, str] = {}
+    base_pairs = [(v, c) for v in variants for c in conn_modes]
+    repeat_orders: list[list[list[str]]] = []
     t_start = time.perf_counter()
+    succeeded = False
 
     try:
         tree_dir = scratch_dir / "tree"
-        base_manifest = generate_tree(
-            args.tree, tree_dir, seed=args.seed, scale=args.scale
-        )
+        base_manifest = generate_tree(args.tree, tree_dir, seed=args.seed, scale=args.scale)
+        warm_tree_pages(tree_dir)
 
         for repeat in range(args.repeats):
-            for variant in variants:
-                for conn_mode in conn_modes:
-                    tag = f"r{repeat}-{variant.replace('/', '_')}-{conn_mode}"
-                    store_dir = scratch_dir / f"store-{tag}"
-                    cache_path = (
-                        scratch_dir / f"statcache-{tag}.json"
-                        if variant == "digests/cache"
-                        else None
+            order = rotate_cell_order(base_pairs, repeat)
+            repeat_orders.append([[v, c] for v, c in order])
+            for variant, conn_mode in order:
+                tag = f"r{repeat}-{variant.replace('/', '_')}-{conn_mode}"
+                store_dir = scratch_dir / f"store-{tag}"
+                cache_path = (
+                    scratch_dir / f"statcache-{tag}.json" if variant == "digests/cache" else None
+                )
+                log_path = run_dir / f"server-{tag}.log"
+
+                if server_url is not None:
+                    server_ctx: Any = _external_server(server_url)
+                elif remote_shell_argv is not None:
+                    server_ctx = ServerProcess(
+                        remote_bin,  # type: ignore[arg-type]
+                        None,
+                        log_path,
+                        remote_shell=remote_shell_argv,
+                        remote_listen=remote_listen_bind,
+                        remote_dir=args.remote_dir,
                     )
-                    log_path = run_dir / f"server-{tag}.log"
+                else:
+                    server_ctx = ServerProcess(server_bin, store_dir, log_path)  # type: ignore[arg-type]
 
-                    server_ctx: Any = (
-                        _external_server(server_url)
-                        if server_url is not None
-                        else ServerProcess(server_bin, store_dir, log_path)  # type: ignore[arg-type]
-                    )
+                mutated_paths: set[str] = set()
+                mtimes_shifted = False
+                current_manifest = base_manifest
+                cell_ok = False
 
-                    mutated_paths: set[str] = set()
-                    mtimes_shifted = False
-                    current_manifest = base_manifest
+                try:
+                    with server_ctx as srv:
+                        active_url = srv if isinstance(srv, str) else srv.url
+                        with WireClient(active_url, timeout=120.0) as verifier:
+                            for scenario in scenarios:
+                                current_manifest, shifted = _apply_scenario(
+                                    scenario, tree_dir, current_manifest, args.seed, mutated_paths
+                                )
+                                mtimes_shifted = mtimes_shifted or shifted
+                                if scenario not in ("cold", "unchanged"):
+                                    warm_tree_pages(tree_dir)
+                                wait_out_the_second()
 
-                    try:
-                        with server_ctx as srv:
-                            active_url = srv if isinstance(srv, str) else srv.url
-                            with WireClient(active_url, timeout=120.0) as verifier:
-                                for scenario in scenarios:
-                                    current_manifest, shifted = _apply_scenario(
-                                        scenario,
-                                        tree_dir,
-                                        current_manifest,
-                                        args.seed,
-                                        mutated_paths,
+                                result = _invoke_worker(
+                                    server_url=active_url,
+                                    tree_dir=tree_dir,
+                                    variant=variant,
+                                    conn_mode=conn_mode,
+                                    stat_cache=cache_path,
+                                )
+
+                                listing = verifier.get_listing(result.context_id)
+                                m_tree, l_tree, m_files, l_files = _verify_listing(
+                                    listing,
+                                    current_manifest,
+                                    context_id=result.context_id,
+                                    label=f"{tag}/{scenario}",
+                                )
+
+                                prev_ctx = expected_context_ids.get(scenario)
+                                if prev_ctx is None:
+                                    expected_context_ids[scenario] = result.context_id
+                                elif prev_ctx != result.context_id:
+                                    raise RuntimeError(
+                                        f"context id mismatch for scenario={scenario}: "
+                                        f"{tag} produced {result.context_id}, expected {prev_ctx}"
                                     )
-                                    mtimes_shifted = mtimes_shifted or shifted
 
-                                    result = _invoke_worker(
-                                        server_url=active_url,
-                                        tree_dir=tree_dir,
-                                        variant=variant,
-                                        conn_mode=conn_mode,
-                                        stat_cache=cache_path,
-                                    )
-
-                                    listing = verifier.get_listing(result.context_id)
-                                    m_tree, l_tree, m_files, l_files = _verify_listing(
-                                        listing,
-                                        current_manifest,
-                                        context_id=result.context_id,
-                                        label=f"{tag}/{scenario}",
-                                    )
-
-                                    ctx_key = (repeat, scenario)
-                                    prev_ctx = expected_context_ids.get(ctx_key)
-                                    if prev_ctx is None:
-                                        expected_context_ids[ctx_key] = result.context_id
-                                    elif prev_ctx != result.context_id:
-                                        raise RuntimeError(
-                                            f"context id mismatch for repeat={repeat} scenario={scenario}: "
-                                            f"{variant} ({conn_mode}) produced {result.context_id}, "
-                                            f"expected {prev_ctx}"
-                                        )
-
-                                    rec = result.to_dict()
-                                    rec.update(
-                                        {
-                                            "repeat": repeat,
-                                            "scenario": scenario,
-                                            "variant": variant,
-                                            "conn_mode": conn_mode,
-                                            "manifest_tree_digest": m_tree,
-                                            "listing_tree_digest": l_tree,
-                                            "manifest_file_digests_sha256": m_files,
-                                            "listing_file_digests_sha256": l_files,
-                                            "python_version": python_version,
-                                            "receiver_basename": receiver_basename,
-                                        }
-                                    )
-                                    all_runs.append(rec)
-                    finally:
-                        if store_dir.exists():
-                            shutil.rmtree(store_dir, ignore_errors=True)
-                        if cache_path is not None and cache_path.exists():
-                            cache_path.unlink(missing_ok=True)
-                        if mutated_paths or mtimes_shifted:
-                            restore_tree_to_base(
-                                tree_dir, base_manifest, mutated_paths, mtimes_shifted
-                            )
+                                rec = result.to_dict()
+                                rec.update(
+                                    {
+                                        "repeat": repeat,
+                                        "scenario": scenario,
+                                        "variant": variant,
+                                        "conn_mode": conn_mode,
+                                        "manifest_tree_digest": m_tree,
+                                        "listing_tree_digest": l_tree,
+                                        "manifest_file_digests_sha256": m_files,
+                                        "listing_file_digests_sha256": l_files,
+                                        "python_version": python_version,
+                                        "receiver": receiver_mode,
+                                        "receiver_listen_kind": listen_kind,
+                                        "receiver_basename": receiver_basename,
+                                    }
+                                )
+                                all_runs.append(rec)
+                    cell_ok = True
+                finally:
+                    if store_dir.exists():
+                        shutil.rmtree(store_dir, ignore_errors=True)
+                    if cache_path is not None and cache_path.exists():
+                        cache_path.unlink(missing_ok=True)
+                    if cell_ok and (mutated_paths or mtimes_shifted):
+                        restore_tree_to_base(tree_dir, base_manifest, mutated_paths, mtimes_shifted)
+                        warm_tree_pages(tree_dir)
 
         wall_total_s = time.perf_counter() - t_start
         cells = _build_cells(all_runs, scenarios, variants, conn_modes)
@@ -713,6 +886,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "seed": args.seed,
             "repeats": args.repeats,
             "python_version": python_version,
+            "receiver": receiver_mode,
+            "receiver_listen_kind": listen_kind,
             "receiver_basename": receiver_basename,
             "external_server": server_url is not None,
             "store_is_fresh_acknowledged": bool(args.store_is_fresh),
@@ -720,6 +895,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "variants": variants,
             "unavailable_variants": unavailable,
             "conn_modes": conn_modes,
+            "repeat_orders": repeat_orders,
             "benchmark_wall_s": wall_total_s,
             "max_client_peak_rss_bytes": max_client_rss,
             "cells": cells,
@@ -729,15 +905,11 @@ def run_benchmark(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
         print(format_table(doc))
-        rss_mib = (
-            f"{max_client_rss / (1024 * 1024):.1f} MiB"
-            if max_client_rss is not None
-            else "n/a"
-        )
+        rss_mib = f"{max_client_rss / (1024 * 1024):.1f} MiB" if max_client_rss is not None else "n/a"
         print(
-            f"total_wall={wall_total_s:.2f}s  max_client_peak_rss={rss_mib}  "
-            f"json={out_path.name}"
+            f"total_wall={wall_total_s:.2f}s  max_client_peak_rss={rss_mib}  json={out_path.name}"
         )
+        succeeded = True
         return 0
     except KeyboardInterrupt as exc:
         print(f"run.py: interrupted ({exc})", file=sys.stderr)
@@ -747,7 +919,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         return 1
     finally:
         shutil.rmtree(scratch_dir, ignore_errors=True)
-        if cleanup_run_dir:
+        if owns_run_dir and (args.out is not None or not succeeded):
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -766,12 +938,19 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--scale", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--repeats", type=int, default=1)
-    ap.add_argument("--server-bin", help="Path to serve-contexts receiver binary")
+    ap.add_argument("--server-bin", help="Path to local serve-contexts receiver binary")
     ap.add_argument("--server", help="Base URL of an already-running receiver")
+    ap.add_argument("--remote-shell", help="Remote shell command prefix (split with shlex)")
+    ap.add_argument(
+        "--remote-bin",
+        help="Path to serve-contexts on the remote host (defaults to RVISOR_CONTEXT_SERVER_BIN)",
+    )
+    ap.add_argument("--remote-listen", help="Listen address on the remote host (bound on port 0)")
+    ap.add_argument("--remote-dir", help="Scratch directory on the remote host for per-cell stores")
     ap.add_argument(
         "--store-is-fresh",
         action="store_true",
-        help="Acknowledge that --server cannot be emptied between repeats",
+        help="Acknowledge that --server shares one store across cells",
     )
     ap.add_argument("--variants", help="Comma-separated subset of transport variants")
     ap.add_argument("--conn", help="Comma-separated subset of connection modes (fresh,warm)")

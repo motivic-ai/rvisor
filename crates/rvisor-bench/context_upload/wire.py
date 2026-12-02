@@ -15,14 +15,12 @@ import time
 from typing import Any, Callable, Iterable, Iterator, Mapping
 import urllib.parse
 
-# Limits matching crates/rvisor-image/src/context_upload.rs and examples/serve-contexts/server.rs.
 MAX_MISSING_DIGESTS = 200_000
 MAX_CONTEXT_ENTRIES = 200_000
 MAX_PUT_FILE_BYTES = 256 * 1024 * 1024
 MAX_PUT_FILES_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_PUT_FILES_COUNT = 200_000
 MAX_JSON_BODY_BYTES = 64 * 1024 * 1024
-MAX_TAR_BODY_BYTES = 2 * 1024 * 1024 * 1024
 
 PHASES: tuple[str, ...] = ("walk", "read", "hash", "compress", "send", "wait")
 PHASE_SUM_TOLERANCE_S = 1e-4
@@ -37,8 +35,6 @@ _IDLE_CLOSE_ERRORS = (
 
 
 class WireError(RuntimeError):
-    """HTTP or transport failure talking to the context receiver."""
-
     def __init__(
         self,
         message: str,
@@ -65,23 +61,16 @@ class PhaseTiming:
 
 
 class PhaseTimer:
-    """Exclusive stopwatch splitting total wall and process CPU time across PHASES.
-
-    Every interval between start() and finish() belongs to exactly one active phase,
-    so the phase sums telescope to the total wall and CPU times within float rounding.
-    """
+    """Exclusive stopwatch splitting total wall and process CPU time across PHASES."""
 
     def __init__(self, initial_phase: str = "walk") -> None:
         if initial_phase not in PHASES:
             raise ValueError(f"unknown phase: {initial_phase!r}")
         self._wall: dict[str, float] = {p: 0.0 for p in PHASES}
         self._cpu: dict[str, float] = {p: 0.0 for p in PHASES}
-        now_w = time.perf_counter()
-        now_c = time.process_time()
-        self._start_w = now_w
-        self._start_c = now_c
-        self._last_w = now_w
-        self._last_c = now_c
+        now_w, now_c = time.perf_counter(), time.process_time()
+        self._start_w = self._last_w = now_w
+        self._start_c = self._last_c = now_c
         self._current = initial_phase
         self._finished = False
 
@@ -93,12 +82,10 @@ class PhaseTimer:
         prev = self._current
         if phase == prev:
             return prev
-        now_w = time.perf_counter()
-        now_c = time.process_time()
+        now_w, now_c = time.perf_counter(), time.process_time()
         self._wall[prev] += now_w - self._last_w
         self._cpu[prev] += now_c - self._last_c
-        self._last_w = now_w
-        self._last_c = now_c
+        self._last_w, self._last_c = now_w, now_c
         self._current = phase
         return prev
 
@@ -114,17 +101,12 @@ class PhaseTimer:
     def finish(self) -> tuple[float, float, dict[str, PhaseTiming]]:
         if self._finished:
             raise RuntimeError("PhaseTimer already finished")
-        now_w = time.perf_counter()
-        now_c = time.process_time()
+        now_w, now_c = time.perf_counter(), time.process_time()
         self._wall[self._current] += now_w - self._last_w
         self._cpu[self._current] += now_c - self._last_c
-        self._last_w = now_w
-        self._last_c = now_c
+        self._last_w, self._last_c = now_w, now_c
         self._finished = True
-        phases = {
-            p: PhaseTiming(wall_s=self._wall[p], cpu_s=self._cpu[p])
-            for p in PHASES
-        }
+        phases = {p: PhaseTiming(self._wall[p], self._cpu[p]) for p in PHASES}
         return now_w - self._start_w, now_c - self._start_c, phases
 
 
@@ -190,22 +172,32 @@ class UploadResult:
             files_hashed=int(data["files_hashed"]),
             total_wall_s=float(data["total_wall_s"]),
             total_cpu_s=float(data["total_cpu_s"]),
-            phases={
-                k: PhaseTiming.from_dict(v)
-                for k, v in data["phases"].items()
-            },
+            phases={k: PhaseTiming.from_dict(v) for k, v in data["phases"].items()},
             peak_rss_bytes=(
-                int(data["peak_rss_bytes"])
-                if data.get("peak_rss_bytes") is not None
-                else None
+                int(data["peak_rss_bytes"]) if data.get("peak_rss_bytes") is not None else None
             ),
         )
 
 
 def current_peak_rss_bytes() -> int:
-    """Return peak resident set size of this process in bytes."""
     maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(maxrss) if sys.platform == "darwin" else int(maxrss) * 1024
+
+
+def coalesce_chunks(chunks: Iterator[bytes], chunk_size: int) -> Iterator[bytes]:
+    pending = bytearray()
+    for data in chunks:
+        if not data:
+            continue
+        if not pending and len(data) >= chunk_size:
+            yield data
+            continue
+        pending.extend(data)
+        if len(pending) >= chunk_size:
+            yield bytes(pending)
+            pending.clear()
+    if pending:
+        yield bytes(pending)
 
 
 @dataclass(frozen=True)
@@ -229,6 +221,16 @@ class WireResponse:
             ) from exc
 
 
+def require_upload_headers(resp: WireResponse, route: str) -> tuple[int, int]:
+    if resp.cpu_us is None:
+        raise WireError(f"{route} response missing x-rvisor-cpu-us header", status=resp.status)
+    if resp.store_put_bytes is None:
+        raise WireError(
+            f"{route} response missing x-rvisor-store-put-bytes header", status=resp.status
+        )
+    return resp.cpu_us, resp.store_put_bytes
+
+
 class _ByteCounter:
     __slots__ = ("bytes_sent", "bytes_received")
 
@@ -238,8 +240,6 @@ class _ByteCounter:
 
 
 class _CountingReader:
-    """Wraps a socket makefile() stream to count raw HTTP response bytes."""
-
     def __init__(self, fp: Any, counter: _ByteCounter) -> None:
         self._fp = fp
         self._counter = counter
@@ -276,8 +276,6 @@ class _CountingReader:
 
 
 class _CountingSocket:
-    """Wraps a socket to count exact sent and received wire bytes."""
-
     def __init__(self, sock: socket.socket, counter: _ByteCounter) -> None:
         self._sock = sock
         self._counter = counter
@@ -316,9 +314,7 @@ class _CountingSocket:
 
     def makefile(self, mode: str = "r", buffering: int | None = None, **kwargs: Any) -> Any:
         fp = self._sock.makefile(mode, buffering, **kwargs)
-        if "r" in mode:
-            return _CountingReader(fp, self._counter)
-        return fp
+        return _CountingReader(fp, self._counter) if "r" in mode else fp
 
     def close(self) -> None:
         self._sock.close()
@@ -327,25 +323,23 @@ class _CountingSocket:
         return getattr(self._sock, name)
 
 
+def _wrap_socket(sock: socket.socket, counter: _ByteCounter) -> _CountingSocket:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    return _CountingSocket(sock, counter)
+
+
 class _CountingHTTPConnection(http.client.HTTPConnection):
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        counter: _ByteCounter,
-        timeout: float,
-    ) -> None:
+    def __init__(self, host: str, port: int, counter: _ByteCounter, timeout: float) -> None:
         super().__init__(host, port, timeout=timeout)
         self._counter = counter
 
     def connect(self) -> None:
         super().connect()
         assert self.sock is not None
-        try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        self.sock = _CountingSocket(self.sock, self._counter)
+        self.sock = _wrap_socket(self.sock, self._counter)
 
 
 class _CountingHTTPSConnection(http.client.HTTPSConnection):
@@ -363,11 +357,7 @@ class _CountingHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         super().connect()
         assert self.sock is not None
-        try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        self.sock = _CountingSocket(self.sock, self._counter)
+        self.sock = _wrap_socket(self.sock, self._counter)
 
 
 def _parse_int_header(headers: Mapping[str, str], name: str) -> int | None:
@@ -441,14 +431,10 @@ class WireClient:
                 context=ssl.create_default_context(),
             )
         return _CountingHTTPConnection(
-            self._host,
-            self._port,
-            self._counter,
-            timeout=self._timeout,
+            self._host, self._port, self._counter, timeout=self._timeout
         )
 
     def _check_idle_closed(self) -> bool:
-        """Detect a server-closed idle socket before sending the next request."""
         if self._conn is None or self._conn.sock is None or not self._conn_used:
             return False
         raw = getattr(self._conn.sock, "raw_sock", self._conn.sock)
@@ -456,8 +442,7 @@ class WireClient:
             readable, _, _ = select.select([raw], [], [], 0.0)
             if not readable:
                 return False
-            peek = raw.recv(1, socket.MSG_PEEK)
-            return len(peek) == 0
+            return len(raw.recv(1, socket.MSG_PEEK)) == 0
         except OSError:
             return True
 
@@ -540,7 +525,6 @@ class WireClient:
         raise WireError(f"{method} {path} failed after idle reconnect")
 
     def warm_connection(self) -> int:
-        """Warm the keep-alive connection with an empty missing check and return server CPU."""
         resp = self.request(
             "POST",
             "/v1/contexts/missing",
@@ -559,7 +543,6 @@ class WireClient:
         return resp.cpu_us
 
     def get_listing(self, context_id: str) -> list[dict[str, Any]]:
-        """Fetch GET /v1/contexts/<hex>/listing and return the entries list."""
         resp = self.request("GET", f"/v1/contexts/{context_id}/listing")
         if resp.status != 200:
             raise WireError(
@@ -575,16 +558,12 @@ class WireClient:
 
 
 def probe_server_cpu_us(base_url: str, timeout: float = 30.0) -> int:
-    """Read x-rvisor-cpu-us on a separate short-lived connection without warming the upload socket."""
     with WireClient(base_url, timeout=timeout) as probe:
         resp = probe.request(
             "POST",
             "/v1/contexts/missing",
             body=b'{"digests":[]}',
-            headers={
-                "Content-Type": "application/json",
-                "Connection": "close",
-            },
+            headers={"Content-Type": "application/json", "Connection": "close"},
         )
         if resp.status != 200:
             raise WireError(
