@@ -2598,14 +2598,15 @@ fn check_guest_state_running(
     }
 }
 
-/// Verify that a committed GPU snapshot manifest exists in `store`, reported
-/// `bytes_written > 0`, carries `SnapshotParts::GPU`, has `IndexKind::Manifest`,
-/// and references a valid `GpuSnapshotImage` data blob.
+/// The UUID the guest of a `--nvidia-gpu` spec sees: its `guest-uuid`, or the card's own.
 fn spec_visible_uuid(gpu_spec: &str) -> Option<&str> {
     let field = |key: &str| gpu_spec.split(',').find_map(|f| f.strip_prefix(key));
     field("guest-uuid=").or_else(|| field("uuid="))
 }
 
+/// Verify that a committed GPU snapshot manifest exists in `store`, reported
+/// `bytes_written > 0`, carries `SnapshotParts::GPU`, has `IndexKind::Manifest`,
+/// and references a valid `GpuSnapshotImage` data blob for the UUID `gpu_spec`'s guest sees.
 fn verify_committed_gpu_manifest(
     store: &dyn BlobStore,
     committed: &WardenSnapshotCommitted,
