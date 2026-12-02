@@ -432,6 +432,10 @@ where
         let _ = h.join();
     }
 
+    if let Err(err) = &completion.result {
+        eprintln!("rvisor-warden: guest run loop error: {err}");
+    }
+
     // Build exact ExitRecord.
     let record = build_exit_record(
         &start_req,
