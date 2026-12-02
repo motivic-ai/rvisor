@@ -1,0 +1,296 @@
+name: KVM diagnostic on the hosted x86-64 runner (temporary branch, never merged)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [devex/kvm-fallback-diag]
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  diag:
+    name: KVM tests with /dev/kvm open (runner sample ${{ matrix.sample }})
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6]
+    timeout-minutes: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Read pinned Rust toolchain from rust-toolchain.toml
+        id: toolchain
+        run: |
+          channel=$(awk -F'"' '/^channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
+
+      - name: Configure low-memory host linker (ld.lld)
+        run: |
+          set -euo pipefail
+          source .github/scripts/ci-linker.sh
+          configure_ci_linker
+
+      - name: Restore compiled dependencies (saved by runs on main)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-debug0
+          cache-workspace-crates: true
+          save-if: false
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Host context
+        run: |
+          set -u
+          echo "runner: $RUNNER_NAME"
+          uname -srvm
+          echo "online cpus: $(nproc)"
+          grep -m1 '^vendor_id' /proc/cpuinfo
+          grep -m1 '^cpu family' /proc/cpuinfo
+          grep -m1 '^model' /proc/cpuinfo
+          grep -m1 '^model name' /proc/cpuinfo
+          grep -m1 '^stepping' /proc/cpuinfo
+          grep -m1 '^microcode' /proc/cpuinfo
+          echo "selected cpu flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' \
+            | grep -E '^(vmx|svm|hypervisor|ept|ept_ad|vpid|npt|nrip_save|unrestricted_guest|constant_tsc|nonstop_tsc|tsc_known_freq|tsc_adjust|tsc_deadline_timer|tsc_scale|rdtscp|x2apic|pcid|la57|pdpe1gb|vnmi|flexpriority|tpr_shadow)$' \
+            | sort | tr '\n' ' ')"
+          echo "virtualisation: $(systemd-detect-virt 2>/dev/null || echo unknown)"
+          ls -l /dev/kvm || echo "/dev/kvm: absent"
+          for module in kvm kvm_intel kvm_amd; do
+            dir=/sys/module/$module/parameters
+            [ -d "$dir" ] || { echo "$module: not loaded"; continue; }
+            for file in "$dir"/*; do
+              echo "$module.$(basename "$file")=$(sudo cat "$file" 2>/dev/null | tr '\n' ' ')"
+            done
+          done
+          echo "host clocksource: $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+          echo "host clocksources available: $(cat /sys/devices/system/clocksource/clocksource0/available_clocksource)"
+          sudo dmesg 2>/dev/null | grep -i -E 'hypervisor detected|tsc: |clocksource: |kvm' | head -n 40 || true
+
+      - name: Build the x86_64 Vivid guest fixture
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            gcc make flex bison bc xz-utils e2fsprogs libelf-dev
+          cargo xtask fixtures --arch x86_64 --vivid > "$RUNNER_TEMP/fixture.log" 2>&1 || { tail -n 80 "$RUNNER_TEMP/fixture.log"; exit 1; }
+          tail -n 2 "$RUNNER_TEMP/fixture.log"
+
+      # After the package install above: in the first run it put the device's mode back.
+      - name: Let the runner's user open /dev/kvm
+        run: |
+          ls -l /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          ls -l /dev/kvm
+
+      - name: Build the test binaries
+        run: cargo nextest run -p rvisor-kernel-platform -p rvisor-vivid --no-run
+
+      - name: The fault-loop test alone, output shown
+        if: ${{ !cancelled() }}
+        run: |
+          ls -l /dev/kvm
+          cargo nextest run -p rvisor-kernel-platform --test kvm_machine_x86_64 \
+            machine_x86_64_long_mode_fault_loop_ends_on_kick --no-capture --retries 0
+
+      - name: The fault-loop test 30 times on an idle runner, then 30 times with every CPU busy
+        if: ${{ !cancelled() }}
+        run: |
+          set -u
+          repeat() {
+            local label=$1 fails=0 i
+            for i in $(seq 1 30); do
+              if ! cargo nextest run -p rvisor-kernel-platform --test kvm_machine_x86_64 \
+                  machine_x86_64_long_mode_fault_loop_ends_on_kick --no-capture --retries 0 \
+                  > "$RUNNER_TEMP/fault-$label-$i.log" 2>&1; then
+                fails=$((fails + 1))
+                echo "--- $label, iteration $i failed:"
+                grep -v -E '^\s*(Compiling|Finished|Starting|Nextest run|START|Summary|────)' "$RUNNER_TEMP/fault-$label-$i.log" | head -n 30
+              fi
+            done
+            echo "$label: $fails of 30 iterations failed; of those that passed, $(grep -l 'skipping KVM test' "$RUNNER_TEMP"/fault-"$label"-*.log 2>/dev/null | wc -l) skipped for no KVM, $(grep -l 'skipping the kick check' "$RUNNER_TEMP"/fault-"$label"-*.log 2>/dev/null | wc -l) took the internal-error path"
+            grep -h 'skipping the kick check' "$RUNNER_TEMP"/fault-"$label"-*.log 2>/dev/null | sort | uniq -c | head -n 5
+          }
+          repeat idle
+          pids=()
+          for cpu in $(seq 1 "$(nproc)"); do
+            sha256sum /dev/zero & pids+=($!)
+          done
+          repeat busy
+          kill "${pids[@]}"
+          wait "${pids[@]}" 2>/dev/null || true
+
+      - name: Every rvisor-kernel-platform test once, no retries, none stopped by a failure
+        if: ${{ !cancelled() }}
+        run: |
+          set -u
+          ls -l /dev/kvm
+          status=0
+          for round in 1; do
+            echo "=== round $round"
+            cargo nextest run -p rvisor-kernel-platform --no-fail-fast --retries 0 --test-threads 4 \
+              --status-level fail --final-status-level fail --failure-output final || status=1
+          done
+          exit $status
+
+      - name: The Vivid snapshot test alone, output shown
+        if: ${{ !cancelled() }}
+        run: |
+          ls -l /dev/kvm
+          cargo nextest run -p rvisor-vivid --test acceptance_v0 \
+            snapshot_and_restore_keep_guest_memory_and_an_open_file_offset --no-capture --retries 0 2>&1 \
+            | tee "$RUNNER_TEMP/vivid-one.log" | grep -a -i -E 'clocksource|tsc|skipping|test result|PASS|FAIL|panicked|Summary' | head -n 80
+
+      - name: The Vivid snapshot test 5 times on an idle runner, then 5 times with every CPU busy
+        if: ${{ !cancelled() }}
+        run: |
+          set -u
+          repeat() {
+            local label=$1 fails=0 i
+            for i in $(seq 1 5); do
+              if ! cargo nextest run -p rvisor-vivid --test acceptance_v0 \
+                  snapshot_and_restore_keep_guest_memory_and_an_open_file_offset --retries 0 \
+                  > "$RUNNER_TEMP/vivid-$label-$i.log" 2>&1; then
+                fails=$((fails + 1))
+                echo "--- $label, iteration $i failed:"
+                grep -a -E 'panicked|unexpected|assertion|left:|right:' "$RUNNER_TEMP/vivid-$label-$i.log" | head -n 10
+              fi
+            done
+            echo "$label: $fails of 5 iterations failed; of those that passed, $(grep -l 'skipping Vivid' "$RUNNER_TEMP"/vivid-"$label"-*.log 2>/dev/null | wc -l) skipped"
+          }
+          repeat idle
+          pids=()
+          for cpu in $(seq 1 "$(nproc)"); do
+            sha256sum /dev/zero & pids+=($!)
+          done
+          repeat busy
+          kill "${pids[@]}"
+          wait "${pids[@]}" 2>/dev/null || true
+
+      - name: Every rvisor-vivid test once, no retries, none stopped by a failure
+        if: ${{ !cancelled() }}
+        run: |
+          set -u
+          ls -l /dev/kvm
+          status=0
+          for round in 1; do
+            echo "=== round $round"
+            cargo nextest run -p rvisor-vivid --no-fail-fast --retries 0 --test-threads 4 \
+              --status-level fail --final-status-level fail --failure-output final || status=1
+          done
+          exit $status
+
+  boot:
+    name: Vivid boot diagnostic of platform-x86/boot-diag (runner sample ${{ matrix.sample }})
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 8dce4706b2a585f6924042b181028c934cff411d
+
+      - name: Read pinned Rust toolchain from rust-toolchain.toml
+        id: toolchain
+        run: |
+          channel=$(awk -F'"' '/^channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
+
+      - name: Configure low-memory host linker (ld.lld)
+        run: |
+          set -euo pipefail
+          source .github/scripts/ci-linker.sh
+          configure_ci_linker
+
+      - name: Restore compiled dependencies (saved by runs on main)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-debug0
+          cache-workspace-crates: true
+          save-if: false
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Host context
+        run: |
+          set -u
+          echo "runner: $RUNNER_NAME"
+          uname -srvm
+          echo "online cpus: $(nproc)"
+          grep -m1 '^vendor_id' /proc/cpuinfo
+          grep -m1 '^cpu family' /proc/cpuinfo
+          grep -m1 '^model' /proc/cpuinfo
+          grep -m1 '^model name' /proc/cpuinfo
+          grep -m1 '^stepping' /proc/cpuinfo
+          grep -m1 '^microcode' /proc/cpuinfo
+          echo "selected cpu flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' \
+            | grep -E '^(vmx|svm|hypervisor|ept|ept_ad|vpid|npt|nrip_save|unrestricted_guest|constant_tsc|nonstop_tsc|tsc_known_freq|tsc_adjust|tsc_deadline_timer|tsc_scale|rdtscp|x2apic|pcid|la57|pdpe1gb|vnmi|flexpriority|tpr_shadow)$' \
+            | sort | tr '\n' ' ')"
+          echo "virtualisation: $(systemd-detect-virt 2>/dev/null || echo unknown)"
+          ls -l /dev/kvm || echo "/dev/kvm: absent"
+          for module in kvm kvm_intel kvm_amd; do
+            dir=/sys/module/$module/parameters
+            [ -d "$dir" ] || { echo "$module: not loaded"; continue; }
+            for file in "$dir"/*; do
+              echo "$module.$(basename "$file")=$(sudo cat "$file" 2>/dev/null | tr '\n' ' ')"
+            done
+          done
+          echo "host clocksource: $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+          echo "host clocksources available: $(cat /sys/devices/system/clocksource/clocksource0/available_clocksource)"
+          sudo dmesg 2>/dev/null | grep -i -E 'hypervisor detected|tsc: |clocksource: |kvm' | head -n 40 || true
+
+      - name: Build the x86_64 Vivid guest fixture
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            gcc make flex bison bc xz-utils e2fsprogs libelf-dev
+          cargo xtask fixtures --arch x86_64 --vivid > "$RUNNER_TEMP/fixture.log" 2>&1 || { tail -n 80 "$RUNNER_TEMP/fixture.log"; exit 1; }
+          tail -n 2 "$RUNNER_TEMP/fixture.log"
+
+      # After the package install above: in the first run it put the device's mode back.
+      - name: Let the runner's user open /dev/kvm
+        run: |
+          ls -l /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          ls -l /dev/kvm
+
+      - name: The boot diagnostic, whole output
+        timeout-minutes: 20
+        run: |
+          ls -l /dev/kvm
+          cargo nextest run -p rvisor-vivid --test acceptance_v0 \
+            every_configured_vcpu_comes_online_in_the_guest --no-capture --retries 0
