@@ -608,8 +608,13 @@ impl DictObject {
         if !self.has_scan_index.load(Ordering::Acquire) {
             return false;
         }
-        // A clock that stepped back counts the idle period from now.
-        let last = self.last_scan_ms.fetch_min(now_ms, Ordering::AcqRel);
+        let last = self.last_scan_ms.load(Ordering::Acquire);
+        if last > now_ms.saturating_add(idle_ms) {
+            // The clock stepped back by more than the idle period: count from now. A tick that
+            // read its time just before a scan is behind by far less and must not rewind it.
+            self.last_scan_ms.fetch_min(now_ms, Ordering::AcqRel);
+            return false;
+        }
         if now_ms.saturating_sub(last) < idle_ms {
             return false;
         }
@@ -1802,6 +1807,20 @@ mod tests {
     }
 
     #[test]
+    fn dict_scan_index_idle_period_is_not_shortened_by_a_stale_tick() {
+        let spiller = test_spiller();
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(vec![(b"k".to_vec(), inline(b"v"))], 100);
+        scan_page(&dict, b"", None, 10, 0, 100_000, &spiller);
+        scan_page(&dict, b"", None, 10, 0, 159_990, &spiller);
+
+        assert!(!dict.drop_index_if_idle(100_000, 60_000));
+        assert!(!dict.drop_index_if_idle(160_000, 60_000));
+        assert!(!dict.drop_index_if_idle(219_989, 60_000));
+        assert!(dict.drop_index_if_idle(219_990, 60_000));
+    }
+
+    #[test]
     fn dict_scan_restore_snapshot_drops_a_warm_index() {
         let spiller = test_spiller();
         let source = DictObject::new(Consistency::Regional, 1);
@@ -1859,6 +1878,11 @@ mod tests {
         dict.restore_snapshot(&spiller, &mut BinReader::new(snap.as_slice()))
             .unwrap();
         dict.install_scan_index_build(stale, 101);
+        assert!(dict.has_scan_index());
+        let stats = dict.scan_index_stats();
+        assert!(stats.has_index);
+        assert_eq!(stats.index_len, 1);
+        assert_eq!(stats.builds, 1);
 
         let resp = scan_page(&dict, b"", None, 10, 0, 101, &spiller);
         assert!(resp.done);
