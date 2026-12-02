@@ -364,17 +364,21 @@ pub fn poll_fds(
         if ready_count > 0 {
             break PollOutcome::Ready(ready_count);
         }
-        // One scan runs after the deadline: readiness that raced with expiry is reported,
-        // and wake-ups that change nothing cannot carry the wait further.
-        if expired {
-            break PollOutcome::TimedOut;
-        }
-
-        match tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, deadline) {
+        // One scan runs after the deadline, so readiness that raced with expiry is reported.
+        // After it only the signal and stop check is left, made by a wait that no wake-up
+        // ends: wake-ups that change nothing cannot carry the call further.
+        let waited = match deadline {
+            Some(dl) if expired => {
+                tasks.wait_for_deadline(owner, thread, WaitKind::Interruptible, dl)
+            }
+            _ => tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, deadline),
+        };
+        match waited {
+            WaitResult::TimedOut if expired => break PollOutcome::TimedOut,
+            WaitResult::TimedOut => expired = true,
             WaitResult::Woken => {
                 expired = deadline.is_some_and(|dl| tasks.clock_rebase().is_expired(dl));
             }
-            WaitResult::TimedOut => expired = true,
             WaitResult::InterruptedBySignal => break PollOutcome::InterruptedBySignal,
             WaitResult::InterruptedByStop => break PollOutcome::InterruptedByStop,
         }

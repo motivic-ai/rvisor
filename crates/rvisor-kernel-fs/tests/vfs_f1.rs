@@ -4435,20 +4435,20 @@ mod signalfd_mask_update {
         }
     }
 
-    /// Polls the signalfd and a second descriptor. `signal` is queued while the first rescan
-    /// is past the signalfd, and that scan ends only after the deadline.
-    fn poll_scan_straddles_deadline(signal: i32) -> (PollOutcome, u16) {
+    /// Polls the signalfd (for `events`) and a second descriptor. `signal` is queued while the
+    /// first rescan is past the signalfd, and that scan ends only after the deadline.
+    fn poll_scan_straddles_deadline(signal: i32, caught: bool, events: u16) -> (PollOutcome, u16) {
         let (domain, vfs, _root, mut reg, _ctx) = setup_vfs();
         let tasks = vfs.tasks();
         let (mut task, fds, fd) = descriptor(&vfs, &reg);
-        if signal == SIGUSR2 {
-            tasks.set_blocked_mask(&mut task.owner, SigSet::of(SIGUSR1));
-            let caught = KernelSigAction {
+        if caught {
+            tasks.set_blocked_mask(&mut task.owner, SigSet(both().0 & !SigSet::of(signal).0));
+            let handler = KernelSigAction {
                 handler: 0x401000,
                 ..Default::default()
             };
             tasks
-                .sigaction(task.thread_group, SIGUSR2, Some(caught), &reg)
+                .sigaction(task.thread_group, signal, Some(handler), &reg)
                 .unwrap();
         }
         let (begin, scanning) = channel();
@@ -4467,7 +4467,7 @@ mod signalfd_mask_update {
             .unwrap();
         let mut slots = [fd, gate].map(|fd| PollFd {
             fd: fd as i32,
-            events: EPOLLIN as u16,
+            events,
             revents: 0,
         });
         let deadline = tasks
@@ -4500,7 +4500,7 @@ mod signalfd_mask_update {
     #[test]
     fn poll_reports_a_descriptor_that_became_ready_before_the_deadline() {
         assert_eq!(
-            poll_scan_straddles_deadline(SIGUSR1),
+            poll_scan_straddles_deadline(SIGUSR1, false, EPOLLIN as u16),
             (PollOutcome::Ready(1), EPOLLIN as u16)
         );
     }
@@ -4508,7 +4508,15 @@ mod signalfd_mask_update {
     #[test]
     fn poll_is_interrupted_by_a_signal_caught_before_the_deadline() {
         assert_eq!(
-            poll_scan_straddles_deadline(SIGUSR2),
+            poll_scan_straddles_deadline(SIGUSR2, true, EPOLLIN as u16),
+            (PollOutcome::InterruptedBySignal, 0)
+        );
+    }
+
+    #[test]
+    fn poll_is_interrupted_by_a_caught_signal_that_also_woke_it_before_the_deadline() {
+        assert_eq!(
+            poll_scan_straddles_deadline(SIGUSR1, true, 0),
             (PollOutcome::InterruptedBySignal, 0)
         );
     }
