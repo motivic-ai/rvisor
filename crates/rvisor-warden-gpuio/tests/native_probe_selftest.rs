@@ -81,35 +81,34 @@ const SCRUB_LINE: &str = "SCRUB total_mib=45539 free_before_mib=45105 covered_mi
 const SCRUBBED_LINE: &str = "SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 \
     marked_4k=0 first_nonzero_offset=-1";
 const FAKE_NVIDIA_SMI: &str = r#"#!/usr/bin/env bash
-after() { [ -e "$FAKE_DIR/asked" ]; }
-case "$*" in
-"-i $FAKE_CARD --query-gpu=uuid --format=csv,noheader,nounits")
+after() { [ -e "$FAKE_DIR/scrubbed" ]; }
+case "$#:$*" in
+"4:-i $FAKE_CARD --query-gpu=uuid --format=csv,noheader,nounits")
     if after; then printf '%s\n' "${FAKE_UUID_AFTER-$FAKE_UUID}"; else printf '%s\n' "$FAKE_UUID"; fi ;;
-"--query-compute-apps=gpu_uuid,pid --format=csv,noheader")
+"2:--query-compute-apps=gpu_uuid,pid --format=csv,noheader")
     if after; then printf '%s\n' "${FAKE_APPS_AFTER-$FAKE_APPS}"; else printf '%s\n' "$FAKE_APPS"; fi
     exit "$FAKE_APPS_RC" ;;
-"-i $FAKE_CARD --query-gpu=memory.used --format=csv,noheader,nounits")
-    if after; then
-        printf '%s\n' "${FAKE_USED_AFTER-$FAKE_USED}"
-    else
-        : >"$FAKE_DIR/asked"
-        printf '%s\n' "$FAKE_USED"
-    fi ;;
-"-i $FAKE_CARD --query-gpu=ecc.errors.uncorrected.volatile.total,retired_pages.pending --format=csv,noheader,nounits")
-    printf '%s\n' "$FAKE_HEALTH" ;;
+"4:-i $FAKE_CARD --query-gpu=memory.used --format=csv,noheader,nounits")
+    if after; then printf '%s\n' "${FAKE_USED_AFTER-$FAKE_USED}"; else printf '%s\n' "$FAKE_USED"; fi
+    exit "${FAKE_USED_RC-0}" ;;
+"4:-i $FAKE_CARD --query-gpu=ecc.errors.uncorrected.volatile.total,retired_pages.pending --format=csv,noheader,nounits")
+    printf '%s\n' "$FAKE_HEALTH"
+    exit "${FAKE_HEALTH_RC-0}" ;;
 *) exit 9 ;;
 esac
 "#;
 const FAKE_CC: &str = r#"#!/usr/bin/env bash
 src=no
+lib=no
 while [ $# -gt 0 ]; do
     case $1 in
     */tools/native_gpu_probe/residue.c) [ ! -f "$1" ] || src=yes ;;
+    -lcuda) lib=yes ;;
     -o) cp "$FAKE_DIR/probe" "$2" || exit 1 ;;
     esac
     shift
 done
-[ "$src" = yes ] || exit 1
+[ "$src$lib" = yesyes ] || exit 1
 printf '%s' "${FAKE_CC_SAYS-}"
 exit "${FAKE_CC_RC-0}"
 "#;
@@ -118,6 +117,7 @@ const FAKE_PROBE: &str = r#"#!/usr/bin/env bash
     echo "error=not run as the scrub of the card by its parent"
     exit 3
 }
+: >"$FAKE_DIR/scrubbed"
 printf '%s' "$FAKE_REPORT"
 exit "$FAKE_PROBE_RC"
 "#;
@@ -150,7 +150,7 @@ impl FakeTools {
     /// Runs the scrub command against the fake tools, whose answers are the usual ones of an
     /// idle card except for `answers`. Returns its exit status and what it printed.
     fn scrub(&self, card: &str, answers: &[(&str, &str)]) -> (Option<i32>, String) {
-        let _ = std::fs::remove_file(self.0.join("asked"));
+        let _ = std::fs::remove_file(self.0.join("scrubbed"));
         let script = format!(
             "{}/../rvisor-warden-gpu/tools/native_gpu_scrub.sh",
             env!("CARGO_MANIFEST_DIR")
@@ -168,6 +168,8 @@ impl FakeTools {
                 .env_remove("FAKE_USED_AFTER")
                 .env_remove("FAKE_CC_SAYS")
                 .env_remove("FAKE_CC_RC")
+                .env_remove("FAKE_USED_RC")
+                .env_remove("FAKE_HEALTH_RC")
                 .env_remove("SHELLOPTS")
                 .envs([
                     ("FAKE_CARD", CARD),
@@ -228,6 +230,7 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     assert!(smaller.contains("covered_mib=2048") && smaller.contains("words=268435456"));
     let unterminated = report.trim_end();
     let gap_64 = report.replace("free_before_mib=45105", "free_before_mib=45168");
+    let no_gap = report.replace("free_before_mib=45105", "free_before_mib=45104");
     let more_pieces = report.replace("pieces=46", "pieces=47");
     let most_pieces = smaller
         .replace("covered_mib=2048 pieces=2", "covered_mib=8190 pieces=4095")
@@ -239,7 +242,7 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     assert!(most_pieces.contains("pieces=4095") && most_pieces.contains("words=1073479680"));
     let most_left = report.replace("left_free_kib=1024", "left_free_kib=46632959");
     let usual = clean_line("45104", "45539", "0", "[N/A]");
-    let clean: [(&[(&str, &str)], String); 13] = [
+    let clean: [(&[(&str, &str)], String); 14] = [
         (&[], usual.clone()),
         (
             &[("FAKE_HEALTH", "0, No")],
@@ -264,6 +267,7 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
             clean_line("45104", "45539", "[N/A]", "No"),
         ),
         (&[("FAKE_REPORT", &gap_64)], usual.clone()),
+        (&[("FAKE_REPORT", &no_gap)], usual.clone()),
         (&[("FAKE_REPORT", &more_pieces)], usual.clone()),
         (
             &[("FAKE_REPORT", &most_pieces)],
@@ -309,6 +313,19 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     let gap_65 = report.replace("free_before_mib=45105", "free_before_mib=45169");
     let over_free = report.replace("free_before_mib=45105", "free_before_mib=45103");
     let one_word_more = report.replace("words=5911871488", "words=5911871489");
+    let one_word_less = report.replace("words=5911871488", "words=5911871487");
+    let nothing_covered = report
+        .replace(
+            "free_before_mib=45105 covered_mib=45104 pieces=46",
+            "free_before_mib=10 covered_mib=0 pieces=0",
+        )
+        .replace(
+            "SCRUBBED mib=45104 words=5911871488",
+            "SCRUBBED mib=0 words=0",
+        );
+    assert!(
+        nothing_covered.contains("covered_mib=0 ") && nothing_covered.contains("mib=0 words=0 ")
+    );
     let one_piece = report.replace("pieces=46", "pieces=1");
     let a_piece_short = report.replace("pieces=46", "pieces=45");
     let odd = report
@@ -333,7 +350,7 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     let blank_between = format!("{other_busy}\n\n{OTHER_CARD}, 79");
     let blank_first = format!("\n{other_busy}");
     let busy_here = format!("{CARD}, 78");
-    let dirty: [(&str, &[(&str, &str)], &str); 51] = [
+    let dirty: [(&str, &[(&str, &str)], &str); 55] = [
         ("0", &[], "usage"),
         (&upper, &[], "usage"),
         (OTHER_CARD, &[], "before: nvidia-smi could not look"),
@@ -470,6 +487,26 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
         ),
         (
             CARD,
+            &[("FAKE_REPORT", &one_word_less)],
+            "the probe read back 5911871487 words, which is not 45104 MiB",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &nothing_covered)],
+            "the probe's pieces do not add up",
+        ),
+        (
+            CARD,
+            &[("FAKE_USED_RC", "1")],
+            "before: nvidia-smi could not read memory.used",
+        ),
+        (
+            CARD,
+            &[("FAKE_HEALTH_RC", "1")],
+            "nvidia-smi could not read the card's error counters",
+        ),
+        (
+            CARD,
             &[("FAKE_REPORT", &one_piece)],
             "the probe's pieces do not add up",
         ),
@@ -562,6 +599,9 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
             "{card} {answers:?}: {code:?} {out}"
         );
     }
+
+    let (_, out) = tools.scrub(CARD, &[("FAKE_PROBE_RC", "1")]);
+    assert!(out.contains(SCRUB_LINE), "{out}");
 
     // Why a caller reads the verdict line and not the exit status alone.
     let (code, out) = tools.scrub(CARD, &[("SHELLOPTS", "noexec")]);

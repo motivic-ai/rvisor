@@ -17,7 +17,7 @@ export LC_ALL=C
 
 give_up() {
     local reason=$*
-    printf '%s\ncheck: failed\n' "${reason//$'\n'/ }"
+    printf '\n%s\ncheck: failed\n' "${reason//$'\n'/ }"
     exit 1
 }
 dir=${BASH_SOURCE[0]%/*}
@@ -138,7 +138,7 @@ if sleep 3; then
     echo "3 s after the kill:"
 else
     fail "the wait after the kill was cut short"
-    echo "less than 3 s after the kill:"
+    echo "after the kill, the 3 s wait having failed:"
 fi
 card
 

@@ -16,9 +16,10 @@
 # script expects counts as a failed check, and so does a probe report whose numbers fail one of
 # these, which are all the checks made on them: the free memory is at most the total; the
 # covered memory is at most the free memory and at least the free memory less 64 MiB; the
-# covered memory is what that many pieces, each a power of two from 2 MiB to 1,024 MiB and at
-# most 4,095 of them, can add up to; the memory left free is at most the total; the read-back
-# covers as many MiB as were covered, in 131,072 words each. The tools are trusted to be
+# covered memory is what that many pieces, each a power of two from 2 MiB to 1,024 MiB and one
+# to 4,095 of them, can add up to; the memory left free, in whole MiB, is at most the total;
+# the read-back covers as many MiB as were covered, in 131,072 words each. The tools are
+# trusted to be
 # themselves, and what bash does not keep of an answer (NUL bytes, line ends after it) is not
 # seen. Any other outcome that the script lives to report ends with a last line
 # "scrub: dirty: <reason>" and exit 1. The two idle checks are samples: a process that takes
