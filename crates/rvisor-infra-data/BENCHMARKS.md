@@ -10020,7 +10020,7 @@ cargo bench -p rvisor-infra-data --bench object_scan
 
 - **Commits compared**:
   - Pre-#1752 vs `main`: `4797f5153af05312beff77bbc1f08253b4b01aca` vs `557849b8e00eb73c1abcc9ecafaef572fde8d3a9` (5 alternated rounds in one sitting).
-  - Old vs New: `557849b8e00eb73c1abcc9ecafaef572fde8d3a9` (`main`) vs `this change` (3 alternated rounds each of `reaper` and `object_scan`, plus 3 rounds of `--only-design-model`, all in one sitting).
+  - Old vs New: `557849b8e00eb73c1abcc9ecafaef572fde8d3a9` (`main`) vs `c1a12cc5`, called `this change` below (3 alternated rounds each of `reaper` and `object_scan`, plus 3 rounds of `--only-design-model`, all in one sitting).
 - **Toolchain & profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--bench` (`release` optimised profile).
 - **Machine**: Shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs). Because the host is shared, 1-minute load average is recorded with every run and spreads across all rounds are reported below.
 
