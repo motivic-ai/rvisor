@@ -107,15 +107,17 @@ fn create_mode_rejects_expected_incarnation() {
 }
 
 #[test]
-fn reserved_bit_3_is_readable_and_cleared_on_new_resumes() {
+fn bit_3_is_refused_and_a_resume_carries_the_other_flags() {
     for req in [base_resume_request(), base_create_request()] {
         let mut wire = req.encode().unwrap();
         assert_eq!(wire[112] & 8, 0);
         wire[112] |= 8;
-        let decoded = JobCreateRequest::decode(&wire).unwrap();
-        assert_eq!(decoded.validate(), Ok(()));
+        assert_eq!(
+            JobCreateRequest::decode(&wire),
+            Err(WireError::NonZeroReserved("create_flags"))
+        );
         for bit4 in [0, 16] {
-            let flags = decoded.flags.with_claims_manifest(bit4 != 0);
+            let flags = req.flags.with_claims_manifest(bit4 != 0);
             assert_eq!(flags.for_resume().raw(), req.flags.raw() | 1 | bit4);
         }
     }

@@ -298,29 +298,7 @@ impl Stack {
 
     /// Commit a placement on the mock worker and report the sandbox ready.
     fn run(&self, job_id: JobId, epoch: u64) {
-        self.log
-            .append_placement(
-                TERM,
-                PlacementRecord::assigned(
-                    job_id,
-                    WORKER,
-                    Attempt(1),
-                    PlacementEpoch(epoch),
-                    0,
-                    0,
-                    1_000,
-                ),
-            )
-            .expect("placement");
-        self.log.report_ready(ReadyReport {
-            job_id,
-            attempt: Attempt(1),
-            epoch: PlacementEpoch(epoch),
-            ready: true,
-            control_endpoint: "unix:///run/rvisor/w.sock".into(),
-            error_code: 0,
-            error_message: String::new(),
-        });
+        run_job(&self.log, job_id, epoch);
     }
 
     fn create_running(&self, body: &str) -> JobId {
@@ -1807,6 +1785,31 @@ impl Drop for InterceptingLogServer {
     }
 }
 
+fn run_job(log: &SharedShardLog, job_id: JobId, epoch: u64) {
+    log.append_placement(
+        TERM,
+        PlacementRecord::assigned(
+            job_id,
+            WORKER,
+            Attempt(1),
+            PlacementEpoch(epoch),
+            0,
+            0,
+            1_000,
+        ),
+    )
+    .expect("placement");
+    log.report_ready(ReadyReport {
+        job_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(epoch),
+        ready: true,
+        control_endpoint: "unix:///run/rvisor/w.sock".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+}
+
 fn restore_front(
     stack: &Stack,
     tenants: bool,
@@ -1898,6 +1901,29 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
     assert_eq!(restore(&resume).unwrap_err().code, StatusCode::Unavailable);
     assert_eq!(stack.log.query_job(source).incarnation, 2);
     assert_eq!(stack.log.list_jobs().len(), 2);
+
+    let appended = AtomicBool::new(false);
+    server.set_hook(Some(Box::new(move |log, msg| {
+        match msg {
+            ControlMessage::AppendCreate { .. } => appended.store(true, Ordering::Relaxed),
+            ControlMessage::WaitReady { job_id, .. } => run_job(log, *job_id, 1),
+            ControlMessage::QueryJob { .. } if appended.load(Ordering::Relaxed) => {
+                return InterceptAction::DropConn;
+            }
+            _ => {}
+        }
+        InterceptAction::Pass
+    })));
+    let waited = RestoreSandboxRequest {
+        request_id: [0x32; 16],
+        wait_ready: true,
+        ..clone_request()
+    };
+    let ready = client.restore_sandbox(&waited, &opts).unwrap().sandbox;
+    server.set_hook(None);
+    assert_eq!(ready.state, SandboxState::Running);
+    assert_eq!(ready.worker_id, WORKER);
+    assert_eq!(stack.log.list_jobs().len(), 3);
 }
 
 #[test]

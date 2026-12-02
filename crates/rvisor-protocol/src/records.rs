@@ -188,7 +188,6 @@ impl CreateFlags {
     const MODE_BIT: u32 = 1 << 0;
     const REGION_PIN_BIT: u32 = 1 << 1;
     const SENSITIVE_BIT: u32 = 1 << 2;
-    const LEGACY_BIT_3: u32 = 1 << 3;
     const CLAIMS_MANIFEST_BIT: u32 = 1 << 4;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
@@ -197,7 +196,6 @@ impl CreateFlags {
     const RESERVED_MASK: u32 = !(Self::MODE_BIT
         | Self::REGION_PIN_BIT
         | Self::SENSITIVE_BIT
-        | Self::LEGACY_BIT_3
         | Self::CLAIMS_MANIFEST_BIT
         | Self::TIER_MASK
         | Self::OUTCOME_MASK);
@@ -257,7 +255,7 @@ impl CreateFlags {
 
     /// Carry the previous record's flags into a new resume.
     pub const fn for_resume(self) -> Self {
-        Self((self.0 & !Self::LEGACY_BIT_3) | Self::MODE_BIT)
+        Self(self.0 | Self::MODE_BIT)
     }
 
     /// Return whether the job's create made its `manifest_digest` the tenant's. On a resume the

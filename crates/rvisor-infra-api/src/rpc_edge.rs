@@ -418,22 +418,28 @@ impl ApiRpcHandler {
             ) {
                 Ok(record) => record,
                 Err(e) if e.code == StatusCode::Unavailable && !outcome.deduplicated => {
+                    let (state, placement, exit, exit_count) = ready
+                        .as_ref()
+                        .map_or((JobState::Pending, None, None, 0), |r| {
+                            (r.state, r.placement, r.exit, r.exit_count)
+                        });
+                    let (worker_id, attempt, epoch) = extract_placement_ids(placement, exit);
                     SandboxRecord {
                         job_shard: outcome.job_id.shard,
                         job_seq: outcome.job_id.sequence,
-                        state: SandboxState::Pending,
+                        state: to_rpc_state(state, exit.map(|e| e.reason)),
                         tier: to_rpc_tier(tier),
                         preemption: to_rpc_preemption(preemption),
+                        worker_id: worker_id.unwrap_or(0),
+                        attempt: attempt.map_or(0, |a| a.0),
+                        epoch: epoch.map_or(0, |e| e.0),
                         cpu_millis: job_req.cpu_millis,
                         memory_mib,
+                        exit_code: exit.map_or(0, |e| e.exit_code),
+                        exit_count,
                         name: normalized_name.unwrap_or_default(),
-                        worker_id: 0,
-                        attempt: 0,
-                        epoch: 0,
-                        exit_code: 0,
-                        exit_count: 0,
-                        exit_reason: edge::SandboxExitReason::None,
                         last_snapshot: [0; 32],
+                        exit_reason: to_rpc_exit_reason(exit.map(|e| e.reason)),
                     }
                 }
                 Err(e) => return Err(e),
