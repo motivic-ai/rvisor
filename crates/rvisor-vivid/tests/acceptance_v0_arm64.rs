@@ -5847,6 +5847,82 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     );
 }
 
+#[test]
+fn restore_checks_machine_view_before_ram() {
+    use rvisor_kernel_platform::kvm::machine::MachineMismatch;
+    use sha2::Digest;
+
+    if !kvm_available() {
+        return;
+    }
+    let image = build_arm64_image(0, 0x1000, 0, &[Asm64::b_rel(0)], &[]);
+    let mut machine = Arm64Machine::start(tiny_config(2), &mut Cursor::new(image)).unwrap();
+    machine.pause().unwrap();
+    let state = machine.save_state().unwrap();
+    let mut ram = Vec::new();
+    machine.save_ram(&mut ram).unwrap();
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+
+    let (start, end) = snapshot_section_bounds(&state)[4];
+    let view = &state[start..end];
+    let id_count = u32::from_le_bytes(view[32..36].try_into().unwrap()) as usize;
+    let count_offset = 36 + id_count * 8;
+    let first = count_offset + 4;
+    assert_ne!(
+        u32::from_le_bytes(view[count_offset..first].try_into().unwrap()),
+        0
+    );
+    let id = u64::from_le_bytes(view[first..first + 8].try_into().unwrap());
+    let host = u64::from_le_bytes(view[first + 8..first + 16].try_into().unwrap());
+    let mut changed = state.clone();
+    changed[start + first + 8] ^= 1;
+    let digest = sha2::Sha256::digest([&state[..8], &changed[start..end]].concat());
+    changed[12..44].copy_from_slice(&digest);
+    let expected = Error::SnapshotMachineMismatch(MachineMismatch::Register {
+        id,
+        saved: host ^ 1,
+        host,
+    });
+
+    let mut reader = CountingReader::new(&ram);
+    assert_eq!(
+        Arm64Machine::restore(tiny_config(2), &changed, &mut reader).err(),
+        Some(expected)
+    );
+    assert_eq!(reader.bytes_read, 0);
+
+    // The piece passes planning, but mmap would refuse the write-only descriptor.
+    let dir = TempDir::new("restore-before-ram");
+    let file = File::create(dir.path().join("ram")).unwrap();
+    let page = dirty_page_bytes();
+    file.set_len(page).unwrap();
+    let pieces = [RamPiece {
+        image_offset: 0,
+        file: file.as_fd(),
+        file_offset: 0,
+        len: page,
+    }];
+    assert_eq!(
+        Arm64Machine::restore_mapped(tiny_config(2), &changed, &pieces).err(),
+        Some(expected)
+    );
+
+    let mut prepared = false;
+    let partial = Arm64Machine::restore_partial(tiny_config(2), &changed, &[], |_| {
+        prepared = true;
+        Ok(|_, _| Ok(()))
+    });
+    assert_eq!(partial.err(), Some(expected));
+    assert!(!prepared);
+
+    let mut restored = Arm64Machine::restore(tiny_config(2), &state, &mut Cursor::new(ram))
+        .unwrap()
+        .start()
+        .unwrap();
+    assert_eq!(restored.stop(), MachineExit::Stopped);
+}
+
 // ---------------------------------------------------------------------------
 // Test 13: Refusals for running saves, config mismatches, and malformed blobs
 // ---------------------------------------------------------------------------
