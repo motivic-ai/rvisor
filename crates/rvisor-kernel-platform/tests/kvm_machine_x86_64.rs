@@ -5899,7 +5899,7 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
             let _kick_guard = KickOnDrop(kicker.clone());
 
             let start_deadline = Instant::now() + Duration::from_secs(5);
-            while !machine.vcpus[0].is_running()
+            while !machine.vcpus[0].has_run()
                 && !runner.is_finished()
                 && Instant::now() < start_deadline
             {
@@ -5915,15 +5915,28 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
         let returned_at = *returned_at
             .get()
             .expect("the vcpu thread records when run returned");
-        // Whether KVM keeps a vCPU in the kernel on page tables it cannot walk, or gives it back
-        // to the monitor, is the host's. No outcome of the second kind is accepted yet: this fails
-        // with what the host returned, so that it can be listed here.
         assert!(
-            returned_at >= kicked_at,
-            "the vcpu left KVM_RUN {:?} before the kick, with {exit:?}",
-            kicked_at - returned_at
+            machine.vcpus[0].has_run(),
+            "the vcpu never reached KVM_RUN; run returned {exit:?}"
         );
-        assert_eq!(exit, Ok(VmExit::Interrupted));
+        // Whether KVM keeps a vCPU in the kernel on page tables it cannot walk, or gives it back
+        // to the monitor, is the host's. One outcome of the second kind is known and accepted:
+        // `KVM_EXIT_INTERNAL_ERROR` with suberror 3 (`KVM_INTERNAL_ERROR_DELIVERY_EV`), seen on
+        // Intel hosts running Linux 6.6. Anything else that returns before the kick fails here.
+        if returned_at < kicked_at {
+            assert_eq!(
+                exit,
+                Ok(VmExit::InternalError(3)),
+                "the vcpu's run returned {:?} before the kick",
+                kicked_at - returned_at
+            );
+            eprintln!(
+                "skipping the kick check: this host's KVM gave the faulting vcpu back with \
+                 internal error 3 instead of keeping it in the kernel"
+            );
+        } else {
+            assert_eq!(exit, Ok(VmExit::Interrupted));
+        }
 
         drop(machine);
         drop(ram);
