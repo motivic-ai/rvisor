@@ -5874,7 +5874,8 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
         let unmapped_pdpt_entry: u64 = 0x4000_0000 | 0x3;
         ram.write(LONG_MODE_PML4_GPA, &unmapped_pdpt_entry.to_le_bytes())
             .expect("write unmapped pml4[0]");
-        ram.write(0x1000, &[0xf4]).expect("write hlt"); // hlt
+        // out 0x80, al; hlt: a guest that runs at all comes back with a port exit.
+        ram.write(0x1000, &[0xe6, 0x80, 0xf4]).expect("write code");
 
         X86_64::set_boot_state(
             &machine,
@@ -5922,20 +5923,18 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
         // Whether KVM keeps a vCPU in the kernel on page tables it cannot walk, or gives it back
         // to the monitor, is the host's. One outcome of the second kind is known and accepted:
         // `KVM_EXIT_INTERNAL_ERROR` with suberror 3 (`KVM_INTERNAL_ERROR_DELIVERY_EV`), seen on
-        // Intel hosts running Linux 6.6. Anything else that returns before the kick fails here.
-        if returned_at < kicked_at {
-            assert_eq!(
-                exit,
-                Ok(VmExit::InternalError(3)),
-                "the vcpu's run returned {:?} before the kick",
+        // Intel hosts running Linux 6.6. Any other return fails here.
+        match exit {
+            Ok(VmExit::Interrupted) => assert!(
+                returned_at >= kicked_at,
+                "the vcpu's run returned Interrupted {:?} before the kick",
                 kicked_at - returned_at
-            );
-            eprintln!(
+            ),
+            Ok(VmExit::InternalError(3)) => eprintln!(
                 "skipping the kick check: this host's KVM gave the faulting vcpu back with \
                  internal error 3 instead of keeping it in the kernel"
-            );
-        } else {
-            assert_eq!(exit, Ok(VmExit::Interrupted));
+            ),
+            other => panic!("the faulting vcpu's run returned {other:?}"),
         }
 
         drop(machine);
