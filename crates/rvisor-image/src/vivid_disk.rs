@@ -4,16 +4,26 @@
 //! This module wraps unprivileged e2fsprogs (`mke2fs -d` and `debugfs -w -f`) behind a single
 //! entry point ([`build_root_disk`]) so a native ext4 writer can replace the external tools later
 //! without changing callers.
+//!
+//! The tools run with a cleared environment and a `mke2fs.conf` this module writes, so the
+//! feature set, the inode size and the inode ratio are the builder's and not the host's. What
+//! the host adds to a staged entry is removed before `mke2fs` sees it (an inherited ACL) or,
+//! where the host refuses that, from the disk afterwards (a security label).
+//!
+//! Limits the tools set: an inode's extended attributes must fit ext4's in-inode space plus one
+//! block; a device minor goes up to 65,535. A worker killed mid-build leaves a `.vd-<pid>-<seq>`
+//! directory in the work directory and a `.<name>.tmp-*` file beside the output for its owner to
+//! sweep.
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +71,41 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 1024 * 1024;
 const ROOT_DISK_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-disk-v1\0";
 const FS_UUID_DOMAIN: &[u8] = b"rvisor-vivid-fs-uuid-v1\0";
 const HASH_SEED_DOMAIN: &[u8] = b"rvisor-vivid-hash-seed-v1\0";
+
+/// What `mke2fs` reads instead of the host's `mke2fs.conf`. One inode ratio at every size, so
+/// the inode count is `size / 16384` unless `-N` asks for more.
+const MKE2FS_CONF: &str = "\
+[defaults]
+\tbase_features = sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr
+\tdefault_mntopts = acl,user_xattr
+\tenable_periodic_fsck = 0
+\tblocksize = 4096
+\tinode_size = 256
+\tinode_ratio = 16384
+
+[fs_types]
+\text4 = {
+\t\tfeatures = has_journal,extent,huge_file,flex_bg,metadata_csum,64bit,dir_nlink,extra_isize
+\t}
+\tfloppy = {
+\t\tinode_ratio = 16384
+\t}
+\tsmall = {
+\t\tinode_ratio = 16384
+\t}
+\tbig = {
+\t\tinode_ratio = 16384
+\t}
+\thuge = {
+\t\tinode_ratio = 16384
+\t}
+";
+
+/// Linux device majors stop here.
+const MAX_DEV_MAJOR: u32 = 4095;
+/// `debugfs mknod` takes no larger minor.
+const MAX_DEV_MINOR: u32 = 65_535;
+const HOST_PATH_MAX: usize = 4096;
 
 static UNIQUE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -309,14 +354,23 @@ pub fn build_root_disk_with_tools<S: BlobStore + ?Sized>(
     let staging_dir = work_subdir.join("s");
     let xattr_dir = work_subdir.join("x");
     let script_path = work_subdir.join("d.cmds");
-    fs::create_dir(&staging_dir)?;
-    set_mode_unix(&staging_dir, 0o700)?;
-    fs::create_dir(&xattr_dir)?;
-    set_mode_unix(&xattr_dir, 0o700)?;
+    let mke2fs_conf = work_subdir.join("mke2fs.conf");
+    let longest = staging_dir.as_os_str().len() + summary.max_path_len;
+    if longest >= HOST_PATH_MAX {
+        return Err(ImageError::InvalidPath(format!(
+            "an image path of {} bytes does not fit under the work directory: staging it takes {longest} bytes and the host allows {}",
+            summary.max_path_len,
+            HOST_PATH_MAX - 1
+        )));
+    }
+    create_private_dir(&staging_dir)?;
+    create_private_dir(&xattr_dir)?;
+    fs::write(&mke2fs_conf, MKE2FS_CONF)?;
 
     let stage_start = Instant::now();
-    tree.stage(store, image, &staging_dir, opts.size_bytes)?;
-    let (xattr_count, special_inode_count) = tree.write_debugfs_script(&script_path, &xattr_dir)?;
+    let host_xattrs = tree.stage(store, image, &staging_dir, opts.size_bytes)?;
+    let (xattr_count, special_inode_count) =
+        tree.write_debugfs_script(&script_path, &xattr_dir, &host_xattrs)?;
     let stage_duration = stage_start.elapsed();
 
     let tmp_out = unique_sibling_tmp_path(out)?;
@@ -334,6 +388,7 @@ pub fn build_root_disk_with_tools<S: BlobStore + ?Sized>(
     let mke2fs_start = Instant::now();
     run_mke2fs(
         &tools.mke2fs,
+        &mke2fs_conf,
         &staging_dir,
         &tmp_out,
         &fs_uuid,
@@ -438,6 +493,8 @@ struct TreeSummary {
     symlink_blocks: u64,
     xattr_blocks: u64,
     extent_count: u64,
+    /// Longest absolute path in the tree, in bytes.
+    max_path_len: usize,
 }
 
 impl MergedTree {
@@ -723,6 +780,7 @@ impl MergedTree {
             symlink_blocks: 0,
             xattr_blocks: 0,
             extent_count: 0,
+            max_path_len: 0,
         };
 
         // Explicit DFS stack of (node_idx, absolute_path_bytes).
@@ -730,14 +788,15 @@ impl MergedTree {
 
         while let Some((node_idx, abs_path)) = stack.pop() {
             let node = &self.nodes[node_idx];
+            summary.max_path_len = summary.max_path_len.max(abs_path.len());
 
-            if node.is_special() {
+            if node.is_special() || node.kind == InodeKind::Symlink {
                 if let Some(first_path) = special_first_path.get(&node_idx) {
-                    // Hard link to a special inode requires `ln <first> <this>` on one debugfs line.
+                    // A second name of a special inode or symlink is one `ln <first> <this>` line.
                     let ln_len = 3 + ss_quoted_len(first_path) + 1 + ss_quoted_len(&abs_path) + 1;
                     if ln_len > DEBUGFS_MAX_LINE_LEN {
                         return Err(ImageError::InvalidPath(format!(
-                            "hard-linked special node path {:?} exceeds debugfs command line limit ({DEBUGFS_MAX_LINE_LEN} bytes)",
+                            "hard-linked special node or symlink path {:?} exceeds debugfs command line limit ({DEBUGFS_MAX_LINE_LEN} bytes)",
                             String::from_utf8_lossy(&abs_path)
                         )));
                     }
@@ -827,9 +886,16 @@ impl MergedTree {
                         summary.symlink_blocks += 1;
                     }
                 }
-                NodePayload::CharDevice { .. }
-                | NodePayload::BlockDevice { .. }
-                | NodePayload::Fifo => {}
+                NodePayload::CharDevice { major, minor }
+                | NodePayload::BlockDevice { major, minor } => {
+                    if *major > MAX_DEV_MAJOR || *minor > MAX_DEV_MINOR {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "device node {:?} has number {major}:{minor}; a root disk takes a major up to {MAX_DEV_MAJOR} and a minor up to {MAX_DEV_MINOR}",
+                            String::from_utf8_lossy(&abs_path)
+                        )));
+                    }
+                }
+                NodePayload::Fifo => {}
             }
         }
 
@@ -840,7 +906,7 @@ impl MergedTree {
                 let line_len = 4 + ss_quoted_len(first_path) + 25;
                 if line_len > DEBUGFS_MAX_LINE_LEN {
                     return Err(ImageError::InvalidPath(format!(
-                        "hard-linked special node path {:?} exceeds debugfs command line limit ({DEBUGFS_MAX_LINE_LEN} bytes)",
+                        "hard-linked special node or symlink path {:?} exceeds debugfs command line limit ({DEBUGFS_MAX_LINE_LEN} bytes)",
                         String::from_utf8_lossy(first_path)
                     )));
                 }
@@ -858,7 +924,9 @@ impl MergedTree {
         image: &ImageIndex,
         staging_dir: &Path,
         size_bytes: u64,
-    ) -> Result<(), ImageError> {
+    ) -> Result<HashMap<usize, Vec<Vec<u8>>>, ImageError> {
+        let mut host_xattrs = HashMap::new();
+        strip_host_xattrs(staging_dir, 0, &mut host_xattrs)?;
         let mut staged_first_path: Vec<Option<PathBuf>> = vec![None; self.nodes.len()];
         let mut scratch = vec![0u8; STAGE_BUF_SIZE];
         let mut written_bytes = 0u64;
@@ -887,8 +955,8 @@ impl MergedTree {
 
                 match &child.payload {
                     NodePayload::Directory(_) => {
-                        fs::create_dir(&child_host_path)?;
-                        set_mode_unix(&child_host_path, 0o700)?;
+                        create_private_dir(&child_host_path)?;
+                        strip_host_xattrs(&child_host_path, child_idx, &mut host_xattrs)?;
                         subdirs.push((child_idx, child_host_path));
                     }
                     NodePayload::ImageRegular { image_inode, size } => {
@@ -910,6 +978,7 @@ impl MergedTree {
                                 size_bytes,
                             )?;
                             set_mode_unix(&child_host_path, 0o600)?;
+                            strip_host_xattrs(&child_host_path, child_idx, &mut host_xattrs)?;
                             staged_first_path[child_idx] = Some(child_host_path);
                         }
                     }
@@ -924,14 +993,16 @@ impl MergedTree {
                                 size_bytes,
                             )?;
                             set_mode_unix(&child_host_path, 0o600)?;
+                            strip_host_xattrs(&child_host_path, child_idx, &mut host_xattrs)?;
                             staged_first_path[child_idx] = Some(child_host_path);
                         }
                     }
                     NodePayload::Symlink(target) => {
-                        if let Some(first_path) = &staged_first_path[child_idx] {
-                            fs::hard_link(first_path, &child_host_path)?;
-                        } else {
+                        // `mke2fs -d` does not keep a hard link between symlinks: only the
+                        // first name is staged, and debugfs links the others to it.
+                        if staged_first_path[child_idx].is_none() {
                             create_symlink_unix(target, &child_host_path)?;
+                            strip_host_xattrs(&child_host_path, child_idx, &mut host_xattrs)?;
                             staged_first_path[child_idx] = Some(child_host_path);
                         }
                     }
@@ -946,12 +1017,13 @@ impl MergedTree {
             }
         }
 
-        Ok(())
+        Ok(host_xattrs)
     }
 
     /// Generate the `debugfs -w -f` script in three deterministic phases:
-    /// 1. Special inodes (`mknod`, plus `ln` + `links_count` for hard-linked special nodes)
-    /// 2. Extended attributes (`ea_set -f <seq> -- <target> <attr>`)
+    /// 1. Special inodes (`mknod`), plus `ln` + `links_count` for every further name of a
+    ///    special inode or a symlink
+    /// 2. Extended attributes (`ea_rm` for what the host added, `ea_set -f <seq> -- <target> <attr>`)
     /// 3. Inode metadata (`mode`, `uid`, `gid`, `atime`, `ctime`, `mtime`, `crtime`, `*_extra`)
     ///
     /// Uses `cd "./<dir>"` / `cd ".."` so per-file commands address `"./<name>"` (immune to
@@ -960,8 +1032,9 @@ impl MergedTree {
         &self,
         script_path: &Path,
         xattr_dir: &Path,
+        host_xattrs: &HashMap<usize, Vec<Vec<u8>>>,
     ) -> Result<(u64, u64), ImageError> {
-        let (has_special, has_xattr) = self.compute_subtree_flags();
+        let (has_special, has_xattr, relink) = self.compute_subtree_flags(host_xattrs);
         let file = File::create(script_path)?;
         let mut w = BufWriter::with_capacity(64 * 1024, file);
 
@@ -998,7 +1071,7 @@ impl MergedTree {
                         let mut subdirs = Vec::new();
                         for (name, &child_idx) in children {
                             let child = &self.nodes[child_idx];
-                            if child.is_special() {
+                            if child.is_special() || relink[child_idx] {
                                 let mut child_abs = abs_path.clone();
                                 if child_abs.len() > 1 {
                                     child_abs.push(b'/');
@@ -1008,23 +1081,26 @@ impl MergedTree {
                                 if let std::collections::hash_map::Entry::Vacant(e) =
                                     special_first_path.entry(child_idx)
                                 {
-                                    w.write_all(b"mknod ")?;
-                                    write_ss_quoted(&mut w, name)?;
-                                    match child.payload {
-                                        NodePayload::CharDevice { major, minor } => {
-                                            writeln!(w, " c {major} {minor}")?;
+                                    // A symlink's first name is already there from staging.
+                                    if child.is_special() {
+                                        w.write_all(b"mknod ")?;
+                                        write_ss_quoted(&mut w, name)?;
+                                        match child.payload {
+                                            NodePayload::CharDevice { major, minor } => {
+                                                writeln!(w, " c {major} {minor}")?;
+                                            }
+                                            NodePayload::BlockDevice { major, minor } => {
+                                                writeln!(w, " b {major} {minor}")?;
+                                            }
+                                            NodePayload::Fifo => {
+                                                w.write_all(b" p\n")?;
+                                            }
+                                            _ => unreachable!("is_special"),
                                         }
-                                        NodePayload::BlockDevice { major, minor } => {
-                                            writeln!(w, " b {major} {minor}")?;
-                                        }
-                                        NodePayload::Fifo => {
-                                            w.write_all(b" p\n")?;
-                                        }
-                                        _ => unreachable!("is_special"),
+                                        special_inode_count += 1;
                                     }
                                     e.insert(child_abs);
                                     link_counts.insert(child_idx, 1);
-                                    special_inode_count += 1;
                                 } else {
                                     deferred_links.push((child_idx, child_abs));
                                     *link_counts.entry(child_idx).or_insert(1) += 1;
@@ -1075,12 +1151,15 @@ impl MergedTree {
             let mut xattr_visited = vec![false; self.nodes.len()];
 
             // Root xattrs first (if any).
-            if !self.nodes[0].xattrs.is_empty() {
-                xattr_visited[0] = true;
-                for x in &self.nodes[0].xattrs {
-                    write_xattr_cmd(&mut w, xattr_dir, &mut xattr_count, None, x)?;
-                }
-            }
+            xattr_visited[0] = true;
+            write_xattr_cmds(
+                &mut w,
+                xattr_dir,
+                &mut xattr_count,
+                None,
+                &self.nodes[0],
+                host_xattrs.get(&0),
+            )?;
 
             enum Walk {
                 EnterDir(usize, Vec<u8>),
@@ -1108,17 +1187,16 @@ impl MergedTree {
                         let mut subdirs = Vec::new();
                         for (name, &child_idx) in children {
                             let child = &self.nodes[child_idx];
-                            if !child.xattrs.is_empty() && !xattr_visited[child_idx] {
+                            if !xattr_visited[child_idx] {
                                 xattr_visited[child_idx] = true;
-                                for x in &child.xattrs {
-                                    write_xattr_cmd(
-                                        &mut w,
-                                        xattr_dir,
-                                        &mut xattr_count,
-                                        Some(name),
-                                        x,
-                                    )?;
-                                }
+                                write_xattr_cmds(
+                                    &mut w,
+                                    xattr_dir,
+                                    &mut xattr_count,
+                                    Some(name),
+                                    child,
+                                    host_xattrs.get(&child_idx),
+                                )?;
                             }
                             if child.kind == InodeKind::Directory && has_xattr[child_idx] {
                                 subdirs.push((child_idx, name.clone()));
@@ -1194,8 +1272,25 @@ impl MergedTree {
 
     /// Bottom-up pass marking which directory subtrees contain any special node or any xattr, so
     /// Phases 1 and 2 skip empty subtrees cleanly.
-    fn compute_subtree_flags(&self) -> (Vec<bool>, Vec<bool>) {
+    ///
+    /// The third list marks symlinks with more than one name: their further names are linked by
+    /// the script, so their directories count as holding a special node.
+    fn compute_subtree_flags(
+        &self,
+        host_xattrs: &HashMap<usize, Vec<Vec<u8>>>,
+    ) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
         let n = self.nodes.len();
+        let mut names = vec![0u32; n];
+        for node in &self.nodes {
+            if let NodePayload::Directory(children) = &node.payload {
+                for &child_idx in children.values() {
+                    names[child_idx] += 1;
+                }
+            }
+        }
+        let relink: Vec<bool> = (0..n)
+            .map(|idx| self.nodes[idx].kind == InodeKind::Symlink && names[idx] > 1)
+            .collect();
         let mut order = Vec::new();
         let mut seen = vec![false; n];
         let mut stack = vec![0usize];
@@ -1218,8 +1313,8 @@ impl MergedTree {
         let mut has_xattr = vec![false; n];
         for &idx in order.iter().rev() {
             let node = &self.nodes[idx];
-            let mut sp = node.is_special();
-            let mut xa = !node.xattrs.is_empty();
+            let mut sp = node.is_special() || relink[idx];
+            let mut xa = !node.xattrs.is_empty() || host_xattrs.contains_key(&idx);
             if let NodePayload::Directory(children) = &node.payload {
                 for &child_idx in children.values() {
                     sp |= has_special[child_idx];
@@ -1229,7 +1324,7 @@ impl MergedTree {
             has_special[idx] = sp;
             has_xattr[idx] = xa;
         }
-        (has_special, has_xattr)
+        (has_special, has_xattr, relink)
     }
 }
 
@@ -1248,7 +1343,7 @@ fn stage_image_regular<S: BlobStore + ?Sized>(
     written_bytes: &mut u64,
     size_bytes: u64,
 ) -> Result<(), ImageError> {
-    let mut file = File::create(dst)?;
+    let mut file = create_staged_file(dst)?;
     if size == 0 {
         return Ok(());
     }
@@ -1288,7 +1383,7 @@ fn stage_overlay_regular(
     written_bytes: &mut u64,
     size_bytes: u64,
 ) -> Result<(), ImageError> {
-    let mut file = File::create(dst)?;
+    let mut file = create_staged_file(dst)?;
     if bytes.is_empty() {
         return Ok(());
     }
@@ -1455,6 +1550,36 @@ fn write_xattr_cmd<W: Write>(
     w.write_all(b" ")?;
     write_ss_quoted(w, &xattr.name)?;
     w.write_all(b"\n")?;
+    Ok(())
+}
+
+/// The xattr commands of one inode: `ea_rm` for what the host kept on its staged entry and the
+/// image does not set, then one `ea_set` per attribute of the image.
+fn write_xattr_cmds<W: Write>(
+    w: &mut W,
+    xattr_dir: &Path,
+    xattr_seq: &mut u64,
+    rel_name: Option<&[u8]>,
+    node: &DiskNode,
+    host: Option<&Vec<Vec<u8>>>,
+) -> Result<(), ImageError> {
+    for name in host.into_iter().flatten() {
+        if node.xattrs.iter().any(|x| x.name == *name) {
+            continue;
+        }
+        validate_debugfs_token(name, "host xattr name", rel_name.unwrap_or(b"/"))?;
+        w.write_all(b"ea_rm ")?;
+        match rel_name {
+            Some(rel) => write_ss_quoted_dot_slash(w, rel)?,
+            None => w.write_all(b"\"/\"")?,
+        }
+        w.write_all(b" ")?;
+        write_ss_quoted(w, name)?;
+        w.write_all(b"\n")?;
+    }
+    for x in &node.xattrs {
+        write_xattr_cmd(w, xattr_dir, xattr_seq, rel_name, x)?;
+    }
     Ok(())
 }
 
@@ -1683,6 +1808,7 @@ fn derive_uuid(domain: &[u8], key: &Digest) -> String {
 #[allow(clippy::too_many_arguments)]
 fn run_mke2fs(
     mke2fs: &Path,
+    mke2fs_conf: &Path,
     staging_dir: &Path,
     img_path: &Path,
     fs_uuid: &str,
@@ -1694,7 +1820,9 @@ fn run_mke2fs(
     timeout: Duration,
 ) -> Result<(), ImageError> {
     let mut cmd = Command::new(mke2fs);
-    cmd.env("E2FSPROGS_FAKE_TIME", fake_time)
+    cmd.env_clear()
+        .env("MKE2FS_CONFIG", mke2fs_conf)
+        .env("E2FSPROGS_FAKE_TIME", fake_time)
         .env("TZ", "UTC")
         .env("LC_ALL", "C")
         .args(["-t", "ext4", "-b", "4096", "-U", fs_uuid, "-E"])
@@ -1702,8 +1830,8 @@ fn run_mke2fs(
             "hash_seed={hash_seed},root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0,nodiscard"
         ));
 
-    // Default ext4 inode ratio is 16 KiB per inode (>= 512 MiB). If the merged tree needs more
-    // inodes than that default would provide, request an explicit inode count.
+    // `MKE2FS_CONF` gives one inode per 16 KiB at every size. If the merged tree needs more
+    // inodes than that, request an explicit inode count.
     let needed_inodes = target_inode_count(reachable_inodes);
     let default_inodes_floor = size_bytes / 16_384;
     if needed_inodes > default_inodes_floor {
@@ -1759,6 +1887,7 @@ fn run_debugfs(
 ) -> Result<(), ImageError> {
     let mut cmd = Command::new(debugfs);
     cmd.current_dir(xattr_dir)
+        .env_clear()
         .env("E2FSPROGS_FAKE_TIME", fake_time)
         .env("TZ", "UTC")
         .env("LC_ALL", "C")
@@ -1959,16 +2088,80 @@ fn allocated_file_bytes(path: &Path) -> io::Result<u64> {
     Ok(fs::metadata(path)?.len())
 }
 
+/// A directory nobody else on the host can enter, from the moment it exists.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)?;
+    set_mode_unix(path, 0o700)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
+}
+
+/// A new file for the owner only; an entry already at `path` is an error, never followed.
+#[cfg(unix)]
+fn create_staged_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_staged_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Removes the extended attributes the host gave a staged entry, such as an ACL inherited from
+/// the work directory: `mke2fs -d` would copy them onto the disk. What the host will not let go
+/// of (a security label) is recorded for the script to remove from the disk instead.
+fn strip_host_xattrs(
+    path: &Path,
+    node_idx: usize,
+    kept: &mut HashMap<usize, Vec<Vec<u8>>>,
+) -> io::Result<()> {
+    let names = remove_host_xattrs(path)?;
+    if !names.is_empty() {
+        kept.insert(node_idx, names);
+    }
+    Ok(())
+}
+
+/// The names that could not be removed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_host_xattrs(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    let mut buf = vec![0u8; 1024];
+    let len = loop {
+        match rustix::fs::llistxattr(path, buf.as_mut_slice()) {
+            Ok(len) => break len,
+            Err(rustix::io::Errno::RANGE) => buf.resize(buf.len() * 4, 0),
+            Err(rustix::io::Errno::NOTSUP) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    Ok(buf[..len]
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .filter(|name| rustix::fs::lremovexattr(path, *name).is_err())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn remove_host_xattrs(_path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    Ok(Vec::new())
+}
+
 fn create_unique_work_dir(parent: &Path) -> io::Result<PathBuf> {
     let pid = std::process::id();
     for _ in 0..1024 {
         let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = parent.join(format!(".vd-{pid}-{seq}"));
-        match fs::create_dir(&dir) {
-            Ok(()) => {
-                set_mode_unix(&dir, 0o700)?;
-                return Ok(dir);
-            }
+        match create_private_dir(&dir) {
+            Ok(()) => return Ok(dir),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -2045,6 +2238,42 @@ mod tests {
         assert_eq!(encode_ext4_time(EXT4_MAX_TIME_SEC, 0), (0x7fff_ffff, 3));
         assert_eq!(encode_ext4_time(i64::MAX, 0), (0x7fff_ffff, 3));
         assert_eq!(encode_ext4_time(i64::MIN, 0), (0x8000_0000, 0));
+    }
+
+    #[test]
+    fn host_attributes_the_image_does_not_set_are_removed_by_the_script() {
+        let dir = env::temp_dir().join(format!(
+            "rvisor-vdisk-unit-{}-{}",
+            std::process::id(),
+            UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let _guard = RemoveDirOnDrop(dir.clone());
+        let node = DiskNode {
+            kind: InodeKind::Regular,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            payload: NodePayload::OverlayRegular(Vec::new()),
+            xattrs: vec![ImageXattr {
+                name: b"user.keep".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        };
+        let host = vec![b"security.selinux".to_vec(), b"user.keep".to_vec()];
+        let mut script = Vec::new();
+        let mut seq = 0;
+        write_xattr_cmds(&mut script, &dir, &mut seq, Some(b"f"), &node, Some(&host)).unwrap();
+        write_xattr_cmds(&mut script, &dir, &mut seq, None, &node, Some(&host)).unwrap();
+        assert_eq!(
+            String::from_utf8(script).unwrap(),
+            "ea_rm \"./f\" \"security.selinux\"\n\
+             ea_set -f \"0\" -- \"./f\" \"user.keep\"\n\
+             ea_rm \"/\" \"security.selinux\"\n\
+             ea_set -f \"1\" -- \"/\" \"user.keep\"\n"
+        );
     }
 
     #[test]

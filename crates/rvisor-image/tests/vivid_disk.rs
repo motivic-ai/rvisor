@@ -1312,3 +1312,300 @@ fn measure_synthetic_large_images() {
         let _ = fs::remove_dir_all(&case_dir);
     }
 }
+
+fn small_disk(
+    tmp: &TempDir,
+    store: &LocalDirStore,
+    image_id: &rvisor_blob::BlobId,
+    work_dir: &Path,
+    name: &str,
+) -> PathBuf {
+    let out = tmp.path.join(name);
+    let opts = RootDiskOptions::new(64 * 1024 * 1024, work_dir.to_path_buf());
+    build_root_disk(store, image_id, &opts, &out).expect("build_root_disk");
+    run_e2fsck(&out);
+    out
+}
+
+#[test]
+fn hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name() {
+    let tmp = TempDir::new("symlink-links");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_dir(&[b"sub"], NodeSpec::dir(0o755));
+    b.add_file(&store, &[b"target"], b"x", NodeSpec::file(0o644));
+    let link = b.add_symlink(
+        &[b"s1"],
+        b"target",
+        NodeSpec::symlink()
+            .owner(4242, 4343)
+            .mtime(1_234_567_890, 0)
+            .xattr(b"security.selinux", b"label"),
+    );
+    b.add_hardlink(&[b"s2"], link);
+    b.add_hardlink(&[b"sub", b"s3"], link);
+    let (image_id, _) = b.finish(&store);
+
+    let out = small_disk(&tmp, &store, &image_id, &tmp.path.join("work"), "a.ext4");
+    let first = debugfs_stat(&out, b"/s1", &scratch);
+    for path in [b"/s1".as_slice(), b"/s2", b"/sub/s3"] {
+        let st = debugfs_stat(&out, path, &scratch);
+        assert_eq!(
+            (st.ino, st.links, st.uid, st.gid, st.kind.as_str()),
+            (first.ino, 3, 4242, 4343, "symlink"),
+            "{}",
+            String::from_utf8_lossy(path)
+        );
+        assert_eq!(st.mtime_hex, first.mtime_hex);
+        assert_eq!(st.fast_link_dest.as_deref(), Some("target"));
+        assert_eq!(
+            debugfs_ea_get(&out, path, b"security.selinux", &scratch),
+            b"label"
+        );
+    }
+
+    // Nothing of the build's own time or user is on the disk: a later build is the same bytes.
+    std::thread::sleep(Duration::from_millis(1100));
+    let again = small_disk(&tmp, &store, &image_id, &tmp.path.join("work2"), "b.ext4");
+    assert!(fs::read(&out).unwrap() == fs::read(&again).unwrap());
+}
+
+#[test]
+fn attributes_the_host_adds_to_staged_entries_do_not_reach_the_disk() {
+    let tmp = TempDir::new("host-xattrs");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_dir(&[b"d"], NodeSpec::dir(0o755));
+    b.add_file(&store, &[b"f"], b"hi", NodeSpec::file(0o644));
+    b.add_file(&store, &[b"d", b"g"], b"g", NodeSpec::file(0o644));
+    b.add_file(
+        &store,
+        &[b"kept"],
+        b"k",
+        NodeSpec::file(0o644).xattr(b"user.keep", b"v"),
+    );
+    b.add_symlink(&[b"l"], b"f", NodeSpec::symlink());
+    let (image_id, _) = b.finish(&store);
+
+    // A default ACL on the work directory: every file and directory created under it inherits
+    // an ACL, which `mke2fs -d` would copy onto the disk.
+    let acl_dir = tmp.path.join("work-acl");
+    fs::create_dir_all(&acl_dir).unwrap();
+    let mut acl = vec![2u8, 0, 0, 0];
+    for (tag, perm, id) in [
+        (0x01u16, 7u16, u32::MAX),
+        (0x02, 7, 65_534),
+        (0x04, 5, u32::MAX),
+        (0x10, 7, u32::MAX),
+        (0x20, 5, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    rustix::fs::setxattr(
+        &acl_dir,
+        "system.posix_acl_default",
+        &acl,
+        rustix::fs::XattrFlags::empty(),
+    )
+    .expect("this test needs its temporary directory on a file system with POSIX ACLs");
+    let probe = acl_dir.join("probe");
+    fs::write(&probe, b"").unwrap();
+    let mut names = [0u8; 256];
+    let len = rustix::fs::llistxattr(&probe, names.as_mut_slice()).unwrap();
+    assert!(
+        String::from_utf8_lossy(&names[..len]).contains("system.posix_acl_access"),
+        "the default ACL was not inherited, so this test would prove nothing"
+    );
+    fs::remove_file(&probe).unwrap();
+
+    let with_acl = small_disk(&tmp, &store, &image_id, &acl_dir, "acl.ext4");
+    for path in [b"/".as_slice(), b"/f", b"/d", b"/d/g", b"/l"] {
+        let list = debugfs_ea_list(&with_acl, path, &scratch);
+        assert!(
+            !list.contains("Extended attributes"),
+            "{} carries {list:?}",
+            String::from_utf8_lossy(path)
+        );
+    }
+    let kept = debugfs_ea_list(&with_acl, b"/kept", &scratch);
+    assert!(
+        kept.contains("user.keep") && !kept.contains("posix_acl"),
+        "{kept:?}"
+    );
+
+    let plain = small_disk(
+        &tmp,
+        &store,
+        &image_id,
+        &tmp.path.join("work-plain"),
+        "plain.ext4",
+    );
+    assert!(fs::read(&with_acl).unwrap() == fs::read(&plain).unwrap());
+}
+
+#[test]
+fn tools_run_with_the_builders_configuration_and_a_cleared_environment() {
+    let tmp = TempDir::new("tool-env");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_file(&store, &[b"f"], b"hi", NodeSpec::file(0o644));
+    let (image_id, _) = b.finish(&store);
+
+    let real = root_disk_tools().expect("root_disk_tools");
+    let wrap = |name: &str, tool: &Path| {
+        let script = tmp.path.join(format!("{name}-wrapper"));
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n/usr/bin/env > '{}'\nexec '{}' \"$@\"\n",
+                tmp.path.join(format!("{name}.env")).display(),
+                tool.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+    let tools = RootDiskTools {
+        mke2fs: wrap("mke2fs", &real.mke2fs),
+        debugfs: wrap("debugfs", &real.debugfs),
+    };
+    let out = tmp.path.join("out.ext4");
+    let opts = RootDiskOptions::new(64 * 1024 * 1024, tmp.path.join("work"));
+    build_root_disk_with_tools(&store, &image_id, &opts, &out, &tools).expect("build");
+
+    // What the shell itself adds is allowed; nothing of this process's environment is.
+    assert!(std::env::var_os("PATH").is_some());
+    let env_of = |name: &str| {
+        let raw = fs::read_to_string(tmp.path.join(format!("{name}.env"))).unwrap();
+        let mut vars: Vec<(String, String)> = raw
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .filter(|(k, _)| !["PWD", "OLDPWD", "SHLVL", "_"].contains(&k.as_str()))
+            .collect();
+        vars.sort();
+        vars
+    };
+    let fixed = |extra: &[(&str, &str)]| {
+        let mut vars: Vec<(String, String)> = [
+            ("E2FSPROGS_FAKE_TIME", "1700000000"),
+            ("LC_ALL", "C"),
+            ("TZ", "UTC"),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        vars.sort();
+        vars
+    };
+    assert_eq!(env_of("debugfs"), fixed(&[]));
+    let mke2fs_env = env_of("mke2fs");
+    let conf = mke2fs_env
+        .iter()
+        .find(|(k, _)| k == "MKE2FS_CONFIG")
+        .map(|(_, v)| v.clone())
+        .expect("MKE2FS_CONFIG is set");
+    assert!(
+        conf.ends_with("/mke2fs.conf") && conf.contains("/work/.vd-"),
+        "{conf}"
+    );
+    assert_eq!(mke2fs_env, fixed(&[("MKE2FS_CONFIG", &conf)]));
+
+    let stats = String::from_utf8_lossy(&run_debugfs_r(&out, "stats")).into_owned();
+    let field = |name: &str| {
+        stats
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap_or_else(|| panic!("no {name} in {stats}"))
+            .trim()
+            .to_owned()
+    };
+    let mut features: Vec<String> = field("Filesystem features:")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    features.sort();
+    assert_eq!(
+        features,
+        [
+            "64bit",
+            "dir_index",
+            "dir_nlink",
+            "ext_attr",
+            "extent",
+            "extra_isize",
+            "filetype",
+            "flex_bg",
+            "has_journal",
+            "huge_file",
+            "large_file",
+            "metadata_csum",
+            "resize_inode",
+            "sparse_super",
+        ]
+    );
+    assert_eq!(field("Inode size:"), "256");
+    assert_eq!(field("Inode count:"), "4096");
+}
+
+#[test]
+fn device_numbers_and_paths_the_tools_cannot_take_are_refused_by_name() {
+    let tmp = TempDir::new("refusals");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let build = |b: ImageTreeBuilder, label: &str| {
+        let (image_id, _) = b.finish(&store);
+        let opts = RootDiskOptions::new(64 * 1024 * 1024, tmp.path.join("work"));
+        let out = tmp.path.join(format!("{label}.ext4"));
+        let err = build_root_disk(&store, &image_id, &opts, &out).expect_err(label);
+        assert!(!out.exists());
+        err
+    };
+
+    for (major, minor) in [(4096, 0), (5000, 3), (1, 65_536)] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        b.add_char_device(&[b"dev"], major, minor, NodeSpec::file(0o600));
+        match build(b, "device") {
+            ImageError::InvalidFormat(msg) => {
+                assert!(
+                    msg.contains(&format!("{major}:{minor}")) && msg.contains("/dev"),
+                    "{msg}"
+                );
+            }
+            other => panic!("unexpected error for {major}:{minor}: {other}"),
+        }
+    }
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let name = [b'd'; 200];
+    let mut path: Vec<&[u8]> = vec![name.as_slice(); 20];
+    b.add_dir(&path, NodeSpec::dir(0o755));
+    // 4,091 bytes: inside what an image may hold, too long once the work directory is in front.
+    let leaf = [b'l'; 70];
+    path.push(leaf.as_slice());
+    b.add_file(&store, &path, b"x", NodeSpec::file(0o644));
+    match build(b, "long-path") {
+        ImageError::InvalidPath(msg) => {
+            assert!(
+                msg.contains("does not fit under the work directory"),
+                "{msg}"
+            );
+        }
+        other => panic!("unexpected error for a long path: {other}"),
+    }
+    assert_eq!(dir_entry_count(&tmp.path.join("work")), 0);
+}
