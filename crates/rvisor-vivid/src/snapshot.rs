@@ -817,7 +817,7 @@ mod tests {
         let (cfg, platform_cfg, isa, devices) = sample_with_disk();
         let magic = HostArch::SNAPSHOT_MAGIC;
         let blob = encode_snapshot(magic, &cfg, &platform_cfg, &isa, &devices, b"view").unwrap();
-        for pos in [12, blob.len() - 1] {
+        for pos in (12..44).chain([blob.len() - 1]) {
             let mut changed = blob.clone();
             changed[pos] ^= 1;
             assert_eq!(

@@ -8607,7 +8607,12 @@ mod x86_64_machine_tests {
             return;
         }
         let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
-        let mut machine = X86_64Machine::start(spinner_config(), &mut Cursor::new(elf)).unwrap();
+        // Two vCPUs and twice the RAM of the one-vCPU machine the probe builds.
+        let config = MachineConfig {
+            ram_bytes: 2 * MIN_RAM_BYTES,
+            ..spinner_config()
+        };
+        let mut machine = X86_64Machine::start(config, &mut Cursor::new(elf)).unwrap();
         machine.pause().unwrap();
         let state = machine.save_state().unwrap();
         assert_eq!(machine.stop(), MachineExit::Stopped);
