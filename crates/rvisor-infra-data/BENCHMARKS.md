@@ -10179,3 +10179,399 @@ queue_get_one_call clients=64  ops/s=     109 client mean_us=  597653 p50_us= 31
 bench exit=0
 === end: load average: 32.89, 18.77, 14.09
 ```
+
+---
+
+## Active-Object Reaper Registry (#1802)
+
+### Commands
+
+```bash
+cargo bench -p rvisor-infra-data --bench reaper
+cargo bench -p rvisor-infra-data --bench reaper -- --only-idle
+cargo bench -p rvisor-infra-data --bench reaper -- --only-design-model
+cargo bench -p rvisor-infra-data --bench object_scan
+```
+
+### Environment
+
+- **Commits compared**:
+  - Pre-#1752 vs `main`: `4797f5153af05312beff77bbc1f08253b4b01aca` vs `557849b8e00eb73c1abcc9ecafaef572fde8d3a9` (5 alternated rounds in one sitting).
+  - Old vs New: `557849b8e00eb73c1abcc9ecafaef572fde8d3a9` (`main`) vs `c1a12cc5`, called `this change` below (3 alternated rounds each of `reaper` and `object_scan`, plus 3 rounds of `--only-design-model`, all in one sitting).
+- **Toolchain & profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--bench` (`release` optimised profile).
+- **Machine**: Shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs). Because the host is shared, 1-minute load average is recorded with every run and spreads across all rounds are reported below.
+
+### Summary Tables
+
+#### 1. `Reaper tick` — `main` (`557849b8`) vs `this change` (3 alternated rounds, 1-min load 6.99–10.18)
+
+| Workload | `main` median (range across 3 rounds) | `this change` median (range across 3 rounds) | Speedup |
+|---|---:|---:|---:|
+| `benches/reaper`: 10,000 idle objects | 0.312 ms (0.306–0.337 ms) | 0.0001 ms (0.0001–0.0001 ms) | ~3,100x |
+| `benches/reaper`: 1,000,000 idle objects | 109.115 ms (101.006–109.751 ms) | 0.0001 ms (0.0001–0.0001 ms) | ~1,000,000x |
+| `benches/reaper`: 1,000,000 objects, 1,000 active (333Q/333L/334R) | 109.838 ms (107.224–111.219 ms) | 0.0218 ms (0.0209–0.0244 ms) | ~5,038x |
+| `benches/reaper`: 1,000,000 objects, 100,000 active (33,333Q/33,333L/33,334R) | 120.251 ms (117.013–122.146 ms) | 6.2126 ms (5.8276–8.0817 ms) | ~19.4x |
+| `benches/object_scan`: 10,000 idle objects (load 5.52–6.77) | 0.302 ms (0.294–0.305 ms) | 0.000 ms (0.000–0.000 ms) | >1,000x |
+| `benches/object_scan`: 1,000,000 idle objects (load 5.52–6.77) | 103.556 ms (101.692–110.092 ms) | 0.000 ms (0.000–0.000 ms) | >100,000x |
+
+#### 2. `Create+Delete churn` (1,000,000 objects, 4 threads, background reaper running every 25 ms)
+
+| Benchmark row | `main` throughput / p99 / max (range across 3 rounds) | `this change` throughput / p99 / max (range across 3 rounds) |
+|---|---|---|
+| `benches/reaper` (load 6.99–10.18) | 58,938 ops/s (55,146–58,969) / p99 54.9–353.9 us / max 43.7–51.2 ms | 138,020 ops/s (131,221–146,612) / p99 43.2–46.7 us / max 5.40–5.75 ms |
+| `benches/object_scan`, no viewer (load 5.52–6.77) | 44,702 ops/s (36,364–48,375) / p99 424.1–432.8 us / max 41.9–43.0 ms | 138,809 ops/s (120,317–142,414) / p99 43.9–74.8 us / max 0.62–3.62 ms |
+| `benches/object_scan`, +1 viewer (load 5.52–6.77) | 26,609 ops/s (24,543–29,510) / p99 520.5–716.8 us / max 42.9–44.0 ms | 95,728 ops/s (91,298–105,073) / p99 103.0–415.5 us / max 1.62–3.04 ms |
+
+#### 3. Hot-path registration cost (background reaper running every 25 ms, load 6.99–10.18)
+
+| Hot path | `main` median ops/s (range) / p50 | `this change` median ops/s (range) / p50 | Assessment |
+|---|---|---|---|
+| Queue get+ack (MR, 64B, 1 msg) | 21,028 (20,437–21,449) / 45.5–46.6 us | 21,177 (20,788–21,406) / 45.4–45.8 us | Within noise (1 `Acquire` load) |
+| Lock acquire+release (Exclusive, TTL) | 21,059 (19,945–21,243) / 45.8–47.1 us | 21,386 (21,051–21,425) / 45.4–46.6 us | Within noise (1 `Acquire` load) |
+| Ring long-poll (RVRP park + wake, 64B) | 13,944 (10,717–17,515) / 55.2–62.3 us | 14,217 (6,919–14,915) / 61.0–61.6 us | Within shared-host scheduling spread |
+
+#### 4. Design comparison & safety-net audit model (1,000,000 objects, 3 rounds, load 8.66–9.06)
+
+| Model row | Median (range across 3 rounds) |
+|---|---:|
+| Safety-net non-cloning full scan (`1,000,000` idle, under `catalog.read()`) | 50.123 ms (48.650–50.732 ms) |
+| Active-Weak (`HashMap<u64, Weak<Entry>>`, zero catalog lock) — 1,000 active | 0.017 ms (0.016–0.017 ms) |
+| Active-ID+cat (`HashSet<u64>` + `catalog.read()` lookup) — 1,000 active | 0.022 ms (0.022–0.023 ms) |
+| Active-Weak (`HashMap<u64, Weak<Entry>>`, zero catalog lock) — 100,000 active | 1.916 ms (1.867–1.949 ms) |
+| Active-ID+cat (`HashSet<u64>` + `catalog.read()` lookup) — 100,000 active | 4.423 ms (4.361–4.540 ms) |
+| Expiry-Heap (`BTreeSet<(u64, u64)>`) peek when nothing due — 100,000 active | 0.000 ms (0.000–0.000 ms) |
+| Expiry-Heap (`BTreeSet<(u64, u64)>`) per-op remove+insert (100k heap, 1t) | 89.1 ns/op (88.2–89.4 ns/op) |
+
+#### 5. The #1752 question: pre-#1752 (`4797f515`) vs `main` (`557849b8`), 5 alternated rounds (load 6.40–7.97)
+
+| Catalog size | pre-#1752 (`4797f515`) median (range) | `main` (`557849b8`) median (range) | Delta |
+|---|---:|---:|---:|
+| 10,000 idle objects | 0.233 ms (0.223–0.241 ms) | 0.307 ms (0.292–0.335 ms) | +0.074 ms (+32%) |
+| 1,000,000 idle objects | 94.726 ms (89.626–95.609 ms) | 108.269 ms (104.495–109.469 ms) | +13.543 ms (+14%, per-round +8.9 to +19.8 ms) |
+
+### After the first review (`e8adae95`)
+
+The review found two things in this record. The `main` side of tables 1 to 3 was measured with an edited copy of `benches/reaper.rs` that was not committed (the committed file called a hook, `reaper_full_scan_audit_pass`, that `main` does not have), so those rows could not be run again. And the registry changed in the review: it is keyed by a per-entry key instead of the object id, the registered flag became a three-valued state, and an entry that leaves the catalog is retired.
+
+The hook is removed and the bench no longer prints the audit row of table 4 (that row was measured at `c1a12cc5`, which had the hook), so `benches/reaper.rs` now builds unchanged against `main`'s sources, and the comparison was run again. This section replaces tables 1 to 3 for `benches/reaper`; the `object_scan` rows and table 5 were not rerun.
+
+- **`this change`**: `e8adae95`, `cargo bench -p rvisor-infra-data --bench reaper`.
+- **`main`**: the same checkout with the crate's sources from `main`: `git checkout 557849b8 -- crates/rvisor-infra-data/src`, then the same command. The bench file, the manifest and every other crate are those of `e8adae95` (which differs from `557849b8` only inside this crate).
+- The two binaries were built once each and run in alternation, three rounds, in one sitting. Toolchain, profile and machine as above; 1-minute load average 7.67–9.43, recorded with each run below.
+
+| Row | `main` (`557849b8`) median (range, 3 rounds) | `this change` (`e8adae95`) median (range, 3 rounds) |
+|---|---:|---:|
+| Tick, 10,000 idle objects | 0.3014 ms (0.2972–0.3289) | 0.0001 ms (0.0001–0.0001) |
+| Tick, 1,000,000 idle objects | 102.15 ms (101.30–106.44) | 0.0001 ms (0.0001–0.0001) |
+| Tick, 1,000,000 objects, 1,000 active | 111.55 ms (104.37–118.99) | 0.0219 ms (0.0215–0.0248) |
+| Tick, 1,000,000 objects, 100,000 active | 117.69 ms (116.61–121.35) | 7.40 ms (6.98–7.67) |
+| Create+delete churn, 1,000,000 objects, 4 threads | 44,199 ops/s (39,715–62,714); p99 49.3–448.9 us; max 42.4–42.8 ms | 145,286 ops/s (137,714–150,838); p99 41.5–45.6 us; max 5.43–5.53 ms |
+| Queue get+ack | 20,999 ops/s (20,973–21,412); p50 45.7–46.5 us | 21,474 ops/s (21,427–21,789); p50 44.7–45.7 us |
+| Lock acquire+release | 21,078 ops/s (21,061–21,501); p50 45.4–46.3 us | 21,175 ops/s (21,087–21,430); p50 45.6–46.3 us |
+| Ring long-poll | 10,875 ops/s (10,803–15,183); p99 89.9–912.6 us | 13,464 ops/s (7,196–14,669); p99 87.8–1,033.2 us |
+
+What this shows: the tick and churn rows are far outside the spread in every round, and the conclusion of the first measurement stands with the reworked registry. The 100,000-active tick is 7.0–7.7 ms here against 5.8–8.1 ms before the rework, which overlap. The queue and lock rows overlap between the two sides, so registration on those paths is not measurable on this host. The ring row is bimodal on both sides (a p99 near 90 us or near 1 ms, run by run) and decides nothing.
+
+Not measured: arm64, a host without other load, a catalog larger than 1,000,000 objects, and a snapshot restore that replaces a large catalog: `replace_all` does one store per replaced entry with the catalog's write lock and the three registry locks held, after a restore that has already decoded every object under that catalog lock.
+
+#### Raw output, three alternated rounds (`main` sources vs `e8adae95`)
+
+```text
+=== ROUND 1: main (557849b8) | load average: 9.03 7.94 8.80 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.2972 ms  (0.2884-0.6292, 5 calls)
+  seeded 1000000 idle objs in 1432.3 ms
+Reaper tick, 1000000 idle catalog                    med 102.1478 ms  (101.2220-106.8076, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1100.8 ms
+Reaper tick, 1000000 objs (1000 active)              med 118.9933 ms  (108.5738-149.0565, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1262.5 ms
+Reaper tick, 1000000 objs (100000 active)            med 117.6885 ms  (116.1954-122.6331, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1008.9 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)         44199 ops/s  p50=   25.2us  p99=  428.9us  max= 42843.1us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20999 ops/s  p50=   46.1us  p99=   66.4us  max=  1034.3us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21501 ops/s  p50=   45.4us  p99=   62.9us  max=   435.6us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          15183 ops/s  p50=   61.3us  p99=   89.9us  max=  1262.4us  (n=20000)
+=== ROUND 1: this change | load average: 8.26 7.84 8.75 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0020, 5 calls)
+  seeded 1000000 idle objs in 1525.1 ms
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0019, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1114.1 ms
+Reaper tick, 1000000 objs (1000 active)              med   0.0248 ms  (0.0218-0.1187, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1284.5 ms
+Reaper tick, 1000000 objs (100000 active)            med   6.9768 ms  (5.1212-10.9089, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1016.9 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)        137714 ops/s  p50=   25.0us  p99=   45.6us  max=  5431.8us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21789 ops/s  p50=   44.7us  p99=   65.1us  max=   492.0us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21175 ops/s  p50=   45.9us  p99=   65.7us  max=   923.5us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          14669 ops/s  p50=   61.9us  p99=   87.8us  max=  1274.8us  (n=20000)
+=== ROUND 2: main (557849b8) | load average: 8.18 7.85 8.73 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.3289 ms  (0.2984-0.6043, 5 calls)
+  seeded 1000000 idle objs in 1456.0 ms
+Reaper tick, 1000000 idle catalog                    med 101.2953 ms  (100.2855-110.2988, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1092.2 ms
+Reaper tick, 1000000 objs (1000 active)              med 111.5483 ms  (108.5394-115.0747, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1272.7 ms
+Reaper tick, 1000000 objs (100000 active)            med 121.3540 ms  (119.5322-126.2063, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1022.4 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)         62714 ops/s  p50=   25.5us  p99=   49.3us  max= 42402.4us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20973 ops/s  p50=   46.5us  p99=   67.3us  max=   671.3us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21078 ops/s  p50=   46.3us  p99=   65.0us  max=   772.0us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          10875 ops/s  p50=   61.9us  p99=  901.8us  max=  1452.1us  (n=20000)
+=== ROUND 2: this change | load average: 8.29 7.91 8.73 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0016, 5 calls)
+  seeded 1000000 idle objs in 1425.1 ms
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0018, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1112.5 ms
+Reaper tick, 1000000 objs (1000 active)              med   0.0219 ms  (0.0215-0.1181, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1282.0 ms
+Reaper tick, 1000000 objs (100000 active)            med   7.6663 ms  (5.5134-11.0028, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1017.1 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)        150838 ops/s  p50=   25.0us  p99=   41.5us  max=  5531.2us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21427 ops/s  p50=   45.7us  p99=   63.3us  max=   320.1us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21087 ops/s  p50=   46.3us  p99=   64.9us  max=   808.2us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          13464 ops/s  p50=   48.5us  p99=  910.9us  max=  1359.8us  (n=20000)
+=== ROUND 3: main (557849b8) | load average: 9.43 8.20 8.82 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.3014 ms  (0.2728-0.5516, 5 calls)
+  seeded 1000000 idle objs in 1429.6 ms
+Reaper tick, 1000000 idle catalog                    med 106.4400 ms  (105.8384-111.3226, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1077.4 ms
+Reaper tick, 1000000 objs (1000 active)              med 104.3709 ms  (102.4872-110.7187, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1263.8 ms
+Reaper tick, 1000000 objs (100000 active)            med 116.6122 ms  (114.1238-125.3613, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1003.4 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)         39715 ops/s  p50=   25.2us  p99=  448.9us  max= 42412.7us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21412 ops/s  p50=   45.7us  p99=   64.6us  max=   360.8us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21061 ops/s  p50=   46.1us  p99=   65.2us  max=   904.4us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          10803 ops/s  p50=   62.0us  p99=  912.6us  max=  1364.0us  (n=20000)
+=== ROUND 3: this change | load average: 7.67 7.89 8.70 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0023, 5 calls)
+  seeded 1000000 idle objs in 1425.0 ms
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0015, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1079.2 ms
+Reaper tick, 1000000 objs (1000 active)              med   0.0215 ms  (0.0212-0.1083, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1272.7 ms
+Reaper tick, 1000000 objs (100000 active)            med   7.4039 ms  (6.1602-10.9826, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1024.8 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)        145286 ops/s  p50=   24.9us  p99=   44.2us  max=  5436.4us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21474 ops/s  p50=   45.5us  p99=   62.8us  max=   849.6us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21430 ops/s  p50=   45.6us  p99=   62.5us  max=   788.7us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)           7196 ops/s  p50=   61.6us  p99= 1033.2us  max=  1389.5us  (n=20000)
+=== END | load average: 7.34 7.81 8.66 ===
+```
+
+### Decision
+
+1. **Split Active-Weak Registry + a per-entry registered state + `BTreeSet` standalone expiry** was chosen over both `HashSet<u64>` + `catalog.read()` and a universal per-kind expiry heap:
+   - Compared to `HashSet<u64>` + `catalog.read()`, `HashMap<u64, Weak<ObjectEntry>>` is **2.3x faster** at 100,000 active objects in the model (1.92 ms vs 4.42 ms) (table 4, measured at `c1a12cc5` and not rerun) and eliminates `catalog.read()` from `tick_reaper()` completely. In the rerun after the first review (`benches/reaper`), create+delete at 1,000,000 objects goes from **44,199 ops/s** (39,715–62,714) to **145,286 ops/s** (137,714–150,838) and its longest call from **42.4–42.8 ms** to **5.43–5.53 ms**; the `object_scan` rows of table 2 were not rerun.
+   - Compared to a per-kind expiry heap, a `BTreeSet` of `(expiry, object id, entry key)` is used for **immutable** standalone ephemeral expiries (O(1) peek, zero hot-path updates), while mutable primitives use a per-entry registered state (idle, registered, retired) + `HashMap<u64, Weak<ObjectEntry>>` keyed by the entry's own key (zero global lock on steady-state hot paths, avoiding ~89 ns/op serialized mutex updates, while still supporting Ring `is_cancelled()` per-tick polling and `RWLock` multi-holder TTLs without modifying `rvisor-lease`). Even at 100,000 active objects, a full tick takes **7.40 ms** (6.98–7.67 in the rerun; 5.8–8.1 before the rework), under the 25 ms interval.
+2. **No periodic full-catalog pass, and none on taking leadership**: a pass over 1,000,000 idle objects is what the tick on `main` does, 101–106 ms in the rounds after the first review, with `catalog.read()` held while it copies the entry list; creates and deletes on `main` show a 42 ms maximum in the same rounds and 5.5 ms with the registry. A periodic pass would bring that hold back and would hide a missed registration. Instead every change that gives an object something to expire registers it where it is applied (the leader's handlers, `apply_wal_command` on every node and at start-up), and a snapshot restore builds the registry from the restored objects (`restore_snapshot_unlocked`). The first version also walked the catalog once when a node took leadership without restoring a snapshot; that pass is removed, since start-up replay already relied on registration at apply and no test could tell the pass from a no-op.
+3. **#1752 attribution**: before #1752 (`4797f515`), a 1,000,000-object idle tick already took **94.7 ms** (89.6–95.6 ms) due to cloning 1M `Arc`s and scanning `by_id`. Adding #1752's per-dict `has_scan_index()` atomic read across 500,000 idle dicts added **+13.5 ms** (+8.9 to +19.8 ms per round), accounting for most of the ~20 ms step the reviewer observed.
+
+### Raw Output
+
+#### Pre-#1752 (`4797f515`) vs `main` (`557849b8`), 5 alternated rounds
+
+```text
+=== START LOAD ===
+load average: 7.97, 9.00, 7.76
+--- ROUND 1: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.241 ms  (0.210-0.415, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   95.609 ms  (95.028-100.815, 5 calls)
+--- ROUND 1: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.307 ms  (0.276-0.600, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  104.495 ms  (102.726-109.740, 5 calls)
+--- ROUND 2: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.233 ms  (0.218-0.456, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   94.726 ms  (94.581-99.875, 5 calls)
+--- ROUND 2: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.310 ms  (0.279-0.582, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.298 ms  (108.212-112.760, 5 calls)
+--- ROUND 3: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.223 ms  (0.209-0.414, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   89.626 ms  (89.174-95.607, 5 calls)
+--- ROUND 3: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.295 ms  (0.280-0.550, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.469 ms  (109.120-114.766, 5 calls)
+--- ROUND 4: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.234 ms  (0.213-0.420, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   94.139 ms  (93.306-98.469, 5 calls)
+--- ROUND 4: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.292 ms  (0.266-0.553, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  108.269 ms  (106.647-112.384, 5 calls)
+--- ROUND 5: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.231 ms  (0.219-0.426, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   95.530 ms  (94.168-100.949, 5 calls)
+--- ROUND 5: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.335 ms  (0.284-0.596, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  104.926 ms  (104.415-110.384, 5 calls)
+=== END LOAD ===
+load average: 6.40, 8.49, 7.64
+```
+
+#### `benches/reaper` — `main` (`557849b8`) vs `this change`, 3 alternated rounds + design model
+
+```text
+=== ROUND 1: OLD (main 557849b8) | load average: 6.99, 5.95, 6.06 ===
+Reaper tick, 10000 idle catalog                      med    0.337 ms  (0.299-0.595, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  101.006 ms  (99.488-108.307, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med  107.224 ms  (105.329-112.607, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med  120.251 ms  (119.815-125.841, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)         55146 ops/s  p50=   25.6us  p99=  353.9us  max= 51173.9us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21449 ops/s  p50=   45.5us  p99=   66.1us  max=   689.6us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21243 ops/s  p50=   45.8us  p99=   66.1us  max=   977.3us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          17515 ops/s  p50=   55.2us  p99=   83.0us  max=   903.0us  (n=20000)
+
+=== ROUND 1: NEW (this change) | load average: 7.16, 6.06, 6.10 ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0018, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0014, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med   0.0244 ms  (0.0211-0.1148, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med   5.8276 ms  (4.7508-10.8266, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)        138020 ops/s  p50=   25.1us  p99=   43.2us  max=  5397.1us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21406 ops/s  p50=   45.8us  p99=   63.7us  max=   286.2us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21425 ops/s  p50=   45.4us  p99=   66.6us  max=   890.2us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          14217 ops/s  p50=   61.0us  p99=  510.4us  max=  1448.4us  (n=20000)
+
+=== ROUND 2: OLD (main 557849b8) | load average: 7.06, 6.12, 6.12 ===
+Reaper tick, 10000 idle catalog                      med    0.312 ms  (0.288-0.522, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.751 ms  (109.424-114.807, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med  109.838 ms  (108.356-114.226, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med  122.146 ms  (121.547-128.889, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)         58938 ops/s  p50=   25.9us  p99=   54.9us  max= 48490.6us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20437 ops/s  p50=   46.6us  p99=   74.5us  max=  1240.3us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           19945 ops/s  p50=   47.1us  p99=   76.2us  max=  1117.2us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          13944 ops/s  p50=   62.3us  p99=  449.6us  max=  1366.6us  (n=20000)
+
+=== ROUND 2: NEW (this change) | load average: 9.29, 6.68, 6.30 ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0024, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0021, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med   0.0218 ms  (0.0215-0.1088, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med   8.0817 ms  (6.5478-11.2844, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)        131221 ops/s  p50=   25.7us  p99=   46.7us  max=  5745.2us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21177 ops/s  p50=   45.4us  p99=   67.3us  max=  1135.9us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21051 ops/s  p50=   46.6us  p99=   65.8us  max=   757.4us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)           6919 ops/s  p50=   61.6us  p99= 1058.9us  max=  1412.0us  (n=20000)
+
+=== ROUND 3: OLD (main 557849b8) | load average: 9.35, 6.89, 6.38 ===
+Reaper tick, 10000 idle catalog                      med    0.306 ms  (0.278-0.575, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.115 ms  (108.260-112.914, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med  111.219 ms  (109.514-120.294, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med  117.013 ms  (115.839-125.996, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)         58969 ops/s  p50=   25.9us  p99=  266.1us  max= 43668.5us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21028 ops/s  p50=   46.0us  p99=   68.3us  max=  1020.4us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21059 ops/s  p50=   46.3us  p99=   66.6us  max=  1039.7us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          10717 ops/s  p50=   61.8us  p99=  842.9us  max=  1422.8us  (n=20000)
+
+=== ROUND 3: NEW (this change) | load average: 10.18, 7.25, 6.51 ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0016, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0014, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med   0.0209 ms  (0.0207-0.1157, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med   6.2126 ms  (5.3157-11.3688, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)        146612 ops/s  p50=   24.9us  p99=   44.1us  max=  5505.8us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20788 ops/s  p50=   45.8us  p99=   67.0us  max=   992.1us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21386 ops/s  p50=   45.9us  p99=   62.6us  max=    99.4us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          14915 ops/s  p50=   61.4us  p99=   94.6us  max=  1279.7us  (n=20000)
+
+=== DESIGN MODEL (3 rounds, load 8.61-9.06) ===
+--- ROUND 1 (load 9.06) ---
+Safety-net non-cloning full scan (1000000 idle)      med   48.650 ms  (48.252-50.225, 5 calls)
+Model Active-Weak (1000000 total, 1000 active)       med    0.017 ms  (0.017-0.019, 5 calls)
+Model Active-ID+cat (1000000 total, 1000 active)     med    0.023 ms  (0.022-0.038, 5 calls)
+Model Expiry-Heap peek (1000000 total, 1000 active)  med    0.000 ms  (0.000-0.000, 5 calls)
+Model Active-Weak (1000000 total, 100000 active)     med    1.867 ms  (1.809-3.221, 5 calls)
+Model Active-ID+cat (1000000 total, 100000 active)   med    4.423 ms  (4.177-5.605, 5 calls)
+Model Expiry-Heap peek (1000000 total, 100000 active) med    0.000 ms  (0.000-0.001, 5 calls)
+Model Expiry-Heap per-op update (100k heap, 1t)      med     89.4 ns/op (88.8-91.8, 5x100k)
+--- ROUND 2 (load 9.06) ---
+Safety-net non-cloning full scan (1000000 idle)      med   50.732 ms  (50.443-53.218, 5 calls)
+Model Active-Weak (1000000 total, 1000 active)       med    0.016 ms  (0.016-0.019, 5 calls)
+Model Active-ID+cat (1000000 total, 1000 active)     med    0.022 ms  (0.021-0.023, 5 calls)
+Model Expiry-Heap peek (1000000 total, 1000 active)  med    0.000 ms  (0.000-0.000, 5 calls)
+Model Active-Weak (1000000 total, 100000 active)     med    1.949 ms  (1.863-3.004, 5 calls)
+Model Active-ID+cat (1000000 total, 100000 active)   med    4.540 ms  (4.402-5.403, 5 calls)
+Model Expiry-Heap peek (1000000 total, 100000 active) med    0.000 ms  (0.000-0.001, 5 calls)
+Model Expiry-Heap per-op update (100k heap, 1t)      med     88.2 ns/op (87.8-92.1, 5x100k)
+--- ROUND 3 (load 8.66) ---
+Safety-net non-cloning full scan (1000000 idle)      med   50.123 ms  (49.850-51.934, 5 calls)
+Model Active-Weak (1000000 total, 1000 active)       med    0.017 ms  (0.017-0.019, 5 calls)
+Model Active-ID+cat (1000000 total, 1000 active)     med    0.022 ms  (0.022-0.024, 5 calls)
+Model Expiry-Heap peek (1000000 total, 1000 active)  med    0.000 ms  (0.000-0.000, 5 calls)
+Model Active-Weak (1000000 total, 100000 active)     med    1.916 ms  (1.907-3.151, 5 calls)
+Model Active-ID+cat (1000000 total, 100000 active)   med    4.361 ms  (4.220-5.375, 5 calls)
+Model Expiry-Heap peek (1000000 total, 100000 active) med    0.000 ms  (0.000-0.002, 5 calls)
+Model Expiry-Heap per-op update (100k heap, 1t)      med     89.1 ns/op (88.0-90.9, 5x100k)
+```
+
+#### `benches/object_scan` — `main` (`557849b8`) vs `this change`, 3 alternated rounds (load 5.52–6.77)
+
+```text
+=== OBJECT_SCAN ROUND 1: OLD (main 557849b8) | load average: 6.51, 6.78, 6.40 ===
+Reaper tick, 1000000-object catalog              med  101.692 ms  (97.787-110.180, 5 calls)
+Create+Delete churn (4t, no viewer)               36364 ops/s  p50=   25.1us  p99=  432.8us  max= 41910.5us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               24543 ops/s  p50=   26.3us  p99=  609.9us  max= 44029.0us  (n=40000)
+Reaper tick, 10k catalog                         med    0.294 ms  (0.279-0.521, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     151377 ops/s  p50=   24.6us  p99=   42.7us  max=  5284.5us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     133543 ops/s  p50=   24.6us  p99=   63.6us  max=  5250.3us  (n=40000)
+
+=== OBJECT_SCAN ROUND 1: NEW (this change) | load average: 6.77, 6.81, 6.42 ===
+Reaper tick, 1000000-object catalog              med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn (4t, no viewer)              120317 ops/s  p50=   25.0us  p99=   74.8us  max=   618.1us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               95728 ops/s  p50=   25.1us  p99=  415.5us  max=  3039.6us  (n=40000)
+Reaper tick, 10k catalog                         med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     133548 ops/s  p50=   24.6us  p99=   44.7us  max=  5139.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     124485 ops/s  p50=   24.8us  p99=   54.1us  max=  4601.1us  (n=40000)
+
+=== OBJECT_SCAN ROUND 2: OLD (main 557849b8) | load average: 6.44, 6.74, 6.40 ===
+Reaper tick, 1000000-object catalog              med  103.556 ms  (102.518-109.829, 5 calls)
+Create+Delete churn (4t, no viewer)               48375 ops/s  p50=   25.0us  p99=  424.1us  max= 42677.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               26609 ops/s  p50=   25.6us  p99=  716.8us  max= 43399.3us  (n=40000)
+Reaper tick, 10k catalog                         med    0.302 ms  (0.285-0.577, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     101782 ops/s  p50=   24.2us  p99=  337.8us  max=  5516.9us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     110735 ops/s  p50=   24.9us  p99=  347.5us  max=  3072.7us  (n=40000)
+
+=== OBJECT_SCAN ROUND 2: NEW (this change) | load average: 6.26, 6.67, 6.38 ===
+Reaper tick, 1000000-object catalog              med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn (4t, no viewer)              142414 ops/s  p50=   24.9us  p99=   44.4us  max=  3622.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               91298 ops/s  p50=   25.5us  p99=  388.7us  max=  1619.4us  (n=40000)
+Reaper tick, 10k catalog                         med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     137731 ops/s  p50=   25.0us  p99=   43.0us  max=  4864.4us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     131529 ops/s  p50=   24.8us  p99=   58.5us  max=  3446.5us  (n=40000)
+
+=== OBJECT_SCAN ROUND 3: OLD (main 557849b8) | load average: 5.54, 6.49, 6.33 ===
+Reaper tick, 1000000-object catalog              med  110.092 ms  (108.669-112.953, 5 calls)
+Create+Delete churn (4t, no viewer)               44702 ops/s  p50=   25.3us  p99=  429.9us  max= 43045.9us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               29510 ops/s  p50=   27.9us  p99=  520.5us  max= 42867.3us  (n=40000)
+Reaper tick, 10k catalog                         med    0.305 ms  (0.276-0.478, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     137502 ops/s  p50=   24.6us  p99=   48.8us  max=  5868.6us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     131686 ops/s  p50=   25.4us  p99=   63.0us  max=  3921.3us  (n=40000)
+
+=== OBJECT_SCAN ROUND 3: NEW (this change) | load average: 6.04, 6.54, 6.35 ===
+Reaper tick, 1000000-object catalog              med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn (4t, no viewer)              138809 ops/s  p50=   25.2us  p99=   43.9us  max=  1336.5us  (n=40000)
+Create+Delete churn (4t + 1 viewer)              105073 ops/s  p50=   25.4us  p99=  103.0us  max=  1721.6us  (n=40000)
+Reaper tick, 10k catalog                         med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     137852 ops/s  p50=   24.5us  p99=   46.5us  max=  5796.2us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     130405 ops/s  p50=   24.9us  p99=   65.2us  max=  4274.8us  (n=40000)
+```
