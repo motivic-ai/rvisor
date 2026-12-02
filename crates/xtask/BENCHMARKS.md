@@ -396,3 +396,40 @@ for i in 1 2 3; do echo "=== TRIAL $i ==="; cargo xtask bench hooks; done
 ```
 
 Not run here: arm64 Linux and bare-metal Linux (without WSL2 virtualization) were not measured on this host.
+
+## Vivid x86-64 guest kernel and root filesystem fixture (`fixtures --vivid`, 2026-12-01)
+
+What it is: Linux 6.1.193 built from `allnoconfig` plus `fixtures/vivid/x86_64.config` (`vmlinux`, `bzImage`), and a 64 MiB ext4 root filesystem written without root privileges (`mke2fs -d`) from the pinned static busybox, under `target/fixtures/x86_64-vivid/`. The 6.1 series is the one the Firecracker reference in #1353 was measured on (#1388).
+
+Why this is recorded: how long the builder takes decides whether it can run inside an ordinary test step. Nothing else is decided from these numbers.
+
+- Commit: the one that adds this revision of the record (its parent is `ad913c44`). `xtask` dev profile; the kernel build is `make -j96`.
+- Toolchain: `rustc 1.100.0`, `gcc 13.3.0`, GNU ld 2.42, `mke2fs` and `debugfs` 1.47.0.
+- Machine: x86-64 cloud VM, Intel Xeon 6975P-C, 96 cores online, ~743 GiB RAM, Ubuntu 24.04.5, Linux 7.0. Shared host: load average 5.81 before the first cold run, 15.14 before the second, and 21.60 before the warm run.
+
+```sh
+rm -rf target/fixtures/downloads/linux-6.1.193.tar.xz target/fixtures/build/linux-6.1.193 \
+       target/fixtures/build/x86_64-vivid-kernel* target/fixtures/x86_64-vivid
+/usr/bin/time -p cargo xtask fixtures --vivid --arch x86_64    # cold: download, extract, configure, build, mke2fs
+/usr/bin/time -p cargo xtask fixtures --vivid --arch x86_64    # warm: stamp and artifact digests verified
+```
+
+```text
+cold 1: real 21.06  user 253.69  sys 57.12   (exit 0)
+cold 2: real 22.55  user 253.92  sys 57.34   (exit 0)
+warm:   real 0.15   user 0.10    sys 0.04    (exit 0)
+```
+
+Both cold builds gave the same artifacts: `vmlinux` `4153ee05...9ddc` (18,724,856 bytes), `bzImage` `359d7cf0...f5f6` (2,950,144 bytes), `kernel.config` `8961af5f...71d9` (44,730 bytes), `rootfs.ext4` `11a4acc7...887e` (67,108,864 bytes), `MANIFEST` `fe779ad0...0c44` (528 bytes). The kernel banner carries `rvisor@fixture` and a fixed date, no host or user name. The root filesystem is reproducible because the builder sets owner and all four inode times with `debugfs` after `mke2fs -d`, which on its own copies the build user's ids and the staging tree's change times.
+
+What remains on disk after a successful `--vivid` build (`du -sh`):
+- `target/fixtures/downloads/linux-6.1.193.tar.xz`: `130M` (136,154,460 bytes)
+- `target/fixtures/downloads/x86_64-busybox-static-1.37.0-r14.apk`: `628K` (639,939 bytes)
+- `target/fixtures/x86_64-vivid/`: `26M` (the five artifacts plus `.vivid-build-stamp`, 583 bytes; `rootfs.ext4` is sparse on disk)
+- `target/fixtures/.vivid.lock`: 0 bytes (flock lockfile serializing concurrent `--vivid` runs)
+
+The per-run kernel object tree, unpacked kernel source tree, and rootfs staging directory under `target/fixtures/build/` are removed on both success and failure (leaving no Vivid build directories under `target/fixtures/build/`). A later cache miss re-extracts the kernel source from the cached archive under `target/fixtures/downloads/`.
+
+Decided: about five CPU-minutes cold (including archive extraction on every cold build) and a seventh of a second warm (hashing the artifacts against the stamp), so the builder is cheap enough to cache by the digest of its pins and fragment, and too slow on a small runner to rebuild in every test step. It stays out of the default test step (#1388).
+
+Not run: a host with fewer cores (the cold wall time here is with 96), arm64 (`--vivid --arch arm64` fails without building; that fixture is not written), macOS.
