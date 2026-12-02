@@ -2325,6 +2325,7 @@ fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
     req.flags = claims;
     let wire = req.encode().unwrap();
     assert_eq!(wire[112] & 0x10, 0x10);
+    assert_eq!(JobCreateRequest::encoded_flags(&wire), claims);
     let decoded = JobCreateRequest::decode(&wire).unwrap();
     assert_eq!(decoded, req);
     assert!(decoded.flags.claims_manifest());

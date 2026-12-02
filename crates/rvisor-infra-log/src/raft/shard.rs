@@ -1269,12 +1269,23 @@ impl ReplicatedShardLog {
         self.node.kill();
     }
 
+    /// A create that claims its manifest writes v2 state, so it brings the group to its
+    /// effective version first, as a stop and `record_manifest_owner` do. One atomic load once
+    /// the group runs its supported version.
+    fn activate_for_claim(&self, claims: impl FnOnce() -> bool) -> Result<(), RaftError> {
+        if self.applied_sm_version.load(Ordering::Acquire) < self.supported_version && claims() {
+            self.ensure_effective_version_activated()?;
+        }
+        Ok(())
+    }
+
     /// Replicate and apply a batch of [`JobCreateRequest`]s evaluated at `now_unix_ms`.
     pub fn append_creates(
         &self,
         now_unix_ms: u64,
         requests: Vec<JobCreateRequest>,
     ) -> Result<CreateBatchOutcome, RaftError> {
+        self.activate_for_claim(|| requests.iter().any(|r| r.flags.claims_manifest()))?;
         let payload = ShardCommand::CreateBatch {
             now_unix_ms,
             requests,
@@ -1291,6 +1302,13 @@ impl ReplicatedShardLog {
         packed_records: &[u8],
         timeout: Duration,
     ) -> Result<CreateBatchOutcome, RaftError> {
+        self.activate_for_claim(|| {
+            packed_records
+                .as_chunks::<{ JobCreateRequest::WIRE_LEN }>()
+                .0
+                .iter()
+                .any(|record| JobCreateRequest::encoded_flags(record).claims_manifest())
+        })?;
         let payload = ShardCommand::encode_packed_creates(now_unix_ms, packed_records)?;
         let receipt = self.node.propose_with_timeout(payload, None, timeout)?;
         decode_create_batch_reply(receipt.index, receipt.term, &receipt.response)

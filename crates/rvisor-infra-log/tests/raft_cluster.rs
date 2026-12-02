@@ -1978,6 +1978,57 @@ fn homogeneous_v2_raft_shard_auto_discovers_capabilities_and_survives_leader_fai
 }
 
 #[test]
+fn first_create_that_claims_its_manifest_on_a_fresh_three_voter_shard_is_accepted() {
+    for packed in [false, true] {
+        let shard_id: ShardId = 21;
+        let cluster = ShardCluster::start_3node("first-claim", shard_id, WalDurability::Fdatasync);
+        let now_ms = now_unix_ms();
+
+        let plain = make_request(shard_id, 1, now_ms + 60_000, 0);
+        let out = cluster.with_leader(|l| l.append_creates(now_ms, vec![plain]));
+        assert!(matches!(out.items[0], CreateBatchItem::Created(_)));
+        let leader = cluster.current_leader().expect("leader");
+        assert_eq!(
+            leader.applied_state_machine_version().unwrap(),
+            SHARD_SM_VERSION_V1,
+            "the group has activated v2 before the claim, so this test shows nothing"
+        );
+
+        let mut claim = make_request(shard_id, 2, now_ms + 60_000, 0xC1);
+        claim.flags = claim.flags.with_claims_manifest(true);
+        let out = cluster.with_leader(|l| {
+            if packed {
+                let record = claim.encode().expect("encode the claim");
+                l.append_packed_creates_timeout(now_ms, &record, Duration::from_secs(5))
+            } else {
+                l.append_creates(now_ms, vec![claim])
+            }
+        });
+        assert!(
+            matches!(out.items[0], CreateBatchItem::Created(_)),
+            "packed={packed}: {:?}",
+            out.items[0]
+        );
+
+        let leader = cluster.current_leader().expect("leader");
+        cluster.wait_all_applied(&[1, 2, 3], leader.commit_index(), Duration::from_secs(10));
+        for (id, node) in &cluster.nodes {
+            assert_eq!(
+                node.applied_state_machine_version().unwrap(),
+                SHARD_SM_VERSION_V2,
+                "packed={packed}: voter {id}"
+            );
+            assert!(
+                node.snapshot_state()
+                    .unwrap()
+                    .manifest_owned(claim.tenant_id, &claim.manifest_digest),
+                "packed={packed}: voter {id} does not hold the claim"
+            );
+        }
+    }
+}
+
+#[test]
 fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
     let cluster = ShardCluster::start_3node("exit-result", 2, WalDurability::Fdatasync);
     let leader = cluster

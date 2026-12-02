@@ -514,6 +514,13 @@ impl JobCreateRequest {
         }
     }
 
+    /// The flags of an encoded record, read in place and not validated.
+    pub fn encoded_flags(bytes: &[u8; Self::WIRE_LEN]) -> CreateFlags {
+        CreateFlags(u32::from_le_bytes([
+            bytes[112], bytes[113], bytes[114], bytes[115],
+        ]))
+    }
+
     /// Validate all record invariants without encoding.
     pub fn validate(&self) -> Result<(), WireError> {
         if !is_supported_record_version(self.record_version) {
