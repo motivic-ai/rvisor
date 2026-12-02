@@ -391,6 +391,7 @@ where
                 sigterm_forwarded = true;
                 let _ = sandbox.send_signal(SIGTERM);
             } else {
+                sandbox.discard_console_output();
                 let _ = sandbox.send_sigkill();
             }
         }
@@ -399,6 +400,7 @@ where
                 sigint_forwarded = true;
                 let _ = sandbox.send_signal(SIGINT);
             } else {
+                sandbox.discard_console_output();
                 let _ = sandbox.send_sigkill();
             }
         }

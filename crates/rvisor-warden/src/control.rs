@@ -360,6 +360,7 @@ where
             lease_expired = true;
             term_state.ending.request();
             term_state.forced_kill = true;
+            sandbox.discard_console_output();
             let _ = sandbox.send_sigkill();
         }
 
@@ -900,6 +901,7 @@ impl TerminationState {
         if grace_ms == 0 {
             self.forced_kill = true;
             self.kill_deadline_ns = None;
+            sandbox.discard_console_output();
             let _ = sandbox.send_sigkill();
             return;
         }
@@ -928,6 +930,7 @@ impl TerminationState {
         {
             self.forced_kill = true;
             self.kill_deadline_ns = None;
+            sandbox.discard_console_output();
             let _ = sandbox.send_sigkill();
         }
     }
