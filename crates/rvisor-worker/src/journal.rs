@@ -568,7 +568,21 @@ mod tests {
         );
 
         drop(first);
-        JournalStore::open(tmp.0.clone()).expect("the lock is released with the store");
+        // A child that another test's thread has forked and not yet exec'd still holds a copy
+        // of the lock's descriptor, so the release can lag the drop by a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match JournalStore::open(tmp.0.clone()) {
+                Ok(_) => break,
+                Err(err)
+                    if err.kind() == ErrorKind::ResourceBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => panic!("the lock is released with the store: {err}"),
+            }
+        }
     }
 
     #[test]

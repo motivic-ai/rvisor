@@ -1536,6 +1536,7 @@ mod tests {
                 MESH_ID_BIT | 4,
             ],
             attribution_id: [0xEE; 16],
+            origin_request_id: [0; 16],
         };
         let rec = WalRecord {
             log_index: 1,

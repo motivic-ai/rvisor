@@ -635,10 +635,11 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
         3,
     );
 
-    assert_eq!(
-        east_svc.remote_region_health("us-west"),
-        Some(RegionHealth::Healthy)
-    );
+    // East's reaper may probe west before west has bound its socket, and is then `Degraded`
+    // until its next pass.
+    wait_until(Duration::from_secs(5), "east sees west healthy", || {
+        east_svc.remote_region_health("us-west") == Some(RegionHealth::Healthy)
+    });
     assert_eq!(
         west_svc.remote_region_health("us-east"),
         Some(RegionHealth::Healthy)

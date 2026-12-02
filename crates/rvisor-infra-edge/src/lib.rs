@@ -10,6 +10,7 @@ pub mod blackout;
 pub mod control_stream;
 pub mod crypto;
 pub mod load_report;
+pub mod location_directory;
 pub mod packet;
 pub mod port_blocks;
 pub mod proxy_tier;
@@ -199,7 +200,6 @@ pub fn benchmark_sni_proxy_overhead(
         SniTarget {
             job_id: JobId::new(1, 99),
             backend_addr,
-            network_id: 1,
         },
     );
 
@@ -750,7 +750,6 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let pool = Arc::new(ServicePool::new(
         service_id.clone(),
         tenant_id,
-        0,
         policy,
         scale_from_zero,
     ));
