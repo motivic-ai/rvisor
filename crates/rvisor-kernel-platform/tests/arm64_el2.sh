@@ -7,6 +7,10 @@
 #
 # The selectors default to `--test kvm_machine_arm64`. Needs curl, cpio, python3, and either
 # qemu-system-aarch64 on PATH or docker (EL2_QEMU_IMAGE names an Alpine image to install it in).
+# Optional `EL2_PACKAGE` selects the workspace crate whose tests are built (default:
+# `rvisor-kernel-platform`; must match `^[a-z][a-z0-9-]*$`).
+# Optional `EL2_FILES` names a host directory whose regular files directly inside it are copied
+# into the guest at `/files` (a relative path is taken from the repository root).
 # Optional `EL2_GUEST_ENV` holds space-separated `NAME=value` pairs exported by `/init` before
 # running the tests (each pair must match `^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$`).
 set -euo pipefail
@@ -18,6 +22,17 @@ kernel_sha256=9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97
 kernel=$PWD/target/el2/vmlinuz-virt
 busybox=target/fixtures/aarch64-linux-musl/busybox
 [ $# -gt 0 ] || set -- --test kvm_machine_arm64
+
+package=${EL2_PACKAGE:-rvisor-kernel-platform}
+if [[ ! "$package" =~ ^[a-z][a-z0-9-]*$ ]]; then
+    echo "invalid EL2_PACKAGE: $package" >&2
+    exit 1
+fi
+
+if [ -n "${EL2_FILES:-}" ] && [ ! -d "$EL2_FILES" ]; then
+    echo "invalid EL2_FILES: $EL2_FILES" >&2
+    exit 1
+fi
 
 guest_env_exports=""
 if [ -n "${EL2_GUEST_ENV:-}" ]; then
@@ -50,7 +65,14 @@ root=$work/root
 mkdir -p "$root"/{bin,dev,proc,sys,tmp,tests}
 cp "$busybox" "$root/bin/busybox"
 ln -s busybox "$root/bin/sleep"
-cargo test -p rvisor-kernel-platform --target "$target" --no-run --message-format=json "$@" |
+if [ -n "${EL2_FILES:-}" ]; then
+    mkdir -p "$root/files"
+    for f in "$EL2_FILES"/*; do
+        [ -f "$f" ] || continue
+        cp -- "$f" "$root/files/"
+    done
+fi
+cargo test -p "$package" --target "$target" --no-run --message-format=json "$@" |
     python3 -c '
 import json, shutil, sys
 for line in sys.stdin:
