@@ -16,7 +16,8 @@
 # Optional `EL2_MEM_MIB` is the guest's memory in MiB (default 1024).
 # Optional `EL2_DENY` is a fixed string; the run fails if a line of the guest's output contains it
 # (`EL2_DENY='skipping '` makes a test that skipped a failure).
-# Optional `EL2_REQUIRE` holds space-separated test names; the run fails unless each was run.
+# Optional `EL2_REQUIRE` holds space-separated test names on one line; the run fails unless each
+# was run, and an ignored test was not run.
 #
 # Exits 0 only if the guest had /dev/kvm and every test binary passed, and non-zero otherwise.
 set -euo pipefail
@@ -63,6 +64,10 @@ if [[ ! "$mem_mib" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
+if [[ "${EL2_REQUIRE:-}" == *$'\n'* ]]; then
+    echo "invalid EL2_REQUIRE: newline" >&2
+    exit 1
+fi
 read -r -a required <<< "${EL2_REQUIRE:-}"
 for name in ${required[@]+"${required[@]}"}; do
     if [[ ! "$name" =~ ^[A-Za-z0-9_:]+$ ]]; then
@@ -146,6 +151,9 @@ fi
 for name in ${required[@]+"${required[@]}"}; do
     if ! grep -q -F -- "test $name ... " "$work/console.txt"; then
         echo "arm64_el2: required test did not run: $name" >&2
+        rc=1
+    elif grep -q -F -- "test $name ... ignored" "$work/console.txt"; then
+        echo "arm64_el2: required test was ignored: $name" >&2
         rc=1
     fi
 done
