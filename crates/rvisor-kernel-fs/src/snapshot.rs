@@ -42,7 +42,7 @@ use crate::file::FileDescSpec;
 use crate::fs::{CreateInodeSpec, Filesystem};
 use crate::memfs::MemFs;
 use crate::mount::PathHandle;
-use crate::ops::FileKind;
+use crate::ops::{FileKind, MAX_FILE_KINDS};
 use crate::pipe::{
     MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY, PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE,
 };
@@ -58,7 +58,7 @@ use crate::walk::LookupFlags;
 pub const VFS_SNAPSHOT_MAGIC: [u8; 8] = *b"RVFS0001";
 
 /// Current wire-format version for [`VfsSnapshot`].
-pub const VFS_SNAPSHOT_VERSION: u32 = 2;
+pub const VFS_SNAPSHOT_VERSION: u32 = 3;
 
 // Strict decode bounds preventing OOM / panics on corrupt or adversarial inputs.
 const MAX_MOUNTS: usize = 4_096;
@@ -68,6 +68,7 @@ const MAX_PATH_LEN: usize = PATH_MAX;
 const MAX_NAME_LEN: usize = NAME_MAX;
 const MAX_FILE_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
 const MAX_PIPE_DATA_LEN: usize = MAX_PIPE_CAPACITY;
+const MAX_OPAQUE_FILE_DATA_LEN: usize = 4_096;
 const MAX_FS_CONTEXTS: usize = 65_536;
 const MAX_PIPES: usize = 65_536;
 const MAX_EVENTFDS: usize = 65_536;
@@ -298,6 +299,8 @@ pub enum OpenFileTarget {
         pty_idx: u32,
         origin: PtySlaveOrigin,
     },
+    /// Opaque per-file state owned by an external `FileOps` implementation.
+    Opaque { file_kind: u16, data: Vec<u8> },
 }
 
 /// Snapshot of one deduplicated `OpenFileDescription`.
@@ -549,7 +552,7 @@ impl VfsSnapshot {
                 let ofd_id = if let Some(&existing) = ofd_handle_to_id.get(&fh) {
                     existing
                 } else {
-                    let (meta, status_flags, offset) = {
+                    let (meta, status_flags, offset, inflight_count) = {
                         let pin = thread.pin();
                         let meta = vfs
                             .file_table()
@@ -563,10 +566,21 @@ impl VfsSnapshot {
                             .file_table()
                             .offset(&pin, fh)
                             .ok_or(VfsSnapshotError::Errno(Errno::EBADF))?;
-                        (meta, status_flags, offset)
+                        let counts = vfs
+                            .file_table()
+                            .pin_counts(&pin, fh)
+                            .ok_or(VfsSnapshotError::Errno(Errno::EBADF))?;
+                        (meta, status_flags, offset, counts.inflight_count)
                     };
 
                     let kind = FileKind::from_raw(meta.kind);
+                    if inflight_count != 0 {
+                        return Err(VfsSnapshotError::UnsupportedFileKind {
+                            kind,
+                            fd: Some(fd),
+                            detail: "open file description is in flight via SCM_RIGHTS".to_owned(),
+                        });
+                    }
                     let target = match kind {
                         FileKind::EXTENT_FILE | FileKind::DIRECTORY | FileKind::SYMLINK
                             if image_root && meta.mount == vfs.mounts().root_mount() =>
@@ -828,11 +842,41 @@ impl VfsSnapshot {
                             OpenFileTarget::PtySlave { pty_idx, origin }
                         }
                         other => {
-                            return Err(VfsSnapshotError::UnsupportedFileKind {
-                                kind: other,
-                                fd: Some(fd),
-                                detail: format!("unsupported file kind {:?}", other),
-                            });
+                            if status_flags.contains(OpenFlags::PATH) {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind: other,
+                                    fd: Some(fd),
+                                    detail: format!(
+                                        "O_PATH descriptor for file kind {:?} is not supported",
+                                        other
+                                    ),
+                                });
+                            }
+                            let Some(ops) = vfs.ops_registry().get(other) else {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind: other,
+                                    fd: Some(fd),
+                                    detail: format!("unsupported file kind {:?}", other),
+                                });
+                            };
+                            let data = ops
+                                .snapshot_capture(meta.backend_id, meta.backend_aux)
+                                .map_err(|detail| VfsSnapshotError::UnsupportedFileKind {
+                                    kind: other,
+                                    fd: Some(fd),
+                                    detail,
+                                })?;
+                            if data.is_empty() || data.len() > MAX_OPAQUE_FILE_DATA_LEN {
+                                return Err(VfsSnapshotError::Corrupt(format!(
+                                    "captured file kind {} state length {} out of bounds",
+                                    other.raw(),
+                                    data.len()
+                                )));
+                            }
+                            OpenFileTarget::Opaque {
+                                file_kind: other.raw(),
+                                data,
+                            }
                         }
                     };
 
@@ -1769,6 +1813,44 @@ impl VfsSnapshot {
                         Some(psnap.id),
                     )
                 }
+                OpenFileTarget::Opaque { file_kind, data } => {
+                    let kind = FileKind::from_raw(*file_kind);
+                    let Some(ops) = vfs.ops_registry().get(kind) else {
+                        return Err(VfsSnapshotError::UnsupportedFileKind {
+                            kind,
+                            fd: None,
+                            detail: format!("no FileOps registered for file kind {}", kind.raw()),
+                        });
+                    };
+                    let (backend_id, backend_aux) = ops
+                        .snapshot_restore(thread, data)
+                        .map_err(VfsSnapshotError::Corrupt)?;
+                    let spec = FileDescSpec {
+                        kind,
+                        flags,
+                        mount: Handle::INVALID,
+                        dentry: Handle::INVALID,
+                        inode: Handle::INVALID,
+                        backend_id,
+                        backend_aux,
+                    };
+                    match vfs.file_table().alloc(thread, spec) {
+                        Ok(fh) => {
+                            {
+                                let pin = thread.pin();
+                                if let Some(off) = vfs.file_table().offset_atomic(&pin, fh) {
+                                    off.store(ofd.offset, Ordering::Release);
+                                }
+                            }
+                            guard.restored_ofds.push(fh);
+                            continue;
+                        }
+                        Err(e) => {
+                            ops.abort_open(thread, backend_id, backend_aux);
+                            return Err(e.into());
+                        }
+                    }
+                }
             };
 
             let fh = match vfs.file_table().alloc(thread, spec) {
@@ -2634,6 +2716,40 @@ impl VfsSnapshot {
                     pty_slave_counts[*pty_idx as usize] =
                         pty_slave_counts[*pty_idx as usize].saturating_add(1);
                 }
+                OpenFileTarget::Opaque { file_kind, data } => {
+                    let kind = FileKind::from_raw(*file_kind);
+                    if (*file_kind as usize) >= MAX_FILE_KINDS
+                        || matches!(
+                            kind,
+                            FileKind::UNKNOWN
+                                | FileKind::REGULAR
+                                | FileKind::DIRECTORY
+                                | FileKind::SYMLINK
+                                | FileKind::CHAR_DEV
+                                | FileKind::PIPE
+                                | FileKind::EVENTFD
+                                | FileKind::EPOLL
+                                | FileKind::PTY_MASTER
+                                | FileKind::PTY_SLAVE
+                                | FileKind::EXTENT_FILE
+                        )
+                    {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} invalid opaque file_kind {file_kind}"
+                        )));
+                    }
+                    if OpenFlags::from_bits(ofd.status_flags).contains(OpenFlags::PATH) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} opaque file must not have O_PATH"
+                        )));
+                    }
+                    if data.is_empty() || data.len() > MAX_OPAQUE_FILE_DATA_LEN {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} invalid opaque file payload length {}",
+                            data.len()
+                        )));
+                    }
+                }
             }
         }
         for (i, p) in self.ptys.iter().enumerate() {
@@ -2776,7 +2892,7 @@ impl VfsSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Binary Wire Format Codec (`RVFS0001`, version 2)
+// Binary Wire Format Codec (`RVFS0001`, version 3)
 // ---------------------------------------------------------------------------
 
 struct Encoder {
@@ -3120,6 +3236,11 @@ impl VfsSnapshot {
                     e.u32(*pty_idx);
                     e.u8(*origin as u8);
                 }
+                OpenFileTarget::Opaque { file_kind, data } => {
+                    e.u8(9);
+                    e.u16(*file_kind);
+                    e.bytes(data);
+                }
             }
         }
 
@@ -3459,6 +3580,10 @@ impl VfsSnapshot {
                     };
                     OpenFileTarget::PtySlave { pty_idx, origin }
                 }
+                9 => OpenFileTarget::Opaque {
+                    file_kind: d.u16()?,
+                    data: d.bytes(MAX_OPAQUE_FILE_DATA_LEN, "opaque file payload")?,
+                },
                 t => {
                     return Err(VfsSnapshotError::Corrupt(format!(
                         "invalid open_file target tag {t}"

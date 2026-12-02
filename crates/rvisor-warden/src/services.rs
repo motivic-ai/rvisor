@@ -97,6 +97,15 @@ impl NetServices {
     ) -> Result<Self, WardenError> {
         let net = NetSubsystem::new_default(NetJobId::new(job_id.shard, job_id.sequence));
         net.register_with_vfs(fs.vfs());
+        Self::attach_registered(net, fs, thread, nic)
+    }
+
+    pub(crate) fn attach_registered(
+        net: Arc<NetSubsystem>,
+        fs: &SandboxFs,
+        thread: &mut RegisteredThread,
+        nic: Option<&NicSource>,
+    ) -> Result<Self, WardenError> {
         let fs_err = |errno| WardenError::Fs {
             context: "mount /proc/net".into(),
             errno,
