@@ -134,7 +134,7 @@ Required (unless --job-dir supplies socket and journal defaults):
 Optional:
   --job-dir <dir>           Default --control-socket to <dir>/warden.sock and
                             --exit-journal to <dir>/exit.journal
-  --initrd <path>           Uncompressed cpio initial RAM disk (x86-64 only)
+  --initrd <path>           Uncompressed cpio initial RAM disk
   --root-disk <path>        Writable root disk image (opened read-write, never created)
   --vcpus <n>               Number of vCPUs (default: {DEFAULT_VCPUS}, range: 1..={MAX_VCPUS})
   --memory-mib <n>          Guest RAM in MiB (default: {DEFAULT_MEMORY_MIB}, min: {MIN_MEMORY_MIB}, multiple of {ALIGN_MIB})

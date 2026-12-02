@@ -395,6 +395,10 @@ impl Asm64 {
         self.emit(0xaa00_03e0 | ((rm & 31) << 16) | (rd & 31));
     }
 
+    fn svc0(&mut self) {
+        self.emit(0xd400_0001); // svc #0
+    }
+
     // `hvc #0`
     fn hvc0(&mut self) {
         self.emit(0xd400_0002);
@@ -1719,6 +1723,157 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
         assert_eq!(machine.write_console_input(b"after-reboot\n"), 0);
         eprintln!("arm64 vivid console+reboot completed in {:?}", t0.elapsed());
     }
+}
+
+const INITRD_MARKER: &str = "VIVID-INITRD-INIT";
+
+fn initrd_init_elf() -> Vec<u8> {
+    const BASE: u64 = 0x40_0000;
+    const HEADERS: usize = 64 + 56;
+    let mut payload = INITRD_MARKER.as_bytes().to_vec();
+    payload.push(b'\n');
+    let marker_len = payload.len();
+    payload.resize(marker_len.next_multiple_of(4), 0);
+    let entry = BASE + (HEADERS + payload.len()) as u64;
+
+    let mut code = Asm64::new();
+    code.movz_x(0, 1, 0); // movz x0, #1
+    code.movz_x(1, HEADERS as u16, 0); // movz x1, #0x78
+    code.movk_x(1, (BASE >> 16) as u16, 1); // movk x1, #0x40, lsl #16 (marker)
+    code.movz_x(2, marker_len as u16, 0); // movz x2, #18
+    code.movz_x(8, 64, 0); // movz x8, #64 (write)
+    code.svc0(); // svc #0
+    let wait = code.pos();
+    code.movz_x(0, 0, 0); // wait: movz x0, #0
+    code.movz_x(1, 0, 0); // movz x1, #0
+    code.movz_x(2, 0, 0); // movz x2, #0
+    code.movz_x(3, 0, 0); // movz x3, #0
+    code.movz_x(4, 0, 0); // movz x4, #0 (sigsetsize, unused with NULL mask)
+    code.movz_x(8, 73, 0); // movz x8, #73 (ppoll)
+    code.svc0(); // svc #0
+    code.b_back(wait); // b wait
+    payload.extend_from_slice(&code.bytes());
+
+    let len = (HEADERS + payload.len()) as u64;
+    let mut elf = Vec::new();
+    elf.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf.extend_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    elf.extend_from_slice(&1u32.to_le_bytes());
+    elf.extend_from_slice(&entry.to_le_bytes());
+    elf.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf.extend_from_slice(&0u64.to_le_bytes());
+    elf.extend_from_slice(&0u32.to_le_bytes());
+    for half in [64u16, 56, 1, 0, 0, 0] {
+        elf.extend_from_slice(&half.to_le_bytes());
+    }
+    elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    elf.extend_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    for word in [0, BASE, BASE, len, len, 1 << 16] {
+        elf.extend_from_slice(&word.to_le_bytes());
+    }
+    elf.extend_from_slice(&payload);
+    elf
+}
+
+fn newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, rdev: (u32, u32), data: &[u8]) {
+    let ino = out.len() as u32 + 1;
+    out.extend_from_slice(b"070701");
+    for field in [
+        ino,
+        mode,
+        0,
+        0,
+        1,
+        0,
+        data.len() as u32,
+        0,
+        0,
+        rdev.0,
+        rdev.1,
+        name.len() as u32 + 1,
+        0,
+    ] {
+        write!(out, "{field:08x}").unwrap();
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    out.resize(out.len().next_multiple_of(4), 0);
+    out.extend_from_slice(data);
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+
+fn boot_initial_ram_disk(with_root_disk: bool, with_init: bool) {
+    if !kvm_available() {
+        return;
+    }
+    let Some((kernel, rootfs)) = locate_fixture() else {
+        return;
+    };
+    let config = fs::read_to_string(kernel.with_file_name("kernel.config"))
+        .expect("read Vivid fixture kernel.config");
+    assert!(
+        config.lines().any(|line| line == "CONFIG_BLK_DEV_INITRD=y"),
+        "Vivid fixture is old: rebuild with CONFIG_BLK_DEV_INITRD=y"
+    );
+
+    let tmp = TempDir::new("initrd");
+    let mut archive = Vec::new();
+    newc_entry(&mut archive, "dev", 0o040755, (0, 0), &[]);
+    newc_entry(&mut archive, "dev/console", 0o020600, (5, 1), &[]);
+    let root_disk = with_root_disk.then(|| {
+        let path = tmp.path().join("rootfs.ext4");
+        fs::copy(rootfs, &path).expect("copy root disk");
+        file_disk(open_disk(&path, true), false)
+    });
+    let marker = if with_init {
+        newc_entry(&mut archive, "init", 0o100755, (0, 0), &initrd_init_elf());
+        INITRD_MARKER
+    } else {
+        "VIVID-FIXTURE-READY"
+    };
+    newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
+    let mut machine = Arm64Machine::start(
+        MachineConfig {
+            ram_bytes: GUEST_RAM_BYTES,
+            vcpus: 1,
+            initrd: Some(archive),
+            extra_cmdline: String::from("init=/sbin/vivid-init"),
+            console: ConsoleConfig {
+                output_capacity: 64 * 1024,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk,
+            output_capacity: 0,
+            agent_channel: None,
+            extra: ExtraDevices::default(),
+        },
+        &mut File::open(kernel).expect("open Image"),
+    )
+    .expect("boot with initial RAM disk");
+    if !machine.wait_console(marker.as_bytes(), Instant::now() + LINUX_BOOT_DEADLINE) {
+        guest_failure(
+            machine,
+            &format!("arm64 guest did not print {marker} within {LINUX_BOOT_DEADLINE:?}"),
+        );
+    }
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+}
+
+#[test]
+fn linux_guest_runs_init_from_an_initial_ram_disk() {
+    boot_initial_ram_disk(false, true);
+}
+
+#[test]
+fn linux_guest_runs_init_from_an_initial_ram_disk_before_its_root_disk() {
+    boot_initial_ram_disk(true, true);
+}
+
+#[test]
+fn linux_guest_boots_root_disk_when_initial_ram_disk_has_no_init() {
+    boot_initial_ram_disk(true, false);
 }
 
 // ---------------------------------------------------------------------------
