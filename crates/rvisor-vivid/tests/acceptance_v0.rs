@@ -5737,7 +5737,8 @@ mod x86_64_machine_tests {
               exec 3</tmp/fd3.txt\n\
               P1=$(dd bs=1 count=12 <&3 2>/dev/null)\n\
               read -r UP0 _ < /proc/uptime\n\
-              echo \"PR\"\"EP:P1=$P1:UP0=$UP0:END\"\n",
+              CS0=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
+              echo \"PR\"\"EP:P1=$P1:UP0=$UP0:CS0=$CS0:END\"\n",
             cmd_deadline,
             "initial shell setup",
         );
@@ -5751,6 +5752,11 @@ mod x86_64_machine_tests {
         wait_prompt_after(&mut machine, prep_line.as_bytes(), cmd_deadline, "PREP");
         assert_eq!(extract_field(&prep_line, "P1="), "PART1-ALPHA_");
         let up0_cs = parse_uptime_cs(extract_field(&prep_line, "UP0="));
+        let cs0 = extract_field(&prep_line, "CS0=").to_owned();
+        assert!(
+            cs0 == "tsc" || cs0 == "kvm-clock",
+            "unexpected clocksource before the first save: {cs0:?}"
+        );
 
         let save_and_restore = |mut m: X86_64Machine, tag: &str| -> X86_64Machine {
             m.pause().unwrap_or_else(|e| panic!("pause ({tag}): {e:?}"));
@@ -5855,7 +5861,7 @@ mod x86_64_machine_tests {
               sleep 1\n\
               read -r U2B _ < /proc/uptime\n\
               CS2=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
-              W=$(dmesg | grep -cE 'Marking tsc unstable|soft lockup|hard LOCKUP|rcu_.*stall|BUG:|Call Trace:')\n\
+              W=$(dmesg | grep -ciE 'marking .*unstable|soft lockup|hard lockup|rcu_.*stall|BUG:|Call Trace:')\n\
               echo \"CH\"\"K2:V=$MEM_VAL:V2=$MEM_VAL2:F=$P3:U2I=$U2I:U2A=$U2A:U2B=$U2B:D1=$D1:D2=$D2:CS2=$CS2:W=$W:END\"\n",
             r2_deadline,
             "restore 2 checks",
@@ -5877,10 +5883,7 @@ mod x86_64_machine_tests {
         assert_eq!(extract_field(&chk2, "D1="), "disk-check-1");
         assert_eq!(extract_field(&chk2, "D2="), "disk-check-2");
         let cs2 = extract_field(&chk2, "CS2=");
-        assert!(
-            cs2 == "tsc" || cs2 == "kvm-clock",
-            "unexpected clocksource after second restore: {cs2:?}"
-        );
+        assert_eq!(cs2, cs0, "clocksource changed across the restores: {chk2}");
         assert_eq!(
             extract_field(&chk2, "W="),
             "0",
@@ -6723,6 +6726,7 @@ mod x86_64_machine_tests {
                     "--test-threads=1",
                     "--nocapture",
                 ])
+                .stdout(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn isolated helper");
             let mut guard = ChildGuard(Some(child));
