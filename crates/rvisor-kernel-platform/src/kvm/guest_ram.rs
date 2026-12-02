@@ -347,9 +347,16 @@ impl GuestRam {
         let base = alloc_anon_ram(len_usize)?;
         // A huge page faulted in by one write would make its neighbours present, and a range
         // watched afterwards would read as zeroes without its resolver being asked. `EINVAL`
-        // on a kernel built without transparent huge pages is ignored.
+        // is a kernel built without transparent huge pages.
         // SAFETY: `[base, base + len_usize)` was just mapped above.
-        let _ = unsafe { crate::sys::madvise(base, len_usize, crate::sys::MADV_NOHUGEPAGE) };
+        let advised =
+            unsafe { crate::sys::madvise(base, len_usize, crate::sys::MADV_NOHUGEPAGE) };
+        if let Err(errno) = advised
+            && errno != EINVAL
+        {
+            unmap_ram(base, len_usize);
+            return Err(errno_to_platform_error(errno));
+        }
         let num_pages = len_usize / page_size;
         let num_words = num_pages.div_ceil(64);
         let written: Box<[AtomicU64]> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
@@ -1614,7 +1621,8 @@ mod tests {
 
         if std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists() {
             let base = ram.mapping.base as usize;
-            let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read smaps");
+            let smaps = std::fs::read("/proc/self/smaps").expect("read smaps");
+            let smaps = String::from_utf8_lossy(&smaps);
             let mut inside = false;
             let mut flags = None;
             for line in smaps.lines() {
