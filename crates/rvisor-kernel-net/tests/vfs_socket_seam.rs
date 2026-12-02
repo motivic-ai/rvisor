@@ -5359,6 +5359,13 @@ fn unix_listening_abstract_stream_snapshot_restore() {
         &[(1, &sb.fds)],
     )
     .unwrap();
+    match &snap.open_files[0].target {
+        rvisor_kernel_fs::OpenFileTarget::Opaque { data, .. } => {
+            assert_eq!(&data[..4], b"UXL2");
+            assert_eq!(data.len(), 92 + max_name.len());
+        }
+        other => panic!("expected Opaque target, got {other:?}"),
+    }
     let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&snap.encode()).unwrap();
 
     let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(704);
@@ -5526,8 +5533,51 @@ fn unix_listening_abstract_shared_across_fd_tables() {
     for fd in [a2, a3, 15] {
         vfs2.close(&thread2, c2, fd).unwrap();
     }
+    assert_eq!(net2.unix().live_count(), 0);
+    let rebind = net2
+        .socket(&vfs2, &thread2, p2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net2.bind(&vfs2, &thread2, p2, rebind, &addr).unwrap();
+    vfs2.close(&thread2, p2, rebind).unwrap();
     vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
     assert_eq!(net2.unix().live_count(), 0);
+
+    // Reverse close order: close child fd 15 first, then parent fd `listener`, then parent dup fd 12.
+    let (_d3, vfs3, thread3, net3) = new_restored_net_sandbox(707);
+    let restored3 = decoded.restore(&vfs3, &thread3).unwrap();
+    assert_eq!(net3.unix().live_count(), 1);
+    let p3 = &restored3.fd_tables[&1];
+    let c3 = &restored3.fd_tables[&2];
+
+    vfs3.close(&thread3, c3, 15).unwrap();
+    assert_eq!(net3.unix().live_count(), 1);
+    let r_cl1 = net3
+        .socket(&vfs3, &thread3, p3, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net3.connect(&vfs3, &thread3, p3, r_cl1, &addr).unwrap();
+    let (r_a1, _) = net3.accept4(&vfs3, &thread3, p3, listener, 0).unwrap();
+    vfs3.close(&thread3, p3, r_a1).unwrap();
+    vfs3.close(&thread3, p3, r_cl1).unwrap();
+
+    vfs3.close(&thread3, p3, listener).unwrap();
+    assert_eq!(net3.unix().live_count(), 1);
+    let r_cl2 = net3
+        .socket(&vfs3, &thread3, p3, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net3.connect(&vfs3, &thread3, p3, r_cl2, &addr).unwrap();
+    let (r_a2, _) = net3.accept4(&vfs3, &thread3, p3, 12, 0).unwrap();
+
+    for fd in [r_a2, r_cl2, 12] {
+        vfs3.close(&thread3, p3, fd).unwrap();
+    }
+    assert_eq!(net3.unix().live_count(), 0);
+    let rebind3 = net3
+        .socket(&vfs3, &thread3, p3, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net3.bind(&vfs3, &thread3, p3, rebind3, &addr).unwrap();
+    vfs3.close(&thread3, p3, rebind3).unwrap();
+    vfs3.unpin_fs_context(&thread3, restored3.fs_contexts[&1]);
+    assert_eq!(net3.unix().live_count(), 0);
     sb.vfs.close_all_fds(&sb.thread, &fds_child);
 }
 
@@ -5775,9 +5825,9 @@ fn unix_snapshot_refuses_non_listening_abstract_states() {
         let _ = table.close(listener, &mut deferred);
     }
 
-    // 9. Listening abstract socket with shutdown applied.
-    {
-        let sb = TestSandbox::new(717);
+    // 9. Listening abstract socket with shutdown applied (SHUT_RD and SHUT_WR).
+    for (seq, how) in [(717, ShutdownHow::Read), (718, ShutdownHow::Write)] {
+        let sb = TestSandbox::new(seq);
         let listener = sb
             .net
             .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
@@ -5790,7 +5840,7 @@ fn unix_snapshot_refuses_non_listening_abstract_states() {
             .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
             .unwrap();
         sb.net
-            .shutdown(&sb.vfs, &sb.thread, &sb.fds, listener, ShutdownHow::Read)
+            .shutdown(&sb.vfs, &sb.thread, &sb.fds, listener, how)
             .unwrap();
         assert_refused(&sb, listener, "shutdown");
         sb.vfs.close(&sb.thread, &sb.fds, listener).unwrap();
@@ -5907,60 +5957,122 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
         }
     }
 
+    assert_eq!(&orig_data[..4], b"UXL2");
+    let opt_off = 9 + 4 + b"corrupt-test".len() + 12 + 1 + 12;
+    assert_eq!(orig_data.len(), opt_off + 54);
+
     let mut bad_magic = orig_data.clone();
     bad_magic[0] ^= 0xFF;
+    let mut old_uxl1_default = Vec::new();
+    old_uxl1_default.extend_from_slice(b"UXL1");
+    old_uxl1_default.extend_from_slice(&orig_data[4..opt_off]);
+    old_uxl1_default.push(0);
+    let mut old_uxl1_tagged = Vec::new();
+    old_uxl1_tagged.extend_from_slice(b"UXL1");
+    old_uxl1_tagged.extend_from_slice(&orig_data[4..opt_off]);
+    old_uxl1_tagged.push(1);
+    old_uxl1_tagged.extend_from_slice(&orig_data[opt_off..]);
     let mut bad_type = orig_data.clone();
     bad_type[4] = 9;
     let mut zero_backlog = orig_data.clone();
     zero_backlog[5..9].copy_from_slice(&0u32.to_le_bytes());
     let mut huge_backlog = orig_data.clone();
     huge_backlog[5..9].copy_from_slice(&99_999u32.to_le_bytes());
+    let mut zero_name = Vec::new();
+    zero_name.extend_from_slice(&orig_data[..9]);
+    zero_name.extend_from_slice(&0u32.to_le_bytes());
+    zero_name.extend_from_slice(&orig_data[9 + 4 + b"corrupt-test".len()..]);
     let mut oversized_name = Vec::new();
     oversized_name.extend_from_slice(&orig_data[..9]);
     oversized_name.extend_from_slice(&108u32.to_le_bytes());
     oversized_name.extend_from_slice(&[b'x'; 108]);
     oversized_name.extend_from_slice(&orig_data[9 + 4 + b"corrupt-test".len()..]);
-    let opt_tag_off = 9 + 4 + b"corrupt-test".len() + 12 + 1 + 12;
-    assert_eq!(orig_data.len(), opt_tag_off + 55);
-    let mut bad_opt_tag = orig_data.clone();
-    bad_opt_tag[opt_tag_off] = 2;
     let mut bad_opt_flags = orig_data.clone();
-    bad_opt_flags[opt_tag_off + 1..opt_tag_off + 3].copy_from_slice(&(1u16 << 15).to_le_bytes());
+    bad_opt_flags[opt_off..opt_off + 2].copy_from_slice(&(1u16 << 15).to_le_bytes());
     let mut bad_sndbuf = orig_data.clone();
-    bad_sndbuf[opt_tag_off + 3..opt_tag_off + 7].copy_from_slice(&0u32.to_le_bytes());
+    bad_sndbuf[opt_off + 2..opt_off + 6].copy_from_slice(&0u32.to_le_bytes());
+    let mut huge_sndbuf = orig_data.clone();
+    huge_sndbuf[opt_off + 2..opt_off + 6]
+        .copy_from_slice(&(rvisor_kernel_net::sockopt::MAX_SO_BUF + 1).to_le_bytes());
     let mut bad_rcvbuf = orig_data.clone();
-    bad_rcvbuf[opt_tag_off + 7..opt_tag_off + 11].copy_from_slice(&0u32.to_le_bytes());
+    bad_rcvbuf[opt_off + 6..opt_off + 10].copy_from_slice(&0u32.to_le_bytes());
+    let mut huge_rcvbuf = orig_data.clone();
+    huge_rcvbuf[opt_off + 6..opt_off + 10]
+        .copy_from_slice(&(rvisor_kernel_net::sockopt::MAX_SO_BUF + 1).to_le_bytes());
     let mut bad_rcvtimeo = orig_data.clone();
-    bad_rcvtimeo[opt_tag_off + 15..opt_tag_off + 23].copy_from_slice(&(-1i64).to_le_bytes());
+    bad_rcvtimeo[opt_off + 14..opt_off + 22].copy_from_slice(&(-1i64).to_le_bytes());
     let mut bad_sndtimeo = orig_data.clone();
-    bad_sndtimeo[opt_tag_off + 39..opt_tag_off + 47].copy_from_slice(&1_000_000i64.to_le_bytes());
+    bad_sndtimeo[opt_off + 38..opt_off + 46].copy_from_slice(&1_000_000i64.to_le_bytes());
     let mut bad_rcvlowat = orig_data.clone();
-    bad_rcvlowat[opt_tag_off + 47..opt_tag_off + 51].copy_from_slice(&0i32.to_le_bytes());
+    bad_rcvlowat[opt_off + 46..opt_off + 50].copy_from_slice(&0i32.to_le_bytes());
     let mut bad_last_error = orig_data.clone();
-    bad_last_error[opt_tag_off + 51..opt_tag_off + 55].copy_from_slice(&(-1i32).to_le_bytes());
+    bad_last_error[opt_off + 50..opt_off + 54].copy_from_slice(&(-1i32).to_le_bytes());
     let mut with_trailing = orig_data.clone();
     with_trailing.push(0);
 
     for (bad, expected) in [
         (bad_magic, "invalid snapshot magic header"),
-        (bad_type, "invalid listening Unix socket type"),
-        (zero_backlog, "invalid listening Unix socket backlog"),
-        (huge_backlog, "invalid listening Unix socket backlog"),
+        (old_uxl1_default, "invalid snapshot magic header"),
+        (old_uxl1_tagged, "invalid snapshot magic header"),
+        (
+            bad_type,
+            "invalid snapshot data: invalid listening Unix socket type",
+        ),
+        (
+            zero_backlog,
+            "invalid snapshot data: invalid listening Unix socket backlog",
+        ),
+        (
+            huge_backlog,
+            "invalid snapshot data: invalid listening Unix socket backlog",
+        ),
+        (
+            zero_name,
+            "invalid snapshot data: invalid listening Unix socket abstract name length",
+        ),
         (
             oversized_name,
-            "invalid listening Unix socket abstract name length",
+            "invalid snapshot data: invalid listening Unix socket abstract name length",
         ),
-        (bad_opt_tag, "invalid listening Unix socket options tag"),
-        (bad_opt_flags, "unknown Unix socket option flag bits"),
-        (bad_sndbuf, "invalid Unix socket SO_SNDBUF"),
-        (bad_rcvbuf, "invalid Unix socket SO_RCVBUF"),
-        (bad_rcvtimeo, "invalid Unix socket SO_RCVTIMEO"),
-        (bad_sndtimeo, "invalid Unix socket SO_SNDTIMEO"),
-        (bad_rcvlowat, "invalid Unix socket SO_RCVLOWAT"),
-        (bad_last_error, "invalid Unix socket SO_ERROR"),
+        (
+            bad_opt_flags,
+            "invalid snapshot data: unknown Unix socket option flag bits",
+        ),
+        (
+            bad_sndbuf,
+            "invalid snapshot data: invalid Unix socket SO_SNDBUF",
+        ),
+        (
+            huge_sndbuf,
+            "invalid snapshot data: invalid Unix socket SO_SNDBUF",
+        ),
+        (
+            bad_rcvbuf,
+            "invalid snapshot data: invalid Unix socket SO_RCVBUF",
+        ),
+        (
+            huge_rcvbuf,
+            "invalid snapshot data: invalid Unix socket SO_RCVBUF",
+        ),
+        (
+            bad_rcvtimeo,
+            "invalid snapshot data: invalid Unix socket SO_RCVTIMEO",
+        ),
+        (
+            bad_sndtimeo,
+            "invalid snapshot data: invalid Unix socket SO_SNDTIMEO",
+        ),
+        (
+            bad_rcvlowat,
+            "invalid snapshot data: invalid Unix socket SO_RCVLOWAT",
+        ),
+        (
+            bad_last_error,
+            "invalid snapshot data: invalid Unix socket SO_ERROR",
+        ),
         (
             with_trailing,
-            "trailing bytes in listening Unix socket record",
+            "invalid snapshot data: trailing bytes in listening Unix socket record",
         ),
     ] {
         let mut mutated = snap.clone();
@@ -5972,7 +6084,7 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
         let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(722);
         match decoded.restore(&vfs2, &thread2) {
             Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(msg)) => {
-                assert!(msg.contains(expected), "expected {expected:?}, got {msg:?}");
+                assert_eq!(msg, expected);
             }
             Err(other) => panic!("expected Corrupt({expected:?}), got {other:?}"),
             Ok(_) => panic!("expected Corrupt({expected:?}), got Ok"),
@@ -6033,6 +6145,21 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
         Ok(_) => panic!("expected Corrupt for pre-existing duplicate name, got Ok"),
     }
     assert_eq!(net3.unix().live_count(), 1);
+    assert_eq!(net3.unix().snapshot().slots.len(), 2);
+    // The unused slot allocated for the rejected duplicate restore must be returned
+    // to the free list and reused by the next allocation (index 1, without growing slots).
+    let reused = net3
+        .unix()
+        .socket(
+            rvisor_kernel_net::unix::types::UnixSockType::Stream,
+            PeerCredentials::default(),
+        )
+        .unwrap();
+    assert_eq!(reused.index, 1);
+    assert_eq!(net3.unix().snapshot().slots.len(), 2);
+    let mut deferred = rvisor_kernel_net::abi::DeferredActions::new();
+    net3.unix().close(reused, &mut deferred).unwrap();
+    assert_eq!(net3.unix().live_count(), 1);
     assert_eq!(
         net3.getsockname(&vfs3, &thread3, &fds3, existing).unwrap(),
         addr
@@ -6044,5 +6171,378 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
     let (_accepted, _) = net3.accept4(&vfs3, &thread3, &fds3, existing, 0).unwrap();
     vfs3.close_all_fds(&thread3, &fds3);
     assert_eq!(net3.unix().live_count(), 0);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn unix_listening_abstract_all_sol_socket_options_round_trip() {
+    let sb = TestSandbox::new(725);
+    let listener = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_SEQPACKET,
+            0,
+        )
+        .unwrap();
+    let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"all-sol-opts").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+        .unwrap();
+
+    // Set every settable SOL_SOCKET option to a non-default value.
+    // Booleans: SO_REUSEADDR(2), SO_BROADCAST(6), SO_KEEPALIVE(9), SO_NO_CHECK(11),
+    // SO_REUSEPORT(15), SO_PASSCRED(16), SO_TIMESTAMP(29).
+    for optname in [2, 6, 9, 11, 15, 16, 29] {
+        sb.net
+            .setsockopt(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                listener,
+                SOL_SOCKET,
+                optname,
+                &1i32.to_ne_bytes(),
+            )
+            .unwrap();
+    }
+    // SO_ATTACH_FILTER(26) sets `has_bpf_filter = true` (16-byte struct sock_fprog, len > 0).
+    let mut fprog = [0u8; 16];
+    fprog[0..2].copy_from_slice(&1u16.to_ne_bytes());
+    sb.net
+        .setsockopt(
+            &sb.vfs, &sb.thread, &sb.fds, listener, SOL_SOCKET, 26, &fprog,
+        )
+        .unwrap();
+    // SO_SNDBUF(7) and SO_RCVBUF(8) double requested values and set `sndbuf_locked`/`rcvbuf_locked`.
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            listener,
+            SOL_SOCKET,
+            7,
+            &32_768i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            listener,
+            SOL_SOCKET,
+            8,
+            &49_152i32.to_ne_bytes(),
+        )
+        .unwrap();
+    // SO_LINGER(13): { l_onoff: 1, l_linger: 17 }.
+    let mut linger_val = [0u8; 8];
+    linger_val[0..4].copy_from_slice(&1i32.to_ne_bytes());
+    linger_val[4..8].copy_from_slice(&17i32.to_ne_bytes());
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            listener,
+            SOL_SOCKET,
+            13,
+            &linger_val,
+        )
+        .unwrap();
+    // SO_RCVTIMEO(20): { tv_sec: 3, tv_usec: 500_000 }.
+    let mut rcvtimeo = [0u8; 16];
+    rcvtimeo[0..8].copy_from_slice(&3i64.to_ne_bytes());
+    rcvtimeo[8..16].copy_from_slice(&500_000i64.to_ne_bytes());
+    sb.net
+        .setsockopt(
+            &sb.vfs, &sb.thread, &sb.fds, listener, SOL_SOCKET, 20, &rcvtimeo,
+        )
+        .unwrap();
+    // SO_SNDTIMEO(21): { tv_sec: 7, tv_usec: 250_000 }.
+    let mut sndtimeo = [0u8; 16];
+    sndtimeo[0..8].copy_from_slice(&7i64.to_ne_bytes());
+    sndtimeo[8..16].copy_from_slice(&250_000i64.to_ne_bytes());
+    sb.net
+        .setsockopt(
+            &sb.vfs, &sb.thread, &sb.fds, listener, SOL_SOCKET, 21, &sndtimeo,
+        )
+        .unwrap();
+    // SO_RCVLOWAT(18): 128.
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            listener,
+            SOL_SOCKET,
+            18,
+            &128i32.to_ne_bytes(),
+        )
+        .unwrap();
+    // SO_ERROR(4) is read-only for guests and unreachable non-zero on a listening Unix socket.
+    assert_eq!(
+        sb.net.setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            listener,
+            SOL_SOCKET,
+            4,
+            &1i32.to_ne_bytes(),
+        ),
+        Err(net_errno::ENOPROTOOPT)
+    );
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
+        .unwrap();
+
+    let snap = rvisor_kernel_fs::VfsSnapshot::capture(
+        &sb.vfs,
+        &sb.thread,
+        &[(1, sb.fs_ctx)],
+        &[(1, &sb.fds)],
+    )
+    .unwrap();
+    let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&snap.encode()).unwrap();
+
+    let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(726);
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    let fds2 = &restored.fd_tables[&1];
+
+    let mut opt_buf = [0u8; 16];
+    for optname in [2, 6, 9, 11, 15, 16, 29] {
+        let n = net2
+            .getsockopt(
+                &vfs2,
+                &thread2,
+                fds2,
+                listener,
+                SOL_SOCKET,
+                optname,
+                &mut opt_buf,
+            )
+            .unwrap();
+        assert_eq!(
+            i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()),
+            1,
+            "SOL_SOCKET optname {optname} did not round-trip"
+        );
+    }
+    let n = net2
+        .getsockopt(&vfs2, &thread2, fds2, listener, SOL_SOCKET, 7, &mut opt_buf)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()), 65_536);
+    let n = net2
+        .getsockopt(&vfs2, &thread2, fds2, listener, SOL_SOCKET, 8, &mut opt_buf)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()), 98_304);
+    let n = net2
+        .getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            13,
+            &mut opt_buf,
+        )
+        .unwrap();
+    assert_eq!(&opt_buf[..n], &linger_val);
+    let n = net2
+        .getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            20,
+            &mut opt_buf,
+        )
+        .unwrap();
+    assert_eq!(&opt_buf[..n], &rcvtimeo);
+    let n = net2
+        .getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            21,
+            &mut opt_buf,
+        )
+        .unwrap();
+    assert_eq!(&opt_buf[..n], &sndtimeo);
+    let n = net2
+        .getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            18,
+            &mut opt_buf,
+        )
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()), 128);
+    let n = net2
+        .getsockopt(&vfs2, &thread2, fds2, listener, SOL_SOCKET, 4, &mut opt_buf)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()), 0);
+
+    // Fields without a getsockopt getter (`has_bpf_filter`, `sndbuf_locked`, `rcvbuf_locked`):
+    // verify directly on the restored endpoint options and via `SO_DETACH_FILTER`.
+    let table_snap = net2.unix().snapshot();
+    let restored_opts = table_snap
+        .slots
+        .iter()
+        .find_map(|s| s.endpoint.as_ref().map(|ep| ep.options))
+        .expect("restored Unix listener endpoint");
+    assert!(restored_opts.has_bpf_filter);
+    assert!(restored_opts.sndbuf_locked);
+    assert!(restored_opts.rcvbuf_locked);
+    assert_eq!(
+        net2.getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            26,
+            &mut opt_buf,
+        ),
+        Err(net_errno::ENOPROTOOPT)
+    );
+    net2.setsockopt(&vfs2, &thread2, fds2, listener, SOL_SOCKET, 27, &[])
+        .unwrap();
+    assert_eq!(
+        net2.setsockopt(&vfs2, &thread2, fds2, listener, SOL_SOCKET, 27, &[]),
+        Err(Errno::ENOENT)
+    );
+
+    // Field 17 (`last_error`): cover decode and encode at the codec level by patching the
+    // trailing 4-byte `last_error` field in the UXL2 record to ECONNRESET (104), restoring,
+    // re-capturing to verify encode, and reading `SO_ERROR` once (104) then again (0).
+    let mut snap_with_err = snap.clone();
+    let patched_data = match &mut snap_with_err.open_files[0].target {
+        rvisor_kernel_fs::OpenFileTarget::Opaque { data, .. } => {
+            let len = data.len();
+            data[len - 4..len].copy_from_slice(&net_errno::ECONNRESET.0.to_le_bytes());
+            data.clone()
+        }
+        other => panic!("expected Opaque target, got {other:?}"),
+    };
+    let decoded_err = rvisor_kernel_fs::VfsSnapshot::decode(&snap_with_err.encode()).unwrap();
+    let (_d3, vfs3, thread3, net3) = new_restored_net_sandbox(727);
+    let restored3 = decoded_err.restore(&vfs3, &thread3).unwrap();
+    let fds3 = &restored3.fd_tables[&1];
+    let err_opts = net3
+        .unix()
+        .snapshot()
+        .slots
+        .iter()
+        .find_map(|s| s.endpoint.as_ref().map(|ep| ep.options))
+        .expect("restored Unix listener endpoint");
+    assert_eq!(err_opts.last_error, net_errno::ECONNRESET.0);
+    let recapped = rvisor_kernel_fs::VfsSnapshot::capture(
+        &vfs3,
+        &thread3,
+        &[(1, restored3.fs_contexts[&1])],
+        &[(1, fds3)],
+    )
+    .unwrap();
+    match &recapped.open_files[0].target {
+        rvisor_kernel_fs::OpenFileTarget::Opaque { data, .. } => {
+            assert_eq!(data, &patched_data);
+        }
+        other => panic!("expected Opaque target, got {other:?}"),
+    }
+    let n = net3
+        .getsockopt(&vfs3, &thread3, fds3, listener, SOL_SOCKET, 4, &mut opt_buf)
+        .unwrap();
+    assert_eq!(
+        i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()),
+        net_errno::ECONNRESET.0
+    );
+    let n = net3
+        .getsockopt(&vfs3, &thread3, fds3, listener, SOL_SOCKET, 4, &mut opt_buf)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()), 0);
+
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
+    assert_eq!(net2.unix().live_count(), 0);
+    vfs3.close_all_fds(&thread3, fds3);
+    vfs3.unpin_fs_context(&thread3, restored3.fs_contexts[&1]);
+    assert_eq!(net3.unix().live_count(), 0);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn unix_snapshot_abort_open_releases_endpoint_and_name() {
+    let sb = TestSandbox::new(728);
+    let listener = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_SEQPACKET,
+            0,
+        )
+        .unwrap();
+    let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"abort-open-test").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
+        .unwrap();
+
+    let snap = rvisor_kernel_fs::VfsSnapshot::capture(
+        &sb.vfs,
+        &sb.thread,
+        &[(1, sb.fs_ctx)],
+        &[(1, &sb.fds)],
+    )
+    .unwrap();
+    let payload = match &snap.open_files[0].target {
+        rvisor_kernel_fs::OpenFileTarget::Opaque { data, .. } => data.clone(),
+        other => panic!("expected Opaque target, got {other:?}"),
+    };
+
+    let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(729);
+    let ops = vfs2
+        .ops_registry()
+        .get(rvisor_kernel_fs::FileKind::UNIX_SOCKET)
+        .expect("UNIX_SOCKET FileOps registered");
+    let (backend_id, backend_aux) = ops.snapshot_restore(&thread2, &payload).unwrap();
+    assert_eq!(net2.unix().live_count(), 1);
+
+    let fds2 = FdTable::new(64);
+    let probe = net2
+        .socket(&vfs2, &thread2, &fds2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    assert_eq!(
+        net2.bind(&vfs2, &thread2, &fds2, probe, &addr),
+        Err(net_errno::EADDRINUSE)
+    );
+    vfs2.close(&thread2, &fds2, probe).unwrap();
+    assert_eq!(net2.unix().live_count(), 1);
+
+    ops.abort_open(&thread2, backend_id, backend_aux);
+    assert_eq!(net2.unix().live_count(), 0);
+    let fresh = net2
+        .socket(&vfs2, &thread2, &fds2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net2.bind(&vfs2, &thread2, &fds2, fresh, &addr).unwrap();
+    vfs2.close_all_fds(&thread2, &fds2);
+    assert_eq!(net2.unix().live_count(), 0);
     assert_eq!(held_lock_count(), 0);
 }

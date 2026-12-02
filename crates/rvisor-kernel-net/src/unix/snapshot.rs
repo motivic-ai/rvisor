@@ -19,7 +19,7 @@ use crate::unix::{Slot, UnixTable};
 
 const UNIX_SNAP_MAGIC: [u8; 4] = *b"RVUX";
 const UNIX_SNAP_VERSION: u32 = 1;
-const LISTENING_ABSTRACT_MAGIC: [u8; 4] = *b"UXL1";
+const LISTENING_ABSTRACT_MAGIC: [u8; 4] = *b"UXL2";
 
 const UNIX_OPT_REUSE_ADDR: u16 = 1 << 0;
 const UNIX_OPT_REUSE_PORT: u16 = 1 << 1;
@@ -856,15 +856,7 @@ fn decode_listening_abstract_record(
     let name = cur.read_slice(name_len)?.to_vec();
     let creator_creds = cur.read_creds()?;
     let listen_creds = cur.read_opt_creds()?;
-    let options = match cur.read_u8()? {
-        0 => SocketOptions::default(),
-        1 => decode_unix_sol_options(&mut cur)?,
-        _ => {
-            return Err(SnapshotError::InvalidData(
-                "invalid listening Unix socket options tag",
-            ));
-        }
-    };
+    let options = decode_unix_sol_options(&mut cur)?;
     if cur.pos != bytes.len() {
         return Err(SnapshotError::InvalidData(
             "trailing bytes in listening Unix socket record",
@@ -943,19 +935,14 @@ impl UnixTable {
             return Err("shutdown Unix socket is not supported".to_owned());
         }
 
-        let mut out = Vec::with_capacity(64 + name.len());
+        let mut out = Vec::with_capacity(92 + name.len());
         out.extend_from_slice(&LISTENING_ABSTRACT_MAGIC);
         out.push(sock_type_tag);
         out.extend_from_slice(&backlog.to_le_bytes());
         encode_bytes(&mut out, name);
         out.extend_from_slice(&ep.creator_creds.to_le_bytes());
         encode_opt_creds(&mut out, ep.listen_creds);
-        if ep.options == SocketOptions::default() {
-            out.push(0);
-        } else {
-            out.push(1);
-            encode_unix_sol_options(&mut out, &ep.options);
-        }
+        encode_unix_sol_options(&mut out, &ep.options);
         Ok(out)
     }
 
