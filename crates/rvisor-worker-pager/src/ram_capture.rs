@@ -2,13 +2,15 @@
 //! Full writes borrow aligned input directly and retain at most one partial 4 KiB page.
 //! Offset reads use one window (64 KiB or one saving host page, whichever is larger).
 //! The extent writer buffers at most one `blob_cap` of RAM data. The returned tree also
-//! needs metadata proportional to its populated runs and nodes.
+//! needs metadata proportional to its populated runs and nodes, and a delta keeps one
+//! pending override per dirty run until `finish`.
 //!
 //! # Not implemented yet
 //!
 //! - Host-page-sized zero runs. The extent writers omit each zero 4 KiB page, so a mixed
 //!   16 KiB host page can restore as several pieces. Unaligned resident data is filled by
-//!   copy. Zero pieces rely on the restore destination starting zeroed.
+//!   copy. Zero pieces rely on the restore destination starting zeroed. A missing piece
+//!   smaller than a host page cannot be handed to a restore that takes whole host pages.
 //! - Capture of memory attached to mapped devices.
 
 use std::io::{self, Write};
@@ -349,7 +351,7 @@ mod tests {
                 .unwrap(),
             vec![8; 4096]
         );
-        for page in [0, 3] {
+        for page in [0, 3, 2048] {
             assert!(FullRamCapture::new(&store, size, page, 0).is_err());
             assert!(DeltaRamCapture::new(&store, &base, page, 0).is_err());
         }

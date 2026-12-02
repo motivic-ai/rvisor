@@ -54,7 +54,9 @@ pub fn write_snapshot<S: BlobStore + ?Sized>(
 
 /// Verify the index, state and tree nodes. RAM and disk data blobs are read on demand.
 /// Extent nodes describe populated ranges. The index supplies each logical length,
-/// including trailing zero pages. Loading checks the node height and run bounds.
+/// including trailing zero pages. Loading checks the node height and run bounds. A consumer
+/// that sizes a device from a length trusts the index; the monitor's saved configuration
+/// is the independent check.
 pub fn load_snapshot<S: BlobStore + ?Sized>(
     store: &S,
     id: &BlobId,
@@ -132,6 +134,13 @@ mod tests {
             assert!(matches!(result, Err(BlobError::NotFound(absent)) if absent == missing));
             store.put(&missing, &raw).unwrap();
         }
+        let state = loaded.index.state_blob;
+        assert!(store.delete(&state, None).unwrap());
+        store.put(&state, b"0paque").unwrap();
+        assert!(matches!(
+            load_snapshot(&store, &id),
+            Err(BlobError::BlobIdMismatch { .. })
+        ));
     }
 
     #[test]

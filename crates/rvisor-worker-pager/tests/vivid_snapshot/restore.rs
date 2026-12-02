@@ -2,7 +2,7 @@
 
 //! Capture-to-restore tests using the same daemon, store and RAM region as the restore suite.
 use super::*;
-use rvisor_blob::EXTENT_LEAF_SPAN;
+use rvisor_blob::{Codec, EXTENT_LEAF_SPAN, encode_framed};
 use rvisor_protocol::HostArch;
 use rvisor_worker_pager::ram_capture::{FullRamCapture, capture_ram};
 use rvisor_worker_pager::vivid_snapshot::{load_snapshot, write_snapshot};
@@ -187,4 +187,70 @@ fn file_snapshot_restores_ram_clones_disks_and_shares_a_second_capture() {
         disk_bytes
     );
     assert_eq!(loaded.ram.read_bytes(store, 0, size).unwrap(), restored);
+}
+
+#[test]
+fn cold_restore_without_sidecars_keeps_a_page_that_is_a_framed_blob() {
+    let tmp = TempDir::new("cold-frame");
+    let (store, _daemon, sock, job) = setup_daemon(&tmp, DEFAULT_FETCH_UNIT);
+    let store = store.as_ref();
+    let (_, _, frame) =
+        encode_framed(BlobClass::Data, &[0x2a; 4096], DEFAULT_LEAF_SIZE, Codec::Lz4).unwrap();
+    let mut bytes = vec![0; 4 * 4096];
+    bytes[..frame.len()].copy_from_slice(&frame);
+    bytes[2 * 4096..].copy_from_slice(&non_zero_pattern(2 * 4096, 31));
+    let ram = capture_ram(store, bytes.len() as u64, 4096, 4096, None, |buf, off| {
+        buf.copy_from_slice(&bytes[off as usize..][..buf.len()]);
+        Ok(())
+    })
+    .unwrap();
+    let id = write_snapshot(store, b"state", &ram, &[], HostArch::X86_64, 1, None).unwrap();
+    let loaded = load_snapshot(store, &id).unwrap();
+
+    let client = PagerClient::connect_unix(job, &sock).unwrap();
+    let region = Arc::new(TestRamRegion::new(bytes.len(), 4096));
+    let (plan, resolver) = RamRestoreResolver::prepare(
+        loaded.ram,
+        bytes.len() as u64,
+        client,
+        Arc::clone(&region),
+        8,
+    )
+    .unwrap();
+    assert_eq!(plan.resident_bytes(), 0);
+    for page in [0, 2, 3] {
+        resolver.on_missing(page * 4096, 4096).unwrap();
+    }
+    assert_eq!(region.image(), bytes);
+}
+
+#[test]
+fn disks_of_one_root_and_different_lengths_restore_through_one_base_cache() {
+    let tmp = TempDir::new("zero-disks");
+    let (store, _daemon, sock, job) = setup_daemon(&tmp, DEFAULT_FETCH_UNIT);
+    let store = store.as_ref();
+    let path = tmp.path();
+    let lengths = [4096, 8192];
+    let disks = lengths.map(|len| {
+        let image = path.join(format!("zero-{len}"));
+        fs::write(&image, vec![0; len]).unwrap();
+        let image = File::open(image).unwrap();
+        let (tree, _) = write_disk_tree(store, &image, DiskTreeWriteOptions::default()).unwrap();
+        tree
+    });
+    assert_eq!(disks[0].root_blob(), disks[1].root_blob());
+    let ram = capture_ram(store, 4096, 4096, 0, None, |buf, _| {
+        buf.fill(7);
+        Ok(())
+    })
+    .unwrap();
+    let id = write_snapshot(store, b"state", &ram, &disks, HostArch::X86_64, 1, None).unwrap();
+    let loaded = load_snapshot(store, &id).unwrap();
+
+    let mut client = PagerClient::connect_unix(job, &sock).unwrap();
+    let cache = BaseDiskCache::new(path.join("bases"));
+    for (disk, len) in loaded.disks.iter().zip(lengths) {
+        let base = cache.ensure(disk.root_blob(), disk, &mut client).unwrap();
+        assert_eq!(base.metadata().unwrap().len(), len as u64);
+    }
 }
