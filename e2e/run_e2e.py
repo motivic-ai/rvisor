@@ -1445,21 +1445,25 @@ def run_m3_tier(
 
         def lifecycle(info: rvisor.SandboxInfo) -> dict[str, object]:
             return {
+                "job_id": info.job_id,
                 "state": info.state,
-                "exit.reason": info.exit.reason.value if info.exit else None,
-                "exit.exit_code": info.exit.exit_code if info.exit else None,
+                "exit": info.exit,
+                "worker_id": info.worker_id,
                 "attempt": info.attempt,
                 "epoch": info.epoch,
                 "last_snapshot": info.last_snapshot,
             }
 
         def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
+            job_id = sb.id
             final = terminate(sb)
             before = lifecycle(final)
+            if final.job_id != job_id:
+                raise AssertionError(f"terminating {job_id} returned {final.job_id}")
             if (final.last_snapshot is not None) != snapshotted:
                 raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
             ways = [
-                ("by id", lambda: rvisor.Sandbox.resume(sb.id, wait_ready=wait_ready)),
+                ("by id", lambda: rvisor.Sandbox.resume(job_id, wait_ready=wait_ready)),
                 ("by handle", lambda: sb.resume(wait_ready=wait_ready)),
             ]
             if snapshotted:
@@ -1467,7 +1471,7 @@ def run_m3_tier(
                 ways.append((
                     "with its snapshot",
                     lambda: rvisor.Sandbox.resume(
-                        sb.id, manifest_digest=final.last_snapshot, wait_ready=wait_ready
+                        job_id, manifest_digest=final.last_snapshot, wait_ready=wait_ready
                     ),
                 ))
             refusals = []
@@ -1480,23 +1484,23 @@ def run_m3_tier(
                     code = "failed_precondition" if expected == "rvrp" else "resume_conflict"
                     if (over, exc.status, exc.code) != (expected, 409, code):
                         raise AssertionError(
-                            f"resume {how} of {sb.id}: expected 409/{code} over {expected}, "
+                            f"resume {how} of {job_id}: expected 409/{code} over {expected}, "
                             f"got {exc.status}/{exc.code} over {over}"
                         ) from exc
                     refusals.append(f"{exc.status}/{exc.code} {over}")
                 else:
                     raise AssertionError(
                         f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
-                        f"{sb.id} is {started[-1].state}"
+                        f"{job_id} is {started[-1].state}"
                     )
                 after = lifecycle(sb.status())
                 for field, value in before.items():
                     if after[field] != value:
                         raise AssertionError(
-                            f"refused resume {how} changed {sb.id} {field}: {value!r} -> {after[field]!r}"
+                            f"refused resume {how} changed {job_id} {field}: {value!r} -> {after[field]!r}"
                         )
             if len(refusals) != (3 if snapshotted else 2):
-                raise AssertionError(f"incomplete resume coverage for {sb.id}: {refusals}")
+                raise AssertionError(f"incomplete resume coverage for {job_id}: {refusals}")
             return refusals
 
         case_error = None
