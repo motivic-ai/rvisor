@@ -731,29 +731,9 @@ fn bench_hot_paths(queue_ops: usize, lock_ops: usize, ring_ops: usize) {
 }
 
 fn bench_design_model(total: usize, active_counts: &[usize]) {
-    println!("\n--- Design comparison & safety-net audit model (total={total}) ---");
+    println!("\n--- Design comparison model (total={total}) ---");
 
-    // 1. Cost of a hypothetical non-cloning full-catalog safety-net audit pass.
-    let svc = Arc::new(DataService::in_memory());
-    seed_idle_catalog(&svc, total);
-    let mut audit_ms: Vec<f64> = (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            black_box(svc.reaper_full_scan_audit_pass());
-            t.elapsed().as_secs_f64() * 1e3
-        })
-        .collect();
-    audit_ms.sort_by(f64::total_cmp);
-    println!(
-        "{:<52} med {:8.3} ms  ({:.3}-{:.3}, 5 calls)",
-        format!("Safety-net non-cloning full scan ({total} idle)"),
-        audit_ms[2],
-        audit_ms[0],
-        audit_ms[4]
-    );
-    drop(svc);
-
-    // 2. Compare snapshot/resolve cost at 1M catalog for:
+    // Compare snapshot/resolve cost at 1M catalog for:
     //    - Candidate A (chosen): HashMap<u64, Weak<Entry>> (zero catalog.read())
     //    - Candidate B (issue sketch): HashSet<u64> + catalog.read() HashMap lookup per active id
     //    - Candidate C (expiry heap): BTreeSet<(u64, u64)> peek-only when nothing due vs

@@ -8,6 +8,8 @@
 //!   a full-catalog pass would visit is registered in `ReaperRegistry`.
 //! - End-to-end expiry across every tickable condition without any periodic full-catalog safety
 //!   net.
+//! - WAL replay registers what it replays; a snapshot restore and a put racing the tick leave
+//!   nothing that can expire unregistered.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,7 +17,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -201,6 +203,114 @@ impl RvrpClient {
     }
 }
 
+fn open_in_memory(clock: &Arc<ManualClock>) -> Arc<DataService> {
+    Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::clone(clock) as Arc<dyn Clock>,
+        )
+        .expect("open"),
+    )
+}
+
+fn create(svc: &DataService, kind: ObjectKind, name: &str) -> u64 {
+    svc.create_or_open_internal(CreateOrOpenReq::named(kind, "ns", name))
+        .expect("create")
+        .object_id
+}
+
+fn queue_put(
+    svc: &DataService,
+    qid: u64,
+    max_wait_ms: u64,
+    flags: u16,
+) -> Result<Vec<u8>, DataError> {
+    let mut w = BinWriter::with_capacity(64);
+    w.write_u64(qid);
+    w.write_u64(max_wait_ms);
+    w.write_u32(1);
+    w.write_bytes(b"m");
+    dispatch_raw(svc, Opcode::QueuePut, flags, &w)
+}
+
+/// Claims up to 16 messages for an hour and returns their delivery ids.
+fn queue_get(svc: &DataService, qid: u64) -> Vec<u64> {
+    let mut w = BinWriter::with_capacity(64);
+    w.write_u64(qid);
+    w.write_str("c");
+    w.write_u32(16);
+    w.write_u32(0);
+    w.write_u64(3_600_000);
+    w.write_u8(0);
+    let Ok(resp) = dispatch_raw(svc, Opcode::QueueGet, 0, &w) else {
+        return Vec::new();
+    };
+    let mut r = BinReader::new(&resp);
+    (0..r.read_u32().unwrap())
+        .map(|_| {
+            let did = r.read_u64().unwrap();
+            r.read_u64().unwrap();
+            r.read_u32().unwrap();
+            r.read_bytes_slice().unwrap();
+            did
+        })
+        .collect()
+}
+
+fn queue_ack(svc: &DataService, qid: u64, did: u64) {
+    let mut w = BinWriter::with_capacity(32);
+    w.write_u64(qid);
+    w.write_u32(1);
+    w.write_u64(did);
+    let _ = dispatch_raw(svc, Opcode::QueueAck, 0, &w);
+}
+
+/// `(queued, in_flight, total_expired)`.
+fn queue_counts(svc: &DataService, qid: u64) -> Result<(u64, u64, u64), DataError> {
+    let mut w = BinWriter::with_capacity(8);
+    w.write_u64(qid);
+    let resp = dispatch_raw(svc, Opcode::QueueStatsV2, 0, &w)?;
+    let mut r = BinReader::new(&resp);
+    let queued = r.read_u64()?;
+    let in_flight = r.read_u64()?;
+    for _ in 0..3 {
+        r.read_u64()?;
+    }
+    r.read_u8()?;
+    r.read_opt_u64()?;
+    Ok((queued, in_flight, r.read_u64()?))
+}
+
+fn lock_acquire(svc: &DataService, lid: u64, holder: &str, ttl_ms: u64) -> Result<u64, DataError> {
+    let mut w = BinWriter::with_capacity(64);
+    w.write_u64(lid);
+    w.write_str(holder);
+    w.write_u8(LockMode::Exclusive as u8);
+    w.write_u64(ttl_ms);
+    w.write_u32(0);
+    let resp = dispatch_raw(svc, Opcode::LockAcquire, 0, &w)?;
+    BinReader::new(&resp).read_u64()
+}
+
+fn lock_release(svc: &DataService, lid: u64, holder: &str, token: u64) {
+    let mut w = BinWriter::with_capacity(64);
+    w.write_u64(lid);
+    w.write_str(holder);
+    w.write_u64(token);
+    dispatch_ok(svc, Opcode::LockRelease, 0, &w);
+}
+
+/// Stops a scope's helper threads when the test body leaves it, by a failed assertion included.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 fn assert_coverage(svc: &DataService, ctx: &str) {
     let rep = svc.reaper_verify_coverage();
     assert!(rep.is_complete(), "reaper coverage gap at {ctx}: {rep:?}");
@@ -252,11 +362,11 @@ fn idle_catalog_ticks_without_visiting_objects() {
     }
 
     // Idle catalog: 20 ticks must visit 0 objects.
-    svc.reaper_reset_visit_count();
+    let visited = svc.reaper_visit_count();
     for _ in 0..20 {
         svc.tick_reaper();
     }
-    assert_eq!(svc.reaper_visit_count(), 0);
+    assert_eq!(svc.reaper_visit_count(), visited);
     assert_coverage(&svc, "10k idle catalog");
 
     // Activate exactly 3 objects: 1 queue lease, 1 lock TTL, 1 dict scan index.
@@ -307,9 +417,9 @@ fn idle_catalog_ticks_without_visiting_objects() {
     assert_coverage(&svc, "3 active out of 10k");
 
     // One tick must visit exactly those 3 active objects, not the 9,997 idle ones.
-    svc.reaper_reset_visit_count();
+    let visited = svc.reaper_visit_count();
     svc.tick_reaper();
-    assert_eq!(svc.reaper_visit_count(), 3);
+    assert_eq!(svc.reaper_visit_count() - visited, 3);
 
     // Ack queue, release lock, advance clock past dict idle -> ticks drop them and stop visiting.
     w.clear();
@@ -326,11 +436,11 @@ fn idle_catalog_ticks_without_visiting_objects() {
 
     clock.advance_ms(6_000);
     svc.tick_reaper(); // unregisters all 3
-    svc.reaper_reset_visit_count();
+    let visited = svc.reaper_visit_count();
     for _ in 0..10 {
         svc.tick_reaper();
     }
-    assert_eq!(svc.reaper_visit_count(), 0);
+    assert_eq!(svc.reaper_visit_count(), visited);
     assert_coverage(&svc, "back to idle after unregister");
 
     // Deleted objects leave no entries behind.
@@ -431,6 +541,35 @@ fn run_single_node_invariant_seed(seed: u64) {
     }
 
     for step in 0..160usize {
+        if step == 40 {
+            // 270 claimed messages and a peek: builds `in_flight_by_seq`, which the tick drops
+            // once it is idle.
+            let qid = create(&svc, ObjectKind::Queue, "peek-q");
+            queues.push(qid);
+            w.clear();
+            w.write_u64(qid);
+            w.write_u64(0);
+            w.write_u32(270);
+            for _ in 0..270 {
+                w.write_bytes(b"p");
+            }
+            dispatch_ok(&svc, Opcode::QueuePut, 0, &w);
+            w.clear();
+            w.write_u64(qid);
+            w.write_str("peek-c");
+            w.write_u32(270);
+            w.write_u32(0);
+            w.write_u64(60_000);
+            w.write_u8(0);
+            dispatch_ok(&svc, Opcode::QueueGet, 0, &w);
+            w.clear();
+            w.write_u64(qid);
+            w.write_opt_u64(None);
+            w.write_u32(32);
+            w.write_u32(16);
+            dispatch_ok(&svc, Opcode::QueuePeek, 0, &w);
+            assert_coverage(&svc, &format!("seed={seed} step={step} peek index"));
+        }
         let op = rng.usize(16);
         match op {
             // 0: Create named, session-ephemeral, or standalone-ephemeral object
@@ -561,28 +700,9 @@ fn run_single_node_invariant_seed(seed: u64) {
                     let _ = dispatch_raw(&svc, Opcode::QueueNack, 0, &w);
                 }
             }
-            // 6: QueuePeek (also once builds the >256 in_flight_by_seq index!)
+            // 6: QueuePeek
             6 if !queues.is_empty() => {
                 let qid = queues[rng.usize(queues.len())];
-                if step == 40 {
-                    // Push 270 messages and claim them to exercise `in_flight_by_seq` build + idle drop.
-                    w.clear();
-                    w.write_u64(qid);
-                    w.write_u64(0);
-                    w.write_u32(270);
-                    for _ in 0..270 {
-                        w.write_bytes(b"p");
-                    }
-                    let _ = dispatch_raw(&svc, Opcode::QueuePut, 0, &w);
-                    w.clear();
-                    w.write_u64(qid);
-                    w.write_str("peek-c");
-                    w.write_u32(270);
-                    w.write_u32(0);
-                    w.write_u64(60_000);
-                    w.write_u8(0);
-                    let _ = dispatch_raw(&svc, Opcode::QueueGet, 0, &w);
-                }
                 w.clear();
                 w.write_u64(qid);
                 w.write_opt_u64(None);
@@ -729,6 +849,32 @@ fn run_single_node_invariant_seed(seed: u64) {
 
         // Core invariant: after EVERY step, every object a full pass would visit is registered!
         assert_coverage(&svc, &format!("seed={seed} step={step} op={op}"));
+    }
+
+    // What the registry is for, checked without `needs_tick`: once every timer has run out and
+    // the reaper has ticked, no delivery is still claimed, every lock is free and no scan index
+    // is left.
+    clock.advance_ms(120_000);
+    svc.tick_reaper();
+    svc.tick_reaper();
+    for &qid in &queues {
+        match queue_counts(&svc, qid) {
+            Ok((_, in_flight, _)) => assert_eq!(in_flight, 0, "seed={seed} queue {qid}"),
+            Err(DataError::NotFound(_)) => {}
+            Err(err) => panic!("seed={seed} queue {qid}: {err:?}"),
+        }
+    }
+    for &lid in &locks {
+        match lock_acquire(&svc, lid, "oracle", 1_000) {
+            Ok(_) | Err(DataError::NotFound(_)) => {}
+            Err(err) => panic!("seed={seed} lock {lid} is still held: {err:?}"),
+        }
+    }
+    for &did in &dicts {
+        assert!(
+            svc.dict_scan_index_stats(did).is_none_or(|s| !s.has_index),
+            "seed={seed} dict {did} kept its scan index"
+        );
     }
 
     // Also verify disk WAL replay onto a brand new DataService preserves 100% coverage!
@@ -1238,7 +1384,7 @@ fn reaper_expiry_without_safety_net_all_kinds() {
         .lock_acquire(lid, "h1", LockMode::Exclusive, 400, 0)
         .expect("acq");
 
-    // 3. Queue with visibility lease (400 ms) AND a max_wait_ms message (400 ms)
+    // 3. One queue with a visibility lease (400 ms), another with a max_wait_ms message (400 ms)
     let qid = client
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q1"))
         .expect("create q")
@@ -1251,12 +1397,12 @@ fn reaper_expiry_without_safety_net_all_kinds() {
         .expect("get lease");
     assert_eq!(leased.len(), 1);
 
+    let wait_qid = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q2"))
+        .expect("create q2")
+        .object_id;
+    queue_put(&svc, wait_qid, 400, FLAG_DURABLE).expect("put wait-exp-msg");
     let mut w = BinWriter::with_capacity(64);
-    w.write_u64(qid);
-    w.write_u64(400); // max_wait_ms
-    w.write_u32(1);
-    w.write_bytes(b"wait-exp-msg");
-    dispatch_ok(&svc, Opcode::QueuePut, FLAG_DURABLE, &w);
 
     // 4. Dict with warm scan index (idle 500 ms)
     let did = client
@@ -1302,20 +1448,21 @@ fn reaper_expiry_without_safety_net_all_kinds() {
         let dict_dropped = !svc.dict_scan_index_stats(did).expect("stats").has_index;
         let standalone_gone = !client.delete_object(standalone_id).expect("del check");
         let qstats = client.queue_stats(qid).expect("qstats");
+        let wait_qstats = client.queue_stats(wait_qid).expect("wait qstats");
         let lock_free = client
             .lock_acquire(lid, "h2", LockMode::Exclusive, 5_000, 0)
             .is_ok();
         if dict_dropped
             && standalone_gone
             && qstats.in_flight == 0
-            && qstats.total_expired >= 1
+            && wait_qstats.total_expired == 1
             && lock_free
         {
             break;
         }
         assert!(
             Instant::now() < dl,
-            "timed out waiting for background reaper: dict_dropped={dict_dropped} standalone_gone={standalone_gone} qstats={qstats:?} lock_free={lock_free}"
+            "timed out waiting for background reaper: dict_dropped={dict_dropped} standalone_gone={standalone_gone} qstats={qstats:?} wait_qstats={wait_qstats:?} lock_free={lock_free}"
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -1323,4 +1470,147 @@ fn reaper_expiry_without_safety_net_all_kinds() {
     drop(rvrp_cli);
     rpc_srv.shutdown();
     data_srv.shutdown();
+}
+
+#[test]
+fn wal_replay_registers_queues_and_locks_that_can_expire() {
+    let dir = TempDirGuard::new("wal-replay");
+    let wal_path = dir.path().join("data.wal");
+    let clock = Arc::new(ManualClock::new(100_000));
+    let open = || {
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(
+                LocalWalDataLog::open(&wal_path, DurabilityMode::WalBuffered).expect("open wal"),
+            ),
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open")
+    };
+
+    let svc = open();
+    let qid = create(&svc, ObjectKind::Queue, "q");
+    let lid = create(&svc, ObjectKind::Lock, "l");
+    queue_put(&svc, qid, 10_000, FLAG_DURABLE).expect("put");
+    lock_acquire(&svc, lid, "h1", 10_000).expect("acquire");
+    svc.signal_shutdown();
+    drop(svc);
+
+    let replayed = open();
+    let rep = replayed.reaper_verify_coverage();
+    assert!(rep.is_complete(), "{rep:?}");
+    assert_eq!(rep.full_scan_leader, 2, "{rep:?}");
+
+    clock.advance_ms(20_000);
+    replayed.tick_reaper();
+    assert_eq!(queue_counts(&replayed, qid).expect("stats"), (0, 0, 1));
+    lock_acquire(&replayed, lid, "h2", 1_000).expect("the replayed lease ran out");
+}
+
+#[test]
+fn snapshot_restore_racing_the_tick_and_writers_keeps_restored_objects_registered() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let svc = open_in_memory(&clock);
+    let queues: Vec<u64> = (0..16)
+        .map(|i| create(&svc, ObjectKind::Queue, &format!("q{i}")))
+        .collect();
+    for &qid in &queues {
+        queue_put(&svc, qid, 3_600_000, FLAG_DURABLE).expect("put");
+    }
+    let snap = svc
+        .capture_frozen_snapshot(1, LeaderTerm(1))
+        .expect("capture snapshot")
+        .encode()
+        .expect("encode snapshot");
+
+    // The tick and the writer hold entries the restore replaces. Neither may take a restored
+    // entry out of the registry, or leave it marked registered when it is not. Each round ends
+    // with a tick pass and a writer pass that began before the last restore.
+    for round in 0..100 {
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    svc.tick_reaper();
+                }
+            });
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for &qid in &queues {
+                        for did in queue_get(&svc, qid) {
+                            queue_ack(&svc, qid, did);
+                        }
+                        let _ = queue_put(&svc, qid, 3_600_000, FLAG_DURABLE);
+                    }
+                }
+            });
+            let _stop = StopOnDrop(&stop);
+            for _ in 0..4 {
+                svc.restore_snapshot(&snap).expect("restore snapshot");
+            }
+        });
+        assert_coverage(&svc, &format!("after round {round}"));
+    }
+
+    for &qid in &queues {
+        queue_put(&svc, qid, 10, FLAG_DURABLE).expect("put after the race");
+    }
+    assert_coverage(&svc, "after the puts that follow the race");
+    clock.advance_ms(7_200_000);
+    svc.tick_reaper();
+    for &qid in &queues {
+        let (queued, in_flight, _) = queue_counts(&svc, qid).expect("stats");
+        assert_eq!(
+            (queued, in_flight),
+            (0, 0),
+            "queue {qid} kept a message past its wait"
+        );
+    }
+}
+
+#[test]
+fn a_write_racing_the_tick_that_unregisters_its_object_leaves_it_registered() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let svc = open_in_memory(&clock);
+    let qid = create(&svc, ObjectKind::Queue, "q");
+    let lid = create(&svc, ObjectKind::Lock, "l");
+
+    // After the write returns the object has something to expire. The tick may at that moment
+    // be taking it out of the registry as idle; its re-check puts it back at once.
+    let wait_registered = |what: &str, round: usize| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !svc.reaper_verify_coverage().missing_leader.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: {what} was left out of the registry"
+            );
+            std::hint::spin_loop();
+        }
+    };
+
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                svc.tick_reaper();
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        let started = Instant::now();
+        for round in 0..200_000 {
+            if started.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            queue_put(&svc, qid, 3_600_000, 0).expect("put");
+            wait_registered("the queue", round);
+            for did in queue_get(&svc, qid) {
+                queue_ack(&svc, qid, did);
+            }
+            let token = lock_acquire(&svc, lid, "h", 3_600_000).expect("acquire");
+            wait_registered("the lock", round);
+            lock_release(&svc, lid, "h", token);
+        }
+    });
+    assert_coverage(&svc, "after the race");
 }

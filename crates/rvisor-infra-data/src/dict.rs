@@ -611,40 +611,6 @@ impl DictObject {
         }
     }
 
-    /// Drop the derived ordered `DictScan` key index if it has been idle for at least `idle_ms`,
-    /// returning `true` if a scan index remains installed afterwards.
-    pub fn drop_index_if_idle_check(&self, now_ms: u64, idle_ms: u64) -> bool {
-        if !self.has_scan_index.load(Ordering::Acquire) {
-            return false;
-        }
-        let last = self.last_scan_ms.load(Ordering::Acquire);
-        if last > now_ms.saturating_add(idle_ms) {
-            // The clock stepped back by more than the idle period: count from now. A tick that
-            // read its time just before a scan is behind by far less and must not rewind it.
-            self.last_scan_ms.fetch_min(now_ms, Ordering::AcqRel);
-            return true;
-        }
-        if now_ms.saturating_sub(last) < idle_ms {
-            return true;
-        }
-        let (dropped, still_has) = {
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let last = self.last_scan_ms.load(Ordering::Acquire);
-            if now_ms.saturating_sub(last) < idle_ms {
-                return g.store.is_scan_index_ready();
-            }
-            let old = g.store.drop_scan_index();
-            if old.is_some() {
-                self.has_scan_index.store(false, Ordering::Release);
-                self.scan_drops.fetch_add(1, Ordering::Relaxed);
-            }
-            let still = g.store.is_scan_index_ready();
-            (old, still)
-        };
-        drop(dropped);
-        still_has
-    }
-
     /// Drop the derived ordered `DictScan` key index if it has been idle for at least `idle_ms`.
     /// Intended for periodic background maintenance (`DataService::tick_reaper`), never from a
     /// read-only path. Deallocates the `BTreeSet` outside the write lock.
@@ -654,6 +620,8 @@ impl DictObject {
         }
         let last = self.last_scan_ms.load(Ordering::Acquire);
         if last > now_ms.saturating_add(idle_ms) {
+            // The clock stepped back by more than the idle period: count from now. A tick that
+            // read its time just before a scan is behind by far less and must not rewind it.
             self.last_scan_ms.fetch_min(now_ms, Ordering::AcqRel);
             return false;
         }
