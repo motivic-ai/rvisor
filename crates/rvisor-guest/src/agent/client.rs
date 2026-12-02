@@ -1,0 +1,253 @@
+//! The host side of the agent's protocol: what a monitor originates itself.
+
+use std::error::Error;
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+use std::time::Duration;
+
+use rvisor_protocol::{
+    LifecycleEvent, PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExec, WardenExecResult,
+};
+
+use super::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, FrameReadError, read_frame};
+
+/// What an agent says about itself after `hello`. An agent built before the message says
+/// nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentInfo {
+    pub agent_version: String,
+    pub guest_os: String,
+    pub guest_arch: String,
+}
+
+/// Errors returned by [`Client`].
+#[derive(Debug)]
+pub enum ClientError {
+    Io(io::Error),
+    /// The agent answered the request with `Error`.
+    Refused {
+        code: i32,
+        message: String,
+    },
+    /// The stream carried something the exchange does not allow.
+    Protocol(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "agent stream I/O error: {e}"),
+            Self::Refused { code, message } => write!(f, "agent refused ({code}): {message}"),
+            Self::Protocol(m) => write!(f, "agent protocol error: {m}"),
+        }
+    }
+}
+
+impl Error for ClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ClientError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// One agent session from the host's end of the byte stream.
+///
+/// [`exec`](Self::exec), [`quiesce`](Self::quiesce), [`release`](Self::release) and
+/// [`notify`](Self::notify) each send one request and read its answer, so they need the stream
+/// to themselves; [`send`](Self::send) and [`recv`](Self::recv) are the frames underneath for
+/// a caller that keeps several execs in flight. A read waits as long as the stream does:
+/// bound it with the stream's own timeout. A request that timed out may be followed by
+/// another: its answer, if it comes after all, is passed over.
+pub struct Client<R, W> {
+    reader: R,
+    writer: W,
+    version: u16,
+    next_id: u64,
+    agent_info: Option<AgentInfo>,
+}
+
+impl<R: Read, W: Write> Client<R, W> {
+    /// Say `hello`. The agent must speak exactly [`PROTOCOL_VERSION`]. This returns on its
+    /// acknowledgement and does not wait for the agent to say what it is: see
+    /// [`agent_info`](Self::agent_info).
+    pub fn hello(reader: R, writer: W) -> Result<Self, ClientError> {
+        let mut client = Self::attach(reader, writer, PROTOCOL_VERSION);
+        let ack = client.request(&Msg::Hello {
+            min_protocol_version: PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+        })?;
+        match ack {
+            Msg::HelloAck {
+                negotiated_protocol_version: PROTOCOL_VERSION,
+            } => Ok(client),
+            other => Err(unexpected("HelloAck at this build's version", &other)),
+        }
+    }
+
+    /// A client for a session whose agent has already answered `hello`: the new stream of a
+    /// restored or cloned machine. The agent does not introduce itself twice.
+    pub fn attach(reader: R, writer: W, protocol_version: u16) -> Self {
+        Self {
+            reader,
+            writer,
+            version: protocol_version,
+            next_id: 1,
+            agent_info: None,
+        }
+    }
+
+    /// What the agent has said about itself, once a read has come across it. An agent sends
+    /// it right after its `hello` acknowledgement, so the first answer read after `hello`
+    /// brings it; an agent built before the message never does.
+    pub fn agent_info(&self) -> Option<&AgentInfo> {
+        self.agent_info.as_ref()
+    }
+
+    /// Send one frame under a new correlation id and return the id.
+    pub fn send(&mut self, msg: &Msg) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = msg
+            .encode_frame_with_version(self.version, id)
+            .map_err(|e| ClientError::Protocol(format!("request does not encode: {e}")))?;
+        self.writer.write_all(&frame)?;
+        self.writer.flush()?;
+        Ok(id)
+    }
+
+    /// Read the agent's next frame: its correlation id and the message. The agent's
+    /// introduction is kept for [`agent_info`](Self::agent_info) and not returned.
+    pub fn recv(&mut self) -> Result<(u64, Msg), ClientError> {
+        loop {
+            match read_frame(&mut self.reader, DEFAULT_MAX_FRAME_PAYLOAD_LEN) {
+                Ok(Some((hdr, msg))) => match (hdr.correlation_id, msg) {
+                    (
+                        0,
+                        Msg::AgentInfo {
+                            agent_version,
+                            guest_os,
+                            guest_arch,
+                        },
+                    ) => {
+                        self.agent_info = Some(AgentInfo {
+                            agent_version,
+                            guest_os,
+                            guest_arch,
+                        });
+                    }
+                    frame => return Ok(frame),
+                },
+                Ok(None) => return Err(ClientError::Io(ErrorKind::UnexpectedEof.into())),
+                Err(FrameReadError::Io(e)) => return Err(ClientError::Io(e)),
+                Err(
+                    FrameReadError::Fatal { message, .. }
+                    | FrameReadError::InvalidPayload { message, .. },
+                ) => return Err(ClientError::Protocol(message)),
+            }
+        }
+    }
+
+    /// Run one command in the guest and wait for its result.
+    pub fn exec(&mut self, req: WardenExec) -> Result<WardenExecResult, ClientError> {
+        match self.request(&Msg::Exec(req))? {
+            Msg::ExecResult(result) => Ok(result),
+            other => Err(unexpected("ExecResult", &other)),
+        }
+    }
+
+    /// Ask the agent to flush the guest before a pause, allowing it `timeout`.
+    /// `operation_id` is the caller's name for the snapshot it is taking: not zero, and never
+    /// used again on this machine or one restored from it. On `Ok` the acknowledgement has
+    /// been read, it was the last thing the agent wrote, and the agent writes nothing more
+    /// until [`release`](Self::release) or [`notify`](Self::notify). The agent refuses while
+    /// a command runs.
+    ///
+    /// On an error that is not a refusal the guest may or may not be quiesced. Ask again
+    /// with the same `operation_id`, which quiesces it at most once, or `release` it.
+    pub fn quiesce(&mut self, operation_id: u64, timeout: Duration) -> Result<(), ClientError> {
+        let asked = Msg::Quiesce {
+            operation_id,
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        };
+        match self.request(&asked)? {
+            Msg::Quiesced => Ok(()),
+            other => Err(unexpected("Quiesced", &other)),
+        }
+    }
+
+    /// End the quiesce asked for as `operation_id` on a machine that runs on as itself: a
+    /// fork's parent, or a snapshot that was given up. The guest's programs are told nothing.
+    /// It does nothing when the guest is not quiesced for `operation_id`, so it is safe to
+    /// send without knowing whether the quiesce took, and again.
+    pub fn release(&mut self, operation_id: u64) -> Result<(), ClientError> {
+        self.notify(LifecycleEvent::Continued, operation_id, 0)
+    }
+
+    /// Tell the agent what became of the machine. After a restore that is
+    /// [`LifecycleEvent::Resumed`] or [`LifecycleEvent::Cloned`], with the caller's name for
+    /// the restore (under the rule [`quiesce`](Self::quiesce) gives) and the host's wall time
+    /// in nanoseconds since the Unix epoch: the agent sets the guest's clock and tells its
+    /// programs, once per `operation_id`. Ends whatever quiesce the machine was saved in.
+    pub fn notify(
+        &mut self,
+        event: LifecycleEvent,
+        operation_id: u64,
+        wall_time_unix_ns: u64,
+    ) -> Result<(), ClientError> {
+        let told = Msg::Lifecycle {
+            event,
+            operation_id,
+            wall_time_unix_ns,
+        };
+        match self.request(&told)? {
+            Msg::LifecycleAck => Ok(()),
+            other => Err(unexpected("LifecycleAck", &other)),
+        }
+    }
+
+    /// Give the stream back.
+    pub fn into_parts(self) -> (R, W) {
+        (self.reader, self.writer)
+    }
+
+    fn request(&mut self, msg: &Msg) -> Result<Msg, ClientError> {
+        let id = self.send(msg)?;
+        loop {
+            match self.recv()? {
+                (got, Msg::Error { code, message }) if got == id => {
+                    return Err(ClientError::Refused { code, message });
+                }
+                (got, reply) if got == id => return Ok(reply),
+                // The late answer to a request this client gave up on.
+                (got, _) if (1..id).contains(&got) => {}
+                (got, reply) => {
+                    return Err(ClientError::Protocol(format!(
+                        "answer to request {id} arrived under {got}: {}",
+                        name(&reply)
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn unexpected(wanted: &str, got: &Msg) -> ClientError {
+    ClientError::Protocol(format!("expected {wanted}, got {}", name(got)))
+}
+
+/// A message's variant, without the payload an exec result or an error may carry.
+fn name(msg: &Msg) -> String {
+    let debug = format!("{msg:?}");
+    let end = debug
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(debug.len());
+    debug[..end].to_owned()
+}
