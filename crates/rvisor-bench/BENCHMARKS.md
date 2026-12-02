@@ -2,6 +2,83 @@
 
 This document records reproducible optimised (`--release`) baseline measurements for the scoreboards in `crates/rvisor-bench/` (`create`, `runtime`, `workloads`, `join --live`, and `drain --sim`). Every command below runs from a clean checkout via `cargo xtask bench ...`, which builds `rvisor-bench` with `--release`.
 
+## Python SDK sandbox lifecycle
+
+The [SDK lifecycle benchmark](sdk_lifecycle/README.md) runs create, a guest readiness challenge, exec, a memory snapshot, termination, and restore through both SDKs against existing local stacks. It records each operation's wall time and client CPU, with optional Linux cgroup CPU, memory and process PSS in a separate pass. A fresh challenge and a persisted file verify restored memory and filesystem state.
+
+### Local rvisor release measurements, 2026-12-01
+
+The Mac client was an Apple M5 running macOS 26.5.1 arm64 and Python 3.14.8. The Linux server was an Intel Xeon 6975P-C with 743.8 GiB RAM, Ubuntu 24.04.5 LTS x86_64, kernel 7.0.0-1017-aws. The Rust binaries used the repository's rustc 1.100.0 (`0ef1bc386`) and the release profile. Runs were sequential per host across two warm local stacks with the client on the Mac. The results below are the rvisor samples.
+
+The integration build was commit `8f27b6b9cef066da82f5212e2a90185c743ca94e` with source tree `8e7ccc37fbec044044d789300bb130bd1803e417`, reproduced by merging shell `16adff54`, exec `b12c8e57` and snapshot `730803d6` on `70d1e597`. The measuring scripts were at `5e67549b`. Both scenarios used one CPU, 512 MiB and a warmed x86_64 rootfs from `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`. The fixture alias `ubuntu` resolved to that pinned Python image.
+
+Set the local stack URLs and supply disjoint cgroups covering the rvisor control-plane services and the worker/sandbox parent as described in the SDK lifecycle benchmark guide. The recorded run interleaved both platforms. With shared flags in a Bash array, the commands were
+
+```bash
+bench=crates/rvisor-bench/sdk_lifecycle/bench.py
+common=(--platform both --measurement both --rvisor-image ubuntu
+        --modal-app "$LOCAL_MODAL_APP" --cgroups "$CGROUPS_JSON"
+        --ssh "$WORKER_HOST" --observer-sudo)
+python "$bench" "${common[@]}" --scenario lifecycle --runs 9 --out target/reviewed-lifecycle.jsonl
+python "$bench" "${common[@]}" --scenario create-exec --runs 11 --out target/reviewed-create-exec.jsonl
+```
+
+The following output is from `bench.py --report`. The resource samples include all CPU consumed inside the selected cgroups across the observer window. Absolute cgroup memory includes the services already running at phase entry. Both terminal tables report sampled medians. The latency ranges give the smallest and largest observed wall times.
+
+```text
+rvisor  resources  (medians of complete runs)
+phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB   server core-ms   cgroup peak MiB   peak above start MiB
+create             9      78.791 71.76..141.91                    1.746                  33.66           63.895            607.70                  20.16
+ready_proof        9     201.961 126.67..248.19                   0.618                  33.66          151.478            681.39                  68.94
+exec               9     135.065 117.42..183.73                   0.671                  33.66          129.356            689.29                   7.89
+snapshot           9      95.431 90.90..147.64                    0.471                  33.66           75.073            784.30                 110.39
+terminate_source   9      65.164 56.85..129.39                    1.465                  33.66           17.116            770.83                   0.18
+restore            9      68.046 58.46..131.49                    0.627                  33.66           38.316            640.96                  14.38
+restored_proof     9     135.288 130.81..190.82                   0.823                  33.66           74.683            680.46                  39.21
+restored_exec      9      64.851 56.67..141.62                    0.631                  33.66           63.274            690.81                  10.86
+terminate_restored  9      64.335 40.40..125.60                    1.386                  33.66           13.595            690.56                   0.04
+
+rvisor  timing  (medians of complete runs)
+phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB
+create             9      78.464 70.71..141.89                    1.580                  33.62
+ready_proof        9     195.737 167.01..225.88                   0.482                  33.62
+exec               9     124.947 121.97..178.06                   0.673                  33.62
+snapshot           9      95.554 88.03..168.06                    0.318                  33.62
+terminate_source   9      61.026 59.29..133.13                    1.479                  33.62
+restore            9      66.269 59.13..131.84                    0.597                  33.62
+restored_proof     9     134.943 126.42..172.31                   0.503                  33.62
+restored_exec      9      64.002 56.80..77.08                     0.412                  33.62
+terminate_restored  9      63.590 53.66..119.89                    1.222                  33.62
+
+rvisor  resources  (medians of complete runs)
+phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB   server core-ms   cgroup peak MiB   peak above start MiB
+create_exec       11     119.819 109.98..193.78                   2.101                  33.72           45.482            936.86                  15.40
+terminate         11      37.210 30.80..98.17                     0.711                  33.72            7.527            936.15                   0.24
+
+rvisor  timing  (medians of complete runs)
+phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB
+create_exec       11     117.661 99.22..177.49                    1.856                  33.66
+terminate         11      41.297 31.16..128.54                    0.530                  33.66
+```
+
+Across nine resource runs, sampled peak `rvisor-warden` PSS was 145.02 MiB during snapshot (144.77–145.71 MiB), 16.48 MiB during the restore call (16.39–16.68 MiB), and 53.41 MiB during the first restored guest challenge (53.38–53.67 MiB). All nine windows in each phase observed the warden. The challenge reads and hashes the 32 MiB buffer inside the restored process.
+
+The PTY trials used the default `rvisor shell --image ubuntu` launch against the same server. The Mac release binaries were built from `70d1e597` (baseline, SHA-256 `b53b5cf640643d618643b7a6515dd5a4f52e1429888ecd2d49d357f9e79bff6a`) and `16adff54` (candidate, SHA-256 `ed987bab6a4b555ecb37857e2ba1e2fe3dcf07d091aefc1811b33710e7359cef`). Each of the 21 alternating pairs produced a prompt and returned guest exit status 7.
+
+```sh
+python crates/rvisor-bench/sdk_lifecycle/shell_tti.py \
+  --baseline "$BASELINE_RVISOR" --candidate "$CANDIDATE_RVISOR" \
+  --image ubuntu --runs 21 --prompt 'root@localhost:~# ' --out target/reviewed-shell.jsonl
+```
+
+```text
+binary       n     TTI p50 ms [min..max]     exit p50 ms [min..max]
+candidate   21      87.07 [79.08..153.40]      35.09 [31.12..100.58]
+baseline    21     118.66 [104.62..187.52]      34.06 [32.20..100.42]
+```
+
+The candidate showed a shorter TTI in 17 of 21 pairs. The median paired reduction was 30.44 ms.
+
 ## Linux runtime workloads, 2026-12-01
 
 Five rotating trials compared identical optimized binaries on a 96-vCPU Intel Xeon 6975P-C KVM host with 480 MiB shared L3, 743.8 GiB RAM, Ubuntu 24.04.5 x86-64 and Linux 7.0.0-1017-aws. The Mac SDK client ran Python 3.14.8 on Apple M5 arm64. Each workload had one CPU and 2 GiB memory. Native and runsc used `systemd-run --scope` limits. The rvisor job's host cgroup reported `cpu.max=100000 100000` and `memory.max=2147483648`. The published columns are the native, runsc and rvisor samples from the same sequential run. Every non-capability workload completed and verified its output in all five trials.
