@@ -44,8 +44,7 @@ use rvisor_infra_edge::tunnel::{
 use rvisor_infra_log::raft::{ClusterConfig, NodeId, RaftConfig, WalDurability};
 use rvisor_kernel_net::abi::{AF_INET, SandboxEpoch};
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId, SandboxId,
-    SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::nat::EgressPortBlock;
 use rvisor_kernel_net::stack::NetStack;
@@ -272,7 +271,7 @@ impl MultiRegionInternetPeer {
             EDGE_DEFAULT_UDP_SOCKET_BUF_BYTES,
         );
         let ident = SandboxNetworkIdentity::new(
-            SandboxId::new(99, 1),
+            NetJobId::new(99, 1),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             peer_ipv4,

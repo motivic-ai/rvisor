@@ -2371,9 +2371,9 @@ impl Switch {
             now,
             |id| {
                 if allow_pending {
-                    self.resolve_sandbox_network_or_pending(id, now, &first_pending)
+                    self.resolve_sandbox_network_or_pending(id, src_id, now, &first_pending)
                 } else {
-                    self.resolve_sandbox_network(id, now)
+                    self.resolve_sandbox_network(id, src_id, now)
                 }
             },
         );
@@ -2556,9 +2556,9 @@ impl Switch {
             now,
             |id| {
                 if allow_pending {
-                    self.resolve_sandbox_network_or_pending(id, now, &pending_id)
+                    self.resolve_sandbox_network_or_pending(id, src_id, now, &pending_id)
                 } else {
-                    self.resolve_sandbox_network(id, now)
+                    self.resolve_sandbox_network(id, src_id, now)
                 }
             },
             || allow_pending && pending_id.take().is_some(),
@@ -2593,15 +2593,17 @@ impl Switch {
     fn resolve_sandbox_network(
         &self,
         id: JobId,
+        requester: JobId,
         now: u64,
     ) -> Option<(TenantId, u32, u64, MeshSet)> {
         let ignored = Cell::new(None);
-        self.resolve_sandbox_network_or_pending(id, now, &ignored)
+        self.resolve_sandbox_network_or_pending(id, requester, now, &ignored)
     }
 
     fn resolve_sandbox_network_or_pending(
         &self,
         id: JobId,
+        requester: JobId,
         now: u64,
         first_pending: &Cell<Option<JobId>>,
     ) -> Option<(TenantId, u32, u64, MeshSet)> {
@@ -2624,7 +2626,7 @@ impl Switch {
                 ));
             }
         }
-        match self.locations.lookup_or_pending(id) {
+        match self.locations.lookup_or_pending_for(id, requester) {
             LocationAnswer::Found(loc) => {
                 self.state.lock().unwrap().location_cache.upsert(loc, now);
                 Some((
@@ -2860,7 +2862,7 @@ impl Switch {
             } else {
                 // Drop lock to query LocationLookup
                 drop(st);
-                let answer = self.locations.lookup_or_pending(dst_id);
+                let answer = self.locations.lookup_or_pending_for(dst_id, src_id);
                 let mut st = self.state.lock().unwrap();
                 match answer {
                     LocationAnswer::Found(loc) => {
