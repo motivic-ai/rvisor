@@ -4646,3 +4646,463 @@ fn k3_cache_maintenance_and_dczva_fault_access_classification() {
     host.release_region(stack_mem.id).expect("release stack");
     host.release_region(code_mem.id).expect("release code");
 }
+
+#[test]
+fn systrap_arm64_reset_vcpu_unknown_never_ran_reuse_and_slot_release() {
+    let _fds = fd_shared();
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat =
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("SeccompTrapPlatform");
+
+    // Unknown id returns InvalidArgument.
+    assert_eq!(
+        plat.reset_vcpu(VcpuId(999_999)),
+        Err(PlatformError::InvalidArgument)
+    );
+
+    let space_a = plat.new_address_space().expect("space A");
+    let space_b = plat.new_address_space().expect("space B");
+    let vcpu = plat
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(11),
+            cpu_features: Default::default(),
+        })
+        .expect("new_vcpu");
+
+    // Resetting a vCPU that never ran succeeds and leaves it runnable.
+    plat.reset_vcpu(vcpu).expect("reset before first run");
+
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x0010_0000u64;
+    let stack_va = 0x0011_0000u64;
+    write_region_insns(
+        mem.base,
+        0,
+        &[INSN_MRS_X9_TPIDR_EL0, INSN_MSR_TPIDR_EL0_X10, INSN_SVC0],
+    );
+    for space in [space_a, space_b] {
+        map_backing(
+            &plat,
+            space,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            &plat,
+            space,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+    }
+
+    let run_basic = |space: SpaceId, seed: u64| {
+        let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+        regs.pt.x[8] = syscall::SYS_WRITE;
+        regs.pt.x[0] = 1 + seed;
+        regs.pt.x[1] = 0x1111_0000_0000_0000 | seed;
+        regs.pt.x[2] = 13 + seed;
+        regs.pt.x[3] = 0x3333 ^ seed;
+        regs.pt.x[4] = 0x4444 ^ seed;
+        regs.pt.x[5] = 0x5555 ^ seed;
+        regs.pt.x[7] = 0x7777_8888_9999_0000 | seed;
+        let tls_in = 0x0000_1234_5678_0000 | (seed << 4);
+        let tls_out = 0x0000_ABCD_EF01_0000 | (seed << 4);
+        regs.pt.x[10] = tls_out;
+        regs.tpidr_el0 = tls_in;
+
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_WRITE);
+        assert_eq!(regs.pt.pc, code_va + 12);
+        assert_eq!(regs.pt.x[0], 1 + seed);
+        assert_eq!(regs.pt.x[1], 0x1111_0000_0000_0000 | seed);
+        assert_eq!(regs.pt.x[2], 13 + seed);
+        assert_eq!(regs.pt.x[3], 0x3333 ^ seed);
+        assert_eq!(regs.pt.x[4], 0x4444 ^ seed);
+        assert_eq!(regs.pt.x[5], 0x5555 ^ seed);
+        assert_eq!(regs.pt.x[7], 0x7777_8888_9999_0000 | seed);
+        assert_eq!(regs.pt.x[9], tls_in);
+        assert_eq!(regs.tpidr_el0, tls_out);
+    };
+
+    // Run in A, reset, then run in B and again in A.
+    run_basic(space_a, 1);
+    let slot_a_before = plat
+        .debug_vcpu_slot(space_a, vcpu)
+        .expect("vcpu bound in A before reset");
+    plat.reset_vcpu(vcpu).expect("reset after run in A");
+    assert!(
+        plat.debug_vcpu_slot(space_a, vcpu).is_none(),
+        "vcpu slot in A must be unbound after reset_vcpu"
+    );
+
+    // Another vCPU running in A receives the exact slot returned to A's free list.
+    let vcpu2 = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu2");
+    let mut regs2 = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    regs2.pt.x[8] = syscall::SYS_GETPID;
+    assert_eq!(plat.run(vcpu2, space_a, &mut regs2), Ok(Exit::Syscall));
+    let slot_a_vcpu2 = plat
+        .debug_vcpu_slot(space_a, vcpu2)
+        .expect("vcpu2 bound in A");
+    assert_eq!(slot_a_vcpu2.index, slot_a_before.index);
+    assert_eq!(slot_a_vcpu2.tid, slot_a_before.tid);
+    plat.reset_vcpu(vcpu2).expect("reset vcpu2");
+    assert!(plat.debug_vcpu_slot(space_a, vcpu2).is_none());
+
+    // Now the original reset vCPU runs cleanly in B, then again in A.
+    run_basic(space_b, 2);
+    run_basic(space_a, 3);
+
+    plat.destroy_vcpu(vcpu2).expect("destroy vcpu2");
+    plat.destroy_vcpu(vcpu).expect("destroy vcpu");
+    plat.destroy_address_space(space_b).expect("destroy B");
+    plat.destroy_address_space(space_a).expect("destroy A");
+    host.release_region(mem.id).expect("release mem");
+}
+
+#[test]
+fn systrap_arm64_reset_vcpu_clears_latched_kick() {
+    let _fds = fd_shared();
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat =
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("SeccompTrapPlatform");
+    let space = plat.new_address_space().expect("new_address_space");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x0014_0000u64;
+    let stack_va = 0x0015_0000u64;
+    write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
+    map_backing(
+        &plat,
+        space,
+        code_va,
+        mem.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    map_backing(
+        &plat,
+        space,
+        stack_va,
+        mem.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+
+    // Control: without reset_vcpu, a pre-latched kick causes the next run to return Exit::Kicked.
+    let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    plat.kick(vcpu).expect("control pre-kick");
+    assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Kicked));
+    assert_eq!(regs.pt.pc, code_va);
+
+    // Pre-latched kick before any slot is bound is cleared by reset_vcpu.
+    plat.kick(vcpu).expect("pre-kick before bind");
+    plat.reset_vcpu(vcpu).expect("reset clears kick");
+    assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+    assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_GETPID);
+    assert_eq!(regs.pt.pc, code_va + 8);
+
+    // Pre-latched kick after the vCPU has run and bound a slot is also cleared by reset_vcpu.
+    regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    plat.kick(vcpu).expect("pre-kick after bind");
+    plat.reset_vcpu(vcpu).expect("reset clears kick after bind");
+    assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+    assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_GETPID);
+    assert_eq!(regs.pt.pc, code_va + 8);
+
+    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    plat.destroy_address_space(space).expect("destroy_space");
+    host.release_region(mem.id).expect("release mem");
+}
+
+#[test]
+fn systrap_arm64_reset_vcpu_fp_isolation_and_destroyed_space() {
+    let _fds = fd_shared();
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat =
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("SeccompTrapPlatform");
+    let space_a = plat.new_address_space().expect("space A");
+    let space_b = plat.new_address_space().expect("space B");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x0020_0000u64;
+    let stack_va = 0x0021_0000u64;
+    write_region_insns(mem.base, 0, &PAYLOAD_NEON_LOOP);
+    for space in [space_a, space_b] {
+        map_backing(
+            &plat,
+            space,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            &plat,
+            space,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+    }
+
+    let make_fp = |base: u64, v0: [u64; 2], v1: [u64; 2], fpsr: u32, fpcr: u32| {
+        let mut fp = FpState::default();
+        for (i, slot) in fp.vregs.iter_mut().enumerate() {
+            *slot = [
+                base.wrapping_add((i as u64) * 3 + 1),
+                base.wrapping_add((i as u64) * 5 + 2),
+            ];
+        }
+        fp.vregs[0] = v0;
+        fp.vregs[1] = v1;
+        fp.vregs[4] = [1.5f64.to_bits(), (-2.25f64).to_bits()];
+        fp.vregs[5] = [2.25f64.to_bits(), 5.5f64.to_bits()];
+        fp.fpsr = fpsr;
+        fp.fpcr = fpcr;
+        fp
+    };
+
+    // 1. Run in A with FP image X live in A's slot.
+    let fp_x = make_fp(
+        0xAAAA_0000,
+        [100, 200],
+        [300, 400],
+        0x0800_0010,
+        0x01C0_0000,
+    );
+    plat.set_fp_state(vcpu, &fp_x.to_le_bytes())
+        .expect("set fp X");
+    let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    assert_eq!(plat.run(vcpu, space_a, &mut regs), Ok(Exit::Syscall));
+
+    // 2. Reset, install Y, run in B then directly in A (no intervening get_fp_state):
+    //    B observes Y (v0 = [10,20]+[30,40] = [40,60]), then A observes B's live output
+    //    (v0 = [40,60]+[30,40] = [70,100], v2 = [100,140]), never X.
+    plat.reset_vcpu(vcpu).expect("reset_vcpu 1");
+    let fp_y = make_fp(0xBBBB_0000, [10, 20], [30, 40], 0x0800_0000, 0x0180_0000);
+    plat.set_fp_state(vcpu, &fp_y.to_le_bytes())
+        .expect("set fp Y");
+
+    regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    assert_eq!(plat.run(vcpu, space_b, &mut regs), Ok(Exit::Syscall));
+    regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    assert_eq!(plat.run(vcpu, space_a, &mut regs), Ok(Exit::Syscall));
+
+    let mut out = [0u8; FpState::SIZE];
+    plat.get_fp_state(vcpu, &mut out)
+        .expect("get fp after B->A");
+    let got_ba = FpState::from_le_bytes(&out);
+    assert_eq!(got_ba.vregs[0], [70, 100]);
+    assert_eq!(got_ba.vregs[2], [100, 140]);
+    assert_eq!(got_ba.vregs[3], [3.75f64.to_bits(), 3.25f64.to_bits()]);
+    for i in [1usize, 4, 5].into_iter().chain(6..32) {
+        assert_eq!(got_ba.vregs[i], fp_y.vregs[i], "v{i} mismatch after B->A");
+    }
+    assert_eq!(got_ba.fpsr, fp_y.fpsr);
+    assert_eq!(got_ba.fpcr, fp_y.fpcr);
+
+    // 3. Also verify get_fp_state directly after B, then after A.
+    plat.reset_vcpu(vcpu).expect("reset_vcpu 2");
+    let fp_y2 = make_fp(0xCCCC_0000, [5, 7], [11, 13], 0x0800_0010, 0x01C0_0000);
+    plat.set_fp_state(vcpu, &fp_y2.to_le_bytes())
+        .expect("set fp Y2");
+    regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    assert_eq!(plat.run(vcpu, space_b, &mut regs), Ok(Exit::Syscall));
+    plat.get_fp_state(vcpu, &mut out).expect("get fp after B");
+    let got_b = FpState::from_le_bytes(&out);
+    assert_eq!(got_b.vregs[0], [16, 20]);
+    assert_eq!(got_b.vregs[2], [27, 33]);
+    assert_eq!(got_b.vregs[31], fp_y2.vregs[31]);
+
+    regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    assert_eq!(plat.run(vcpu, space_a, &mut regs), Ok(Exit::Syscall));
+    plat.get_fp_state(vcpu, &mut out).expect("get fp after A");
+    let got_a = FpState::from_le_bytes(&out);
+    assert_eq!(got_a.vregs[0], [27, 33]);
+    assert_eq!(got_a.vregs[2], [38, 46]);
+    assert_eq!(got_a.vregs[31], fp_y2.vregs[31]);
+
+    // 4. After reset_vcpu (with FP live in A), destroy A; get_fp_state, set_fp_state,
+    //    and run in B must all succeed with nothing still pointing into A.
+    plat.reset_vcpu(vcpu).expect("reset before destroy A");
+    plat.destroy_address_space(space_a).expect("destroy A");
+    plat.get_fp_state(vcpu, &mut out)
+        .expect("get_fp_state after destroy A");
+    let fp_y3 = make_fp(0xDDDD_0000, [1, 2], [3, 4], 0x0800_0000, 0x0180_0000);
+    plat.set_fp_state(vcpu, &fp_y3.to_le_bytes())
+        .expect("set_fp_state after destroy A");
+    regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    assert_eq!(plat.run(vcpu, space_b, &mut regs), Ok(Exit::Syscall));
+    plat.get_fp_state(vcpu, &mut out)
+        .expect("get_fp_state after run in B");
+    let got_b3 = FpState::from_le_bytes(&out);
+    assert_eq!(got_b3.vregs[0], [4, 6]);
+    assert_eq!(got_b3.vregs[2], [7, 10]);
+    assert_eq!(got_b3.vregs[31], fp_y3.vregs[31]);
+
+    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    plat.destroy_address_space(space_b).expect("destroy B");
+    host.release_region(mem.id).expect("release mem");
+}
+
+#[test]
+fn systrap_arm64_reset_vcpu_concurrent_shared_private_and_space_churn() {
+    let _fds = fd_shared();
+    const WORKERS: usize = 4;
+    const ROUNDS: u64 = 16;
+    const DEADLINE_SECS: u64 = 120;
+
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat = Arc::new(
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("SeccompTrapPlatform"),
+    );
+
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x0018_0000u64;
+    let stack_va = 0x0019_0000u64;
+    write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
+
+    let map_space = |space: SpaceId| {
+        map_backing(
+            plat.as_ref(),
+            space,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            plat.as_ref(),
+            space,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+    };
+
+    let shared_space = plat.new_address_space().expect("shared space");
+    map_space(shared_space);
+
+    let mut private_spaces = Vec::with_capacity(WORKERS);
+    let mut vcpus = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let priv_space = plat.new_address_space().expect("private space");
+        map_space(priv_space);
+        private_spaces.push(priv_space);
+        vcpus.push(plat.new_vcpu(&VcpuConfig::default()).expect("worker vcpu"));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(DEADLINE_SECS);
+    let start_barrier = Arc::new(Barrier::new(WORKERS + 1));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let churn_plat = Arc::clone(&plat);
+    let churn_barrier = Arc::clone(&start_barrier);
+    let churn_done = Arc::clone(&done);
+    let churn_handle = std::thread::spawn(move || {
+        churn_barrier.wait();
+        let mut created = 0u64;
+        while !churn_done.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "space churn thread exceeded {DEADLINE_SECS}s deadline after {created} spaces"
+            );
+            let s = churn_plat
+                .new_address_space()
+                .expect("churn new_address_space");
+            churn_plat
+                .destroy_address_space(s)
+                .expect("churn destroy_address_space");
+            created += 1;
+        }
+        created
+    });
+
+    let mut worker_handles = Vec::with_capacity(WORKERS);
+    for worker_idx in 0..WORKERS {
+        let plat = Arc::clone(&plat);
+        let barrier = Arc::clone(&start_barrier);
+        let vcpu = vcpus[worker_idx];
+        let priv_space = private_spaces[worker_idx];
+        worker_handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for round in 0..ROUNDS {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker {worker_idx} exceeded {DEADLINE_SECS}s deadline at round {round}"
+                );
+                let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+                regs.pt.x[0] = ((worker_idx as u64) << 16) | round;
+                assert_eq!(plat.run(vcpu, shared_space, &mut regs), Ok(Exit::Syscall));
+                assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_GETPID);
+                assert_eq!(regs.pt.pc, code_va + 8);
+                assert_eq!(regs.pt.x[0], ((worker_idx as u64) << 16) | round);
+
+                plat.reset_vcpu(vcpu).expect("reset after shared run");
+
+                let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+                regs.pt.x[0] = ((worker_idx as u64) << 16) | round | 0x8000;
+                assert_eq!(plat.run(vcpu, priv_space, &mut regs), Ok(Exit::Syscall));
+                assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_GETPID);
+                assert_eq!(regs.pt.pc, code_va + 8);
+                assert_eq!(regs.pt.x[0], ((worker_idx as u64) << 16) | round | 0x8000);
+
+                plat.reset_vcpu(vcpu).expect("reset after private run");
+            }
+        }));
+    }
+
+    for (idx, h) in worker_handles.into_iter().enumerate() {
+        join_within(h, DEADLINE_SECS, &format!("reset_vcpu worker {idx}"));
+    }
+    done.store(true, Ordering::Release);
+    let churned = join_within(churn_handle, DEADLINE_SECS, "space churn thread");
+    assert!(churned > 0, "churn thread should create at least one space");
+
+    for vcpu in vcpus {
+        plat.destroy_vcpu(vcpu).expect("destroy worker vcpu");
+    }
+    for priv_space in private_spaces {
+        plat.destroy_address_space(priv_space)
+            .expect("destroy private space");
+    }
+    plat.destroy_address_space(shared_space)
+        .expect("destroy shared space");
+    host.release_region(mem.id).expect("release mem");
+}
