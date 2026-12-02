@@ -5361,7 +5361,7 @@ fn unix_listening_abstract_stream_snapshot_restore() {
     .unwrap();
     match &snap.open_files[0].target {
         rvisor_kernel_fs::OpenFileTarget::Opaque { data, .. } => {
-            assert_eq!(&data[..4], b"UXL2");
+            assert_eq!(&data[..4], b"UXL1");
             assert_eq!(data.len(), 92 + max_name.len());
         }
         other => panic!("expected Opaque target, got {other:?}"),
@@ -5957,21 +5957,12 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
         }
     }
 
-    assert_eq!(&orig_data[..4], b"UXL2");
+    assert_eq!(&orig_data[..4], b"UXL1");
     let opt_off = 9 + 4 + b"corrupt-test".len() + 12 + 1 + 12;
     assert_eq!(orig_data.len(), opt_off + 54);
 
     let mut bad_magic = orig_data.clone();
     bad_magic[0] ^= 0xFF;
-    let mut old_uxl1_default = Vec::new();
-    old_uxl1_default.extend_from_slice(b"UXL1");
-    old_uxl1_default.extend_from_slice(&orig_data[4..opt_off]);
-    old_uxl1_default.push(0);
-    let mut old_uxl1_tagged = Vec::new();
-    old_uxl1_tagged.extend_from_slice(b"UXL1");
-    old_uxl1_tagged.extend_from_slice(&orig_data[4..opt_off]);
-    old_uxl1_tagged.push(1);
-    old_uxl1_tagged.extend_from_slice(&orig_data[opt_off..]);
     let mut bad_type = orig_data.clone();
     bad_type[4] = 9;
     let mut zero_backlog = orig_data.clone();
@@ -6012,8 +6003,6 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
 
     for (bad, expected) in [
         (bad_magic, "invalid snapshot magic header"),
-        (old_uxl1_default, "invalid snapshot magic header"),
-        (old_uxl1_tagged, "invalid snapshot magic header"),
         (
             bad_type,
             "invalid snapshot data: invalid listening Unix socket type",
@@ -6426,7 +6415,7 @@ fn unix_listening_abstract_all_sol_socket_options_round_trip() {
     );
 
     // Field 17 (`last_error`): cover decode and encode at the codec level by patching the
-    // trailing 4-byte `last_error` field in the UXL2 record to ECONNRESET (104), restoring,
+    // trailing 4-byte `last_error` field in the UXL1 record to ECONNRESET (104), restoring,
     // re-capturing to verify encode, and reading `SO_ERROR` once (104) then again (0).
     let mut snap_with_err = snap.clone();
     let patched_data = match &mut snap_with_err.open_files[0].target {

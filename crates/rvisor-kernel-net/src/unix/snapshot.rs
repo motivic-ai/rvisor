@@ -19,7 +19,7 @@ use crate::unix::{Slot, UnixTable};
 
 const UNIX_SNAP_MAGIC: [u8; 4] = *b"RVUX";
 const UNIX_SNAP_VERSION: u32 = 1;
-const LISTENING_ABSTRACT_MAGIC: [u8; 4] = *b"UXL2";
+const LISTENING_ABSTRACT_MAGIC: [u8; 4] = *b"UXL1";
 
 const UNIX_OPT_REUSE_ADDR: u16 = 1 << 0;
 const UNIX_OPT_REUSE_PORT: u16 = 1 << 1;
