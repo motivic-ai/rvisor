@@ -1212,6 +1212,92 @@ fn crash_of_active_warden_with_standby_present_keeps_broker_alive_for_commit() {
 }
 
 #[test]
+fn abandon_by_a_demoted_warden_leaves_the_new_actives_descriptors() {
+    let dir = TempDir::new("abandon-demoted");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"kept-by-green"); // 13 bytes
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let notifier_a = warden_a.poll_notifier().unwrap();
+    assert!(notified_within(&notifier_a, 2000).is_some_and(|n| n > 0));
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    warden_b.commit_active().unwrap();
+    assert_eq!(warden_a.get_state().unwrap().your_role, WardenRole::Demoted);
+
+    warden_a.abandon();
+    assert_eq!(warden_a.close_fd(pipe_bfd), Err(BrokerError::Closed));
+    assert_eq!(
+        notified_within(&notifier_a, 2000),
+        Some(0),
+        "EOF once the broker has ended the abandoned connection"
+    );
+
+    let st = warden_b.get_state().unwrap();
+    assert!(st.has_active);
+    assert_eq!(st.your_role, WardenRole::Active);
+    assert_eq!(st.fds.len(), 1);
+    assert!(broker.is_running());
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 13);
+    drop(lease);
+
+    // The last attached warden abandons: the broker tears down as for any other end.
+    warden_b.abandon();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn abandon_by_the_active_warden_keeps_descriptors_for_a_standby_to_commit() {
+    let dir = TempDir::new("abandon-active");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"kept-for-commit"); // 15 bytes
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+
+    warden_a.abandon();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let st = warden_b.get_state().unwrap();
+        if !st.has_active {
+            assert!(st.has_standby);
+            assert_eq!(st.fds.len(), 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker did not see the abandoned active connection end"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(broker.is_running());
+
+    assert_eq!(warden_b.commit_active().unwrap(), 2);
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 15);
+    drop(lease);
+
+    drop(warden_b);
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
 fn standby_crash_before_commit_leaves_active_intact_and_allows_replacement_standby() {
     let dir = TempDir::new("standby-crash");
     let arena_base = next_test_arena_base();

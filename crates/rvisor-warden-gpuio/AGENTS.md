@@ -82,6 +82,26 @@ in a `pre_exec` hook (one `write(2)` of `0` to `cgroup.procs`), so nothing runs 
   turns a privilege skip into a failure:
   `cargo test -p rvisor-warden-gpuio --lib --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n env RVISOR_DEVCG_REQUIRE=1"'`.
 
+## When a warden's connection ends
+
+Host descriptors and transient mappings belong to the broker, not to a connection. Callers (the
+warden's teardown, the blue-green handover) rely on these rules; a change to one of them is a
+change to that contract.
+
+- The end of a connection, however it ends (`Detach`, a closed or shut-down socket, a crash,
+  `BrokerClient::abandon`), only clears that connection's role and its poll notifier. An active
+  one also has its ring revoked and its queued ioctls rejected.
+- The broker closes every descriptor and mapping and exits when a connection ends and leaves
+  neither an active nor a standby attached. While either is attached nothing is freed.
+- A demoted connection cannot close or change anything (`NotActive`), and `CommitActive` does not
+  need the old active to be attached.
+
+`BrokerClient::abandon` is local to its process: it stops new arena leases, closes the client's
+side of its ring and shuts down its own socket. It writes nothing to the shared arena or to a ring
+another warden uses, so an old warden may abandon during or after a handover without touching what
+the new one holds. `tests/broker_acceptance.rs` holds these rules for a `Detach`, a dropped socket
+and an abandon.
+
 ## Commands
 
 ```sh
