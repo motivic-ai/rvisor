@@ -141,6 +141,7 @@ pub(crate) struct WalStorage<F: WalSink = File> {
     buf: Vec<u8>,
     file: F,
     committed_file_len: u64,
+    poisoned: bool,
     sync_count: Arc<AtomicU64>,
     #[cfg(test)]
     sync_hook: Option<SyncHook>,
@@ -200,6 +201,7 @@ impl WalStorage<File> {
                 buf: Vec::with_capacity(buf_cap),
                 file,
                 committed_file_len,
+                poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 #[cfg(test)]
                 sync_hook: None,
@@ -213,6 +215,7 @@ impl WalStorage<File> {
         snapshot_bytes: &[u8],
         leader_term: LeaderTerm,
     ) -> Result<(), LogError> {
+        self.check_poisoned()?;
         let snap_tmp = self.dir.join(SNAPSHOT_TMP_NAME);
         let snap_path = self.dir.join(SNAPSHOT_FILE_NAME);
         {
@@ -266,14 +269,43 @@ impl<F: WalSink> WalStorage<F> {
         Ok(())
     }
 
-    fn rollback_to_committed(&mut self) {
-        let _ = self.file.sink_set_len(self.committed_file_len);
-        let _ = self
+    fn check_poisoned(&self) -> Result<(), LogError> {
+        if self.poisoned {
+            return Err(LogError::Io(std::io::Error::other(
+                "WAL is poisoned after rollback failure; reopen required",
+            )));
+        }
+        Ok(())
+    }
+
+    fn rollback_to_committed(&mut self) -> std::io::Result<()> {
+        if let Err(err) = self
             .file
-            .sink_seek(SeekFrom::Start(self.committed_file_len));
+            .sink_set_len(self.committed_file_len)
+            .and_then(|()| {
+                self.file
+                    .sink_seek(SeekFrom::Start(self.committed_file_len))
+                    .map(|_| ())
+            })
+        {
+            self.poisoned = true;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn fail_with_rollback(&mut self, err: std::io::Error) -> LogError {
+        if let Err(rollback_err) = self.rollback_to_committed() {
+            return LogError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{err}; WAL rollback failed and WAL is poisoned: {rollback_err}"),
+            ));
+        }
+        LogError::Io(err)
     }
 
     fn append_encoded(&mut self, bytes: &[u8]) -> Result<(), LogError> {
+        self.check_poisoned()?;
         match self.sync_mode {
             SyncMode::Always => {
                 if !self.buf.is_empty() {
@@ -284,8 +316,7 @@ impl<F: WalSink> WalStorage<F> {
                     .sink_write_all(bytes)
                     .and_then(|()| self.sync_data_file())
                 {
-                    self.rollback_to_committed();
-                    return Err(LogError::Io(err));
+                    return Err(self.fail_with_rollback(err));
                 }
                 self.committed_file_len += bytes.len() as u64;
             }
@@ -298,8 +329,7 @@ impl<F: WalSink> WalStorage<F> {
                     }
                     if bytes.len() >= self.buf_threshold {
                         if let Err(err) = self.file.sink_write_all(bytes) {
-                            self.rollback_to_committed();
-                            return Err(LogError::Io(err));
+                            return Err(self.fail_with_rollback(err));
                         }
                         self.committed_file_len += bytes.len() as u64;
                         return Ok(());
@@ -312,6 +342,7 @@ impl<F: WalSink> WalStorage<F> {
     }
 
     pub(crate) fn append(&mut self, record: &WalRecord) -> Result<(), LogError> {
+        self.check_poisoned()?;
         let mut frame = [0u8; STACK_FRAME_CAP];
         let len = encode_wal_frame(record, &mut frame)?;
         self.append_encoded(&frame[..len])
@@ -321,6 +352,7 @@ impl<F: WalSink> WalStorage<F> {
     /// `fdatasync` under [`SyncMode::Always`]). On any write or sync error, rolls back
     /// the entire batch so neither a buffered nor a written prefix survives.
     pub(crate) fn append_batch(&mut self, records: &[WalRecord]) -> Result<(), LogError> {
+        self.check_poisoned()?;
         if records.is_empty() {
             return Ok(());
         }
@@ -337,10 +369,10 @@ impl<F: WalSink> WalStorage<F> {
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), LogError> {
+        self.check_poisoned()?;
         if !self.buf.is_empty() {
             if let Err(err) = self.file.sink_write_all(&self.buf) {
-                self.rollback_to_committed();
-                return Err(LogError::Io(err));
+                return Err(self.fail_with_rollback(err));
             }
             self.committed_file_len += self.buf.len() as u64;
             self.buf.clear();
@@ -349,14 +381,14 @@ impl<F: WalSink> WalStorage<F> {
     }
 
     pub(crate) fn sync(&mut self) -> Result<(), LogError> {
+        self.check_poisoned()?;
         if !self.buf.is_empty() {
             if let Err(err) = self
                 .file
                 .sink_write_all(&self.buf)
                 .and_then(|()| self.sync_data_file())
             {
-                self.rollback_to_committed();
-                return Err(LogError::Io(err));
+                return Err(self.fail_with_rollback(err));
             }
             self.committed_file_len += self.buf.len() as u64;
             self.buf.clear();
@@ -760,6 +792,8 @@ mod tests {
         fail_write_after_bytes: Option<usize>,
         fail_write_after_total_bytes: Option<usize>,
         fail_sync: bool,
+        fail_set_len: bool,
+        fail_seek: bool,
         set_len_calls: usize,
         seek_calls: usize,
     }
@@ -771,6 +805,8 @@ mod tests {
                 fail_write_after_bytes: None,
                 fail_write_after_total_bytes: None,
                 fail_sync: false,
+                fail_set_len: false,
+                fail_seek: false,
                 set_len_calls: 0,
                 seek_calls: 0,
             }
@@ -810,11 +846,17 @@ mod tests {
 
         fn sink_set_len(&mut self, size: u64) -> std::io::Result<()> {
             self.set_len_calls += 1;
+            if self.fail_set_len {
+                return Err(std::io::Error::other("injected set_len failure"));
+            }
             self.file.set_len(size)
         }
 
         fn sink_seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
             self.seek_calls += 1;
+            if self.fail_seek {
+                return Err(std::io::Error::other("injected seek failure"));
+            }
             Seek::seek(&mut self.file, pos)
         }
     }
@@ -840,6 +882,7 @@ mod tests {
             buf: Vec::new(),
             file: FaultFile::new(file),
             committed_file_len: WAL_HEADER_LEN as u64,
+            poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
         };
@@ -895,6 +938,7 @@ mod tests {
             buf: Vec::with_capacity(48),
             file: FaultFile::new(file),
             committed_file_len: WAL_HEADER_LEN as u64,
+            poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
         };
@@ -961,6 +1005,7 @@ mod tests {
             buf: Vec::new(),
             file: FaultFile::new(file),
             committed_file_len: WAL_HEADER_LEN as u64,
+            poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
         };
@@ -1015,6 +1060,7 @@ mod tests {
                 buf: Vec::with_capacity(48),
                 file: FaultFile::new(file),
                 committed_file_len: WAL_HEADER_LEN as u64,
+                poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 sync_hook: None,
             };
@@ -1091,6 +1137,7 @@ mod tests {
                 buf: Vec::with_capacity(24),
                 file: FaultFile::new(file),
                 committed_file_len: WAL_HEADER_LEN as u64,
+                poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 sync_hook: None,
             };
@@ -1128,6 +1175,160 @@ mod tests {
             let reopened = crate::ShardLog::open(&tmp.0, 0, LeaderTerm(1)).unwrap();
             assert_eq!(reopened.log_index(), 3);
             assert_eq!(reopened.leader_term(), LeaderTerm(21));
+        }
+    }
+
+    #[test]
+    fn wal_failed_rollback_poisons_storage_until_reopen() {
+        let assert_poisoned_io = |res: Result<(), LogError>, label: &str| match res {
+            Err(LogError::Io(err)) => {
+                assert!(
+                    err.to_string().contains("poisoned"),
+                    "{label}: expected poisoned Io error, got: {err}"
+                );
+            }
+            other => panic!("{label}: expected poisoned Io error, got: {other:?}"),
+        };
+
+        // Sub-case 1: failing truncate after failing sync (complete CRC-valid tail frame remains
+        // on disk). Poisoning refuses subsequent writes so later records cannot reuse log_index 2
+        // after the un-truncated frame. Existing open-time recovery (`load_existing_wal`) replays
+        // any complete CRC-valid tail frame because it cannot distinguish an un-truncated
+        // post-write sync failure from a crash after fdatasync.
+        {
+            let tmp = TempDir::new("rvisor-wal-poison-sync-trunc");
+            let wal_path = tmp.0.join(WAL_FILE_NAME);
+            let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+            let mut storage = WalStorage {
+                dir: tmp.0.clone(),
+                shard_id: 0,
+                sync_mode: SyncMode::Always,
+                buf_threshold: STACK_FRAME_CAP,
+                buf: Vec::new(),
+                file: FaultFile::new(file),
+                committed_file_len: WAL_HEADER_LEN as u64,
+                poisoned: false,
+                sync_count: Arc::new(AtomicU64::new(0)),
+                sync_hook: None,
+            };
+
+            storage.append(&term_record(1, 2)).unwrap();
+
+            storage.file.fail_sync = true;
+            storage.file.fail_set_len = true;
+            let err = storage.append(&term_record(2, 3)).unwrap_err();
+            assert!(matches!(err, LogError::Io(_)));
+
+            // Even after underlying faults clear, every write/flush/sync is refused until reopen.
+            storage.file.fail_sync = false;
+            storage.file.fail_set_len = false;
+            assert_poisoned_io(storage.append(&term_record(2, 4)), "next write 1 (append)");
+            assert_poisoned_io(
+                storage.append_batch(&[term_record(2, 5), term_record(3, 6)]),
+                "next write 2 (append_batch)",
+            );
+            assert_poisoned_io(storage.flush(), "flush after poison");
+            assert_poisoned_io(storage.sync(), "sync after poison");
+            drop(storage);
+
+            // Reopen succeeds without corruption; open-time recovery replays the committed prefix
+            // plus the complete, CRC-valid un-truncated frame at log_index 2.
+            let (_, _, records, valid_len) =
+                load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
+            assert_eq!(records, vec![term_record(1, 2), term_record(2, 3)]);
+            let reopened = crate::ShardLog::open(&tmp.0, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(reopened.log_index(), 2);
+            assert_eq!(reopened.leader_term(), LeaderTerm(3));
+        }
+
+        // Sub-case 2: failing truncate after partial write (torn tail remains on disk).
+        // Open-time recovery detects the torn tail (`frame_end > bytes.len()`), truncates it,
+        // and yields strictly the committed prefix.
+        {
+            let tmp = TempDir::new("rvisor-wal-poison-partial-trunc");
+            let wal_path = tmp.0.join(WAL_FILE_NAME);
+            let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+            let mut storage = WalStorage {
+                dir: tmp.0.clone(),
+                shard_id: 0,
+                sync_mode: SyncMode::Always,
+                buf_threshold: STACK_FRAME_CAP,
+                buf: Vec::new(),
+                file: FaultFile::new(file),
+                committed_file_len: WAL_HEADER_LEN as u64,
+                poisoned: false,
+                sync_count: Arc::new(AtomicU64::new(0)),
+                sync_hook: None,
+            };
+
+            storage.append(&term_record(1, 2)).unwrap();
+
+            storage.file.fail_write_after_bytes = Some(11);
+            storage.file.fail_set_len = true;
+            let err = storage.append(&term_record(2, 3)).unwrap_err();
+            assert!(matches!(err, LogError::Io(_)));
+
+            storage.file.fail_write_after_bytes = None;
+            storage.file.fail_set_len = false;
+            assert_poisoned_io(storage.append(&term_record(2, 4)), "next write 1");
+            assert_poisoned_io(
+                storage.append_batch(&[term_record(2, 5), term_record(3, 6)]),
+                "next write 2",
+            );
+            assert_poisoned_io(storage.flush(), "flush");
+            assert_poisoned_io(storage.sync(), "sync");
+            drop(storage);
+
+            let (_, _, records, valid_len) =
+                load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(valid_len, (WAL_HEADER_LEN + 28) as u64);
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), valid_len);
+            assert_eq!(records, vec![term_record(1, 2)]);
+            let reopened = crate::ShardLog::open(&tmp.0, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(reopened.log_index(), 1);
+            assert_eq!(reopened.leader_term(), LeaderTerm(2));
+        }
+
+        // Sub-case 3: failing seek after failing sync (truncate succeeds, seek fails).
+        {
+            let tmp = TempDir::new("rvisor-wal-poison-sync-seek");
+            let wal_path = tmp.0.join(WAL_FILE_NAME);
+            let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+            let mut storage = WalStorage {
+                dir: tmp.0.clone(),
+                shard_id: 0,
+                sync_mode: SyncMode::Always,
+                buf_threshold: STACK_FRAME_CAP,
+                buf: Vec::new(),
+                file: FaultFile::new(file),
+                committed_file_len: WAL_HEADER_LEN as u64,
+                poisoned: false,
+                sync_count: Arc::new(AtomicU64::new(0)),
+                sync_hook: None,
+            };
+
+            storage.append(&term_record(1, 2)).unwrap();
+
+            storage.file.fail_sync = true;
+            storage.file.fail_seek = true;
+            let err = storage.append(&term_record(2, 3)).unwrap_err();
+            assert!(matches!(err, LogError::Io(_)));
+
+            storage.file.fail_sync = false;
+            storage.file.fail_seek = false;
+            assert_poisoned_io(storage.append(&term_record(2, 4)), "next write 1");
+            assert_poisoned_io(
+                storage.append_batch(&[term_record(2, 5), term_record(3, 6)]),
+                "next write 2",
+            );
+            drop(storage);
+
+            let (_, _, records, _) = load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(records, vec![term_record(1, 2)]);
         }
     }
 
