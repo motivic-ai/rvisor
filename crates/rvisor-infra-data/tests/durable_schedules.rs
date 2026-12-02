@@ -2035,10 +2035,13 @@ fn an_ack_retry_times_out_until_the_prior_removal_releases_its_pin() {
         c.queue_ack(q, &[did], true),
         Err(DataError::Timeout(_))
     ));
-    log.refuse_on_barrier.store(true, Ordering::Release);
     let first_retry = c.queue_ack(q, &[did], true);
-    assert!(log.ack_refused.load(Ordering::Acquire));
     assert_eq!(log.last_index(), before);
+    // The retry's own `Timeout` is not confirmed by a barrier; the actor's next round refuses
+    // the parked removal.
+    log.refuse_on_barrier.store(true, Ordering::Release);
+    log.linearize_barrier().unwrap();
+    assert!(log.ack_refused.load(Ordering::Acquire));
     let second_retry = c.queue_ack(q, &[did], true);
     assert!(
         matches!(first_retry, Err(DataError::Timeout(_))),
