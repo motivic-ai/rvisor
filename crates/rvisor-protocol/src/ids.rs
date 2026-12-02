@@ -473,10 +473,10 @@ impl JobId {
     /// sentinel and when `sequence` does not fit in 47 bits.
     ///
     /// Every component that names a job's home network must use this value, or two of them
-    /// disagree about who is on it. A caller that gets `None` refuses the job; it never
-    /// truncates. This is a tighter limit than the 80 bits of a job id that a private IPv6
-    /// address keeps: a job whose sequence is 2^47 or more has no home network, so whoever
-    /// assigns sequences has to stop short of it.
+    /// disagree about who is on it. A caller that gets `None` must refuse the job and must
+    /// never truncate the sequence. This is a tighter limit than the 80 bits of a job id that
+    /// a private IPv6 address keeps: a job whose sequence is 2^47 or more has no home network,
+    /// so whoever assigns sequences has to stop short of it.
     pub const fn private_network_id(self) -> Option<u64> {
         if self.is_zero() || self.sequence >> Self::PRIVATE_NETWORK_SEQUENCE_BITS != 0 {
             return None;
