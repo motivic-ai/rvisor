@@ -174,6 +174,10 @@ impl VividArch for Arm64 {
         virtio_mmio_addr(index)
     }
 
+    fn device_memory_start(_ram_bytes: u64) -> Option<GuestAddress> {
+        None
+    }
+
     fn virtio_irq_line(irqchip: &Self::IrqChip, index: u32) -> Option<u32> {
         let spi = virtio_mmio_spi(index)?;
         Arm64::irq_line(irqchip, spi)
