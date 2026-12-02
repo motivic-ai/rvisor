@@ -6,6 +6,7 @@
 //! - arm64 kernel image: `Image` (flat arm64 boot image)
 //! - `kernel.config`: full resolved `.config`
 //! - `rootfs.ext4`: 64 MiB ext4 root filesystem built without root privileges
+//! - `rootfs-quota.ext4`: the same root filesystem with quota and project features
 //! - `MANIFEST`: pinned kernel version and SHA-256 digests of inputs and artifacts
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,6 +20,11 @@ use std::process::{Command, Stdio};
 use crate::{
     FixtureArch, download_pinned, run_checked, sha256_bytes, sha256_file, unique_tmp_path,
 };
+
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/vivid/root_attributes.rs"
+));
 
 /// Bump whenever this builder's layout, init script, or build recipe changes.
 pub(crate) const VIVID_BUILDER_VERSION: &str = "2";
@@ -41,6 +47,15 @@ const SOURCE_DATE_EPOCH: u64 = 1_795_392_000;
 const ROOTFS_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 const ROOTFS_UUID: &str = "7c4b3a90-5d6e-4f10-8a2b-0123456789ab";
 const ROOTFS_HASH_SEED: &str = "9a8b7c6d-5e4f-4321-89ab-fedcba987654";
+const QUOTA_IMAGE: &str = "rootfs-quota.ext4";
+const TUNE2FS_ARGS: [&str; 2] = ["-O", "quota,project"];
+const ROOT_ATTRIBUTE_COMMANDS: &str = "\
+set_inode_field /cap/sh mode 0100755
+set_inode_field /mode-file mode 0100600
+set_inode_field /acl-file mode 0100640
+ea_set -f capability /cap/sh security.capability
+ea_set -f acl /acl-file system.posix_acl_access
+";
 
 const STAMP_FILE: &str = ".vivid-build-stamp";
 const MANIFEST_FILE: &str = "MANIFEST";
@@ -96,6 +111,7 @@ const X86_64_SPEC: VividArchSpec = VividArchSpec {
         "bzImage",
         "kernel.config",
         "rootfs.ext4",
+        QUOTA_IMAGE,
         MANIFEST_FILE,
     ],
 };
@@ -115,7 +131,13 @@ const ARM64_SPEC: VividArchSpec = VividArchSpec {
         (".config", "kernel.config"),
     ],
     kernel_artifacts: &["Image", "kernel.config"],
-    all_artifacts: &["Image", "kernel.config", "rootfs.ext4", MANIFEST_FILE],
+    all_artifacts: &[
+        "Image",
+        "kernel.config",
+        "rootfs.ext4",
+        QUOTA_IMAGE,
+        MANIFEST_FILE,
+    ],
 };
 
 impl VividArch {
@@ -323,7 +345,7 @@ pub(crate) fn decide_reuse(
         });
     }
 
-    for name in ["rootfs.ext4", MANIFEST_FILE] {
+    for name in ["rootfs.ext4", QUOTA_IMAGE, MANIFEST_FILE] {
         if let Some(reason) = check_artifact_digest(stamp, name, &mut actual_digest)? {
             return Ok(ReuseDecision::RebuildRootfs { reason });
         }
@@ -562,8 +584,14 @@ fn build_vivid(
         format!(
             "builder_version={VIVID_BUILDER_VERSION}\n\
              busybox_sha256={busybox_sha256}\n\
-             vivid_agent_sha256={}\n",
-            vivid_agent_sha256.as_deref().unwrap_or("none")
+             vivid_agent_sha256={}\n\
+             attribute_commands={ROOT_ATTRIBUTE_COMMANDS}\
+             capability={:02x?}\nacl={:02x?}\nline={ROOT_FILE_LINE}\n\
+             tune2fs_args={}\n",
+            vivid_agent_sha256.as_deref().unwrap_or("none"),
+            capability_xattr(),
+            acl_xattr(),
+            TUNE2FS_ARGS.join(" "),
         )
         .as_bytes(),
     )?;
@@ -640,14 +668,14 @@ fn build_vivid(
 
     let mut artifacts = BTreeMap::new();
     let mut manifest_digests: Vec<(&str, String)> = Vec::new();
-    for &name in spec.kernel_artifacts {
+    for &name in spec.all_artifacts {
+        if name == MANIFEST_FILE {
+            continue;
+        }
         let sha = sha256_file(&out_dir.join(name))?;
         manifest_digests.push((name, sha.clone()));
         artifacts.insert(name.to_owned(), sha);
     }
-    let rootfs_sha256 = sha256_file(&rootfs_dst)?;
-    manifest_digests.push(("rootfs.ext4", rootfs_sha256.clone()));
-    artifacts.insert("rootfs.ext4".to_owned(), rootfs_sha256);
 
     let digest_refs: Vec<(&str, &str)> = manifest_digests
         .iter()
@@ -699,6 +727,7 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
 struct HostTools {
     mke2fs: PathBuf,
     debugfs: PathBuf,
+    tune2fs: PathBuf,
 }
 
 fn check_host_tools(cross_compile: Option<&str>, needs_libelf: bool) -> Result<HostTools, String> {
@@ -748,6 +777,10 @@ fn check_host_tools_in(
     if debugfs_path.is_none() {
         missing.push("debugfs".to_owned());
     }
+    let tune2fs_path = find_executable_in("tune2fs", path_dirs, sbin_dirs);
+    if tune2fs_path.is_none() {
+        missing.push("tune2fs".to_owned());
+    }
     if needs_libelf && !check_gelf(gcc_path.as_deref()) {
         missing.push("gelf.h (libelf-dev / elfutils-libelf-devel)".to_owned());
     }
@@ -762,6 +795,7 @@ fn check_host_tools_in(
     Ok(HostTools {
         mke2fs: mke2fs_path.expect("checked above"),
         debugfs: debugfs_path.expect("checked above"),
+        tune2fs: tune2fs_path.expect("checked above"),
     })
 }
 
@@ -984,6 +1018,10 @@ fn build_rootfs(
     fs::create_dir_all(&work_dir)
         .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
     let image_paths = populate_rootfs_tree(&staging, busybox_path, vivid_agent)?;
+    for (name, bytes) in [("capability", capability_xattr()), ("acl", acl_xattr())] {
+        let path = work_dir.join(name);
+        fs::write(&path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
     let debugfs_script = format_debugfs_commands(&image_paths, SOURCE_DATE_EPOCH);
     fs::write(&debugfs_cmds_path, debugfs_script)
         .map_err(|e| format!("failed to write {}: {e}", debugfs_cmds_path.display()))?;
@@ -1018,6 +1056,7 @@ fn build_rootfs(
         run_checked(&mut mkfs, "mke2fs -t ext4 (Vivid rootfs)")?;
 
         let out = Command::new(&tools.debugfs)
+            .current_dir(&work_dir)
             .env("E2FSPROGS_FAKE_TIME", &fake_time)
             .arg("-w")
             .arg("-f")
@@ -1043,11 +1082,54 @@ fn build_rootfs(
             ));
         }
         Ok(())
+    })?;
+
+    write_file_atomic(&rootfs_dst.with_file_name(QUOTA_IMAGE), |tmp_img| {
+        run_checked(
+            Command::new("cp")
+                .arg("--sparse=always")
+                .arg(rootfs_dst)
+                .arg(tmp_img),
+            "copy sparse Vivid rootfs",
+        )?;
+        run_checked(
+            Command::new(&tools.tune2fs)
+                .env("E2FSPROGS_FAKE_TIME", &fake_time)
+                .args(TUNE2FS_ARGS)
+                .arg(tmp_img),
+            "enable Vivid rootfs quotas",
+        )
     })
+}
+
+fn capability_xattr() -> Vec<u8> {
+    // struct vfs_cap_data, revision 2, with the effective flag set.
+    [0x0200_0001, CAP_NET_RAW, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+fn acl_xattr() -> Vec<u8> {
+    // debugfs accepts the getxattr encoding: version 2, then (tag, permissions, id).
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01_u16, 6_u16, u32::MAX),
+        (0x02, 4, ACL_USER_ID),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    acl
 }
 
 fn format_debugfs_commands(image_paths: &[String], epoch: u64) -> String {
     let mut script = String::with_capacity(image_paths.len() * 192);
+    script.push_str(ROOT_ATTRIBUTE_COMMANDS);
     for path in image_paths {
         script.push_str(&format!(
             "set_inode_field {path} uid 0\n\
@@ -1075,6 +1157,7 @@ fn populate_rootfs_tree(
 
     for (rel, mode) in [
         ("bin", 0o755),
+        ("cap", 0o755),
         ("sbin", 0o755),
         ("proc", 0o755),
         ("sys", 0o755),
@@ -1088,16 +1171,25 @@ fn populate_rootfs_tree(
         paths.push(format!("/{rel}"));
     }
 
-    let bb_dst = staging.join("bin").join("busybox");
-    fs::copy(busybox_path, &bb_dst).map_err(|e| {
-        format!(
-            "failed to copy {} -> {}: {e}",
-            busybox_path.display(),
-            bb_dst.display()
-        )
-    })?;
-    set_file_mode(&bb_dst, 0o755)?;
-    paths.push("/bin/busybox".to_owned());
+    for name in ["bin/busybox", "cap/sh"] {
+        let dst = staging.join(name);
+        fs::copy(busybox_path, &dst).map_err(|e| {
+            format!(
+                "failed to copy {} -> {}: {e}",
+                busybox_path.display(),
+                dst.display()
+            )
+        })?;
+        set_file_mode(&dst, 0o755)?;
+        paths.push(format!("/{name}"));
+    }
+
+    for name in ["mode-file", "acl-file"] {
+        let path = staging.join(name);
+        fs::write(&path, format!("{ROOT_FILE_LINE}\n"))
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        paths.push(format!("/{name}"));
+    }
 
     for applet in BUSYBOX_BIN_APPLETS {
         let link_path = staging.join("bin").join(applet);
@@ -1198,6 +1290,7 @@ mod tests {
                 ("bzImage".to_owned(), "sha_bzimage".to_owned()),
                 ("kernel.config".to_owned(), "sha_config".to_owned()),
                 ("rootfs.ext4".to_owned(), "sha_rootfs".to_owned()),
+                (QUOTA_IMAGE.to_owned(), "sha_quota".to_owned()),
                 (MANIFEST_FILE.to_owned(), "sha_manifest".to_owned()),
             ]),
         }
@@ -1211,6 +1304,7 @@ mod tests {
                 ("Image".to_owned(), "sha_image".to_owned()),
                 ("kernel.config".to_owned(), "sha_config".to_owned()),
                 ("rootfs.ext4".to_owned(), "sha_rootfs".to_owned()),
+                (QUOTA_IMAGE.to_owned(), "sha_quota".to_owned()),
                 (MANIFEST_FILE.to_owned(), "sha_manifest".to_owned()),
             ]),
         }
@@ -1222,7 +1316,7 @@ mod tests {
             let output_names: Vec<&str> = spec.kernel_outputs.iter().map(|(_, n)| *n).collect();
             assert_eq!(output_names.as_slice(), spec.kernel_artifacts);
             let mut expected_all = output_names;
-            expected_all.push("rootfs.ext4");
+            expected_all.extend(["rootfs.ext4", "rootfs-quota.ext4"]);
             expected_all.push(MANIFEST_FILE);
             assert_eq!(expected_all.as_slice(), spec.all_artifacts);
         }
@@ -1497,25 +1591,29 @@ not_a_config_line
             other => panic!("expected RebuildAll, got {other:?}"),
         }
 
-        // Missing rootfs artifact -> RebuildRootfs naming rootfs.ext4.
-        let mut missing_rootfs = disk.clone();
-        missing_rootfs.remove("rootfs.ext4");
-        match decide_reuse(
-            X86_64_SPEC.kernel_artifacts,
-            Some(&stamp),
-            "kern_in",
-            "rfs_in",
-            |name| Ok(missing_rootfs.get(name).cloned()),
-        )
-        .unwrap()
-        {
-            ReuseDecision::RebuildRootfs { reason } => {
-                assert!(
-                    reason.contains("rootfs.ext4"),
-                    "unexpected reason: {reason}"
-                );
+        for name in ["rootfs.ext4", QUOTA_IMAGE] {
+            for digest in [None, Some("corrupted_sha".to_owned())] {
+                let decision = decide_reuse(
+                    X86_64_SPEC.kernel_artifacts,
+                    Some(&stamp),
+                    "kern_in",
+                    "rfs_in",
+                    |artifact| {
+                        if artifact == name {
+                            Ok(digest.clone())
+                        } else {
+                            Ok(disk.get(artifact).cloned())
+                        }
+                    },
+                )
+                .unwrap();
+                match decision {
+                    ReuseDecision::RebuildRootfs { reason } => {
+                        assert!(reason.contains(name), "unexpected reason: {reason}");
+                    }
+                    other => panic!("expected RebuildRootfs, got {other:?}"),
+                }
             }
-            other => panic!("expected RebuildRootfs, got {other:?}"),
         }
 
         // Corrupted kernel artifact (digest differs) -> RebuildAll naming bzImage.
@@ -1660,6 +1758,9 @@ not_a_config_line
         let cross_tools =
             ["gcc", "ld", "objcopy", "ar", "nm"].map(|t| format!("aarch64-linux-gnu-{t}"));
 
+        let err = check_host_tools_in(None, true, &path_dirs, &[], |_| true).unwrap_err();
+        assert!(err.ends_with(": tune2fs"), "unexpected error: {err}");
+        make_exec("tune2fs");
         assert!(check_host_tools_in(None, true, &path_dirs, &[], |_| true).is_ok());
 
         let err = check_host_tools_in(cross, false, &path_dirs, &[], |_| true).unwrap_err();
@@ -1709,6 +1810,11 @@ not_a_config_line
         assert_eq!(
             lines,
             vec![
+                "set_inode_field /cap/sh mode 0100755",
+                "set_inode_field /mode-file mode 0100600",
+                "set_inode_field /acl-file mode 0100640",
+                "ea_set -f capability /cap/sh security.capability",
+                "ea_set -f acl /acl-file system.posix_acl_access",
                 "set_inode_field / uid 0",
                 "set_inode_field / gid 0",
                 "set_inode_field / atime @1795392000",
@@ -1810,6 +1916,7 @@ not_a_config_line
                 ("bzImage", "bzi_sha"),
                 ("kernel.config", "cfg_sha"),
                 ("rootfs.ext4", "rfs_sha"),
+                (QUOTA_IMAGE, "quota_sha"),
             ],
             None,
         );
@@ -1824,6 +1931,7 @@ not_a_config_line
                 "bzImage_sha256=bzi_sha",
                 "kernel.config_sha256=cfg_sha",
                 "rootfs.ext4_sha256=rfs_sha",
+                "rootfs-quota.ext4_sha256=quota_sha",
             ]
         );
 
@@ -1836,6 +1944,7 @@ not_a_config_line
                 ("bzImage", "bzi_sha"),
                 ("kernel.config", "cfg_sha"),
                 ("rootfs.ext4", "rfs_sha"),
+                (QUOTA_IMAGE, "quota_sha"),
             ],
             Some("agent_sha"),
         );
@@ -1849,6 +1958,7 @@ not_a_config_line
                 ("Image", "img_sha"),
                 ("kernel.config", "cfg_sha"),
                 ("rootfs.ext4", "rfs_sha"),
+                (QUOTA_IMAGE, "quota_sha"),
             ],
             None,
         );
@@ -1862,6 +1972,7 @@ not_a_config_line
                 "Image_sha256=img_sha",
                 "kernel.config_sha256=cfg_sha",
                 "rootfs.ext4_sha256=rfs_sha",
+                "rootfs-quota.ext4_sha256=quota_sha",
             ]
         );
         assert!(!m_arm64.contains("vmlinux"));
