@@ -608,17 +608,17 @@ mod linux {
         assert_dir_entries(dir.path(), &["exit.journal", "rootfs.ext4"]);
     }
 
-    #[cfg(target_arch = "x86_64")]
     const INIT_TOKEN: &[u8] = b"VIVID-INITRD-INIT-RAN";
+
+    const INIT_BASE: u32 = 0x40_0000;
+    const INIT_CODE_OFF: u32 = 120;
+    const INIT_NAMES: &[u8] = b"devtmpfs\0/dev\0/dev/vda\0";
 
     /// A static x86-64 program for `/init`: mounts devtmpfs on `/dev`, writes [`INIT_TOKEN`] at the
     /// start of `/dev/vda`, and restarts the machine with `reboot(2)` and its magic numbers.
     #[cfg(target_arch = "x86_64")]
     fn token_writing_init() -> Vec<u8> {
-        const BASE: u32 = 0x40_0000;
-        const CODE_OFF: u32 = 120;
         const CODE_LEN: u32 = 85;
-        const NAMES: &[u8] = b"devtmpfs\0/dev\0/dev/vda\0";
         const EAX: u8 = 0xb8;
         const EDX: u8 = 0xba;
         const ESI: u8 = 0xbe;
@@ -628,7 +628,7 @@ mod linux {
             code.push(register);
             code.extend_from_slice(&value.to_le_bytes());
         }
-        let names = BASE + CODE_OFF + CODE_LEN;
+        let names = INIT_BASE + INIT_CODE_OFF + CODE_LEN;
         let mut code = Vec::new();
         mov(&mut code, EDI, names); // mount("devtmpfs", "/dev", "devtmpfs", 0, NULL)
         mov(&mut code, ESI, names + 9);
@@ -642,7 +642,7 @@ mod linux {
         mov(&mut code, EAX, 2);
         code.extend_from_slice(&SYSCALL);
         code.extend_from_slice(&[0x89, 0xc7]); // mov edi, eax; write(fd, token, len)
-        mov(&mut code, ESI, names + NAMES.len() as u32);
+        mov(&mut code, ESI, names + INIT_NAMES.len() as u32);
         mov(&mut code, EDX, INIT_TOKEN.len() as u32);
         mov(&mut code, EAX, 1);
         code.extend_from_slice(&SYSCALL);
@@ -653,17 +653,62 @@ mod linux {
         code.extend_from_slice(&SYSCALL);
         code.extend_from_slice(&[0xeb, 0xfe]); // jmp .
         assert_eq!(code.len(), CODE_LEN as usize);
-        code.extend_from_slice(NAMES);
+        code.extend_from_slice(INIT_NAMES);
         code.extend_from_slice(INIT_TOKEN);
 
-        let len = u64::from(CODE_OFF) + code.len() as u64;
-        let base = u64::from(BASE);
+        init_elf(&code, 62, 4096) // EM_X86_64
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn token_writing_init() -> Vec<u8> {
+        const WORDS: usize = 27;
+        let program: [u32; WORDS] = [
+            0x1000_0009 | ((WORDS as u32) << 5),             // adr x9, names
+            0xaa09_03e0,                                     // mov x0, x9 (devtmpfs)
+            0x9100_2521,                                     // add x1, x9, #9 (/dev)
+            0xaa09_03e2,                                     // mov x2, x9 (devtmpfs)
+            0xd280_0003,                                     // movz x3, #0
+            0xd280_0004,                                     // movz x4, #0
+            0xd280_0508,                                     // movz x8, #40 (mount)
+            0xd400_0001,                                     // svc #0
+            0x9280_0c60,                                     // movn x0, #99 (AT_FDCWD)
+            0x9100_3921,                                     // add x1, x9, #14 (/dev/vda)
+            0xd282_0022,                                     // movz x2, #0x1001
+            0xf2a0_0202, // movk x2, #0x10, lsl #16 (O_WRONLY | O_SYNC)
+            0xd280_0708, // movz x8, #56 (openat)
+            0xd400_0001, // svc #0 (fd in x0)
+            0x9100_0121 | ((INIT_NAMES.len() as u32) << 10), // add x1, x9, #23 (token)
+            0xd280_0002 | ((INIT_TOKEN.len() as u32) << 5), // movz x2, #21
+            0xd280_0808, // movz x8, #64 (write)
+            0xd400_0001, // svc #0
+            0x529b_d5a0, // movz w0, #0xdead
+            0x72bf_dc20, // movk w0, #0xfee1, lsl #16
+            0x5283_2d21, // movz w1, #0x1969
+            0x72a5_0241, // movk w1, #0x2812, lsl #16
+            0x5288_ace2, // movz w2, #0x4567
+            0x72a0_2462, // movk w2, #0x0123, lsl #16
+            0xd280_11c8, // movz x8, #142 (reboot)
+            0xd400_0001, // svc #0
+            0x1400_0000, // b .
+        ];
+        let mut code = Vec::new();
+        for word in program {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        code.extend_from_slice(INIT_NAMES);
+        code.extend_from_slice(INIT_TOKEN);
+        init_elf(&code, 183, 1 << 16) // EM_AARCH64
+    }
+
+    fn init_elf(code: &[u8], machine: u16, align: u64) -> Vec<u8> {
+        let len = u64::from(INIT_CODE_OFF) + code.len() as u64;
+        let base = u64::from(INIT_BASE);
         let mut elf = Vec::new();
         elf.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
         elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf.extend_from_slice(&machine.to_le_bytes());
         elf.extend_from_slice(&1u32.to_le_bytes());
-        elf.extend_from_slice(&(base + u64::from(CODE_OFF)).to_le_bytes());
+        elf.extend_from_slice(&(base + u64::from(INIT_CODE_OFF)).to_le_bytes());
         elf.extend_from_slice(&64u64.to_le_bytes()); // program headers follow the header
         elf.extend_from_slice(&0u64.to_le_bytes());
         elf.extend_from_slice(&0u32.to_le_bytes());
@@ -672,10 +717,10 @@ mod linux {
         }
         elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
         elf.extend_from_slice(&5u32.to_le_bytes()); // read and execute
-        for word in [0, base, base, len, len, 4096] {
+        for word in [0, base, base, len, len, align] {
             elf.extend_from_slice(&word.to_le_bytes());
         }
-        elf.extend_from_slice(&code);
+        elf.extend_from_slice(code);
         elf
     }
 
@@ -708,7 +753,6 @@ mod linux {
 
     /// With `--initrd` the guest's first program is the RAM disk's `/init`, root disk or not: the
     /// program leaves a token on the disk, which nothing else writes, and restarts the machine.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn monitor_boots_the_init_of_its_initial_ram_disk() {
         let Some((kernel, _)) = kvm_and_fixture() else {
@@ -751,7 +795,7 @@ mod linux {
         ]);
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
-        let start = sample_cold_boot(309, 60_000);
+        let start = sample_cold_boot(309, BOOT_EXIT_TIMEOUT.as_millis() as u64 + 30_000);
         send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
         let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(msg, WardenControlMessage::Ready);
@@ -792,26 +836,6 @@ mod linux {
         for (initrd, code, reason) in cases {
             assert_initrd_refused(&kernel, &initrd, MIN_RAM_BYTES >> 20, code, reason);
         }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn monitor_refuses_a_readable_initial_ram_disk_on_arm64() {
-        let Some((kernel, _)) = kvm_and_fixture() else {
-            return;
-        };
-        let dir = TempDir::new("initrd-unsupported");
-        let initrd = dir.path().join("small.cpio");
-        let mut archive = Vec::new();
-        newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
-        fs::write(&initrd, archive).expect("write small initial RAM disk");
-        assert_initrd_refused(
-            &kernel,
-            &initrd,
-            rvisor_vivid::monitor::DEFAULT_MEMORY_MIB,
-            error_codes::RUNTIME_INIT_FAILED,
-            "initial RAM disk is not supported on arm64",
-        );
     }
 
     fn assert_initrd_refused(
