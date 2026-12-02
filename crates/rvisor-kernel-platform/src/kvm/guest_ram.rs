@@ -271,9 +271,7 @@ impl GuestRam {
     /// registered in `registry`.
     pub fn map(registry: &BackingRegistry, region: RegionId) -> Result<Self, PlatformError> {
         let page_size = crate::sys::host_page_size();
-        let (dup_fd, len, fd_offset) = registry
-            .dup_shared_memfd(region)
-            .ok_or(PlatformError::InvalidArgument)?;
+        let (dup_fd, len, fd_offset) = registry.dup_shared_memfd(region)?;
         if len == 0 || !len.is_multiple_of(page_size) || !fd_offset.is_multiple_of(page_size as u64)
         {
             return Err(PlatformError::InvalidArgument);
