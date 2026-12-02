@@ -13,12 +13,21 @@
 # them, and fails when they cover less than the free memory less 64 MiB); the card reports
 # "0" or "[N/A]" uncorrected volatile ECC errors and "No" or "[N/A]" for a pending page
 # retirement. A text answer of nvidia-smi or of the probe in any other form than the one this
-# script expects, or with sizes that do not add up, counts as a failed check; the tools are
-# trusted to be themselves, and what bash does not keep of an answer (NUL bytes, blank lines
-# around it) is not seen. Any other outcome that the script lives to report ends with a last
-# line "scrub: dirty: <reason>" and exit 1. The verdict is the last line of standard output
-# together with the exit status; lines before it are the tools' own. The two idle checks are
-# samples: a process that takes the card between them and leaves again is not seen.
+# script expects counts as a failed check, and so does a probe report whose numbers fail one of
+# these, which are all the checks made on them: the free memory is at most the total; the
+# covered memory is at most the free memory and at least the free memory less 64 MiB; the
+# covered memory is what that many pieces, each a power of two from 2 MiB to 1,024 MiB and at
+# most 4,095 of them, can add up to; the memory left free is at most the total; the read-back
+# covers as many MiB as were covered, in 131,072 words each. The tools are trusted to be
+# themselves, and what bash does not keep of an answer (NUL bytes, line ends after it) is not
+# seen. Any other outcome that the script lives to report ends with a last line
+# "scrub: dirty: <reason>" and exit 1. The two idle checks are samples: a process that takes
+# the card between them and leaves again is not seen.
+#
+# For the caller the card is clean only when the exit status is 0 and the last non-blank line
+# of standard output starts with "scrub: clean card=<the UUID it passed> ". The status alone
+# is not enough: a bash that is told not to execute (SHELLOPTS with noexec in the environment)
+# exits 0 having run nothing. Lines before the verdict are the tools' own.
 #
 # The script has no timeout of its own. The probe asks the kernel to kill it when this script
 # dies and does not start on the card when the script is already dead, so a killed script does
@@ -39,7 +48,7 @@ uuid_re='GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 [ $# = 1 ] && [[ $1 =~ ^$uuid_re$ ]] || dirty "usage: native_gpu_scrub.sh <card UUID>"
 UUID=$1
 app_re="^($uuid_re), ([0-9]+)\$"
-scrub_re='^SCRUB total_mib=([0-9]{1,9}) free_before_mib=([0-9]{1,9}) covered_mib=([0-9]{1,9}) pieces=([0-9]{1,9}) left_free_kib=[0-9]+ pattern_unset_pieces=0 init_ms=[0-9]+ alloc_ms=[0-9]+ pattern_ms=[0-9]+ set_ms=[0-9]+ read_ms=[0-9]+ total_ms=[0-9]+$'
+scrub_re='^SCRUB total_mib=([0-9]{1,9}) free_before_mib=([0-9]{1,9}) covered_mib=([0-9]{1,9}) pieces=([0-9]{1,9}) left_free_kib=([0-9]{1,12}) pattern_unset_pieces=0 init_ms=[0-9]+ alloc_ms=[0-9]+ pattern_ms=[0-9]+ set_ms=[0-9]+ read_ms=[0-9]+ total_ms=[0-9]+$'
 scrubbed_re='^SCRUBBED mib=([0-9]{1,9}) words=([0-9]{1,15}) nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1$'
 health_re='^(0|\[N/A\]), (No|\[N/A\])$'
 
@@ -69,11 +78,12 @@ idle() {
     [ "$known" = "$UUID" ] || dirty "$1: nvidia-smi answered '$known' for the card"
     apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader) ||
         dirty "$1: nvidia-smi could not list compute processes"
-    while IFS= read -r row; do
-        [ -n "$row" ] || continue
-        [[ $row =~ $app_re ]] || dirty "$1: the list of compute processes has the row '$row'"
-        [ "${BASH_REMATCH[1]}" != "$UUID" ] || pids+="${BASH_REMATCH[2]} "
-    done <<<"$apps" || dirty "$1: the list of compute processes could not be read"
+    if [ -n "$apps" ]; then
+        while IFS= read -r row; do
+            [[ $row =~ $app_re ]] || dirty "$1: the list of compute processes has the row '$row'"
+            [ "${BASH_REMATCH[1]}" != "$UUID" ] || pids+="${BASH_REMATCH[2]} "
+        done <<<"$apps" || dirty "$1: the list of compute processes could not be read"
+    fi
     [ -z "$pids" ] || dirty "$1: compute processes on the card: $pids"
     used=$(gpu memory.used) || dirty "$1: nvidia-smi could not read memory.used"
     [[ $used =~ ^[0-9]{1,7}$ ]] || dirty "$1: memory.used reads '$used'"
@@ -94,8 +104,16 @@ total=$((10#${BASH_REMATCH[1]}))
 free=$((10#${BASH_REMATCH[2]}))
 covered=$((10#${BASH_REMATCH[3]}))
 pieces=$((10#${BASH_REMATCH[4]}))
-[ "$pieces" -ge 1 ] && [ "$free" -le "$total" ] && [ "$covered" -le "$free" ] && [ $((covered + 64)) -ge "$free" ] ||
-    dirty "the probe's sizes do not add up: $covered MiB in $pieces pieces of $free MiB free, $total MiB in all"
+left=$((10#${BASH_REMATCH[5]}))
+[ "$free" -le "$total" ] && [ "$covered" -le "$free" ] && [ $((covered + 64)) -ge "$free" ] ||
+    dirty "the probe's sizes do not add up: $covered MiB covered of $free MiB free, $total MiB in all"
+# fewest: the fewest pieces of 2 MiB to 1,024 MiB, each a power of two, that add up to covered.
+half=$((covered / 2))
+fewest=$((half >> 9))
+for ((bits = half & 511; bits; bits >>= 1)); do fewest=$((fewest + (bits & 1))); done
+[ "$covered" -ge 2 ] && [ $((covered % 2)) = 0 ] && [ "$pieces" -ge "$fewest" ] && [ "$pieces" -le "$half" ] && [ "$pieces" -le 4095 ] ||
+    dirty "the probe's pieces do not add up: $covered MiB in $pieces pieces"
+[ "$left" -lt $(((total + 1) * 1024)) ] || dirty "the probe left $left KiB free on a card of $total MiB"
 [[ ${report[1]} =~ $scrubbed_re ]] || dirty "the probe's second line is not a SCRUBBED line with no word left"
 [ $((10#${BASH_REMATCH[1]})) = "$covered" ] || dirty "the probe read back ${BASH_REMATCH[1]} MiB of the $covered MiB it set"
 [ $((10#${BASH_REMATCH[2]})) = $((covered * 131072)) ] ||

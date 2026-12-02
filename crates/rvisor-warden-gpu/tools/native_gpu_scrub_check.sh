@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# native_gpu_scrub.sh on GPU 0, with nothing else on it, in the cases a worker meets: an idle
-# card; a card a second process holds; a UUID no card has; a card index instead of a UUID; the
-# command killed with SIGKILL 5 s after its start, with the card read 3 s later; an idle card
-# again. Each case is checked: its exit status, its whole last line (for the killed one, that
-# it printed nothing), and after the holder and the kill the card's own readings. Prints one
-# raw report and ends with "check: ok" and exit 0, or with "check: failed" and exit 1 when a
-# case ended in a way it should not or the check could not be set up.
+# native_gpu_scrub.sh in the cases a worker meets, with nothing else on GPU 0: GPU 0 idle;
+# GPU 0 held by a second process; a UUID no card has; a card index instead of a UUID; the
+# command killed with SIGKILL 5 s after its start on GPU 0, with the card read 3 s later; GPU 0
+# idle again. Each case is checked: its exit status, its whole last line (for the killed one,
+# that it printed nothing), and after the holder and the kill the card's own readings. Prints
+# one raw report whose last line is "check: ok", with exit 0, or "check: failed", with exit 1,
+# when a case ended in a way it should not or the check could not be set up (the line before
+# then says what could not).
 #
 #   crates/rvisor-warden-gpu/tools/native_gpu_scrub_check.sh > native_gpu_scrub_check.txt 2>&1
 #
@@ -15,7 +16,8 @@ shopt -u nocasematch
 export LC_ALL=C
 
 give_up() {
-    echo "check: failed ($*)"
+    local reason=$*
+    printf '%s\ncheck: failed\n' "${reason//$'\n'/ }"
     exit 1
 }
 dir=${BASH_SOURCE[0]%/*}
@@ -52,17 +54,18 @@ card() {
         fail "the compute processes could not be listed"
         return
     }
-    while IFS= read -r row; do
-        [ -n "$row" ] || continue
-        [[ $row =~ $app_re ]] || {
-            fail "the list of compute processes has the row '$row'"
+    if [ -n "$apps" ]; then
+        while IFS= read -r row; do
+            [[ $row =~ $app_re ]] || {
+                fail "the list of compute processes has the row '$row'"
+                return
+            }
+            [ "${BASH_REMATCH[1]}" != "$UUID" ] || n=$((n + 1))
+        done <<<"$apps" || {
+            fail "the list of compute processes could not be read"
             return
         }
-        [ "${BASH_REMATCH[1]}" != "$UUID" ] || n=$((n + 1))
-    done <<<"$apps" || {
-        fail "the list of compute processes could not be read"
-        return
-    }
+    fi
     echo "card: $used MiB in use, $n compute processes"
     [ "$used" -le 64 ] && [ "$n" = 0 ] || fail "the card is not idle"
 }
@@ -131,8 +134,12 @@ krc=$?
 bytes=$(wc -c <"$WORK/killed") || bytes=unread
 echo "exit=$krc, bytes the killed command had printed: $bytes"
 [ "$krc" = 137 ] && [ "$bytes" = 0 ] || fail "wanted the command killed at 5 s (exit=137) with nothing printed"
-sleep 3 || fail "the wait after the kill was cut short"
-echo "3 s after the kill:"
+if sleep 3; then
+    echo "3 s after the kill:"
+else
+    fail "the wait after the kill was cut short"
+    echo "less than 3 s after the kill:"
+fi
 card
 
 echo "######## idle card again"
