@@ -581,7 +581,11 @@ mod tests {
             classify_vivid_error(Error::Platform(PlatformError::Unsupported)).0,
             error_codes::UNSUPPORTED_PLATFORM
         );
-        for err in [Error::ElfBadMagic, Error::ImageBadMagic] {
+        let outside_ram = Error::KernelOutsideRam {
+            kernel_start: 0,
+            kernel_end: 1,
+        };
+        for err in [Error::ElfBadMagic, Error::ImageBadMagic, outside_ram] {
             assert_eq!(classify_vivid_error(err).0, error_codes::ELF_LOAD_FAILED);
         }
         for err in [Error::InitrdTooLarge, Error::InitrdUnsupported] {
