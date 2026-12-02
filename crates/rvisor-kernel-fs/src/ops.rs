@@ -419,6 +419,17 @@ pub trait FileOps: Send + Sync {
     ) -> Result<(u64, u64), String> {
         Err("snapshot restore not supported".to_owned())
     }
+
+    /// Called once by a restore after it has created `file` for what
+    /// [`Self::snapshot_restore`] returned. Called with zero kernel locks held.
+    fn snapshot_restored(
+        &self,
+        _thread: &RegisteredThread,
+        _file: Handle<FileDescription>,
+        _backend_id: u64,
+        _backend_aux: u64,
+    ) {
+    }
 }
 
 /// Fixed-slot dispatch table mapping [`FileKind`] -> `Arc<dyn FileOps>`.
