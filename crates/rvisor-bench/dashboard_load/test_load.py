@@ -1681,6 +1681,8 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertGreater(comp4["cleanup_in_doubt"], 0)
                 self.assertFalse(comp4["cleanup_all_terminated"])
                 self.assertGreater(comp4["cleanup_errors"], 0)
+                resolve = comp4["error_breakdown"]["cleanup"]["resolve"]
+                self.assertEqual(sum(resolve["by_transport"].values()), comp4["cleanup_errors"])
                 self.assertEqual(_dashboard_threads(), [])
 
     def test_cleanup_failures_are_broken_down_by_status_and_code(self) -> None:
@@ -1710,6 +1712,32 @@ class DashboardLoadTests(unittest.TestCase):
             rendered = report_mod.format_report(report_mod.summarize_file(Path(cfg.out)))
             self.assertIn("cleanup", rendered)
             self.assertEqual(_dashboard_threads(), [])
+
+    def test_in_doubt_cleanup_records_last_failure(self) -> None:
+        for route, resolve_failures, terminate_failures in (
+            ("terminate", [], ["503"] * 3),
+            ("resolve", ["401", "401", "503"], []),
+        ):
+            state = _FakeApiState(
+                api_key="k",
+                create_failures=["drop_after_commit", "401", *resolve_failures],
+                terminate_failures=terminate_failures,
+            )
+            with self.subTest(route=route), _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "cleanup.jsonl"
+                cfg = load_mod.LoadConfig(out=str(out), resources=1, viewers=0, seed_concurrency=1)
+                with self.assertRaises(Exception) as ctx:
+                    load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+                self.assertEqual(getattr(ctx.exception, "status", None), 401)
+                comp = next(r for r in _read_jsonl(out) if r["type"] == "complete")
+                self.assertEqual(comp["cleanup_in_doubt"], int(route == "resolve"))
+                self.assertEqual(comp["cleanup_errors"], 1)
+                cleanup = comp["error_breakdown"]["cleanup"]
+                self.assertEqual(set(cleanup), {route})
+                self.assertEqual(cleanup[route]["by_status_code"], {"503:log_unavailable": 1})
+                self.assertEqual(cleanup[route]["by_transport"], {})
+                rendered = report_mod.format_report(report_mod.summarize_file(out))
+                self.assertRegex(rendered, rf"cleanup\s+{route}\s+http_503\s+log_unavailable")
 
     def test_churn_401_counts_in_auth_errors(self) -> None:
         for op_kind in ("create", "terminate"):
