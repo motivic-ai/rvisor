@@ -11060,6 +11060,444 @@ cleanup: ok (terminated=36043/36043, remaining=0, in_doubt=0, errors=0)
 
 </details>
 
+### Follow-up, 2026-12-02: in three calibrations the scheduler's reader waited on a full session backlog before it read a renewal
+
+Three more runs of the `res-100k` cell on the same day, each three grids back to back, to find where a renewal's
+answer spends the time the follow-up above could not place. Two of the runs print, on each fence line, how long
+the last frame the worker handled had waited and what was queued behind it: both fields print 0 on all 57. The third
+run's scheduler could report its reader's waits: in each of its three calibrations, before the first renewal the
+line reports for a worker, the reader had spent 26.8 to 42.6 s in all waiting for room in that worker's full
+session backlog. No run here ran `res-100k` with that scheduler line, and none isolates the dashboard's reads.
+
+- **Commits:** three trees. In each, stack and harness are the same checkout.
+  - Run A: `main` at `256ab993`, which has the four lines of #2226 on the scheduler's standard error (a state wait,
+    a hand-off into a full session backlog, a placement pass and a frame write, each printed when one of them took
+    a second or more and returned).
+  - Run B: `main` at `451417ed` plus the first null worker commit of #2413 (`cdea5f21` on its branch), which adds
+    `inbound_wait_ms` and `inbound_backlog` to the null worker's `self_fence` and `renewal` lines.
+  - Run C: the head of #2394, `11f358ec` (`main` at `216caaaf` plus a fifth scheduler line, below), merged with
+    that commit and the next of #2413 (`3ab7c5dd`), which adds `sent_frames`. The two sides touch different
+    crates. #2394 was not on `main` when run C ran; it merged afterwards as `3c56cb86`.
+- **Command:** at each tree, `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p
+  rvisor-infra-scheduler -p rvisor-infra-data -p rvisor-worker`, then for each grid `bash
+  crates/rvisor-bench/dashboard_load/grid.sh --calibrate target/release <out> 3 res-100k` with an `<out>` that
+  does not exist yet. A grid whose calibration exits 1 stops there. The tables are computed from the driver's status
+  lines, `grep -h " self_fence " <out>/*.logs/rvisor-bench-null-worker-*.err`,
+  `<out>/*.logs/rvisor-infra-scheduler.err` and, for the harness's write counts, the last record of
+  `<out>/calibrate.jsonl`, all raw below. One row of the second table, "printed at", is not in those: it is from a
+  watcher that stamped each line of the log files with the wall clock as it was written, with the stamp of the
+  first worker's `join` line as zero. The watcher is not committed, so that row is a claim, and so is anything
+  that compares it with a worker's own `t_ms`, which counts from that worker's start (the `join` lines of these
+  runs say `t_ms` 0 to 10).
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
+- **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0), shared: the 1-minute load
+  average at the start of a step was between 10.4 and 58.3.
+- **Stack:** one API, one scheduler (one voter), eight null workers; lease 30,000 ms and fence margin 5,000 ms.
+- **The worker's fields,** by reading `null_worker.rs`. A reader thread reads whole frames from the control-plane
+  socket, decodes them and queues them, stamping each after it is decoded. `inbound_wait_ms` is the time from that
+  stamp to the main loop taking the frame, in whole milliseconds, so 0 is anything under 1 ms; it does not include
+  time the bytes spent in the socket or the reader spent descheduled before the stamp. `inbound_backlog` is how
+  many frames the reader had counted that the main loop had not yet taken, which can include one it has not
+  queued yet. Both are a sample of one frame. A fence that a timer fires carries the sample of the last
+  control-plane frame handled, however long ago that was, or the initial zeros; a fence inside a reply's handler
+  carries that reply's. A timer expiry and an accepted reply that had already expired when it arrived both print
+  `cause=lease_expired`, so that line does not say which of the two it was; a reply's handler that fences for
+  another reason prints `renewal_refused` or `invalid_window`. `sent_frames` is cumulative: the frames handed to
+  a flush towards the scheduler since the join, renewals included, counted before the batch is encoded and
+  written, and a line carries the count before the flush that follows it.
+- **The scheduler's fifth line** (#2394): one reader thread per worker takes frames off the socket in order,
+  answers a renewal itself, and hands every other frame to that worker's session thread through a queue of 4,096
+  frames, waiting when it is full. The reader sums the time it waited for room, and the frames it handed over that
+  way, since the last renewal it read, and prints both when it reads a renewal and the sum is a second or more.
+  The sum is of completed waits between two renewals read; it is not the time one renewal request spent in
+  flight, and it can include waiting from before that request was sent.
+
+Every step, in order. "Scheduler lines" counts the fifth line, then every other line on the scheduler's standard
+error.
+
+| run | step | last held rate; the step that failed | exit | workers that fenced | at, ms since the worker started | renewals pending | jobs dropped each | `inbound_wait_ms`; `inbound_backlog` | `sent_frames` each | scheduler lines |
+|---|---|---|---:|---|---|---|---|---|---|---|
+| A | grid 1, calibration | 1,298.2/s; 1,350/s | 1 | 1 of 8 | 137,503 | 7 | 1,192 | not printed | not printed | 0; 0 |
+| A | grid 2, calibration | 1,818.6/s; 1,900/s | 0 | none |  |  |  |  |  | 0; 0 |
+| A | grid 2, `res-100k` run 1 |  | 1 | 8 of 8 | 125,000 to 125,001 | 7 | 4,138 to 4,271 | not printed | not printed | 0; 0 |
+| A | grid 2, `res-100k` run 2 |  | 0 | none |  |  |  |  |  | 0; 0 |
+| A | grid 2, `res-100k` run 3 |  | 1 | 8 of 8 | 112,500 to 133,001 | 7 to 15 | 6,498 to 9,946 | not printed | not printed | 0; 1 |
+| A | grid 3, calibration | 1,935.2/s; 2,200/s | 1 | 8 of 8 | 225,001 | 7 | 1,145 to 1,299 | not printed | not printed | 0; 0 |
+| B | grid 1, calibration | 1,663.4/s; 1,850/s | 0 | none |  |  |  |  |  | 0; 1 |
+| B | grid 1, `res-100k` run 1 |  | 1 | 8 of 8 | 91,500 to 93,500 | 12 to 13 | 12,451 to 12,592 | 0; 0 | not printed | 0; 2 |
+| B | grid 1, `res-100k` run 2 |  | 1 | 8 of 8 | 125,002 to 137,503 | 7 to 13 | 2,991 to 3,936 | 0; 0 | not printed | 0; 0 |
+| B | grid 1, `res-100k` run 3 |  | 1 | 8 of 8 | 125,000 to 125,001 | 7 | 2,840 to 3,000 | 0; 0 | not printed | 0; 2 |
+| B | grid 2, calibration | 1,044.6/s; 1,100/s | 1 | 8 of 8 | 112,500 to 131,001 | 7 to 14 | 312 to 1,248 | 0; 0 | not printed | 0; 1 |
+| B | grid 3, calibration | 749.4/s; 800/s | 1 | 1 of 8 | 87,500 | 7 | 1,183 | 0; 0 | not printed | 0; 3 |
+| C | grid 1, calibration | 2,022.0/s; 2,200/s | 1 | 8 of 8 | 225,001 | 7 | 1,213 to 1,288 | 0; 0 | 81,350 to 84,081 | 23; 0 |
+| C | grid 2, calibration | 1,797.0/s; 1,850/s | 1 | 8 of 8 | 187,501 | 7 | 1,228 to 1,296 | 0; 0 | 61,267 to 64,281 | 29; 0 |
+| C | grid 3, calibration | 1,048.6/s; 1,100/s | 1 | 8 of 8 | 112,500 | 7 | 1,210 to 1,302 | 0; 0 | 34,259 to 37,421 | 39; 3 |
+
+- **Run A:** workers fenced in four of six steps and the scheduler printed none of #2226's four lines. Its one line
+  is a `slow wal batch` of 168 ms.
+- **Run B:** all 33 fence lines over five steps say `inbound_wait_ms=0` and `inbound_backlog=0`, with 7 to 14
+  renewals pending. That is what the lines say; they are one sample per fence and not a trace of each frame, so
+  they do not by themselves show when an answer reached the worker's socket. The scheduler's nine lines are seven
+  `slow wal batch` lines (100 to 269 ms) and two `slow log write append_exit` lines (288 and 317 ms) from the log
+  path, and none of #2226's four.
+- **Run C:** every calibration exited 1, so no `res-100k` step ran. All 24 fence lines again say
+  `inbound_wait_ms=0` and `inbound_backlog=0`, and the fifth line printed for every worker in every grid:
+
+| | grid 1 | grid 2 | grid 3 |
+|---|---|---|---|
+| fences, `t_ms` on each worker's own clock | 225,001 | 187,501 | 112,500 |
+| first line of each worker printed at (watcher's clock; a claim) | 242.7 to 246.7 s | 199.4 to 207.3 s | 120.5 to 132.6 s |
+| first line: frames ahead of the renewal | 6,596 to 7,621 | 4,235 to 6,107 | 3,700 to 5,461 |
+| first line: waited for room | 37.8 to 42.6 s | 29.9 to 40.2 s | 26.8 to 42.1 s |
+| first line: frames divided by that wait | 174 to 179 per s | 140 to 152 per s | 127 to 144 per s |
+| later lines (15, 21, 31 of them): frames divided by their wait | 266 to 405 per s | 193 to 312 per s | 90 to 451 per s |
+| harness writes in the whole step (`seeded_count` plus `churn_attempted_events`) | 254,976 | 185,154 | 73,241 |
+| `sent_frames`, sum over the eight workers | 659,126 | 500,857 | 288,903 |
+
+  The three other scheduler lines of run C are in grid 3: `slow wal batch` 116 ms and 152 ms, and `slow log write
+  append_exit` 264 ms.
+
+**What is decided.** Only this, for run C's three calibrations: all eight workers fenced in each, and for every
+worker the scheduler's reader reported that, since the renewal it had read before, it had waited 26.8 to 42.6 s
+in all for room in that worker's full session backlog, with 3,700 to 7,621 frames handed over ahead of the next
+renewal. Each of those sums is longer than the 25 s a worker allows between a grant and its fence. That is enough
+to make the full backlog the first thing to remove, and not enough to say it is the only cause.
+
+**What is open.**
+
+- Runs A and B ran `res-100k` and fenced, with no fifth line to print; nothing here says what their readers
+  waited. Run C had the line and ran no `res-100k` step, on a busy host (load 19.7, 38.1 and 47.1 at its
+  calibrations' starts), at a scheduler head that was not yet on `main`.
+- The 57 zero samples of runs B and C are consistent with the worker handling frames promptly and do not prove
+  it: each is the inbound sample printed at a fence, in whole milliseconds.
+- The order of events across processes. By the watcher's stamps the first line of each worker appeared 8 to 22 s
+  after the fences; that compares two clocks and an uncommitted watcher, and the scheduler queues the line for a
+  separate writer after the renewal's handler has attempted to queue its reply (it does not look at whether the
+  reply was accepted).
+- The fifth line sums only the reader's waits for room. It does not time a renewal that is late with the backlog
+  not full, the reply's way back, or one request.
+- "Frames divided by wait" (127 to 179 a second on the first lines) is a ratio on the reader's side: the frames it
+  handed over while the queue was full, over the time it waited to do so. It leaves out the time between waits
+  and is not the session thread's throughput.
+- Whether the cell holds once the reader no longer waits at 4,096 frames, and what this cell's failing steps
+  measure about the dashboard's reads, which no run here separates from the backlog.
+
+The last record of each `calibrate.jsonl` of run C, cut to the fields the second table uses:
+
+```
+out-1/calibrate: {"type": "complete", "window_s": 221.92405548109673, "seeded_count": 10000, "seed_failures": 0, "churn_intended_events": 247500, "churn_attempted_events": 244976, "churn_succeeded_events": 242647, "churn_failed_events": 2329}
+out-2/calibrate: {"type": "complete", "window_s": 186.41969462181441, "seeded_count": 10000, "seed_failures": 0, "churn_intended_events": 175750, "churn_attempted_events": 175154, "churn_succeeded_events": 172298, "churn_failed_events": 2856}
+out-3/calibrate: {"type": "complete", "window_s": 110.56780770304613, "seeded_count": 10000, "seed_failures": 0, "churn_intended_events": 63250, "churn_attempted_events": 63241, "churn_succeeded_events": 61023, "churn_failed_events": 2218}
+```
+
+Raw driver status lines, run A (`256ab993`):
+
+```
+### grid 1 start 2026-12-02T21:00:49Z load=20.22 18.80 18.18
+### calibrate start 21:00:49 load=20.22 18.80 18.18
+calibrate: last_held_rate=1298.20/s (intended=1300.00/s)
+failing_step: step=26 rate=1350.00/s reason=write_failed (achieved=1277.00/s, succeeded=6385, failed=354)
+### calibrate exit=1 end 21:03:16
+### calibrate failed (exit=1)
+### grid 1 exit=1 end 2026-12-02T21:03:16Z load=19.74 18.20 17.98
+### grid 2 start 2026-12-02T21:03:16Z load=19.74 18.20 17.98
+### calibrate start 21:03:17 load=20.16 18.31 18.02
+calibrate: last_held_rate=1818.60/s (intended=1850.00/s)
+failing_step: step=37 rate=1900.00/s reason=achieved_below_90pct (achieved=1692.20/s, succeeded=8461, failed=0)
+### calibrate exit=0 end 21:06:35
+### calibrate held_rate=1818.60/s
+### res-100k.1 start 21:06:37 load=15.09 17.90 18.01
+### res-100k.1 exit=1 end 21:10:13
+### res-100k.2 start 21:10:14 load=26.49 19.03 18.18
+### res-100k.2 exit=0 end 21:12:28
+### res-100k.3 start 21:12:29 load=15.31 16.75 17.42
+### res-100k.3 exit=1 end 21:17:04
+### GRID DONE
+### grid 2 exit=0 end 2026-12-02T21:17:04Z load=41.98 23.78 19.57
+### grid 3 start 2026-12-02T21:17:04Z load=41.98 23.78 19.57
+### calibrate start 21:17:05 load=41.98 23.78 19.57
+calibrate: last_held_rate=1935.20/s (intended=2150.00/s)
+failing_step: step=43 rate=2200.00/s reason=write_failed_and_achieved_below_90pct (achieved=1261.20/s, succeeded=6306, failed=3227)
+### calibrate exit=1 end 21:21:29
+### calibrate failed (exit=1)
+### grid 3 exit=1 end 2026-12-02T21:21:29Z load=20.02 19.21 18.48
+```
+
+Raw fence lines, run A (`<out>/<step>: line`):
+
+```
+out-1/calibrate: null-worker 8: t_ms=137503 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1192
+out-2/res-100k.1: null-worker 1: t_ms=125001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4201
+out-2/res-100k.1: null-worker 4: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4225
+out-2/res-100k.1: null-worker 2: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4242
+out-2/res-100k.1: null-worker 3: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4218
+out-2/res-100k.1: null-worker 5: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4195
+out-2/res-100k.1: null-worker 6: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4138
+out-2/res-100k.1: null-worker 7: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4271
+out-2/res-100k.1: null-worker 8: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=4224
+out-2/res-100k.3: null-worker 1: t_ms=133001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=1081 dropped_jobs=6550
+out-2/res-100k.3: null-worker 2: t_ms=133001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=245 dropped_jobs=6569
+out-2/res-100k.3: null-worker 5: t_ms=133001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=15 last_renew_ago_ms=620 dropped_jobs=6562
+out-2/res-100k.3: null-worker 3: t_ms=112501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=9946
+out-2/res-100k.3: null-worker 7: t_ms=133000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=14 last_renew_ago_ms=669 dropped_jobs=6498
+out-2/res-100k.3: null-worker 4: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=9924
+out-2/res-100k.3: null-worker 6: t_ms=133001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=15 last_renew_ago_ms=1315 dropped_jobs=6500
+out-2/res-100k.3: null-worker 8: t_ms=133001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=1438 dropped_jobs=6578
+out-3/calibrate: null-worker 7: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1270
+out-3/calibrate: null-worker 2: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1258
+out-3/calibrate: null-worker 1: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1220
+out-3/calibrate: null-worker 4: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1286
+out-3/calibrate: null-worker 3: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1271
+out-3/calibrate: null-worker 6: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1269
+out-3/calibrate: null-worker 5: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1145
+out-3/calibrate: null-worker 8: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1299
+```
+
+Scheduler standard error, run A:
+
+```
+out-2/res-100k.3: rvisor-infra-log: shard 0 slow wal batch: 168 ms (records=1 ops=1 waiting=5)
+```
+
+Raw driver status lines, run B (`451417ed` plus the first null worker commit):
+
+```
+### grid 1 start 2026-12-02T21:21:39Z load=19.36 19.10 18.46
+### calibrate start 21:21:40 load=19.36 19.10 18.46
+calibrate: last_held_rate=1663.40/s (intended=1800.00/s)
+failing_step: step=36 rate=1850.00/s reason=achieved_below_90pct (achieved=1425.00/s, succeeded=7125, failed=0)
+### calibrate exit=0 end 21:24:54
+### calibrate held_rate=1663.40/s
+### res-100k.1 start 21:24:56 load=11.32 16.07 17.45
+### res-100k.1 exit=1 end 21:30:55
+### res-100k.2 start 21:30:56 load=10.38 14.62 16.42
+### res-100k.2 exit=1 end 21:34:19
+### res-100k.3 start 21:34:20 load=16.48 13.65 15.56
+### res-100k.3 exit=1 end 21:37:28
+### GRID DONE
+### grid 1 exit=0 end 2026-12-02T21:37:28Z load=58.34 25.55 19.21
+### grid 2 start 2026-12-02T21:37:28Z load=58.34 25.55 19.21
+### calibrate start 21:37:29 load=58.34 25.55 19.21
+calibrate: last_held_rate=1044.60/s (intended=1050.00/s)
+failing_step: step=21 rate=1100.00/s reason=write_failed_and_achieved_below_90pct (achieved=849.60/s, succeeded=4248, failed=1245)
+### calibrate exit=1 end 21:39:47
+### calibrate failed (exit=1)
+### grid 2 exit=1 end 2026-12-02T21:39:47Z load=56.38 32.18 22.26
+### grid 3 start 2026-12-02T21:39:47Z load=56.38 32.18 22.26
+### calibrate start 21:39:47 load=56.38 32.18 22.26
+calibrate: last_held_rate=749.40/s (intended=750.00/s)
+failing_step: step=15 rate=800.00/s reason=write_failed (achieved=788.40/s, succeeded=3942, failed=52)
+### calibrate exit=1 end 21:41:21
+### calibrate failed (exit=1)
+### grid 3 exit=1 end 2026-12-02T21:41:21Z load=37.75 33.45 23.68
+```
+
+Raw fence lines, run B:
+
+```
+out-1/res-100k.1: null-worker 1: t_ms=91500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=1334 dropped_jobs=12474 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.1: null-worker 2: t_ms=91500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=1946 dropped_jobs=12462 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.1: null-worker 4: t_ms=93500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=2 dropped_jobs=12477 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.1: null-worker 3: t_ms=91500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=202 dropped_jobs=12515 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.1: null-worker 6: t_ms=93500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=412 dropped_jobs=12521 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.1: null-worker 5: t_ms=91500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=143 dropped_jobs=12592 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.1: null-worker 7: t_ms=93500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=1849 dropped_jobs=12451 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.1: null-worker 8: t_ms=91500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=1502 dropped_jobs=12513 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 6: t_ms=125002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3922 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 7: t_ms=125002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3908 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 1: t_ms=125002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3903 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 8: t_ms=125002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3936 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 3: t_ms=137503 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=499 dropped_jobs=3010 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 2: t_ms=137503 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=499 dropped_jobs=3013 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 5: t_ms=137503 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=499 dropped_jobs=2991 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.2: null-worker 4: t_ms=125002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3897 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 1: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=2901 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 5: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=2886 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 2: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=2893 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 3: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=2875 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 4: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=2849 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 6: t_ms=125001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=2840 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 7: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3000 inbound_wait_ms=0 inbound_backlog=0
+out-1/res-100k.3: null-worker 8: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=2994 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 1: t_ms=129000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=12 last_renew_ago_ms=915 dropped_jobs=396 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 2: t_ms=131001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=11 last_renew_ago_ms=894 dropped_jobs=312 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 3: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1248 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 4: t_ms=129001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=13 last_renew_ago_ms=540 dropped_jobs=404 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 7: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1220 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 6: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1228 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 5: t_ms=129000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=14 last_renew_ago_ms=326 dropped_jobs=382 inbound_wait_ms=0 inbound_backlog=0
+out-2/calibrate: null-worker 8: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1246 inbound_wait_ms=0 inbound_backlog=0
+out-3/calibrate: null-worker 4: t_ms=87500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1183 inbound_wait_ms=0 inbound_backlog=0
+```
+
+Scheduler standard error, run B:
+
+```
+out-1/calibrate: rvisor-infra-log: shard 0 slow wal batch: 165 ms (records=27 ops=12 waiting=27)
+out-1/res-100k.1: rvisor-infra-log: shard 0 slow wal batch: 269 ms (records=3 ops=3 waiting=34)
+out-1/res-100k.1: rvisor-infra-scheduler: slow log write append_exit: 288 ms
+out-1/res-100k.3: rvisor-infra-log: shard 0 slow wal batch: 263 ms (records=1 ops=2 waiting=6)
+out-1/res-100k.3: rvisor-infra-scheduler: slow log write append_exit: 317 ms
+out-2/calibrate: rvisor-infra-log: shard 0 slow wal batch: 157 ms (records=1 ops=1 waiting=7)
+out-3/calibrate: rvisor-infra-log: shard 0 slow wal batch: 100 ms (records=8 ops=8 waiting=10)
+out-3/calibrate: rvisor-infra-log: shard 0 slow wal batch: 110 ms (records=10 ops=7 waiting=23 suppressed=1)
+out-3/calibrate: rvisor-infra-log: shard 0 slow wal batch: 189 ms (records=8 ops=10 waiting=54)
+```
+
+Raw driver status lines, run C (#2394 at `11f358ec` plus both null worker commits):
+
+```
+### grid 1 start 2026-12-02T21:53:55Z load=19.71 19.23 19.51
+### calibrate start 21:53:55 load=19.71 19.23 19.51
+calibrate: last_held_rate=2022.00/s (intended=2150.00/s)
+failing_step: step=43 rate=2200.00/s reason=write_failed_and_achieved_below_90pct (achieved=1528.40/s, succeeded=7642, failed=2329)
+### calibrate exit=1 end 21:58:15
+### calibrate failed (exit=1)
+### grid 1 exit=1 end 2026-12-02T21:58:15Z load=38.06 24.09 20.97
+### grid 2 start 2026-12-02T21:58:15Z load=38.06 24.09 20.97
+### calibrate start 21:58:16 load=38.06 24.09 20.97
+calibrate: last_held_rate=1797.00/s (intended=1800.00/s)
+failing_step: step=36 rate=1850.00/s reason=write_failed_and_achieved_below_90pct (achieved=1159.40/s, succeeded=5797, failed=2856)
+### calibrate exit=1 end 22:02:01
+### calibrate failed (exit=1)
+### grid 2 exit=1 end 2026-12-02T22:02:01Z load=46.73 34.57 25.79
+### grid 3 start 2026-12-02T22:02:01Z load=46.73 34.57 25.79
+### calibrate start 22:02:02 load=47.07 34.84 25.92
+calibrate: last_held_rate=1048.60/s (intended=1050.00/s)
+failing_step: step=21 rate=1100.00/s reason=write_failed_and_achieved_below_90pct (achieved=655.20/s, succeeded=3276, failed=2218)
+### calibrate exit=1 end 22:04:32
+### calibrate failed (exit=1)
+### grid 3 exit=1 end 2026-12-02T22:04:32Z load=48.72 41.74 29.87
+```
+
+Raw fence lines, run C:
+
+```
+out-1/calibrate: null-worker 1: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1265 inbound_wait_ms=0 inbound_backlog=0 sent_frames=81350
+out-1/calibrate: null-worker 2: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1259 inbound_wait_ms=0 inbound_backlog=0 sent_frames=81941
+out-1/calibrate: null-worker 3: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1256 inbound_wait_ms=0 inbound_backlog=0 sent_frames=81854
+out-1/calibrate: null-worker 4: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1288 inbound_wait_ms=0 inbound_backlog=0 sent_frames=81667
+out-1/calibrate: null-worker 5: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1213 inbound_wait_ms=0 inbound_backlog=0 sent_frames=84081
+out-1/calibrate: null-worker 6: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1235 inbound_wait_ms=0 inbound_backlog=0 sent_frames=82794
+out-1/calibrate: null-worker 7: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1276 inbound_wait_ms=0 inbound_backlog=0 sent_frames=82500
+out-1/calibrate: null-worker 8: t_ms=225001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1217 inbound_wait_ms=0 inbound_backlog=0 sent_frames=82939
+out-2/calibrate: null-worker 2: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1273 inbound_wait_ms=0 inbound_backlog=0 sent_frames=61469
+out-2/calibrate: null-worker 3: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1228 inbound_wait_ms=0 inbound_backlog=0 sent_frames=64281
+out-2/calibrate: null-worker 1: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1241 inbound_wait_ms=0 inbound_backlog=0 sent_frames=63193
+out-2/calibrate: null-worker 6: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1239 inbound_wait_ms=0 inbound_backlog=0 sent_frames=62496
+out-2/calibrate: null-worker 7: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1269 inbound_wait_ms=0 inbound_backlog=0 sent_frames=63394
+out-2/calibrate: null-worker 5: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1296 inbound_wait_ms=0 inbound_backlog=0 sent_frames=61267
+out-2/calibrate: null-worker 4: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1234 inbound_wait_ms=0 inbound_backlog=0 sent_frames=62247
+out-2/calibrate: null-worker 8: t_ms=187501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1230 inbound_wait_ms=0 inbound_backlog=0 sent_frames=62510
+out-3/calibrate: null-worker 2: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1210 inbound_wait_ms=0 inbound_backlog=0 sent_frames=36490
+out-3/calibrate: null-worker 1: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1235 inbound_wait_ms=0 inbound_backlog=0 sent_frames=37421
+out-3/calibrate: null-worker 3: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1235 inbound_wait_ms=0 inbound_backlog=0 sent_frames=36781
+out-3/calibrate: null-worker 4: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1241 inbound_wait_ms=0 inbound_backlog=0 sent_frames=36785
+out-3/calibrate: null-worker 5: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1302 inbound_wait_ms=0 inbound_backlog=0 sent_frames=34259
+out-3/calibrate: null-worker 8: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1295 inbound_wait_ms=0 inbound_backlog=0 sent_frames=34554
+out-3/calibrate: null-worker 6: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1250 inbound_wait_ms=0 inbound_backlog=0 sent_frames=36352
+out-3/calibrate: null-worker 7: t_ms=112500 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1236 inbound_wait_ms=0 inbound_backlog=0 sent_frames=36261
+```
+
+Scheduler standard error, run C:
+
+```
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 6596 frames ahead of it waited 37.81588768s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 6630 frames ahead of it waited 37.826698955s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 6772 frames ahead of it waited 38.855903601s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 6872 frames ahead of it waited 39.155499525s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 7079 frames ahead of it waited 40.047152751s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 7253 frames ahead of it waited 40.628868429s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 7480 frames ahead of it waited 41.849502097s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 7621 frames ahead of it waited 42.632810976s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1884 frames ahead of it waited 6.99944975s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 2017 frames ahead of it waited 7.570741884s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 2147 frames ahead of it waited 7.565910717s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 2124 frames ahead of it waited 7.607134611s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 2020 frames ahead of it waited 6.940482308s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 2035 frames ahead of it waited 6.797184735s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 2289 frames ahead of it waited 7.256722092s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 2115 frames ahead of it waited 6.955283353s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 2225 frames ahead of it waited 6.217497705s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 2247 frames ahead of it waited 5.857580865s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 2328 frames ahead of it waited 5.751030035s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 2223 frames ahead of it waited 6.04249024s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 2361 frames ahead of it waited 6.124543527s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 2291 frames ahead of it waited 5.893752027s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 2276 frames ahead of it waited 5.953983597s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 4235 frames ahead of it waited 29.931474702s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 4251 frames ahead of it waited 30.426600437s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 4582 frames ahead of it waited 32.128753054s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 5127 frames ahead of it waited 34.173447686s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 5065 frames ahead of it waited 34.219202287s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 5534 frames ahead of it waited 37.048145528s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 5476 frames ahead of it waited 37.282186252s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 1266 frames ahead of it waited 6.554995489s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1419 frames ahead of it waited 7.031603547s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 6107 frames ahead of it waited 40.241886044s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1532 frames ahead of it waited 7.296642677s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1531 frames ahead of it waited 6.957400981s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1652 frames ahead of it waited 6.814464875s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 1717 frames ahead of it waited 5.989577624s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1577 frames ahead of it waited 5.858093647s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 1606 frames ahead of it waited 5.81968381s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1729 frames ahead of it waited 5.539636229s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 1756 frames ahead of it waited 5.943172116s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1836 frames ahead of it waited 6.827837352s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1660 frames ahead of it waited 6.575025842s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1832 frames ahead of it waited 7.437578736s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 1697 frames ahead of it waited 7.805553566s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1674 frames ahead of it waited 7.615114081s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1712 frames ahead of it waited 7.2725605s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 2046 frames ahead of it waited 9.271601055s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 1711 frames ahead of it waited 7.941329099s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1840 frames ahead of it waited 7.107345324s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1910 frames ahead of it waited 6.431706052s in all for room in its full session backlog of 4096 frames
+out-2/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 2182 frames ahead of it waited 8.525161027s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-log: shard 0 slow wal batch: 116 ms (records=36 ops=32 waiting=40)
+out-3/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 3700 frames ahead of it waited 26.842973957s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 4040 frames ahead of it waited 28.769817202s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-log: shard 0 slow wal batch: 152 ms (records=1 ops=3 waiting=5)
+out-3/calibrate: rvisor-infra-scheduler: slow log write append_exit: 264 ms
+out-3/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 4765 frames ahead of it waited 32.992339443s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1040 frames ahead of it waited 6.509052971s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 5215 frames ahead of it waited 38.153694154s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1083 frames ahead of it waited 9.731737642s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 5451 frames ahead of it waited 41.781445477s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 5199 frames ahead of it waited 40.952856426s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 5461 frames ahead of it waited 41.988132799s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 5426 frames ahead of it waited 42.072207709s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 989 frames ahead of it waited 11.047423261s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 868 frames ahead of it waited 8.072938664s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1006 frames ahead of it waited 9.833919982s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 826 frames ahead of it waited 6.299851663s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 816 frames ahead of it waited 6.875517037s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1137 frames ahead of it waited 7.869287578s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 1147 frames ahead of it waited 8.345487311s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1299 frames ahead of it waited 7.525633942s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 796 frames ahead of it waited 4.288124096s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1056 frames ahead of it waited 4.223940091s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 986 frames ahead of it waited 3.327332322s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 961 frames ahead of it waited 3.524205774s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 1424 frames ahead of it waited 6.294482257s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 702 frames ahead of it waited 2.229865275s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1338 frames ahead of it waited 2.969513891s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1176 frames ahead of it waited 3.431526652s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1491 frames ahead of it waited 4.549082918s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 939 frames ahead of it waited 2.643588194s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 858 frames ahead of it waited 2.678192167s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 843 frames ahead of it waited 2.463480261s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1199 frames ahead of it waited 3.961845271s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 1245 frames ahead of it waited 4.03535149s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1394 frames ahead of it waited 3.111550515s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1284 frames ahead of it waited 3.418359276s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1444 frames ahead of it waited 3.44713982s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 1280 frames ahead of it waited 3.141479018s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 3: a lease renewal was read after 1341 frames ahead of it waited 3.658235257s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1404 frames ahead of it waited 3.474187943s in all for room in its full session backlog of 4096 frames
+out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1608 frames ahead of it waited 4.405524215s in all for room in its full session backlog of 4096 frames
+```
+
 ## Build-context upload: one tar stream against per-file digests, client and receiver on two machines (`context_upload/run.py`)
 
 What it costs to get a build context from a client to the content store, for the two transports #1581 asks about:
