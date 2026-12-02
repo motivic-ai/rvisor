@@ -189,7 +189,7 @@ fn accept_and_join_with_version(listener: &TcpListener, negotiated_version: u16)
     });
     write_worker_frame_with_version(
         &mut stream,
-        negotiated_version,
+        PROTOCOL_VERSION,
         &join_resp,
         hdr.correlation_id,
     )
@@ -502,11 +502,11 @@ fn worker_run_fails_closed_when_scheduler_negotiates_pre_tenant_protocol() {
     let err = worker_handle
         .join()
         .expect("worker thread")
-        .expect_err("data-configured worker must refuse protocol < SPAWN_TENANT_PROTOCOL_VERSION");
+        .expect_err("worker must refuse negotiated protocol < PROTOCOL_VERSION");
     assert_eq!(err.kind(), ErrorKind::InvalidData);
     assert!(
-        err.to_string().contains("--data-namespace"),
-        "expected error mentioning --data-namespace, got: {err}"
+        err.to_string().contains("unsupported protocol version"),
+        "expected unsupported protocol version error, got: {err}"
     );
     assert!(
         !args_log.exists(),

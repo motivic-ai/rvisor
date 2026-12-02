@@ -158,7 +158,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
             };
             peer.write_all(&ready).unwrap();
             peer.write_all(
-                &ack.encode_frame_with_version(version, hello.correlation_id)
+                &ack.encode_frame_with_version(PROTOCOL_VERSION, hello.correlation_id)
                     .unwrap(),
             )
             .unwrap();
@@ -279,7 +279,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
             .unwrap();
         }
     });
-    let mut negotiated = 2u16;
+    let mut negotiated = PROTOCOL_VERSION;
     while let Some((hdr, msg)) = read_warden_frame(&mut conn) {
         match msg {
             WardenControlMessage::Hello {

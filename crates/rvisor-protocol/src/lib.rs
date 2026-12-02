@@ -4,8 +4,8 @@
 //!
 //! Every hot-path record uses an explicit little-endian fixed-size binary layout
 //! with zero implicit padding and a schema version field. Every wire protocol
-//! negotiates a version and supports versions `N` and `N - 1` as the protocol
-//! evolves.
+//! carries a frame version header and refuses versions outside
+//! `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 
 pub mod console;
 pub mod constraints;
@@ -77,70 +77,41 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 
 /// Current wire protocol version.
 ///
-/// Version 2 adds M5 control-plane messages (`TelemetryBatch`, `LeaseRenew*`,
-/// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
-/// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
-///
-/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item), `SpawnItem::tenant_id`,
-/// the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and
-/// [`WardenControlMessage::ConsoleResize`] (tag 114, sent over a worker-to-warden control session
-/// only once both ends negotiated version >= 3 via `Hello`/`HelloAck`), and changes no other
-/// layout. `tenant_id` and the console messages joined version 3 before any release; a build
-/// from between #327 and them does not interoperate at version 3 with a build that has them.
-///
-/// [`SpawnSource::ImageBuild`] (source tag 3), [`ExitReport::result`], [`JoinRequest::tunnel_addr`],
-/// and `SpawnItem`'s `environment_id` and `mesh_ids` (encoded after `tenant_id` from
-/// [`SPAWN_TENANT_PROTOCOL_VERSION`]) are part of the current layout with no version of their
-/// own; scheduler and workers deploy together.
-///
-/// Guest exec messages (`WorkerMessage::Exec*` and `WardenControlMessage::Exec*`) travel under
-/// `PROTOCOL_VERSION`: API, workers and wardens deploy together; there is no gate for a warden
-/// that predates exec.
-///
-/// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
-/// version or above. On a session (worker to control plane, worker to warden) its sender uses it
-/// only once both ends negotiated that version. A one-request connection that negotiates nothing
-/// may carry it only if an older receiver, failing to decode it, closes that connection and nothing
-/// else, and the sender reads that as "not supported": the console requests to a worker's
-/// `--listen` port are the one such case (rollout rule at [`ConsoleAttachRequest`]).
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Only version 5 is accepted on the wire (`MIN_SUPPORTED_PROTOCOL_VERSION == PROTOCOL_VERSION`);
+/// every frame — including `JoinRequest` (which always carries `tunnel_addr` and `gpu_classes`),
+/// `SpawnBatch` (which always carries `tenant_id`, `environment_id`, `mesh_ids`, and all
+/// `SpawnSource` variants), console messages, exec messages, and warden control frames — is
+/// encoded at version 5, and any frame header with a different version is refused with
+/// [`WireError::UnsupportedVersion`] before its payload is inspected.
+pub const PROTOCOL_VERSION: u16 = 5;
 
-/// Version of a frame built without naming one (`encode_frame`): one below
-/// [`PROTOCOL_VERSION`], the newest that a peer at `N - 1` also reads.
+/// Version of a frame built without naming one (`encode_frame`).
 ///
-/// A frame carries [`PROTOCOL_VERSION`] on a session only once its two ends negotiated it
-/// (`JoinResponse`, `HelloAck`). Everything else sent before or without a negotiation (a
-/// `JoinRequest` or `Hello`, a direct `TerminateRequest` to a worker's listen port, a warden's
-/// replies) stays at or below this, so raising [`PROTOCOL_VERSION`] changes none of those bytes;
-/// the exception is a request that exists only at a newer version, under the rule above.
-pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION - 1;
+/// Equal to [`PROTOCOL_VERSION`]; kept as an alias while callers outside `rvisor-protocol` still
+/// reference it.
+pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION;
 
-/// First version whose `SpawnBatch` may carry [`SpawnSource::Bare`].
-pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
+/// Wire version for `SpawnSource::Bare`. Equal to [`PROTOCOL_VERSION`]; frames below
+/// [`PROTOCOL_VERSION`] are refused at header decode.
+pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 
-/// First version whose `SpawnItem` carries `tenant_id` (a `u64` after `deadline_unix_ms`).
-pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
+/// Wire version for `SpawnItem::{tenant_id, environment_id, mesh_ids}`. Equal to
+/// [`PROTOCOL_VERSION`]; frames below [`PROTOCOL_VERSION`] are refused at header decode.
+pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 
-/// First version that carries the console messages ([`ConsoleAttachRequest`],
-/// [`WardenControlMessage::ConsoleResize`], and the rest).
-pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
+/// Wire version for console messages ([`ConsoleAttachRequest`],
+/// [`WardenControlMessage::ConsoleResize`], and replies). Equal to [`PROTOCOL_VERSION`]; frames
+/// below [`PROTOCOL_VERSION`] are refused at header decode.
+pub const CONSOLE_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 
-/// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+/// Oldest wire protocol version accepted by this build (equal to [`PROTOCOL_VERSION`]).
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 
-/// Frame version of a `JoinRequest` that ends with `HostProbe::gpu_classes`.
-///
-/// It is above [`PROTOCOL_VERSION`] on purpose. No frame is built at it unless the sender
-/// names it, no session negotiates it, and `JoinRequest` is the only message that has it. It
-/// is not 3: that is the session version of [`SpawnSource::Bare`], where a join keeps the v2
-/// layout.
-///
-/// Only [`FrameHeader::decode_worker`] passes such a header; `FrameHeader::decode`, the
-/// warden channel and every reader built before this constant refuse it. A sender must expect
-/// an old peer to drop the connection at the header with the payload unread, which the sender
-/// usually sees as a connection reset rather than a clean close, and must fall back to the
-/// default framing on either.
-pub const JOIN_GPU_CLASSES_VERSION: u16 = 4;
+/// Wire version for `JoinRequest` carrying `HostProbe::gpu_classes`. Equal to
+/// [`PROTOCOL_VERSION`]; every `JoinRequest` now carries `gpu_classes` at version 5, and frames
+/// below [`PROTOCOL_VERSION`] (including old version-4 joins without `tunnel_addr`) are refused
+/// at header decode.
+pub const JOIN_GPU_CLASSES_VERSION: u16 = PROTOCOL_VERSION;
 
 /// Current fixed-layout persisted log record version.
 pub const RECORD_VERSION: u16 = 2;

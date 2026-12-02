@@ -753,43 +753,6 @@ fn replay_echo_eof_and_exit_after_the_last_byte() {
 }
 
 #[test]
-fn a_worker_on_a_version_2_session_closes_console_requests_without_a_reply() {
-    let tmp = TempDir::new("rvisor-console-v2");
-    let warden = launcher(&tmp.0, "noread", 0);
-    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let w = start_worker_at(&tmp, &cp, &warden, &[], 2);
-    for msg in [
-        WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
-            leader_term: LEADER,
-            lease_term: LEASE,
-            job_id: JobId::new(1, 1),
-            epoch: EPOCH,
-            offset: 0,
-            auth: [0; 32],
-        }),
-        WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
-            leader_term: LEADER,
-            lease_term: LEASE,
-            job_id: JobId::new(1, 1),
-            epoch: EPOCH,
-            offset: 0,
-            max_len: 1,
-            auth: [0; 32],
-        }),
-    ] {
-        let mut s = TcpStream::connect(w.listen).unwrap();
-        s.set_read_timeout(Some(WAIT)).unwrap();
-        send_msg(&mut s, &msg, 1);
-        let mut b = [0u8; 1];
-        assert_eq!(
-            s.read(&mut b).unwrap(),
-            0,
-            "expected end of stream, no reply"
-        );
-    }
-}
-
-#[test]
 fn attach_never_advances_the_leader_term() {
     let (_tmp, _cp, mut w) = setup("rvisor-console-term", "noread", 0, &[]);
     let job = JobId::new(1, 1);
@@ -1571,31 +1534,6 @@ fn console_resize_forwards_to_v3_warden_through_api() {
     c.send(CONSOLE_STDIN_EOF, &[]);
     assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
     w.wait_exit(job);
-}
-
-#[test]
-fn console_resize_not_sent_to_v2_warden() {
-    let (tmp, _cp, mut w) = setup("rvisor-console-resize-v2", "resize_v2", 0, &[]);
-    let job = JobId::new(1, 1);
-    w.spawn(job);
-
-    let mut c = w.attach(job, 0);
-    let mut seen = Seen::default();
-    c.until_output(&mut seen, b"hello$ ");
-
-    c.send(CONSOLE_RESIZE, &[40, 0, 120, 0]);
-    c.send(CONSOLE_STDIN, b"ok\n");
-    c.until_output(&mut seen, b"ok\n");
-
-    // Wait across several supervisor poll intervals to ensure no v3 frame is emitted.
-    thread::sleep(Duration::from_millis(120));
-    assert_eq!(find_resize_log(&tmp), None);
-
-    c.send(CONSOLE_STDIN_EOF, &[]);
-    assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
-    let rec = w.wait_exit(job);
-    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 7));
-    assert_eq!(find_resize_log(&tmp), None);
 }
 
 #[cfg(target_os = "linux")]

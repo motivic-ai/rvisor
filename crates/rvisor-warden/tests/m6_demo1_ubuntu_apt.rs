@@ -519,7 +519,7 @@ impl ControlPlane {
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
         cp.send(
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 3,
+                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                 worker_id: 51,
                 lease_term: cp.lease_term,
                 lease_duration_ms: 120_000,
@@ -533,7 +533,9 @@ impl ControlPlane {
     }
 
     fn send(&mut self, msg: &WorkerMessage, corr: u64) {
-        let frame = msg.encode_frame_with_version(3, corr).unwrap();
+        let frame = msg
+            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+            .unwrap();
         self.conn.write_all(&frame).expect("write to worker");
     }
 
@@ -579,9 +581,11 @@ impl ControlPlane {
                         fence_margin_ms: 5_000,
                         accepted: true,
                     });
-                    let _ = self
-                        .conn
-                        .write_all(&resp.encode_frame_with_version(3, corr).unwrap());
+                    let _ = self.conn.write_all(
+                        &resp
+                            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+                            .unwrap(),
+                    );
                 }
                 Ok((_, WorkerMessage::ExitReport(rep))) => {
                     let ack = WorkerMessage::ExitAck {
@@ -589,9 +593,10 @@ impl ControlPlane {
                         attempt: rep.record.attempt,
                         epoch: rep.record.epoch,
                     };
-                    let _ = self
-                        .conn
-                        .write_all(&ack.encode_frame_with_version(3, 0).unwrap());
+                    let _ = self.conn.write_all(
+                        &ack.encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 0)
+                            .unwrap(),
+                    );
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return,

@@ -84,8 +84,8 @@ fn bootstrap_authority(trust_domain: &str, now: i64) -> TwoLoopAuthority {
 
 fn sample_join_request(identity: &str, listen_addr: &str) -> JoinRequest {
     JoinRequest {
-        min_protocol_version: 1,
-        max_protocol_version: 1,
+        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: identity.to_owned(),
         listen_addr: listen_addr.to_owned(),
         tunnel_addr: String::new(),

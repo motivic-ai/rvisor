@@ -8,15 +8,12 @@ use crate::ids::{
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::{ExitRecord, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
 use crate::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, JOIN_GPU_CLASSES_VERSION,
-    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SPAWN_BARE_PROTOCOL_VERSION,
-    SPAWN_TENANT_PROTOCOL_VERSION, WireError, is_supported_version,
+    DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, WireError, is_supported_version,
 };
 
-/// A session version, or a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
-fn is_supported_frame(version: u16, msg_type: u16) -> bool {
+/// Returns `true` if `version` is a supported worker frame version.
+fn is_supported_frame(version: u16, _msg_type: u16) -> bool {
     is_supported_version(version)
-        || (version == JOIN_GPU_CLASSES_VERSION && msg_type == WorkerMessage::MSG_JOIN_REQ)
 }
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
@@ -41,13 +38,12 @@ impl FrameHeader {
         out
     }
 
-    /// Header of a frame at a session version. The warden channel reads only these.
+    /// Header of a frame at a supported protocol version. The warden channel reads only these.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         Self::decode_with(bytes, |version, _| is_supported_version(version))
     }
 
-    /// Header on the worker channel: a session version, or a `JoinRequest` at
-    /// [`JOIN_GPU_CLASSES_VERSION`].
+    /// Header on the worker channel at a supported protocol version.
     pub fn decode_worker(bytes: &[u8]) -> Result<Self, WireError> {
         Self::decode_with(bytes, is_supported_frame)
     }
@@ -146,9 +142,7 @@ pub struct HostProbe {
     pub user_va_bits: u8,
     pub warden_build_digest: Digest,
     /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
-    /// most [`MAX_GPU_SLOT_CLASSES`]. Carried, and checked, only by a `JoinRequest` framed at
-    /// [`JOIN_GPU_CLASSES_VERSION`]; a frame below it, which is what `encode_frame` builds,
-    /// drops it unread and its reader sees `gpu_count` alone.
+    /// most [`MAX_GPU_SLOT_CLASSES`]. Always encoded and checked on `JoinRequest`.
     pub gpu_classes: Vec<GpuSlotClass>,
 }
 
@@ -198,7 +192,6 @@ pub enum SpawnSource {
     ColdBoot { spec: BlobId },
     /// Run a [`crate::JobRuntime::Bare`] job: the spec index blob is a cold-boot spec whose image
     /// is a data blob holding the executable, started directly by the worker with no warden.
-    /// On the wire from [`SPAWN_BARE_PROTOCOL_VERSION`]; an older frame cannot carry it.
     Bare { spec: BlobId },
     /// Run a [`crate::JobKind::ImageBuild`] job: the spec index blob is an `ImageBuildSpec`
     /// (`RVBS`), executed by the worker's build runner with no sandbox.
@@ -224,17 +217,13 @@ pub struct SpawnItem {
     pub limits: JobLimits,
     pub deadline_unix_ms: u64,
     /// Tenant that owns the job (`JobCreateRequest::tenant_id`), so the worker can
-    /// place the sandbox on its tenant's network without trusting the spec. On the
-    /// wire from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`, which
-    /// therefore means "not named" there (it is also the operator tenant of bare jobs).
+    /// place the sandbox on its tenant's network without trusting the spec (`0` is
+    /// also the operator tenant of bare jobs).
     pub tenant_id: TenantId,
     /// Environment inside the project (`JobCreateRequest::environment_id`); `0` is the
-    /// project's default environment. Encoded after `tenant_id` from
-    /// [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`.
+    /// project's default environment.
     pub environment_id: u32,
-    /// Mesh memberships (`JobCreateRequest::mesh_ids`) in canonical form. Encoded after
-    /// `environment_id` from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as
-    /// all zeros.
+    /// Mesh memberships (`JobCreateRequest::mesh_ids`) in canonical form.
     pub mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
 }
 
@@ -609,22 +598,9 @@ pub enum ConsoleStatus {
 /// [`ConsoleAttachResponse`] with [`ConsoleStatus::Ok`] the connection carries
 /// [`crate::console`] frames in both directions and no further worker messages.
 ///
-/// On the wire from [`CONSOLE_PROTOCOL_VERSION`], like the other three console messages:
-/// they are encoded and decoded only in a frame of that version or above.
-///
 /// Authentication: `auth` is the [`crate::peer_auth`] MAC under the key the API and the worker
 /// share (`--peer-key-file`). A worker with a key answers a bad MAC as it answers an unknown job;
 /// one without a key serves console requests only to loopback peers.
-///
-/// Rollout: the API sends these on a fresh connection to the worker's `--listen` port, in a
-/// version-3 frame. A worker built at version 3 without the console fails to decode tag 19 and
-/// closes that connection after reading the whole request, without a reply; so does a worker
-/// with the console whose control-plane session negotiated less than version 3. Either way its
-/// control-plane session (a different connection) is untouched. The API takes an end of stream
-/// before any reply byte, twice in a row, as "not supported" (`501`). A worker that is busy
-/// resets the connection instead (`503`, retryable), and a worker built before version 3 rejects
-/// the frame header before reading the payload, which also resets it. Nothing needs to upgrade
-/// first: an older worker means no console, never a hang.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ConsoleAttachRequest {
     pub leader_term: LeaderTerm,
@@ -750,9 +726,7 @@ impl WorkerMessage {
         version: u16,
         correlation_id: u64,
     ) -> Result<Vec<u8>, WireError> {
-        let join_with_classes =
-            version == JOIN_GPU_CLASSES_VERSION && matches!(self, Self::JoinRequest(_));
-        if !is_supported_version(version) && !join_with_classes {
+        if !is_supported_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut payload = Vec::new();
@@ -776,18 +750,16 @@ impl WorkerMessage {
                 put_u32(&mut payload, m.probe.page_size_bytes);
                 payload.push(m.probe.user_va_bits);
                 payload.extend_from_slice(&m.probe.warden_build_digest);
-                if version >= JOIN_GPU_CLASSES_VERSION {
-                    validate_gpu_classes(&m.probe.gpu_classes)?;
-                    put_u16(&mut payload, m.probe.gpu_classes.len() as u16);
-                    for slot in &m.probe.gpu_classes {
-                        put_u16(&mut payload, slot.count);
-                        put_u16(&mut payload, slot.class.pci_vendor_id);
-                        put_u16(&mut payload, slot.class.pci_device_id);
-                        put_u32(&mut payload, slot.class.memory_mib);
-                        put_str(&mut payload, &slot.model)?;
-                        put_str(&mut payload, &slot.class.driver_version)?;
-                        put_str(&mut payload, &slot.class.mig_profile)?;
-                    }
+                validate_gpu_classes(&m.probe.gpu_classes)?;
+                put_u16(&mut payload, m.probe.gpu_classes.len() as u16);
+                for slot in &m.probe.gpu_classes {
+                    put_u16(&mut payload, slot.count);
+                    put_u16(&mut payload, slot.class.pci_vendor_id);
+                    put_u16(&mut payload, slot.class.pci_device_id);
+                    put_u32(&mut payload, slot.class.memory_mib);
+                    put_str(&mut payload, &slot.model)?;
+                    put_str(&mut payload, &slot.class.driver_version)?;
+                    put_str(&mut payload, &slot.class.mig_profile)?;
                 }
                 Self::MSG_JOIN_REQ
             }
@@ -823,9 +795,6 @@ impl WorkerMessage {
                             payload.extend_from_slice(&spec.to_bytes());
                         }
                         SpawnSource::Bare { spec } => {
-                            if version < SPAWN_BARE_PROTOCOL_VERSION {
-                                return Err(WireError::UnsupportedVersion(version));
-                            }
                             payload.push(2);
                             payload.extend_from_slice(&spec.to_bytes());
                         }
@@ -838,13 +807,11 @@ impl WorkerMessage {
                     put_u32(&mut payload, item.limits.cpu_millis);
                     put_u32(&mut payload, item.limits.memory_mib);
                     put_u64(&mut payload, item.deadline_unix_ms);
-                    if version >= SPAWN_TENANT_PROTOCOL_VERSION {
-                        validate_mesh_ids(&item.mesh_ids)?;
-                        put_u64(&mut payload, item.tenant_id);
-                        put_u32(&mut payload, item.environment_id);
-                        for mesh_id in item.mesh_ids {
-                            put_u64(&mut payload, mesh_id);
-                        }
+                    validate_mesh_ids(&item.mesh_ids)?;
+                    put_u64(&mut payload, item.tenant_id);
+                    put_u32(&mut payload, item.environment_id);
+                    for mesh_id in item.mesh_ids {
+                        put_u64(&mut payload, mesh_id);
                     }
                 }
                 Self::MSG_SPAWN_BATCH
@@ -939,9 +906,6 @@ impl WorkerMessage {
                 Self::MSG_EXIT_ACK
             }
             Self::TelemetryBatch(m) => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 put_u64(&mut payload, m.worker_id);
                 put_u64(&mut payload, m.lease_term.0);
                 put_u16(&mut payload, m.region_id);
@@ -967,9 +931,6 @@ impl WorkerMessage {
                 Self::MSG_TELEMETRY_BATCH
             }
             Self::LeaseRenewRequest(m) => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 put_u64(&mut payload, m.worker_id);
                 put_u64(&mut payload, m.current_lease_term.0);
                 payload.push(u8::from(m.draining));
@@ -977,9 +938,6 @@ impl WorkerMessage {
                 Self::MSG_LEASE_RENEW_REQ
             }
             Self::LeaseRenewResponse(m) => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 put_u64(&mut payload, m.worker_id);
                 put_u64(&mut payload, m.lease_term.0);
                 put_u64(&mut payload, m.lease_duration_ms);
@@ -988,9 +946,6 @@ impl WorkerMessage {
                 Self::MSG_LEASE_RENEW_RESP
             }
             Self::SnapshotRequest(m) => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 let parts = m.parts.validate_for_field("snapshot_request.parts")?;
                 put_u64(&mut payload, m.leader_term.0);
                 put_u64(&mut payload, m.lease_term.0);
@@ -1001,9 +956,6 @@ impl WorkerMessage {
                 Self::MSG_SNAPSHOT_REQ
             }
             Self::SnapshotResponse(m) => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 let captured_parts = validate_response_captured_parts(m.status, m.captured_parts)?;
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.epoch.0);
@@ -1014,18 +966,7 @@ impl WorkerMessage {
                 put_str(&mut payload, &m.message)?;
                 Self::MSG_SNAPSHOT_RESP
             }
-            Self::ConsoleAttachRequest(_)
-            | Self::ConsoleAttachResponse(_)
-            | Self::ConsoleReadRequest(_)
-            | Self::ConsoleReadResponse(_)
-                if version < CONSOLE_PROTOCOL_VERSION =>
-            {
-                return Err(WireError::UnsupportedVersion(version));
-            }
             Self::ExecRequest(m) => {
-                if version < PROTOCOL_VERSION {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 put_u64(&mut payload, m.leader_term.0);
                 put_u64(&mut payload, m.lease_term.0);
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
@@ -1037,9 +978,6 @@ impl WorkerMessage {
                 Self::MSG_EXEC_REQ
             }
             Self::ExecResponse(m) => {
-                if version < PROTOCOL_VERSION {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 m.result.encode(&mut payload)?;
                 Self::MSG_EXEC_RESP
@@ -1085,9 +1023,6 @@ impl WorkerMessage {
                 Self::MSG_AUTH_TERMINATE_REQ
             }
             Self::AuthenticatedSnapshotRequest(m) => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 let parts = m.req.parts.validate_for_field("snapshot_request.parts")?;
                 put_u64(&mut payload, m.req.leader_term.0);
                 put_u64(&mut payload, m.req.lease_term.0);
@@ -1170,32 +1105,30 @@ impl WorkerMessage {
                 let page_size_bytes = cur.get_u32()?;
                 let user_va_bits = cur.get_u8()?;
                 let warden_build_digest = cur.get_array::<32>()?;
-                let mut gpu_classes = Vec::new();
-                if version >= JOIN_GPU_CLASSES_VERSION {
-                    let count = cur.get_u16()? as usize;
-                    if count > MAX_GPU_SLOT_CLASSES {
-                        return Err(WireError::InvalidField(GPU_CLASSES_FIELD));
-                    }
-                    for _ in 0..count {
-                        let count = cur.get_u16()?;
-                        let pci_vendor_id = cur.get_u16()?;
-                        let pci_device_id = cur.get_u16()?;
-                        let memory_mib = cur.get_u32()?;
-                        let model = cur.get_gpu_class_str()?;
-                        gpu_classes.push(GpuSlotClass {
-                            class: GpuClass {
-                                pci_vendor_id,
-                                pci_device_id,
-                                memory_mib,
-                                driver_version: cur.get_gpu_class_str()?,
-                                mig_profile: cur.get_gpu_class_str()?,
-                            },
-                            model,
-                            count,
-                        });
-                    }
-                    validate_gpu_classes(&gpu_classes)?;
+                let count = cur.get_u16()? as usize;
+                if count > MAX_GPU_SLOT_CLASSES {
+                    return Err(WireError::InvalidField(GPU_CLASSES_FIELD));
                 }
+                let mut gpu_classes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let count = cur.get_u16()?;
+                    let pci_vendor_id = cur.get_u16()?;
+                    let pci_device_id = cur.get_u16()?;
+                    let memory_mib = cur.get_u32()?;
+                    let model = cur.get_gpu_class_str()?;
+                    gpu_classes.push(GpuSlotClass {
+                        class: GpuClass {
+                            pci_vendor_id,
+                            pci_device_id,
+                            memory_mib,
+                            driver_version: cur.get_gpu_class_str()?,
+                            mig_profile: cur.get_gpu_class_str()?,
+                        },
+                        model,
+                        count,
+                    });
+                }
+                validate_gpu_classes(&gpu_classes)?;
                 Self::JoinRequest(JoinRequest {
                     min_protocol_version,
                     max_protocol_version,
@@ -1249,7 +1182,7 @@ impl WorkerMessage {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::ColdBoot { spec }
                         }
-                        2 if version >= SPAWN_BARE_PROTOCOL_VERSION => {
+                        2 => {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::Bare { spec }
                         }
@@ -1279,19 +1212,13 @@ impl WorkerMessage {
                         memory_mib: cur.get_u32()?,
                     };
                     let deadline_unix_ms = cur.get_u64()?;
-                    let (tenant_id, environment_id, mesh_ids) =
-                        if version >= SPAWN_TENANT_PROTOCOL_VERSION {
-                            let tenant_id = cur.get_u64()?;
-                            let environment_id = cur.get_u32()?;
-                            let mut mesh_ids = [0u64; MAX_MESH_MEMBERSHIPS];
-                            for slot in &mut mesh_ids {
-                                *slot = cur.get_u64()?;
-                            }
-                            validate_mesh_ids(&mesh_ids)?;
-                            (tenant_id, environment_id, mesh_ids)
-                        } else {
-                            (0, 0, [0u64; MAX_MESH_MEMBERSHIPS])
-                        };
+                    let tenant_id = cur.get_u64()?;
+                    let environment_id = cur.get_u32()?;
+                    let mut mesh_ids = [0u64; MAX_MESH_MEMBERSHIPS];
+                    for slot in &mut mesh_ids {
+                        *slot = cur.get_u64()?;
+                    }
+                    validate_mesh_ids(&mesh_ids)?;
                     items.push(SpawnItem {
                         request_id,
                         job_id,
@@ -1462,9 +1389,6 @@ impl WorkerMessage {
                 epoch: PlacementEpoch(cur.get_u64()?),
             },
             Self::MSG_TELEMETRY_BATCH => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 let worker_id = cur.get_u64()?;
                 let lease_term = LeaseTerm(cur.get_u64()?);
                 let region_id = cur.get_u16()?;
@@ -1510,33 +1434,20 @@ impl WorkerMessage {
                     watermarks,
                 })
             }
-            Self::MSG_LEASE_RENEW_REQ => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
-                Self::LeaseRenewRequest(LeaseRenewRequest {
-                    worker_id: cur.get_u64()?,
-                    current_lease_term: LeaseTerm(cur.get_u64()?),
-                    draining: cur.get_bool("lease_renew_request.draining")?,
-                    drain_until_ms: cur.get_u64()?,
-                })
-            }
-            Self::MSG_LEASE_RENEW_RESP => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
-                Self::LeaseRenewResponse(LeaseRenewResponse {
-                    worker_id: cur.get_u64()?,
-                    lease_term: LeaseTerm(cur.get_u64()?),
-                    lease_duration_ms: cur.get_u64()?,
-                    fence_margin_ms: cur.get_u64()?,
-                    accepted: cur.get_bool("lease_renew_response.accepted")?,
-                })
-            }
+            Self::MSG_LEASE_RENEW_REQ => Self::LeaseRenewRequest(LeaseRenewRequest {
+                worker_id: cur.get_u64()?,
+                current_lease_term: LeaseTerm(cur.get_u64()?),
+                draining: cur.get_bool("lease_renew_request.draining")?,
+                drain_until_ms: cur.get_u64()?,
+            }),
+            Self::MSG_LEASE_RENEW_RESP => Self::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: cur.get_u64()?,
+                lease_term: LeaseTerm(cur.get_u64()?),
+                lease_duration_ms: cur.get_u64()?,
+                fence_margin_ms: cur.get_u64()?,
+                accepted: cur.get_bool("lease_renew_response.accepted")?,
+            }),
             Self::MSG_SNAPSHOT_REQ => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 let leader_term = LeaderTerm(cur.get_u64()?);
                 let lease_term = LeaseTerm(cur.get_u64()?);
                 let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
@@ -1565,9 +1476,6 @@ impl WorkerMessage {
                 })
             }
             Self::MSG_SNAPSHOT_RESP => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                 let epoch = PlacementEpoch(cur.get_u64()?);
                 let status = match cur.get_u8()? {
@@ -1598,59 +1506,47 @@ impl WorkerMessage {
                     message,
                 })
             }
-            Self::MSG_EXEC_REQ if version >= PROTOCOL_VERSION => {
-                Self::ExecRequest(crate::WorkerExecRequest {
-                    leader_term: LeaderTerm(cur.get_u64()?),
-                    lease_term: LeaseTerm(cur.get_u64()?),
-                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                    epoch: PlacementEpoch(cur.get_u64()?),
-                    request_id: cur.get_array::<16>()?,
-                    issued_unix_ms: cur.get_u64()?,
-                    exec: crate::WardenExec::decode(&mut cur)?,
-                    auth: cur.get_array::<PEER_AUTH_LEN>()?,
-                })
-            }
-            Self::MSG_EXEC_RESP if version >= PROTOCOL_VERSION => {
-                Self::ExecResponse(crate::WorkerExecResponse {
-                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                    result: crate::WardenExecResult::decode(&mut cur)?,
-                })
-            }
-            Self::MSG_CONSOLE_ATTACH_REQ if version >= CONSOLE_PROTOCOL_VERSION => {
-                Self::ConsoleAttachRequest(ConsoleAttachRequest {
-                    leader_term: LeaderTerm(cur.get_u64()?),
-                    lease_term: LeaseTerm(cur.get_u64()?),
-                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                    epoch: PlacementEpoch(cur.get_u64()?),
-                    offset: cur.get_u64()?,
-                    auth: cur.get_array::<PEER_AUTH_LEN>()?,
-                })
-            }
-            Self::MSG_CONSOLE_ATTACH_RESP if version >= CONSOLE_PROTOCOL_VERSION => {
-                Self::ConsoleAttachResponse(ConsoleAttachResponse {
-                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                    status: get_console_status(&mut cur)?,
-                })
-            }
-            Self::MSG_CONSOLE_READ_REQ if version >= CONSOLE_PROTOCOL_VERSION => {
-                Self::ConsoleReadRequest(ConsoleReadRequest {
-                    leader_term: LeaderTerm(cur.get_u64()?),
-                    lease_term: LeaseTerm(cur.get_u64()?),
-                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                    epoch: PlacementEpoch(cur.get_u64()?),
-                    offset: cur.get_u64()?,
-                    max_len: cur.get_u32()?,
-                    auth: cur.get_array::<PEER_AUTH_LEN>()?,
-                })
-            }
-            Self::MSG_CONSOLE_READ_RESP if version >= CONSOLE_PROTOCOL_VERSION => {
-                Self::ConsoleReadResponse(ConsoleReadResponse {
-                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                    status: get_console_status(&mut cur)?,
-                    offset: cur.get_u64()?,
-                    data: cur.get_slice(cur.remaining())?.to_vec(),
-                })
-            }
+            Self::MSG_EXEC_REQ => Self::ExecRequest(crate::WorkerExecRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
+                request_id: cur.get_array::<16>()?,
+                issued_unix_ms: cur.get_u64()?,
+                exec: crate::WardenExec::decode(&mut cur)?,
+                auth: cur.get_array::<PEER_AUTH_LEN>()?,
+            }),
+            Self::MSG_EXEC_RESP => Self::ExecResponse(crate::WorkerExecResponse {
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                result: crate::WardenExecResult::decode(&mut cur)?,
+            }),
+            Self::MSG_CONSOLE_ATTACH_REQ => Self::ConsoleAttachRequest(ConsoleAttachRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
+                offset: cur.get_u64()?,
+                auth: cur.get_array::<PEER_AUTH_LEN>()?,
+            }),
+            Self::MSG_CONSOLE_ATTACH_RESP => Self::ConsoleAttachResponse(ConsoleAttachResponse {
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                status: get_console_status(&mut cur)?,
+            }),
+            Self::MSG_CONSOLE_READ_REQ => Self::ConsoleReadRequest(ConsoleReadRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
+                offset: cur.get_u64()?,
+                max_len: cur.get_u32()?,
+                auth: cur.get_array::<PEER_AUTH_LEN>()?,
+            }),
+            Self::MSG_CONSOLE_READ_RESP => Self::ConsoleReadResponse(ConsoleReadResponse {
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                status: get_console_status(&mut cur)?,
+                offset: cur.get_u64()?,
+                data: cur.get_slice(cur.remaining())?.to_vec(),
+            }),
             Self::MSG_AUTH_TERMINATE_REQ => {
                 let req = TerminateRequest {
                     leader_term: LeaderTerm(cur.get_u64()?),
@@ -1663,9 +1559,6 @@ impl WorkerMessage {
                 Self::AuthenticatedTerminateRequest(AuthenticatedTerminateRequest { req, auth })
             }
             Self::MSG_AUTH_SNAPSHOT_REQ => {
-                if version < 2 {
-                    return Err(WireError::UnsupportedVersion(version));
-                }
                 let leader_term = LeaderTerm(cur.get_u64()?);
                 let lease_term = LeaseTerm(cur.get_u64()?);
                 let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);

@@ -601,7 +601,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         other => panic!("expected JoinRequest, got {other:?}"),
     }
 
-    // 2. Non-empty gpu_classes -> frame JoinRequest at JOIN_GPU_CLASSES_VERSION (v4)
+    // 2. Non-empty gpu_classes -> frame JoinRequest at PROTOCOL_VERSION (v5)
     let probe_with_gpu = HostProbe {
         arch: HostArch::X86_64,
         cpu_feature_fingerprint: [0u8; 32],
@@ -620,7 +620,8 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
     };
     let v_with_gpu = join_request_frame_version(&probe_with_gpu);
     assert_eq!(v_with_gpu, JOIN_GPU_CLASSES_VERSION);
-    assert_eq!(v_with_gpu, 4);
+    assert_eq!(v_with_gpu, PROTOCOL_VERSION);
+    assert_eq!(v_with_gpu, 5);
 
     let join_v4 = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,

@@ -4311,3 +4311,100 @@ fn repeat_exit_with_unusable_result_acks_for_image_build_and_untracked_sandbox()
         }
     }
 }
+
+#[test]
+fn join_negotiates_protocol_version_5_end_to_end_and_refuses_older_versions() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+
+    // 1. Hand-crafted old-layout JoinRequest frames at versions 1..=4 (no tunnel_addr)
+    //    must be closed cleanly at header decode without registering any worker.
+    let mut old_payload = Vec::new();
+    old_payload.extend_from_slice(&1u16.to_le_bytes());
+    old_payload.extend_from_slice(&3u16.to_le_bytes());
+    old_payload.extend_from_slice(&(4u16).to_le_bytes());
+    old_payload.extend_from_slice(b"oldw");
+    old_payload.extend_from_slice(&(11u16).to_le_bytes());
+    old_payload.extend_from_slice(b"127.0.0.1:0");
+    old_payload.push(HostArch::X86_64 as u8);
+    old_payload.extend_from_slice(&[0x33; 32]);
+    old_payload.extend_from_slice(&8192u32.to_le_bytes());
+    old_payload.extend_from_slice(&4000u32.to_le_bytes());
+    old_payload.push(1);
+    old_payload.push(0);
+    old_payload.extend_from_slice(&0u32.to_le_bytes());
+    old_payload.extend_from_slice(&0u16.to_le_bytes());
+    old_payload.extend_from_slice(&6u16.to_le_bytes());
+    old_payload.extend_from_slice(&18u16.to_le_bytes());
+    old_payload.extend_from_slice(&4096u32.to_le_bytes());
+    old_payload.push(47);
+    old_payload.extend_from_slice(&[0x44; 32]);
+
+    for old_ver in 1u16..=4 {
+        let mut payload = old_payload.clone();
+        if old_ver == 4 {
+            payload.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let hdr = FrameHeader {
+            version: old_ver,
+            msg_type: 1,
+            payload_len: payload.len() as u32,
+            correlation_id: 1,
+        }
+        .encode();
+        let mut stream = TcpStream::connect(sched.local_addr()).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = stream.write_all(&hdr);
+        let _ = stream.write_all(&payload);
+        let mut b = [0u8; 1];
+        assert_eq!(
+            stream.read(&mut b).unwrap_or(0),
+            0,
+            "v{old_ver} JoinRequest must be closed cleanly"
+        );
+    }
+    assert_eq!(sched.worker_count(), 0);
+
+    // 2. Current v5 JoinRequest negotiates protocol version 5 end to end.
+    let mut stream = TcpStream::connect(sched.local_addr()).expect("connect v5");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+        identity: "v5-worker".into(),
+        listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
+        probe: default_probe(HostArch::X86_64, false),
+    });
+    let frame = join
+        .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 42)
+        .expect("encode v5 join");
+    let req_hdr = FrameHeader::decode_worker(&frame).expect("decode v5 req hdr");
+    assert_eq!(req_hdr.version, 5);
+    stream.write_all(&frame).expect("send v5 join");
+
+    let mut resp_hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    stream
+        .read_exact(&mut resp_hdr_buf)
+        .expect("read JoinResponse header");
+    let resp_hdr = FrameHeader::decode_worker(&resp_hdr_buf).expect("decode resp hdr");
+    assert_eq!(resp_hdr.version, 5);
+    assert_eq!(resp_hdr.correlation_id, 42);
+    let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + resp_hdr.payload_len as usize);
+    full.extend_from_slice(&resp_hdr_buf);
+    full.resize(FrameHeader::WIRE_LEN + resp_hdr.payload_len as usize, 0);
+    stream
+        .read_exact(&mut full[FrameHeader::WIRE_LEN..])
+        .expect("read JoinResponse payload");
+    match WorkerMessage::decode_frame(&full).expect("decode JoinResponse") {
+        (_, WorkerMessage::JoinResponse(resp)) => {
+            assert_eq!(resp.negotiated_protocol_version, 5);
+        }
+        other => panic!("expected JoinResponse, got {other:?}"),
+    }
+    wait_for_worker_count(&sched, 1, Duration::from_secs(2));
+}

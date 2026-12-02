@@ -521,15 +521,12 @@ fn placement_and_exit_records_fixed_64_bytes() {
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
 }
 
-/// Raising `PROTOCOL_VERSION` must not change a frame built without naming a version: a peer one
-/// version behind reads those before, or without, any negotiation.
+/// Default frames use `PROTOCOL_VERSION` (5); older versions 1..=4 are refused.
 #[test]
-fn default_frames_stay_one_version_behind() {
-    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION - 1);
-    let previous_build_reads = |frame: &[u8]| {
-        let version = u16::from_le_bytes([frame[4], frame[5]]);
-        (MIN_SUPPORTED_PROTOCOL_VERSION..PROTOCOL_VERSION).contains(&version)
-    };
+fn default_frames_use_protocol_version_5_and_refuse_older() {
+    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION);
+    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 5);
 
     let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(1),
@@ -542,25 +539,20 @@ fn default_frames_stay_one_version_behind() {
     assert_eq!(
         frame,
         terminate
-            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
-            .unwrap()
-    );
-    assert!(previous_build_reads(&frame));
-    assert!(!previous_build_reads(
-        &terminate
             .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
-    ));
+    );
+    assert_eq!(FrameHeader::decode_worker(&frame).unwrap().version, 5);
 
     let ready = WardenControlMessage::Ready;
     let frame = ready.encode_frame(7).unwrap();
     assert_eq!(
         frame,
         ready
-            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
     );
-    assert!(previous_build_reads(&frame));
+    assert_eq!(FrameHeader::decode(&frame).unwrap().version, 5);
 }
 
 #[test]
@@ -588,16 +580,17 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         lease_term: LeaseTerm(1),
         items: vec![item],
     });
-    let frame = batch.encode_frame_with_version(3, 1).unwrap();
+    let frame = batch
+        .encode_frame_with_version(PROTOCOL_VERSION, 1)
+        .unwrap();
     // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
     let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
     assert_eq!(frame[tag_at], 2);
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
+    assert_eq!(batch.encode_frame(1).unwrap(), frame);
 
-    // The tag exists from version 3: no older frame is built with it or read with it.
-    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, 3);
-    assert_eq!(batch.encode_frame(1), Err(WireError::UnsupportedVersion(2)));
-    for version in [1, 2] {
+    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    for version in 1u16..PROTOCOL_VERSION {
         assert_eq!(
             batch.encode_frame_with_version(version, 1),
             Err(WireError::UnsupportedVersion(version))
@@ -606,10 +599,7 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         older[4..6].copy_from_slice(&version.to_le_bytes());
         assert_eq!(
             WorkerMessage::decode_frame(&older),
-            Err(WireError::InvalidDiscriminant {
-                field: "spawn_item.source",
-                value: 2
-            })
+            Err(WireError::UnsupportedVersion(version))
         );
     }
     let mut unknown = frame.clone();
@@ -804,30 +794,35 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
             }],
         })
     };
-    assert_eq!(SPAWN_TENANT_PROTOCOL_VERSION, 3);
-    let v3 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
-        .encode_frame_with_version(3, 1)
+    assert_eq!(SPAWN_TENANT_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    let v5 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
+        .encode_frame_with_version(PROTOCOL_VERSION, 1)
         .unwrap();
-    let v2 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
-        .encode_frame_with_version(2, 1)
-        .unwrap();
-    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes.
-    assert_eq!(v3.len(), v2.len() + 44);
-    let tail = &v3[v3.len() - 44..];
+    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes at the tail.
+    let tail = &v5[v5.len() - 44..];
     assert_eq!(&tail[0..8], &item.tenant_id.to_le_bytes());
     assert_eq!(&tail[8..12], &item.environment_id.to_le_bytes());
     for (i, m) in mesh_ids.iter().enumerate() {
         assert_eq!(&tail[12 + i * 8..20 + i * 8], &m.to_le_bytes());
     }
     assert_eq!(
-        WorkerMessage::decode_frame(&v3).unwrap().1,
+        WorkerMessage::decode_frame(&v5).unwrap().1,
         batch(item.tenant_id, item.environment_id, item.mesh_ids)
     );
-    // A version 2 frame has no tenant/environment/mesh tail: decodes as zeros.
-    assert_eq!(
-        WorkerMessage::decode_frame(&v2).unwrap().1,
-        batch(0, 0, [0; 4])
-    );
+    // Versions below 5 are refused on both encode and decode.
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            batch(item.tenant_id, item.environment_id, item.mesh_ids)
+                .encode_frame_with_version(old_ver, 1),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+        let mut old_frame = v5.clone();
+        old_frame[4..6].copy_from_slice(&old_ver.to_le_bytes());
+        assert_eq!(
+            WorkerMessage::decode_frame(&old_frame),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
 
     // Non-canonical mesh_ids in SpawnItem are refused on both encode and decode.
     let bad_forms = [
@@ -840,10 +835,10 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
     for bad_meshes in bad_forms {
         let bad_batch = batch(item.tenant_id, item.environment_id, bad_meshes);
         assert!(matches!(
-            bad_batch.encode_frame_with_version(3, 1),
+            bad_batch.encode_frame_with_version(PROTOCOL_VERSION, 1),
             Err(WireError::InvalidField(_))
         ));
-        let mut mutated = v3.clone();
+        let mut mutated = v5.clone();
         let mesh_start = mutated.len() - 32;
         for (i, m) in bad_meshes.iter().enumerate() {
             mutated[mesh_start + i * 8..mesh_start + (i + 1) * 8].copy_from_slice(&m.to_le_bytes());
@@ -1227,20 +1222,23 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 }
 
 #[test]
-fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
+fn protocol_v5_messages_round_trip_and_older_versions_are_refused() {
     use rvisor_protocol::{
         LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotRequest, SnapshotResponse,
         SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 3);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
-    assert_eq!(negotiate_protocol_version(1, 3), Some(3));
-    assert_eq!(negotiate_protocol_version(1, 1), Some(1));
-    assert_eq!(negotiate_protocol_version(1, 2), Some(2));
-    assert_eq!(negotiate_protocol_version(2, 2), Some(2));
+    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 5);
+    assert_eq!(negotiate_protocol_version(1, 5), Some(5));
+    assert_eq!(negotiate_protocol_version(5, 5), Some(5));
+    assert_eq!(negotiate_protocol_version(1, 4), None);
+    assert_eq!(negotiate_protocol_version(1, 1), None);
+    assert_eq!(negotiate_protocol_version(1, 2), None);
+    assert_eq!(negotiate_protocol_version(2, 3), None);
+    assert_eq!(negotiate_protocol_version(4, 4), None);
 
-    let v2_worker_msgs = [
+    let v5_worker_msgs = [
         WorkerMessage::TelemetryBatch(TelemetryBatch {
             worker_id: 42,
             lease_term: LeaseTerm(7),
@@ -1309,29 +1307,31 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         }),
     ];
 
-    for (i, msg) in v2_worker_msgs.iter().enumerate() {
-        // v2 round-trip succeeds.
+    for (i, msg) in v5_worker_msgs.iter().enumerate() {
         let frame = msg
-            .encode_frame_with_version(2, 500 + i as u64)
-            .expect("encode v2 worker message");
-        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode v2 worker message");
-        assert_eq!(hdr.version, 2);
+            .encode_frame_with_version(PROTOCOL_VERSION, 500 + i as u64)
+            .expect("encode v5 worker message");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode v5 worker message");
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(hdr.correlation_id, 500 + i as u64);
         assert_eq!(&decoded, msg);
 
-        // Encoding with v1 is rejected cleanly.
-        assert_eq!(
-            msg.encode_frame_with_version(1, 500 + i as u64),
-            Err(WireError::UnsupportedVersion(1))
-        );
-        // Decoding a v2 msg_type tagged with header version 1 is rejected cleanly.
-        assert_eq!(
-            WorkerMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
-            Err(WireError::UnsupportedVersion(1))
-        );
+        for old_ver in 1u16..PROTOCOL_VERSION {
+            assert_eq!(
+                msg.encode_frame_with_version(old_ver, 500 + i as u64),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+            assert_eq!(
+                WorkerMessage::decode_payload(
+                    old_ver,
+                    hdr.msg_type,
+                    &frame[FrameHeader::WIRE_LEN..]
+                ),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+        }
     }
 
-    // WardenControlMessage v2-only messages round-trip and are rejected at v1.
     let manifest = BlobId::new(
         BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         [0x6D; 32],
@@ -1366,20 +1366,26 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
     .enumerate()
     {
         let frame = msg
-            .encode_frame_with_version(2, 900 + i as u64)
-            .expect("encode v2 warden message");
+            .encode_frame_with_version(PROTOCOL_VERSION, 900 + i as u64)
+            .expect("encode v5 warden message");
         let (hdr, decoded) =
-            WardenControlMessage::decode_frame(&frame).expect("decode v2 warden message");
-        assert_eq!(hdr.version, 2);
+            WardenControlMessage::decode_frame(&frame).expect("decode v5 warden message");
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(&decoded, msg);
-        assert_eq!(
-            msg.encode_frame_with_version(1, 900 + i as u64),
-            Err(WireError::UnsupportedVersion(1))
-        );
-        assert_eq!(
-            WardenControlMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
-            Err(WireError::UnsupportedVersion(1))
-        );
+        for old_ver in 1u16..PROTOCOL_VERSION {
+            assert_eq!(
+                msg.encode_frame_with_version(old_ver, 900 + i as u64),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+            assert_eq!(
+                WardenControlMessage::decode_payload(
+                    old_ver,
+                    hdr.msg_type,
+                    &frame[FrameHeader::WIRE_LEN..],
+                ),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+        }
     }
 
     assert_eq!(
@@ -1415,13 +1421,13 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         })
     );
 
-    // Wire v1 messages continue to round-trip identically under version 1 (N - 1).
-    let v1_ready = WardenControlMessage::Ready
-        .encode_frame_with_version(1, 77)
-        .expect("encode v1 Ready");
-    let (hdr, decoded) = WardenControlMessage::decode_frame(&v1_ready).expect("decode v1 Ready");
-    assert_eq!(hdr.version, 1);
-    assert_eq!(decoded, WardenControlMessage::Ready);
+    // Older versions (1..=4) are refused even for simple messages like Ready.
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            WardenControlMessage::Ready.encode_frame_with_version(old_ver, 77),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
 }
 
 #[test]
@@ -1467,7 +1473,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             parts: valid_parts,
         });
         let req_frame = req
-            .encode_frame_with_version(2, 100)
+            .encode_frame_with_version(PROTOCOL_VERSION, 100)
             .expect("encode valid SnapshotRequest");
         let (_, decoded_req) =
             WorkerMessage::decode_frame(&req_frame).expect("decode valid SnapshotRequest");
@@ -1483,7 +1489,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         let resp_frame = resp
-            .encode_frame_with_version(2, 101)
+            .encode_frame_with_version(PROTOCOL_VERSION, 101)
             .expect("encode valid SnapshotResponse");
         let (_, decoded_resp) =
             WorkerMessage::decode_frame(&resp_frame).expect("decode valid SnapshotResponse");
@@ -1500,7 +1506,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         mode: SnapshotMode::Stop,
         parts: SnapshotParts::FS_AND_MEMORY,
     })
-    .encode_frame_with_version(2, 200)
+    .encode_frame_with_version(PROTOCOL_VERSION, 200)
     .expect("encode base request");
     let req_parts_idx = base_req_frame.len() - 1;
     assert_eq!(
@@ -1517,7 +1523,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         dirty_bytes: 0,
         message: String::new(),
     })
-    .encode_frame_with_version(2, 201)
+    .encode_frame_with_version(PROTOCOL_VERSION, 201)
     .expect("encode base response");
     // Layout after FrameHeader: job_id(10) + epoch(8) + status(1) + captured_parts(1)
     let resp_parts_idx = FrameHeader::WIRE_LEN + 10 + 8 + 1;
@@ -1582,7 +1588,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             parts: SnapshotParts(raw),
         });
         assert_eq!(
-            bad_req.encode_frame_with_version(2, 202),
+            bad_req.encode_frame_with_version(PROTOCOL_VERSION, 202),
             Err(req_err.clone())
         );
         base_req_frame[req_parts_idx] = raw;
@@ -1598,7 +1604,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         assert_eq!(
-            bad_resp.encode_frame_with_version(2, 203),
+            bad_resp.encode_frame_with_version(PROTOCOL_VERSION, 203),
             Err(resp_err.clone())
         );
         base_resp_frame[resp_parts_idx] = raw;
@@ -1622,7 +1628,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: "not committed".into(),
         });
         let mut frame = ok_resp
-            .encode_frame_with_version(2, 300)
+            .encode_frame_with_version(PROTOCOL_VERSION, 300)
             .expect("encode non-committed response with NONE");
         let (_, decoded) = WorkerMessage::decode_frame(&frame).expect("decode non-committed");
         assert_eq!(decoded, ok_resp);
@@ -1637,7 +1643,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         assert_eq!(
-            bad_non_empty.encode_frame_with_version(2, 301),
+            bad_non_empty.encode_frame_with_version(PROTOCOL_VERSION, 301),
             Err(WireError::InvalidField("snapshot_response.captured_parts"))
         );
         frame[resp_parts_idx] = SnapshotParts::FILESYSTEM.0;
@@ -1655,7 +1661,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         assert_eq!(
-            bad_reserved.encode_frame_with_version(2, 302),
+            bad_reserved.encode_frame_with_version(PROTOCOL_VERSION, 302),
             Err(WireError::NonZeroReserved(
                 "snapshot_response.captured_parts"
             ))
@@ -1719,7 +1725,9 @@ fn console_messages_and_frames_roundtrip() {
         }),
     ];
     for (i, msg) in messages.iter().enumerate() {
-        let frame = msg.encode_frame_with_version(3, i as u64).unwrap();
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, i as u64)
+            .unwrap();
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.correlation_id, i as u64);
         assert_eq!(&decoded, msg);
@@ -1727,7 +1735,7 @@ fn console_messages_and_frames_roundtrip() {
     let tags: Vec<u16> = messages[..4]
         .iter()
         .map(|m| {
-            FrameHeader::decode(&m.encode_frame_with_version(3, 0).unwrap())
+            FrameHeader::decode(&m.encode_frame_with_version(PROTOCOL_VERSION, 0).unwrap())
                 .unwrap()
                 .msg_type
         })
@@ -1735,23 +1743,26 @@ fn console_messages_and_frames_roundtrip() {
     assert_eq!(tags, [19, 20, 21, 22]);
 
     for (i, msg) in messages.iter().enumerate() {
-        assert_eq!(
-            msg.encode_frame(i as u64),
-            Err(WireError::UnsupportedVersion(2)),
-            "console messages exist only from version 3"
-        );
+        for old_ver in 1u16..PROTOCOL_VERSION {
+            assert_eq!(
+                msg.encode_frame_with_version(old_ver, i as u64),
+                Err(WireError::UnsupportedVersion(old_ver)),
+                "console messages refused below v5"
+            );
+        }
     }
-    let mut old = messages[0].encode_frame_with_version(3, 0).unwrap();
+    let mut old = messages[0]
+        .encode_frame_with_version(PROTOCOL_VERSION, 0)
+        .unwrap();
     old[4..6].copy_from_slice(&2u16.to_le_bytes());
-    assert!(matches!(
+    assert_eq!(
         WorkerMessage::decode_frame(&old),
-        Err(WireError::InvalidDiscriminant {
-            field: "frame_header.msg_type",
-            value: 19
-        })
-    ));
+        Err(WireError::UnsupportedVersion(2))
+    );
 
-    let mut bad = messages[1].encode_frame_with_version(3, 0).unwrap();
+    let mut bad = messages[1]
+        .encode_frame_with_version(PROTOCOL_VERSION, 0)
+        .unwrap();
     *bad.last_mut().unwrap() = 9;
     assert_eq!(
         WorkerMessage::decode_frame(&bad),
@@ -1817,7 +1828,9 @@ fn peer_auth_input_and_mac_test_vector() {
         input,
         "auth is not covered"
     );
-    let frame = attach.encode_frame_with_version(3, 1).unwrap();
+    let frame = attach
+        .encode_frame_with_version(PROTOCOL_VERSION, 1)
+        .unwrap();
     assert_eq!(&frame[frame.len() - 32..], tag.as_ref());
 
     let mut other_job = attach.clone();
@@ -1871,8 +1884,8 @@ fn warden_console_resize_roundtrip_and_version_gating() {
         &[42u16.to_le_bytes(), 132u16.to_le_bytes()].concat()
     );
 
-    // Rejected on encode and decode at v1 and v2 (and via default v2 encode_frame).
-    for old in [1u16, 2u16] {
+    // Rejected on encode and decode at versions 1..=4.
+    for old in 1u16..PROTOCOL_VERSION {
         assert_eq!(
             msg.encode_frame_with_version(old, 1),
             Err(WireError::UnsupportedVersion(old))
@@ -1882,12 +1895,7 @@ fn warden_console_resize_roundtrip_and_version_gating() {
             Err(WireError::UnsupportedVersion(old))
         );
     }
-    assert_eq!(
-        msg.encode_frame(1),
-        Err(WireError::UnsupportedVersion(
-            rvisor_protocol::DEFAULT_FRAME_VERSION
-        ))
-    );
+    assert_eq!(msg.encode_frame(777).unwrap(), frame);
 
     // Truncated and oversized payloads are rejected.
     assert_eq!(
@@ -2593,5 +2601,103 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
     assert_eq!(
         over_len_join.encode_frame(3),
         Err(WireError::InvalidField("string_len"))
+    );
+}
+
+#[test]
+fn worker_protocol_refuses_versions_1_through_4_at_header_decode_for_every_message_type() {
+    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 5);
+
+    // Every WorkerMessage tag (1..=26) and WardenControlMessage tag (100..=116)
+    // must be refused by FrameHeader::decode / decode_worker at versions 0..=4 and 6
+    // BEFORE any payload bytes are inspected.
+    let all_msg_types: Vec<u16> = (1..=26).chain(100..=116).collect();
+    for version in [0u16, 1, 2, 3, 4, 6] {
+        for &msg_type in &all_msg_types {
+            let hdr = FrameHeader {
+                version,
+                msg_type,
+                payload_len: 0,
+                correlation_id: 7,
+            }
+            .encode();
+            assert_eq!(
+                FrameHeader::decode(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "FrameHeader::decode accepted version {version} msg_type {msg_type}"
+            );
+            assert_eq!(
+                FrameHeader::decode_worker(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "FrameHeader::decode_worker accepted version {version} msg_type {msg_type}"
+            );
+            assert_eq!(
+                WorkerMessage::decode_frame(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "WorkerMessage::decode_frame accepted version {version} msg_type {msg_type}"
+            );
+            assert_eq!(
+                WardenControlMessage::decode_frame(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "WardenControlMessage::decode_frame accepted version {version} msg_type {msg_type}"
+            );
+        }
+    }
+}
+
+#[test]
+fn old_v4_join_request_without_tunnel_addr_is_refused_by_version_not_misparsed() {
+    // Build a hand-crafted pre-change v4 JoinRequest body WITHOUT `tunnel_addr`:
+    // min_proto(2) + max_proto(2) + identity + listen_addr + probe + gpu_classes(0).
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(&3u16.to_le_bytes());
+    let identity = b"old-worker";
+    payload.extend_from_slice(&(identity.len() as u16).to_le_bytes());
+    payload.extend_from_slice(identity);
+    let listen = b"10.0.0.1:9000";
+    payload.extend_from_slice(&(listen.len() as u16).to_le_bytes());
+    payload.extend_from_slice(listen);
+    // No tunnel_addr — probe starts immediately with arch = X86_64 (2) and fingerprint.
+    payload.push(HostArch::X86_64 as u8);
+    payload.extend_from_slice(&[0x33; 32]);
+    payload.extend_from_slice(&16_384u32.to_le_bytes());
+    payload.extend_from_slice(&8_000u32.to_le_bytes());
+    payload.push(1); // has_kvm
+    payload.push(0); // reclaimable
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes()); // gpu_count
+    payload.extend_from_slice(&6u16.to_le_bytes()); // kernel_major
+    payload.extend_from_slice(&18u16.to_le_bytes()); // kernel_minor
+    payload.extend_from_slice(&4096u32.to_le_bytes());
+    payload.push(47); // user_va_bits
+    payload.extend_from_slice(&[0x44; 32]); // warden_build_digest
+    payload.extend_from_slice(&0u16.to_le_bytes()); // gpu_classes.len() == 0
+
+    let hdr = FrameHeader {
+        version: 4,
+        msg_type: 1, // MSG_JOIN_REQ
+        payload_len: payload.len() as u32,
+        correlation_id: 99,
+    }
+    .encode();
+    let mut frame = Vec::with_capacity(FrameHeader::WIRE_LEN + payload.len());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(&payload);
+
+    // Must be rejected at header decode as UnsupportedVersion(4), never misparsed into
+    // BufferTooShort / InvalidField / InvalidDiscriminant.
+    assert_eq!(
+        FrameHeader::decode_worker(&frame),
+        Err(WireError::UnsupportedVersion(4))
+    );
+    assert_eq!(
+        WorkerMessage::decode_frame(&frame),
+        Err(WireError::UnsupportedVersion(4))
+    );
+    assert_eq!(
+        WorkerMessage::decode_payload(4, 1, &payload),
+        Err(WireError::UnsupportedVersion(4))
     );
 }

@@ -24,9 +24,9 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
-    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId,
-    JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
-    LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime,
+    JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
     ReadyOutcome, RefusalReason, RequestId, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
     SpawnItem, SpawnReadyEvent, SpawnSource, TenantId, TerminateRequest, TerminateResponse,
@@ -267,18 +267,11 @@ pub fn warden_data_args(
     Ok(cfg.map(|c| c.to_warden_args(tenant_id)).unwrap_or_default())
 }
 
-/// Wire protocol version used to frame `JoinRequest` for `probe`.
+/// Wire protocol version used to frame `JoinRequest`.
 ///
-/// Uses `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `probe.gpu_classes` is empty so
-/// N-1 control planes accept non-GPU joins cleanly, and [`JOIN_GPU_CLASSES_VERSION`]
-/// (v4) when `probe.gpu_classes` is non-empty so control-plane decoders read the
-/// trailing `gpu_classes` section.
-pub const fn join_request_frame_version(probe: &HostProbe) -> u16 {
-    if probe.gpu_classes.is_empty() {
-        MIN_SUPPORTED_PROTOCOL_VERSION
-    } else {
-        JOIN_GPU_CLASSES_VERSION
-    }
+/// Always [`PROTOCOL_VERSION`] (5); every `JoinRequest` carries `tunnel_addr` and `gpu_classes`.
+pub const fn join_request_frame_version(_probe: &HostProbe) -> u16 {
+    PROTOCOL_VERSION
 }
 
 /// Measured phase timings for the one-round-trip worker `join` path.
@@ -2223,10 +2216,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         tunnel_addr,
         probe: probe.clone(),
     });
-    // Frame `JoinRequest` at `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `gpu_classes`
-    // is empty so N-1 control planes accept non-GPU joins cleanly, and at
-    // `JOIN_GPU_CLASSES_VERSION` (v4) when `gpu_classes` is non-empty so control-plane
-    // decoders (`FrameHeader::decode_worker`) read the trailing `gpu_classes` section.
+    // Frame `JoinRequest` at `PROTOCOL_VERSION` (5); every join carries `tunnel_addr`
+    // and `gpu_classes`.
     let join_frame_version = join_request_frame_version(&probe);
     write_worker_frame_with_version(&mut cp_stream, join_frame_version, &join_req, 1)?;
 
@@ -5410,7 +5401,7 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let writer = Arc::new(FrameWriter::with_protocol_version(client, 2));
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
         let mut ask = |peer, job_id, lease_term, leader_term| {
             let req = SnapshotRequest {
                 leader_term: LeaderTerm(leader_term),

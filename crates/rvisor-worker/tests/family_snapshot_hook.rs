@@ -604,9 +604,9 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     let (hdr, _) = read_frame_raw(&mut conn).unwrap();
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             worker_id: 912,
             lease_term: LeaseTerm(2),
             lease_duration_ms: 30_000,
@@ -621,7 +621,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     let job_id = JobId::new(1, 1);
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -640,7 +640,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     // 2. Trigger a committed SnapshotRequest (Pass) and a second one (Fork).
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -662,7 +662,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
 
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -713,7 +713,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     // 5. Cleanly terminate sandbox and shut down worker.
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),

@@ -159,9 +159,8 @@ impl SandboxControl {
         }
     }
 
-    /// Initiate optional `Hello` protocol-version negotiation on a re-attached
-    /// warden (framed at v1 so older v1 wardens decode it cleanly and stay at v1
-    /// if they ignore or reject `Hello`, while v2 wardens upgrade upon `HelloAck`).
+    /// Initiate `Hello` protocol-version negotiation on a warden control session
+    /// (framed at [`MIN_SUPPORTED_PROTOCOL_VERSION`]).
     pub fn send_hello_negotiate(&self, max_version: u16) -> bool {
         let clamped_max = max_version.clamp(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION);
         self.max_negotiable_version
@@ -1124,8 +1123,8 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         is_image_build: matches!(spec.item.source, SpawnSource::ImageBuild { .. }),
     };
 
-    // Upgrade fresh rvisor wardens above DEFAULT_FRAME_VERSION (e.g. v2 -> v3 for
-    // ConsoleResize) via v1-framed Hello; older wardens ignore it or reply with their max.
+    // Negotiate up to max_warden_protocol_version via Hello when above the initial
+    // session frame version.
     if active_rec.runtime == JobRuntime::Rvisor
         && spec.max_warden_protocol_version > spec.warden_protocol_version
     {
