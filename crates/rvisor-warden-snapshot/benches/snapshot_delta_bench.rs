@@ -2110,7 +2110,7 @@ fn run_shared_anon_section() {
         "Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping."
     );
     println!(
-        "Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established."
+        "Dirty-bit note: restore leaves restored shared-anon pages clean, so the first post-restore delta copies and reads only pages written since, as a `(live)` delta does."
     );
     println!(
         "{:<38} | {:<15} | {:<29} | {:<29} | {:>11} | {:>11}",
