@@ -2,7 +2,7 @@
 
 //! Shared M5 shard request-log state machine.
 //!
-//! Decodes packed fixed-size 192-byte `rvisor_protocol::JobCreateRequest`
+//! Decodes packed fixed-size 256-byte `rvisor_protocol::JobCreateRequest`
 //! batches, enforces `RequestId -> JobId` idempotency until each request's
 //! deadline (surviving log compaction / snapshots), and assigns strictly
 //! monotonic shard-local `JobId { shard, sequence }` independent of
@@ -14,7 +14,7 @@ use rvisor_protocol::{
     CreateMode, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId, WireError,
 };
 
-/// Outcome for a single 192-byte `JobCreateRequest` inside a committed batch.
+/// Outcome for a single 256-byte `JobCreateRequest` inside a committed batch.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ItemOutcome {
     /// Freshly assigned `JobId`.
@@ -69,7 +69,7 @@ impl ShardStateMachine {
         }
     }
 
-    /// Apply a committed batch of packed 192-byte `JobCreateRequest` records.
+    /// Apply a committed batch of packed 256-byte `JobCreateRequest` records.
     ///
     /// If `track_dedup` is `true`, retains `RequestId -> (JobId, deadline)` in
     /// `request_dedup` (required for retry/failover correctness). During multi-million

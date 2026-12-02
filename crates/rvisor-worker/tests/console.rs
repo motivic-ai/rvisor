@@ -233,6 +233,8 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let tmp = journal.with_extension("tmp");
         fs::write(&tmp, rec.encode().unwrap()).unwrap();
@@ -464,6 +466,8 @@ impl Worker {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 1,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         send_msg(
             &mut self.cp,
@@ -746,43 +750,6 @@ fn replay_echo_eof_and_exit_after_the_last_byte() {
         w.attach_with(job, 0, LeaderTerm(2)).err(),
         Some(ConsoleStatus::NotFound)
     );
-}
-
-#[test]
-fn a_worker_on_a_version_2_session_closes_console_requests_without_a_reply() {
-    let tmp = TempDir::new("rvisor-console-v2");
-    let warden = launcher(&tmp.0, "noread", 0);
-    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let w = start_worker_at(&tmp, &cp, &warden, &[], 2);
-    for msg in [
-        WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
-            leader_term: LEADER,
-            lease_term: LEASE,
-            job_id: JobId::new(1, 1),
-            epoch: EPOCH,
-            offset: 0,
-            auth: [0; 32],
-        }),
-        WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
-            leader_term: LEADER,
-            lease_term: LEASE,
-            job_id: JobId::new(1, 1),
-            epoch: EPOCH,
-            offset: 0,
-            max_len: 1,
-            auth: [0; 32],
-        }),
-    ] {
-        let mut s = TcpStream::connect(w.listen).unwrap();
-        s.set_read_timeout(Some(WAIT)).unwrap();
-        send_msg(&mut s, &msg, 1);
-        let mut b = [0u8; 1];
-        assert_eq!(
-            s.read(&mut b).unwrap(),
-            0,
-            "expected end of stream, no reply"
-        );
-    }
 }
 
 #[test]
@@ -1073,6 +1040,7 @@ fn api_stack_on(w: &Worker, log: SharedShardLog, peer_key: Option<&[u8]>) -> Api
         worker_id: WORKER_ID,
         identity: "w".into(),
         listen_addr: w.listen.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LEASE,
         total_cpu_millis: 8000,
@@ -1197,7 +1165,7 @@ fn api_create(stack: &ApiStack, w: &mut Worker, key: &str) -> JobId {
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
     job
@@ -1568,31 +1536,6 @@ fn console_resize_forwards_to_v3_warden_through_api() {
     w.wait_exit(job);
 }
 
-#[test]
-fn console_resize_not_sent_to_v2_warden() {
-    let (tmp, _cp, mut w) = setup("rvisor-console-resize-v2", "resize_v2", 0, &[]);
-    let job = JobId::new(1, 1);
-    w.spawn(job);
-
-    let mut c = w.attach(job, 0);
-    let mut seen = Seen::default();
-    c.until_output(&mut seen, b"hello$ ");
-
-    c.send(CONSOLE_RESIZE, &[40, 0, 120, 0]);
-    c.send(CONSOLE_STDIN, b"ok\n");
-    c.until_output(&mut seen, b"ok\n");
-
-    // Wait across several supervisor poll intervals to ensure no v3 frame is emitted.
-    thread::sleep(Duration::from_millis(120));
-    assert_eq!(find_resize_log(&tmp), None);
-
-    c.send(CONSOLE_STDIN_EOF, &[]);
-    assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
-    let rec = w.wait_exit(job);
-    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 7));
-    assert_eq!(find_resize_log(&tmp), None);
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn bare_job_has_no_console_on_attach_or_output() {
@@ -1630,6 +1573,8 @@ fn bare_job_has_no_console_on_attach_or_output() {
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 1,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     };
     send_msg(
         &mut w.cp,

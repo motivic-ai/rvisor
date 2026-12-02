@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use ring::hmac;
 use rvisor_protocol::{
-    AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CONSOLE_PROTOCOL_VERSION,
-    ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus,
-    DEFAULT_FRAME_VERSION, FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN, SnapshotRequest,
-    SnapshotResponse, TerminateRequest, TerminateResponse, WorkerMessage,
+    AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, ConsoleAttachRequest,
+    ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, FrameHeader, JobId,
+    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SnapshotRequest, SnapshotResponse, TerminateRequest,
+    TerminateResponse, WorkerMessage,
 };
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
@@ -270,15 +270,8 @@ fn call_with_read_timeout(
     let _ = stream.set_nodelay(true);
     stream.set_write_timeout(Some(timeout))?;
 
-    let version = match msg {
-        WorkerMessage::ExecRequest(_) => rvisor_protocol::PROTOCOL_VERSION,
-        WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_) => {
-            CONSOLE_PROTOCOL_VERSION
-        }
-        _ => DEFAULT_FRAME_VERSION,
-    };
     let frame = msg
-        .encode_frame_with_version(version, correlation_id)
+        .encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
         .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode worker request: {e}")))?;
     if let Err(err) = write_all_retry(&mut stream, &frame) {
         return Err(if is_reset(&err) {

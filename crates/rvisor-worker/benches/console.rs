@@ -286,6 +286,8 @@ fn warden() {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let tmp = journal.with_extension("tmp");
     fs::write(&tmp, rec.encode().unwrap()).unwrap();
@@ -374,6 +376,7 @@ impl Stack {
             worker_id: 11,
             identity: "bench".into(),
             listen_addr: listen.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LEASE,
             total_cpu_millis: 8000,
@@ -445,6 +448,8 @@ impl Stack {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         self.cp
             .lock()
@@ -467,7 +472,7 @@ impl Stack {
         self.log
             .append_placement(
                 LEADER,
-                PlacementRecord::assigned(job, 11, Attempt(1), EPOCH, 0, 0),
+                PlacementRecord::assigned(job, 11, Attempt(1), EPOCH, 0, 0, 1_000),
             )
             .unwrap();
         job
