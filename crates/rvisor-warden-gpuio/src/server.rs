@@ -238,18 +238,22 @@ struct WorkerHub {
     has_uds_jobs: AtomicBool,
     // The number of ioctls a worker is executing, and `FENCED` from a fence until the next
     // activation. No ioctl starts while fenced, and a new epoch is published only at `FENCED`
-    // with a count of zero.
-    gate: AtomicUsize,
+    // with a count of zero. Every ioctl writes it, and the workers read the fields around it
+    // while they spin.
+    gate: Gate,
     max_uds_queue: usize,
 }
 
 const FENCED: usize = 1 << (usize::BITS - 1);
 
+#[repr(align(128))]
+struct Gate(AtomicUsize);
+
 struct RunningIoctl<'a>(&'a WorkerHub);
 
 impl Drop for RunningIoctl<'_> {
     fn drop(&mut self) {
-        if self.0.gate.fetch_sub(1, Ordering::SeqCst) == FENCED + 1 {
+        if self.0.gate.0.fetch_sub(1, Ordering::SeqCst) == FENCED + 1 {
             // The waiter reads the gate under this mutex before it sleeps.
             drop(self.0.state.lock().unwrap_or_else(|e| e.into_inner()));
             self.0.cv.notify_all();
@@ -267,7 +271,7 @@ impl WorkerHub {
             }),
             cv: Condvar::new(),
             has_uds_jobs: AtomicBool::new(false),
-            gate: AtomicUsize::new(FENCED),
+            gate: Gate(AtomicUsize::new(FENCED)),
             max_uds_queue: workers.saturating_mul(64).max(64),
         }
     }
@@ -277,6 +281,7 @@ impl WorkerHub {
         let ring = Arc::new(IoctlRing::create()?);
         if self
             .gate
+            .0
             .compare_exchange(FENCED, 0, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
@@ -290,7 +295,7 @@ impl WorkerHub {
 
     fn wait_for_idle(&self, timeout: Duration) -> Result<()> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let idle = || self.gate.load(Ordering::SeqCst) & !FENCED == 0;
+        let idle = || self.gate.0.load(Ordering::SeqCst) & !FENCED == 0;
         let _state = self
             .cv
             .wait_timeout_while(state, timeout, |_| !idle())
@@ -328,7 +333,7 @@ impl WorkerHub {
         if guard.uds_queue.is_empty() {
             self.has_uds_jobs.store(false, Ordering::SeqCst);
         }
-        self.gate.fetch_add(1, Ordering::SeqCst);
+        self.gate.0.fetch_add(1, Ordering::SeqCst);
         Some((job, RunningIoctl(self)))
     }
 
@@ -336,6 +341,7 @@ impl WorkerHub {
     /// one an earlier fence revoked.
     fn start_ring_ioctl(&self, ring: &IoctlRing) -> Option<RunningIoctl<'_>> {
         self.gate
+            .0
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |gate| {
                 (gate & FENCED == 0).then_some(gate + 1)
             })
@@ -346,7 +352,7 @@ impl WorkerHub {
 
     fn fence(&self) -> Vec<UdsIoctlJob> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.gate.fetch_or(FENCED, Ordering::SeqCst);
+        self.gate.0.fetch_or(FENCED, Ordering::SeqCst);
         if let Some(ring) = guard.active_ring.take() {
             ring.revoke();
         }
