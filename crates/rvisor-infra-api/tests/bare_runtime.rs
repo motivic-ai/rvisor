@@ -4,13 +4,15 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{JobId, JobRuntime, LeaderTerm, PreemptionOutcome};
+use rvisor_protocol::{
+    CreateMode, JobId, JobKind, JobRuntime, JobTier, LeaderTerm, PreemptionOutcome,
+};
 
 const SPEC: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
@@ -329,6 +331,23 @@ fn vivid_tenant_create_retry_read_and_authentication() {
         assert!(body.contains(r#""runtime":"vivid""#), "{body}");
         assert!(body.contains(&id.to_string()), "{body}");
     }
+    let rvisor = payload.replace("vivid", "rvisor");
+    let (status, body) = post_json(addr, tenant, &rvisor);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("request_id_conflict"), "{body}");
+    assert_eq!(log.query_job(id).create_request, Some(rec));
+
+    let rvisor = rvisor.replace("01020304", "02020304");
+    let (status, body) = post_json(addr, tenant, &rvisor);
+    assert_eq!(status, 201, "{body}");
+    let other_id = job_id_of(&body);
+    let other = log.query_job(other_id).create_request.unwrap();
+    assert_eq!(other.runtime, JobRuntime::Rvisor);
+    let (status, body) = post_json(addr, tenant, &rvisor.replace("rvisor", "vivid"));
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("request_id_conflict"), "{body}");
+    assert_eq!(log.query_job(other_id).create_request, Some(other));
+    assert_eq!(log.list_jobs().len(), 2);
     for runtime in ["rvisor", "vivid"] {
         let (status, body) = post_json(addr, None, &format!(r#"{{"runtime":"{runtime}"}}"#));
         assert_eq!(status, 401, "{body}");
@@ -354,37 +373,148 @@ fn vivid_tenant_create_retry_read_and_authentication() {
 fn vivid_create_refuses_unsupported_features_in_json_and_text() {
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let (api, key) = start(&log, true);
-    for (field, value, feature) in [
-        ("ports", "[8080]", "ports"),
-        ("tunnels", "[8080]", "tunnels"),
-        ("ingress", "{}", "ingress"),
-        ("name", r#""sandbox-name""#, "alias"),
-        ("network_policy", "{}", "network"),
-        ("egress_policy", "{}", "egress"),
-        ("policy_id", "7", "network"),
-        ("egress_kbps", "1024", "egress"),
-        ("net_policy", "{}", "network"),
-        ("volume_mounts", r#"["data"]"#, "volume"),
-        ("mesh_ids", "[1]", "mesh"),
-        ("gpu", r#"{"kind":"h100","count":1}"#, "gpu"),
-        ("volumes", r#"["data"]"#, "volume"),
-    ] {
+    let addr = api.local_addr();
+    let mut null_fields = String::from(r#"{"runtime":"vivid""#);
+    let mut refuse = |field: &str, value: &str, message: &str| {
+        null_fields.push_str(&format!(r#","{field}":null"#));
         for (ct, payload) in [
             (
                 "application/json",
                 format!(r#"{{"runtime":"vivid","{field}":{value}}}"#),
             ),
-            ("text/plain", format!("runtime=vivid\n{field}={value}\n")),
+            (
+                "text/plain",
+                format!("runtime=vivid\n{field}={}\n", value.trim_matches('"')),
+            ),
         ] {
-            let (status, body) = post(api.local_addr(), key.as_deref(), ct, &payload);
-            assert_eq!(status, 400, "{field}: {body}");
+            let (status, body) = post(addr, key.as_deref(), ct, &payload);
+            assert_eq!(status, 400, "{payload}: {body}");
             assert!(
-                body.contains("vivid") && body.contains(feature),
-                "{field}: {body}"
+                body.contains("invalid_request") && body.contains(message),
+                "{payload}: {body}"
             );
         }
+    };
+    for (fields, value, message) in [
+        (
+            "port ports exposed_ports encrypted_ports unencrypted_ports h2_ports tunnel tunnels ingress ingress_routes alias name hostname",
+            "[8080]",
+            "runtime `vivid` does not support ports, tunnels, ingress routes or network aliases",
+        ),
+        (
+            "network_policy net_policy egress_policy network_id policy_id egress_kbps",
+            "7",
+            "runtime `vivid` does not support network or egress policy",
+        ),
+        (
+            "mesh meshes mesh_ids mesh_memberships",
+            "[1]",
+            "runtime `vivid` does not support mesh memberships",
+        ),
+        (
+            "gpu gpus",
+            r#"{"kind":"h100","count":1}"#,
+            "runtime `vivid` does not support gpu requests",
+        ),
+        (
+            "volumes volume_mounts",
+            r#"["data"]"#,
+            "runtime `vivid` does not support volumes",
+        ),
+    ] {
+        for field in fields.split_whitespace() {
+            refuse(field, value, message);
+        }
+    }
+    for (field, value) in [
+        ("unknown_field", "0"),
+        ("arch", r#""aarch64""#),
+        ("os", r#""linux""#),
+        ("cpu_caps", "[]"),
+        ("cpu_perf", "1.5"),
+        ("cpu_class", r#""zen5""#),
+        ("region", r#""us-west""#),
+        ("disk_mib", "20480"),
+        ("vcpus_limit", "2"),
+        ("ram_mib_limit", "768"),
+        ("max_pids", "32"),
+        ("max_open_fds", "64"),
+        ("constraints", r#"{"gpu":{}}"#),
+        ("options", r#"{"volume_mounts":[]}"#),
+    ] {
+        refuse(
+            field,
+            value,
+            &format!("runtime `vivid` does not take `{field}`"),
+        );
+    }
+    let digest = format!(r#""{SPEC}""#);
+    for (field, value) in [
+        ("spec", digest.as_str()),
+        ("spec_digest", &digest),
+        ("image", r#""missing""#),
+        ("image_digest", &digest),
+        ("argv", "[]"),
+        ("env", "{}"),
+        ("tty", "false"),
+    ] {
+        refuse(
+            field,
+            value,
+            &format!(
+                "runtime `vivid` boots the worker's configured image in this slice and does not take `{field}`"
+            ),
+        );
+    }
+    for (field, canonical) in [
+        ("manifest", "manifest_digest"),
+        ("snapshot_digest", "manifest_digest"),
+        ("preemption", "preemption_outcome"),
+    ] {
+        refuse(
+            field,
+            r#""""#,
+            &format!("runtime `vivid` does not take `{field}`; use `{canonical}`"),
+        );
+    }
+    let zero = "00".repeat(32);
+    for (ct, payload) in [
+        (
+            "application/json",
+            format!(
+                r#"{{"runtime":"vivid","manifest_digest":"{zero}","snapshot_digest":"{SPEC}"}}"#
+            ),
+        ),
+        (
+            "text/plain",
+            format!("runtime=vivid\nmanifest_digest={zero}\nsnapshot_digest={SPEC}"),
+        ),
+    ] {
+        let (status, body) = post(addr, key.as_deref(), ct, &payload);
+        assert_eq!(status, 400, "{payload}: {body}");
+        assert!(
+            body.contains("invalid_request")
+                && body.contains("does not take `snapshot_digest`; use `manifest_digest`"),
+            "{body}"
+        );
+    }
+    for value in ["", "null"] {
+        let (status, body) = post(
+            addr,
+            key.as_deref(),
+            "text/plain",
+            &format!("runtime=vivid\noptions={value}"),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("invalid_request") && body.contains("does not take `options`"),
+            "{body}"
+        );
     }
     assert!(log.list_jobs().is_empty());
+    null_fields.push('}');
+    let (status, body) = post_json(addr, key.as_deref(), &null_fields);
+    assert_eq!(status, 201, "{body}");
 }
 
 #[test]
@@ -398,10 +528,43 @@ fn vivid_create_modes_outcomes_and_tiers() {
             &format!(r#"{{"runtime":"vivid",{fields}}}"#),
         )
     };
+    for (ct, payload, path, field) in [
+        (
+            "application/json",
+            r#"{"runtime":"vivid","wait_ready":false,"wait":true}"#,
+            "/v1/sandboxes",
+            "wait",
+        ),
+        (
+            "text/plain",
+            "runtime=vivid\nwait_ready=false\nwait=1",
+            "/v1/sandboxes",
+            "wait",
+        ),
+        (
+            "application/json",
+            r#"{"runtime":"vivid","wait":true}"#,
+            "/v1/sandboxes?wait=0",
+            "wait",
+        ),
+        (
+            "text/plain",
+            "runtime=vivid\nwait_timeout_ms=37",
+            "/v1/sandboxes?wait_timeout_ms=41",
+            "wait_timeout_ms",
+        ),
+    ] {
+        let (status, body) = send(api.local_addr(), "POST", path, key.as_deref(), ct, payload);
+        assert_eq!(status, 400, "{payload}: {body}");
+        assert!(
+            body.contains("invalid_request") && body.contains(&format!("`{field}`")),
+            "{body}"
+        );
+    }
+    assert!(log.list_jobs().is_empty());
     for fields in [
         format!(r#""manifest_digest":"{SPEC}""#),
-        format!(r#""snapshot_digest":"{SPEC}""#),
-        format!(r#""mode":"clone","manifest":"{SPEC}""#),
+        format!(r#""mode":"clone","manifest_digest":"{SPEC}""#),
         r#""mode":"clone""#.into(),
         r#""mode":"resume","job_id":"job-0000000000000001""#.into(),
     ] {
@@ -413,14 +576,14 @@ fn vivid_create_modes_outcomes_and_tiers() {
         );
     }
     for outcome in ["move", "stop"] {
-        let (status, body) = create(&format!(r#""preemption":"{outcome}""#));
+        let (status, body) = create(&format!(r#""preemption_outcome":"{outcome}""#));
         assert_eq!(status, 400, "{body}");
         assert!(body.contains("vivid") && body.contains(outcome), "{body}");
     }
     let (status, body) = create(r#""tier":"batch""#);
     assert_eq!(status, 501, "{body}");
     assert!(body.contains("batch"), "{body}");
-    let (status, body) = create(r#""preemption":"terminate""#);
+    let (status, body) = create(r#""preemption_outcome":"terminate""#);
     assert_eq!(status, 201, "{body}");
     let api = ApiServer::start(
         ApiConfig::new(
@@ -430,18 +593,53 @@ fn vivid_create_modes_outcomes_and_tiers() {
         .with_batch_tier(true),
     )
     .unwrap();
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let before = now();
+    let deadline = before + 300_000;
     let (status, body) = post_json(
         api.local_addr(),
         None,
-        r#"{"runtime":"vivid","tier":"batch","within_ms":60000}"#,
+        &format!(
+            r#"{{
+        "runtime":"vivid", "kind":"sandbox", "request_id":"{request_id}", "tenant_id":17,
+        "mode":"create", "job_id":"{zero_job}", "manifest_digest":"{zero_digest}",
+        "tier":"batch", "within_ms":60000, "deadline_unix_ms":{deadline}, "preemption_outcome":"terminate",
+        "cpu_millis":1750, "memory_mib":768, "shape_class":3,
+        "wait_ready":false, "wait":false, "wait_timeout_ms":37,
+        "sensitive":true, "policy_id":0, "egress_kbps":0
+    }}"#,
+            request_id = "12".repeat(16),
+            zero_job = JobId::ZERO,
+            zero_digest = "00".repeat(32)
+        ),
     );
     assert_eq!(status, 201, "{body}");
     let record = log.query_job(job_id_of(&body)).create_request.unwrap();
+    assert_eq!(record.runtime, JobRuntime::Vivid);
+    assert_eq!(record.kind, JobKind::Sandbox);
+    assert_eq!(record.tenant_id, 17);
+    assert_eq!(record.request_id, [0x12; 16]);
+    assert_eq!(record.job_id, JobId::ZERO);
+    assert_eq!(record.manifest_digest, [0; 32]);
+    assert_eq!(record.spec_digest, [0; 32]);
+    assert_eq!(record.flags.mode(), CreateMode::Create);
+    assert_eq!(record.flags.tier().unwrap(), JobTier::Batch);
     assert_eq!(
         record.flags.preemption_outcome().unwrap(),
         PreemptionOutcome::Terminate
     );
-    assert_ne!(record.batch_start_deadline_unix_ms, 0);
+    assert!((before + 60_000..=now() + 60_000).contains(&record.batch_start_deadline_unix_ms));
+    assert_eq!(record.deadline_unix_ms, deadline);
+    assert_eq!(record.cpu_millis, 1750);
+    assert_eq!(record.memory_mib, 768);
+    assert_eq!(record.shape_class, 3);
+    assert!(record.flags.is_sensitive());
+    assert_eq!(record.policy_id, 0);
 }
 
 #[test]

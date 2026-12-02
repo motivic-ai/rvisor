@@ -641,6 +641,18 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
         }
     }
 
+    if out.runtime == JobRuntime::Vivid {
+        let policy =
+            (out.policy_id != 0 || out.egress_kbps != 0).then_some(("network_policy", None));
+        validate_sandbox_create(
+            out.runtime,
+            out.clone || out.mode == CreateMode::Resume || out.manifest_digest != [0; 32],
+            out.explicit_preemption_outcome
+                .then_some(out.preemption_outcome),
+            policy.into_iter(),
+        )?;
+    }
+
     for hdr_key in req.headers_named("idempotency-key") {
         let trimmed = trim_ascii_ows(hdr_key);
         if !trimmed.is_empty() {
@@ -659,12 +671,23 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
     }
 
     if let Some(wait_q) = req.query_param("wait") {
-        out.wait_ready = Some(parse_bool_str(wait_q, "wait")?);
+        set_wait_option(
+            out.runtime,
+            &mut out.wait_ready,
+            parse_bool_str(wait_q, "wait")?,
+            "wait",
+        )?;
     }
     if let Some(timeout_q) = req.query_param("wait_timeout_ms") {
-        out.wait_timeout_ms = Some(timeout_q.trim().parse::<u64>().map_err(|_| {
+        let timeout = timeout_q.trim().parse::<u64>().map_err(|_| {
             CreateParseError::InvalidRequest(format!("invalid wait_timeout_ms `{timeout_q}`"))
-        })?);
+        })?;
+        set_wait_option(
+            out.runtime,
+            &mut out.wait_timeout_ms,
+            timeout,
+            "wait_timeout_ms",
+        )?;
     }
 
     if out.inline_given
@@ -709,6 +732,21 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
     }
 
     Ok(out)
+}
+
+fn set_wait_option<T: PartialEq>(
+    runtime: JobRuntime,
+    slot: &mut Option<T>,
+    value: T,
+    key: &str,
+) -> Result<(), String> {
+    if runtime == JobRuntime::Vivid && slot.as_ref().is_some_and(|old| old != &value) {
+        return Err(format!(
+            "runtime `vivid` received conflicting values for `{key}`"
+        ));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 fn validate_runtime_create(parsed: &mut ParsedCreate) -> Result<(), String> {
@@ -795,20 +833,15 @@ fn create_deadline(
 }
 
 impl ParsedCreate {
-    fn validate_features<'a>(&self, fields: impl Iterator<Item = &'a str>) -> Result<(), String> {
-        // Bare's spec and ownership checks follow admin authentication.
-        if self.runtime == JobRuntime::Bare {
-            return Ok(());
+    fn parse_constraints(&mut self, obj: &JsonObject) -> Result<(), String> {
+        if let Some(constraints) = parse_scheduling_constraints_json(obj)? {
+            self.explicit_vcpus = get_non_null(obj, constraint_fields::VCPUS).is_some()
+                || get_non_null(obj, constraint_fields::VCPUS_LIMIT).is_some();
+            self.explicit_ram_mib = get_non_null(obj, constraint_fields::RAM_MIB).is_some()
+                || get_non_null(obj, constraint_fields::RAM_MIB_LIMIT).is_some();
+            self.scheduling_constraints = Some(constraints);
         }
-        let policy = (self.policy_id != 0 || self.egress_kbps != 0).then_some("network_policy");
-        validate_sandbox_create(
-            self.runtime,
-            self.clone || self.mode == CreateMode::Resume || self.manifest_digest != [0; 32],
-            self.explicit_preemption_outcome
-                .then_some(self.preemption_outcome),
-            fields.chain(policy),
-        )
-        .map_err(str::to_owned)
+        Ok(())
     }
 }
 
@@ -816,8 +849,8 @@ pub(crate) fn validate_sandbox_create<'a>(
     runtime: JobRuntime,
     from_checkpoint: bool,
     preemption: Option<PreemptionOutcome>,
-    keys: impl Iterator<Item = &'a str>,
-) -> Result<(), &'static str> {
+    fields: impl Iterator<Item = (&'a str, Option<&'a JsonObject>)>,
+) -> Result<(), String> {
     if from_checkpoint {
         runtime_resumable(runtime)?;
     }
@@ -827,10 +860,10 @@ pub(crate) fn validate_sandbox_create<'a>(
             Some(PreemptionOutcome::Stop | PreemptionOutcome::Move)
         ) {
             return Err(
-                "runtime `vivid` cannot use preemption outcomes `stop` or `move`: a `vivid` sandbox cannot be checkpointed yet",
+                "runtime `vivid` cannot use preemption outcomes `stop` or `move`: a `vivid` sandbox cannot be checkpointed yet".to_owned(),
             );
         }
-        for key in keys {
+        for (key, object) in fields {
             let refusal = match key {
                 "port" | "ports" | "exposed_ports" | "encrypted_ports" | "unencrypted_ports"
                 | "h2_ports" | "tunnel" | "tunnels" | "ingress" | "ingress_routes" | "alias"
@@ -841,9 +874,38 @@ pub(crate) fn validate_sandbox_create<'a>(
                 }
                 "gpu" | "gpus" => "runtime `vivid` does not support gpu requests",
                 "volumes" | "volume_mounts" => "runtime `vivid` does not support volumes",
-                _ => continue,
+                "spec" | "spec_digest" | "image" | "image_digest" | "argv" | "env" | "tty"
+                | "stream_shell" => {
+                    return Err(format!(
+                        "runtime `vivid` boots the worker's configured image in this slice and does not take `{key}`"
+                    ));
+                }
+                "manifest" | "snapshot_digest" | "preemption" => {
+                    let canonical = if key == "preemption" {
+                        "preemption_outcome"
+                    } else {
+                        "manifest_digest"
+                    };
+                    return Err(format!(
+                        "runtime `vivid` does not take `{key}`; use `{canonical}`"
+                    ));
+                }
+                "vcpus" | "ram_mib" => {
+                    if let Some((member, _)) = object
+                        .and_then(|obj| obj.iter().find(|(k, v)| *k != "requested" && !v.is_null()))
+                    {
+                        return Err(format!("runtime `vivid` does not take `{key}.{member}`"));
+                    }
+                    continue;
+                }
+                "runtime" | "kind" | "request_id" | "tenant_id" | "mode" | "job_id"
+                | "manifest_digest" | "tier" | "within_ms" | "deadline_unix_ms"
+                | "preemption_outcome" | "cpu_millis" | "memory_mib" | "shape_class"
+                | "wait_ready" | "wait" | "wait_timeout_ms" | "sensitive" | "policy_id"
+                | "egress_kbps" => continue,
+                _ => return Err(format!("runtime `vivid` does not take `{key}`")),
             };
-            return Err(refusal);
+            return Err(refusal.to_owned());
         }
     }
     Ok(())
@@ -869,6 +931,14 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
         };
         out.kind = parse_job_kind(s, out.runtime)?;
     }
+    validate_sandbox_create(
+        out.runtime,
+        false,
+        None,
+        obj.iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.as_str(), v.as_object())),
+    )?;
     if let Some(v) = get_non_null(obj, "request_id") {
         let s = v
             .as_str()
@@ -988,24 +1058,21 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
                 .ok_or_else(|| "`wait_ready` must be a boolean".to_owned())?,
         );
     }
+    if out.runtime == JobRuntime::Vivid
+        && let Some(v) = get_non_null(obj, "wait")
+    {
+        let wait = v
+            .as_bool()
+            .ok_or_else(|| "`wait` must be a boolean".to_owned())?;
+        set_wait_option(out.runtime, &mut out.wait_ready, wait, "wait")?;
+    }
     if let Some(v) = get_non_null(obj, "wait_timeout_ms") {
         out.wait_timeout_ms = Some(
             v.as_u64()
                 .ok_or_else(|| "`wait_timeout_ms` must be an unsigned integer".to_owned())?,
         );
     }
-    out.validate_features(
-        obj.iter()
-            .filter(|(_, v)| !v.is_null())
-            .map(|(k, _)| k.as_str()),
-    )?;
-    if let Some(constraints) = parse_scheduling_constraints_json(obj)? {
-        out.explicit_vcpus = get_non_null(obj, constraint_fields::VCPUS).is_some()
-            || get_non_null(obj, constraint_fields::VCPUS_LIMIT).is_some();
-        out.explicit_ram_mib = get_non_null(obj, constraint_fields::RAM_MIB).is_some()
-            || get_non_null(obj, constraint_fields::RAM_MIB_LIMIT).is_some();
-        out.scheduling_constraints = Some(constraints);
-    }
+    out.parse_constraints(obj)?;
     Ok(())
 }
 
@@ -1016,6 +1083,36 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     }
     if let Some(s) = kv.get("kind") {
         out.kind = parse_job_kind(s, out.runtime)?;
+    }
+    if out.runtime == JobRuntime::Vivid {
+        let mut resources = JsonObject::new();
+        for (key, value) in &kv {
+            let parsed = match key.as_str() {
+                "vcpus" | "ram_mib" => {
+                    let v = parse_json(value).map_err(|e| format!("invalid `{key}`: {e}"))?;
+                    if v.is_null() {
+                        return Err(format!("invalid `{key}`: expected a resource value").into());
+                    }
+                    v
+                }
+                "sensitive" => JsonValue::from(parse_bool_str(value, key)?),
+                "cpu_millis" | "memory_mib" => JsonValue::from(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid {key} `{value}`"))?,
+                ),
+                _ => continue,
+            };
+            resources.insert(key.clone(), parsed);
+        }
+        validate_sandbox_create(
+            out.runtime,
+            false,
+            None,
+            kv.keys()
+                .map(|k| (k.as_str(), resources.get(k).and_then(JsonValue::as_object))),
+        )?;
+        out.parse_constraints(&resources)?;
     }
     if let Some(s) = kv.get("request_id") {
         out.request_id = Some(parse_request_id(s)?);
@@ -1107,13 +1204,22 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     if let Some(s) = kv.get("wait_ready").or_else(|| kv.get("wait")) {
         out.wait_ready = Some(parse_bool_str(s, "wait_ready")?);
     }
+    if out.runtime == JobRuntime::Vivid
+        && let Some(s) = kv.get("wait")
+    {
+        set_wait_option(
+            out.runtime,
+            &mut out.wait_ready,
+            parse_bool_str(s, "wait")?,
+            "wait",
+        )?;
+    }
     if let Some(s) = kv.get("wait_timeout_ms") {
         out.wait_timeout_ms = Some(
             s.parse::<u64>()
                 .map_err(|_| format!("invalid wait_timeout_ms `{s}`"))?,
         );
     }
-    out.validate_features(kv.keys().map(String::as_str))?;
     Ok(())
 }
 
@@ -1266,11 +1372,12 @@ where
                 let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
                     if !queried.found
                         || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
-                let other_spec = queried.create_request.is_some_and(|r| {
-                    r.request_id == log_request_id
-                        && names_other_spec(r.spec_digest, requested_spec_digest)
+                let other_create = queried.create_request.is_some_and(|r| {
+                    r.runtime != job_req.runtime
+                        || (r.request_id == log_request_id
+                            && names_other_spec(r.spec_digest, requested_spec_digest))
                 });
-                if other_tenant || other_spec {
+                if other_tenant || other_create {
                     return Err(RoutedCreateError::Response(request_id_conflict(wants_json)));
                 }
                 Some(queried)
@@ -1400,12 +1507,20 @@ fn create_sandbox(
     fork_of: Option<JobId>,
 ) -> HttpResponse {
     let accept_ns = stage_trace::stamp();
-    let stream_shell =
-        req.query_param("stream_shell") == Some("1") && console::console_upgrade_requested(req);
+    let parsed = parse_create_request(req);
+    let wants_shell = req.query_param("stream_shell") == Some("1");
+    if wants_shell
+        && let Ok(p) = &parsed
+        && let Err(msg) =
+            validate_sandbox_create(p.runtime, false, None, [("stream_shell", None)].into_iter())
+    {
+        return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+    }
+    let stream_shell = wants_shell && console::console_upgrade_requested(req);
     if stream_shell && let Err(response) = console::attach_options(req, wants_json) {
         return response;
     }
-    let mut parsed = match parse_create_request(req) {
+    let mut parsed = match parsed {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);

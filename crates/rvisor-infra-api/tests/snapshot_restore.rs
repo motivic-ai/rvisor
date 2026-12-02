@@ -2859,6 +2859,14 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
 #[test]
 fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
     let stack = Stack::start_with(true);
+    let (status, body) = stack.post_as(
+        KEY_A,
+        "/v1/sandboxes?stream_shell=1",
+        r#"{"runtime":"vivid"}"#,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid_request") && body.contains("runtime `vivid` boots the worker's configured image in this slice and does not take `stream_shell`"), "{body}");
+    assert!(stack.log.list_jobs().is_empty());
     let (status, body) = stack.post_as(KEY_A, "/v1/sandboxes", r#"{"runtime":"vivid"}"#);
     assert_eq!(status, 201, "{body}");
     let id = job_id_of(&body);

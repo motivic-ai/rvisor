@@ -249,7 +249,7 @@ impl ApiRpcHandler {
             job_req.runtime,
             req.mode == CreateMode::Resume || req.manifest_digest != [0; 32],
             Some(preemption),
-            normalized_name.as_ref().map(|_| "name").into_iter(),
+            normalized_name.as_ref().map(|_| ("name", None)).into_iter(),
         )
         .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
         if !manifest_allowed(&self.state, &job_req)
