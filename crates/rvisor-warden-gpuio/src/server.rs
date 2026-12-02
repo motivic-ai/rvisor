@@ -336,7 +336,7 @@ impl WorkerHub {
     /// one an earlier fence revoked.
     fn start_ring_ioctl(&self, ring: &IoctlRing) -> Option<RunningIoctl<'_>> {
         self.gate
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |gate| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |gate| {
                 (gate & FENCED == 0).then_some(gate + 1)
             })
             .ok()?;
