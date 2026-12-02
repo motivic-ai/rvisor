@@ -171,7 +171,7 @@ pub const METRICS: &[(&str, bool, &str)] = &[
     (
         "cache_dropped_bytes",
         false,
-        "bytes of the files whose page cache was dropped before the restores",
+        "bytes of the snapshot files whose page cache was dropped before each restore (everything written to the store since the image import; the guest image stays cached in every column)",
     ),
     (
         "source_peak_rss_bytes",
@@ -204,7 +204,7 @@ pub struct GpuParityConfig {
     pub gpuio_broker: Option<PathBuf>,
     pub cuda_checkpoint: Option<PathBuf>,
     pub runsc: Option<PathBuf>,
-    /// Drop the page cache of the snapshot's files before the restore.
+    /// Drop the page cache of every snapshot file in the store before each restore.
     pub drop_cache: bool,
 }
 
@@ -493,7 +493,7 @@ impl GpuParityReport {
         let mut out = String::new();
         out.push_str("=== rvisor GPU checkpoint parity scoreboard ===\n");
         out.push_str(&format!(
-            "kernel: {} | driver: {} | gpu: {} | snapshot page cache before restore: {}\n",
+            "kernel: {} | driver: {} | gpu: {} | snapshot page cache before each restore: {}\n",
             self.kernel,
             self.driver_version.as_deref().unwrap_or("unknown"),
             self.gpu_name.as_deref().unwrap_or("unknown"),
@@ -749,22 +749,29 @@ fn list_files(dir: &Path) -> Result<Listing, String> {
     Ok(files)
 }
 
+/// The files under `dir` that `before` does not have as they are now, and their total length.
+fn new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64), String> {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    for (path, state) in list_files(dir)? {
+        if before.get(&path) != Some(&state) {
+            bytes += state.0;
+            files.push(path);
+        }
+    }
+    Ok((files, bytes))
+}
+
 /// `fsync`s every file under `dir` that `before` does not have as it is now, and the
 /// directories holding them. Returns those files and their total length.
 fn fsync_new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64), String> {
-    let mut files = Vec::new();
-    let mut bytes = 0u64;
+    let (files, bytes) = new_files(dir, before)?;
     let mut dirs = Vec::new();
-    for (path, state) in list_files(dir)? {
-        if before.get(&path) == Some(&state) {
-            continue;
-        }
-        fs::File::open(&path)
+    for path in &files {
+        fs::File::open(path)
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("fsync {}: {e}", path.display()))?;
-        bytes += state.0;
         dirs.extend(path.parent().map(Path::to_path_buf));
-        files.push(path);
     }
     dirs.sort();
     dirs.dedup();
@@ -776,10 +783,25 @@ fn fsync_new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64), 
     Ok((files, bytes))
 }
 
-/// Drops the page cache of each file, one file at a time (`dd iflag=nocache count=0`), so
-/// nothing else on a shared host is touched.
+/// Drops the page cache of each file, one file at a time (`POSIX_FADV_DONTNEED`, through
+/// `dd iflag=nocache count=0` when it takes privilege to open the file), so nothing else on a
+/// shared host is touched.
 fn drop_page_cache(files: &[PathBuf], use_sudo: bool) -> Result<(), String> {
     for f in files {
+        if !use_sudo {
+            fs::File::open(f)
+                .and_then(|file| {
+                    file.sync_all()?;
+                    Ok(rustix::fs::fadvise(
+                        &file,
+                        0,
+                        None,
+                        rustix::fs::Advice::DontNeed,
+                    )?)
+                })
+                .map_err(|e| format!("drop page cache of {}: {e}", f.display()))?;
+            continue;
+        }
         let status = privileged_cmd(use_sudo, "dd")
             .arg(format!("if={}", f.display()))
             .args(["iflag=nocache", "count=0", "status=none"])
@@ -791,6 +813,18 @@ fn drop_page_cache(files: &[PathBuf], use_sudo: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Drops the page cache of everything each directory has gained since its listing, whichever
+/// snapshot or repeat wrote it. Returns the bytes of those files.
+fn drop_caches_since(stores: &[(&Path, &Listing)], use_sudo: bool) -> Result<f64, String> {
+    let mut total = 0u64;
+    for (dir, before) in stores {
+        let (files, bytes) = new_files(dir, before)?;
+        drop_page_cache(&files, use_sudo)?;
+        total += bytes;
+    }
+    Ok(total as f64)
 }
 
 /// `root` and its descendants.
@@ -947,6 +981,8 @@ struct WardenCtx<'a> {
     image: &'a AssembledGuestImage,
     driver: &'a str,
     gpu_spec: &'a str,
+    /// The store as the image import left it: what a restore's cache drop leaves alone.
+    image_files: &'a Listing,
     drop_cache: bool,
 }
 
@@ -1275,13 +1311,14 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     broker1.kill_and_wait();
     let mut lines = log_snapshot(&log1);
 
-    if ctx.drop_cache {
-        drop_page_cache(&stop.files, false)?;
-        drop_page_cache(&live.files, false)?;
-        row.set("cache_dropped_bytes", (stop.bytes + live.bytes) as f64);
-    } else {
-        row.set("cache_dropped_bytes", 0.0);
-    }
+    let drop_caches = || {
+        if ctx.drop_cache {
+            drop_caches_since(&[(blob_dir, ctx.image_files)], false)
+        } else {
+            Ok(0.0)
+        }
+    };
+    row.set("cache_dropped_bytes", drop_caches()?);
     let from_stop = restore_warden(
         ctx,
         tmp.path(),
@@ -1291,6 +1328,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         last_seq(&lines)?,
         Some(row),
     )?;
+    drop_caches()?;
     let from_live = restore_warden(
         ctx,
         tmp.path(),
@@ -1551,14 +1589,17 @@ fn run_runsc(
     wait_exit(&mut child, Duration::from_secs(60), "runsc run")?;
     let mut lines = log_snapshot(&log);
 
-    if drop_cache {
-        drop_page_cache(&stop.files, ctx.use_sudo)?;
-        drop_page_cache(&live.files, ctx.use_sudo)?;
-        row.set("cache_dropped_bytes", (stop.bytes + live.bytes) as f64);
-    } else {
-        row.set("cache_dropped_bytes", 0.0);
-    }
+    let empty = Listing::new();
+    let drop_caches = || {
+        if drop_cache {
+            drop_caches_since(&[(&stop_dir, &empty), (&live_dir, &empty)], ctx.use_sudo)
+        } else {
+            Ok(0.0)
+        }
+    };
+    row.set("cache_dropped_bytes", drop_caches()?);
     let from_stop = ctx.restore(&id("dst"), &bundle, &stop_dir, last_seq(&lines)?)?;
+    drop_caches()?;
     let from_live = ctx.restore(
         &id("dst-live"),
         &bundle,
@@ -1667,7 +1708,8 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
             let gpu_spec = select_host_gpu(&discover_host_gpus()?, None)?.to_warden_gpu_spec();
             let image =
                 assemble_ckpt_guest_image(tmp.path(), &driver, &ckpt, &helper, Some(&ptx), &stop)?;
-            Ok::<_, String>((warden, broker, driver, gpu_spec, image))
+            let image_files = list_files(&image.blob_dir)?;
+            Ok::<_, String>((warden, broker, driver, gpu_spec, image, image_files))
         })();
         match parts {
             Ok(p) => Some(p),
@@ -1708,7 +1750,7 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
                         &mut row,
                     ),
                     "warden" => {
-                        let (warden, broker, driver, gpu_spec, image) =
+                        let (warden, broker, driver, gpu_spec, image, image_files) =
                             warden_parts.as_ref().expect("checked above");
                         let ctx = WardenCtx {
                             warden,
@@ -1716,6 +1758,7 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
                             image,
                             driver,
                             gpu_spec,
+                            image_files,
                             drop_cache: config.drop_cache,
                         };
                         run_warden(&ctx, mib, run, &mut row)
@@ -1978,5 +2021,19 @@ mod tests {
         assert_eq!(bytes, 16);
         let (again, _) = fsync_new_files(tmp.path(), &list_files(tmp.path()).unwrap()).unwrap();
         assert!(again.is_empty());
+    }
+
+    #[test]
+    fn a_cache_drop_covers_everything_gained_since_the_listing_whoever_wrote_it() {
+        let tmp = TempDirGuard::new("rvisor-gpu-parity-test").unwrap();
+        fs::write(tmp.path().join("image"), [0u8; 10]).unwrap();
+        let image = list_files(tmp.path()).unwrap();
+        fs::create_dir(tmp.path().join("d")).unwrap();
+        fs::write(tmp.path().join("first-snapshot"), [0u8; 20]).unwrap();
+        fs::write(tmp.path().join("d/second-snapshot"), [0u8; 30]).unwrap();
+        let dropped = drop_caches_since(&[(tmp.path(), &image)], false).unwrap();
+        assert_eq!(dropped, 50.0);
+        let all = drop_caches_since(&[(tmp.path(), &Listing::new())], false).unwrap();
+        assert_eq!(all, 60.0);
     }
 }
