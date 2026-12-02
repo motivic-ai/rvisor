@@ -22,9 +22,10 @@ use rvisor_ring::{
 };
 use rvisor_worker_pager::{
     ExternalRangeStoreFetcher, PAGER_CLIENT_SPIN_BUDGET, PAGER_PROTO_VERSION, PagerBlobStore,
-    PagerCacheBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PrefetchRange,
-    SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList, WorkingSetRecorder,
-    apply_working_set_prefetch, default_pager_ring_config, file_charge, run_pager_main,
+    PagerCache, PagerCacheBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError,
+    PrefetchRange, SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList,
+    WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config, file_charge,
+    run_pager_main,
 };
 
 // ---------------------------------------------------------------------------
@@ -632,7 +633,7 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     // Sandbox A drops its b1 descriptors -> b1 (512 KiB, LRU) is evicted on the next eviction
     // pass, leaving b4 (256 KiB) <= 512 KiB!
     drop((res_a1_before, res_a1_u0_after, res_a1_u1_after));
-    daemon2.cache().evict_to_budget();
+    evict_until(daemon2.cache(), || !daemon2.cache().contains_blob(&b1));
     assert!(!daemon2.cache().contains_blob(&b1));
     assert!(daemon2.cache().contains_blob(&b4));
     assert_eq!(daemon2.cache_stats().accounted_bytes, 256 * 1024);
@@ -650,6 +651,19 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     assert!(reboot_stats.boot_cache_discarded);
     assert_eq!(reboot_stats.recovered_blobs, 0);
     assert_eq!(reboot_stats.accounted_bytes, 0);
+}
+
+/// Evict until `settled` holds. A child that another test has forked keeps copies of this
+/// process's descriptors until it execs, and a blob whose file is open anywhere is not evicted.
+fn evict_until(cache: &PagerCache, settled: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cache.evict_to_budget();
+        if settled() || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn budget_cfg(cache_dir: &Path, max_cache_bytes: u64) -> PagerConfig {
@@ -699,14 +713,14 @@ fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
 
     let last = held.pop().unwrap();
     drop(held);
-    cache.evict_to_budget();
+    evict_until(cache, || cache.stats().accounted_bytes <= budget);
     let s = cache.stats();
     assert_eq!(s.accounted_bytes, budget);
     assert_eq!((s.held_blobs, s.held_bytes), (0, 0));
     assert!(cache.contains_blob(&blobs[2]));
 
     drop(last);
-    cache.evict_to_budget();
+    evict_until(cache, || cache.stats().accounted_bytes <= budget);
     assert!(cache.stats().accounted_bytes <= budget);
 }
 
@@ -1119,7 +1133,7 @@ fn a_job_locking_its_descriptor_stalls_no_other_job() {
     }
     drop((files, v));
     daemon.unregister_sandbox(victim);
-    daemon.cache().evict_to_budget();
+    evict_until(daemon.cache(), || !daemon.cache().contains_blob(&blob));
     assert!(!daemon.cache().contains_blob(&blob));
 }
 
