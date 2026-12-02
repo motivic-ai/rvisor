@@ -131,17 +131,17 @@ rc=0
 for t in /tests/*; do
     "$t" --list --format terse > /el2/all || rc=1
     "$t" --list --ignored --format terse > /el2/ignored || rc=1
-    while read -r name; do
+    while IFS= read -r name; do
         /bin/busybox grep -q -x -F -- "$name: test" /el2/all &&
             ! /bin/busybox grep -q -x -F -- "$name: test" /el2/ignored && echo "$name" >> /el2/runs
     done < /el2/required
     "$t" --test-threads=1 --nocapture || rc=1
 done
-while read -r name; do
+while IFS= read -r name; do
     /bin/busybox grep -q -x -F -- "$name" /el2/runs ||
         { echo "arm64_el2: required test did not run: $name"; rc=1; }
 done < /el2/required
-read -r token < /el2/token
+IFS= read -r token < /el2/token
 echo "el2-exit=$rc $token"
 /bin/busybox poweroff -f
 EOF
