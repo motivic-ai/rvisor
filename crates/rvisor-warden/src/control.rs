@@ -315,6 +315,7 @@ where
     // guest completion, incoming control commands, `Terminate` grace deadlines,
     // dynamic `LeaseFence` monitoring, and host termination signals.
     let mut term_state = TerminationState::default();
+    let mut execs = Vec::new();
     let mut snapshots = SnapshotRunner {
         server: server.handle(),
         blob_dir: args.blob_dir.clone(),
@@ -341,7 +342,7 @@ where
                     break;
                 }
                 MonitorEvent::Command(cmd) => {
-                    on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
+                    on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
                 }
             }
         }
@@ -381,7 +382,7 @@ where
         match event_rx.recv_timeout(wait) {
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
             Ok(MonitorEvent::Command(cmd)) => {
-                on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
+                on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -402,6 +403,9 @@ where
     // and extents were already reaped/released inside the runner before sending
     // `SandboxCompletion`).
     snapshots.join();
+    for exec in execs {
+        let _ = exec.join();
+    }
     sandbox.finish_after_completion();
     if let Some(h) = cleanup.guest_bridge.take() {
         let _ = h.join();
@@ -639,10 +643,43 @@ fn on_running_command(
     sandbox: &RunningSandbox,
     term_state: &mut TerminationState,
     snapshots: &mut SnapshotRunner,
+    execs: &mut Vec<thread::JoinHandle<()>>,
 ) {
     match cmd {
         ControlCommand::Terminate(WardenTerminate { grace_ms }) => {
             term_state.apply_terminate(sandbox, grace_ms);
+        }
+        ControlCommand::Exec {
+            request,
+            client_id,
+            correlation_id,
+        } => {
+            execs.retain(|task| !task.is_finished());
+            let server = snapshots.server.clone();
+            let fail = |code, message: &str| {
+                let _ = snapshots.server.notify_exec_result(
+                    client_id,
+                    correlation_id,
+                    rvisor_protocol::WardenExecResult::Failed {
+                        code,
+                        message: message.into(),
+                    },
+                );
+            };
+            if execs.len() >= 16 {
+                fail(-16, "too many concurrent sandbox execs");
+                return;
+            }
+            let executor = sandbox.executor.clone();
+            match thread::Builder::new()
+                .name("warden-exec".into())
+                .spawn(move || {
+                    let result = executor.exec(request);
+                    let _ = server.notify_exec_result(client_id, correlation_id, result);
+                }) {
+                Ok(thread) => execs.push(thread),
+                Err(_) => fail(-16, "could not start sandbox exec"),
+            }
         }
         ControlCommand::Snapshot {
             request,
