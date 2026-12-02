@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
-use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
+use rvisor_kernel_abi::signal::{SIGKILL, SIGSEGV, SigInfo, SigSet};
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
 use rvisor_kernel_arch::x86_64::is_guest_user_addr;
@@ -637,6 +637,13 @@ impl Kernel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(task);
+    }
+
+    fn files_shared(&self, task: Handle<Task>) -> bool {
+        self.shared_files_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&task)
     }
 
     pub(crate) fn take_files_shared(&self, task: Handle<Task>) -> bool {
@@ -2049,6 +2056,8 @@ fn execve_inner(
     let me = ctx.owner.handle();
     let tg = ctx.thread_group;
     let tasks = ctx.tasks;
+    // Counted before the claim: every other thread alive now dies by it, zapped or not.
+    let alone = tasks.thread_group_live_tasks(tg) == Some(1);
     if !kernel.begin_exec(me, tg) {
         let _ = ctx.mm.put_address_space(ctx.thread, new_as);
         return Err(Errno::EINTR);
@@ -2069,6 +2078,23 @@ fn execve_inner(
     }
     kernel.end_exec(tg);
 
+    // Unshare after siblings exit so their references and the sharers' last fd changes
+    // are accounted for. Do it before the image switch so refusal keeps the old image.
+    let new_ft = match ctx.fd_table {
+        Some(ft) if kernel.files_shared(me) && Arc::strong_count(ft) > 1 => {
+            Some(vfs.clone_fd_table(ctx.thread, ft).inspect_err(|_| {
+                if !alone {
+                    tasks.initiate_group_exit(
+                        tg,
+                        crate::signal::encode_signal_exit_status(SIGSEGV, false),
+                    );
+                }
+                let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+            })?)
+        }
+        _ => None,
+    };
+
     let old_as = tasks
         .swap_address_space(me, new_as)
         .unwrap_or(ctx.address_space);
@@ -2086,11 +2112,8 @@ fn execve_inner(
     }
     tasks.clear_robust_list(ctx.owner);
     if let Some(ft) = ctx.fd_table {
-        // Linux `unshare_files`: if this process shares its fd table with another
-        // process (e.g. `clone(CLONE_FILES | CLONE_VFORK)`), clone it before closing
-        // `O_CLOEXEC` descriptors so the other process's descriptors stay intact.
-        if kernel.take_files_shared(me) && Arc::strong_count(ft) > 1 {
-            let new_ft = vfs.clone_fd_table(ctx.thread, ft)?;
+        kernel.take_files_shared(me);
+        if let Some(new_ft) = new_ft {
             vfs.close_on_exec(ctx.thread, &new_ft);
             if let Some(meta) = tasks.task_meta(ctx.thread, me) {
                 vfs.register_proc_files(meta.tgid, &new_ft);
