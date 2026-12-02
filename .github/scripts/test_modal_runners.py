@@ -103,8 +103,8 @@ class ModalPilot(unittest.TestCase):
             if serving > 8:
                 self.assertEqual(serving * 3600 / interval, runners.ASSIGNED_READS_PER_HOUR)
 
-        def reads(serving):
-            # One job that GitHub shows running for 300 simulated seconds.
+        def reads(serving, later=None):
+            # One job that GitHub shows running for 300 simulated seconds; from 100 s on serve() holds `later` jobs.
             runners.serving = serving
             sb, now, at = Mock(), [0.0], []
             sb.poll.return_value = None
@@ -114,6 +114,8 @@ class ModalPilot(unittest.TestCase):
                 if "/runners/" in path:
                     return None
                 at.append(now[0])
+                if later is not None and now[0] >= 100:
+                    runners.serving = later
                 return {"status": "in_progress" if now[0] < 300 else "completed", "runner_id": 22}
 
             with patch.object(runners, "register", return_value={"runner": {"id": 22}, "encoded_jit_config": "single"}), \
@@ -126,6 +128,7 @@ class ModalPilot(unittest.TestCase):
 
         self.assertEqual(reads(8), [float(second) for second in range(0, 301, 20)])
         self.assertEqual(reads(36), [0.0, 100.0, 200.0, 300.0])  # due at 90 s, seen by the 20-second loop
+        self.assertEqual(reads(36, later=8), [0.0] + [float(second) for second in range(100, 301, 20)])
 
     def decide(self, offers, held=0.0, limit=60, published=None, reattached=False, vm=None):
         # One job whose shard decision meets `offers`, seen `held` seconds after its assignment.
@@ -554,9 +557,10 @@ class ModalPilot(unittest.TestCase):
             future = Mock()
             future.done.return_value = True
             future.result.side_effect = [outcome]
-            seen_at_scan = []
+            seen_at_scan, held_at_scan = [], []
             def scan(repo, run, workflow_id, seen):
                 seen_at_scan.append(dict(seen))
+                held_at_scan.append(runners.serving)
                 if len(seen_at_scan) == 3:
                     raise KeyboardInterrupt
                 seen.update({"rvisor-modal-11-2": kept, "rvisor-modal-12-1": other})
@@ -564,6 +568,7 @@ class ModalPilot(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.serve(scan, future)
                 self.assertEqual(seen_at_scan[1], {"rvisor-modal-12-1": other})
+                self.assertEqual(held_at_scan, [0, 0, 0])  # counted after the finished runner was reaped
 
     def test_after_a_restart_running_jobs_are_reattached_before_queued_ones_take_the_slots(self):
         def offer(job_id, status):
