@@ -631,6 +631,10 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         }
     }
 
+    fn has_state_snapshot(&self) -> bool {
+        self.snapshot_provider.is_some()
+    }
+
     fn compaction_status(&self) -> Option<(u64, u64, u64)> {
         self.compaction_status_provider.as_ref().map(|p| p())
     }

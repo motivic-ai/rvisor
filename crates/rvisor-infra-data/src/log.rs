@@ -241,6 +241,13 @@ pub trait DataLog: Send + Sync {
         Ok(None)
     }
 
+    /// Whether [`Self::state_snapshot`] returns one, without building it. A service on such a
+    /// log replaces every catalog entry when it takes leadership; on any other log the entries
+    /// stay across terms.
+    fn has_state_snapshot(&self) -> bool {
+        false
+    }
+
     /// Return `(applied_index, snapshot_index, applied_bytes)` for replicated logs that support
     /// automatic background compaction, or `None` when automatic compaction does not apply
     /// (such as single-node [`LocalWalDataLog`]).

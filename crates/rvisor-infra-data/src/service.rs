@@ -1757,8 +1757,12 @@ impl DataService {
     }
 
     #[inline]
+    /// The term a pipelined write through `entry` is pinned to. Taking leadership on a log with
+    /// snapshots replaces every entry, so an entry is good for the term it was built in and a
+    /// write through an older one must be refused. A log without snapshots keeps its entries
+    /// across terms; there `None` leaves the pin to the log, at the moment of submission.
     fn expected_entry_term(&self, entry: &ObjectEntry) -> Option<LeaderTerm> {
-        (self.log.is_replicated() && entry.synced_term != 0)
+        (self.log.has_state_snapshot() && entry.synced_term != 0)
             .then_some(LeaderTerm(entry.synced_term))
     }
 
