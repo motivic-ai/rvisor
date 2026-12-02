@@ -1207,7 +1207,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      --hold-sandbox-socket   bind --admin-socket first and defer binding --socket (and writing --addr-file /\n                                             printing listening=...) until the worker sends admin READY (requires --socket and --admin-socket).\n\
                      --max-job-bytes <N>     bytes of cache files one job may be handed over its whole life\n\
                                              (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
-                                             up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
+                                             up to 256 KiB units, plus 8 KiB per file; nothing is refunded until the job is unregistered,\n\
                                              and a resolve past the bound fails.\n\
                      --max-tenant-bytes <N>  per-tenant byte budget across active jobs of a tenant (default: unlimited).\n\
                                              Shared (BlobId, generation) files across jobs of the same tenant are charged once.\n\
