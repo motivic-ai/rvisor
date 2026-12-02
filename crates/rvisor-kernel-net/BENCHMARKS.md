@@ -20,7 +20,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **Burst recovery** | One flow overshoots a 512 KiB drop-tail queue in slow start (section 8, virtual time); recovery without RTOs (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- burst` (`-- bulk`, `-- netstack`) | Linux 6.18.58 (virtual time; 8 A/B pairs for cost) | `00ed633` | [Below](#recovery-from-a-burst-of-drops-at-a-bounded-queue) |
 | **Slow-start overshoot (Phase 2 Step 9)** | Same-run comparison of today's slow start vs HyStart++ RFC 9406 (`4 ms`) vs lower-floor HyStart++ (`500 us`/`250 us`) vs `1 MiB max_sndbuf` (section 9, 20 interleaved rounds + `guest_tcp_3col` 20 interleaved L2 pairs & full L1–L4) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- slowstart`; `RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=20 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` | Linux 6.18.58 (20 interleaved rounds / pairs) | `net-step9-hystart` (on `1817a7cb`) | [Below](#phase-2-step-9-tcp-slow-start-overshoot-comparison) |
 | **Native arm64** | First arm64 run of `t2_tcp_bench` and `tls_split`, one invocation each (issue `#373`) | `cargo bench -q -p rvisor-kernel-net --bench t2_tcp_bench`, then `--bench tls_split` | Linux 7.0.0 arm64, Neoverse-V1 (1x) | `3cd2f55` | [Below](#native-arm64-run-of-t2_tcp_bench-and-tls_split-issue-373) |
-| **Unix cycle collector** | VFS scan, close-triggered collection and concurrent datagram latency at 1k–100k bystanders | `cargo bench -p rvisor-kernel-net --bench unix_gc` | Linux 7.0.0 x86_64 (3x, and one later run) | `57216ede` | [Below](#unix-socket-cycle-collector-cost-of-a-collection) |
+| **Unix cycle collector** | VFS scan, close-triggered collection and concurrent datagram latency at 1k–100k bystanders | `cargo bench -p rvisor-kernel-net --bench unix_gc` | Linux 7.0.0 x86_64 (3x, and two later runs) | `57216ede` | [Below](#unix-socket-cycle-collector-cost-of-a-collection) |
 
 ---
 
@@ -3982,7 +3982,7 @@ done
 Each N gets a fresh VFS and network subsystem. All socket operations go through the VFS seam. A row's last two columns give cumulative collections, endpoints collected and drain-pass-limit hits, sampled before and after the case.
 
 - **Single collection.** Each row averages 32 individually timed operations (`UNIX_GC_SCANS`). The empty and rescue rows time `collect_unix_garbage` directly. In the rescue row, 1,000 of the N endpoints have their only references queued as rights at one additional open receiver. Every pass checks the exact scanned, candidate, rescued and collected counts. The cycle row adds a connected datagram pair with a reference to each endpoint in its peer’s queue. The first close scans while the peer is still rooted. Its time is excluded and its scan appears in `setup_scans`. The timer surrounds the second `Vfs::close`, including the automatic scan and final releases. Each timed close checks for one scan and two collected endpoints. The denominator in ns/live is N, N + 1 and N + 2 for empty, rescue and cycle respectively.
-- **Guest loop.** Each iteration creates and abstract-binds a socket, optionally sends its own FD to itself, then closes it. The loop runs for four seconds (`UNIX_GC_LOOP_SECS`). The iteration mean includes setup, loop timing and a quiescent point. A nested timer measures the close alone.
+- **Guest loop.** Each iteration creates and abstract-binds a socket, optionally sends its own FD to itself, then closes it. Growth of the file-description table during the loop can call the benchmark's stub host for a zeroed region, so that allocation is inside the loop rows and inside the other task's load in the round-trip rows; a round trip itself allocates no descriptor. The loop runs for four seconds (`UNIX_GC_LOOP_SECS`). The iteration mean includes setup, loop timing and a quiescent point. A nested timer measures the close alone.
 - **Round trip.** One registered thread sends 64 bytes from A to B on a connected datagram pair, receives at B, echoes the bytes and receives at A. Each latency sample spans those four seam calls. The throughput timer covers the sampling loop, including recording each latency and reporting quiescent points. After a warm-up round trip, the thread runs alone, with one registered thread doing back-to-back self-send iterations, or with one doing the plain iterations. Concurrent starts use a barrier. The worker finishes its current iteration at shutdown. Each phase lasts at least nine seconds (`UNIX_GC_RTT_SECS`) and 2,000 round trips. Percentiles use nearest rank within each run.
 
 ### Raw benchmark output
@@ -4119,25 +4119,58 @@ rtt 100000 plain 4794241 5247538 1782 2655 10041 314119 532693 22614/22582/0 226
 scan 100000 rescue 100001 32 2994257 29.94 0 22614/22582/0 22646/22582/0
 ```
 
+Run 5, one invocation on the same VM type at `5b4f1e94`, which adds three assertions to the benchmark (the first close of the cycle case runs one collection and collects nothing; the loop and the other task did at least one iteration) and changes nothing that is timed. It exited 0. It is not in the medians or ranges either.
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 22194 22.19 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 23197 23.15 32 32/0/0 96/64/0
+loop 1000 self 172258 23221 22551 1.00 1.00 96/64/0 172354/172322/0
+loop 1000 plain 5635654 710 361 0.00 0.00 172354/172322/0 172354/172322/0
+rtt 1000 alone 12624611 0 643 684 1178 328437 1402734 172354/172322/0 172354/172322/0
+rtt 1000 self 2566 369571 2973337 12552082 15428759 16680021 285 172354/172322/0 541925/541893/0
+rtt 1000 plain 4448404 5140643 1906 3053 11828 134910 494267 541925/541893/0 541925/541893/0
+scan 1000 rescue 1001 32 96098 96.00 0 541925/541893/0 541957/541893/0
+scan 10000 empty 10000 32 271082 27.11 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 252988 25.29 32 32/0/0 96/64/0
+loop 10000 self 16959 235874 233396 1.00 1.00 96/64/0 17055/17023/0
+loop 10000 plain 5630887 710 361 0.00 0.00 17055/17023/0 17055/17023/0
+rtt 10000 alone 12417060 0 656 695 1878 318136 1379673 17055/17023/0 17055/17023/0
+rtt 10000 self 6826 38080 1051 15977214 32018987 48494618 758 17055/17023/0 55135/55103/0
+rtt 10000 plain 5002581 5279257 1651 2844 11452 498198 555842 55135/55103/0 55135/55103/0
+scan 10000 rescue 10001 32 354160 35.41 0 55135/55103/0 55167/55103/0
+scan 100000 empty 100000 32 2618003 26.18 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2551260 25.51 32 32/0/0 96/64/0
+loop 100000 self 1389 2880579 2872525 1.00 1.00 96/64/0 1485/1453/0
+loop 100000 plain 5549956 721 364 0.00 0.00 1485/1453/0 1485/1453/0
+rtt 100000 alone 12385657 0 659 696 1957 416920 1376184 1485/1453/0 1485/1453/0
+rtt 100000 self 2432 3570 1003 83685129 192333420 303714694 268 1485/1453/0 5055/5023/0
+rtt 100000 plain 4961164 5466765 1681 2736 10988 96079 551240 5055/5023/0 5055/5023/0
+scan 100000 rescue 100001 32 3047467 30.47 0 5055/5023/0 5087/5023/0
+```
+
 ### What these numbers show
 
 Tables give the median of runs 1 to 3, with the minimum and maximum in brackets. Collection and loop times are arithmetic means within each run. A single value means all three runs agreed at the displayed precision.
 
-| Bystanders | Case | ns/collection | ns/live endpoint |
+| Initial sockets (N) | Case | ns/collection | ns/live endpoint |
 |---|---|---|---|
 | 1,000 | empty | 22,206 [22,094–22,338] | 22.21 [22.09–22.34] |
-| 1,000 | cycle | 23,865 [22,750–24,791] | 23.82 [22.70–24.74] |
+| 1,000 | cycle (whole close) | 23,865 [22,750–24,791] | 23.82 [22.70–24.74] |
 | 1,000 | rescue | 96,533 [94,782–97,415] | 96.44 [94.69–97.32] |
 | 10,000 | empty | 232,770 [232,450–236,346] | 23.28 [23.25–23.63] |
-| 10,000 | cycle | 238,899 [234,379–239,472] | 23.89 [23.43–23.94] |
+| 10,000 | cycle (whole close) | 238,899 [234,379–239,472] | 23.89 [23.43–23.94] |
 | 10,000 | rescue | 358,729 [350,416–366,741] | 35.87 [35.04–36.67] |
 | 100,000 | empty | 2,581,328 [2,535,108–2,591,792] | 25.81 [25.35–25.92] |
-| 100,000 | cycle | 2,506,777 [2,485,202–2,536,503] | 25.07 [24.85–25.36] |
+| 100,000 | cycle (whole close) | 2,506,777 [2,485,202–2,536,503] | 25.07 [24.85–25.36] |
 | 100,000 | rescue | 3,017,578 [3,016,487–3,061,360] | 30.18 [30.16–30.61] |
 
-Increasing N by 100× increased the median empty scan from 22.206 µs to 2.581 ms (116×). Time per live endpoint rose from 22.21 to 25.81 ns. Rescuing 1,000 reachable candidates took longer than the empty scan at every N. The cycle row includes ordinary close and release work and immediately follows a setup scan. At N = 1,000 its run-to-run spread (2,041 ns) exceeds its median difference from the empty scan (1,659 ns), so that difference is inconclusive.
+Increasing N by 100× increased the median empty scan from 22.206 µs to 2.581 ms (116×). The empty scan's time per live endpoint rose from 22.21 to 25.81 ns; the rescue medians are 96.44, 35.87 and 30.18 ns per live endpoint. N is the number of sockets created first: the rescue case has N − 1,000 bystanders, 1,000 candidates and one more receiver, and the cycle row times a whole close, not a collection alone. The first phase of a collection walks the table's slot array, holes included; the later phases depend on the candidates and what is queued on them. Rescuing 1,000 reachable candidates took longer than the empty scan at every N. The cycle row includes ordinary close and release work and immediately follows a setup scan. At N = 1,000 its run-to-run spread (2,041 ns) exceeds its median difference from the empty scan (1,659 ns), so that difference is inconclusive.
 
-| Bystanders | Case | ns/iteration | ns/close | Scans/iteration | Collected/iteration |
+| Initial sockets (N) | Case | ns/iteration | ns/close | Scans/iteration | Collected/iteration |
 |---|---|---|---|---|---|
 | 1,000 | self | 23,189 [23,167–23,434] | 22,494 [22,480–22,741] | 1 | 1 |
 | 1,000 | plain | 704 [700–707] | 361 [360–364] | 0 | 0 |
@@ -4148,7 +4181,7 @@ Increasing N by 100× increased the median empty scan from 22.206 µs to 2.581 m
 
 Every self-send iteration triggered one full scan and collected one endpoint. Every plain iteration left both counters unchanged. At N = 100,000 the median self-send iteration took 2.512 ms, including 2.504 ms in the close. The plain iteration took 726 ns, including 369 ns in the close. No measured case hit the drain-pass limit.
 
-| Bystanders | Background | p50 (ns) | p99 (ns) | p99.9 (ns) | Max (ns) | Trips/s |
+| Initial sockets (N) | Background | p50 (ns) | p99 (ns) | p99.9 (ns) | Max (ns) | Trips/s |
 |---|---|---|---|---|---|---|
 | 1,000 | alone | 623 [619–623] | 663 [663–706] | 1,916 [1,013–2,409] | 992,351 [969,082–997,529] | 1,448,855 [1,447,249–1,457,080] |
 | 1,000 | self | 1,569,926 [1,221,612–3,166,771] | 14,334,932 [10,825,977–15,688,809] | 17,295,075 [14,636,351–20,925,107] | 19,023,670 [18,999,017–23,762,643] | 290 [245–417] |
@@ -4164,7 +4197,13 @@ With the other task collecting, the median p99 was 14.335 ms at N = 1,000 and 15
 
 At N = 100,000 in run 2, half the round trips completed within 695 ns, yet p99 reached 112.269 ms. The worker completed 6,059 collecting iterations during 2,000 foreground round trips. The p50 alone gives little indication of the time spent waiting in the tail. The spread also exceeds the median gaps for collecting p50 against both controls at N = 1,000, collecting p50 against alone at N = 100,000, and the plain-versus-alone maxima at N = 10,000 and 100,000. Those differences are inconclusive.
 
-**Run 4 against the tables.** Its collection and loop rows are within 3% of the ranges above. Its round-trip rows with the other task collecting are not at the two larger sizes. At N = 10,000 p99 was 74.998 ms and the maximum 184.997 ms, against ranges of 11.492–19.341 ms and 32.010–34.565 ms. At N = 100,000 p99 was 818.578 ms, p99.9 2.514 s and the maximum 3.437 s, against ranges of 31.328–152.423 ms, 65.306–205.413 ms and 94.501–247.931 ms; throughput was 38 trips/s. At N = 1,000 the row is inside the ranges, except its maximum, which is lower at 16.502 ms. Over four runs the collecting p99 at N = 100,000 therefore spans 31 ms to 819 ms. The runs settle that a task collecting back to back delays another task's round trips by milliseconds or more at every size measured; they do not settle by how much. One collection at N = 100,000 takes about 2.6 ms, so the 3.437 s round trip waited through more than a thousand of the other task's collections.
+**Runs 4 and 5 against the tables.** Run 4's collection and loop rows are within 3% of the ranges above. Run 5's are too, except four: the empty scan at N = 10,000 (271,082 ns against a range ending at 236,346), the cycle close at N = 10,000 (252,988 ns against 239,472), and the self-send loop at N = 100,000 (2,880,579 ns per iteration and 2,872,525 ns per close against 2,559,931 and 2,551,145). The round-trip rows with the other task collecting move more. In run 4, at N = 10,000 p99 was 74.998 ms and the maximum 184.997 ms, against ranges of 11.492–19.341 ms and 32.010–34.565 ms; at N = 100,000 p99 was 818.578 ms, p99.9 2.514 s and the maximum 3.437 s, against ranges of 31.328–152.423 ms, 65.306–205.413 ms and 94.501–247.931 ms, at 38 trips/s; at N = 1,000 the row is inside the ranges, except its maximum, which is lower at 16.502 ms. In run 5 the p99s are inside the ranges at all three sizes (12.552 ms, 15.977 ms, 83.685 ms) and the maxima at N = 10,000 and 100,000 are above them (48.495 ms, 303.715 ms).
+
+Over the five runs the collecting p99 was 10.826–15.689 ms at N = 1,000, 11.492–74.998 ms at N = 10,000 and 31.328–818.578 ms at N = 100,000, while the median trip at the two larger sizes stayed near a microsecond (p50 0.971–1.519 µs and 0.642–1.047 µs). So a task that collects back to back gives another task a p99 of 10 ms or more at every size measured, and these runs do not settle how much more. The longest trip, 3.437 s in run 4, is 1,322 times the mean duration of one collection at that size (2.6 ms). Nothing in the benchmark counts the collections that ran during one trip or separates waiting for the lock from being descheduled.
+
+### Decided
+
+The collector in #1915 is kept as measured here. A close starts a collection only when the socket closed is in flight, has no external pin left and itself holds queued rights, so the cost is paid by sandboxes that do that, and inside them. A collection that visits only the sockets in flight would remove the dependence on N at the price of an index kept exact on every send, receive, drop and restore; it is not scheduled, and this benchmark is its baseline. One explicit collection inside a snapshot's stop costs about 25 ns per live Unix socket on this machine.
 
 ### Not measured
 
