@@ -23,7 +23,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_net::abi::{
     AF_UNIX, DeferredActions, Errno, MsgFlags, PeerCredentials, SOCK_DGRAM, SOCK_STREAM, net_errno,
 };
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, SOCK_CLOEXEC};
 use rvisor_kernel_net::unix::types::{RecvControlLimit, UnixAddr};
 use rvisor_kernel_net::vfs_seam::{NetSubsystem, SendMsgControl};
@@ -166,7 +166,7 @@ impl TestSandbox {
             .unwrap();
         let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
         let fds = FdTable::with_default_limit();
-        let net = NetSubsystem::new_default(SandboxId::new(1, id));
+        let net = NetSubsystem::new_default(JobId::new(1, id));
         net.register_with_vfs(&vfs);
         Self {
             _domain: domain,
