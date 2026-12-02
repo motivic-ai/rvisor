@@ -11,14 +11,16 @@
 # `rvisor-kernel-platform`; must match `^[a-z][a-z0-9-]*$`).
 # Optional `EL2_FILES` names a host directory whose regular files directly inside it, other than
 # dotfiles, are copied into the guest at `/files` (a relative path is taken from the repository
-# root).
+# root; a symlink to a regular file is copied as that file).
 # Optional `EL2_GUEST_ENV` holds space-separated `NAME=value` pairs exported by `/init` before
 # running the tests (each pair must match `^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$`).
 # Optional `EL2_MEM_MIB` is the guest's memory in MiB (default 1024).
 # Optional `EL2_DENY` is a fixed string on one line; the run fails if a line of the guest's output
 # contains it (`EL2_DENY='skipping '` makes a test that skipped a failure).
-# Optional `EL2_REQUIRE` holds space-separated test names on one line; the run fails unless each
-# is a test of one of the binaries that the binary does not ignore (a binary runs every such test).
+# Optional `EL2_REQUIRE` holds space-separated test names on one line (each must match
+# `^[A-Za-z0-9_:]+$`); the run fails unless each is a test of one of the binaries that the binary
+# does not ignore (a binary runs every such test).
+# The guest's userland is BusyBox at `/bin/busybox`, with `sh`, `sleep` and `mkfifo` linked to it.
 #
 # Exits 0 only if the guest had /dev/kvm and every test binary passed, and non-zero otherwise.
 set -euo pipefail
@@ -103,7 +105,9 @@ done > "$root/el2/required"
 token=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 echo "$token" > "$root/el2/token"
 cp "$busybox" "$root/bin/busybox"
-ln -s busybox "$root/bin/sleep"
+for applet in sh sleep mkfifo; do
+    ln -s busybox "$root/bin/$applet"
+done
 if [ -n "${EL2_FILES:-}" ]; then
     mkdir -p "$root/files"
     for f in "$EL2_FILES"/*; do
