@@ -1566,6 +1566,26 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_pause_and_both_resume_forms(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            # No default client points at this server. The bound form must use its handle.
+            with rvisor.Client(srv.url) as client:
+                with rvisor.Sandbox(client=client) as sb:
+                    job_id = sb.id
+                    snap = sb.pause()
+                    self.assertEqual(sb.state, "stopped")
+                    self.assertEqual(sb.last_snapshot, snap.manifest_digest)
+                self.assertEqual(client.get_sandbox(job_id).state, "stopped")
+                self.assertIs(sb.resume(manifest_digest=snap, wait_ready=True), sb)
+                self.assertEqual((sb.id, sb.state), (job_id, "running"))
+                sb.pause()
+                with rvisor.Sandbox.resume(job_id=job_id, client=client) as by_id:
+                    self.assertIsNot(by_id, sb)
+                    self.assertEqual((by_id.id, by_id.state), (job_id, "running"))
+        finally:
+            srv.close()
+
     def test_batch_tier_within_ms_and_deadline(self) -> None:
         srv = _MockControlPlane()
         try:

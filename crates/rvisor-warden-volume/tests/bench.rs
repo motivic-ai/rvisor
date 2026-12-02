@@ -510,7 +510,10 @@ fn spawn_ring_relay_with_spin(
         let mut peer = RingVolumePeer::new(peer_ep);
         while let Ok(true) = peer.serve_one(Some(Duration::from_secs(10)), |env| srv.handle(env)) {}
     });
-    assert_eq!(transport.handshake().unwrap(), 1);
+    assert_eq!(
+        transport.handshake().unwrap(),
+        rvisor_warden_volume::VOLUME_PROTO_VERSION
+    );
     (transport, handle)
 }
 

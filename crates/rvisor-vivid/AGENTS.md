@@ -46,5 +46,6 @@ The isolated comparison is Firecracker on the same host with the same kernel, ro
 - **A device thread and a vCPU thread can touch the same queue.** Pause stops device threads at a queue boundary before state is saved.
 - **KVM records only guest writes as dirty.** What a device writes into guest RAM is not in KVM's dirty log; an incremental snapshot needs both.
 - **A Linux guest without ACPI never powers off on x86-64**: it halts with interrupts off and stays in the guest. Boot with `reboot=k` so that a reboot is a reset the monitor sees. How the guest asks for power-off there is an open question in the design document.
+- **arm64 boots a flat `Image` and a device tree (`src/arm64/`).** An arm64 `vmlinux` has virtual load addresses, so `load_elf_kernel` cannot place it; `arm64::load_image_kernel` takes the uncompressed `Image` (not `Image.gz`). Every device interrupt in the device tree is edge-triggered, because `Vm::irqfd` without a resample descriptor loses a level-triggered one (see the platform crate's `AGENTS.md`). The cpu nodes carry the MPIDR values KVM assigned (`Arm64::mpidr`), not the vCPU indices.
 - **Port I/O exists only on x86-64.** Keep it out of anything a device or the transport depends on.
 - **Hosts are cloud VMs with nested virtualisation.** Numbers from them compare Vivid with Firecracker on that host and say nothing about bare metal.

@@ -179,7 +179,13 @@ impl FullStackHarness {
             .expect("open VolumeService"),
         );
         service
-            .create_volume(volume_id, VolumeConfig::default())
+            .create_volume(
+                volume_id,
+                VolumeConfig {
+                    tenant_id: 7,
+                    ..VolumeConfig::default()
+                },
+            )
             .expect("create volume");
 
         let server = VolumeServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), service)
@@ -244,7 +250,7 @@ impl FullStackHarness {
 
         assert_eq!(
             transport.handshake().expect("RVVM handshake through relay"),
-            1
+            rvisor_infra_volume::VOLUME_PROTO_VERSION
         );
 
         let blobs = Arc::new(LocalDirBlobBridge {

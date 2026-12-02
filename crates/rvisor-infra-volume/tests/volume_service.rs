@@ -17,10 +17,11 @@ use rvisor_infra_volume::{
     ExternalObjectStore, ExternalPin, HeldLease, InMemoryBucketStore, InodeId, LeaseMode,
     ListenEndpoint, LocalWalVolumeLog, LockKind, LockResult, ManualClock, OwnershipMap, QuotaKind,
     ROOT_INODE, RecallNotice, RecallReason, SessionId, VOLUME_PROTO_VERSION, VolumeClient,
-    VolumeConfig, VolumeError, VolumeLog, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
-    VolumeServer, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, walk_reachable_blobs,
+    VolumeConfig, VolumeError, VolumeLog, VolumeMessage, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeServer, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot,
+    WireVolumeError, walk_reachable_blobs,
 };
-use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, WireError};
 
 struct TempDir(PathBuf);
 
@@ -121,10 +122,10 @@ fn close_to_open_recall_stale_epoch_and_shared_mmap_rules() {
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
 
     let (sess_a, term_a, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (sess_b, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
         .unwrap();
     assert_eq!(term_a, LeaderTerm(1));
 
@@ -426,10 +427,10 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
     let vol = 20;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (sess_a, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (sess_b, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
         .unwrap();
 
     // Create two top-level dirs `dir_a` and `dir_b`.
@@ -706,10 +707,10 @@ fn advisory_locks_split_merge_handover_and_monotonic_publish_size() {
     let vol = 30;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (sess_a, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (sess_b, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
         .unwrap();
 
     let db_ino = match call(
@@ -1182,7 +1183,7 @@ fn snapshots_quiesce_and_gc_root_completeness() {
     .unwrap();
 
     let (sess_a, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
 
     let f1 = match call(
@@ -1409,7 +1410,7 @@ fn session_placement_epoch_fencing_and_sequence_idempotency() {
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
 
     let (s1, _, _) = svc
-        .open_session(vol, job(9), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(9), PlacementEpoch(1), vec![])
         .unwrap();
 
     // Exclusive create with seq=1; retrying same (s1, seq=1) returns exact cached reply!
@@ -1511,14 +1512,20 @@ fn session_placement_epoch_fencing_and_sequence_idempotency() {
         epoch: ep,
     };
     let (s2, _, revoked) = svc
-        .open_session(vol, job(9), PlacementEpoch(2), vec![valid_held, stale_held])
+        .open_session(
+            vol,
+            0,
+            job(9),
+            PlacementEpoch(2),
+            vec![valid_held, stale_held],
+        )
         .unwrap();
     assert_ne!(s1, s2);
     assert_eq!(revoked, vec![stale_held]);
 
     // Stale placement epoch cannot hijack active session!
     assert!(matches!(
-        svc.open_session(vol, job(9), PlacementEpoch(1), vec![]),
+        svc.open_session(vol, 0, job(9), PlacementEpoch(1), vec![]),
         Err(VolumeError::StalePlacementEpoch {
             current: PlacementEpoch(2),
             offered: PlacementEpoch(1),
@@ -1573,10 +1580,10 @@ fn recall_timing_silence_progress_pause_and_leader_grace() {
     let vol = 60;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (sess_a, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (sess_b, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
         .unwrap();
 
     let mk_file = |seq: u64, name: &str| -> InodeId {
@@ -1904,10 +1911,10 @@ fn conditional_compaction_skips_concurrent_writer_updates() {
     let vol = 70;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (sess_w, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (sess_c, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
         .unwrap();
 
     let ino = match call(
@@ -2147,7 +2154,7 @@ fn bucket_lazy_import_pin_safety_and_safe_export_materializes_snapshots() {
     let vol = 80;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
 
     let data_blobs_before = store
@@ -2481,10 +2488,10 @@ fn quotas_ownership_mapping_and_wal_persistence_across_restart() {
         .unwrap();
 
         let (s_off, _, _) = svc
-            .open_session(vol_offset, job(1), PlacementEpoch(1), vec![])
+            .open_session(vol_offset, 7, job(1), PlacementEpoch(1), vec![])
             .unwrap();
         let (s_sq, _, _) = svc
-            .open_session(vol_squash, job(1), PlacementEpoch(1), vec![])
+            .open_session(vol_squash, 8, job(1), PlacementEpoch(1), vec![])
             .unwrap();
 
         // Verify Offset mapping on Create.
@@ -2731,6 +2738,7 @@ fn tcp_and_unix_wire_server_roundtrip() {
             0,
             VolumeRequest::OpenSession {
                 volume_id: 101,
+                tenant_id: 0,
                 job_id: job(42),
                 placement_epoch: PlacementEpoch(1),
                 held_leases: vec![],
@@ -2905,10 +2913,10 @@ fn quiesce_barrier_blocks_new_leases_until_snapshot_completes() {
     let vol = 110;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (s_a, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (s_b, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
         .unwrap();
 
     let f1 = match call(
@@ -3029,7 +3037,7 @@ fn quota_reclamation_on_unlink_and_truncate() {
     .unwrap();
 
     let (sess, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 1, job(1), PlacementEpoch(1), vec![])
         .unwrap();
 
     let f1 = match call(
@@ -3187,10 +3195,10 @@ fn opposed_renames_under_two_dir_leases_and_cross_volume_safe_export() {
     let vol = 130;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (s_a, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (s_b, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
         .unwrap();
 
     let dir_a = match call(
@@ -3417,10 +3425,10 @@ fn opposed_renames_under_two_dir_leases_and_cross_volume_safe_export() {
     }
 
     let (s1, _, _) = svc
-        .open_session(v1, job(10), PlacementEpoch(1), vec![])
+        .open_session(v1, 0, job(10), PlacementEpoch(1), vec![])
         .unwrap();
     let (s2, _, _) = svc
-        .open_session(v2, job(11), PlacementEpoch(1), vec![])
+        .open_session(v2, 0, job(11), PlacementEpoch(1), vec![])
         .unwrap();
     let ino1 = match call(
         &svc,
@@ -3532,10 +3540,10 @@ fn review_regressions_partial_setattr_offset_stalled_recall_and_idle_server_shut
     )
     .unwrap();
     let (s1, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 1, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let (s2, _, _) = svc
-        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .open_session(vol, 1, job(2), PlacementEpoch(1), vec![])
         .unwrap();
 
     // 1. Partial Setattr(uid=Some, gid=None) must NOT double-offset canonical gid.
@@ -3672,6 +3680,241 @@ fn review_regressions_partial_setattr_offset_stalled_recall_and_idle_server_shut
 }
 
 #[test]
+fn open_session_enforces_volume_tenant_isolation_and_replay() {
+    let dir = TempDir::new("tenant-isolation");
+    let clock = Arc::new(ManualClock::new(100_000));
+    let vol_t7 = 700u64;
+    let vol_t0 = 701u64;
+
+    let (orig_s7, file_ino) = {
+        let (_store, _log, svc) = make_service(
+            &dir,
+            Arc::clone(&clock),
+            None,
+            VolumeServiceConfig::default(),
+        );
+
+        // Capture the exact wire error reply for a missing vol_t7 BEFORE creating it.
+        let missing_err = svc
+            .open_session(vol_t7, 8, job(88), PlacementEpoch(1), vec![])
+            .expect_err("missing volume must return NoSuchVolume");
+        assert!(
+            matches!(missing_err, VolumeError::NoSuchVolume(700)),
+            "expected NoSuchVolume(700), got: {missing_err:?}"
+        );
+        let missing_wire_bytes = VolumeMessage::Response(Err(WireVolumeError::from(&missing_err)))
+            .encode_frame(42)
+            .unwrap();
+
+        svc.create_volume(
+            vol_t7,
+            VolumeConfig {
+                tenant_id: 7,
+                ..VolumeConfig::default()
+            },
+        )
+        .unwrap();
+        svc.create_volume(
+            vol_t0,
+            VolumeConfig {
+                tenant_id: 0,
+                ..VolumeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let idx_before_refusal = svc.last_applied_index();
+
+        // Tenant 8 must be refused on tenant 7's volume with the exact same NoSuchVolume error
+        // and byte-identical wire reply as a missing volume (no existence oracle), even when
+        // presenting a higher placement epoch and spoofed held leases.
+        let err_t8 = svc
+            .open_session(
+                vol_t7,
+                8,
+                job(88),
+                PlacementEpoch(99),
+                vec![HeldLease::File {
+                    inode: ROOT_INODE,
+                    mode: LeaseMode::Exclusive,
+                    epoch: 1,
+                }],
+            )
+            .expect_err("tenant 8 must be refused on tenant 7's volume");
+        assert!(
+            matches!(err_t8, VolumeError::NoSuchVolume(700)),
+            "expected NoSuchVolume(700) for tenant 8, got: {err_t8:?}"
+        );
+        assert_eq!(err_t8.wire_code(), 1);
+        let wrong_tenant_wire_bytes = VolumeMessage::Response(Err(WireVolumeError::from(&err_t8)))
+            .encode_frame(42)
+            .unwrap();
+        assert_eq!(
+            wrong_tenant_wire_bytes, missing_wire_bytes,
+            "wrong-tenant and missing-volume OpenSession replies must be byte-identical"
+        );
+
+        // Tenant 0 gets no wildcard privilege on a non-zero tenant volume.
+        let err_t0 = svc
+            .open_session(vol_t7, 0, job(89), PlacementEpoch(1), vec![])
+            .expect_err("tenant 0 must not bypass tenant 7 check");
+        assert!(
+            matches!(err_t0, VolumeError::NoSuchVolume(700)),
+            "expected NoSuchVolume(700) for tenant 0, got: {err_t0:?}"
+        );
+
+        // Refused opens must not advance the log or create session/lease/lock/epoch state.
+        assert_eq!(
+            svc.last_applied_index(),
+            idx_before_refusal,
+            "refused OpenSession must not append to the volume log"
+        );
+        // If session_id 1 had been created for job(88), a lookup on session 1 would succeed.
+        assert!(matches!(
+            call(&svc, 1, 1, VolumeRequest::Getattr { inode: ROOT_INODE }),
+            Err(VolumeError::StaleSession(1))
+        ));
+        assert!(svc.list_locks(vol_t7, ROOT_INODE).unwrap().is_empty());
+
+        // Tenant 7 opens successfully at epoch 1 (proving refused epoch 99 left no state),
+        // creates a file, acquires an exclusive lease and byte-range lock.
+        let (s7, _, revoked) = svc
+            .open_session(vol_t7, 7, job(77), PlacementEpoch(1), vec![])
+            .expect("tenant 7 must be granted a session on tenant 7's volume");
+        assert!(revoked.is_empty());
+        let file_ino = match call(
+            &svc,
+            s7,
+            1,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "secret.txt".into(),
+                mode: 0o600,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("unexpected create response: {other:?}"),
+        };
+        assert!(matches!(
+            call(
+                &svc,
+                s7,
+                2,
+                VolumeRequest::AcquireLease {
+                    inode: file_ino,
+                    mode: LeaseMode::Exclusive,
+                },
+            )
+            .unwrap(),
+            VolumeResponse::LeaseGranted { .. }
+        ));
+        assert!(matches!(
+            call(
+                &svc,
+                s7,
+                3,
+                VolumeRequest::Lock {
+                    inode: file_ino,
+                    owner: 1,
+                    kind: LockKind::Exclusive,
+                    start: 0,
+                    len: 0,
+                },
+            )
+            .unwrap(),
+            VolumeResponse::Lock {
+                result: LockResult::Acquired,
+                ..
+            }
+        ));
+
+        // Another refused attempt by tenant 8 (even reusing job(77) at a higher epoch!)
+        // must not evict tenant 7's session, lease, or lock.
+        let idx_before_hijack = svc.last_applied_index();
+        let hijack_err = svc
+            .open_session(vol_t7, 8, job(77), PlacementEpoch(50), vec![])
+            .expect_err("tenant 8 must not hijack tenant 7's job/session");
+        assert!(matches!(hijack_err, VolumeError::NoSuchVolume(700)));
+        assert_eq!(svc.last_applied_index(), idx_before_hijack);
+        assert_eq!(svc.list_locks(vol_t7, file_ino).unwrap().len(), 1);
+        assert!(matches!(
+            call(&svc, s7, 4, VolumeRequest::Getattr { inode: file_ino }).unwrap(),
+            VolumeResponse::Getattr { .. }
+        ));
+
+        // Tenant 0 volume is opened with tenant 0 and refuses tenant 7.
+        let (s0, _, _) = svc
+            .open_session(vol_t0, 0, job(10), PlacementEpoch(1), vec![])
+            .expect("tenant 0 must open tenant 0 volume");
+        assert!(s0 > 0);
+        assert!(matches!(
+            svc.open_session(vol_t0, 7, job(11), PlacementEpoch(1), vec![]),
+            Err(VolumeError::NoSuchVolume(701))
+        ));
+
+        (s7, file_ino)
+    };
+
+    // Reopen from persisted WAL and verify replay preserves tenant enforcement and session state.
+    let (_store2, _log2, svc2) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+
+    let err_replay_t8 = svc2
+        .open_session(vol_t7, 8, job(90), PlacementEpoch(1), vec![])
+        .expect_err("replayed service must refuse tenant 8 on tenant 7's volume");
+    assert!(matches!(err_replay_t8, VolumeError::NoSuchVolume(700)));
+    let (s7_after_replay, _, _) = svc2
+        .open_session(vol_t7, 7, job(91), PlacementEpoch(1), vec![])
+        .expect("replayed service must grant tenant 7 on tenant 7's volume");
+    assert!(s7_after_replay > 0);
+    // Original session and lock survived replay intact.
+    assert_eq!(svc2.list_locks(vol_t7, file_ino).unwrap().len(), 1);
+    assert!(matches!(
+        call(
+            &svc2,
+            orig_s7,
+            5,
+            VolumeRequest::Getattr { inode: file_ino },
+        )
+        .unwrap(),
+        VolumeResponse::Getattr { .. }
+    ));
+}
+
+#[test]
+fn local_wal_refuses_v1_log_command_at_startup() {
+    let dir = TempDir::new("local-wal-v1");
+    let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).unwrap());
+    let log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).unwrap());
+
+    let mut v1_cmd = Vec::new();
+    v1_cmd.extend_from_slice(&1u16.to_le_bytes()); // unsupported LOG_CMD_VERSION == 1
+    v1_cmd.push(1u8);
+    v1_cmd.extend_from_slice(&42u64.to_le_bytes());
+    log.append(&v1_cmd).unwrap();
+    drop(log);
+
+    let reopened_log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).unwrap());
+    let err = VolumeService::open(
+        store,
+        reopened_log,
+        Arc::new(ManualClock::new(1_000)),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .err()
+    .expect("LocalWalVolumeLog containing v1 LogCommand must be refused on open");
+    assert!(
+        matches!(err, VolumeError::Wire(WireError::UnsupportedVersion(1))),
+        "expected UnsupportedVersion(1) for LocalWal v1 record, got: {err:?}"
+    );
+}
+
+#[test]
 fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
     let dir = TempDir::new("rename-attr-reply");
     let clock = Arc::new(ManualClock::new(300_000));
@@ -3680,7 +3923,7 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
     let vol = 701;
     svc.create_volume(vol, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc
-        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
 
     let dir_a = match call(
