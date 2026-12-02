@@ -235,7 +235,12 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/x86_64-vivid
-          key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'fixtures/vivid/root_attributes.rs', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles('crates/xtask/src/main.rs') }}
+          key: >-
+            vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'fixtures/vivid/root_attributes.rs', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles(
+            'crates/xtask/src/main.rs', 'crates/xtask/src/newc.rs',
+            'crates/rvisor-guest/src/**', 'crates/rvisor-guest/Cargo.toml',
+            'crates/rvisor-protocol/src/**', 'crates/rvisor-protocol/Cargo.toml',
+            'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
           restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'fixtures/vivid/root_attributes.rs', 'crates/xtask/src/vivid_fixture.rs') }}-
 
       - name: Build the x86_64 Vivid guest fixture
@@ -249,7 +254,7 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
               gcc make flex bison bc xz-utils e2fsprogs libelf-dev
           fi
-          cargo xtask fixtures --arch x86_64 --vivid
+          cargo xtask fixtures --arch x86_64 --vivid --vivid-agent built --vivid-initrd
           ls -lah target/fixtures/x86_64-vivid
 
       - name: Let the runner's user open /dev/kvm
@@ -331,8 +336,8 @@ jobs:
           # no fixture passes, as does a partial-restore test that finds no kernel-mode userfaultfd.
           # Rerun those tests with output so a skipped one is visible.
           cargo nextest run -p rvisor-vivid --no-capture --no-tests=fail \
-            -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu|restore_partial_)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
-          if grep -Eq "skipping (Vivid|restore_partial)" "$RUNNER_TEMP/vivid-boot.log"; then
+            -E 'package(rvisor-vivid) & (test(/^(linux_|every_configured_vcpu|restore_partial_)/) | binary(=guest_agent))' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
+          if grep -Eq "skipping (Vivid|restore_partial|guest agent test)" "$RUNNER_TEMP/vivid-boot.log"; then
             echo "::error::A Vivid test skipped on a runner that has /dev/kvm and the fixture."
             exit 1
           fi
@@ -341,13 +346,22 @@ jobs:
             linux_boots_to_user_space_with_its_root_on_virtio_block \
             linux_console_input_runs_shell_commands_and_reboots \
             linux_guest_has_overlayfs_and_erofs \
-            linux_root_is_writable_on_plain_and_quota_images
+            linux_root_is_writable_on_plain_and_quota_images \
+            guest_agent_serves_on_the_second_console \
+            pid_one_serves_with_kernel_supplied_arguments \
+            pid_one_mounts_its_root_and_reaps_orphans \
+            pid_one_reports_the_failed_mount_and_halts \
+            guest_agent_switches_from_initrd_to_overlay_root
           do
             if ! grep -Fxq "test $test ... ok" "$RUNNER_TEMP/vivid-boot.log"; then
               echo "::error::Missing passing Vivid boot test $test"
               exit 1
             fi
           done
+          if ! grep -Fxq 'cpio /init served from the overlay root; lower exec and ext4 write verified' "$RUNNER_TEMP/vivid-boot.log"; then
+            echo "::error::Missing cpio overlay-root boot confirmation"
+            exit 1
+          fi
 
       - name: arm64 KVM and Vivid tests in an emulated-EL2 guest
         # The arm64 runners have no /dev/kvm, so there these tests compile and skip (#2082). Not
