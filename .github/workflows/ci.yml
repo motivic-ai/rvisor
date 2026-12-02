@@ -330,7 +330,7 @@ jobs:
             echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
             exit 1
           fi
-          ran=$(grep -c '^test [a-z0-9_]* \.\.\. ok$' "$RUNNER_TEMP/vivid-boot.log" || true)
+          ran=$(grep -c '^test result: ok\. 1 passed;' "$RUNNER_TEMP/vivid-boot.log" || true)
           if [ "$ran" -ne 3 ]; then
             echo "::error::Expected the three Vivid boot tests, and $ran ran. Change the filter and the count with the tests."
             exit 1
