@@ -1162,3 +1162,70 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
         );
     }
 }
+
+#[test]
+fn machines_hillclimb_reads_manifest_host_features() {
+    let fx = TempFixtureDir::new("hillclimb-host-features");
+    let reg_digest = hex_digest(&MachineRegistry::builtin().registry_digest());
+    let rootfs_digest = "11".repeat(32);
+    let stage = r#"{"p50_ms": 100, "p95_ms": 100, "max_ms": 100}"#;
+    let file = |name: &str, ami_id: &str, host_features: &str| {
+        let json = format!(
+            r#"{{
+              "manifest": {{
+                "ami_id": "{ami_id}",
+                "region": "us-west",
+                "arch": "x86_64",
+                "kernel_version": "6.12.18-rvisor",
+                "worker_version": "v12",
+                "warden_version": "v12",
+                "rootfs_sha256": "{rootfs_digest}",
+                "sysctl_profile": {{"vm.unprivileged_userfaultfd": "0"}},
+                "registry_digest": "{reg_digest}",
+                "host_features": {host_features}
+              }},
+              "summary": {{
+                "sample_count": 20,
+                "instance_launch": {stage},
+                "kernel_boot": {stage},
+                "init_to_worker": {stage},
+                "svid_attest": {stage},
+                "hello_join": {stage},
+                "first_job_ready": {stage},
+                "total": {{"p50_ms": 600, "p95_ms": 600, "max_ms": 600}}
+              }}
+            }}"#
+        );
+        fx.write(name, &json).to_str().unwrap().to_owned()
+    };
+    let hillclimb = |baseline: &str, candidate: &str| {
+        run_rvisor(&[
+            "machines",
+            "hillclimb",
+            "--baseline",
+            baseline,
+            "--candidate",
+            candidate,
+            "--json",
+        ])
+    };
+
+    let plain = file("plain.json", "ami-plain", "[]");
+    let vivid = file("vivid.json", "ami-vivid", r#"["vivid-userfaultfd"]"#);
+    let out = hillclimb(&plain, &vivid);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for bad in [r#"["no-such-feature"]"#, r#""vivid-userfaultfd""#, "[1]"] {
+        let unknown = file("bad.json", "ami-bad", bad);
+        let out = hillclimb(&plain, &unknown);
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("host_features"),
+            "{bad}"
+        );
+    }
+}
