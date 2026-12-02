@@ -77,7 +77,7 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 1024 * 1024;
 const ROOT_DISK_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-disk-v1\0";
 const FS_UUID_DOMAIN: &[u8] = b"rvisor-vivid-fs-uuid-v1\0";
 const HASH_SEED_DOMAIN: &[u8] = b"rvisor-vivid-hash-seed-v1\0";
-const ROOT_LOWER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-lower-erofs-v1\0";
+const ROOT_LOWER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-lower-erofs-v2\0";
 const ROOT_UPPER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-upper-ext4-v1\0";
 
 /// What `mke2fs` reads instead of the host's `mke2fs.conf`. One inode ratio at every size, so
@@ -274,7 +274,7 @@ pub fn root_disk_key(image_id: &BlobId, opts: &RootDiskOptions) -> Digest {
     h.update(opts.size_bytes.to_le_bytes());
     hash_overlay(&mut h, &opts.overlay);
     if opts.writer == RootDiskWriter::Native {
-        h.update(b"native-ext4-v1");
+        h.update(b"native-ext4-v2");
     }
     h.finalize().into()
 }
@@ -779,12 +779,6 @@ impl MergedTree {
                 InodeKind::Symlink => {
                     let start = inode.data_start as usize;
                     let target = image.string_pool[start..start + inode.data_len as usize].to_vec();
-                    if target.is_empty() || target.contains(&0) {
-                        return Err(ImageError::InvalidFormat(format!(
-                            "image symlink (inode {}) has empty target or embedded NUL byte",
-                            inode.id.0
-                        )));
-                    }
                     NodePayload::Symlink(target)
                 }
                 InodeKind::CharDevice => NodePayload::CharDevice {
@@ -1145,6 +1139,13 @@ impl MergedTree {
                         .saturating_add(len.div_ceil(ROOT_DISK_BLOCK_SIZE));
                 }
                 NodePayload::Symlink(target) => {
+                    // No guest reads such a target back; one an overlay entry replaced is gone.
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "symlink {:?} has an empty target or a NUL byte in it",
+                            String::from_utf8_lossy(&abs_path)
+                        )));
+                    }
                     if target.len() > 60 {
                         summary.symlink_blocks += 1;
                     }
