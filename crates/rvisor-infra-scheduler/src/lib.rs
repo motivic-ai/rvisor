@@ -16,6 +16,7 @@ pub mod batch;
 pub mod blackout;
 pub mod bursting;
 pub mod constraint_hooks;
+mod diagnostics;
 pub mod filter;
 pub mod gpu_class;
 pub mod hook_chain;

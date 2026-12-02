@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::diagnostics::Diagnostics;
 use rvisor_protocol::{
     DEFAULT_FRAME_VERSION, FRAME_MAGIC, FrameHeader, MAX_FRAME_PAYLOAD_LEN, WorkerMessage,
 };
@@ -72,6 +73,14 @@ impl WorkerOutbound {
         stream: TcpStream,
         protocol_version: u16,
     ) -> io::Result<(Arc<Self>, JoinHandle<()>)> {
+        Self::spawn_with_diagnostics(stream, protocol_version, None)
+    }
+
+    pub(crate) fn spawn_with_diagnostics(
+        stream: TcpStream,
+        protocol_version: u16,
+        diagnostics: Option<Diagnostics>,
+    ) -> io::Result<(Arc<Self>, JoinHandle<()>)> {
         let _ = stream.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
         let writer_stream = stream.try_clone()?;
         let outbound = Arc::new(Self {
@@ -86,7 +95,7 @@ impl WorkerOutbound {
         let thread_outbound = Arc::clone(&outbound);
         let handle = thread::Builder::new()
             .name("rvisor-sched-writer".into())
-            .spawn(move || run_outbound_writer(writer_stream, thread_outbound))?;
+            .spawn(move || run_outbound_writer(writer_stream, thread_outbound, diagnostics))?;
         Ok((outbound, handle))
     }
 
@@ -154,7 +163,12 @@ impl WorkerOutbound {
     }
 }
 
-fn run_outbound_writer(mut stream: TcpStream, outbound: Arc<WorkerOutbound>) {
+fn run_outbound_writer(
+    mut stream: TcpStream,
+    outbound: Arc<WorkerOutbound>,
+    diagnostics: Option<Diagnostics>,
+) {
+    let peer = stream.peer_addr().ok();
     loop {
         let frame = {
             let mut q = outbound.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,19 +186,19 @@ fn run_outbound_writer(mut stream: TcpStream, outbound: Arc<WorkerOutbound>) {
         let started = Instant::now();
         let written = write_all_retry(&mut stream, &frame);
         let took = started.elapsed();
-        if took >= SLOW_FRAME_WRITE {
-            let peer = stream
-                .peer_addr()
-                .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
-            eprintln!(
-                "rvisor-infra-scheduler: writing a frame of {} bytes to the worker at {peer} took {took:?}; replies queued behind it waited",
+        if written.is_err() {
+            outbound.shutdown();
+        }
+        if took >= SLOW_FRAME_WRITE
+            && let Some(diagnostics) = &diagnostics
+        {
+            let peer = peer.map_or_else(|| "unknown".to_owned(), |addr| addr.to_string());
+            diagnostics.send(format!(
+                "rvisor-infra-scheduler: writing a frame of {} bytes to the worker at {peer} took {took:?}",
                 frame.len()
-            );
+            ));
         }
         if written.is_err() {
-            // Shut down socket immediately on any write error so partial bytes
-            // can never corrupt subsequent framing.
-            outbound.shutdown();
             return;
         }
     }
@@ -509,6 +523,42 @@ mod tests {
     use std::net::TcpListener;
 
     use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
+
+    #[test]
+    fn renewal_stall_frame_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, addr) = listener.accept().unwrap();
+        let (diagnostics, lines) = Diagnostics::channel();
+        let (outbound, writer) = WorkerOutbound::spawn_with_diagnostics(
+            stream,
+            DEFAULT_FRAME_VERSION,
+            Some(diagnostics),
+        )
+        .unwrap();
+        let size = 16 * 1024 * 1024;
+        outbound
+            .queue
+            .lock()
+            .unwrap()
+            .frames
+            .push_back(vec![1; size]);
+        outbound.cv.notify_one();
+        let mut data = vec![0; size];
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.read_exact(&mut data[..1]).unwrap();
+        // Keep the peer from draining the frame for one production threshold.
+        thread::sleep(SLOW_FRAME_WRITE);
+        peer.read_exact(&mut data[1..]).unwrap();
+        outbound.shutdown();
+        writer.join().unwrap();
+        let line = lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow frame line")
+            .unwrap();
+        let elapsed = line.strip_prefix(&format!("rvisor-infra-scheduler: writing a frame of {size} bytes to the worker at {addr} took ")).unwrap();
+        assert!(elapsed.strip_suffix('s').unwrap().parse::<f64>().unwrap() >= 1.0);
+    }
 
     #[test]
     fn read_after_magic_roundtrips_and_rejects_oversized_header() {
