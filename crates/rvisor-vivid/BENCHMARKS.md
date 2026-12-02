@@ -3636,3 +3636,44 @@ bench exit 0
 ```
 
 </details>
+
+## Vivid mapped-root read-ahead at 2 MiB and 8 MiB
+
+Benchmarked commit `82435372e0936362f3e901e7496b25bb53139adc` on a shared Intel Xeon 6975P-C VM with nested KVM, 96 available vCPUs and 743 GiB RAM, Ubuntu 24.04.5 x86-64, Linux `7.0.0-1017-aws`, rustc `1.100.0 (0ef1bc386 2026-11-09)`, optimized bench profile. The Linux pmem fixture and benchmark working directory were both on host tmpfs. Each guest had one vCPU, 256 MiB RAM and a private 64 MiB ext4 root. The fixture adds 160 directories with 56 small files per directory. Two back-to-back invocations each rotated the 12 arms over three trials. All 72 measured guests reached the first command and completed all four phases. The two training guests per invocation are separate.
+
+From a checkout with the x86-64 Linux fixture built using `cargo xtask fixtures --vivid --arch x86_64`, run the following on a host that supports kernel-mode userfaultfd and KVM.
+
+```sh
+work=$(mktemp -d /dev/shm/vivid-window.XXXXXXXX)
+mkdir "$work/fixture" "$work/tmp"
+cp target/fixtures/x86_64-vivid/{vmlinux,rootfs.ext4,kernel.config} "$work/fixture/"
+for run in 1 2; do
+  TMPDIR="$work/tmp" RVISOR_VIVID_FIXTURE="$work/fixture" \
+    RVISOR_VIVID_TRIALS=3 RVISOR_VIVID_ORIGIN_DELAY_MS=20 RVISOR_VIVID_ORIGIN_MBIT=1000 \
+    cargo bench --locked -p rvisor-vivid --bench mapped_ahead
+done
+```
+
+Each origin request incurs a modeled 20 ms plus the transfer time of its bytes at 1 Gbit/s. Concurrent requests can overlap. The source bytes are resident and the actual guest boots, faults, and executes commands. Production transport, link contention, SDK overhead and checkpoint writes are outside this measurement. Each profiled arm learns its own aligned window order on the same workload before measurement. Windows requested by Ready include in-flight transfers. Boot time starts immediately before machine build, and first command ends when the host sees the guest echo its unique marker. The walk is the sum of the recursive directory listing and small-file read phases in the same trial.
+
+Median (min–max) over six guests per arm.
+
+| Mapped root | Ready (ms) | First command (ms) | Requests by Ready | KiB requested by Ready | Walk (ms) | Private KiB at end |
+|---|---:|---:|---:|---:|---:|---:|
+| Fully resident | 136.5 (134–143) | 139.5 (137–146) | 0 | 0 | 340 (340–360) | 8 |
+| 2 MiB demand | 219 (214–221) | 297 (291–299) | 2 | 4096 | 1615 (1590–1640) | 92 |
+| 8 MiB demand | 316.5 (315–323) | 408 (405–413) | 2 | 16384 | 870 (860–900) | 28 |
+| 2 MiB profiled | 132.5 (128–140) | 160 (159–162) | 4 | 8192 | 535 (520–560) | 34 (16–40) |
+| 8 MiB profiled | 190 (189–192) | 274.5 (274–276) | 3 | 24576 | 340 (330–370) | 12 |
+
+The two invocations learned 22 and 22 windows at 2 MiB, and 6 and 6 at 8 MiB. Supplying whole aligned blobs ahead reduced time spent in the later directory and file phases on this image. The first command completed sooner with smaller windows. The choice of a production fetch policy remains open pending a physical origin and representative start profiles.
+
+Raw mapped-root rows below retain the rounded trials in execution order within each arm. Trials 1–3 are invocation one, trials 4–6 invocation two.
+
+| Mapped root | Ready (ms) | First command (ms) | Requests by Ready | KiB by Ready | List (ms) | Small-file reads (ms) | Private KiB at end |
+|---|---|---|---|---|---|---|---|
+| Fully resident | 143, 136, 143, 135, 137, 134 | 146, 139, 146, 138, 140, 137 | 0, 0, 0, 0, 0, 0 | 0, 0, 0, 0, 0, 0 | 270, 250, 270, 250, 250, 250 | 80, 90, 90, 90, 90, 90 | 8, 8, 8, 8, 8, 8 |
+| 2 MiB demand | 221, 219, 221, 214, 219, 214 | 298, 297, 299, 292, 297, 291 | 2, 2, 2, 2, 2, 2 | 4096, 4096, 4096, 4096, 4096, 4096 | 560, 550, 560, 490, 480, 480 | 1080, 1040, 1070, 1120, 1140, 1110 | 92, 92, 92, 92, 92, 92 |
+| 8 MiB demand | 323, 315, 319, 316, 317, 316 | 413, 405, 409, 407, 408, 408 | 2, 2, 2, 2, 2, 2 | 16384, 16384, 16384, 16384, 16384, 16384 | 640, 600, 620, 610, 610, 610 | 260, 260, 270, 260, 260, 260 | 28, 28, 28, 28, 28, 28 |
+| 2 MiB profiled | 136, 131, 140, 134, 128, 129 | 160, 160, 162, 160, 160, 159 | 4, 4, 4, 4, 4, 4 | 8192, 8192, 8192, 8192, 8192, 8192 | 380, 250, 260, 260, 250, 250 | 150, 310, 280, 300, 270, 270 | 16, 36, 32, 40, 28, 36 |
+| 8 MiB profiled | 191, 190, 192, 190, 189, 190 | 275, 274, 276, 274, 274, 275 | 3, 3, 3, 3, 3, 3 | 24576, 24576, 24576, 24576, 24576, 24576 | 280, 260, 270, 250, 250, 250 | 90, 80, 80, 80, 90, 90 | 12, 12, 12, 12, 12, 12 |
