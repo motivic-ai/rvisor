@@ -6,10 +6,10 @@
 //! for: one page (nothing supplied ahead), 64 KiB, 2 MiB, or 8 MiB. On mapped memory the
 //! root is `/dev/pmem0` mounted with `dax` and a fetch is a call to the device's resolver; on
 //! the disk the root is `/dev/vda` and a fetch is a read that reaches a window for the first
-//! time. Two more arms hold nothing back: a plain mapped file and a plain disk. One more
-//! mapped arm, `2Mahead`, also supplies ahead of the guest: a host thread fetches the 2 MiB
-//! windows one after another from the moment the machine is built, in the order a run before
-//! the trials asked for them, and maps each through `PreparedMachine::mapped_memory`. The
+//! time. Two more arms hold nothing back: a plain mapped file and a plain disk. Two mapped arms
+//! also fetch ahead of the guest, with aligned windows of 2 MiB and 8 MiB. Each learns its own
+//! window order in a run before the trials. From the moment the machine is built, one host
+//! thread fetches windows in that order and maps them through `PreparedMachine::mapped_memory`. The
 //! order of the arms rotates by one each trial.
 //!
 //! Each run boots, runs a first command, and then four pieces of work beside a shell loop that
@@ -71,8 +71,6 @@ mod bench {
         ("8M", Some(8 * 1024 * 1024)),
         ("all", None),
     ];
-    /// The window of the arm that also supplies ahead of the guest.
-    const AHEAD_WINDOW: Option<u64> = Some(2 * 1024 * 1024);
     const PHASES: [&str; 4] = ["exec", "meta", "files", "read"];
     const CORPUS_DIRS: u64 = 160;
     /// The small files read are those of every eighth directory.
@@ -644,28 +642,27 @@ mod bench {
         println!("image: the fixture's root file system and {corpus}");
 
         let unsupported = || println!("mapped_ahead: no kernel-mode userfaultfd on this host");
-        // What the `2Mahead` arm supplies ahead: the windows one run asked for, in its order.
-        let Some(asked) = run_one(&vmlinux, &image, true, AHEAD_WINDOW, None, cost, &scratch)
-        else {
-            return unsupported();
-        };
-        let order = asked.order;
-        println!(
-            "2Mahead: supplies {} windows of 2 MiB, in the order a run before the trials asked",
-            order.len()
-        );
-
-        let mut arms: Vec<(bool, &str, Option<u64>, bool)> = [false, true]
+        let mut arms: Vec<_> = [false, true]
             .into_iter()
-            .flat_map(|mapped| WINDOWS.map(|(label, window)| (mapped, label, window, false)))
+            .flat_map(|mapped| WINDOWS.map(|(label, window)| (mapped, label, window, None)))
             .collect();
-        arms.push((true, "2Mahead", AHEAD_WINDOW, true));
+        for (label, mib) in [("2Mahead", 2), ("8Mahead", 8)] {
+            let window = Some(mib << 20);
+            let Some(asked) = run_one(&vmlinux, &image, true, window, None, cost, &scratch) else {
+                return unsupported();
+            };
+            println!(
+                "{label}: supplies {} windows of {mib} MiB, in the order a run before the trials asked",
+                asked.order.len()
+            );
+            arms.push((true, label, window, Some(asked.order)));
+        }
         let mut runs: Vec<Vec<Run>> = arms.iter().map(|_| Vec::new()).collect();
         for trial in 0..trials {
             for step in 0..arms.len() {
                 let index = (trial + step) % arms.len();
-                let (mapped, label, window, ahead) = arms[index];
-                let ahead = ahead.then_some(order.as_slice());
+                let (mapped, label, window, ref order) = arms[index];
+                let ahead = order.as_deref();
                 let Some(run) = run_one(&vmlinux, &image, mapped, window, ahead, cost, &scratch)
                 else {
                     return unsupported();
