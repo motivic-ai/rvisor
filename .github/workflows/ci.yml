@@ -324,7 +324,7 @@ jobs:
             exit 0
           fi
           # The step above hides a passing test's output, and a Vivid test that finds no KVM or
-          # no fixture passes. Run the three that boot the fixture again and read what they say.
+          # no fixture passes. Run the five that boot the fixture again and read what they say.
           cargo nextest run --workspace --no-capture --no-tests=fail \
             -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
           if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
@@ -332,8 +332,8 @@ jobs:
             exit 1
           fi
           ran=$(grep -c '^test result: ok\. 1 passed;' "$RUNNER_TEMP/vivid-boot.log" || true)
-          if [ "$ran" -ne 3 ]; then
-            echo "::error::Expected the three Vivid boot tests, and $ran ran. Change the filter and the count with the tests."
+          if [ "$ran" -ne 5 ]; then
+            echo "::error::Expected the five Vivid boot tests, and $ran ran. Change the filter and the count with the tests."
             exit 1
           fi
 
