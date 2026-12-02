@@ -506,8 +506,8 @@ fn pump_until(
 ///
 /// The edges relay on their own threads, so a transfer that has delivered its last byte can
 /// still have acknowledgements and window updates on the way. Quiet means: no node had work,
-/// each edge has seen every frame the other relayed, and no hairpin counter moved, for
-/// `QUIET_ROUNDS` consecutive rounds.
+/// no TCP timer is armed at either end, each edge has seen every frame the other relayed, and
+/// no hairpin counter moved, for `QUIET_ROUNDS` consecutive rounds.
 fn pump_until_hairpin_quiet(
     nodes: &mut [&mut WardenNetNode],
     switches: &[&Switch],
@@ -530,17 +530,24 @@ fn pump_until_hairpin_quiet(
     while quiet < QUIET_ROUNDS {
         assert!(
             Instant::now() < deadline,
-            "hairpin traffic did not settle: {last:?}"
+            "hairpin traffic did not settle: (e1 return_sent, e1 outbound_emitted, \
+             e2 return_received, e2 outbound_sent) = {last:?}; edge1 {:?}; edge2 {:?}",
+            edges[0].metrics(),
+            edges[1].metrics()
         );
-        let work = pump_network_once(nodes, switches, peer);
         for node in nodes.iter_mut() {
             node.advance_and_poll_timers(1_000);
         }
         peer.now_us += 1_000;
         let _ = peer.stack.poll_timers(peer.now_us);
+        let work = pump_network_once(nodes, switches, peer);
         thread::sleep(Duration::from_millis(1));
         let now = read();
-        if work == 0 && now == last && now.0 == now.2 && now.1 == now.3 {
+        let timers_idle = peer.stack.next_timer_deadline_us().is_none()
+            && nodes
+                .iter()
+                .all(|n| n.stack.next_timer_deadline_us().is_none());
+        if work == 0 && timers_idle && now == last && now.0 == now.2 && now.1 == now.3 {
             quiet += 1;
         } else {
             quiet = 0;
