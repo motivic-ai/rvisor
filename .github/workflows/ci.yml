@@ -353,7 +353,7 @@ jobs:
         # The arm64 runners have no /dev/kvm, so there these tests compile and skip (#2082). Not
         # on pushes to main to begin with.
         if: matrix.arch == 'x86_64' && github.ref != 'refs/heads/main' && steps.plan.outputs.vivid != 'false'
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
@@ -362,12 +362,12 @@ jobs:
           cargo xtask fixtures --arch arm64
           cargo xtask fixtures --vivid --arch arm64
           EL2_DENY='skipping ' bash crates/rvisor-kernel-platform/tests/arm64_el2.sh
-          # The guest has no tune2fs, so the quota half of the writable-root test skips and the
-          # narrower string lets that through.
+          # The guest has no tune2fs or debugfs, so the quota half of the writable-root test and
+          # the ext4 attribute test skip, and the narrower string lets those through.
           EL2_PACKAGE=rvisor-vivid EL2_FILES=target/fixtures/arm64-vivid \
-            EL2_GUEST_ENV=RVISOR_VIVID_FIXTURE=/files EL2_TIMEOUT=600 \
+            EL2_GUEST_ENV=RVISOR_VIVID_FIXTURE=/files EL2_MEM_MIB=2048 EL2_TIMEOUT=900 \
             EL2_DENY='skipping arm64 Vivid' \
-            EL2_REQUIRE='every_configured_vcpu_comes_online_in_the_guest linux_boots_to_user_space_with_its_root_on_virtio_block linux_console_input_runs_shell_commands_poweroff_and_reboot linux_guest_has_overlayfs_and_erofs linux_root_is_writable_on_plain_and_quota_images' \
+            EL2_REQUIRE='every_configured_vcpu_comes_online_tiny_guest linux_boots_to_user_space_with_its_root_on_virtio_block every_configured_vcpu_comes_online_in_the_guest linux_console_input_runs_shell_commands_poweroff_and_reboot linux_root_is_writable_on_plain_and_quota_images linux_guest_honours_file_capabilities_and_acls_on_ext4 linux_guest_has_overlayfs_and_erofs linux_guest_reads_and_writes_extra_disks_by_name linux_overlay_of_a_lower_disk_and_an_upper_disk linux_guest_maps_a_file_as_persistent_memory linux_guest_uses_lazily_supplied_mapped_memory linux_machine_with_every_virtio_slot_in_use_runs_and_is_restored linux_agent_channel_is_a_second_console_carrying_bytes_both_ways' \
             bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test acceptance_v0_arm64
 
       - name: Build local stack binaries once (debug profile)
