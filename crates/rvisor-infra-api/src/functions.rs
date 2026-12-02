@@ -112,6 +112,10 @@ pub const ADMISSION_VALID: u64 = 2_000;
 /// Maximum age of the last autoscaler queue sample used to enforce `max_queued` backpressure.
 /// When no sample newer than this bound is present, admissions are not refused on depth because
 /// the API has no data client and will not guess.
+///
+/// The sample and admitted-since-sample counter are kept in memory per API process: with
+/// several API processes `max_queued` can be exceeded by what the other processes admitted
+/// between samples, and an admission racing a newly posted sample may not be counted against it.
 pub const ADMISSION_SAMPLE_STALE: Duration = Duration::from_secs(15);
 /// Maximum `count` accepted in a single `POST /v1/functions/<name>/admissions` request.
 pub const MAX_ADMISSION_COUNT: u64 = 10_000;
@@ -378,9 +382,11 @@ const MAX_REPLICA_SLOT_SKIPS: u32 = 8;
 
 /// Stored per-revision state persisted in the function store entry.
 ///
-/// `admission_hold_until_unix_ms` lives inside the entry so multiple API fronts agree when
-/// backed by `rvisor-infra-data` (and survive API restarts); under the default in-memory
-/// backing it lives for the API process lifetime.
+/// `admission_hold_until_unix_ms` is stored as a wall-clock Unix millisecond timestamp inside
+/// the entry so multiple API fronts agree when backed by `rvisor-infra-data` (and survive API
+/// restarts); under the default in-memory backing it lives for the API process lifetime. Where
+/// it is read, the effective hold is bounded to `min(stored, now + ADMISSION_HOLD)` so a clock
+/// stepped backwards cannot extend it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StoredRevision {
     pub(crate) meta: FunctionRevision,
@@ -487,7 +493,9 @@ impl FunctionCache {
         self.entries.remove(&key);
         self.undecodable.insert(key.clone(), cause.clone());
         if self.logged_undecodable.insert(key) {
-            eprintln!("rvisor-infra-api: skipping undecodable function store key `{raw_key}`: {cause}");
+            eprintln!(
+                "rvisor-infra-api: skipping undecodable function store key `{raw_key}`: {cause}"
+            );
             #[cfg(test)]
             {
                 self.undecodable_log_lines += 1;
@@ -505,6 +513,11 @@ enum CachedEntryLookup {
 /// Per-revision in-process queue depth state: the last autoscaler sample, the API's own
 /// receipt timestamp (`received_at_unix_ms`) used for staleness checks, and admitted counts
 /// accepted by this API process since that sample was stored.
+///
+/// Both the sample and `admitted_since_sample` are per API process (not shared through the
+/// backing store), so with several API processes `max_queued` can be exceeded by what the
+/// other processes admitted between samples, and an admission racing a newly posted sample
+/// may not be counted against it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct RevisionQueueState {
     sample: QueueSample,
@@ -515,7 +528,11 @@ struct RevisionQueueState {
 impl RevisionQueueState {
     fn fresh_queued(&self, now_ms: u64, stale_ms: u64) -> Option<u64> {
         let age_ms = now_ms.saturating_sub(self.received_at_unix_ms);
-        (age_ms < stale_ms).then(|| self.sample.queued.saturating_add(self.admitted_since_sample))
+        (age_ms < stale_ms).then(|| {
+            self.sample
+                .queued
+                .saturating_add(self.admitted_since_sample)
+        })
     }
 }
 
@@ -596,8 +613,7 @@ fn format_undecodable_entry_error(raw_key: &str, err: &EntryCodecError) -> Strin
 }
 
 fn decode_loaded_entry(raw_key: &str, raw: Vec<u8>) -> Result<LoadedEntry, String> {
-    let entry =
-        decode_entry(&raw).map_err(|err| format_undecodable_entry_error(raw_key, &err))?;
+    let entry = decode_entry(&raw).map_err(|err| format_undecodable_entry_error(raw_key, &err))?;
     Ok(LoadedEntry { entry, raw })
 }
 
@@ -1071,7 +1087,12 @@ impl FunctionPoolStore {
         match self.backing.get(&raw_key) {
             Ok(Some(raw)) => match decode_loaded_entry(&raw_key, raw) {
                 Ok(loaded) => {
-                    self.cache_apply_if_unmodified(tenant_id, name, read_epoch, Some(&loaded.entry));
+                    self.cache_apply_if_unmodified(
+                        tenant_id,
+                        name,
+                        read_epoch,
+                        Some(&loaded.entry),
+                    );
                     Ok(Some(loaded))
                 }
                 Err(msg) => {
@@ -1217,6 +1238,10 @@ impl FunctionPoolStore {
     /// Estimate queued depth (`last_sample.queued + admitted_since_sample`) when the revision has
     /// a sample received within `stale_ms` on the API's clock. Returns `None` when no fresh
     /// sample is available because the API has no data client and will not guess.
+    ///
+    /// Both the sample and `admitted_since_sample` live in memory per API process: with several
+    /// API processes, `max_queued` can be exceeded by what the others admitted between samples,
+    /// and an admission racing a new sample (`set_last_sample`) may not be counted against it.
     fn fresh_estimated_queued(
         &self,
         tenant_id: TenantId,
@@ -1276,12 +1301,7 @@ impl FunctionPoolStore {
         Ok(())
     }
 
-    fn get_admission_counters(
-        &self,
-        tenant_id: TenantId,
-        name: &str,
-        revision: u64,
-    ) -> (u64, u64) {
+    fn get_admission_counters(&self, tenant_id: TenantId, name: &str, revision: u64) -> (u64, u64) {
         let guard = self
             .admission_counters
             .read()
@@ -2631,6 +2651,12 @@ where
     }))
 }
 
+/// Bound a stored wall-clock hold deadline to at most `now_ms + hold_ms` so a clock stepped
+/// backwards cannot extend an admission hold beyond the configured duration.
+fn effective_admission_hold_until(stored_until: u64, now_ms: u64, hold_ms: u64) -> u64 {
+    stored_until.min(now_ms.saturating_add(hold_ms))
+}
+
 /// Admin-only `POST /v1/internal/functions/scale` handler for `rvisor-infra-autoscaler`.
 ///
 /// Caller has already been verified as `AuthIdentity::Admin` by
@@ -2704,8 +2730,15 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             };
             let base_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
             let now_ms = state.now_unix_ms();
+            let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
+            let effective_hold_until = effective_admission_hold_until(
+                stored_rev.admission_hold_until_unix_ms,
+                now_ms,
+                hold_ms,
+            );
+            let needs_hold_clamp = effective_hold_until < stored_rev.admission_hold_until_unix_ms;
             let admission_held = pool.revision == revision
-                && now_ms < stored_rev.admission_hold_until_unix_ms
+                && now_ms < effective_hold_until
                 && base_desired < 1
                 && pool.max_replicas >= 1;
             let clamped_desired = if admission_held { 1 } else { base_desired };
@@ -2714,11 +2747,17 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
 
             if active_count == clamped_desired {
-                if !exited.is_empty() || stored_rev.desired_replicas != clamped_desired {
+                if !exited.is_empty()
+                    || stored_rev.desired_replicas != clamped_desired
+                    || needs_hold_clamp
+                {
                     let mut candidate = entry.clone();
                     if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
                         rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
                         rev_mut.desired_replicas = clamped_desired;
+                        if needs_hold_clamp {
+                            rev_mut.admission_hold_until_unix_ms = effective_hold_until;
+                        }
                     }
                     if matches!(
                         try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
@@ -2757,7 +2796,19 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     needed,
                     spec_digest,
                     &mut skipped_slots,
-                    |_, _| Ok(None),
+                    |done_entry, _| {
+                        if needs_hold_clamp {
+                            let mut clamped = done_entry.clone();
+                            if let Some(rev_mut) = clamped.revisions.get_mut(&revision) {
+                                rev_mut.admission_hold_until_unix_ms = rev_mut
+                                    .admission_hold_until_unix_ms
+                                    .min(effective_hold_until);
+                            }
+                            Ok(Some(clamped))
+                        } else {
+                            Ok(None)
+                        }
+                    },
                 )?
                 else {
                     return Ok(HandlerStep::RetryCas);
@@ -2800,6 +2851,9 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                 if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
                     rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
                     rev_mut.desired_replicas = clamped_desired;
+                    if needs_hold_clamp {
+                        rev_mut.admission_hold_until_unix_ms = effective_hold_until;
+                    }
                     let mut remaining = drop_count;
                     for rep in rev_mut.replicas.iter_mut().rev() {
                         if !rep.stopping && remaining > 0 {
@@ -2948,14 +3002,17 @@ fn handle_admit_function(
         }
 
         let desired_hold = now_ms.saturating_add(hold_ms);
-        let hold_needs_refresh = hold_ms > 0
-            && desired_hold.saturating_sub(stored_rev.admission_hold_until_unix_ms)
-                > refresh_step_ms;
+        let effective_stored_hold = effective_admission_hold_until(
+            stored_rev.admission_hold_until_unix_ms,
+            now_ms,
+            hold_ms,
+        );
+        let hold_needs_clamp = effective_stored_hold < stored_rev.admission_hold_until_unix_ms;
+        let hold_needs_refresh =
+            hold_ms > 0 && desired_hold.saturating_sub(effective_stored_hold) > refresh_step_ms;
+        let hold_needs_write = hold_needs_clamp || hold_needs_refresh;
 
-        if !entry.has_unresolved_intents()
-            && !hold_needs_refresh
-            && !stored_rev.replicas.is_empty()
-        {
+        if !entry.has_unresolved_intents() && !hold_needs_write && !stored_rev.replicas.is_empty() {
             let (live, exited) = match query_live_replicas(state, &stored_rev.replicas) {
                 Ok(res) => res,
                 Err(resp) => return resp,
@@ -2971,11 +3028,7 @@ fn handle_admit_function(
                     now_ms,
                     stale_ms,
                 ) {
-                    return queue_full_response(
-                        queued,
-                        pool.max_queued.unwrap_or(0),
-                        count,
-                    );
+                    return queue_full_response(queued, pool.max_queued.unwrap_or(0), count);
                 }
                 return admit_ok_response(
                     revision,
@@ -3022,21 +3075,26 @@ fn handle_admit_function(
             }
 
             let desired_hold = now_ms.saturating_add(hold_ms);
-            let hold_needs_refresh = hold_ms > 0
-                && desired_hold.saturating_sub(stored_rev.admission_hold_until_unix_ms)
-                    > refresh_step_ms;
-            let hold_until = stored_rev.admission_hold_until_unix_ms.max(desired_hold);
+            let effective_stored_hold = effective_admission_hold_until(
+                stored_rev.admission_hold_until_unix_ms,
+                now_ms,
+                hold_ms,
+            );
+            let hold_needs_clamp = effective_stored_hold < stored_rev.admission_hold_until_unix_ms;
+            let hold_needs_refresh =
+                hold_ms > 0 && desired_hold.saturating_sub(effective_stored_hold) > refresh_step_ms;
+            let hold_needs_write = hold_needs_clamp || hold_needs_refresh;
 
             let (mut live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
             let (starting, ready, _stopping) = count_replica_states(&live);
             let active_count = starting.saturating_add(ready);
 
             if active_count > 0 {
-                if hold_needs_refresh || !exited.is_empty() {
+                if hold_needs_write || !exited.is_empty() {
                     let mut candidate = entry.clone();
                     if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
                         rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
-                        rev_mut.admission_hold_until_unix_ms = hold_until;
+                        rev_mut.admission_hold_until_unix_ms = desired_hold;
                     }
                     if matches!(
                         try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
@@ -3088,8 +3146,7 @@ fn handle_admit_function(
                     if active_after >= 1 {
                         let mut final_entry = done_entry.clone();
                         if let Some(rev_mut) = final_entry.revisions.get_mut(&revision) {
-                            rev_mut.admission_hold_until_unix_ms =
-                                rev_mut.admission_hold_until_unix_ms.max(hold_until);
+                            rev_mut.admission_hold_until_unix_ms = desired_hold;
                         }
                         Ok(Some(final_entry))
                     } else {
@@ -3569,9 +3626,10 @@ fn handle_get_function_status(
         item.insert("starting".into(), JsonValue::from(starting));
         item.insert("ready".into(), JsonValue::from(ready));
         item.insert("stopping".into(), JsonValue::from(stopping));
-        let (accepted, rejected) = state
-            .functions
-            .get_admission_counters(tenant_id, name, rev.meta.revision);
+        let (accepted, rejected) =
+            state
+                .functions
+                .get_admission_counters(tenant_id, name, rev.meta.revision);
         item.insert("accepted".into(), JsonValue::from(accepted));
         item.insert("rejected".into(), JsonValue::from(rejected));
         match state
@@ -7270,13 +7328,25 @@ mod tests {
             .unwrap();
         let rev1 = revs
             .iter()
-            .find(|r| r.as_object().unwrap().get("revision").and_then(JsonValue::as_u64) == Some(1))
+            .find(|r| {
+                r.as_object()
+                    .unwrap()
+                    .get("revision")
+                    .and_then(JsonValue::as_u64)
+                    == Some(1)
+            })
             .unwrap()
             .as_object()
             .unwrap();
         let rev2 = revs
             .iter()
-            .find(|r| r.as_object().unwrap().get("revision").and_then(JsonValue::as_u64) == Some(2))
+            .find(|r| {
+                r.as_object()
+                    .unwrap()
+                    .get("revision")
+                    .and_then(JsonValue::as_u64)
+                    == Some(2)
+            })
             .unwrap()
             .as_object()
             .unwrap();
@@ -7288,7 +7358,8 @@ mod tests {
     }
 
     #[test]
-    fn later_sync_skips_undecodable_v1_entry_logs_once_loads_others_and_answers_non_retryable_error() {
+    fn later_sync_skips_undecodable_v1_entry_logs_once_loads_others_and_answers_non_retryable_error()
+     {
         let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
             0,
             rvisor_protocol::LeaderTerm(1),

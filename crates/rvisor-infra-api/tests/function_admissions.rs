@@ -1458,3 +1458,185 @@ fn queue_sample_staleness_uses_api_receipt_clock() {
     let (st, ok_after) = h.admit("clock-skew-fn", &h.key_a, 1);
     assert_eq!(st, 200, "body={ok_after}");
 }
+
+#[test]
+fn admission_hold_bounded_when_clock_steps_backwards() {
+    let h = AdmissionHarness::start();
+    let addr = h.api.local_addr();
+    let hold_ms = u64::try_from(ADMISSION_HOLD.as_millis()).unwrap();
+
+    // Case A: scale observes a backward clock step and bounds the stored hold to now + hold_ms.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"backstep-scale","spec_digest":"{SPEC_HEX_A}","queue_object_id":931,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    let t0 = BASE_UNIX_MS;
+    h.set_now_ms(t0);
+    let (st, _) = h.admit("backstep-scale", &h.key_a, 1);
+    assert_eq!(st, 200);
+    let rep_a = h.log.list_jobs()[0].job_id;
+    h.place_and_ready(rep_a);
+
+    // Step wall clock backwards by 120 s (far larger than ADMISSION_HOLD = 30 s).
+    let t1 = t0 - 120_000;
+    h.set_now_ms(t1);
+    let (st, sc1) = h.scale_with_sample(1, "backstep-scale", 1, 0, 0, t1);
+    assert_eq!(st, 200, "body={sc1}");
+    assert_eq!(extract_u64_field(&sc1, "desired"), 1, "body={sc1}");
+    assert!(sc1.contains(r#""admission_held":true"#), "body={sc1}");
+
+    // 1 ms before t1 + hold_ms: still held.
+    h.set_now_ms(t1 + hold_ms - 1);
+    let (st, sc2) = h.scale_with_sample(1, "backstep-scale", 1, 0, 0, t1 + hold_ms - 1);
+    assert_eq!(st, 200, "body={sc2}");
+    assert_eq!(extract_u64_field(&sc2, "desired"), 1, "body={sc2}");
+    assert!(sc2.contains(r#""admission_held":true"#), "body={sc2}");
+
+    // At t1 + hold_ms (still 90 s before t0): hold must have expired, NOT extended to t0 + hold_ms.
+    h.set_now_ms(t1 + hold_ms);
+    let (st, sc3) = h.scale_with_sample(1, "backstep-scale", 1, 0, 0, t1 + hold_ms);
+    assert_eq!(st, 200, "body={sc3}");
+    assert_eq!(
+        extract_u64_field(&sc3, "desired"),
+        0,
+        "backward clock step must not extend hold past ADMISSION_HOLD: {sc3}"
+    );
+    assert!(sc3.contains(r#""admission_held":false"#), "body={sc3}");
+    let terms = h.worker.take_received();
+    assert_eq!(terms.len(), 1);
+    assert_eq!(terms[0].job_id, rep_a);
+    h.exit_job(rep_a);
+
+    // Case B: admission after a backward clock step also clamps the stored hold to now + hold_ms.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"backstep-admit","spec_digest":"{SPEC_HEX_B}","queue_object_id":932,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    h.set_now_ms(t0);
+    let (st, _) = h.admit("backstep-admit", &h.key_a, 1);
+    assert_eq!(st, 200);
+    let rep_b = h
+        .log
+        .list_jobs()
+        .into_iter()
+        .find(|j| j.job_id != rep_a)
+        .unwrap()
+        .job_id;
+    h.place_and_ready(rep_b);
+
+    h.set_now_ms(t1);
+    let (st, _) = h.admit("backstep-admit", &h.key_a, 1);
+    assert_eq!(st, 200);
+
+    h.set_now_ms(t1 + hold_ms - 1);
+    let (st, sc_b1) = h.scale_with_sample(1, "backstep-admit", 1, 0, 0, t1 + hold_ms - 1);
+    assert_eq!(st, 200, "body={sc_b1}");
+    assert_eq!(extract_u64_field(&sc_b1, "desired"), 1, "body={sc_b1}");
+    assert!(sc_b1.contains(r#""admission_held":true"#), "body={sc_b1}");
+
+    h.set_now_ms(t1 + hold_ms);
+    let (st, sc_b2) = h.scale_with_sample(1, "backstep-admit", 1, 0, 0, t1 + hold_ms);
+    assert_eq!(st, 200, "body={sc_b2}");
+    assert_eq!(
+        extract_u64_field(&sc_b2, "desired"),
+        0,
+        "admission after backward clock step must not extend hold past ADMISSION_HOLD: {sc_b2}"
+    );
+    assert!(sc_b2.contains(r#""admission_held":false"#), "body={sc_b2}");
+    let terms_b = h.worker.take_received();
+    assert_eq!(terms_b.len(), 1);
+    assert_eq!(terms_b[0].job_id, rep_b);
+}
+
+#[test]
+fn rollback_slot_exhaustion_leaves_desired_replicas_unchanged() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
+    let proxy = ExpireCreatesProxy::start(log_server.local_addr());
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let key = tenants.issue_api_key(1, "k-a").unwrap().plaintext_key;
+
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(proxy.addr),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    // Create rev 1 with min_replicas = 0 (desired_replicas = 0).
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key),
+        Some(&format!(
+            r#"{{"name":"rb-exhaust","spec_digest":"{SPEC_HEX_A}","queue_object_id":941,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    // Deploy rev 2 and raise min_replicas to 2; rev 1 remains at desired_replicas = 0.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rb-exhaust",
+        Some(&key),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":942,"min_replicas":2}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert_eq!(extract_u64_field(&body, "revision"), 2);
+
+    // Roll back to rev 1 while every replica create expires -> 503 replica_spawn_exhausted.
+    let (st, rb_err) = send(
+        addr,
+        "POST",
+        "/v1/functions/rb-exhaust/rollback",
+        Some(&key),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 503, "expected 503 replica_spawn_exhausted: {rb_err}");
+    assert!(rb_err.contains("replica_spawn_exhausted"), "body={rb_err}");
+    assert!(log.list_jobs().is_empty());
+
+    // Current revision stays 2 and rev 1's desired_replicas remains 0 (where it was before rollback).
+    let (st, fn_body) = send(addr, "GET", "/v1/functions/rb-exhaust", Some(&key), None);
+    assert_eq!(st, 200, "body={fn_body}");
+    assert_eq!(extract_u64_field(&fn_body, "revision"), 2);
+
+    let (st, st_body) = send(
+        addr,
+        "GET",
+        "/v1/functions/rb-exhaust/status",
+        Some(&key),
+        None,
+    );
+    assert_eq!(st, 200, "body={st_body}");
+    let rev1 = status_revision_item(&st_body, 1);
+    assert_eq!(
+        extract_u64_field(rev1, "desired"),
+        0,
+        "failed rollback whose spawn skips every slot must leave desired_replicas unchanged: {st_body}"
+    );
+}
