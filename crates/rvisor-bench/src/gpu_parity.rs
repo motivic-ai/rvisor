@@ -212,12 +212,22 @@ pub const METRICS: &[(&str, bool, &str)] = &[
     (
         "source_peak_rss_bytes",
         false,
-        "sum of VmHWM over the source runtime's process tree",
+        "sum of VmHWM over the source runtime's process tree; memory two of its processes map is counted in each",
     ),
     (
         "restore_peak_rss_bytes",
         false,
-        "sum of VmHWM over the destination runtime's process tree",
+        "sum of VmHWM over the destination runtime's process tree, counted the same way",
+    ),
+    (
+        "source_pss_bytes",
+        false,
+        "sum of Pss over the source runtime's process tree, shared memory counted once: natively after the live checkpoint, under Warden at the stop acknowledgement",
+    ),
+    (
+        "restore_pss_bytes",
+        false,
+        "sum of Pss over the destination runtime's process tree after its first full check",
     ),
     (
         "clock_offset_min_ms",
@@ -957,6 +967,11 @@ fn tree_peak_rss_bytes(root: u32) -> Option<f64> {
     tree_sum(root, "status", "VmHWM:").map(|kib| kib * 1024.0)
 }
 
+/// Sum of `Pss` over `root` and its descendants, in bytes: a page two of them map counts once.
+fn tree_pss_bytes(root: u32) -> Option<f64> {
+    tree_sum(root, "smaps_rollup", "Pss:").map(|kib| kib * 1024.0)
+}
+
 fn spawn_logged(mut cmd: Command) -> Result<(ChildGuard, StampedLog), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1047,6 +1062,9 @@ fn run_native(
     if let Some(b) = tree_peak_rss_bytes(child.inner_mut().id()) {
         row.set("source_peak_rss_bytes", b);
     }
+    if let Some(b) = tree_pss_bytes(child.inner_mut().id()) {
+        row.set("source_pss_bytes", b);
+    }
     child.kill_and_wait();
     Ok(())
 }
@@ -1073,6 +1091,7 @@ struct Taken {
     bytes: u64,
     listing_ms: f64,
     peak_rss: Option<f64>,
+    pss: Option<f64>,
 }
 
 fn snapshot(
@@ -1105,10 +1124,17 @@ fn snapshot(
     };
     let ack = realtime_ns();
     let pid = session.pid();
-    let (peak_rss, synced) = thread::scope(|s| {
-        let rss = s.spawn(move || tree_peak_rss_bytes(pid));
+    // The walk for Pss holds up the guest's mappings, so only a stopped guest gets one.
+    let stopped = mode == SnapshotMode::Stop;
+    let ((peak_rss, pss), synced) = thread::scope(|s| {
+        let mem = s.spawn(move || {
+            (
+                tree_peak_rss_bytes(pid),
+                stopped.then(|| tree_pss_bytes(pid)).flatten(),
+            )
+        });
         let synced = fsync_new_files(blob_dir, &before);
-        (rss.join().ok().flatten(), synced)
+        (mem.join().unwrap_or((None, None)), synced)
     });
     let (files, bytes, listing_ms) = synced?;
     let durable = realtime_ns();
@@ -1121,6 +1147,7 @@ fn snapshot(
         bytes,
         listing_ms,
         peak_rss,
+        pss,
     };
     Ok((committed, taken))
 }
@@ -1312,6 +1339,9 @@ fn restore_warden(
         if let Some(b) = tree_peak_rss_bytes(dest) {
             row.set("restore_peak_rss_bytes", b);
         }
+        if let Some(b) = tree_pss_bytes(dest) {
+            row.set("restore_pss_bytes", b);
+        }
         if let Some(b) = tree_sum(dest, "io", "read_bytes:") {
             row.set("restore_disk_read_bytes", b);
         }
@@ -1407,6 +1437,9 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     set_stop_scores(row, &stop);
     if let Some(b) = stop.peak_rss {
         row.set("source_peak_rss_bytes", b);
+    }
+    if let Some(b) = stop.pss {
+        row.set("source_pss_bytes", b);
     }
     // The warden ends by itself 5 s after the reply, so a large fsync leaves nobody to terminate.
     let _ = s1.send(
@@ -1660,6 +1693,7 @@ impl RunscCtx {
             bytes,
             listing_ms,
             peak_rss: None,
+            pss: None,
         })
     }
 }
