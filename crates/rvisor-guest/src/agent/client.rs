@@ -66,7 +66,8 @@ impl From<io::Error> for ClientError {
 /// a caller that keeps several execs in flight. A read waits as long as the stream does:
 /// bound it with the stream's own timeout. A call passes over every frame that is not its
 /// answer: the late answer to a request that timed out, and, on the stream of a restored
-/// machine, the answers to requests made before it was saved.
+/// machine, what the agent wrote for the host before it. The agent stops writing that once
+/// it has acknowledged the restore ([`notify`](Self::notify)).
 pub struct Client<R, W> {
     reader: R,
     writer: W,
@@ -96,10 +97,12 @@ impl<R: Read, W: Write> Client<R, W> {
     /// A client for a session whose agent has already answered `hello`: the new stream of a
     /// restored or cloned machine. The agent does not introduce itself twice.
     ///
-    /// `first_id` is the correlation id of this client's first request, and must not be zero.
-    /// The host before the save may have left requests unanswered, and their answers arrive
-    /// on this stream under its ids: pass an id it cannot have used, such as the restore's
-    /// operation id, or one of them is taken for the answer to a request of this client's.
+    /// Announce the restore first ([`notify`](Self::notify)). The host before the save may
+    /// have left commands running, and the agent answers them on this stream, under that
+    /// host's ids, until it has acknowledged the restore and never after. `first_id` is the
+    /// correlation id of that first request and must not be zero: pass one the old host
+    /// cannot have used, such as the restore's operation id, or an old answer written before
+    /// the acknowledgement can be taken for it. Later requests may reuse any id.
     pub fn attach(reader: R, writer: W, protocol_version: u16, first_id: u64) -> Self {
         Self {
             reader,

@@ -7,7 +7,8 @@
 //! Around a pause the host asks first ([`Msg::Quiesce`]): the agent flushes the guest, answers
 //! [`Msg::Quiesced`] and then writes nothing until the host ends it ([`Msg::Lifecycle`]): the
 //! machine runs on, or it was restored as itself or as a clone. Only a restore sets the clock
-//! and is counted for the guest's programs. [`Client`] is the host's end of all of it.
+//! and is counted for the guest's programs, and after it a command the host before it started
+//! runs on and answers nobody. [`Client`] is the host's end of all of it.
 
 mod client;
 mod exec;
@@ -215,8 +216,10 @@ where
                     operation_id,
                     wall_time_unix_ns,
                 } => {
-                    // A restore replaced the machine, whatever it was quiesced for.
+                    // A restore replaced the machine, whatever it was quiesced for, and the host
+                    // with it: a command from before it answers nobody.
                     quiesced = None;
+                    writer.set_restore(operation_id);
                     let clock = guest.set_wall_clock(wall_time_unix_ns);
                     let counted = events.record(event, config.events_path.as_deref());
                     if counted.is_ok() {
@@ -333,12 +336,15 @@ where
                     } else {
                         let (cfg, w, slots, act) =
                             (&config, &writer, &in_flight, Arc::clone(&active));
+                        let asked_in = writer.restore();
                         match thread::Builder::new()
                             .name(format!("vivid-exec-{corr_id}"))
                             .spawn_scoped(scope, move || {
                                 let _slot = SlotGuard(slots);
                                 if let Some(res) = exec::run_exec(req, cfg, &act) {
-                                    let _ = w.send(reply_ver, corr_id, &Msg::ExecResult(res));
+                                    let done = Msg::ExecResult(res);
+                                    let _ =
+                                        w.send_asked_in(Some(asked_in), reply_ver, corr_id, &done);
                                 }
                             }) {
                             Ok(h) => {
@@ -386,6 +392,8 @@ impl Drop for SlotGuard<'_> {
 struct WriterState<W> {
     inner: W,
     poisoned: Option<(ErrorKind, String)>,
+    /// The restore the host last announced; zero before any.
+    restore: u64,
 }
 
 struct FrameWriter<W> {
@@ -399,9 +407,18 @@ impl<W: Write> FrameWriter<W> {
             state: Mutex::new(WriterState {
                 inner,
                 poisoned: None,
+                restore: 0,
             }),
             active,
         }
+    }
+
+    fn restore(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).restore
+    }
+
+    fn set_restore(&self, operation_id: u64) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).restore = operation_id;
     }
 
     fn poisoned_error(&self) -> Option<AgentError> {
@@ -412,6 +429,19 @@ impl<W: Write> FrameWriter<W> {
     }
 
     fn send(&self, ver: u16, corr_id: u64, msg: &Msg) -> Result<(), AgentError> {
+        self.send_asked_in(None, ver, corr_id, msg)
+    }
+
+    /// [`send`](Self::send), or nothing when the request was made under restore `asked_in`
+    /// and the host has announced another since. Decided under the lock that orders the
+    /// frames, so nothing of the old host's follows the acknowledgement of the restore.
+    fn send_asked_in(
+        &self,
+        asked_in: Option<u64>,
+        ver: u16,
+        corr_id: u64,
+        msg: &Msg,
+    ) -> Result<(), AgentError> {
         let bytes = msg
             .encode_frame_with_version(ver, corr_id)
             .map_err(|e| AgentError::Protocol(format!("failed to encode reply frame: {e}")))?;
@@ -419,6 +449,9 @@ impl<W: Write> FrameWriter<W> {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((kind, msg)) = &g.poisoned {
                 return Err(AgentError::Io(io::Error::new(*kind, msg.clone())));
+            }
+            if asked_in.is_some_and(|restore| restore != g.restore) {
+                return Ok(());
             }
             match g.inner.write_all(&bytes).and_then(|()| g.inner.flush()) {
                 Ok(()) => return Ok(()),

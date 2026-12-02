@@ -500,28 +500,74 @@ fn a_new_stream_attaches_to_the_session_and_the_agent_introduces_itself_once() {
     assert_eq!(again.recv().unwrap(), (id, Msg::ExecResult(said("next"))));
 }
 
+/// A command that prints its name once a file of that name exists.
+fn held(session: &Session, name: &str) -> WardenExec {
+    let gate = session.tmp.0.join(name);
+    sh(&format!(
+        "until [ -e '{0}' ]; do sleep 0.02; done; printf {name}; : > '{0}.done'",
+        gate.display()
+    ))
+}
+
+/// Let a [`held`] command go and wait until it has printed.
+fn let_go(session: &Session, name: &str) {
+    fs::write(session.tmp.0.join(name), b"").expect("open the gate");
+    let done = session.tmp.0.join(format!("{name}.done"));
+    let until = Instant::now() + WAIT;
+    while !done.exists() {
+        assert!(Instant::now() < until, "{name} did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
-fn a_command_from_before_the_save_answers_on_the_new_stream_and_is_passed_over() {
+fn a_command_from_before_a_restore_answers_nobody_whatever_ids_the_new_host_uses() {
     let session = Session::start("before", FakeGuest::default());
     let mut before = session.hello();
-    // Running when the machine is saved with no quiesce. Its answer comes after the restore,
-    // under an id the new host's client never issued.
-    let old = before
-        .send(&Msg::Exec(sh("sleep 0.3; printf late")))
-        .unwrap();
+    // Two commands are running when the machine is saved with no quiesce.
+    let first = before.send(&Msg::Exec(held(&session, "first"))).unwrap();
+    let second = before.send(&Msg::Exec(held(&session, "second"))).unwrap();
     drop(before);
 
+    // The restored machine's host counts its ids from where the old one did: its commands
+    // get the ids of the two still running.
     let restore = 0x5eed_0000_0000_0002;
     let stream = session.stream();
-    let mut after = Client::attach(stream, session.stream(), PROTOCOL_VERSION, restore);
-    after
-        .notify(LifecycleEvent::Resumed, restore, WALL)
-        .unwrap();
-    // The old command's answer is on the stream before this one's.
-    let now = after.send(&Msg::Exec(sh("sleep 1; printf now"))).unwrap();
-    assert_eq!(after.recv().unwrap(), (old, Msg::ExecResult(said("late"))));
-    assert_eq!(after.recv().unwrap(), (now, Msg::ExecResult(said("now"))));
-    assert_eq!(after.exec(sh("printf own")).unwrap(), said("own"));
+    let mut after = Client::attach(stream, session.stream(), PROTOCOL_VERSION, first - 1);
+    after.notify(LifecycleEvent::Cloned, restore, WALL).unwrap();
+    let new = after.send(&Msg::Exec(held(&session, "new"))).unwrap();
+    assert_eq!(new, first);
+
+    // An old command ends before the new one under its id. The new host reads only what its
+    // own commands print.
+    let_go(&session, "first");
+    let own = after.send(&Msg::Exec(sh("printf own"))).unwrap();
+    assert_eq!(own, second);
+    assert_eq!(after.recv().unwrap(), (own, Msg::ExecResult(said("own"))));
+
+    // The same after the restore is announced again.
+    after.notify(LifecycleEvent::Cloned, restore, WALL).unwrap();
+    let_go(&session, "second");
+    let again = after.send(&Msg::Exec(sh("printf again"))).unwrap();
+    let said_again = Msg::ExecResult(said("again"));
+    assert_eq!(after.recv().unwrap(), (again, said_again));
+    let_go(&session, "new");
+    assert_eq!(after.recv().unwrap(), (new, Msg::ExecResult(said("new"))));
+    assert_eq!(session.events().cloned(), 1);
+}
+
+#[test]
+fn a_command_on_a_machine_that_runs_on_still_answers_its_host() {
+    let session = Session::start("runs-on", FakeGuest::default());
+    let mut client = session.hello();
+    let kept = client.send(&Msg::Exec(held(&session, "kept"))).unwrap();
+    // The snapshot was taken with no quiesce and the machine continued: the same host.
+    client.release(9).unwrap();
+    let_go(&session, "kept");
+    assert_eq!(
+        client.recv().unwrap(),
+        (kept, Msg::ExecResult(said("kept")))
+    );
 }
 
 /// A peer that reads one frame per scripted answer and writes that answer's bytes.
