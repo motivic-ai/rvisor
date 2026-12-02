@@ -6263,8 +6263,8 @@ T 14:20:54 MemFree:181619 Cached:38082 Dirty:22 Writeback:0 Shmem:314 AnonHugePa
 
 The parity scoreboard of the record above with one fault injected into the restore from the stop snapshot while it
 still reads from storage, and the same restores without a fault. The first chain (commands 1 to 11) is on three
-wardens: the warden built at `ccd92d24` ("base"), and two commits of pull request 2174 (kernel swath) passed with
-`--warden`; a second chain (commands 12 to 17) follows further down. `--restore-fault` exists only in
+wardens: the warden built at `ccd92d24` ("base"), and two commits that were then on pull request 2174 (kernel
+swath) passed with `--warden`; a second chain (commands 12 to 17) and a third (commands 18 to 21) follow further down. `--restore-fault` exists only in
 the Warden column, and every invocation here selected the Warden column only.
 
 - **Commands (eleven invocations, in this order; `<bound>` and `<answer>` are the two other wardens, below):**
@@ -6296,7 +6296,8 @@ the Warden column, and every invocation here selected the Warden column only.
   180 s in which the warden's backing counters did not move, instead of after 180 s in total, and `Terminate` cancels
   it); `<answer>` is `rvisor-warden` of `6bd7c662c6fc6c61e1e563b8025fc664f0643d28`, its child ("answer first": a
   failed start is answered when the teardown is done or after 2 s, and the process exits with status 1 if the
-  teardown is still blocked 5 s after that). Both are on the branch of pull request 2174 and not on `main`; each was
+  teardown is still blocked 5 s after that). Both were on the branch of pull request 2174 when these rows ran (the
+  second has since moved to pull request 2291) and neither was on `main`; each was
   built with `cargo build --release -p rvisor-warden` in a checkout of its commit, into one shared target directory,
   the second after the first had been copied out. To run this again: the scoreboard at `ccd92d24`, and the two
   wardens built at their commits and kept under two paths. After the runs the author compared each of the three
@@ -6339,11 +6340,14 @@ the tree, survivors, the broker's end, the card's memory):
 - after the harness has killed the broker, `memory.used` comes down to at most 64 MiB above its reading before the
   destination started, within 10 s.
 
-Two checks were added after the second chain, in answer to a review of the mode's code, and ran only in commands 20
-and 21 below: the recording of the tree fails when the destination's warden has already exited at the fault (a
-start answered early by a warden that then ended could otherwise pass a `stall-broker` row if the harness read the
-answer late), and a warden or broker that is still there 10 s after the harness's `SIGKILL` fails the row and is
-left behind instead of being waited for without a limit.
+Two checks were added after the second chain, in answer to reviews of the mode's code. The recording fails when
+the destination's warden is not seen running, by its pidfd, just before the fault's timestamp: a start answered
+early by a warden that then ended could otherwise pass a `stall-broker` row if the harness read the answer late.
+And a warden or a broker that the harness has to kill is waited for at most 10 s; one that is not reaped by then,
+or whose wait fails, fails the row and is left behind. Commands 20 and 21 below ran a first form of both, at
+`8737470c`: there the warden was looked at before the harness read the tree's storage counters, not after, and a
+wait that failed counted as a reap. The form described here is `7cb83b6b`. No invocation in this file ran it, and the author has not run its tests
+on Linux; the pull request's CI is the only run of them.
 
 What the checks do not establish:
 
@@ -6351,13 +6355,17 @@ What the checks do not establish:
   text, and in `terminate` mode so does an `Exited` for the job, whatever its reason. The text of each answer is in
   the tables.
 - **The times are the harness's observations.** `fault_to_reply_ms` runs from just before the harness's injection
-  call to its read of the answer returning, and `fault_to_exit_ms` to a poll every 10 ms seeing the exit. An answer
-  that arrives while the injection call is in progress counts as after the fault.
-- **The tree is what `/proc` showed at the fault.** A process that the destination starts later, or one that has
-  left the tree by then, is not recorded and is not looked for afterwards.
+  call to its read of the answer returning. `fault_to_exit_ms` runs to the harness's poll seeing the exit; that poll
+  starts once the read has returned, the injecting thread has been joined and, in `stall-broker` mode, the cleanup
+  `Terminate` has been written, and then repeats every 10 ms. An answer that arrives while the injection call is in
+  progress counts as after the fault.
+- **The tree is the processes the walk of `/proc` recorded at the fault.** One that the walk could not read, or
+  that the destination starts later, is not recorded and is not looked for afterwards; a recorded one stays tracked
+  if it is reparented.
 - **The card's memory is the card's, not the destination's.** The check is an upper limit on `memory.used` of the
-  whole card; another client that frees or takes memory in those seconds moves it either way. No other client was
-  on the card in these chains (0 MiB before every destination).
+  whole card; another client that frees or takes memory in those seconds moves it either way. `memory.used` read
+  0 MiB before the destination of every fault row and after its end; the record has no other evidence of what else
+  used the card in between.
 
 `fault_helper_failed_ms` and `resume_longest_gap_ms` are read from the warden's standard error
 (`GPU checkpoint resume failed after <n> ms`, `longest_gap_ms=<n>`); the base warden prints no gap. The gap is the
@@ -6470,7 +6478,7 @@ more invocations, the same day on the same machine and card:
   17. command 12 without `--warden`.
 
 - **Commit:** the scoreboard, the broker and the base warden of this chain are `48baf950` of this branch (an
-  ancestor of this commit that differs from it in this file only). It is not the scoreboard of the first chain:
+  ancestor of this commit; up to `aee70e88` the branch differs from it in this file only). It is not the scoreboard of the first chain:
   between `ccd92d24` and `48baf950` the merge with `main` raised the control protocol's version from 5 to 6
   (`PROTOCOL_VERSION` in `rvisor-protocol`, the only version accepted on the wire), so by the source a scoreboard
   built at `ccd92d24` sends frames that a warden built at `6da54c28` refuses; that pairing was not tried.
@@ -6479,7 +6487,8 @@ more invocations, the same day on the same machine and card:
   of its commit (`git archive`), with every source file touched first. After the chain the author compared both
   trees that had been built with their commits, blob by blob (2,263 and 2,267 files, none different); the output of
   that comparison is not in this file.
-- **Toolchain, profile and machine:** as above. No sampler, probe or debugger ran beside this chain.
+- **Toolchain, profile and machine:** as above. By the author's account, the same card, and no sampler, probe or
+  debugger beside this chain.
 - **Checks at `48baf950`, same host, before command 12:** `cargo fmt --all -- --check` exit 0;
   `cargo xtask test rvisor-bench gpu` exit 0 (57 + 7 + 8 passed). `cargo xtask check` was not run at this commit on
   this host.
@@ -6561,7 +6570,8 @@ the same day on the same machine and card:
   their commits, blob by blob, before command 18 and after command 19 (2,263 and 2,267 files, none different, none
   extra), and the scoreboard's tree with `8737470c` after command 21 (2,263 files, none different, none extra); the output of those comparisons
   is not in this file.
-- **Toolchain, profile and machine:** as above. No sampler, probe or debugger ran beside this chain.
+- **Toolchain, profile and machine:** as above. By the author's account, the same card, and no sampler, probe or
+  debugger beside this chain.
 - **Checks, same host:** at `aee70e88` before command 18, `cargo fmt --all -- --check` exit 0 and
   `cargo xtask test rvisor-bench gpu` exit 0 (57 + 7 + 8 passed); `cargo xtask check` was not run at that commit.
   At `8737470c` before command 20, the same two exit 0 (58 + 7 + 8 passed) and `cargo xtask check` exit 0.
@@ -6586,20 +6596,28 @@ the same day on the same machine and card:
   10 ms and
   10 ms after it has read the answer. `Terminate`:
   820 ms and 806 ms.
-- **The two added checks did not change a verdict:** commands 20 and 21 pass as commands 19 and 18 do. Neither of
-  the conditions the checks look for (a warden gone before the fault, a process that outlives `SIGKILL` by 10 s)
-  occurred in any of these invocations, so the rows show that the checks do not fail a passing row, and nothing
-  about the cases they are for. Those are covered only by a unit test of the recording
-  (`a_warden_that_exited_before_the_fault_fails_the_recording`); the bounded reap has no test of the case where
-  the process stays.
+- **The two added checks did not change a verdict:** commands 20 and 21 pass as commands 19 and 18 do, with the
+  checks' first form (`8737470c`). In both the warden exited by itself within its 30 s, so the harness did not
+  kill it; the broker's reap raised no error. In command 21 the helper's failure line is
+  215,756 ms into the resume, against
+  10,044 ms from the start to the fault, so that warden was running at the fault
+  whatever the check says; command 20 has only the check for that. The rows show that the
+  checks do not fail a passing row, and nothing about the cases they are for. Those have one unit test
+  (`a_warden_that_exited_before_the_fault_fails_the_recording`: a child that has exited fails the recording, and a
+  killed child is reaped). A process that stays after the kill has no test.
 - **Against the second chain** the times are of the same size (206,731 ms and
   206,810 ms to the answer under a stopped broker there,
   781 ms and 760 ms for
   `Terminate`). Two invocations a side on a shared virtual machine; no difference is read from them.
+- **The warden's two timing lines.** At `fad319c8` a failed start writes `resume failed after` and the
+  `resume read:` line after the `Error` frame has been sent, not before it. The fault mode looks for them after
+  the warden's exit and all four invocations have both; a row without a fault whose start fails takes the warden's
+  standard error when the `Error` arrives, for its error text, and could miss them. The kernel lead planned to
+  move them back.
 - **Limits.** 4 GiB only. `fad319c8` was not the last head either: the review of it on pull request 2174 found two
   further teardown paths (a forked child that can run after the abandon; a GPU descriptor held by an unread
-  message on a Unix socket, closed after the sandbox's GPU owner is gone), and the kernel lead planned another
-  commit on pull request 2291. No row here was built to reach those paths.
+  message on a Unix socket, closed after the sandbox's GPU owner is gone), and when this was written the kernel
+  lead planned another commit on pull request 2291. None of these four invocations was built to reach those paths.
 
 ### What Is Decided vs Open
 
