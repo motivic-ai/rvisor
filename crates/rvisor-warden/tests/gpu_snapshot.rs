@@ -2124,6 +2124,7 @@ mod linux_gpu_checkpoint_helper_tests {
         SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
         WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
     };
+    use rvisor_warden::runtime::RunningSandbox;
     use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args};
 
     use super::UniqueTempDir;
@@ -2217,9 +2218,14 @@ mod linux_gpu_checkpoint_helper_tests {
 
     impl Broker {
         fn spawn(socket: PathBuf, allow: &Path) -> Self {
+            // In-process sandboxes map the broker's arena at the same fixed address.
+            static NEXT_BASE: AtomicU64 = AtomicU64::new(0x3100_0000_0000);
+            let arena_base = NEXT_BASE.fetch_add(4 << 20, Ordering::Relaxed);
             let args = [
                 "--socket",
                 socket.to_str().unwrap(),
+                "--arena-base",
+                &arena_base.to_string(),
                 "--arena-size",
                 "4194304",
                 "--workers",
@@ -3171,19 +3177,16 @@ mod linux_gpu_checkpoint_helper_tests {
         }
     }
 
-    #[test]
-    fn data_lease_breach_kills_guest_waiting_in_stopped_broker() {
-        use rvisor_kernel_abi::signal::SIGKILL;
-        use rvisor_kernel_sys::TaskExit;
+    fn launch_gpu_guest(
+        broker: &Broker,
+        dev: &Path,
+        args: &[std::ffi::OsString],
+    ) -> RunningSandbox {
         use rvisor_warden::fs_mount::SandboxFsConfig;
         use rvisor_warden::image::resolve_direct_elf;
-        use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, now_unix_ms};
-        use rvisor_warden_data::{FencingToken, HeldLeaseRecord, LeaseGuardian, LeaseKind};
+        use rvisor_warden::runtime::PlatformBackend;
         use rvisor_warden_gpu::sandbox::GpuFlags;
 
-        let tmp = UniqueTempDir::new("guardian-stopped-broker");
-        let dev = standin_dev(&tmp, "dev");
-        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
         let mut flags = GpuFlags::default();
         for (key, value) in [
             ("--gpu-broker", broker.socket.to_str().unwrap()),
@@ -3193,8 +3196,8 @@ mod linux_gpu_checkpoint_helper_tests {
         ] {
             flags.set(key, value.into()).unwrap();
         }
-        let boot = resolve_direct_elf(stub_guest_elf(), &["open-after-ready".into()]).unwrap();
-        let mut sandbox = RunningSandbox::launch_with_fs(
+        let boot = resolve_direct_elf(stub_guest_elf(), args).unwrap();
+        RunningSandbox::launch_with_fs(
             PlatformBackend::host_default(),
             boot,
             SandboxFsConfig {
@@ -3202,7 +3205,82 @@ mod linux_gpu_checkpoint_helper_tests {
                 ..SandboxFsConfig::default()
             },
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn socket_cycle_releases_gpu_proxy_after_sigterm() {
+        check_gpu_proxy_release("socket-gpu-fd");
+    }
+
+    #[test]
+    fn table_fd_releases_gpu_proxy_on_escalation() {
+        check_gpu_proxy_release("hold-gpu-fd");
+    }
+
+    fn check_gpu_proxy_release(mode: &str) {
+        use rvisor_kernel_abi::signal::SIGTERM;
+        use rvisor_kernel_sys::TaskExit;
+
+        let tmp = UniqueTempDir::new(mode);
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let mut sandbox = launch_gpu_guest(&broker, &dev, &[mode.into(), "notify-ready".into()]);
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
+        while !sandbox.guestfs().is_ready() {
+            assert!(
+                Instant::now() < deadline,
+                "{mode}: guest did not signal ready"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let installed = sandbox.installed_gpus_weak().unwrap().upgrade().unwrap();
+        let proxy = Arc::downgrade(installed.nvidia_proxy().unwrap());
+        drop(installed);
+        broker.stop();
+        sandbox.send_sigterm().unwrap();
+        if mode == "hold-gpu-fd" {
+            let deadline = Instant::now() + timeout;
+            let p = proxy.upgrade().unwrap();
+            while p.passthrough().in_flight_tracker().in_flight_count() == 0 {
+                assert!(Instant::now() < deadline, "GPU close did not start");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Init already died of SIGTERM. Escalation still abandons its broker.
+            let _ = sandbox.send_sigkill();
+        }
+        let Some(completion) = sandbox.recv_completion_timeout(timeout) else {
+            broker.kill_stopped();
+            panic!("{mode}: guest teardown stalled");
+        };
+        assert!(matches!(
+            completion.result,
+            Ok(TaskExit::Signaled { signo: SIGTERM, .. })
+        ));
+        drop(sandbox);
+        let deadline = Instant::now() + timeout;
+        while proxy.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "{mode}: NVIDIA proxy still alive after completion"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        broker.kill_stopped();
+    }
+
+    #[test]
+    fn data_lease_breach_kills_guest_waiting_in_stopped_broker() {
+        use rvisor_kernel_abi::signal::SIGKILL;
+        use rvisor_kernel_sys::TaskExit;
+        use rvisor_warden::runtime::now_unix_ms;
+        use rvisor_warden_data::{FencingToken, HeldLeaseRecord, LeaseGuardian, LeaseKind};
+
+        let tmp = UniqueTempDir::new("guardian-stopped-broker");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let mut sandbox = launch_gpu_guest(&broker, &dev, &["open-after-ready".into()]);
         let guardian = Arc::new(LeaseGuardian::new());
         sandbox.attach_lease_guardian(guardian.clone()).unwrap();
         let installed = sandbox.installed_gpus_weak().unwrap().upgrade().unwrap();

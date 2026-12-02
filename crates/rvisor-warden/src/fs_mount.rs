@@ -1944,7 +1944,10 @@ impl SandboxFs {
             volumes.stop_recalls();
         }
         self.vfs.close_all_fds(thread, &self.fd_table);
-        self.installed_gpus = None;
+        // A GPU file kept open by a socket queue is closed when the VFS is dropped.
+        if let Some(gpus) = self.installed_gpus.take() {
+            gpus.abandon_broker();
+        }
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
         let volume_sync_error = self

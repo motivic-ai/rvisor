@@ -79,6 +79,75 @@ fn run_probe_gpu_open() -> ! {
     }
 }
 
+fn queue_gpu_fd(gpu: fs::File) {
+    use std::io::IoSlice;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+
+    #[repr(C, align(8))]
+    struct Rights {
+        len: u32,
+        pad: u32,
+        level: i32,
+        kind: i32,
+        fds: [i32; 2],
+    }
+
+    #[repr(C)]
+    struct MsgHdr<'a> {
+        name: *const u8,
+        name_len: u32,
+        iov: &'a IoSlice<'a>,
+        iov_len: i32,
+        pad1: i32,
+        control: &'a Rights,
+        control_len: u32,
+        pad2: u32,
+        flags: i32,
+    }
+
+    unsafe extern "C" {
+        fn sendmsg(fd: i32, msg: &MsgHdr<'_>, flags: i32) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    let (tx, rx) = UnixStream::pair().expect("socketpair(AF_UNIX, SOCK_STREAM)");
+    let (tx, rx, gpu) = (tx.into_raw_fd(), rx.into_raw_fd(), gpu.into_raw_fd());
+    let rights = Rights {
+        len: size_of::<Rights>() as u32,
+        pad: 0,
+        level: 1, // SOL_SOCKET
+        kind: 1,  // SCM_RIGHTS
+        fds: [rx, gpu],
+    };
+    let msg = MsgHdr {
+        name: std::ptr::null(),
+        name_len: 0,
+        iov: &IoSlice::new(b"x"),
+        iov_len: 1,
+        pad1: 0,
+        control: &rights,
+        control_len: rights.len,
+        pad2: 0,
+        flags: 0,
+    };
+    let sent = unsafe { sendmsg(tx, &msg, 0) };
+    assert_eq!(
+        sent,
+        1,
+        "sendmsg(SCM_RIGHTS): {}",
+        io::Error::last_os_error()
+    );
+    for fd in [tx, rx, gpu] {
+        assert_eq!(
+            unsafe { close(fd) },
+            0,
+            "close({fd}): {}",
+            io::Error::last_os_error()
+        );
+    }
+}
+
 fn run_init(mode: &str) -> ! {
     if mode == "fork-gpu-open" {
         let status = process::Command::new("/bin/init")
@@ -88,14 +157,18 @@ fn run_init(mode: &str) -> ! {
         process::exit(status.code().unwrap_or(1));
     }
 
-    let _held = if mode == "hold-gpu-fd" {
-        Some(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/nvidiactl")
-                .expect("open /dev/nvidiactl"),
-        )
+    let _held = if matches!(mode, "hold-gpu-fd" | "socket-gpu-fd") {
+        let gpu = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/nvidiactl")
+            .expect("open /dev/nvidiactl");
+        if mode == "socket-gpu-fd" {
+            queue_gpu_fd(gpu);
+            None
+        } else {
+            Some(gpu)
+        }
     } else {
         None
     };
@@ -112,6 +185,10 @@ fn run_init(mode: &str) -> ! {
 
     println!("READY");
     let _ = io::stdout().flush();
+
+    if std::env::args().nth(2).as_deref() == Some("notify-ready") {
+        fs::write("/run/rvisor/ready", b"1").expect("write /run/rvisor/ready");
+    }
 
     if mode == "child-gpu-open" {
         let _opened = fs::File::open("/dev/nvidiactl");

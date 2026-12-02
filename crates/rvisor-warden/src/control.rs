@@ -539,9 +539,13 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
 }
 
 fn report_manifest_start_failure(server: &WardenControlServer, err: &WardenError, timing: &str) {
+    // Whoever reads stderr when the error arrives finds the timing lines there.
+    if !timing.is_empty() {
+        write_restore_diagnostic(timing.to_owned());
+    }
     notify_start_failed_bounded(server, err.error_code(), &err.to_string());
     write_restore_diagnostic(format!(
-        "{timing}rvisor-warden: start from manifest failed: {err}\n"
+        "rvisor-warden: start from manifest failed: {err}\n"
     ));
 }
 
@@ -1551,16 +1555,70 @@ mod tests {
         assert_eq!(statuses, [Some(1), Some(1)], "closed and full stderr");
     }
 
+    fn begin_test_start(
+        server: &WardenControlServer,
+        client: &mut std::os::unix::net::UnixStream,
+    ) -> WardenStartColdBoot {
+        use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm, WardenControlMessage};
+        use rvisor_warden_control::write_frame;
+
+        let start = WardenStartColdBoot {
+            job_id: JobId::new(1, 77),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0x22; 32],
+            ),
+            lease_deadline_ms: 30_000,
+        };
+        write_frame(client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
+        assert_eq!(
+            server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+            Some(ControlCommand::StartColdBoot(start))
+        );
+        start
+    }
+
     #[cfg(unix)]
     #[test]
     fn healthy_stderr_keeps_queued_restore_diagnostics_in_order() {
         use std::process::Command;
 
         const CHILD: &str = "RVISOR_TEST_RESTORE_DIAGNOSTICS";
+        const TIMING: &str = "resume failed after 3 ms\nresume reads longest_gap_ms=1\n";
         const SECOND: &str = "rvisor-warden: GPU checkpoint resume took 3 ms\n";
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(log) = std::env::var_os(CHILD) {
+            use rvisor_protocol::WardenControlMessage;
+            use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame};
+            use std::os::unix::net::UnixStream;
+
             let tmp = TempDir::new();
             let server = WardenControlServer::bind(tmp.0.join("control.sock")).unwrap();
+            let mut client = UnixStream::connect(server.socket_path()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            begin_test_start(&server, &mut client);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    report_manifest_start_failure(
+                        &server,
+                        &WardenError::Gpu("frame".into()),
+                        TIMING,
+                    )
+                });
+                let (hdr, msg) = read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hdr.correlation_id, 1);
+                assert!(matches!(msg, WardenControlMessage::Error { .. }));
+                assert!(
+                    std::fs::read(log).unwrap().starts_with(TIMING.as_bytes()),
+                    "timing missing at Error"
+                );
+            });
             let stderr = std::io::stderr().lock();
             // Hold the writer at stderr so both following reports are queued.
             write_restore_diagnostic("prior report\n".into());
@@ -1571,20 +1629,25 @@ mod tests {
             return;
         }
 
-        let output = Command::new(std::env::current_exe().unwrap())
+        let tmp = TempDir::new();
+        let log = tmp.0.join("stderr");
+        let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "control::tests::healthy_stderr_keeps_queued_restore_diagnostics_in_order",
                 "--nocapture",
             ])
-            .env(CHILD, "1")
-            .output()
+            .env(CHILD, &log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .status()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        let stderr = std::fs::read_to_string(log).unwrap();
+        assert!(status.success(), "{stderr}");
         assert_eq!(
-            String::from_utf8(output.stderr).unwrap(),
+            stderr,
             format!(
-                "prior report\nrvisor-warden: start from manifest failed: GPU setup failed: first\n{SECOND}"
+                "{TIMING}rvisor-warden: start from manifest failed: GPU setup failed: frame\nprior report\nrvisor-warden: start from manifest failed: GPU setup failed: first\n{SECOND}"
             )
         );
     }
@@ -1709,22 +1772,7 @@ mod tests {
         let server = WardenControlServer::bind(&sock).expect("bind server");
         let mut client = connect(&sock);
 
-        let start = WardenStartColdBoot {
-            job_id: JobId::new(1, 77),
-            worker_id: 1,
-            attempt: Attempt(1),
-            epoch: PlacementEpoch(1),
-            spec_blob: BlobId::new(
-                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-                [0x22; 32],
-            ),
-            lease_deadline_ms: 30_000,
-        };
-        write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
-        assert_eq!(
-            server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
-            Some(ControlCommand::StartColdBoot(start))
-        );
+        let start = begin_test_start(&server, &mut client);
         server.notify_ready().unwrap();
         assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
 
