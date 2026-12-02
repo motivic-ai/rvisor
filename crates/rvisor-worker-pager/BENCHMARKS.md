@@ -1222,3 +1222,318 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
 The two invocations agree on what the client does. With the default of 128 iterations it takes an `eventfd` wake on `99.6–100%` of warm round trips here and on `99.85–99.90%` in the first; with 4096 iterations or a 20 µs budget, on at most `0.3%` here and at most `3.1%` in the first.
 
 They differ on what that wake costs at the median. In the first invocation the default's p50 was `15.12 µs` with repetitions from `13.74` to `35.82`, overlapping the others. Here it is `36.35 µs [34.93..36.55]` against `9.78 [9.76..12.02]` for the 20 µs budget and `9.54 [9.52..9.79]` for 4096 iterations: at least `22.9 µs` between the ranges, each `2.3 µs` wide or less. p95 is lower with the budget in both (here `12.09 [10.97..18.19]` against `45.55 [43.98..47.13]`). So the wake is certain, and its price at the median on this shared host went from about `2 µs` (first invocation, `15.12` vs `13.38`) to about `27 µs` (this one, `36.35` vs `9.78`).
+
+---
+
+## Concurrent Warm Resolves and Cold Latency-Injected S3 Calls vs Client Ring Spin Policy (`iter=128` vs `time=20us`)
+
+Follow-up measurements before moving `PagerClient`'s ring endpoints from `SpinPolicy::Iters(128)` (`DEFAULT_SPIN_ITERS`) to `SpinPolicy::Duration(20 µs)`:
+
+1. **`bench_concurrent_warm_resolve_spin_policy`:** `1`, `2`, `8`, and `32` client threads, each with its own `PagerClient` connected to one `PagerDaemon`, each resolving 4 KiB ranges round-robin across 4 pre-warmed 256 KiB fetch units of its own blob (`20,000` / `20,000` / `40,000` / `64,000` total measured resolves per cell after pre-warming and 100 warmup resolves per thread). Daemon ring stays at `DEFAULT_SPIN_ITERS = 128`.
+2. **`bench_cold_resolve_spin_policy`:** `1` and `8` client threads resolving 100% cold 256 KiB fetch units (unit 0 pre-warmed outside the window so blob size and leaf manifest are cached; every measured resolve verified to issue 1 cold HTTP `GET`) through `MockS3Server` + `S3Store` at `2 ms` (same injected RTT as `bench_cold_vs_prefetched_latency_injected_s3`) and `10 ms` (typical S3 RTT, same as `demo4_pager_kill`).
+
+Whole-process user + system CPU time is read from `/proc/self/stat` (`utime + stime` at Linux `USER_HZ = 100`, `10,000 µs/tick`) across the measured start-barrier to end-barrier window and divided by total resolves (`cpu_us/op`). Tick resolution is `0.50 µs/op` (`1` and `2` threads warm), `0.25 µs/op` (`8` threads warm), `0.16 µs/op` (`32` threads warm), `19.53 µs/op` (`2 ms` 1t and `10 ms` 8t cold), `9.77 µs/op` (`2 ms` 8t cold), and `39.06 µs/op` (`10 ms` 1t cold).
+
+### Commands
+
+```sh
+cargo test --release -p rvisor-worker-pager --test bench bench_concurrent_warm_resolve_spin_policy -- --ignored --nocapture --test-threads=1
+cargo test --release -p rvisor-worker-pager --test bench bench_cold_resolve_spin_policy -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- **Commit:** `ad9ba662cfad0c58e7f5edd13da780add057af65` (`storage/pager-client-spin-budget`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`optimized`)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **Host load (`uptime`):**
+  - Concurrent warm, Invocation 1: before `13.03, 16.50, 15.13`; after `14.79, 16.81, 15.24`
+  - Concurrent warm, Invocation 2: before `14.32, 16.64, 15.20`; after `16.22, 16.99, 15.32`
+  - Cold S3, Invocation 1: before `16.95, 17.12, 15.38`; after `15.47, 16.82, 15.35`
+  - Cold S3, Invocation 2: before `14.96, 16.69, 15.31`; after `10.91, 15.52, 14.97`
+
+### Summary — Concurrent Warm Resolves (3 Repetitions per Invocation, median `[min..max]`)
+
+| Inv | Threads | Policy | p50 (µs) | p95 (µs) | p99 (µs) | resolves/s | Client `wake_frac` | CPU (µs/resolve) |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | `iter=128` | `35.96 [35.17..36.34]` | `44.58 [41.84..44.94]` | `50.72 [47.45..51.55]` | `26213 [26033..27336]` | `0.9993 [0.9991..0.9995]` | `39.00 [38.00..40.00]` |
+| 1 | 1 | `time=20us` | `11.04 [ 9.59..13.04]` | `14.96 [10.44..18.55]` | `20.52 [18.28..25.36]` | `81435 [70942..94673]` | `0.0014 [0.0005..0.0061]` | `21.50 [19.00..24.50]` |
+| 2 | 1 | `iter=128` | `35.92 [35.55..36.58]` | `44.18 [43.99..44.79]` | `51.84 [50.77..52.23]` | `26740 [26228..27050]` | `0.9987 [0.9983..0.9991]` | `38.50 [38.50..39.50]` |
+| 2 | 1 | `time=20us` | `12.49 [ 9.71..13.36]` | `18.05 [16.13..18.88]` | `24.01 [21.99..24.74]` | `70105 [69014..87121]` | `0.0056 [0.0040..0.0071]` | `25.50 [20.50..25.50]` |
+| 1 | 2 | `iter=128` | `36.18 [36.14..37.20]` | `43.24 [43.14..44.16]` | `49.48 [48.92..50.58]` | `52420 [51371..53312]` | `0.9989 [0.9982..0.9990]` | `38.50 [38.00..40.00]` |
+| 1 | 2 | `time=20us` | `12.01 [10.63..12.86]` | `14.93 [13.77..17.60]` | `21.30 [20.55..24.08]` | `151649 [131187..165870]` | `0.0043 [0.0008..0.0049]` | `23.50 [22.00..25.50]` |
+| 2 | 2 | `iter=128` | `37.63 [36.14..39.80]` | `47.65 [45.74..48.98]` | `57.18 [54.09..58.30]` | `50661 [47159..51395]` | `0.9987 [0.9969..0.9992]` | `41.00 [40.00..43.50]` |
+| 2 | 2 | `time=20us` | `11.95 [11.85..13.58]` | `14.38 [13.32..18.15]` | `21.84 [20.57..33.11]` | `147045 [126996..153215]` | `0.0029 [0.0007..0.0115]` | `23.50 [23.00..26.50]` |
+| 1 | 8 | `iter=128` | `37.87 [37.70..40.08]` | `48.75 [47.70..53.08]` | `61.05 [60.37..67.71]` | `190233 [181955..194129]` | `0.9989 [0.9988..0.9990]` | `41.25 [41.25..44.25]` |
+| 1 | 8 | `time=20us` | `14.62 [14.28..15.68]` | `22.52 [21.01..40.01]` | `35.48 [34.27..58.76]` | `435201 [362873..465276]` | `0.0229 [0.0189..0.0989]` | `31.75 [29.00..33.00]` |
+| 2 | 8 | `iter=128` | `39.36 [38.81..40.77]` | `51.12 [50.27..58.95]` | `66.22 [63.36..73.89]` | `176671 [172749..184097]` | `0.9985 [0.9970..0.9985]` | `43.00 [42.50..45.25]` |
+| 2 | 8 | `time=20us` | `17.17 [15.57..25.05]` | `54.80 [35.07..60.78]` | `71.68 [54.51..76.21]` | `291771 [224162..401293]` | `0.2644 [0.0835..0.4118]` | `41.25 [33.25..48.25]` |
+| 1 | 32 | `iter=128` | `80.82 [80.58..80.84]` | `185.82 [184.10..189.06]` | `268.16 [248.16..281.12]` | `314204 [309842..330000]` | `0.9999 [0.9999..1.0000]` | `80.47 [79.84..80.47]` |
+| 1 | 32 | `time=20us` | `81.65 [77.75..82.08]` | `188.42 [182.81..190.45]` | `257.88 [257.11..273.93]` | `323156 [322887..335859]` | `0.9279 [0.9273..0.9321]` | `98.28 [96.25..100.94]` |
+| 2 | 32 | `iter=128` | `86.35 [85.66..96.32]` | `203.10 [198.26..224.69]` | `305.29 [271.21..322.78]` | `301324 [268724..312349]` | `0.9999 [0.9999..0.9999]` | `87.66 [85.47..95.78]` |
+| 2 | 32 | `time=20us` | `92.59 [87.20..96.22]` | `223.12 [204.20..224.25]` | `309.19 [296.74..316.38]` | `292230 [281593..305836]` | `0.9205 [0.9127..0.9356]` | `107.81 [105.00..113.28]` |
+
+### Summary — Cold Latency-Injected S3 Resolves (3 Repetitions per Invocation, median `[min..max]`)
+
+| Inv | S3 RTT | Threads | Policy | p50 (µs) | p95 (µs) | Client `wake_frac` | CPU (µs/resolve) |
+|---:|---:|---:|---|---:|---:|---:|---:|
+| 1 | `2 ms` | 1 | `iter=128` | `3066.03 [3027.91..3184.75]` | `4144.83 [4130.87..7120.66]` | `1.0000 [1.0000..1.0000]` | `957.03 [937.50..996.09]` |
+| 1 | `2 ms` | 1 | `time=20us` | `3087.19 [3086.79..3092.77]` | `4228.21 [4067.71..4275.54]` | `1.0000 [1.0000..1.0000]` | `976.56 [957.03..1015.62]` |
+| 2 | `2 ms` | 1 | `iter=128` | `3042.59 [3025.39..3068.05]` | `3636.10 [3619.84..4725.29]` | `1.0000 [1.0000..1.0000]` | `878.91 [859.38..957.03]` |
+| 2 | `2 ms` | 1 | `time=20us` | `3026.34 [2992.12..3033.18]` | `3816.04 [3744.91..3877.19]` | `1.0000 [1.0000..1.0000]` | `898.44 [898.44..937.50]` |
+| 1 | `2 ms` | 8 | `iter=128` | `2906.57 [2903.86..2948.70]` | `4686.58 [3668.52..6225.94]` | `1.0000 [1.0000..1.0000]` | `937.50 [878.91..947.27]` |
+| 1 | `2 ms` | 8 | `time=20us` | `2919.36 [2882.87..2939.93]` | `4399.46 [4016.00..4882.77]` | `1.0000 [1.0000..1.0000]` | `937.50 [869.14..976.56]` |
+| 2 | `2 ms` | 8 | `iter=128` | `2914.77 [2911.35..2942.99]` | `4317.02 [4050.89..4524.05]` | `1.0000 [1.0000..1.0000]` | `878.91 [869.14..888.67]` |
+| 2 | `2 ms` | 8 | `time=20us` | `2908.91 [2902.87..2927.53]` | `3831.86 [3548.97..3869.82]` | `1.0000 [1.0000..1.0000]` | `888.67 [878.91..898.44]` |
+| 1 | `10 ms` | 1 | `iter=128` | `11259.05 [11156.20..11262.01]` | `12581.35 [12305.08..12710.80]` | `1.0000 [1.0000..1.0000]` | `1093.75 [1015.62..1132.81]` |
+| 1 | `10 ms` | 1 | `time=20us` | `11219.67 [11218.19..11221.70]` | `12121.11 [12017.84..12811.80]` | `1.0000 [1.0000..1.0000]` | `1054.69 [1015.62..1093.75]` |
+| 2 | `10 ms` | 1 | `iter=128` | `11176.93 [11081.71..11239.35]` | `11796.75 [11516.56..12646.67]` | `1.0000 [1.0000..1.0000]` | `976.56 [976.56..1015.62]` |
+| 2 | `10 ms` | 1 | `time=20us` | `11136.87 [11048.43..11177.49]` | `11891.37 [11607.06..12429.98]` | `1.0000 [1.0000..1.0000]` | `976.56 [976.56..976.56]` |
+| 1 | `10 ms` | 8 | `iter=128` | `11066.91 [11014.92..11112.99]` | `12605.80 [12107.64..12740.67]` | `1.0000 [1.0000..1.0000]` | `996.09 [996.09..1054.69]` |
+| 1 | `10 ms` | 8 | `time=20us` | `11071.78 [11023.22..11120.42]` | `12309.35 [12004.60..12555.96]` | `1.0000 [1.0000..1.0000]` | `1035.16 [996.09..1054.69]` |
+| 2 | `10 ms` | 8 | `iter=128` | `11055.73 [11046.92..11071.86]` | `12664.86 [11975.74..12821.38]` | `1.0000 [1.0000..1.0000]` | `937.50 [917.97..976.56]` |
+| 2 | `10 ms` | 8 | `time=20us` | `11142.75 [11131.30..11177.42]` | `12326.18 [11891.20..12896.95]` | `1.0000 [1.0000..1.0000]` | `1015.62 [996.09..1015.62]` |
+
+### Reading
+
+- **1 and 2 threads warm (clean win on latency, throughput, and CPU):** Across both invocations, `time=20us` cuts client wakes from `0.9969..0.9995` to `0.0005..0.0115`, cutting p50 from `35.17..39.80 µs` to `9.59..13.58 µs` and p95 from `41.84..48.98 µs` to `10.44..18.88 µs` with completely disjoint ranges (`>22 µs` gap between ranges on both p50 and p95). Median throughput rises roughly 3× (`26213–26740 -> 70105–81435 resolves/s` at 1 thread; `50661–52420 -> 147045–151649 resolves/s` at 2 threads). Whole-process CPU per resolve actually **drops** (`38.50–39.00 -> 21.50–25.50 µs/op` at 1 thread; `38.50–41.00 -> 23.50 µs/op` at 2 threads), because avoiding the `poll(2)` + `eventfd` sleep/wake kernel path saves more CPU than ~10–12 µs of userspace spinning costs.
+- **8 threads warm (p50 and throughput win cleanly; p95 gap is NOT established):** Across both invocations, `time=20us` stays cleanly below `iter=128` on p50 (`14.28..25.05 µs` vs `37.70..40.77 µs`) and above it on throughput (`224162..465276` vs `172749..194129 resolves/s`), with CPU/op lower in Invocation 1 (`31.75 [29.00..33.00]` vs `41.25 [41.25..44.25]`) and overlapping in Invocation 2 (`41.25 [33.25..48.25]` vs `43.00 [42.50..45.25]`). On **p95**, however, the two invocations diverge because 8-thread service time sits close to the `20 µs` budget boundary:
+  - In Invocation 1, `wake_frac` was `0.0229 [0.0189..0.0989]` and p95 was `22.52 [21.01..40.01] µs` against `48.75 [47.70..53.08] µs` (`time=20us` below `iter=128` by more than the spread).
+  - In Invocation 2, `wake_frac` rose to `0.2644 [0.0835..0.4118]`. Once more than 5% of resolves cross the 20 µs spin ceiling and then sleep on `eventfd`, p95 pays both the spin and the wakeup: `54.80 [35.07..60.78] µs` against `iter=128` `51.12 [50.27..58.95] µs` (Repetition 3: `60.78` vs `50.27 µs`). Across both invocations combined, `time=20us` p95 (`[21.01..60.78] µs`) overlaps `iter=128` (`[47.70..58.95] µs`), so a p95 improvement at 8 threads is **not established**.
+- **32 threads warm (saturated daemon; throughput and latency unchanged within spread, CPU rises by ~18–20 µs/op):** At 32 threads, warm round trips average `80–96 µs` p50, exceeding the 20 µs budget on `91.3–93.6%` of calls (`wake_frac 0.9127..0.9356` vs `0.9999..1.0000`). Throughput overlaps in both invocations (`323156 [322887..335859]` vs `314204 [309842..330000]` in Inv 1; `292230 [281593..305836]` vs `301324 [268724..312349]` in Inv 2), as do p50 and p95 (`188.42 [182.81..190.45]` vs `185.82 [184.10..189.06]` in Inv 1; `223.12 [204.20..224.25]` vs `203.10 [198.26..224.69]` in Inv 2). Whole-process CPU/op rises cleanly outside the spread by `+17.81 µs/op` in Inv 1 (`98.28 [96.25..100.94]` vs `80.47 [79.84..80.47]`) and `+20.15 µs/op` in Inv 2 (`107.81 [105.00..113.28]` vs `87.66 [85.47..95.78]`), matching the ~17 µs difference between a 20 µs spin and `iter=128` (~2.9 µs).
+- **Cold latency-injected S3 calls (`2 ms` and `10 ms`, 1 and 8 threads):** Every call wakes on `eventfd` under both policies (`wake_frac = 1.0000`). Latency p50 and p95 are unchanged within the spread across all cells (except `10 ms` 8t Inv 2 p50 `11142.75 [11131.30..11177.42]` vs `11055.73 [11046.92..11071.86]`, +0.79%, while combined Inv 1+2 p50 ranges `[11023.22..11177.42]` and `[11014.92..11112.99]` overlap; p95 overlaps in every cell, with `2 ms` 8t Inv 2 slightly lower for `time=20us`). Baseline cold-fetch CPU medians are `878.91–1093.75 µs/op` (HTTP + `MockS3Server` + SHA-256 verify + cache write/rename), and `/proc/self/stat` tick resolution is `9.77–39.06 µs/op`; observed median CPU deltas (`time=20us` minus `iter=128`) are `+19.53` / `+19.53 µs/op` (`2 ms` 1t Inv 1/2), `0.00` / `+9.76 µs/op` (`2 ms` 8t Inv 1/2), `-39.06` / `0.00 µs/op` (`10 ms` 1t Inv 1/2), and `+39.07` / `+78.12 µs/op` (`10 ms` 8t Inv 1/2), with combined Inv 1+2 ranges overlapping in every cell (e.g. `10 ms` 8t `[996.09..1054.69]` vs `[917.97..1054.69]`), so no cold CPU increase beyond the spread is established.
+- **Decision (rule applied without changing `PagerClient`):** The decision rule required `time=20us` to be below `iter=128` by more than the spread on both p50 and p95 at 1, 2, **and 8** threads warm, without hurting 32-thread throughput or cold 8-thread p95 beyond the spread. While 1-thread warm (p50, p95), 2-thread warm (p50, p95), 8-thread warm (p50), 32-thread warm throughput, and cold S3 p95 all pass, **8-thread warm p95 failed the rule in Invocation 2** (`54.80 [35.07..60.78]` vs `51.12 [50.27..58.95] µs`, overlapping `[21.01..60.78]` vs `[47.70..58.95] µs` across both invocations). Accordingly, `PagerClient` was **not** changed in this branch; only the benchmarks and this record are committed for the storage lead to decide.
+- **Not run:** `arm64` (an earlier Graviton3 record in this file has a warm cache hit at `19.98 µs` p50, which sits right on the `20 µs` budget boundary, so the `20 µs` figure is x86-64-specific); idle bare-metal Linux (measurements ran on a shared 192-vCPU cloud VM at load average `10.9–17.1`); any change to the daemon ring's spin policy.
+
+### Raw Output — `bench_concurrent_warm_resolve_spin_policy` (Invocation 1)
+
+`uptime` before: `02:02:13 up 18 days,  2:24, 21 users,  load average: 13.03, 16.50, 15.13`
+`uptime` after: `02:02:20 up 18 days,  2:24, 22 users,  load average: 14.79, 16.81, 15.24`
+
+```text
+running 1 test
+test bench_concurrent_warm_resolve_spin_policy ... 
+=== 7. CONCURRENT WARM RESOLVE VS CLIENT RING SPIN POLICY (release, 3 reps, 256 KiB units, one blob/thread) ===
+
+--- Repetition 1/3 ---
+  threads | policy     |     ops |   p50_us |   p95_us |   p99_us | resolves/s | wake_frac | cpu_us/op
+        1 | iter=128   |   20000 |    35.96 |    44.94 |    50.72 |      26033 |    0.9995 |     40.00
+        1 | time=20us  |   20000 |     9.59 |    10.44 |    18.28 |      94673 |    0.0005 |     19.00
+        2 | iter=128   |   20000 |    36.18 |    43.24 |    48.92 |      53312 |    0.9982 |     38.00
+        2 | time=20us  |   20000 |    10.63 |    14.93 |    21.30 |     165870 |    0.0043 |     22.00
+        8 | iter=128   |   40000 |    37.70 |    48.75 |    61.05 |     190233 |    0.9989 |     41.25
+        8 | time=20us  |   40000 |    14.62 |    40.01 |    58.76 |     362873 |    0.0989 |     33.00
+       32 | iter=128   |   64000 |    80.58 |   189.06 |   281.12 |     314204 |    1.0000 |     80.47
+       32 | time=20us  |   64000 |    77.75 |   182.81 |   257.11 |     335859 |    0.9279 |     96.25
+
+--- Repetition 2/3 ---
+  threads | policy     |     ops |   p50_us |   p95_us |   p99_us | resolves/s | wake_frac | cpu_us/op
+        1 | iter=128   |   20000 |    36.34 |    44.58 |    51.55 |      26213 |    0.9991 |     39.00
+        1 | time=20us  |   20000 |    11.04 |    14.96 |    20.52 |      81435 |    0.0014 |     21.50
+        2 | iter=128   |   20000 |    36.14 |    43.14 |    49.48 |      52420 |    0.9989 |     38.50
+        2 | time=20us  |   20000 |    12.86 |    17.60 |    24.08 |     131187 |    0.0049 |     25.50
+        8 | iter=128   |   40000 |    37.87 |    47.70 |    60.37 |     194129 |    0.9990 |     41.25
+        8 | time=20us  |   40000 |    14.28 |    21.01 |    35.48 |     465276 |    0.0189 |     29.00
+       32 | iter=128   |   64000 |    80.84 |   184.10 |   248.16 |     330000 |    0.9999 |     79.84
+       32 | time=20us  |   64000 |    81.65 |   190.45 |   273.93 |     322887 |    0.9273 |     98.28
+
+--- Repetition 3/3 ---
+  threads | policy     |     ops |   p50_us |   p95_us |   p99_us | resolves/s | wake_frac | cpu_us/op
+        1 | iter=128   |   20000 |    35.17 |    41.84 |    47.45 |      27336 |    0.9993 |     38.00
+        1 | time=20us  |   20000 |    13.04 |    18.55 |    25.36 |      70942 |    0.0061 |     24.50
+        2 | iter=128   |   20000 |    37.20 |    44.16 |    50.58 |      51371 |    0.9990 |     40.00
+        2 | time=20us  |   20000 |    12.01 |    13.77 |    20.55 |     151649 |    0.0008 |     23.50
+        8 | iter=128   |   40000 |    40.08 |    53.08 |    67.71 |     181955 |    0.9988 |     44.25
+        8 | time=20us  |   40000 |    15.68 |    22.52 |    34.27 |     435201 |    0.0229 |     31.75
+       32 | iter=128   |   64000 |    80.82 |   185.82 |   268.16 |     309842 |    0.9999 |     80.47
+       32 | time=20us  |   64000 |    82.08 |   188.42 |   257.88 |     323156 |    0.9321 |    100.94
+
+--- 3-Repetition Summary (median [min..max]) ---
+  threads | policy     |   p50_us med [min..max] |   p95_us med [min..max] |   p99_us med [min..max] |  resolves/s med [min..max] |     wake med [min..max] | cpu_us/op med [min..max]
+        1 | iter=128   |  35.96 [ 35.17.. 36.34] |  44.58 [ 41.84.. 44.94] |  50.72 [ 47.45.. 51.55] |   26213 [  26033..  27336] | 0.9993 [0.9991..0.9995] |  39.00 [ 38.00.. 40.00]
+        1 | time=20us  |  11.04 [  9.59.. 13.04] |  14.96 [ 10.44.. 18.55] |  20.52 [ 18.28.. 25.36] |   81435 [  70942..  94673] | 0.0014 [0.0005..0.0061] |  21.50 [ 19.00.. 24.50]
+        2 | iter=128   |  36.18 [ 36.14.. 37.20] |  43.24 [ 43.14.. 44.16] |  49.48 [ 48.92.. 50.58] |   52420 [  51371..  53312] | 0.9989 [0.9982..0.9990] |  38.50 [ 38.00.. 40.00]
+        2 | time=20us  |  12.01 [ 10.63.. 12.86] |  14.93 [ 13.77.. 17.60] |  21.30 [ 20.55.. 24.08] |  151649 [ 131187.. 165870] | 0.0043 [0.0008..0.0049] |  23.50 [ 22.00.. 25.50]
+        8 | iter=128   |  37.87 [ 37.70.. 40.08] |  48.75 [ 47.70.. 53.08] |  61.05 [ 60.37.. 67.71] |  190233 [ 181955.. 194129] | 0.9989 [0.9988..0.9990] |  41.25 [ 41.25.. 44.25]
+        8 | time=20us  |  14.62 [ 14.28.. 15.68] |  22.52 [ 21.01.. 40.01] |  35.48 [ 34.27.. 58.76] |  435201 [ 362873.. 465276] | 0.0229 [0.0189..0.0989] |  31.75 [ 29.00.. 33.00]
+       32 | iter=128   |  80.82 [ 80.58.. 80.84] | 185.82 [184.10..189.06] | 268.16 [248.16..281.12] |  314204 [ 309842.. 330000] | 0.9999 [0.9999..1.0000] |  80.47 [ 79.84.. 80.47]
+       32 | time=20us  |  81.65 [ 77.75.. 82.08] | 188.42 [182.81..190.45] | 257.88 [257.11..273.93] |  323156 [ 322887.. 335859] | 0.9279 [0.9273..0.9321] |  98.28 [ 96.25..100.94]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 7.20s
+```
+
+### Raw Output — `bench_concurrent_warm_resolve_spin_policy` (Invocation 2)
+
+`uptime` before: `02:02:28 up 18 days,  2:24, 23 users,  load average: 14.32, 16.64, 15.20`
+`uptime` after: `02:02:35 up 18 days,  2:24, 22 users,  load average: 16.22, 16.99, 15.32`
+
+```text
+running 1 test
+test bench_concurrent_warm_resolve_spin_policy ... 
+=== 7. CONCURRENT WARM RESOLVE VS CLIENT RING SPIN POLICY (release, 3 reps, 256 KiB units, one blob/thread) ===
+
+--- Repetition 1/3 ---
+  threads | policy     |     ops |   p50_us |   p95_us |   p99_us | resolves/s | wake_frac | cpu_us/op
+        1 | iter=128   |   20000 |    35.55 |    44.18 |    51.84 |      27050 |    0.9983 |     38.50
+        1 | time=20us  |   20000 |     9.71 |    18.05 |    21.99 |      87121 |    0.0071 |     20.50
+        2 | iter=128   |   20000 |    36.14 |    45.74 |    54.09 |      51395 |    0.9987 |     40.00
+        2 | time=20us  |   20000 |    11.95 |    13.32 |    20.57 |     153215 |    0.0007 |     23.50
+        8 | iter=128   |   40000 |    40.77 |    58.95 |    73.89 |     172749 |    0.9985 |     45.25
+        8 | time=20us  |   40000 |    17.17 |    54.80 |    71.68 |     291771 |    0.2644 |     41.25
+       32 | iter=128   |   64000 |    86.35 |   198.26 |   271.21 |     312349 |    0.9999 |     87.66
+       32 | time=20us  |   64000 |    87.20 |   204.20 |   296.74 |     305836 |    0.9127 |    105.00
+
+--- Repetition 2/3 ---
+  threads | policy     |     ops |   p50_us |   p95_us |   p99_us | resolves/s | wake_frac | cpu_us/op
+        1 | iter=128   |   20000 |    35.92 |    43.99 |    50.77 |      26740 |    0.9991 |     38.50
+        1 | time=20us  |   20000 |    12.49 |    18.88 |    24.74 |      69014 |    0.0056 |     25.50
+        2 | iter=128   |   20000 |    39.80 |    48.98 |    57.18 |      47159 |    0.9992 |     43.50
+        2 | time=20us  |   20000 |    11.85 |    14.38 |    21.84 |     147045 |    0.0029 |     23.00
+        8 | iter=128   |   40000 |    39.36 |    51.12 |    66.22 |     184097 |    0.9985 |     43.00
+        8 | time=20us  |   40000 |    15.57 |    35.07 |    54.51 |     401293 |    0.0835 |     33.25
+       32 | iter=128   |   64000 |    85.66 |   203.10 |   305.29 |     301324 |    0.9999 |     85.47
+       32 | time=20us  |   64000 |    96.22 |   224.25 |   316.38 |     281593 |    0.9356 |    113.28
+
+--- Repetition 3/3 ---
+  threads | policy     |     ops |   p50_us |   p95_us |   p99_us | resolves/s | wake_frac | cpu_us/op
+        1 | iter=128   |   20000 |    36.58 |    44.79 |    52.23 |      26228 |    0.9987 |     39.50
+        1 | time=20us  |   20000 |    13.36 |    16.13 |    24.01 |      70105 |    0.0040 |     25.50
+        2 | iter=128   |   20000 |    37.63 |    47.65 |    58.30 |      50661 |    0.9969 |     41.00
+        2 | time=20us  |   20000 |    13.58 |    18.15 |    33.11 |     126996 |    0.0115 |     26.50
+        8 | iter=128   |   40000 |    38.81 |    50.27 |    63.36 |     176671 |    0.9970 |     42.50
+        8 | time=20us  |   40000 |    25.05 |    60.78 |    76.21 |     224162 |    0.4118 |     48.25
+       32 | iter=128   |   64000 |    96.32 |   224.69 |   322.78 |     268724 |    0.9999 |     95.78
+       32 | time=20us  |   64000 |    92.59 |   223.12 |   309.19 |     292230 |    0.9205 |    107.81
+
+--- 3-Repetition Summary (median [min..max]) ---
+  threads | policy     |   p50_us med [min..max] |   p95_us med [min..max] |   p99_us med [min..max] |  resolves/s med [min..max] |     wake med [min..max] | cpu_us/op med [min..max]
+        1 | iter=128   |  35.92 [ 35.55.. 36.58] |  44.18 [ 43.99.. 44.79] |  51.84 [ 50.77.. 52.23] |   26740 [  26228..  27050] | 0.9987 [0.9983..0.9991] |  38.50 [ 38.50.. 39.50]
+        1 | time=20us  |  12.49 [  9.71.. 13.36] |  18.05 [ 16.13.. 18.88] |  24.01 [ 21.99.. 24.74] |   70105 [  69014..  87121] | 0.0056 [0.0040..0.0071] |  25.50 [ 20.50.. 25.50]
+        2 | iter=128   |  37.63 [ 36.14.. 39.80] |  47.65 [ 45.74.. 48.98] |  57.18 [ 54.09.. 58.30] |   50661 [  47159..  51395] | 0.9987 [0.9969..0.9992] |  41.00 [ 40.00.. 43.50]
+        2 | time=20us  |  11.95 [ 11.85.. 13.58] |  14.38 [ 13.32.. 18.15] |  21.84 [ 20.57.. 33.11] |  147045 [ 126996.. 153215] | 0.0029 [0.0007..0.0115] |  23.50 [ 23.00.. 26.50]
+        8 | iter=128   |  39.36 [ 38.81.. 40.77] |  51.12 [ 50.27.. 58.95] |  66.22 [ 63.36.. 73.89] |  176671 [ 172749.. 184097] | 0.9985 [0.9970..0.9985] |  43.00 [ 42.50.. 45.25]
+        8 | time=20us  |  17.17 [ 15.57.. 25.05] |  54.80 [ 35.07.. 60.78] |  71.68 [ 54.51.. 76.21] |  291771 [ 224162.. 401293] | 0.2644 [0.0835..0.4118] |  41.25 [ 33.25.. 48.25]
+       32 | iter=128   |  86.35 [ 85.66.. 96.32] | 203.10 [198.26..224.69] | 305.29 [271.21..322.78] |  301324 [ 268724.. 312349] | 0.9999 [0.9999..0.9999] |  87.66 [ 85.47.. 95.78]
+       32 | time=20us  |  92.59 [ 87.20.. 96.22] | 223.12 [204.20..224.25] | 309.19 [296.74..316.38] |  292230 [ 281593.. 305836] | 0.9205 [0.9127..0.9356] | 107.81 [105.00..113.28]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 7.56s
+```
+
+### Raw Output — `bench_cold_resolve_spin_policy` (Invocation 1)
+
+`uptime` before: `02:02:43 up 18 days,  2:24, 22 users,  load average: 16.95, 17.12, 15.38`
+`uptime` after: `02:03:20 up 18 days,  2:25, 22 users,  load average: 15.47, 16.82, 15.35`
+
+```text
+running 1 test
+test bench_cold_resolve_spin_policy ... 
+=== 8. COLD LATENCY-INJECTED S3 RESOLVE VS CLIENT RING SPIN POLICY (release, 3 reps, 256 KiB units) ===
+
+--- Repetition 1/3 ---
+   s3_rtt | threads | policy     |   ops |    p50_us |    p95_us | wake_frac | cpu_us/op
+      2ms |       1 | iter=128   |   512 |   3027.91 |   4144.83 |    1.0000 |    937.50
+      2ms |       1 | time=20us  |   512 |   3087.19 |   4275.54 |    1.0000 |    957.03
+      2ms |       8 | iter=128   |  1024 |   2948.70 |   6225.94 |    1.0000 |    947.27
+      2ms |       8 | time=20us  |  1024 |   2919.36 |   4399.46 |    1.0000 |    937.50
+     10ms |       1 | iter=128   |   256 |  11259.05 |  12581.35 |    1.0000 |   1093.75
+     10ms |       1 | time=20us  |   256 |  11218.19 |  12811.80 |    1.0000 |   1093.75
+     10ms |       8 | iter=128   |   512 |  11014.92 |  12107.64 |    1.0000 |    996.09
+     10ms |       8 | time=20us  |   512 |  11071.78 |  12309.35 |    1.0000 |    996.09
+
+--- Repetition 2/3 ---
+   s3_rtt | threads | policy     |   ops |    p50_us |    p95_us | wake_frac | cpu_us/op
+      2ms |       1 | iter=128   |   512 |   3066.03 |   4130.87 |    1.0000 |    996.09
+      2ms |       1 | time=20us  |   512 |   3092.77 |   4228.21 |    1.0000 |   1015.62
+      2ms |       8 | iter=128   |  1024 |   2906.57 |   4686.58 |    1.0000 |    937.50
+      2ms |       8 | time=20us  |  1024 |   2939.93 |   4882.77 |    1.0000 |    976.56
+     10ms |       1 | iter=128   |   256 |  11262.01 |  12710.80 |    1.0000 |   1132.81
+     10ms |       1 | time=20us  |   256 |  11221.70 |  12017.84 |    1.0000 |   1054.69
+     10ms |       8 | iter=128   |   512 |  11066.91 |  12740.67 |    1.0000 |   1054.69
+     10ms |       8 | time=20us  |   512 |  11023.22 |  12555.96 |    1.0000 |   1054.69
+
+--- Repetition 3/3 ---
+   s3_rtt | threads | policy     |   ops |    p50_us |    p95_us | wake_frac | cpu_us/op
+      2ms |       1 | iter=128   |   512 |   3184.75 |   7120.66 |    1.0000 |    957.03
+      2ms |       1 | time=20us  |   512 |   3086.79 |   4067.71 |    1.0000 |    976.56
+      2ms |       8 | iter=128   |  1024 |   2903.86 |   3668.52 |    1.0000 |    878.91
+      2ms |       8 | time=20us  |  1024 |   2882.87 |   4016.00 |    1.0000 |    869.14
+     10ms |       1 | iter=128   |   256 |  11156.20 |  12305.08 |    1.0000 |   1015.62
+     10ms |       1 | time=20us  |   256 |  11219.67 |  12121.11 |    1.0000 |   1015.62
+     10ms |       8 | iter=128   |   512 |  11112.99 |  12605.80 |    1.0000 |    996.09
+     10ms |       8 | time=20us  |   512 |  11120.42 |  12004.60 |    1.0000 |   1035.16
+
+--- 3-Repetition Summary (median [min..max]) ---
+   s3_rtt | threads | policy     |       p50_us med [min..max] |       p95_us med [min..max] |     wake med [min..max] | cpu_us/op med [min..max]
+      2ms |       1 | iter=128   |  3066.03 [ 3027.91.. 3184.75] |  4144.83 [ 4130.87.. 7120.66] | 1.0000 [1.0000..1.0000] | 957.03 [937.50..996.09]
+      2ms |       1 | time=20us  |  3087.19 [ 3086.79.. 3092.77] |  4228.21 [ 4067.71.. 4275.54] | 1.0000 [1.0000..1.0000] | 976.56 [957.03..1015.62]
+      2ms |       8 | iter=128   |  2906.57 [ 2903.86.. 2948.70] |  4686.58 [ 3668.52.. 6225.94] | 1.0000 [1.0000..1.0000] | 937.50 [878.91..947.27]
+      2ms |       8 | time=20us  |  2919.36 [ 2882.87.. 2939.93] |  4399.46 [ 4016.00.. 4882.77] | 1.0000 [1.0000..1.0000] | 937.50 [869.14..976.56]
+     10ms |       1 | iter=128   | 11259.05 [11156.20..11262.01] | 12581.35 [12305.08..12710.80] | 1.0000 [1.0000..1.0000] | 1093.75 [1015.62..1132.81]
+     10ms |       1 | time=20us  | 11219.67 [11218.19..11221.70] | 12121.11 [12017.84..12811.80] | 1.0000 [1.0000..1.0000] | 1054.69 [1015.62..1093.75]
+     10ms |       8 | iter=128   | 11066.91 [11014.92..11112.99] | 12605.80 [12107.64..12740.67] | 1.0000 [1.0000..1.0000] | 996.09 [996.09..1054.69]
+     10ms |       8 | time=20us  | 11071.78 [11023.22..11120.42] | 12309.35 [12004.60..12555.96] | 1.0000 [1.0000..1.0000] | 1035.16 [996.09..1054.69]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 36.07s
+```
+
+### Raw Output — `bench_cold_resolve_spin_policy` (Invocation 2)
+
+`uptime` before: `02:03:27 up 18 days,  2:25, 22 users,  load average: 14.96, 16.69, 15.31`
+`uptime` after: `02:04:02 up 18 days,  2:26, 21 users,  load average: 10.91, 15.52, 14.97`
+
+```text
+running 1 test
+test bench_cold_resolve_spin_policy ... 
+=== 8. COLD LATENCY-INJECTED S3 RESOLVE VS CLIENT RING SPIN POLICY (release, 3 reps, 256 KiB units) ===
+
+--- Repetition 1/3 ---
+   s3_rtt | threads | policy     |   ops |    p50_us |    p95_us | wake_frac | cpu_us/op
+      2ms |       1 | iter=128   |   512 |   3025.39 |   3636.10 |    1.0000 |    957.03
+      2ms |       1 | time=20us  |   512 |   2992.12 |   3816.04 |    1.0000 |    937.50
+      2ms |       8 | iter=128   |  1024 |   2911.35 |   4050.89 |    1.0000 |    878.91
+      2ms |       8 | time=20us  |  1024 |   2927.53 |   3869.82 |    1.0000 |    888.67
+     10ms |       1 | iter=128   |   256 |  11239.35 |  12646.67 |    1.0000 |   1015.62
+     10ms |       1 | time=20us  |   256 |  11177.49 |  12429.98 |    1.0000 |    976.56
+     10ms |       8 | iter=128   |   512 |  11055.73 |  12821.38 |    1.0000 |    917.97
+     10ms |       8 | time=20us  |   512 |  11177.42 |  12896.95 |    1.0000 |   1015.62
+
+--- Repetition 2/3 ---
+   s3_rtt | threads | policy     |   ops |    p50_us |    p95_us | wake_frac | cpu_us/op
+      2ms |       1 | iter=128   |   512 |   3068.05 |   4725.29 |    1.0000 |    878.91
+      2ms |       1 | time=20us  |   512 |   3026.34 |   3744.91 |    1.0000 |    898.44
+      2ms |       8 | iter=128   |  1024 |   2942.99 |   4317.02 |    1.0000 |    888.67
+      2ms |       8 | time=20us  |  1024 |   2908.91 |   3548.97 |    1.0000 |    898.44
+     10ms |       1 | iter=128   |   256 |  11176.93 |  11796.75 |    1.0000 |    976.56
+     10ms |       1 | time=20us  |   256 |  11048.43 |  11891.37 |    1.0000 |    976.56
+     10ms |       8 | iter=128   |   512 |  11071.86 |  12664.86 |    1.0000 |    976.56
+     10ms |       8 | time=20us  |   512 |  11142.75 |  11891.20 |    1.0000 |   1015.62
+
+--- Repetition 3/3 ---
+   s3_rtt | threads | policy     |   ops |    p50_us |    p95_us | wake_frac | cpu_us/op
+      2ms |       1 | iter=128   |   512 |   3042.59 |   3619.84 |    1.0000 |    859.38
+      2ms |       1 | time=20us  |   512 |   3033.18 |   3877.19 |    1.0000 |    898.44
+      2ms |       8 | iter=128   |  1024 |   2914.77 |   4524.05 |    1.0000 |    869.14
+      2ms |       8 | time=20us  |  1024 |   2902.87 |   3831.86 |    1.0000 |    878.91
+     10ms |       1 | iter=128   |   256 |  11081.71 |  11516.56 |    1.0000 |    976.56
+     10ms |       1 | time=20us  |   256 |  11136.87 |  11607.06 |    1.0000 |    976.56
+     10ms |       8 | iter=128   |   512 |  11046.92 |  11975.74 |    1.0000 |    937.50
+     10ms |       8 | time=20us  |   512 |  11131.30 |  12326.18 |    1.0000 |    996.09
+
+--- 3-Repetition Summary (median [min..max]) ---
+   s3_rtt | threads | policy     |       p50_us med [min..max] |       p95_us med [min..max] |     wake med [min..max] | cpu_us/op med [min..max]
+      2ms |       1 | iter=128   |  3042.59 [ 3025.39.. 3068.05] |  3636.10 [ 3619.84.. 4725.29] | 1.0000 [1.0000..1.0000] | 878.91 [859.38..957.03]
+      2ms |       1 | time=20us  |  3026.34 [ 2992.12.. 3033.18] |  3816.04 [ 3744.91.. 3877.19] | 1.0000 [1.0000..1.0000] | 898.44 [898.44..937.50]
+      2ms |       8 | iter=128   |  2914.77 [ 2911.35.. 2942.99] |  4317.02 [ 4050.89.. 4524.05] | 1.0000 [1.0000..1.0000] | 878.91 [869.14..888.67]
+      2ms |       8 | time=20us  |  2908.91 [ 2902.87.. 2927.53] |  3831.86 [ 3548.97.. 3869.82] | 1.0000 [1.0000..1.0000] | 888.67 [878.91..898.44]
+     10ms |       1 | iter=128   | 11176.93 [11081.71..11239.35] | 11796.75 [11516.56..12646.67] | 1.0000 [1.0000..1.0000] | 976.56 [976.56..1015.62]
+     10ms |       1 | time=20us  | 11136.87 [11048.43..11177.49] | 11891.37 [11607.06..12429.98] | 1.0000 [1.0000..1.0000] | 976.56 [976.56..976.56]
+     10ms |       8 | iter=128   | 11055.73 [11046.92..11071.86] | 12664.86 [11975.74..12821.38] | 1.0000 [1.0000..1.0000] | 937.50 [917.97..976.56]
+     10ms |       8 | time=20us  | 11142.75 [11131.30..11177.42] | 12326.18 [11891.20..12896.95] | 1.0000 [1.0000..1.0000] | 1015.62 [996.09..1015.62]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 35.16s
+```
