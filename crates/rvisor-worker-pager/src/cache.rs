@@ -2219,6 +2219,7 @@ impl PagerCache {
                 let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
                 if prefix.starts_with(&FRAMED_MAGIC)
                     && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                    && header.manifest.verify_id(&blob_id).is_ok()
                 {
                     return Ok(BlobMetadata {
                         total_len: header.manifest.raw_len,
@@ -2259,8 +2260,8 @@ impl PagerCache {
         }
 
         // 2. No sidecar: check head and probe for an `RVFB` framed header via ranged read.
-        //    If a raw blob merely starts with the ASCII bytes `b"RVFB"` without a valid RVFB
-        //    header, fall through cleanly to Step 3 (raw verification).
+        //    Raw content may begin with `b"RVFB"`, or be a whole frame of other bytes: only a
+        //    header whose manifest gives this id is this blob's. Anything else is Step 3's.
         let head = self
             .store
             .head(&blob_id)?
@@ -2270,11 +2271,8 @@ impl PagerCache {
             let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
             if prefix.starts_with(&FRAMED_MAGIC)
                 && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                && header.manifest.verify_id(&blob_id).is_ok()
             {
-                if let Err(err) = header.manifest.verify_id(&blob_id) {
-                    self.verify_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(PagerError::VerificationFailed(err.to_string()));
-                }
                 let _ = write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
                 return Ok(BlobMetadata {
                     total_len: header.manifest.raw_len,
@@ -2382,6 +2380,10 @@ impl PagerCache {
                 continue;
             }
             let (file, created_new) = opened?;
+            // A file that outlived its record (a sandbox still holds it) keeps what it had.
+            if !created_new {
+                file.set_len(0)?;
+            }
             let created_id = created_new
                 .then(|| file.metadata().ok().map(|m| (m.dev(), m.ino())))
                 .flatten();
@@ -3411,6 +3413,70 @@ mod tests {
         store.put_leaf_manifest(&blob, &manifest).unwrap();
         let cfg = CacheConfig::new(dir.0.join("cache"));
         (PagerCache::open(cfg, Arc::new(store)).unwrap(), blob, data)
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_presence_version_is_not_recovered() {
+        let dir = TempDir::new("old-presence");
+        let data: Vec<u8> = (0..2 * UNIT).map(|i| (i * 13 + i / 509) as u8).collect();
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &data).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open =
+            || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+        let job = JobId::new(1, 30);
+
+        let cache = open();
+        drop(cache.resolve(job, blob, 0, 4096).unwrap());
+        let file = cache.blob_file_path(&blob).unwrap();
+        let record = cache.presence_file_path(&blob).unwrap();
+        drop(cache);
+        // What a version 1 cache can have left: its record, and other bytes of the same length.
+        let old = PresenceRecord::decode(&fs::read(&record).unwrap()).unwrap();
+        fs::write(&record, old.encode_as(1)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, vec![0; data.len()]).unwrap();
+
+        let cache = open();
+        assert_eq!(cache.stats().recovered_blobs, 0);
+        let again = cache.resolve(job, blob, 0, 4096).unwrap();
+        assert!(read(&again.file, 0, 2 * UNIT) == data);
+    }
+
+    #[test]
+    fn an_empty_blobs_file_that_outlived_its_record_is_emptied() {
+        let dir = TempDir::new("held-empty");
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &[], DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &[]).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open =
+            || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+        let job = JobId::new(1, 31);
+
+        let cache = open();
+        drop(cache.resolve(job, blob, 0, 0).unwrap());
+        let file = cache.blob_file_path(&blob).unwrap();
+        let record = cache.presence_file_path(&blob).unwrap();
+        drop(cache);
+        // A version 1 record, and a file with other bytes that a sandbox still holds.
+        let old = PresenceRecord::decode(&fs::read(&record).unwrap()).unwrap();
+        fs::write(&record, old.encode_as(1)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"stale").unwrap();
+        let held = File::open(&file).unwrap();
+        held.try_lock_shared().unwrap();
+
+        let cache = open();
+        let again = cache.resolve(job, blob, 0, 0).unwrap();
+        assert_eq!(again.total_len, 0);
+        assert_eq!(again.file.metadata().unwrap().len(), 0);
+        assert_eq!(held.metadata().unwrap().len(), 0);
     }
 
     #[test]

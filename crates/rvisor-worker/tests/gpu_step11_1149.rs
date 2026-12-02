@@ -996,6 +996,7 @@ fn worker_gpu_job_bypasses_pool_restarts_broker_on_failed_launch_and_cleans_up_i
         gpu_broker_gid: None,
         nvidia_driver_layer: Some(driver_layer.clone()),
         net: None,
+        vivid: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
