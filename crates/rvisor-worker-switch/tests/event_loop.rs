@@ -868,3 +868,47 @@ fn tunnel_tx_all_succeed_keeps_failed_counter_zero() {
     assert_eq!(st2.tunnel_tx_failed_datagrams, 0);
     assert_tx_conservation(&sw2, &flaky_plain);
 }
+
+/// The real UDP transport: an IPv4 socket refuses an IPv6 destination at once.
+#[test]
+fn tunnel_tx_failed_on_udp_transport_is_counted() {
+    let c = Cluster::new();
+    let sw1 = c.switch(1);
+    let sw2 = c.switch(2);
+
+    let (id_a, id_b) = (JobId::new(16, 1), JobId::new(16, 2));
+    let (port_a, a) = InMemoryNicPort::pair(32);
+    let (port_b, _b) = InMemoryNicPort::pair(32);
+    let ip_a = c.register(&sw1, id_a, Arc::new(port_a));
+    let ip_b = sw2
+        .register_sandbox(registration(id_b, Arc::new(port_b)))
+        .expect("register b");
+    c.locations.upsert(LocationEntry {
+        job_id: id_b,
+        worker_id: sw2.worker_id(),
+        worker_addr: "[::1]:1".parse().unwrap(),
+        region_id: sw2.region_id(),
+        epoch: PlacementEpoch(1),
+        tenant_id: 1,
+        environment_id: 0,
+        network_id: NETWORK,
+        mesh_ids: MeshSet::EMPTY,
+    });
+
+    const N: u32 = 10;
+    for n in 0..N {
+        a.tx_send(ping(ip_a, ip_b, n)).expect("tx_send");
+    }
+    assert_eq!(sw1.poll_sandbox_tx(), N as usize);
+    let st = sw1.stats();
+    assert_eq!(st.tunnel_tx_batched_sends, 1);
+    assert_eq!(st.tunnel_tx_datagrams, 0);
+    assert_eq!(st.tunnel_tx_failed_datagrams, u64::from(N));
+
+    a.tx_send(ping(ip_a, ip_b, N)).expect("tx_send");
+    assert_eq!(sw1.poll_sandbox_tx(), 1);
+    let st = sw1.stats();
+    assert_eq!(st.tunnel_tx_datagrams, 0);
+    assert_eq!(st.tunnel_tx_failed_datagrams, u64::from(N) + 1);
+    assert_eq!(sw2.poll_tunnel_rx(), 0);
+}
