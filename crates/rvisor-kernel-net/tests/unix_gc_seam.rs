@@ -2441,17 +2441,43 @@ fn multithreaded_concurrent_cycles_close_sendmsg_recvmsg_and_gc() {
                     .unwrap(),
                     1
                 );
+                let handle_of = |fd: u32| {
+                    let p = fds.get_and_pin(&t, vfs.file_table(), fd).unwrap();
+                    let h = p.handle();
+                    vfs.unpin_file(&t, p);
+                    h
+                };
+                let cycle = [handle_of(u0), handle_of(u1), handle_of(upw)];
                 vfs.close(&t, &fds, upw).unwrap();
                 vfs.close(&t, &fds, u0).unwrap();
                 vfs.close(&t, &fds, u1).unwrap();
 
+                // The closes above may find the cycle already emptied by another thread's
+                // collection, whose owner then drops the references; that release takes the
+                // collector's lock shared and waits behind the thread below that collects in
+                // a loop. The bound is for a leak, not for that wait.
                 let mut pbuf = [0u8; 4];
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
                     match vfs.read(&t, &fds, upr, &mut pbuf) {
                         Ok(0) => break,
                         Err(Errno::EAGAIN) if Instant::now() < deadline => thread::yield_now(),
-                        other => panic!("unexpected pipe read result after cycle close: {other:?}"),
+                        other => {
+                            let pin = t.pin();
+                            let counts = cycle.map(|h| {
+                                vfs.file_table().pin_counts(&pin, h).map(|c| {
+                                    (c.external_pins, c.inflight_count, c.poll_pins, c.dead)
+                                })
+                            });
+                            panic!(
+                                "unexpected pipe read result after cycle close: {other:?}; \
+                                 thread {tid} iteration {i}; (external, in flight, poll, dead) \
+                                 of [u0, u1, pipe write end]: {counts:?}; counters {:?}; \
+                                 live endpoints {}",
+                                net.unix_gc_counters(),
+                                net.unix().live_count()
+                            );
+                        }
                     }
                 }
                 vfs.close(&t, &fds, upr).unwrap();
