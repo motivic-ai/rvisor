@@ -3069,6 +3069,11 @@ mod linux_gpu_checkpoint_helper_tests {
     }
 
     #[test]
+    fn exec_watch_restore_stopped_broker_fails_start_and_exits() {
+        watched_restore("stopped-broker", 1_000, 60_000, false);
+    }
+
+    #[test]
     fn exec_watch_restore_terminate_cancels_start() {
         watched_restore("hang", 30_000, 60_000, true);
     }
@@ -3112,7 +3117,7 @@ mod linux_gpu_checkpoint_helper_tests {
             &broker.socket,
             &dev,
             &gpu_spec(UUID_B),
-            true,
+            mode != "stopped-broker",
             Some(stall_ms),
         );
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -3131,6 +3136,56 @@ mod linux_gpu_checkpoint_helper_tests {
         let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
             .encode_frame(2)
             .unwrap();
+        if mode == "stopped-broker" {
+            use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+            use std::os::unix::process::ExitStatusExt;
+
+            wait_line(&lines, |l| l.starts_with("HELPER_CALL:resume"));
+            let broker_pid = Pid::from_child(broker.child.0.as_ref().unwrap());
+            kill_process(broker_pid, Signal::STOP).unwrap();
+            let reply_timeout = Duration::from_secs(8);
+            let exit_timeout = Duration::from_secs(10);
+            let stop = Instant::now();
+            let options = WaitIdOptions::STOPPED | WaitIdOptions::NOHANG;
+            while waitid(WaitId::Pid(broker_pid), options).unwrap().is_none() {
+                assert!(stop.elapsed() < reply_timeout, "broker did not stop");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Pair with the helper's read-only FIFO open only after stopping the broker.
+            let _writer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dev.join("nvidiactl"))
+                .unwrap();
+            let mut stubs = descendants(guard.0.as_ref().unwrap().id());
+            assert!(!stubs.is_empty(), "expected live guest stubs during resume");
+            conn.set_read_timeout(Some(reply_timeout)).unwrap();
+            let WardenControlMessage::Error { message, .. } = read_frame(&mut conn) else {
+                panic!("expected stopped-broker start failure");
+            };
+            assert!(
+                message.contains("GPU resume failed: checkpoint helper timed out ("),
+                "{message}"
+            );
+            assert!(stop.elapsed() < reply_timeout, "late start failure");
+            stubs.extend(descendants(guard.0.as_ref().unwrap().id()));
+            assert_eq!(guard.wait_timeout(exit_timeout).code(), Some(1));
+            let deadline = Instant::now() + exit_timeout;
+            while stubs
+                .iter()
+                .any(|pid| Path::new(&format!("/proc/{pid}")).exists())
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "guest stubs survived warden exit: {stubs:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            kill_process(broker_pid, Signal::KILL).unwrap();
+            assert_eq!(broker.wait_exit().signal(), Some(Signal::KILL.as_raw()));
+            assert!(!journal.exists());
+            return;
+        }
         if mode == "page-in" {
             assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
             terminate_and_wait(&mut conn, 2, &mut guard, broker);

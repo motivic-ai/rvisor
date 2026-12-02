@@ -35,12 +35,12 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
-use crate::exec::{ExecWatch, GuestExecutor};
+use crate::exec::{ExecWatch, GuestExecutor, KILL_REAP_WAIT};
 use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
-    LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
-    now_unix_ms,
+    LiveSnapshotter, RunningSandbox, SNAPSHOT_TEARDOWN_TIMEOUT, SandboxCompletion,
+    ensure_host_initialized, monotonic_nanos, now_unix_ms,
 };
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
@@ -217,18 +217,10 @@ where
                         || server.terminate_requested()
                         || server.lease_fence().is_some_and(|f| f.is_expired())
                 };
-                match start_sandbox_from_manifest(
-                    args,
-                    &req,
-                    &nic,
-                    server.lease_fence(),
-                    &cancelled,
-                ) {
-                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
-                    Err(err) => {
-                        eprintln!("rvisor-warden: start from manifest failed: {err}");
-                        notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
-                    }
+                match start_sandbox_from_manifest(args, &req, &nic, &server, &cancelled) {
+                    Ok(Some(sandbox)) => break (StartIdentity::from(&req), sandbox),
+                    Ok(None) => continue,
+                    Err(err) => report_manifest_start_failure(&server, &err),
                 }
             }
             Ok(Some(ControlCommand::Terminate(_))) => {
@@ -545,14 +537,19 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
     out
 }
 
+fn report_manifest_start_failure(server: &WardenControlServer, err: &WardenError) {
+    eprintln!("rvisor-warden: start from manifest failed: {err}");
+    notify_start_failed_bounded(server, err.error_code(), &err.to_string());
+}
+
 fn start_sandbox_from_manifest(
     args: &ControlSocketArgs,
     req: &WardenStartFromManifest,
     nic: &Option<NicSource>,
-    fence: Option<LeaseFence>,
+    server: &WardenControlServer,
     cancelled: &dyn Fn() -> bool,
-) -> Result<RunningSandbox, WardenError> {
-    if fence.is_some_and(|f| f.is_expired()) {
+) -> Result<Option<RunningSandbox>, WardenError> {
+    if server.lease_fence().is_some_and(|f| f.is_expired()) {
         return Err(WardenError::Internal(
             "lease fence expired before restore".into(),
         ));
@@ -671,13 +668,35 @@ fn start_sandbox_from_manifest(
             longest_gap.as_millis(),
         );
         if let Err(msg) = resumed {
-            fence_gpu_proxy(&sandbox.installed_gpus_weak());
-            let _ = sandbox.send_sigkill();
-            drop(sandbox);
-            return Err(WardenError::Gpu(msg));
+            let err = &WardenError::Gpu(msg);
+            thread::scope(|scope| {
+                let (done, teardown) = mpsc::channel::<()>();
+                let watch = thread::Builder::new().name("warden-restore-teardown".into());
+                if let Err(spawn_err) = watch.spawn_scoped(scope, move || {
+                    // Give ordinary teardown time to reap the stubs before reporting failure.
+                    let _ = teardown.recv_timeout(KILL_REAP_WAIT);
+                    report_manifest_start_failure(server, err);
+                    let result = teardown.recv_timeout(SNAPSHOT_TEARDOWN_TIMEOUT);
+                    if result == Err(mpsc::RecvTimeoutError::Timeout) {
+                        eprintln!(
+                            "rvisor-warden: GPU restore teardown still blocked {SNAPSHOT_TEARDOWN_TIMEOUT:?} after start failure"
+                        );
+                        std::process::exit(1);
+                    }
+                }) {
+                    report_manifest_start_failure(server, err);
+                    eprintln!("rvisor-warden: cannot supervise GPU restore teardown: {spawn_err}");
+                    std::process::exit(1);
+                }
+                fence_gpu_proxy(&sandbox.installed_gpus_weak());
+                let _ = sandbox.send_sigkill();
+                drop(sandbox);
+                drop(done);
+            });
+            return Ok(None);
         }
     }
-    Ok(sandbox)
+    Ok(Some(sandbox))
 }
 
 fn start_sandbox_from_blob_dir<F>(
@@ -1267,10 +1286,7 @@ impl TerminationState {
     }
 }
 
-fn compute_next_wait(
-    term: &TerminationState,
-    lease_fence: Option<rvisor_warden_control::LeaseFence>,
-) -> Duration {
+fn compute_next_wait(term: &TerminationState, lease_fence: Option<LeaseFence>) -> Duration {
     let mut wait = MAX_MONITOR_SLICE;
     if let Some(rem) = term.remaining() {
         wait = wait.min(rem);

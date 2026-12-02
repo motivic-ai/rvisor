@@ -16,7 +16,7 @@ pub(crate) const EXEC_ENV_KIND: &str = "exec_env_v1";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const READ_BATCH: usize = 16 * 1024;
 pub(crate) const ECANCELED: Errno = Errno(125);
-const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
 
 struct ActiveExec<'a>(&'a AtomicUsize);
 

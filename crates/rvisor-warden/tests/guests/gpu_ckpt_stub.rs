@@ -29,6 +29,10 @@ fn run_helper(sub: &str, args: &[String]) -> ! {
         "hang" => loop {
             thread::sleep(Duration::from_secs(1));
         },
+        "stopped-broker" => {
+            fs::File::open("/dev/nvidiactl").expect("open GPU control device");
+            process::exit(0);
+        }
         "page-in" => {
             while !Path::new("/tmp/page-in-done").exists() {
                 thread::sleep(Duration::from_millis(5));
@@ -152,6 +156,9 @@ fn run_init(mode: &str) -> ! {
             while emitted < lines.len() {
                 println!("HELPER_CALL:{}", lines[emitted]);
                 let _ = io::stdout().flush();
+                if mode == "stopped-broker" && lines[emitted].starts_with("resume") {
+                    fs::File::open("/dev/nvidiactl").expect("open GPU control device");
+                }
                 emitted += 1;
             }
         }

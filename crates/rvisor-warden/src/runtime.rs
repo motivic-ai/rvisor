@@ -2697,6 +2697,9 @@ impl Drop for VdsoOwner {
     }
 }
 
+/// Allow five seconds for snapshot teardown to reap guest tasks on a busy host.
+pub(crate) const SNAPSHOT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long tasks may outlive init (after its `SIGKILL` to them) before the
 /// warden kills them again, and then gives up on them.
 const TASK_EXIT_GRACE: Duration = Duration::from_secs(10);
