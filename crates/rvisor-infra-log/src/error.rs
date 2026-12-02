@@ -95,8 +95,7 @@ pub enum LogError {
         expected: JobRuntime,
         got: JobRuntime,
     },
-    /// `CreateMode::Resume` failed its state precondition (incarnation mismatch or
-    /// `RESUME_REQUIRE_STOPPED` when the job's last exit was not a clean stop).
+    /// The resume named a stale incarnation or the job's last exit was not a clean stop.
     ResumePreconditionFailed {
         job_id: JobId,
         expected_incarnation: u64,
