@@ -1098,6 +1098,101 @@ fn a_read_whose_barrier_lands_in_a_later_term_does_not_report_an_object_missing(
     server.shutdown();
 }
 
+/// A mutation answered without a proposal is an answer from the catalog too: a compare-and-set
+/// that found another value must not report it from the term-1 catalog once the barrier
+/// succeeded in term 2.
+#[test]
+fn a_cas_mismatch_whose_barrier_lands_in_a_later_term_is_refused() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let cas = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(oid);
+            req.write_i64(9);
+            req.write_i64(50);
+            svc.dispatch_frame(
+                Opcode::CounterCas,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(cas), Err(DataError::NotLeader { .. })));
+    server.shutdown();
+}
+
+/// A delivery confirmed in a later term is refused and the message is given back at once, not
+/// hidden until its visibility timeout.
+#[test]
+fn a_delivery_whose_barrier_lands_in_a_later_term_is_refused_and_given_back() {
+    let (log, server, mut c, q) = setup(ObjectKind::Queue);
+    c.queue_put_batch(q, &["first"], true).unwrap();
+    let svc = server.service().clone();
+    let get = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(q);
+            req.write_str("a");
+            req.write_u32(1);
+            req.write_u32(0);
+            req.write_u64(60000);
+            req.write_u8(0);
+            svc.dispatch_frame(
+                Opcode::QueueGet,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(get), Err(DataError::NotLeader { .. })));
+    let again = c.queue_get(q, "b", 1, 0, 60000, false).unwrap();
+    server.shutdown();
+    assert_eq!(
+        again.len(),
+        1,
+        "the refused delivery kept the message hidden"
+    );
+}
+
+/// The same for a caller outside dispatch, which has no final barrier behind it: an open of
+/// an existing name is confirmed in the term it was looked up in.
+#[test]
+fn an_open_of_an_existing_name_outside_dispatch_is_confirmed_in_its_term() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let open = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "test", "obj"))
+                .map(|resp| resp.object_id)
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let opened = join(open);
+    server.shutdown();
+    assert!(
+        matches!(opened, Err(DataError::NotLeader { .. })),
+        "object {oid}: {opened:?}"
+    );
+}
+
 /// A linearizable read that found this member a follower is refused, though an election has
 /// made it the leader by the time it looks again.
 #[test]
