@@ -6093,11 +6093,8 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
         let b_res = t_b.join();
         transport.set_hook(None);
 
-        match b_res {
-            Ok(st) => assert_eq!(st.ino, ino),
-            Err(Errno::ENOENT) => {}
-            Err(other) => panic!("unexpected error from thread B stat: {other:?}"),
-        }
+        let st_b = b_res.expect("thread B stat after completed rename must see moved entry");
+        assert_eq!(st_b.ino, ino);
 
         assert_eq!(
             sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_a.txt"),
@@ -6138,9 +6135,9 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
     // Interleaving 2: pause B's cold Lookup("new_b.txt") before the service answers; let A's
     // Rename RPC commit on the service and pause before returning from `rename_entry_in_backing`
     // (so `entry_meta` still says "old_b.txt"); release B's Lookup and let B finish before A
-    // runs `rename_inner` + `on_entry_renamed`. Works both on `main` (where B materializes a
-    // second dentry replaced by A's rename) and once #1845 merges (where B's lookup is discarded
-    // with ENOENT while A holds the pending name mark).
+    // runs `rename_inner` + `on_entry_renamed`. With #1845 on `main`, A holds the pending name
+    // mark for "new_b.txt" across `rename_entry_in_backing`, so B's lookup is discarded with
+    // ENOENT under `parent_guard` without materializing a second dentry.
     {
         let payload = b"rename-race-payload-interleaving-2";
         let ino = create_file(b"/vol/old_b.txt", payload);
@@ -6218,11 +6215,11 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
         let b_res = t_b.join();
         transport.set_hook(None);
 
-        match b_res {
-            Ok(st) => assert_eq!(st.ino, ino),
-            Err(Errno::ENOENT) => {}
-            Err(other) => panic!("unexpected error from thread B stat: {other:?}"),
-        }
+        assert_eq!(
+            b_res,
+            Err(Errno::ENOENT),
+            "thread B stat while rename holds the pending name mark must return ENOENT"
+        );
 
         assert_eq!(
             sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_b.txt"),
@@ -6339,11 +6336,8 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
         let b_res = t_b.join();
         transport.set_hook(None);
 
-        match b_res {
-            Ok(st) => assert_eq!(st.ino, ino),
-            Err(Errno::ENOENT) => {}
-            Err(other) => panic!("unexpected error from thread B stat: {other:?}"),
-        }
+        let st_b = b_res.expect("thread B stat after completed rename must see moved entry");
+        assert_eq!(st_b.ino, ino);
 
         assert_eq!(
             sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_c.txt"),

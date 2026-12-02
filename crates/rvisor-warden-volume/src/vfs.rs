@@ -539,7 +539,6 @@ struct PendingLookup {
     parent_vol_ino: InodeId,
     name: String,
     attr: InodeAttr,
-    backend_id: u64,
     /// Number of `lookup_with_thread` calls for this `vol_ino` not yet paired with
     /// `on_lookup_complete`.
     in_flight: u32,
@@ -559,15 +558,19 @@ struct InodeMapState {
     backend_to_vol: HashMap<u64, InodeId>,
     /// Reverse cache of volume `InodeId` -> packed `backend_id` (for regular files).
     vol_to_backend: HashMap<InodeId, u64>,
-    /// Live materialized VFS `Handle<Inode>`s per volume `InodeId`.
-    /// Prevents a stale purged inode's `on_inode_free_with_thread` from removing mappings
-    /// still owned by a newly re-materialized inode, and ensures remotely-unlinked inodes
-    /// (`nlink > 0` on purge) release their map entries once their last live handle frees.
-    live_vol_inodes: HashMap<InodeId, HashSet<Handle<Inode>>>,
+    /// Live materialized VFS `Handle<Inode>`s -> `backend_id` (`0` for non-regular) per
+    /// volume `InodeId`. Prevents a stale purged inode's `on_inode_free_with_thread` from
+    /// removing mappings still used by another live inode, ensures remotely-unlinked inodes
+    /// (`nlink > 0` on purge) release their map entries once their last live handle frees,
+    /// and cleans up per-inode `backend_id`s when two live handles carry different IDs.
+    live_vol_inodes: HashMap<InodeId, HashMap<Handle<Inode>, u64>>,
     /// Cached parent + name + last observed attributes per VFS `ino` (for `revalidate`).
     entry_meta: HashMap<u64, CachedEntryMeta>,
     /// Staged lookup results keyed by volume `InodeId`, written by `lookup_with_thread`,
     /// committed by `register_or_get_inode`, and removed by `on_lookup_complete`.
+    /// Two concurrent cold lookups of the same inode with a remote change between them
+    /// overwrite the single staged entry, so the committed record can carry the later
+    /// lookup's name and attributes while the accepted inode holds the earlier ones.
     pending_lookups: HashMap<InodeId, PendingLookup>,
     /// Local-only symlinks (until volume wire protocol adds a `Symlink` RPC).
     local_symlinks: HashSet<u64>,
@@ -584,19 +587,12 @@ struct InodeMapState {
 }
 
 impl InodeMapState {
-    fn stage_pending_lookup(
-        &mut self,
-        parent_vol_ino: InodeId,
-        name: String,
-        attr: InodeAttr,
-        backend_id: u64,
-    ) {
+    fn stage_pending_lookup(&mut self, parent_vol_ino: InodeId, name: String, attr: InodeAttr) {
         let vol_ino = attr.inode;
         if let Some(existing) = self.pending_lookups.get_mut(&vol_ino) {
             existing.parent_vol_ino = parent_vol_ino;
             existing.name = name;
             existing.attr = attr;
-            existing.backend_id = backend_id;
             existing.in_flight = existing.in_flight.saturating_add(1);
             return;
         }
@@ -606,7 +602,6 @@ impl InodeMapState {
                 parent_vol_ino,
                 name,
                 attr,
-                backend_id,
                 in_flight: 1,
             },
         );
@@ -632,27 +627,34 @@ impl InodeMapState {
         }
     }
 
-    fn register_live_inode(&mut self, vol_ino: InodeId, inode: Handle<Inode>) {
+    fn register_live_inode(&mut self, vol_ino: InodeId, inode: Handle<Inode>, backend_id: u64) {
         if inode.is_valid() {
             self.live_vol_inodes
                 .entry(vol_ino)
                 .or_default()
-                .insert(inode);
+                .insert(inode, backend_id);
         }
     }
 
-    /// Remove `inode` from `live_vol_inodes[vol_ino]`; returns `true` if no live VFS
-    /// handles remain for `vol_ino`.
-    fn unregister_live_inode(&mut self, vol_ino: InodeId, inode: Handle<Inode>) -> bool {
-        let Some(set) = self.live_vol_inodes.get_mut(&vol_ino) else {
-            return true;
+    /// Remove `inode` from `live_vol_inodes[vol_ino]`; returns
+    /// `(no_live_vol_handles, backend_id_still_live, replacement_backend_id)`.
+    fn unregister_live_inode(
+        &mut self,
+        vol_ino: InodeId,
+        inode: Handle<Inode>,
+        backend_id: u64,
+    ) -> (bool, bool, Option<u64>) {
+        let Some(handles) = self.live_vol_inodes.get_mut(&vol_ino) else {
+            return (true, false, None);
         };
-        set.remove(&inode);
-        if set.is_empty() {
+        handles.remove(&inode);
+        if handles.is_empty() {
             self.live_vol_inodes.remove(&vol_ino);
-            true
+            (true, false, None)
         } else {
-            false
+            let still_live = backend_id != 0 && handles.values().any(|&b| b == backend_id);
+            let replacement = handles.values().copied().find(|&b| b != 0);
+            (false, still_live, replacement)
         }
     }
 }
@@ -1289,23 +1291,11 @@ impl FsBacking for VolumeFsBacking {
                     .vol_to_backend
                     .get(&attr.inode)
                     .copied()
-                    .or_else(|| {
-                        guard
-                            .pending_lookups
-                            .get(&attr.inode)
-                            .map(|p| p.backend_id)
-                            .filter(|&bid| bid != 0)
-                    })
                     .unwrap_or_else(|| self.state.alloc_pending_backend_id())
             } else {
                 0
             };
-            guard.stage_pending_lookup(
-                parent_vol_ino,
-                name_str.to_owned(),
-                attr.clone(),
-                backend_id,
-            );
+            guard.stage_pending_lookup(parent_vol_ino, name_str.to_owned(), attr.clone());
             backend_id
         };
 
@@ -1339,18 +1329,25 @@ impl FsBacking for VolumeFsBacking {
     fn register_or_get_inode(
         &self,
         _pin: &rvisor_kernel_table::OnlinePin<'_>,
-        _fs: &Filesystem,
+        fs: &Filesystem,
         ino: u64,
         candidate: Handle<Inode>,
     ) -> Option<Handle<Inode>> {
         if candidate.is_valid() {
+            // Read the candidate's backend_id before acquiring `self.state.table` so
+            // `table` stays a strict leaf lock (`DentryRow` 20 -> `FileContent` 50).
+            let backend_id = fs
+                .read_inode_meta(candidate)
+                .ok()
+                .filter(|m| m.file_kind == VOLUME_FILE_KIND.0)
+                .map_or(0, |m| m.backend_id);
             let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
             if let Some(pending) = guard.pending_lookups.get(&ino).cloned() {
                 let vol_ino = pending.attr.inode;
                 guard.link_vfs_to_vol(ino, vol_ino);
-                if pending.backend_id != 0 {
-                    guard.backend_to_vol.insert(pending.backend_id, vol_ino);
-                    guard.vol_to_backend.insert(vol_ino, pending.backend_id);
+                if backend_id != 0 {
+                    guard.backend_to_vol.insert(backend_id, vol_ino);
+                    guard.vol_to_backend.insert(vol_ino, backend_id);
                 }
                 guard.entry_meta.insert(
                     ino,
@@ -1362,7 +1359,7 @@ impl FsBacking for VolumeFsBacking {
                         attr: pending.attr,
                     },
                 );
-                guard.register_live_inode(vol_ino, candidate);
+                guard.register_live_inode(vol_ino, candidate, backend_id);
             }
         }
         None
@@ -1380,21 +1377,6 @@ impl FsBacking for VolumeFsBacking {
         }
         #[cfg(test)]
         VolumeFsState::fire_hook(&self.state.on_lookup_complete_hook, ino);
-    }
-
-    fn on_inode_materialized(&self, ino: u64, inode: Handle<Inode>) {
-        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-        let vol_ino = if let Some(meta) = guard.entry_meta.get_mut(&ino) {
-            if meta.inode.is_none() {
-                meta.inode = Some(inode);
-            }
-            Some(meta.vol_ino)
-        } else {
-            guard.vfs_to_vol.get(&ino).copied()
-        };
-        if let Some(vol_ino) = vol_ino {
-            guard.register_live_inode(vol_ino, inode);
-        }
     }
 
     fn readdir_entries(
@@ -1787,7 +1769,7 @@ impl FsBacking for VolumeFsBacking {
             }
             meta.inode = child_inode.is_valid().then_some(child_inode);
             let vol_ino = meta.vol_ino;
-            guard.register_live_inode(vol_ino, child_inode);
+            guard.register_live_inode(vol_ino, child_inode, backend_id);
         } else if let Some(vol_ino) = guard.vfs_to_vol.get(&child_ino).copied().or_else(|| {
             (backend_id != 0)
                 .then(|| guard.backend_to_vol.get(&backend_id).copied())
@@ -1883,7 +1865,7 @@ impl FsBacking for VolumeFsBacking {
                         .or_else(|| {
                             let live = guard.live_vol_inodes.get(&attr.inode)?;
                             if live.len() == 1 {
-                                live.iter().next().copied()
+                                live.keys().next().copied()
                             } else {
                                 None
                             }
@@ -1987,10 +1969,12 @@ impl FsBacking for VolumeFsBacking {
                 guard.local_symlink_names.retain(|_, &mut v| v != ino);
             }
 
-            // Check whether any other live VFS inode handle still references `vol_ino`.
-            let no_live_vol_handles = match vol_ino {
-                Some(v_ino) => guard.unregister_live_inode(v_ino, inode),
-                None => true,
+            // Check whether any other live VFS inode handle still references `vol_ino`
+            // or carries `backend_id`.
+            let (no_live_vol_handles, backend_id_still_live, replacement_backend_id) = match vol_ino
+            {
+                Some(v_ino) => guard.unregister_live_inode(v_ino, inode, backend_id),
+                None => (true, false, None),
             };
 
             // Clean up `vfs_to_vol` / `vol_to_vfs` when this `ino` is no longer backed by
@@ -2007,17 +1991,24 @@ impl FsBacking for VolumeFsBacking {
                 }
             }
 
-            // Clean up `backend_to_vol` / `vol_to_backend` once no live VFS inode handle
-            // remains for `vol_ino` (covering both `nlink == 0` local unlinks AND `nlink > 0`
-            // remote unlinks purged by `revalidate`, without breaking a still-live
-            // re-materialized inode sharing the same `backend_id`).
+            // Clean up `backend_to_vol` / `vol_to_backend` once no remaining live handle
+            // carries `backend_id` (preserving shared IDs across revalidate overlap, while
+            // reclaiming per-inode IDs and keeping `vol_to_backend` pointing at a live ID
+            // when two live handles carry different IDs).
             if file_kind == VOLUME_FILE_KIND
                 && backend_id != 0
-                && no_live_vol_handles
+                && !backend_id_still_live
                 && let Some(mapped_vol) = guard.backend_to_vol.remove(&backend_id)
                 && guard.vol_to_backend.get(&mapped_vol) == Some(&backend_id)
             {
-                guard.vol_to_backend.remove(&mapped_vol);
+                match replacement_backend_id {
+                    Some(other_bid) => {
+                        guard.vol_to_backend.insert(mapped_vol, other_bid);
+                    }
+                    None => {
+                        guard.vol_to_backend.remove(&mapped_vol);
+                    }
+                }
             }
 
             if no_live_vol_handles { vol_ino } else { None }
@@ -3183,8 +3174,8 @@ mod tests {
         thread: &RegisteredThread,
         fs: &Filesystem,
         looked: &BackingEntry,
-        handle: Handle<Inode>,
-    ) {
+    ) -> Handle<Inode> {
+        let handle = alloc_inode_for_entry(fs, thread, looked);
         {
             let pin = thread.pin();
             assert!(
@@ -3195,6 +3186,7 @@ mod tests {
         }
         backing.on_lookup_complete(thread, looked.ino, looked.file_kind);
         backing.on_inode_materialized(looked.ino, handle);
+        handle
     }
 
     fn create_live_regular(
@@ -3490,8 +3482,7 @@ mod tests {
             ..
         } = make_unit_backing();
         let thread = quiescence.register();
-        let h1 = Handle::<Inode>::from_raw_parts(1, 1);
-        let h2 = Handle::<Inode>::from_raw_parts(2, 1);
+        let h1 = Handle::<Inode>::from_raw_parts(100, 1);
 
         let entry = create_live_regular(&backing, &thread, b"old.txt", h1);
         backing
@@ -3506,7 +3497,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(looked.ino, entry.ino);
-        commit_lookup(&backing, &thread, &fs, &looked, h2);
+        let h2 = commit_lookup(&backing, &thread, &fs, &looked);
         backing.on_inode_free_with_thread(
             &thread,
             entry.ino,
@@ -3560,8 +3551,7 @@ mod tests {
             ..
         } = make_unit_backing();
         let thread = quiescence.register();
-        let h_old = Handle::<Inode>::from_raw_parts(1, 1);
-        let h_new = Handle::<Inode>::from_raw_parts(2, 1);
+        let h_old = Handle::<Inode>::from_raw_parts(100, 1);
 
         let entry = create_live_regular(&backing, &thread, b"reval.txt", h_old);
 
@@ -3580,7 +3570,7 @@ mod tests {
             .unwrap();
         assert_eq!(looked.ino, entry.ino);
         assert_eq!(looked.size, 64);
-        commit_lookup(&backing, &thread, &fs, &looked, h_new);
+        let h_new = commit_lookup(&backing, &thread, &fs, &looked);
         assert_eq!(
             state
                 .table
@@ -3684,8 +3674,7 @@ mod tests {
             ..
         } = make_unit_backing();
         let thread = quiescence.register();
-        let h1 = Handle::<Inode>::from_raw_parts(1, 1);
-        let h2 = Handle::<Inode>::from_raw_parts(2, 1);
+        let h1 = Handle::<Inode>::from_raw_parts(100, 1);
 
         let entry = create_live_regular(&backing, &thread, b"remote.txt", h1);
         transport.mutate_attr(entry.ino, |a| {
@@ -3723,7 +3712,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(looked2.size, 42);
-        commit_lookup(&backing, &thread, &fs, &looked2, h2);
+        let h2 = commit_lookup(&backing, &thread, &fs, &looked2);
         {
             let guard = state.table.read().unwrap();
             let meta = guard.entry_meta.get(&entry.ino).expect("entry_meta live");
@@ -3791,8 +3780,7 @@ mod tests {
             ..
         } = make_unit_backing();
         let thread = quiescence.register();
-        let h_old = Handle::<Inode>::from_raw_parts(1, 1);
-        let h_new = Handle::<Inode>::from_raw_parts(2, 1);
+        let h_old = Handle::<Inode>::from_raw_parts(100, 1);
 
         let entry = create_live_regular(&backing, &thread, b"reval_reg.txt", h_old);
 
@@ -3820,7 +3808,7 @@ mod tests {
             1,
         );
 
-        commit_lookup(&backing, &thread, &fs, &looked, h_new);
+        let h_new = commit_lookup(&backing, &thread, &fs, &looked);
 
         {
             let guard = state.table.read().unwrap();
@@ -3838,7 +3826,7 @@ mod tests {
                 .get(&entry.ino)
                 .expect("live_vol_inodes must contain h_new");
             assert_eq!(live.len(), 1);
-            assert!(live.contains(&h_new));
+            assert!(live.contains_key(&h_new));
             assert_eq!(
                 guard.backend_to_vol.get(&looked.backend_id),
                 Some(&entry.ino),
@@ -3875,8 +3863,7 @@ mod tests {
             ..
         } = make_unit_backing();
         let thread = quiescence.register();
-        let h_old = Handle::<Inode>::from_raw_parts(1, 1);
-        let h_new = Handle::<Inode>::from_raw_parts(2, 1);
+        let h_old = Handle::<Inode>::from_raw_parts(100, 1);
 
         let entry = create_live_dir(&backing, &thread, b"reval_dir", h_old);
 
@@ -3895,7 +3882,7 @@ mod tests {
 
         backing.on_inode_free_with_thread(&thread, entry.ino, h_old, FsFileKind::DIRECTORY, 0, 2);
 
-        commit_lookup(&backing, &thread, &fs, &looked, h_new);
+        let h_new = commit_lookup(&backing, &thread, &fs, &looked);
 
         {
             let guard = state.table.read().unwrap();
@@ -3912,7 +3899,7 @@ mod tests {
                 .get(&entry.ino)
                 .expect("live_vol_inodes must contain h_new");
             assert_eq!(live.len(), 1);
-            assert!(live.contains(&h_new));
+            assert!(live.contains_key(&h_new));
         }
         assert!(backing.revalidate(&thread, entry.ino));
 
@@ -4168,7 +4155,7 @@ mod tests {
             assert_eq!(meta.attr.size, updated.len() as u64);
             assert_eq!(guard.vfs_to_vol.get(&ino), Some(&ino));
             assert_eq!(guard.vol_to_vfs.get(&ino), Some(&vec![ino]));
-            assert_eq!(guard.live_vol_inodes.get(&ino).map(HashSet::len), Some(1));
+            assert_eq!(guard.live_vol_inodes.get(&ino).map(HashMap::len), Some(1));
             let bid = *guard
                 .vol_to_backend
                 .get(&ino)
@@ -4374,12 +4361,12 @@ mod tests {
         //    `register_or_get_inode`, removed by `on_lookup_complete`, and
         //    `on_inode_materialized` leaves the committed owner intact.
         let attr_acc = mount.create(ROOT_INODE, "acc.txt", 0o644, 0, 0).unwrap();
-        let h_acc = Handle::<Inode>::from_raw_parts(10, 1);
         let (looked_acc, _) = backing
             .lookup_with_thread(&thread, ROOT_INODE, b"acc.txt")
             .unwrap()
             .unwrap();
         assert_eq!(looked_acc.ino, attr_acc.inode);
+        let h_acc = alloc_inode_for_entry(&fs, &thread, &looked_acc);
         {
             let guard = state.table.read().unwrap();
             assert_eq!(guard.pending_lookups.len(), 1);
@@ -4577,7 +4564,7 @@ mod tests {
             .lookup_with_thread(&thread, ROOT_INODE, b"nolive.txt")
             .unwrap()
             .unwrap();
-        assert_eq!(l_nl1.backend_id, l_nl2.backend_id);
+        assert_ne!(l_nl1.backend_id, l_nl2.backend_id);
         assert_eq!(
             state
                 .table
@@ -4606,6 +4593,12 @@ mod tests {
             attr_nolive.inode,
             l_nl1.backend_id,
         );
+        assert_no_bookkeeping_for(
+            &state,
+            attr_nolive.inode,
+            attr_nolive.inode,
+            l_nl2.backend_id,
+        );
         let _ = transport;
     }
 
@@ -4626,11 +4619,11 @@ mod tests {
         let attr_cold = mount
             .create(ROOT_INODE, "fail_cold.txt", 0o644, 0, 0)
             .unwrap();
-        let h_cand = Handle::<Inode>::from_raw_parts(20, 1);
         let (looked_cold, _) = backing
             .lookup_with_thread(&thread, ROOT_INODE, b"fail_cold.txt")
             .unwrap()
             .unwrap();
+        let h_cand = alloc_inode_for_entry(&fs, &thread, &looked_cold);
         {
             let pin = thread.pin();
             assert!(
@@ -4658,8 +4651,7 @@ mod tests {
 
         // Case 2: Revalidate-purged `h_old` is still pinned when `h_cand` commits in
         // `register_or_get_inode` and then fails `insert_new_dentry_locked`.
-        let h_old = Handle::<Inode>::from_raw_parts(21, 1);
-        let h_cand2 = Handle::<Inode>::from_raw_parts(22, 1);
+        let h_old = Handle::<Inode>::from_raw_parts(100, 1);
         let entry = create_live_regular(&backing, &thread, b"fail_reval.txt", h_old);
         transport.mutate_attr(entry.ino, |a| {
             a.size = 32;
@@ -4670,6 +4662,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(looked_reval.backend_id, entry.backend_id);
+        let h_cand2 = alloc_inode_for_entry(&fs, &thread, &looked_reval);
         {
             let pin = thread.pin();
             assert!(
@@ -4703,7 +4696,7 @@ mod tests {
             );
             let live = guard.live_vol_inodes.get(&entry.ino).unwrap();
             assert_eq!(live.len(), 1);
-            assert!(live.contains(&h_old));
+            assert!(live.contains_key(&h_old));
         }
         assert_eq!(state.resolve_backend_id(entry.backend_id), Some(entry.ino));
         assert_eq!(state.resolve_vol_ino(entry.ino), Some(entry.ino));
@@ -4718,5 +4711,423 @@ mod tests {
             1,
         );
         assert_no_bookkeeping_for(&state, entry.ino, entry.ino, entry.backend_id);
+    }
+
+    fn alloc_inode_for_entry(
+        fs: &Filesystem,
+        thread: &RegisteredThread,
+        entry: &BackingEntry,
+    ) -> Handle<Inode> {
+        let spec = CreateInodeSpec {
+            mode: entry.mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            rdev: entry.rdev,
+            file_kind: entry.file_kind,
+            backend_id: entry.backend_id,
+            size: entry.size,
+            symlink_target: entry.symlink_target.clone(),
+            evictable: Some(true),
+            explicit_ino: Some(entry.ino),
+            content: Handle::INVALID,
+        };
+        fs.alloc_inode(thread, &spec)
+            .expect("alloc_inode for lookup candidate must succeed")
+    }
+
+    #[test]
+    fn on_inode_materialized_does_not_steal_ownerless_record_from_moved_dir() {
+        let transport = UnitMockTransport::new();
+        let blobs = UnitBlobs::new();
+        let mnt = make_unit_vfs_mount(transport, blobs, JobId::new(1, 520));
+        let thread = mnt.domain.register();
+
+        mnt.vfs
+            .mkdir(&thread, mnt.ctx, b"/vol/old_dir", 0o755)
+            .unwrap();
+        let dir_ino = mnt.vfs.stat(&thread, mnt.ctx, b"/vol/old_dir").unwrap().ino;
+        mnt.vfs
+            .symlink(&thread, mnt.ctx, b"/target", b"/vol/old_dir/sym")
+            .unwrap();
+
+        let state = Arc::clone(&mnt.handle.volume_fs().state);
+        let fs = Arc::clone(&mnt.handle.volume_fs().fs);
+        let h_old = state
+            .table
+            .read()
+            .unwrap()
+            .entry_meta
+            .get(&dir_ino)
+            .and_then(|m| m.inode)
+            .expect("old_dir must have live inode handle");
+        // Use a separate registry so dropping `backing` does not unregister `mnt`.
+        let backing = VolumeFsBacking {
+            state: Arc::clone(&state),
+            registry: VolumeFsRegistry::new(),
+        };
+
+        // Exact kernel callback order from the review:
+        // 1. Rename commits on the volume service and stashes `pending_rename_attrs`.
+        backing
+            .rename_entry_in_backing(&thread, ROOT_INODE, b"old_dir", ROOT_INODE, b"new_dir", 0)
+            .unwrap();
+        // 2. Concurrent cold lookup of `"new_dir"` stages, commits for `h_new`, and completes
+        //    lookup bookkeeping, then pauses before `on_inode_materialized(dir_ino, h_new)`.
+        let (looked, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"new_dir")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked.ino, dir_ino);
+        let h_new = alloc_inode_for_entry(&fs, &thread, &looked);
+        assert_ne!(h_new, h_old);
+        {
+            let pin = thread.pin();
+            assert!(
+                backing
+                    .register_or_get_inode(&pin, &fs, looked.ino, h_new)
+                    .is_none()
+            );
+        }
+        backing.on_lookup_complete(&thread, looked.ino, looked.file_kind);
+        // 3. Rename runs locally, replacing `h_new` (`replaced_ino == Some(dir_ino)`); because
+        //    two inodes (`h_old`, `h_new`) are registered, `entry_meta[dir_ino]` has no owner.
+        backing.on_entry_renamed(
+            ROOT_INODE,
+            b"old_dir",
+            ROOT_INODE,
+            b"new_dir",
+            dir_ino,
+            Some(dir_ino),
+            true,
+        );
+        assert_eq!(
+            state
+                .table
+                .read()
+                .unwrap()
+                .entry_meta
+                .get(&dir_ino)
+                .and_then(|m| m.inode),
+            None,
+            "on_entry_renamed with two live inodes must leave entry_meta without an owner"
+        );
+        // 4. Stalled lookup resumes `on_inode_materialized(dir_ino, h_new)`, then `h_new`
+        //    frees with `nlink == 0` when its replaced dentry drops its last pin.
+        backing.on_inode_materialized(dir_ino, h_new);
+        backing.on_inode_free_with_thread(
+            &thread,
+            dir_ino,
+            h_new,
+            looked.file_kind,
+            looked.backend_id,
+            0,
+        );
+
+        // 5. Moved inode `h_old` still has `vfs_to_vol` and `vol_to_vfs`, and its record is
+        //    owned by `h_old` or has no owner, never `h_new`.
+        {
+            let guard = state.table.read().unwrap();
+            assert_eq!(
+                guard.vfs_to_vol.get(&dir_ino),
+                Some(&dir_ino),
+                "h_new free must not remove vfs_to_vol for live moved dir h_old"
+            );
+            assert!(
+                guard
+                    .vol_to_vfs
+                    .get(&dir_ino)
+                    .is_some_and(|inos| inos.contains(&dir_ino)),
+                "h_new free must not remove vol_to_vfs for live moved dir h_old"
+            );
+            let meta = guard
+                .entry_meta
+                .get(&dir_ino)
+                .expect("entry_meta for live moved dir h_old must survive h_new free");
+            assert_eq!(meta.name, "new_dir");
+            assert_ne!(
+                meta.inode,
+                Some(h_new),
+                "entry_meta must never be owned by dead replaced inode h_new"
+            );
+            assert!(
+                meta.inode.is_none() || meta.inode == Some(h_old),
+                "entry_meta must be owned by h_old or ownerless, got {:?}",
+                meta.inode
+            );
+            let live = guard
+                .live_vol_inodes
+                .get(&dir_ino)
+                .expect("live_vol_inodes must still track h_old");
+            assert_eq!(live.len(), 1);
+            assert!(live.contains_key(&h_old));
+        }
+
+        // 6. Local symlink under the moved directory survives the next lookup (`revalidate`
+        //    must succeed so `d_old` is not purged with its local symlink child).
+        assert!(
+            backing.revalidate(&thread, dir_ino),
+            "moved directory must still revalidate true after h_new free"
+        );
+        let sym_st = mnt
+            .vfs
+            .lstat(&thread, mnt.ctx, b"/vol/old_dir/sym")
+            .expect("local symlink under moved directory must survive the next lookup");
+        assert!(is_symlink(sym_st.mode));
+        let target = mnt
+            .vfs
+            .readlink(&thread, mnt.ctx, b"/vol/old_dir/sym")
+            .expect("readlink on surviving local symlink must succeed");
+        assert_eq!(target.as_slice(), b"/target");
+    }
+
+    #[test]
+    fn lookup_commit_maps_candidate_backend_id_across_concurrent_create_and_second_lookup() {
+        for free_created_first in [true, false] {
+            let UnitBackingFixture {
+                transport: _,
+                mount,
+                state,
+                backing,
+                quiescence,
+                fs,
+            } = make_unit_backing();
+            let thread = quiescence.register();
+
+            // Thread C creates `"f"` on the volume service (`vol_ino`) and pauses before
+            // recording its `backend_id`; a second mount renames `"f"` -> `"g"`.
+            let attr = mount.create(ROOT_INODE, "f", 0o644, 0, 0).unwrap();
+            let vol_ino = attr.inode;
+            mount.rename(ROOT_INODE, "f", ROOT_INODE, "g").unwrap();
+
+            // Lookup 1 of `"g"` sees no `vol_to_backend[vol_ino]`, allocates fresh `bid1`,
+            // stages `pending_lookups[vol_ino]`, and pauses before `parent_guard`.
+            let (looked1, _) = backing
+                .lookup_with_thread(&thread, ROOT_INODE, b"g")
+                .unwrap()
+                .unwrap();
+            assert_eq!(looked1.ino, vol_ino);
+            let bid1 = looked1.backend_id;
+            assert_ne!(bid1, 0);
+
+            // Thread C resumes `create_entry_in_backing` + `on_entry_created`, recording
+            // `bid_c` for `vol_ino` and attaching live created inode `h_c`.
+            let (spec_c, _) = backing
+                .prepare_regular_file(&thread, 0o644)
+                .unwrap()
+                .unwrap();
+            let bid_c = spec_c.backend_id;
+            assert_ne!(bid_c, bid1);
+            let mut spec_c_with_ino = spec_c.clone();
+            spec_c_with_ino.explicit_ino = Some(vol_ino);
+            let h_c = fs.alloc_inode(&thread, &spec_c_with_ino).unwrap();
+            {
+                let mut guard = state.table.write().unwrap();
+                guard.link_vfs_to_vol(vol_ino, vol_ino);
+                guard.backend_to_vol.insert(bid_c, vol_ino);
+                guard.vol_to_backend.insert(vol_ino, bid_c);
+                guard.entry_meta.insert(
+                    vol_ino,
+                    CachedEntryMeta {
+                        inode: None,
+                        vol_ino,
+                        parent_vol_ino: ROOT_INODE,
+                        name: "f".to_owned(),
+                        attr: attr.clone(),
+                    },
+                );
+            }
+            backing.on_entry_created(ROOT_INODE, b"f", vol_ino, h_c, spec_c.mode, bid_c);
+
+            // Lookup 2 of `"g"` sees `vol_to_backend[vol_ino] == bid_c`.
+            let (looked2, _) = backing
+                .lookup_with_thread(&thread, ROOT_INODE, b"g")
+                .unwrap()
+                .unwrap();
+            assert_eq!(looked2.ino, vol_ino);
+            assert_eq!(looked2.backend_id, bid_c);
+
+            // Lookup 1 acquires `parent_guard` first, allocates `h_1` carrying `bid1`, commits
+            // via `register_or_get_inode`, and completes lookup.
+            let h_1 = alloc_inode_for_entry(&fs, &thread, &looked1);
+            {
+                let pin = thread.pin();
+                assert!(
+                    backing
+                        .register_or_get_inode(&pin, &fs, looked1.ino, h_1)
+                        .is_none()
+                );
+            }
+            backing.on_lookup_complete(&thread, looked1.ino, looked1.file_kind);
+            // Lookup 2 sees the cached entry, discards `looked2`, and completes lookup.
+            backing.on_lookup_complete(&thread, looked2.ino, looked2.file_kind);
+
+            assert!(state.table.read().unwrap().pending_lookups.is_empty());
+            {
+                let guard = state.table.read().unwrap();
+                assert_eq!(guard.backend_to_vol.get(&bid1), Some(&vol_ino));
+                assert_eq!(guard.backend_to_vol.get(&bid_c), Some(&vol_ino));
+                assert_eq!(guard.vol_to_backend.get(&vol_ino), Some(&bid1));
+            }
+
+            // Both `h_1` (`bid1`) and `h_c` (`bid_c`) must resolve and open cleanly.
+            assert_eq!(
+                state.resolve_backend_id(bid1),
+                Some(vol_ino),
+                "free_created_first={free_created_first}: accepted inode bid1 must resolve"
+            );
+            let (tok1, aux1) = backing
+                .registry
+                .on_open(&thread, bid1, FsOpenFlags::RDONLY)
+                .expect("open of accepted inode h_1 must succeed");
+            backing.registry.abort_open(&thread, tok1, aux1);
+
+            assert_eq!(
+                state.resolve_backend_id(bid_c),
+                Some(vol_ino),
+                "free_created_first={free_created_first}: created inode bid_c must resolve"
+            );
+            let (tok_c, aux_c) = backing
+                .registry
+                .on_open(&thread, bid_c, FsOpenFlags::RDONLY)
+                .expect("open of created inode h_c must succeed");
+            backing.registry.abort_open(&thread, tok_c, aux_c);
+
+            // Free the two live inodes in either order; the survivor must keep resolving
+            // until freed, and after both free no backend map entry may remain.
+            let (first_h, first_bid, second_h, second_bid) = if free_created_first {
+                (h_c, bid_c, h_1, bid1)
+            } else {
+                (h_1, bid1, h_c, bid_c)
+            };
+
+            backing.on_inode_free_with_thread(
+                &thread,
+                vol_ino,
+                first_h,
+                VOLUME_FILE_KIND,
+                first_bid,
+                1,
+            );
+            {
+                let guard = state.table.read().unwrap();
+                assert!(
+                    !guard.backend_to_vol.contains_key(&first_bid),
+                    "free_created_first={free_created_first}: freed inode's backend_id must be removed"
+                );
+                assert_eq!(guard.backend_to_vol.get(&second_bid), Some(&vol_ino));
+                assert_eq!(guard.vol_to_backend.get(&vol_ino), Some(&second_bid));
+            }
+            assert_eq!(
+                state.resolve_backend_id(second_bid),
+                Some(vol_ino),
+                "free_created_first={free_created_first}: surviving inode must still resolve after first free"
+            );
+            let (tok_s, aux_s) = backing
+                .registry
+                .on_open(&thread, second_bid, FsOpenFlags::RDONLY)
+                .expect("open of surviving inode must succeed after first free");
+            backing.registry.abort_open(&thread, tok_s, aux_s);
+
+            backing.on_inode_free_with_thread(
+                &thread,
+                vol_ino,
+                second_h,
+                VOLUME_FILE_KIND,
+                second_bid,
+                1,
+            );
+            {
+                let guard = state.table.read().unwrap();
+                assert!(
+                    guard.backend_to_vol.is_empty(),
+                    "free_created_first={free_created_first}: backend_to_vol leaked after all inodes freed: {:?}",
+                    guard.backend_to_vol
+                );
+                assert!(
+                    guard.vol_to_backend.is_empty(),
+                    "free_created_first={free_created_first}: vol_to_backend leaked after all inodes freed: {:?}",
+                    guard.vol_to_backend
+                );
+            }
+            assert_no_bookkeeping_for(&state, vol_ino, vol_ino, bid1);
+            assert_no_bookkeeping_for(&state, vol_ino, vol_ino, bid_c);
+        }
+    }
+
+    #[test]
+    fn two_cold_lookups_with_different_fresh_backend_ids_only_accepted_id_is_recorded() {
+        let UnitBackingFixture {
+            transport: _,
+            mount,
+            state,
+            backing,
+            quiescence,
+            fs,
+        } = make_unit_backing();
+        let thread = quiescence.register();
+
+        let attr = mount.create(ROOT_INODE, "cold.txt", 0o644, 0, 0).unwrap();
+        let vol_ino = attr.inode;
+
+        // Two cold lookups in flight before any commit: each gets a distinct fresh id
+        // recorded nowhere until a commit.
+        let (looked1, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"cold.txt")
+            .unwrap()
+            .unwrap();
+        let (looked2, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"cold.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked1.ino, vol_ino);
+        assert_eq!(looked2.ino, vol_ino);
+        let bid1 = looked1.backend_id;
+        let bid2 = looked2.backend_id;
+        assert_ne!(bid1, 0);
+        assert_ne!(bid2, 0);
+        assert_ne!(
+            bid1, bid2,
+            "two uncached cold lookups must allocate distinct fresh backend ids"
+        );
+        {
+            let guard = state.table.read().unwrap();
+            assert!(guard.backend_to_vol.is_empty());
+            assert!(guard.vol_to_backend.is_empty());
+        }
+
+        // Second lookup is accepted; first lookup is discarded.
+        let h_2 = alloc_inode_for_entry(&fs, &thread, &looked2);
+        {
+            let pin = thread.pin();
+            assert!(
+                backing
+                    .register_or_get_inode(&pin, &fs, looked2.ino, h_2)
+                    .is_none()
+            );
+        }
+        backing.on_lookup_complete(&thread, looked2.ino, looked2.file_kind);
+        backing.on_lookup_complete(&thread, looked1.ino, looked1.file_kind);
+
+        {
+            let guard = state.table.read().unwrap();
+            assert!(guard.pending_lookups.is_empty());
+            assert!(
+                !guard.backend_to_vol.contains_key(&bid1),
+                "discarded first lookup's fresh id must be recorded nowhere"
+            );
+            assert_eq!(guard.backend_to_vol.get(&bid2), Some(&vol_ino));
+            assert_eq!(guard.vol_to_backend.get(&vol_ino), Some(&bid2));
+        }
+        assert_eq!(state.resolve_backend_id(bid1), None);
+        assert_eq!(state.resolve_backend_id(bid2), Some(vol_ino));
+        let (tok, aux) = backing
+            .registry
+            .on_open(&thread, bid2, FsOpenFlags::RDONLY)
+            .expect("open of accepted second lookup inode must succeed");
+        backing.registry.abort_open(&thread, tok, aux);
+
+        backing.on_inode_free_with_thread(&thread, vol_ino, h_2, VOLUME_FILE_KIND, bid2, 1);
+        assert_no_bookkeeping_for(&state, vol_ino, vol_ino, bid1);
+        assert_no_bookkeeping_for(&state, vol_ino, vol_ino, bid2);
     }
 }
