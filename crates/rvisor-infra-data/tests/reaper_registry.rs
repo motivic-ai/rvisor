@@ -271,7 +271,7 @@ fn queue_ack(svc: &DataService, qid: u64, did: u64) {
 fn queue_counts(svc: &DataService, qid: u64) -> Result<(u64, u64, u64), DataError> {
     let mut w = BinWriter::with_capacity(8);
     w.write_u64(qid);
-    let resp = dispatch_raw(svc, Opcode::QueueStatsV2, 0, &w)?;
+    let resp = dispatch_raw(svc, Opcode::QueueStats, 0, &w)?;
     let mut r = BinReader::new(&resp);
     let queued = r.read_u64()?;
     let in_flight = r.read_u64()?;
