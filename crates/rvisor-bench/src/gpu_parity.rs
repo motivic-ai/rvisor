@@ -1658,11 +1658,17 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
     Ok(())
 }
 
-/// From before the source's broker is spawned until after the row's last restore is verified,
-/// the host's sampled realtime-minus-monotonic spread must stay within this limit, as must
-/// changes in each probe's offset and differences between line and reader stamps during cloning.
-/// A step within the limit or between samples (the sampler sleeps 10 ms and may be delayed),
-/// or a probe clock error masked by transit time, can still move the gap window across a stall.
+/// The clone phase orders the source's launches, the clone's and the harness's own readings by
+/// the wall clock, as the rest of the scoreboard does. The row fails when the host's wall clock
+/// may have moved by more than this against its monotonic clock between two samples of a
+/// `ClockWatch` that runs from before the source's broker is spawned until after the row's last
+/// restore has been verified, when a probe's realtime moves by more than this against its
+/// monotonic clock between two of its stamps in the clone phase, or when the harness reads a
+/// line of that phase at a wall-clock time further than this from the line's own. A step whose
+/// samples allow no more than this, one that comes and goes between two samples (the sampler
+/// sleeps 10 ms after each and may be kept from running), and a probe clock that is wrong by the
+/// time its line spent on the way are not seen. A step that is not seen can move the window of
+/// the source's gap across a whole stall.
 const CLOCK_STEP_LIMIT: Duration = Duration::from_millis(100);
 
 /// The lowest and highest wall-clock minus monotonic reading of the host that its samples allow,
@@ -3175,7 +3181,7 @@ mod tests {
         let clock = ClockWatch::start().unwrap();
         let source_start = Instant::now();
 
-        let verify = |src: &[String], dst: &[String], floor_seq, start| {
+        let verify = |src: &[String], dst: &[String], floor_seq, start, timeout| {
             let source = Arc::new(Mutex::new(stamped_lines(src)));
             let log = Arc::new(Mutex::new(stamped_lines(dst)));
             let mut row = RunRow::new("warden", 1 << 30, 0);
@@ -3215,7 +3221,7 @@ mod tests {
                         });
                         Ok(64)
                     },
-                    Duration::from_millis(50),
+                    timeout,
                 );
                 drop(stop);
                 result
@@ -3223,44 +3229,51 @@ mod tests {
             (row, result)
         };
 
-        let (row, result) = verify(&src, &dst, 7, source_start);
+        let (long, short) = (Duration::from_secs(30), Duration::from_millis(50));
+        let (row, result) = verify(&src, &dst, 7, source_start, long);
         result.unwrap();
         assert_eq!(row.values["clone_to_verified_ms"], 16.0);
         assert_eq!(row.values["clone_source_longest_gap_ms"], 25.0);
 
         let missing = [dst[0].clone(), dst[2].clone()];
         let failed = [dst[0].clone(), full(8, base + 20, 1), dst[2].clone()];
-        for (source, clone, floor, expected) in [
+        for (source, clone, floor, timeout, expected) in [
             (
                 &src[..],
                 &missing[..],
                 7,
+                short,
                 "waiting for a launch and a full check on the destination",
             ),
             (
                 &src[..],
                 &failed[..],
                 7,
+                long,
                 "full check on the destination failed",
             ),
             (
                 &src[..],
                 &dst[..],
                 8,
+                long,
                 "first launch is seq 8, not after the source's last (8)",
             ),
             (
                 &src[..2],
                 &dst[..],
                 7,
+                short,
                 "waiting for a source launch after clone verification",
             ),
         ] {
-            let error = verify(source, clone, floor, source_start).1.unwrap_err();
+            let error = verify(source, clone, floor, source_start, timeout)
+                .1
+                .unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
 
-        let (row, result) = verify(&src, &dst, 7, early_start);
+        let (row, result) = verify(&src, &dst, 7, early_start, long);
         assert_eq!(
             result.unwrap_err(),
             "the clock watch started after the source"
