@@ -30,10 +30,14 @@ use crate::error::{ErrorCode, PagerError};
 pub const PAGER_PROTO_MAGIC: [u8; 4] = *b"RVPG";
 
 /// Current pager IPC wire protocol version.
-pub const PAGER_PROTO_VERSION: u16 = 1;
+pub const PAGER_PROTO_VERSION: u16 = 2;
 
 /// Oldest pager IPC wire protocol version supported for N / N-1 compatibility.
 pub const MIN_PAGER_PROTO_VERSION: u16 = 1;
+
+/// Minimum wire protocol version that supports [`PagerRequest::QueryBlobPresence`] and
+/// [`PagerResponse::NotPresent`].
+pub const QUERY_BLOB_PRESENCE_MIN_VERSION: u16 = 2;
 
 /// Fixed byte length of the common pager IPC frame header.
 pub const PAGER_FRAME_HEADER_LEN: usize = 16;
@@ -68,6 +72,7 @@ const REQ_PEER_SERVE: u8 = 8;
 const REQ_PEER_PULL: u8 = 9;
 const REQ_PEER_RELEASE: u8 = 10;
 const REQ_VOLUME_RELAY: u8 = 11;
+const REQ_QUERY_BLOB_PRESENCE: u8 = 12;
 
 // Response discriminants (128..=255)
 const RESP_HELLO_ACK: u8 = 128;
@@ -75,6 +80,7 @@ const RESP_OK: u8 = 129;
 const RESP_RESOLVED: u8 = 130;
 const RESP_PUT_COMPLETE: u8 = 131;
 const RESP_VOLUME_RELAY_REPLY: u8 = 132;
+const RESP_NOT_PRESENT: u8 = 133;
 const RESP_ERROR: u8 = 255;
 
 /// Returns `true` if `version` is within the supported N / N-1 window.
@@ -150,6 +156,15 @@ pub enum PagerRequest {
         offset: u64,
         len: u64,
     },
+    /// Query the first contiguous present fetch-unit span of `blob_id` intersecting
+    /// `[offset, offset + len)` without triggering any upstream fetch (protocol version >= 2).
+    /// Reply: [`PagerResponse::Resolved`] + 1 read-only `SCM_RIGHTS` cache file fd if present,
+    /// or [`PagerResponse::NotPresent`] (0 fds) if no unit in the range is cached.
+    QueryBlobPresence {
+        blob_id: BlobId,
+        offset: u64,
+        len: u64,
+    },
     /// Resolve a byte range of a worker-authorized external bucket object pinned by version or ETag.
     /// Reply: [`PagerResponse::Resolved`] + 1 read-only `SCM_RIGHTS` tenant-scoped cache file fd.
     ResolveExternal {
@@ -208,6 +223,7 @@ impl PagerRequest {
         match self {
             Self::Hello { .. } => REQ_HELLO,
             Self::ResolveBlob { .. } => REQ_RESOLVE_BLOB,
+            Self::QueryBlobPresence { .. } => REQ_QUERY_BLOB_PRESENCE,
             Self::ResolveExternal { .. } => REQ_RESOLVE_EXTERNAL,
             Self::UnpinBlob { .. } => REQ_UNPIN_BLOB,
             Self::RedeclarePins { .. } => REQ_REDECLARE_PINS,
@@ -246,6 +262,9 @@ pub enum PagerResponse {
     PutComplete { blob_id: BlobId, meta: BlobMeta },
     /// Volume relay response payload for [`PagerRequest::VolumeRelay`].
     VolumeRelayReply { payload: Vec<u8> },
+    /// Non-fetching presence query reply indicating no unit in the requested range is cached
+    /// (protocol version >= 2; 0 accompanying file descriptors).
+    NotPresent,
     /// Structured error response.
     Error { code: ErrorCode, message: String },
 }
@@ -266,6 +285,7 @@ impl PagerResponse {
             Self::Resolved { .. } => RESP_RESOLVED,
             Self::PutComplete { .. } => RESP_PUT_COMPLETE,
             Self::VolumeRelayReply { .. } => RESP_VOLUME_RELAY_REPLY,
+            Self::NotPresent => RESP_NOT_PRESENT,
             Self::Error { .. } => RESP_ERROR,
         }
     }
@@ -309,6 +329,22 @@ pub fn encode_request(
             offset,
             len,
         } => {
+            buf.extend_from_slice(&blob_id.to_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+        }
+        PagerRequest::QueryBlobPresence {
+            blob_id,
+            offset,
+            len,
+        } => {
+            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
+                return Err(PagerError::UnsupportedVersion {
+                    found: version,
+                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
+                    max: PAGER_PROTO_VERSION,
+                });
+            }
             buf.extend_from_slice(&blob_id.to_bytes());
             buf.extend_from_slice(&offset.to_le_bytes());
             buf.extend_from_slice(&len.to_le_bytes());
@@ -433,6 +469,23 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             let offset = read_u64(bytes, &mut cursor)?;
             let len = read_u64(bytes, &mut cursor)?;
             PagerRequest::ResolveBlob {
+                blob_id,
+                offset,
+                len,
+            }
+        }
+        REQ_QUERY_BLOB_PRESENCE => {
+            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
+                return Err(PagerError::UnsupportedVersion {
+                    found: version,
+                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
+                    max: PAGER_PROTO_VERSION,
+                });
+            }
+            let blob_id = read_blob_id(bytes, &mut cursor)?;
+            let offset = read_u64(bytes, &mut cursor)?;
+            let len = read_u64(bytes, &mut cursor)?;
+            PagerRequest::QueryBlobPresence {
                 blob_id,
                 offset,
                 len,
@@ -651,6 +704,15 @@ pub fn encode_response(
             buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             buf.extend_from_slice(payload);
         }
+        PagerResponse::NotPresent => {
+            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
+                return Err(PagerError::UnsupportedVersion {
+                    found: version,
+                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
+                    max: PAGER_PROTO_VERSION,
+                });
+            }
+        }
         PagerResponse::Error { code, message } => {
             buf.extend_from_slice(&(*code as u16).to_le_bytes());
             let truncated = if message.len() > MAX_STRING_LEN {
@@ -723,6 +785,16 @@ pub fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, PagerError> {
             }
             let payload = read_bytes(bytes, &mut cursor, payload_len)?.to_vec();
             PagerResponse::VolumeRelayReply { payload }
+        }
+        RESP_NOT_PRESENT => {
+            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
+                return Err(PagerError::UnsupportedVersion {
+                    found: version,
+                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
+                    max: PAGER_PROTO_VERSION,
+                });
+            }
+            PagerResponse::NotPresent
         }
         RESP_ERROR => {
             let raw_code = read_u16(bytes, &mut cursor)?;
@@ -895,6 +967,11 @@ mod tests {
                 offset: 4096,
                 len: 65536,
             },
+            PagerRequest::QueryBlobPresence {
+                blob_id: data_id,
+                offset: 8192,
+                len: 262_144,
+            },
             PagerRequest::ResolveExternal {
                 grant_id: 9,
                 key: "datasets/train.bin".into(),
@@ -989,6 +1066,7 @@ mod tests {
             PagerResponse::VolumeRelayReply {
                 payload: vec![9, 8, 7],
             },
+            PagerResponse::NotPresent,
             PagerResponse::Error {
                 code: ErrorCode::Unauthorized,
                 message: "grant denied".into(),
@@ -1011,13 +1089,14 @@ mod tests {
     #[test]
     fn version_negotiation_n_and_n_minus_1() {
         assert_eq!(negotiate_version(1, 1).unwrap(), 1);
-        assert_eq!(negotiate_version(1, 2).unwrap(), 1);
+        assert_eq!(negotiate_version(1, 2).unwrap(), 2);
+        assert_eq!(negotiate_version(2, 3).unwrap(), 2);
         assert!(matches!(
-            negotiate_version(2, 3),
+            negotiate_version(3, 4),
             Err(PagerError::UnsupportedVersion {
-                found: 3,
+                found: 4,
                 min: 1,
-                max: 1
+                max: 2
             })
         ));
         assert!(matches!(
@@ -1031,6 +1110,52 @@ mod tests {
         assert!(matches!(
             negotiate_version_range(1, 2, 3, 4),
             Err(PagerError::UnsupportedVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn query_blob_presence_requires_v2() {
+        let req = PagerRequest::QueryBlobPresence {
+            blob_id: hash_data(b"v2-only"),
+            offset: 0,
+            len: 4096,
+        };
+        assert!(matches!(
+            encode_request(1, 1, &req),
+            Err(PagerError::UnsupportedVersion {
+                found: 1,
+                min: 2,
+                max: 2
+            })
+        ));
+        let mut v2_req = encode_request(2, 1, &req).unwrap();
+        v2_req[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            decode_request(&v2_req),
+            Err(PagerError::UnsupportedVersion {
+                found: 1,
+                min: 2,
+                max: 2
+            })
+        ));
+
+        assert!(matches!(
+            encode_response(1, 1, &PagerResponse::NotPresent),
+            Err(PagerError::UnsupportedVersion {
+                found: 1,
+                min: 2,
+                max: 2
+            })
+        ));
+        let mut v2_resp = encode_response(2, 1, &PagerResponse::NotPresent).unwrap();
+        v2_resp[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            decode_response(&v2_resp),
+            Err(PagerError::UnsupportedVersion {
+                found: 1,
+                min: 2,
+                max: 2
+            })
         ));
     }
 

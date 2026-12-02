@@ -38,7 +38,7 @@ use crate::mtls::{
 };
 use crate::peer::{PeerRegistry, PeerStreamConfig, PeerStreamServer};
 use crate::proto::{
-    PAGER_PROTO_VERSION, PagerRequest, PagerResponse, decode_request, encode_response,
+    MIN_PAGER_PROTO_VERSION, PagerRequest, PagerResponse, decode_request, encode_response,
     negotiate_version,
 };
 use crate::relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend};
@@ -666,7 +666,7 @@ fn serve_session(
         let frame = match decode_request(&rx_buf) {
             Ok(f) => f,
             Err(err) => {
-                let _ = send_error_response(&mut endpoint, PAGER_PROTO_VERSION, 0, &err);
+                let _ = send_error_response(&mut endpoint, MIN_PAGER_PROTO_VERSION, 0, &err);
                 endpoint.close();
                 return;
             }
@@ -906,6 +906,24 @@ fn dispatch_request(
                 Some(fd),
             ))
         }
+        PagerRequest::QueryBlobPresence {
+            blob_id,
+            offset,
+            len,
+        } => match shared.cache.query_present(job_id, blob_id, offset, len)? {
+            Some(resolved) => {
+                let fd = OwnedFd::from(resolved.file);
+                Ok((
+                    PagerResponse::Resolved {
+                        present_offset: resolved.present_offset,
+                        present_len: resolved.present_len,
+                        total_len: resolved.total_len,
+                    },
+                    Some(fd),
+                ))
+            }
+            None => Ok((PagerResponse::NotPresent, None)),
+        },
         PagerRequest::ResolveExternal {
             grant_id,
             key,

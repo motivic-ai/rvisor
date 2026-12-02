@@ -22,8 +22,8 @@ use rvisor_ring::{
 use crate::error::PagerError;
 use crate::proto::{
     DEFAULT_PAGER_MAX_MSG_LEN, DEFAULT_PAGER_RING_CAPACITY, MIN_PAGER_PROTO_VERSION,
-    PAGER_PROTO_VERSION, PagerRequest, PagerResponse, PrefetchRange, decode_response,
-    encode_request, is_supported_proto_version,
+    PAGER_PROTO_VERSION, PagerRequest, PagerResponse, PrefetchRange,
+    QUERY_BLOB_PRESENCE_MIN_VERSION, decode_response, encode_request, is_supported_proto_version,
 };
 
 /// Default per-RPC timeout on [`PagerClient`].
@@ -117,7 +117,7 @@ impl PagerClient {
         Ok(Self {
             job_id,
             endpoint,
-            negotiated_version: PAGER_PROTO_VERSION,
+            negotiated_version: MIN_PAGER_PROTO_VERSION,
             next_req_id: 1,
             socket_path,
             ring_cfg,
@@ -181,6 +181,61 @@ impl PagerClient {
             PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
             other => Err(PagerError::Protocol(format!(
                 "unexpected response to ResolveBlob: {other:?}"
+            ))),
+        }
+    }
+
+    /// Query what of `[offset, offset + len)` of a content-addressed blob is already cached
+    /// without triggering any upstream fetch.
+    ///
+    /// Returns `Ok(Some(range))` with the first contiguous present span intersecting
+    /// `[offset, offset + len)` (and tracks the pin locally), or `Ok(None)` if no unit in the
+    /// range is cached.
+    ///
+    /// Requires a session negotiated at protocol version >= 2; returns
+    /// [`PagerError::UnsupportedVersion`] on a v1 session without sending anything on the wire.
+    pub fn query_blob_presence(
+        &mut self,
+        blob_id: BlobId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ResolvedRange>, PagerError> {
+        if self.negotiated_version < QUERY_BLOB_PRESENCE_MIN_VERSION {
+            return Err(PagerError::UnsupportedVersion {
+                found: self.negotiated_version,
+                min: QUERY_BLOB_PRESENCE_MIN_VERSION,
+                max: PAGER_PROTO_VERSION,
+            });
+        }
+        let req = PagerRequest::QueryBlobPresence {
+            blob_id,
+            offset,
+            len,
+        };
+        let (resp, fd_opt) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Resolved {
+                present_offset,
+                present_len,
+                total_len,
+            } => {
+                let fd = fd_opt.ok_or_else(|| {
+                    PagerError::Protocol(
+                        "QueryBlobPresence Resolved response missing cache file descriptor".into(),
+                    )
+                })?;
+                self.held_pins.insert(blob_id);
+                Ok(Some(ResolvedRange {
+                    file: File::from(fd),
+                    present_offset,
+                    present_len,
+                    total_len,
+                }))
+            }
+            PagerResponse::NotPresent => Ok(None),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to QueryBlobPresence: {other:?}"
             ))),
         }
     }
@@ -419,7 +474,7 @@ impl PagerClient {
     ) -> Result<(), PagerError> {
         self.endpoint.close();
         self.endpoint = new_endpoint;
-        self.negotiated_version = PAGER_PROTO_VERSION;
+        self.negotiated_version = MIN_PAGER_PROTO_VERSION;
         self.perform_hello()?;
         let pins: Vec<BlobId> = self.held_pins.iter().copied().collect();
         self.redeclare_pins(&pins)?;

@@ -1,0 +1,853 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end integration tests for [`rvisor_worker_pager::ram_restore`] against a real
+//! [`PagerDaemon`] and counting [`PagerBlobStore`].
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::BorrowedFd;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_FETCH_UNIT, DEFAULT_LEAF_SIZE,
+    EXTENT_PAGE_SIZE, ExtentRun, ExtentSource, ExtentTree, ExtentTreeNode, LeafManifest,
+    LocalDirStore,
+};
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_ring::RingPair;
+use rvisor_worker_pager::{
+    PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PagerRequest, PagerResponse,
+    RamPiece, RamRegion, RamRestorePlan, RamRestoreResolver, SandboxRegistration, decode_request,
+    default_pager_ring_config, encode_response,
+};
+
+// ---------------------------------------------------------------------------
+// Test isolation & harness helpers
+// ---------------------------------------------------------------------------
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rvisor-ram-restore-{label}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct CountingStore<S> {
+    inner: S,
+    get_calls: AtomicU64,
+    get_range_calls: AtomicU64,
+    head_calls: AtomicU64,
+    sidecar_get_calls: AtomicU64,
+    bytes_read: AtomicU64,
+    range_delay_ms: AtomicU64,
+    ranges_fetched: Mutex<Vec<(BlobId, u64, usize)>>,
+}
+
+impl<S> CountingStore<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            get_calls: AtomicU64::new(0),
+            get_range_calls: AtomicU64::new(0),
+            head_calls: AtomicU64::new(0),
+            sidecar_get_calls: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            range_delay_ms: AtomicU64::new(0),
+            ranges_fetched: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_range_delay(&self, delay: Duration) {
+        self.range_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn reset_counters(&self) {
+        self.get_calls.store(0, Ordering::Relaxed);
+        self.get_range_calls.store(0, Ordering::Relaxed);
+        self.head_calls.store(0, Ordering::Relaxed);
+        self.sidecar_get_calls.store(0, Ordering::Relaxed);
+        self.bytes_read.store(0, Ordering::Relaxed);
+        self.ranges_fetched.lock().unwrap().clear();
+    }
+
+    fn total_fetch_calls(&self) -> u64 {
+        self.get_calls.load(Ordering::Relaxed)
+            + self.get_range_calls.load(Ordering::Relaxed)
+            + self.head_calls.load(Ordering::Relaxed)
+            + self.sidecar_get_calls.load(Ordering::Relaxed)
+    }
+
+    fn get_calls(&self) -> u64 {
+        self.get_calls.load(Ordering::Relaxed)
+    }
+
+    fn get_range_calls(&self) -> u64 {
+        self.get_range_calls.load(Ordering::Relaxed)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    fn ranges_fetched(&self) -> Vec<(BlobId, u64, usize)> {
+        self.ranges_fetched.lock().unwrap().clone()
+    }
+}
+
+impl<S: BlobStore> BlobStore for CountingStore<S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.get_calls.fetch_add(1, Ordering::Relaxed);
+        let bytes = self.inner.get(id)?;
+        self.bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let delay = self.range_delay_ms.load(Ordering::Relaxed);
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        self.get_range_calls.fetch_add(1, Ordering::Relaxed);
+        self.ranges_fetched.lock().unwrap().push((*id, offset, len));
+        let bytes = self.inner.get_range(id, offset, len)?;
+        self.bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.head_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+impl<S: PagerBlobStore> PagerBlobStore for CountingStore<S> {
+    fn get_leaf_manifest_sidecar(&self, id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        self.sidecar_get_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_leaf_manifest_sidecar(id)
+    }
+
+    fn put_leaf_manifest_sidecar(
+        &self,
+        id: &BlobId,
+        manifest: &LeafManifest,
+    ) -> Result<(), BlobError> {
+        self.inner.put_leaf_manifest_sidecar(id, manifest)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RecordedOp {
+    MapPiece {
+        image_offset: u64,
+        file_offset: u64,
+        len: u64,
+    },
+    Fill {
+        image_offset: u64,
+        len: u64,
+    },
+}
+
+struct TestRamRegion {
+    page_size: u64,
+    inner: Mutex<(Vec<u8>, Vec<RecordedOp>)>,
+}
+
+impl TestRamRegion {
+    fn new(ram_bytes: usize, page_size: u64) -> Self {
+        Self {
+            page_size,
+            inner: Mutex::new((vec![0u8; ram_bytes], Vec::new())),
+        }
+    }
+
+    fn image(&self) -> Vec<u8> {
+        self.inner.lock().unwrap().0.clone()
+    }
+
+    fn ops(&self) -> Vec<RecordedOp> {
+        self.inner.lock().unwrap().1.clone()
+    }
+}
+
+impl RamRegion for TestRamRegion {
+    fn map_piece(
+        &self,
+        image_offset: u64,
+        file: BorrowedFd<'_>,
+        file_offset: u64,
+        len: u64,
+    ) -> io::Result<()> {
+        assert!(
+            image_offset.is_multiple_of(self.page_size)
+                && file_offset.is_multiple_of(self.page_size)
+                && len.is_multiple_of(self.page_size),
+            "map_piece alignment violation: img={image_offset} file={file_offset} len={len} page={}",
+            self.page_size
+        );
+        let dup = File::from(file.try_clone_to_owned()?);
+        let mut buf = vec![0u8; len as usize];
+        dup.read_exact_at(&mut buf, file_offset)?;
+
+        let mut guard = self.inner.lock().unwrap();
+        let start = image_offset as usize;
+        let end = start + buf.len();
+        if end > guard.0.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "map_piece out of region bounds",
+            ));
+        }
+        guard.0[start..end].copy_from_slice(&buf);
+        guard.1.push(RecordedOp::MapPiece {
+            image_offset,
+            file_offset,
+            len,
+        });
+        Ok(())
+    }
+
+    fn fill(&self, image_offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut guard = self.inner.lock().unwrap();
+        let start = image_offset as usize;
+        let end = start + bytes.len();
+        if end > guard.0.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fill out of region bounds",
+            ));
+        }
+        guard.0[start..end].copy_from_slice(bytes);
+        guard.1.push(RecordedOp::Fill {
+            image_offset,
+            len: bytes.len() as u64,
+        });
+        Ok(())
+    }
+
+    fn host_page_size(&self) -> u64 {
+        self.page_size
+    }
+}
+
+fn non_zero_pattern(len: usize, seed: u8) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut state: u64 =
+        0x9E37_79B9_7F4A_7C15 ^ u64::from(seed).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    for (i, b) in out.iter_mut().enumerate() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407 ^ (i as u64));
+        let v = (state >> 56) as u8;
+        *b = if v == 0 { 0x5A } else { v };
+    }
+    out
+}
+
+/// Write leaf-manifest sidecars for every data blob referenced by `tree` so the pager can fetch
+/// individual units without downloading whole blobs to derive manifests.
+fn attach_leaf_manifests(store: &dyn PagerBlobStore, tree: &ExtentTree) {
+    let mut seen = HashSet::new();
+    for run in tree.all_runs() {
+        if let ExtentSource::Blob { blob_id, .. } = run.source
+            && seen.insert(blob_id)
+        {
+            let data = store.get(&blob_id).expect("read data blob");
+            let (computed_id, manifest) =
+                LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE)
+                    .expect("compute leaf manifest");
+            assert_eq!(computed_id, blob_id);
+            store
+                .put_leaf_manifest_sidecar(&blob_id, &manifest)
+                .expect("put sidecar");
+        }
+    }
+}
+
+fn setup_daemon(
+    tmp: &TempDir,
+    fetch_unit_bytes: usize,
+) -> (
+    Arc<CountingStore<LocalDirStore>>,
+    PagerDaemon,
+    PathBuf,
+    JobId,
+) {
+    let store_dir = tmp.path().join("store");
+    let cache_dir = tmp.path().join("cache");
+    let sock_path = tmp.path().join("pager.sock");
+    let backing = Arc::new(CountingStore::new(
+        LocalDirStore::open(&store_dir).expect("open store"),
+    ));
+    let mut cfg = PagerConfig::new(&cache_dir);
+    cfg.fetch_unit_bytes = fetch_unit_bytes;
+    cfg.boot_id_override = Some("test-boot".into());
+    let daemon = PagerDaemon::new(cfg, Arc::clone(&backing) as Arc<dyn PagerBlobStore>)
+        .expect("start pager daemon");
+    daemon.bind_unix(&sock_path).expect("bind unix");
+
+    let job = JobId::new(42, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 7, PlacementEpoch(1)))
+        .expect("register sandbox");
+
+    (backing, daemon, sock_path, job)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fully resident RAM image (zero runs, data runs, multi-unit run)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ram_restore_full_resident_over_real_daemon() {
+    let tmp = TempDir::new("full-res");
+    let unit = DEFAULT_FETCH_UNIT; // 256 KiB
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    // 6 * 256 KiB = 1.5 MiB RAM image:
+    // [0..256K): zero
+    // [256K..288K): 32 KiB data run
+    // [288K..512K): zero
+    // [512K..1280K): 768 KiB (3 fetch units) data run
+    // [1280K..1536K): zero
+    let mut ram = vec![0u8; 6 * unit];
+    ram[unit..unit + 32 * 1024].copy_from_slice(&non_zero_pattern(32 * 1024, 1));
+    ram[2 * unit..5 * unit].copy_from_slice(&non_zero_pattern(3 * unit, 2));
+
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+
+    // Pre-warm every data run completely in the pager cache.
+    for run in tree.all_runs() {
+        if let ExtentSource::Blob {
+            blob_id,
+            blob_offset,
+        } = run.source
+        {
+            daemon
+                .cache()
+                .prefetch_range(blob_id, u64::from(blob_offset), run.len)
+                .unwrap();
+        }
+    }
+    backing.reset_counters();
+
+    let mut client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let mut plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut client).unwrap();
+
+    assert_eq!(plan.missing_bytes(), 0);
+    assert!(plan.missing_ranges().is_empty());
+    assert_eq!(plan.resident_pieces(), 2);
+    assert_eq!(plan.resident_bytes(), (32 * 1024 + 3 * unit) as u64);
+    assert_eq!(plan.zero_bytes(), ram.len() as u64 - plan.resident_bytes());
+    // Exactly 2 query_present requests (one per data run); zero runs cause 0 requests.
+    assert_eq!(plan.pager_requests(), 2);
+    assert_eq!(backing.total_fetch_calls(), 0);
+
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let applied = plan.apply_resident(&region).unwrap();
+    assert_eq!(applied.bytes_mapped, plan.resident_bytes());
+    assert_eq!(applied.bytes_filled, 0);
+    assert_eq!(region.image(), ram);
+    assert_eq!(backing.total_fetch_calls(), 0);
+
+    // Faulting zero runs and already-resident runs issues 0 requests.
+    let resolver =
+        RamRestoreResolver::from_plan(tree, &plan, client, Arc::clone(&region), 32).unwrap();
+    resolver.on_missing(0, unit as u64).unwrap();
+    resolver.on_missing((5 * unit) as u64, unit as u64).unwrap();
+    resolver
+        .on_missing((2 * unit + 4096) as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+    let counters = resolver.counters();
+    assert_eq!(counters.pager_requests, 2);
+    assert_eq!(counters.faults_resolved, 0);
+    assert_eq!(counters.bytes_fetched_by_faults, 0);
+    assert!(resolver.first_touch_order().is_empty());
+    assert_eq!(backing.total_fetch_calls(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Partly resident image: plan, zero-fetch apply, unit-granular demand faults
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ram_restore_partly_resident_over_real_daemon() {
+    let tmp = TempDir::new("partly-res");
+    let unit = DEFAULT_FETCH_UNIT; // 256 KiB
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    // 7 * 256 KiB RAM image:
+    // [0..256K): zero
+    // [256K..320K): 64 KiB data run (cold)
+    // [320K..512K): zero
+    // [512K..1536K): 1 MiB (4 fetch units: unit 0 cold, unit 1 warm, unit 2 cold, unit 3 warm)
+    // [1536K..1792K): zero
+    let mut ram = vec![0u8; 7 * unit];
+    ram[unit..unit + 64 * 1024].copy_from_slice(&non_zero_pattern(64 * 1024, 10));
+    ram[2 * unit..6 * unit].copy_from_slice(&non_zero_pattern(4 * unit, 11));
+
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+
+    // Find the 4-unit run blob and pre-warm ONLY units 1 and 3.
+    let multi_run = tree
+        .all_runs()
+        .into_iter()
+        .find(|r| r.guest_offset == (2 * unit) as u64)
+        .unwrap();
+    let ExtentSource::Blob {
+        blob_id: multi_blob,
+        blob_offset: 0,
+    } = multi_run.source
+    else {
+        panic!("expected 4-unit Blob run at blob_offset 0");
+    };
+    daemon
+        .cache()
+        .prefetch_range(multi_blob, unit as u64, unit as u64)
+        .unwrap();
+    daemon
+        .cache()
+        .prefetch_range(multi_blob, (3 * unit) as u64, unit as u64)
+        .unwrap();
+    backing.reset_counters();
+
+    let mut client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let mut plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut client).unwrap();
+
+    // Verify exact piece layout:
+    // Zero [0..256K), Missing [256K..320K), Zero [320K..512K),
+    // Missing [512K..768K), Resident [768K..1024K), Missing [1024K..1280K),
+    // Resident [1280K..1536K), Zero [1536K..1792K)
+    let summary: Vec<(&str, u64, u64)> = plan
+        .pieces()
+        .iter()
+        .map(|p| match p {
+            RamPiece::Zero { image_offset, len } => ("zero", *image_offset, *len),
+            RamPiece::Resident {
+                image_offset, len, ..
+            } => ("resident", *image_offset, *len),
+            RamPiece::Missing { image_offset, len } => ("missing", *image_offset, *len),
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("zero", 0, unit as u64),
+            ("missing", unit as u64, 64 * 1024),
+            ("zero", (unit + 64 * 1024) as u64, (unit - 64 * 1024) as u64),
+            ("missing", (2 * unit) as u64, unit as u64),
+            ("resident", (3 * unit) as u64, unit as u64),
+            ("missing", (4 * unit) as u64, unit as u64),
+            ("resident", (5 * unit) as u64, unit as u64),
+            ("zero", (6 * unit) as u64, unit as u64),
+        ]
+    );
+    assert_eq!(plan.resident_pieces(), 2);
+    assert_eq!(plan.resident_bytes(), (2 * unit) as u64);
+    assert_eq!(plan.missing_bytes(), (64 * 1024 + 2 * unit) as u64);
+    // Planning fetched NOTHING from the backing store!
+    assert_eq!(backing.total_fetch_calls(), 0);
+
+    // Applying resident pieces fetches NOTHING from the backing store!
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let applied = plan.apply_resident(&region).unwrap();
+    assert_eq!(applied.bytes_mapped, (2 * unit) as u64);
+    assert_eq!(applied.bytes_filled, 0);
+    assert_eq!(backing.total_fetch_calls(), 0);
+    assert_eq!(
+        &region.image()[3 * unit..4 * unit],
+        &ram[3 * unit..4 * unit]
+    );
+    assert_eq!(
+        &region.image()[5 * unit..6 * unit],
+        &ram[5 * unit..6 * unit]
+    );
+    assert!(region.image()[2 * unit..3 * unit].iter().all(|&b| b == 0));
+    assert!(region.image()[4 * unit..5 * unit].iter().all(|&b| b == 0));
+
+    let plan_reqs = plan.pager_requests();
+    let resolver =
+        RamRestoreResolver::from_plan(tree, &plan, client, Arc::clone(&region), 16).unwrap();
+
+    // Fault one 4 KiB page inside missing unit 0 of the 4-unit run ([512K..768K)).
+    resolver
+        .on_missing((2 * unit + 12 * 1024) as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(backing.get_calls(), 0);
+    assert_eq!(backing.get_range_calls(), 1);
+    assert_eq!(backing.bytes_read(), unit as u64);
+    assert_eq!(backing.ranges_fetched(), vec![(multi_blob, 0, unit)]);
+    // The entire missing unit 0 is now populated in the region, while unit 2 is still absent.
+    assert_eq!(
+        &region.image()[2 * unit..3 * unit],
+        &ram[2 * unit..3 * unit]
+    );
+    assert!(region.image()[4 * unit..5 * unit].iter().all(|&b| b == 0));
+
+    // Second fault in the same unit makes NO pager request and NO store fetch.
+    let reqs_after_first = resolver.counters().pager_requests;
+    resolver
+        .on_missing((2 * unit + 200 * 1024) as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(resolver.counters().pager_requests, reqs_after_first);
+    assert_eq!(backing.get_range_calls(), 1);
+
+    // Fault the remaining two missing pieces via resolve_in_order.
+    resolver
+        .resolve_in_order(&[
+            ((4 * unit + 4096) as u64, EXTENT_PAGE_SIZE),
+            ((unit + 8192) as u64, EXTENT_PAGE_SIZE),
+        ])
+        .unwrap();
+
+    assert_eq!(region.image(), ram);
+    let c = resolver.counters();
+    assert_eq!(c.resident_pieces_at_plan, 2);
+    assert_eq!(c.resident_bytes_at_plan, (2 * unit) as u64);
+    assert_eq!(c.bytes_fetched_by_faults, plan.missing_bytes());
+    assert_eq!(c.bytes_mapped, plan.resident_bytes() + plan.missing_bytes());
+    assert_eq!(c.bytes_filled, 0);
+    assert_eq!(c.faults_resolved, 3);
+    assert_eq!(c.pager_requests, plan_reqs + 3);
+    assert_eq!(
+        resolver.first_touch_order(),
+        vec![
+            ((2 * unit + 12 * 1024) as u64, EXTENT_PAGE_SIZE),
+            ((4 * unit + 4096) as u64, EXTENT_PAGE_SIZE),
+            ((unit + 8192) as u64, EXTENT_PAGE_SIZE),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Concurrency against real PagerDaemon: colliding + random faults
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ram_restore_concurrent_faults_over_real_daemon() {
+    let tmp = TempDir::new("concurrent");
+    let unit = 64 * 1024; // 64 KiB fetch unit (= DEFAULT_LEAF_SIZE)
+    let (backing, _daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    let num_units = 12usize;
+    let ram = non_zero_pattern(num_units * unit, 23);
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+    backing.reset_counters();
+    backing.set_range_delay(Duration::from_millis(5));
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let (plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram.len() as u64, client, Arc::clone(&region), 64)
+            .unwrap();
+    assert_eq!(plan.missing_bytes(), ram.len() as u64);
+    let resolver = Arc::new(resolver);
+
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    let handles: Vec<_> = (0..threads)
+        .map(|tid| {
+            let res = Arc::clone(&resolver);
+            let reg = Arc::clone(&region);
+            let bar = Arc::clone(&barrier);
+            let expected = ram.clone();
+            thread::spawn(move || {
+                bar.wait();
+                // All 8 threads simultaneously fault unit 0 at different page offsets.
+                let off0 = ((tid * 4096) % unit) as u64;
+                res.on_missing(off0, 4096).unwrap();
+                assert!(Instant::now() < deadline, "bounded wait exceeded on unit 0");
+                assert_eq!(
+                    &reg.image()[off0 as usize..off0 as usize + 4096],
+                    &expected[off0 as usize..off0 as usize + 4096]
+                );
+
+                // Pseudo-random faults across all 12 units.
+                let mut state = (tid as u64 + 17).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                for step in 0..40u64 {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407 ^ step);
+                    let page_idx = (state as usize) % (expected.len() / 4096);
+                    let off = (page_idx * 4096) as u64;
+                    res.on_missing(off, 4096).unwrap();
+                    assert!(Instant::now() < deadline, "bounded wait exceeded");
+                    assert_eq!(
+                        &reg.image()[off as usize..off as usize + 4096],
+                        &expected[off as usize..off as usize + 4096]
+                    );
+                }
+                // Touch every unit once so the full image is guaranteed resolved.
+                for u in 0..num_units {
+                    res.on_missing((u * unit) as u64, 4096).unwrap();
+                }
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().expect("fault thread panicked");
+    }
+
+    assert_eq!(region.image(), ram);
+    assert_eq!(backing.get_calls(), 0);
+    // Every fetch unit in the single data blob was fetched from the backing store EXACTLY once.
+    assert_eq!(backing.get_range_calls(), num_units as u64);
+    let mut offsets: Vec<u64> = backing
+        .ranges_fetched()
+        .into_iter()
+        .map(|(_, off, _)| off)
+        .collect();
+    offsets.sort_unstable();
+    let expected_offsets: Vec<u64> = (0..num_units).map(|u| (u * unit) as u64).collect();
+    assert_eq!(offsets, expected_offsets);
+
+    let c = resolver.counters();
+    assert_eq!(c.bytes_fetched_by_faults, ram.len() as u64);
+    assert_eq!(c.bytes_mapped, ram.len() as u64);
+    assert_eq!(c.bytes_filled, 0);
+    assert!(c.total_blocked > Duration::ZERO);
+}
+
+// ---------------------------------------------------------------------------
+// 4. 16 KiB host page size against real PagerDaemon
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ram_restore_16k_host_page_over_real_daemon() {
+    let tmp = TempDir::new("page-16k");
+    let unit = 64 * 1024;
+    let page16k = 16 * 1024u64;
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    let mut ram = vec![0u8; 4 * unit];
+    // Run 1: aligned [0..32 KiB) -> resident -> map_piece
+    ram[0..32 * 1024].copy_from_slice(&non_zero_pattern(32 * 1024, 31));
+    // Run 2: unaligned [64 KiB + 4 KiB .. 64 KiB + 12 KiB) (8 KiB at +4 KiB) -> resident -> fill
+    ram[unit + 4096..unit + 12 * 1024].copy_from_slice(&non_zero_pattern(8192, 32));
+    // Run 3: aligned [128 KiB .. 192 KiB) (64 KiB) -> missing -> fault via map_piece
+    ram[2 * unit..3 * unit].copy_from_slice(&non_zero_pattern(unit, 33));
+    // Run 4: aligned start 192 KiB, unaligned len 12 KiB -> missing -> fault via fill
+    ram[3 * unit..3 * unit + 12 * 1024].copy_from_slice(&non_zero_pattern(12 * 1024, 34));
+
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+
+    // Pre-warm runs 1 and 2 only.
+    for run in tree.all_runs() {
+        if run.guest_offset < (2 * unit) as u64
+            && let ExtentSource::Blob {
+                blob_id,
+                blob_offset,
+            } = run.source
+        {
+            daemon
+                .cache()
+                .prefetch_range(blob_id, u64::from(blob_offset), run.len)
+                .unwrap();
+        }
+    }
+    backing.reset_counters();
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram.len(), page16k));
+    let (plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram.len() as u64, client, Arc::clone(&region), 16)
+            .unwrap();
+    assert_eq!(backing.total_fetch_calls(), 0);
+    assert_eq!(plan.resident_bytes(), (32 * 1024 + 8192) as u64);
+    assert_eq!(plan.missing_bytes(), (unit + 12 * 1024) as u64);
+
+    // Fault runs 3 and 4.
+    resolver
+        .on_missing((2 * unit) as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+    resolver
+        .on_missing((3 * unit) as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+
+    assert_eq!(region.image(), ram);
+    let ops = region.ops();
+    assert!(ops.contains(&RecordedOp::MapPiece {
+        image_offset: 0,
+        file_offset: 0,
+        len: 32 * 1024,
+    }));
+    assert!(ops.contains(&RecordedOp::Fill {
+        image_offset: (unit + 4096) as u64,
+        len: 8192,
+    }));
+    assert!(ops.contains(&RecordedOp::MapPiece {
+        image_offset: (2 * unit) as u64,
+        file_offset: 0,
+        len: unit as u64,
+    }));
+    assert!(ops.contains(&RecordedOp::Fill {
+        image_offset: (3 * unit) as u64,
+        len: 12 * 1024,
+    }));
+
+    let c = resolver.counters();
+    assert_eq!(c.bytes_mapped, (32 * 1024 + unit) as u64);
+    assert_eq!(c.bytes_filled, (8192 + 12 * 1024) as u64);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Validation errors & protocol v1/v2 mismatch behavior
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ram_restore_rejects_peer_size_mismatch_oob_and_v1_mismatch() {
+    let tmp = TempDir::new("errors");
+    let (backing, _daemon, sock_path, job) = setup_daemon(&tmp, 64 * 1024);
+
+    let ram = non_zero_pattern(16 * 1024, 41);
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 64 * 1024, &[]).unwrap();
+
+    let mut client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    // Mismatched ram_bytes refused.
+    assert!(matches!(
+        RamRestorePlan::build(&tree, ram.len() as u64 + 4096, &mut client),
+        Err(PagerError::InvalidRequest(_))
+    ));
+
+    // Peer run refused.
+    let peer_leaf = ExtentTreeNode::Leaf {
+        bucket_index: 0,
+        runs: vec![ExtentRun {
+            guest_offset: 0,
+            len: 4096,
+            source: ExtentSource::Peer {
+                worker_id: 1,
+                job_id: job,
+                placement_epoch: PlacementEpoch(1),
+                src_offset: 0,
+            },
+        }],
+    };
+    let (peer_root, _) = backing
+        .put_index(&peer_leaf.to_envelope().unwrap())
+        .unwrap();
+    let peer_tree = ExtentTree::load(backing.as_ref(), peer_root, 4096).unwrap();
+    assert!(matches!(
+        RamRestorePlan::build(&peer_tree, 4096, &mut client),
+        Err(PagerError::InvalidRequest(ref msg)) if msg.contains("Peer")
+    ));
+
+    // Fault outside the image returns OutOfBounds, never panics.
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let (_plan, resolver) =
+        RamRestoreResolver::prepare(tree.clone(), ram.len() as u64, client, region, 8).unwrap();
+    assert!(matches!(
+        resolver.on_missing(ram.len() as u64, 4096),
+        Err(PagerError::OutOfBounds { .. })
+    ));
+
+    // Mismatched protocol pair: v2 PagerClient talking to a v1-only peer negotiates v1 cleanly,
+    // fails `query_blob_presence` locally with `UnsupportedVersion`, and keeps the session alive
+    // for v1 RPCs.
+    let (client_ep, mut server_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    let server = thread::spawn(move || {
+        let mut rx = Vec::new();
+        // 1. Hello -> negotiate v1
+        server_ep
+            .recv_blocking(&mut rx, Some(Duration::from_secs(5)))
+            .unwrap();
+        let hello = decode_request(&rx).unwrap();
+        assert_eq!(hello.version, 1);
+        assert!(matches!(
+            hello.request,
+            PagerRequest::Hello {
+                min_version: 1,
+                max_version: 2,
+                ..
+            }
+        ));
+        let ack = encode_response(
+            1,
+            hello.req_id,
+            &PagerResponse::HelloAck {
+                negotiated_version: 1,
+            },
+        )
+        .unwrap();
+        server_ep
+            .send_blocking(&ack, Some(Duration::from_secs(5)))
+            .unwrap();
+
+        // 2. Expect normal v1 UnpinBlob (the client never sent QueryBlobPresence over the wire).
+        rx.clear();
+        server_ep
+            .recv_blocking(&mut rx, Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = decode_request(&rx).unwrap();
+        assert_eq!(req.version, 1);
+        assert!(matches!(req.request, PagerRequest::UnpinBlob { .. }));
+        let ok = encode_response(1, req.req_id, &PagerResponse::Ok).unwrap();
+        server_ep
+            .send_blocking(&ok, Some(Duration::from_secs(5)))
+            .unwrap();
+    });
+
+    let mut v2_client = PagerClient::connect_endpoint(job, client_ep).unwrap();
+    assert_eq!(v2_client.negotiated_version(), 1);
+    assert!(matches!(
+        RamRestorePlan::build(&tree, ram.len() as u64, &mut v2_client),
+        Err(PagerError::UnsupportedVersion {
+            found: 1,
+            min: 2,
+            max: 2
+        })
+    ));
+    // Session is still alive and v1 RPCs succeed.
+    let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+        panic!("expected blob");
+    };
+    v2_client.unpin_blob(blob_id).unwrap();
+    server.join().expect("mock v1 server thread panicked");
+}
