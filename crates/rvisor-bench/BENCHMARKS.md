@@ -3612,6 +3612,120 @@ Counters and sizes are medians, as above. 1 GiB of device memory:
 `StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out`, the warden's
 180 s limit on the guest helper. That row is in the raw output below.
 
+### 16 GiB and 40 GiB, the probe's full check, and memory counted once (same day, later commits)
+
+Run after the record above on the same host, with nothing else of this benchmark's author running but the samplers
+named below. Every invocation is `cargo xtask bench gpu-parity --columns native,warden --vram-sizes <size> --runs 1 [--keep-cache]` unless it says
+`--columns warden`; one repeat per invocation at these sizes because a repeat leaves two snapshots of the device
+memory in the store.
+
+| invocations | commit | what |
+|---|---|---|
+| six at 16 GiB, alternately dropped and kept, after one at 64 MiB | `963f0507f3d11ea427b6b539a62d09fd62478f41` | the 16 GiB rows |
+| one at 40 GiB kept | `72714864` | failed in the harness, below |
+| 40 GiB kept, then 40 GiB dropped | `3cb5fc3a80451c472d67ad19a4113fdcf53dc258` | the 40 GiB rows |
+| 40 GiB kept, `--columns warden` | `3cb5fc3a` | the page-cache residency series |
+| 64 MiB, 4 GiB kept, 16 GiB kept | `075b473000a944a8421dd7dd0bc83195fb7ba721` | the full-check and `Pss` rows |
+| 40 GiB dropped, then 40 GiB kept, `--columns warden` | `c7a5646adb71149696610e56c720177ddae2c9af` | the helper's time on a failed resume; `Pss` at 40 GiB; reclaim counters |
+
+Between those commits only the harness changed, and the two lines the warden prints about the helper's resume.
+`963f0507` stops requiring the source warden to outlive the harness's own `fsync` of a stop snapshot (the warden ends a
+stopped sandbox by itself after 5 s, and at 16 GiB the `fsync` takes about 16 s; the first two 16 GiB attempts, at
+`22749e04`, failed on that with `write control frame: Broken pipe` after both checkpoints had succeeded).
+`3cb5fc3a` makes the harness wait 600 s on the control socket instead of 180 s, which is also the warden's limit on the
+guest helper: the first 40 GiB attempt ended with the harness's `read control header failed: Resource temporarily
+unavailable` in place of an answer from the warden.
+
+Checks on the same host before the runs at each of those commits: `cargo fmt --all -- --check` exit 0 and
+`cargo xtask check` exit 0 at all five; `cargo xtask test rvisor-bench gpu` exit 0 (51 + 7 + 8 passed at `963f0507`,
+53 + 7 + 8 at the later four); `cargo xtask test xtask` exit 0 (35 passed) at `075b4730`;
+`cargo xtask test rvisor-warden gpu_helper` exit 0 (11 passed) at the last.
+
+#### Scores and diagnostics (median `[min .. max]` where there are three invocations; ms)
+
+| | 16 GiB, dropped (n=3) | 16 GiB, kept (n=3) | 40 GiB, kept (n=1) | 40 GiB, dropped (n=1) |
+|---|---|---|---|---|
+| native `live_interruption_ms` | 20,498 [20,491 .. 20,545] | 20,490 [20,490 .. 20,504] | 51,294 | 51,461 |
+| Warden `live_interruption_ms` | 42,687 [41,575 .. 43,421] | 41,468 [40,988 .. 41,990] | 97,054 | 99,571 |
+| Warden `stop_to_durable_ms` | 50,165 [48,469 .. 50,742] | 49,700 [49,420 .. 50,708] | 105,273 | 103,263 |
+| Warden `restore_to_ready_ms` | 129,945 [128,425 .. 131,887] | 25,205 [24,983 .. 25,463] | 58,180 | failed |
+| Warden `restore_to_verified_ms` | 150,497 [148,944 .. 152,501] | 45,992 [45,643 .. 47,934] | 112,268 | failed |
+| Warden `live_restore_to_ready_ms` | 132,190 [127,701 .. 132,481] | 27,138 [24,238 .. 28,025] | 178,533 | failed |
+| Warden `live_restore_to_verified_ms` | 154,123 [149,473 .. 154,368] | 47,809 [44,738 .. 48,514] | 230,080 | failed |
+| native `live_request_to_ack_ms` | 11,799 [11,675 .. 11,987] | 11,762 [11,648 .. 12,026] | 27,671 | 27,642 |
+| native `driver_checkpoint_ms` | 8,242 [8,148 .. 8,361] | 8,170 [8,144 .. 8,440] | 19,264 | 19,292 |
+| native `driver_restore_ms` | 3,473 [3,445 .. 3,543] | 3,503 [3,419 .. 3,510] | 8,244 | 8,184 |
+| Warden `live_request_to_ack_ms` | 42,688 [41,576 .. 43,420] | 41,466 [40,986 .. 41,988] | 97,051 | 99,569 |
+| Warden `stop_request_to_ack_ms` | 34,009 [33,449 .. 35,041] | 34,312 [33,558 .. 35,054] | 87,016 | 85,046 |
+| Warden `helper_resume_ms` | 129,863 [128,337 .. 131,795] | 25,150 [24,935 .. 25,414] | 58,113 | failed |
+| Warden `stop_snapshot_bytes` | 16,412 MiB | 16,412 MiB | 40,988 MiB | 40,988 MiB |
+| Warden `backing_page_in_calls` | 176,688 | 176,692 | 274,996 | failed |
+| Warden `backing_blob_reads` | 65,650 [65,649 .. 65,650] | 65,653 | 163,957 | failed |
+| Warden `backing_read_bytes` | 16,392 MiB [16,392 MiB .. 16,392 MiB] | 16,393 MiB | 40,969 MiB | failed |
+| Warden `restore_disk_read_bytes` | 16,400 MiB | 0 MiB | 6 MiB | failed |
+| Warden `cache_dropped_bytes` | 32,805 MiB | 0 MiB | 0 MiB | 81,958 MiB |
+
+The 40 GiB dropped column is one invocation whose restore failed; its live and stop rows are from that invocation
+and its restore rows say so. The warden's answer was `StartFromManifest failed (-14):
+GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110))`.
+The last invocation of that kind, at the last commit, where the warden reports a failed resume as well, gave
+`GPU checkpoint resume failed after 180005 ms` with 23,062 MiB of the snapshot's 40,969 MiB read from the store in
+92,303 reads; the warden's storage reads, sampled every 5 s beside the run, were still growing by about 131 MiB/s at
+the cut. The limit ended a restore that was 56% through and not slowing down.
+
+#### The probe's first full check (ms; one invocation per size, cache kept)
+
+| | 4 GiB | 16 GiB | 40 GiB |
+|---|---|---|---|
+| native `source_full_check_ms` | 5,138 | 20,525 | 51,020 |
+| Warden `source_full_check_ms` | 5,189 | 20,767 | 51,217 |
+| Warden `restore_full_check_ms` | 5,194 | 20,491 | 54,090 |
+
+`restore_to_verified_ms` less `restore_to_ready_ms` is this check: a device-to-host copy of all device memory in
+64 MiB pieces and a byte loop, in the probe. It costs the same natively.
+
+#### Memory (one invocation per size, cache kept)
+
+| | 4 GiB | 16 GiB | 40 GiB (`--columns warden`) |
+|---|---|---|---|
+| native `source_peak_rss_bytes` | 4,740 MiB | 17,028 MiB |  |
+| Warden `source_pss_bytes` | 4,785 MiB | 18,786 MiB | 46,047 MiB |
+| Warden `restore_pss_bytes` | 4,258 MiB | 16,557 MiB | 41,183 MiB |
+| Warden `source_peak_rss_bytes` | 10,108 MiB | 38,101 MiB | 92,641 MiB |
+| Warden `restore_peak_rss_bytes` | 8,868 MiB | 33,456 MiB | 82,663 MiB |
+
+`source_peak_rss_bytes` and `restore_peak_rss_bytes` are sums of `VmHWM` over the runtime's process tree. Under Warden
+the warden process and the stub that runs the guest both map the guest's memory, so those sums count it twice; during
+the 40 GiB stop snapshot the two processes had 40,798 MiB and 41,014 MiB of RSS while the whole host had 41,342 MiB of
+shared memory. The `Pss` rows count a shared page once. The native probe is one process, so its peak RSS is the figure
+to set beside them (41,603 MiB at 40 GiB, from the kept
+invocation that had the native column).
+
+#### What is in the page cache during a run that drops nothing (40 GiB, `--keep-cache`, `--columns warden`)
+
+A script beside the benchmark walked the run's blob store every 20 s and asked the kernel, file by file, how many
+pages are in the page cache (`mincore` over a mapping of the file, which touches no page), grouped by the minute the
+file was last written. It is not committed; the series is in the raw output below. Cached MiB:
+
+| time (UTC) | guest image, 346 MiB | live snapshot, 40,987 MiB | stop snapshot | at that moment |
+|---|---|---|---|---|
+| 13:43:50 | 346 | 40,987 | | live snapshot written and synced |
+| 13:45:34 | 346 | 40,975 | 9,978 of 9,978 written | stop snapshot being written |
+| 13:45:56 | 25 | 39,703 | 29,338 of 29,338 | lowest free memory of the run 15 s earlier: 84,935 MiB of 254,333 MiB |
+| 13:46:17 | 25 | 29,067 | 40,987 of 40,987 | stop snapshot complete |
+| 13:47:44 | 31 | 29,067 | 40,987 | the stop snapshot's destination is serving; it read 8 MiB from storage and was ready in 54.3 s |
+| 13:50:16 | 31 | 40,965 | 40,987 | the live snapshot's destination is serving; it read 11,899 MiB from storage and was ready in 137.5 s |
+
+The pages that leave are the oldest, in the order the files were written: the kernel reclaiming from the cold end of
+its list while the stop snapshot is written, not a request to drop these files. The processes' cgroup has no memory
+limit. In the invocation of the same kind at the last commit, half an hour later and with
+`/proc/vmstat` sampled beside it, nothing left the cache: both snapshots stayed fully cached, neither restore read
+from storage (the live snapshot's destination was ready in 53.6 s), `pgsteal_kswapd`, `pgsteal_direct`,
+`compact_stall`, `allocstall_*` and `drop_pagecache` did not move during the run, and free memory went lower
+(61,661 MiB) than in the run tabulated here. Of three kept invocations at 40 GiB, two lost part of the older snapshot
+(19,054 MiB and 11,899 MiB read back from storage) and one lost nothing. What reclaimed in those two was not sampled
+and is not known; the host is shared.
+
 ### What Is Decided vs Open
 
 - **Decided: pull request 2042 removes the read amplification of a GPU restore, measured on a card.** Before it, a
@@ -3621,7 +3735,11 @@ Counters and sizes are medians, as above. 1 GiB of device memory:
   Every gap is many times the spread of either side. The change was merged on its own benchmark in
   `crates/rvisor-warden-snapshot/BENCHMARKS.md`, which has no guest and no card; this is the same change under a real
   restore.
-- **Decided: the helper limit stays at 180 s.** The slowest helper resume in the record is 36.3 s.
+- **Withdrawn: "the helper limit stays at 180 s".** That was read from rows up to 4 GiB. At 40 GiB a restore
+  that reads from storage reaches the limit while it is still making progress: one that read 19,054 MiB of its
+  snapshot from storage was ready after 178.5 s, and one that had to read all of it was refused at the limit (the
+  section on 16 GiB and 40 GiB above). A restore from a cached snapshot takes 58 s at 40 GiB. What the limit should
+  be, or follow, is open and is the kernel swath's.
 - **Recorded, nothing chosen from it: where Warden stands against native on this probe.** The live checkpoint
   interrupts the probe for 4.5 to 4.9 s at 1 GiB and 12.0 to 13.9 s at 4 GiB (medians of the two invocations at each
   size), against 1.4 s and 5.2 s natively. The native column takes no process snapshot and writes nothing to a store,
@@ -3633,14 +3751,22 @@ Counters and sizes are medians, as above. 1 GiB of device memory:
   restore of the same device memory natively, 0.45 s and 1.1 s (`driver_restore_ms`). About 111 thousand page-in calls
   in every row are not answered by a read of the store (`backing_page_in_calls` less `backing_blob_reads`), whatever
   the size. This record does not split the time further.
-- **Open: `restore_to_verified_ms` less `restore_to_ready_ms`**, 1.3 s at 1 GiB and 5.2 s at 4 GiB: the probe's first
-  full check. Not examined.
+- **Closed: `restore_to_verified_ms` less `restore_to_ready_ms`**, 1.3 s at 1 GiB and 5.2 s at 4 GiB, is the probe's
+  own full check and costs the same natively (5.1 s at 4 GiB, 20.5 s at 16 GiB, 51.0 s at 40 GiB; rows above).
+  `restore_to_ready_ms` is the row to compare.
+- **Corrected: the two peak-RSS rows count the guest's memory twice under Warden** (above). Nothing was decided from
+  them. By `Pss` a Warden source holds about what the native probe does.
+- **Open: with nothing dropped, part of the older snapshot left the page cache in two of three 40 GiB invocations**,
+  while the next snapshot was written and with a third of the host's memory free (above). What reclaimed it is not
+  known. A `kept` row is only kept if its storage-read row says so; `live_restore_disk_read_bytes` was added for the
+  restore of the live snapshot after these runs and no row here has it.
 - **Open: where the live interruption and the stop go.** The scoreboard reports one time for each.
 
 ### Not Measured Here
 
-- The `runsc` column. Sizes above 4 GiB. A restore on another machine or another card, a restore through a worker, a
-  worker with nothing cached, a second GPU, MIG, arm64, bare metal.
+- The `runsc` column. Sizes above 40 GiB, and more than one invocation of each kind at 40 GiB. A restore on another
+  machine or another card, a restore through a worker, a worker with nothing cached, a second GPU, MIG, arm64, bare
+  metal.
 - A workload other than the probe (no PyTorch on this host).
 - How much of a file's cache is left after the drop: the label rests on `restore_disk_read_bytes`, which is 1,039 MiB
   and 4,111 MiB in the dropped columns and 0 in the kept ones.
@@ -4417,6 +4543,937 @@ failed repeats:
 - warden 4 GiB run 0: StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)) (stderr: rvisor-warden: start from manifest failed: GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)))
 xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
 exit=1
+```
+
+</details>
+
+<details>
+<summary>Raw output of the 16 GiB invocations, with the same replacements (commit 963f0507, click to expand)</summary>
+
+```text
+######## w0-64m
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 64MiB --runs 1 --json <out>/w0-64m.json`
+    Finished `release` profile [optimized] target(s) in 0.07s
+   Compiling rvisor-bench v0.1.0 (<checkout>/crates/rvisor-bench)
+    Finished `release` profile [optimized] target(s) in 7.89s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 64MiB --runs 1 --json <out>/w0-64m.json`
+gpu-parity [native 64MiB run=0]: live_interruption_ms=712.5
+gpu-parity [warden 64MiB run=0]: live_interruption_ms=1931.0 stop_to_durable_ms=1618.5 restore_to_ready_ms=2852.1 restore_to_verified_ms=2999.8
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 64 MiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 712.5 [712.5 .. 712.5] (n=1) | 1931.0 [1931.0 .. 1931.0] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 1618.5 [1618.5 .. 1618.5] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 2852.1 [2852.1 .. 2852.1] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 2999.8 [2999.8 .. 2999.8] (n=1) |
+| live_request_to_ack_ms | 724.2 [724.2 .. 724.2] (n=1) | 1970.7 [1970.7 .. 1970.7] (n=1) |
+| live_request_to_durable_ms |  | 3011.4 [3011.4 .. 3011.4] (n=1) |
+| live_ops_before_durable |  | 89 [89 .. 89] (n=1) |
+| stop_request_to_ack_ms |  | 1199.5 [1199.5 .. 1199.5] (n=1) |
+| restore_to_first_op_ms |  | 2857.1 [2857.1 .. 2857.1] (n=1) |
+| live_restore_to_ready_ms |  | 2765.8 [2765.8 .. 2765.8] (n=1) |
+| live_restore_to_verified_ms |  | 2914.5 [2914.5 .. 2914.5] (n=1) |
+| restore_message_to_ready_ms |  | 2830.1 [2830.1 .. 2830.1] (n=1) |
+| helper_resume_ms |  | 2770.0 [2770.0 .. 2770.0] (n=1) |
+| driver_lock_ms | 17.8 [17.8 .. 17.8] (n=1) |  |
+| driver_checkpoint_ms | 426.5 [426.5 .. 426.5] (n=1) |  |
+| driver_restore_ms | 262.5 [262.5 .. 262.5] (n=1) |  |
+| driver_unlock_ms | 17.3 [17.3 .. 17.3] (n=1) |  |
+| device_bytes | 64.0 MiB [64.0 MiB .. 64.0 MiB] (n=1) | 64.0 MiB [64.0 MiB .. 64.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_bytes |  | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_files |  | 299 [299 .. 299] (n=1) |
+| stop_durable_listing_ms |  | 3.8 [3.8 .. 3.8] (n=1) |
+| restore_disk_read_bytes |  | 79.2 MiB [79.2 MiB .. 79.2 MiB] (n=1) |
+| restore_read_calls |  | 797 [797 .. 797] (n=1) |
+| restore_read_call_bytes |  | 94.0 MiB [94.0 MiB .. 94.0 MiB] (n=1) |
+| backing_page_in_calls |  | 111411 [111411 .. 111411] (n=1) |
+| backing_pages_faulted |  | 18448 [18448 .. 18448] (n=1) |
+| backing_blob_reads |  | 373 [373 .. 373] (n=1) |
+| backing_read_bytes |  | 72.1 MiB [72.1 MiB .. 72.1 MiB] (n=1) |
+| cache_dropped_bytes |  | 165.0 MiB [165.0 MiB .. 165.0 MiB] (n=1) |
+| source_peak_rss_bytes | 707.5 MiB [707.5 MiB .. 707.5 MiB] (n=1) | 1017.8 MiB [1017.8 MiB .. 1017.8 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 782.6 MiB [782.6 MiB .. 782.6 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) | 2.4 [2.4 .. 2.4] (n=1) |
+exit=0
+
+######## w1-16g-cold
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/w1-16g-cold.json`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/w1-16g-cold.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20490.8
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=42687.0 stop_to_durable_ms=48468.8 restore_to_ready_ms=131886.6 restore_to_verified_ms=152500.6
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20490.8 [20490.8 .. 20490.8] (n=1) | 42687.0 [42687.0 .. 42687.0] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 48468.8 [48468.8 .. 48468.8] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 131886.6 [131886.6 .. 131886.6] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 152500.6 [152500.6 .. 152500.6] (n=1) |
+| live_request_to_ack_ms | 11987.3 [11987.3 .. 11987.3] (n=1) | 42687.7 [42687.7 .. 42687.7] (n=1) |
+| live_request_to_durable_ms |  | 55827.0 [55827.0 .. 55827.0] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 33448.7 [33448.7 .. 33448.7] (n=1) |
+| restore_to_first_op_ms |  | 131886.2 [131886.2 .. 131886.2] (n=1) |
+| live_restore_to_ready_ms |  | 132189.9 [132189.9 .. 132189.9] (n=1) |
+| live_restore_to_verified_ms |  | 154123.2 [154123.2 .. 154123.2] (n=1) |
+| restore_message_to_ready_ms |  | 131864.6 [131864.6 .. 131864.6] (n=1) |
+| helper_resume_ms |  | 131795.0 [131795.0 .. 131795.0] (n=1) |
+| driver_lock_ms | 66.0 [66.0 .. 66.0] (n=1) |  |
+| driver_checkpoint_ms | 8361.1 [8361.1 .. 8361.1] (n=1) |  |
+| driver_restore_ms | 3543.0 [3543.0 .. 3543.0] (n=1) |  |
+| driver_unlock_ms | 17.1 [17.1 .. 17.1] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_files |  | 2344 [2344 .. 2344] (n=1) |
+| stop_durable_listing_ms |  | 32.8 [32.8 .. 32.8] (n=1) |
+| restore_disk_read_bytes |  | 16399.6 MiB [16399.6 MiB .. 16399.6 MiB] (n=1) |
+| restore_read_calls |  | 66151 [66151 .. 66151] (n=1) |
+| restore_read_call_bytes |  | 16414.3 MiB [16414.3 MiB .. 16414.3 MiB] (n=1) |
+| backing_page_in_calls |  | 176688 [176688 .. 176688] (n=1) |
+| backing_pages_faulted |  | 4196355 [4196355 .. 4196355] (n=1) |
+| backing_blob_reads |  | 65650 [65650 .. 65650] (n=1) |
+| backing_read_bytes |  | 16392.0 MiB [16392.0 MiB .. 16392.0 MiB] (n=1) |
+| cache_dropped_bytes |  | 32805.5 MiB [32805.5 MiB .. 32805.5 MiB] (n=1) |
+| source_peak_rss_bytes | 17026.7 MiB [17026.7 MiB .. 17026.7 MiB] (n=1) | 38102.3 MiB [38102.3 MiB .. 38102.3 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 33457.4 MiB [33457.4 MiB .. 33457.4 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=1) | 4.9 [4.9 .. 4.9] (n=1) |
+exit=0
+
+######## w2-16g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/w2-16g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/w2-16g-warm.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20490.1
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=41467.7 stop_to_durable_ms=50707.7 restore_to_ready_ms=25463.4 restore_to_verified_ms=45991.9
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20490.1 [20490.1 .. 20490.1] (n=1) | 41467.7 [41467.7 .. 41467.7] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 50707.7 [50707.7 .. 50707.7] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 25463.4 [25463.4 .. 25463.4] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 45991.9 [45991.9 .. 45991.9] (n=1) |
+| live_request_to_ack_ms | 11761.9 [11761.9 .. 11761.9] (n=1) | 41465.6 [41465.6 .. 41465.6] (n=1) |
+| live_request_to_durable_ms |  | 52840.6 [52840.6 .. 52840.6] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 35053.6 [35053.6 .. 35053.6] (n=1) |
+| restore_to_first_op_ms |  | 25461.8 [25461.8 .. 25461.8] (n=1) |
+| live_restore_to_ready_ms |  | 27138.4 [27138.4 .. 27138.4] (n=1) |
+| live_restore_to_verified_ms |  | 47808.8 [47808.8 .. 47808.8] (n=1) |
+| restore_message_to_ready_ms |  | 25441.8 [25441.8 .. 25441.8] (n=1) |
+| helper_resume_ms |  | 25414.0 [25414.0 .. 25414.0] (n=1) |
+| driver_lock_ms | 65.2 [65.2 .. 65.2] (n=1) |  |
+| driver_checkpoint_ms | 8169.8 [8169.8 .. 8169.8] (n=1) |  |
+| driver_restore_ms | 3509.6 [3509.6 .. 3509.6] (n=1) |  |
+| driver_unlock_ms | 17.3 [17.3 .. 17.3] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_files |  | 2344 [2344 .. 2344] (n=1) |
+| stop_durable_listing_ms |  | 31.8 [31.8 .. 31.8] (n=1) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| restore_read_calls |  | 66140 [66140 .. 66140] (n=1) |
+| restore_read_call_bytes |  | 16414.3 MiB [16414.3 MiB .. 16414.3 MiB] (n=1) |
+| backing_page_in_calls |  | 176692 [176692 .. 176692] (n=1) |
+| backing_pages_faulted |  | 4196547 [4196547 .. 4196547] (n=1) |
+| backing_blob_reads |  | 65653 [65653 .. 65653] (n=1) |
+| backing_read_bytes |  | 16392.8 MiB [16392.8 MiB .. 16392.8 MiB] (n=1) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 17026.9 MiB [17026.9 MiB .. 17026.9 MiB] (n=1) | 38100.9 MiB [38100.9 MiB .. 38100.9 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 33456.6 MiB [33456.6 MiB .. 33456.6 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.0 [0.0 .. 0.0] (n=1) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) | 12.9 [12.9 .. 12.9] (n=1) |
+exit=0
+
+######## w3-16g-cold
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/w3-16g-cold.json`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/w3-16g-cold.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20545.2
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=43421.0 stop_to_durable_ms=50742.4 restore_to_ready_ms=128424.5 restore_to_verified_ms=148944.0
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20545.2 [20545.2 .. 20545.2] (n=1) | 43421.0 [43421.0 .. 43421.0] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 50742.4 [50742.4 .. 50742.4] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 128424.5 [128424.5 .. 128424.5] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 148944.0 [148944.0 .. 148944.0] (n=1) |
+| live_request_to_ack_ms | 11799.4 [11799.4 .. 11799.4] (n=1) | 43419.5 [43419.5 .. 43419.5] (n=1) |
+| live_request_to_durable_ms |  | 53161.3 [53161.3 .. 53161.3] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 35041.2 [35041.2 .. 35041.2] (n=1) |
+| restore_to_first_op_ms |  | 128427.1 [128427.1 .. 128427.1] (n=1) |
+| live_restore_to_ready_ms |  | 132480.9 [132480.9 .. 132480.9] (n=1) |
+| live_restore_to_verified_ms |  | 154368.1 [154368.1 .. 154368.1] (n=1) |
+| restore_message_to_ready_ms |  | 128402.6 [128402.6 .. 128402.6] (n=1) |
+| helper_resume_ms |  | 128337.0 [128337.0 .. 128337.0] (n=1) |
+| driver_lock_ms | 67.0 [67.0 .. 67.0] (n=1) |  |
+| driver_checkpoint_ms | 8241.8 [8241.8 .. 8241.8] (n=1) |  |
+| driver_restore_ms | 3473.1 [3473.1 .. 3473.1] (n=1) |  |
+| driver_unlock_ms | 17.5 [17.5 .. 17.5] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_files |  | 2344 [2344 .. 2344] (n=1) |
+| stop_durable_listing_ms |  | 53.2 [53.2 .. 53.2] (n=1) |
+| restore_disk_read_bytes |  | 16399.6 MiB [16399.6 MiB .. 16399.6 MiB] (n=1) |
+| restore_read_calls |  | 66149 [66149 .. 66149] (n=1) |
+| restore_read_call_bytes |  | 16414.3 MiB [16414.3 MiB .. 16414.3 MiB] (n=1) |
+| backing_page_in_calls |  | 176688 [176688 .. 176688] (n=1) |
+| backing_pages_faulted |  | 4196303 [4196303 .. 4196303] (n=1) |
+| backing_blob_reads |  | 65649 [65649 .. 65649] (n=1) |
+| backing_read_bytes |  | 16391.8 MiB [16391.8 MiB .. 16391.8 MiB] (n=1) |
+| cache_dropped_bytes |  | 32805.5 MiB [32805.5 MiB .. 32805.5 MiB] (n=1) |
+| source_peak_rss_bytes | 17027.1 MiB [17027.1 MiB .. 17027.1 MiB] (n=1) | 38102.1 MiB [38102.1 MiB .. 38102.1 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 33453.2 MiB [33453.2 MiB .. 33453.2 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=1) | 6.2 [6.2 .. 6.2] (n=1) |
+exit=0
+
+######## w4-16g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/w4-16g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.09s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/w4-16g-warm.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20503.7
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=40988.5 stop_to_durable_ms=49420.4 restore_to_ready_ms=24983.0 restore_to_verified_ms=45642.9
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20503.7 [20503.7 .. 20503.7] (n=1) | 40988.5 [40988.5 .. 40988.5] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 49420.4 [49420.4 .. 49420.4] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 24983.0 [24983.0 .. 24983.0] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 45642.9 [45642.9 .. 45642.9] (n=1) |
+| live_request_to_ack_ms | 12026.2 [12026.2 .. 12026.2] (n=1) | 40986.4 [40986.4 .. 40986.4] (n=1) |
+| live_request_to_durable_ms |  | 56745.7 [56745.7 .. 56745.7] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 33558.2 [33558.2 .. 33558.2] (n=1) |
+| restore_to_first_op_ms |  | 24980.1 [24980.1 .. 24980.1] (n=1) |
+| live_restore_to_ready_ms |  | 28025.5 [28025.5 .. 28025.5] (n=1) |
+| live_restore_to_verified_ms |  | 48513.6 [48513.6 .. 48513.6] (n=1) |
+| restore_message_to_ready_ms |  | 24960.9 [24960.9 .. 24960.9] (n=1) |
+| helper_resume_ms |  | 24935.0 [24935.0 .. 24935.0] (n=1) |
+| driver_lock_ms | 66.1 [66.1 .. 66.1] (n=1) |  |
+| driver_checkpoint_ms | 8439.9 [8439.9 .. 8439.9] (n=1) |  |
+| driver_restore_ms | 3502.7 [3502.7 .. 3502.7] (n=1) |  |
+| driver_unlock_ms | 17.4 [17.4 .. 17.4] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_files |  | 2344 [2344 .. 2344] (n=1) |
+| stop_durable_listing_ms |  | 32.0 [32.0 .. 32.0] (n=1) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| restore_read_calls |  | 66148 [66148 .. 66148] (n=1) |
+| restore_read_call_bytes |  | 16414.3 MiB [16414.3 MiB .. 16414.3 MiB] (n=1) |
+| backing_page_in_calls |  | 176692 [176692 .. 176692] (n=1) |
+| backing_pages_faulted |  | 4196547 [4196547 .. 4196547] (n=1) |
+| backing_blob_reads |  | 65653 [65653 .. 65653] (n=1) |
+| backing_read_bytes |  | 16392.8 MiB [16392.8 MiB .. 16392.8 MiB] (n=1) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 17027.1 MiB [17027.1 MiB .. 17027.1 MiB] (n=1) | 38102.1 MiB [38102.1 MiB .. 38102.1 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 33456.8 MiB [33456.8 MiB .. 33456.8 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.9 [0.9 .. 0.9] (n=1) |
+exit=0
+
+######## w5-16g-cold
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/w5-16g-cold.json`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/w5-16g-cold.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20498.5
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=41574.8 stop_to_durable_ms=50165.5 restore_to_ready_ms=129945.0 restore_to_verified_ms=150496.6
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20498.5 [20498.5 .. 20498.5] (n=1) | 41574.8 [41574.8 .. 41574.8] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 50165.5 [50165.5 .. 50165.5] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 129945.0 [129945.0 .. 129945.0] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 150496.6 [150496.6 .. 150496.6] (n=1) |
+| live_request_to_ack_ms | 11674.6 [11674.6 .. 11674.6] (n=1) | 41575.9 [41575.9 .. 41575.9] (n=1) |
+| live_request_to_durable_ms |  | 50414.3 [50414.3 .. 50414.3] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 34009.3 [34009.3 .. 34009.3] (n=1) |
+| restore_to_first_op_ms |  | 129945.8 [129945.8 .. 129945.8] (n=1) |
+| live_restore_to_ready_ms |  | 127701.0 [127701.0 .. 127701.0] (n=1) |
+| live_restore_to_verified_ms |  | 149472.8 [149472.8 .. 149472.8] (n=1) |
+| restore_message_to_ready_ms |  | 129923.2 [129923.2 .. 129923.2] (n=1) |
+| helper_resume_ms |  | 129863.0 [129863.0 .. 129863.0] (n=1) |
+| driver_lock_ms | 63.8 [63.8 .. 63.8] (n=1) |  |
+| driver_checkpoint_ms | 8148.1 [8148.1 .. 8148.1] (n=1) |  |
+| driver_restore_ms | 3445.1 [3445.1 .. 3445.1] (n=1) |  |
+| driver_unlock_ms | 17.6 [17.6 .. 17.6] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_files |  | 2344 [2344 .. 2344] (n=1) |
+| stop_durable_listing_ms |  | 32.3 [32.3 .. 32.3] (n=1) |
+| restore_disk_read_bytes |  | 16399.6 MiB [16399.6 MiB .. 16399.6 MiB] (n=1) |
+| restore_read_calls |  | 66150 [66150 .. 66150] (n=1) |
+| restore_read_call_bytes |  | 16414.3 MiB [16414.3 MiB .. 16414.3 MiB] (n=1) |
+| backing_page_in_calls |  | 176688 [176688 .. 176688] (n=1) |
+| backing_pages_faulted |  | 4196355 [4196355 .. 4196355] (n=1) |
+| backing_blob_reads |  | 65650 [65650 .. 65650] (n=1) |
+| backing_read_bytes |  | 16392.0 MiB [16392.0 MiB .. 16392.0 MiB] (n=1) |
+| cache_dropped_bytes |  | 32805.5 MiB [32805.5 MiB .. 32805.5 MiB] (n=1) |
+| source_peak_rss_bytes | 17027.4 MiB [17027.4 MiB .. 17027.4 MiB] (n=1) | 38103.5 MiB [38103.5 MiB .. 38103.5 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 33455.4 MiB [33455.4 MiB .. 33455.4 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) | 4.3 [4.3 .. 4.3] (n=1) |
+exit=0
+
+######## w6-16g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/w6-16g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/w6-16g-warm.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20489.7
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=41989.8 stop_to_durable_ms=49700.0 restore_to_ready_ms=25205.2 restore_to_verified_ms=47933.9
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20489.7 [20489.7 .. 20489.7] (n=1) | 41989.8 [41989.8 .. 41989.8] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 49700.0 [49700.0 .. 49700.0] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 25205.2 [25205.2 .. 25205.2] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 47933.9 [47933.9 .. 47933.9] (n=1) |
+| live_request_to_ack_ms | 11647.9 [11647.9 .. 11647.9] (n=1) | 41988.4 [41988.4 .. 41988.4] (n=1) |
+| live_request_to_durable_ms |  | 53371.9 [53371.9 .. 53371.9] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 34311.7 [34311.7 .. 34311.7] (n=1) |
+| restore_to_first_op_ms |  | 25203.6 [25203.6 .. 25203.6] (n=1) |
+| live_restore_to_ready_ms |  | 24237.8 [24237.8 .. 24237.8] (n=1) |
+| live_restore_to_verified_ms |  | 44738.4 [44738.4 .. 44738.4] (n=1) |
+| restore_message_to_ready_ms |  | 25183.0 [25183.0 .. 25183.0] (n=1) |
+| helper_resume_ms |  | 25150.0 [25150.0 .. 25150.0] (n=1) |
+| driver_lock_ms | 67.6 [67.6 .. 67.6] (n=1) |  |
+| driver_checkpoint_ms | 8144.3 [8144.3 .. 8144.3] (n=1) |  |
+| driver_restore_ms | 3419.2 [3419.2 .. 3419.2] (n=1) |  |
+| driver_unlock_ms | 16.7 [16.7 .. 16.7] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_files |  | 2344 [2344 .. 2344] (n=1) |
+| stop_durable_listing_ms |  | 33.0 [33.0 .. 33.0] (n=1) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| restore_read_calls |  | 66150 [66150 .. 66150] (n=1) |
+| restore_read_call_bytes |  | 16414.4 MiB [16414.4 MiB .. 16414.4 MiB] (n=1) |
+| backing_page_in_calls |  | 176692 [176692 .. 176692] (n=1) |
+| backing_pages_faulted |  | 4196547 [4196547 .. 4196547] (n=1) |
+| backing_blob_reads |  | 65653 [65653 .. 65653] (n=1) |
+| backing_read_bytes |  | 16392.8 MiB [16392.8 MiB .. 16392.8 MiB] (n=1) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 17026.7 MiB [17026.7 MiB .. 17026.7 MiB] (n=1) | 38100.6 MiB [38100.6 MiB .. 38100.6 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 33457.6 MiB [33457.6 MiB .. 33457.6 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) | 4.6 [4.6 .. 4.6] (n=1) |
+exit=0
+```
+
+</details>
+
+<details>
+<summary>Raw output of the 40 GiB invocations: the one that failed in the harness (72714864), kept and dropped (3cb5fc3a), and the Warden-only kept one with its residency series (3cb5fc3a) (click to expand)</summary>
+
+```text
+######## x1-40g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/x1-40g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.07s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/x1-40g-warm.json`
+gpu-parity [native 40960MiB run=0]: live_interruption_ms=51205.0
+gpu-parity [warden 40960MiB run=0]: live_interruption_ms=98563.5 stop_to_durable_ms=101128.4 ERROR: read control header failed: Resource temporarily unavailable (os error 11) (stderr: )
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 40 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 51205.0 [51205.0 .. 51205.0] (n=1) | failed (see raw rows) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| live_request_to_ack_ms | 27704.4 [27704.4 .. 27704.4] (n=1) |  |
+| source_full_check_ms | 51102.5 [51102.5 .. 51102.5] (n=1) |  |
+| driver_lock_ms | 148.7 [148.7 .. 148.7] (n=1) |  |
+| driver_checkpoint_ms | 19397.3 [19397.3 .. 19397.3] (n=1) |  |
+| driver_restore_ms | 8141.5 [8141.5 .. 8141.5] (n=1) |  |
+| driver_unlock_ms | 16.9 [16.9 .. 16.9] (n=1) |  |
+| device_bytes | 40960.0 MiB [40960.0 MiB .. 40960.0 MiB] (n=1) |  |
+| source_peak_rss_bytes | 41602.9 MiB [41602.9 MiB .. 41602.9 MiB] (n=1) |  |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) |  |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) |  |
+
+failed repeats:
+- warden 40 GiB run 0: read control header failed: Resource temporarily unavailable (os error 11) (stderr: )
+xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
+exit=1
+
+######## d1-40g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/d1-40g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.07s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/d1-40g-warm.json`
+gpu-parity [native 40960MiB run=0]: live_interruption_ms=51294.2
+gpu-parity [warden 40960MiB run=0]: live_interruption_ms=97054.2 stop_to_durable_ms=105273.0 restore_to_ready_ms=58180.3 restore_to_verified_ms=112267.9
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 40 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 51294.2 [51294.2 .. 51294.2] (n=1) | 97054.2 [97054.2 .. 97054.2] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 105273.0 [105273.0 .. 105273.0] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 58180.3 [58180.3 .. 58180.3] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 112267.9 [112267.9 .. 112267.9] (n=1) |
+| live_request_to_ack_ms | 27671.2 [27671.2 .. 27671.2] (n=1) | 97051.4 [97051.4 .. 97051.4] (n=1) |
+| live_request_to_durable_ms |  | 103345.3 [103345.3 .. 103345.3] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 87016.2 [87016.2 .. 87016.2] (n=1) |
+| restore_to_first_op_ms |  | 58178.4 [58178.4 .. 58178.4] (n=1) |
+| source_full_check_ms | 51019.9 [51019.9 .. 51019.9] (n=1) | 51216.9 [51216.9 .. 51216.9] (n=1) |
+| restore_full_check_ms |  | 54089.5 [54089.5 .. 54089.5] (n=1) |
+| live_restore_to_ready_ms |  | 178532.6 [178532.6 .. 178532.6] (n=1) |
+| live_restore_to_verified_ms |  | 230079.7 [230079.7 .. 230079.7] (n=1) |
+| restore_message_to_ready_ms |  | 58158.6 [58158.6 .. 58158.6] (n=1) |
+| helper_resume_ms |  | 58113.0 [58113.0 .. 58113.0] (n=1) |
+| driver_lock_ms | 146.6 [146.6 .. 146.6] (n=1) |  |
+| driver_checkpoint_ms | 19263.7 [19263.7 .. 19263.7] (n=1) |  |
+| driver_restore_ms | 8244.1 [8244.1 .. 8244.1] (n=1) |  |
+| driver_unlock_ms | 16.8 [16.8 .. 16.8] (n=1) |  |
+| device_bytes | 40960.0 MiB [40960.0 MiB .. 40960.0 MiB] (n=1) | 40960.0 MiB [40960.0 MiB .. 40960.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 40988.0 MiB [40988.0 MiB .. 40988.0 MiB] (n=1) |
+| stop_snapshot_bytes |  | 40988.0 MiB [40988.0 MiB .. 40988.0 MiB] (n=1) |
+| stop_snapshot_files |  | 5466 [5466 .. 5466] (n=1) |
+| stop_durable_listing_ms |  | 80.9 [80.9 .. 80.9] (n=1) |
+| restore_disk_read_bytes |  | 6.4 MiB [6.4 MiB .. 6.4 MiB] (n=1) |
+| restore_read_calls |  | 164551 [164551 .. 164551] (n=1) |
+| restore_read_call_bytes |  | 40990.4 MiB [40990.4 MiB .. 40990.4 MiB] (n=1) |
+| backing_page_in_calls |  | 274996 [274996 .. 274996] (n=1) |
+| backing_pages_faulted |  | 10488003 [10488003 .. 10488003] (n=1) |
+| backing_blob_reads |  | 163957 [163957 .. 163957] (n=1) |
+| backing_read_bytes |  | 40968.8 MiB [40968.8 MiB .. 40968.8 MiB] (n=1) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 41603.1 MiB [41603.1 MiB .. 41603.1 MiB] (n=1) | 92641.9 MiB [92641.9 MiB .. 92641.9 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 82660.0 MiB [82660.0 MiB .. 82660.0 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=1) | 2.2 [2.2 .. 2.2] (n=1) |
+exit=0
+
+######## d2-40g-cold
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 40GiB --runs 1 --json <out>/d2-40g-cold.json`
+    Finished `release` profile [optimized] target(s) in 0.14s
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 40GiB --runs 1 --json <out>/d2-40g-cold.json`
+gpu-parity [native 40960MiB run=0]: live_interruption_ms=51460.7
+gpu-parity [warden 40960MiB run=0]: live_interruption_ms=99571.1 stop_to_durable_ms=103263.3 ERROR: StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)) (stderr: rvisor-warden: start from manifest failed: GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)))
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 40 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 51460.7 [51460.7 .. 51460.7] (n=1) | failed (see raw rows) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| live_request_to_ack_ms | 27642.3 [27642.3 .. 27642.3] (n=1) |  |
+| source_full_check_ms | 51321.5 [51321.5 .. 51321.5] (n=1) |  |
+| driver_lock_ms | 149.9 [149.9 .. 149.9] (n=1) |  |
+| driver_checkpoint_ms | 19291.6 [19291.6 .. 19291.6] (n=1) |  |
+| driver_restore_ms | 8183.8 [8183.8 .. 8183.8] (n=1) |  |
+| driver_unlock_ms | 16.9 [16.9 .. 16.9] (n=1) |  |
+| device_bytes | 40960.0 MiB [40960.0 MiB .. 40960.0 MiB] (n=1) |  |
+| source_peak_rss_bytes | 41602.8 MiB [41602.8 MiB .. 41602.8 MiB] (n=1) |  |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) |  |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=1) |  |
+
+failed repeats:
+- warden 40 GiB run 0: StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)) (stderr: rvisor-warden: start from manifest failed: GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)))
+xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
+exit=1
+
+######## e1-40g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/e1-40g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.13s
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running `target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/e1-40g-warm.json`
+gpu-parity [warden 40960MiB run=0]: live_interruption_ms=98344.8 stop_to_durable_ms=103091.8 restore_to_ready_ms=54266.9 restore_to_verified_ms=105483.1
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 40 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 98344.8 [98344.8 .. 98344.8] (n=1) |
+| **score** stop_to_durable_ms | 103091.8 [103091.8 .. 103091.8] (n=1) |
+| **score** restore_to_ready_ms | 54266.9 [54266.9 .. 54266.9] (n=1) |
+| **score** restore_to_verified_ms | 105483.1 [105483.1 .. 105483.1] (n=1) |
+| live_request_to_ack_ms | 98343.0 [98343.0 .. 98343.0] (n=1) |
+| live_request_to_durable_ms | 104717.9 [104717.9 .. 104717.9] (n=1) |
+| live_ops_before_durable | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms | 86232.2 [86232.2 .. 86232.2] (n=1) |
+| restore_to_first_op_ms | 54265.0 [54265.0 .. 54265.0] (n=1) |
+| source_full_check_ms | 52949.2 [52949.2 .. 52949.2] (n=1) |
+| restore_full_check_ms | 51218.2 [51218.2 .. 51218.2] (n=1) |
+| live_restore_to_ready_ms | 137484.2 [137484.2 .. 137484.2] (n=1) |
+| live_restore_to_verified_ms | 189308.9 [189308.9 .. 189308.9] (n=1) |
+| restore_message_to_ready_ms | 54244.0 [54244.0 .. 54244.0] (n=1) |
+| helper_resume_ms | 54174.0 [54174.0 .. 54174.0] (n=1) |
+| device_bytes | 40960.0 MiB [40960.0 MiB .. 40960.0 MiB] (n=1) |
+| live_snapshot_bytes | 40988.0 MiB [40988.0 MiB .. 40988.0 MiB] (n=1) |
+| stop_snapshot_bytes | 40988.0 MiB [40988.0 MiB .. 40988.0 MiB] (n=1) |
+| stop_snapshot_files | 5466 [5466 .. 5466] (n=1) |
+| stop_durable_listing_ms | 79.2 [79.2 .. 79.2] (n=1) |
+| restore_disk_read_bytes | 7.7 MiB [7.7 MiB .. 7.7 MiB] (n=1) |
+| restore_read_calls | 164557 [164557 .. 164557] (n=1) |
+| restore_read_call_bytes | 40990.8 MiB [40990.8 MiB .. 40990.8 MiB] (n=1) |
+| backing_page_in_calls | 274996 [274996 .. 274996] (n=1) |
+| backing_pages_faulted | 10488003 [10488003 .. 10488003] (n=1) |
+| backing_blob_reads | 163957 [163957 .. 163957] (n=1) |
+| backing_read_bytes | 40968.8 MiB [40968.8 MiB .. 40968.8 MiB] (n=1) |
+| cache_dropped_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 92634.7 MiB [92634.7 MiB .. 92634.7 MiB] (n=1) |
+| restore_peak_rss_bytes | 82662.1 MiB [82662.1 MiB .. 82662.1 MiB] (n=1) |
+| clock_offset_min_ms | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.8 [0.8 .. 0.8] (n=1) |
+exit=0
+
+######## e1 residency: [minute written, files, MiB, MiB in the page cache], groups of at least 100 MiB
+R 13:40:28 
+R 13:40:48 [13:40 n=60 mib=346 cached_mib=346]
+R 13:41:08 [13:40 n=60 mib=346 cached_mib=346]
+R 13:41:28 [13:40 n=60 mib=346 cached_mib=346]
+R 13:41:48 [13:40 n=60 mib=346 cached_mib=346]
+R 13:42:08 [13:40 n=60 mib=346 cached_mib=346]
+R 13:42:28 [13:40 n=60 mib=346 cached_mib=346]
+R 13:42:48 [13:40 n=60 mib=346 cached_mib=346]
+R 13:43:08 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=722 mib=4242 cached_mib=4242] [13:43 n=1161 mib=9288 cached_mib=9288]
+R 13:43:29 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=722 mib=4242 cached_mib=4242] [13:43 n=4100 mib=32800 cached_mib=32800]
+R 13:43:50 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=722 mib=4242 cached_mib=4242] [13:43 n=4744 mib=36745 cached_mib=36745]
+R 13:44:11 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=722 mib=4242 cached_mib=4242] [13:43 n=4744 mib=36745 cached_mib=36745]
+R 13:44:32 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=722 mib=4242 cached_mib=4242] [13:43 n=4744 mib=36745 cached_mib=36745]
+R 13:44:52 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=722 mib=4242 cached_mib=4242] [13:43 n=4744 mib=36745 cached_mib=36745]
+R 13:45:13 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=722 mib=4242 cached_mib=4242] [13:43 n=4744 mib=36745 cached_mib=36745]
+R 13:45:34 [13:40 n=60 mib=346 cached_mib=346] [13:42 n=572 mib=4230 cached_mib=4230] [13:43 n=4744 mib=36745 cached_mib=36745] [13:45 n=1439 mib=9978 cached_mib=9978]
+R 13:45:56 [13:40 n=60 mib=346 cached_mib=25] [13:42 n=572 mib=4230 cached_mib=2958] [13:43 n=4744 mib=36745 cached_mib=36745] [13:45 n=3859 mib=29338 cached_mib=29338]
+R 13:46:17 [13:40 n=60 mib=346 cached_mib=25] [13:42 n=572 mib=4230 cached_mib=0] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:46:39 [13:40 n=60 mib=346 cached_mib=30] [13:42 n=572 mib=4230 cached_mib=0] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:47:01 [13:40 n=60 mib=346 cached_mib=30] [13:42 n=572 mib=4230 cached_mib=0] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:47:23 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=0] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:47:44 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=0] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:48:06 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=0] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:48:28 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=754] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:48:49 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=3418] [13:43 n=4715 mib=36738 cached_mib=29067] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:49:11 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4226] [13:43 n=4715 mib=36738 cached_mib=31075] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:49:33 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4226] [13:43 n=4715 mib=36738 cached_mib=33852] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:49:55 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4226] [13:43 n=4715 mib=36738 cached_mib=36691] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:50:16 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4226] [13:43 n=4715 mib=36738 cached_mib=36739] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:50:38 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4227] [13:43 n=4715 mib=36738 cached_mib=36739] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:51:00 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4227] [13:43 n=4715 mib=36738 cached_mib=36739] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:51:22 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4227] [13:43 n=4715 mib=36738 cached_mib=36739] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
+R 13:51:42 [13:40 n=30 mib=200 cached_mib=24] [13:42 n=258 mib=1924 cached_mib=1922] [13:43 n=1996 mib=15880 cached_mib=15872] [13:45 n=2028 mib=15600 cached_mib=15600] [13:46 n=314 mib=2338 cached_mib=2338]
+```
+
+</details>
+
+<details>
+<summary>Raw output of the invocations with the full-check and Pss rows (commit 075b4730; its native column still printed a `source_pss_bytes` read after the checkpoint was released, removed in 498c1aa5) (click to expand)</summary>
+
+```text
+######## f0-64m
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 64MiB --runs 1 --json <out>/f0-64m.json`
+    Finished `release` profile [optimized] target(s) in 0.13s
+   Compiling rvisor-bench v0.1.0 (<checkout>/crates/rvisor-bench)
+    Finished `release` profile [optimized] target(s) in 8.38s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 64MiB --runs 1 --json <out>/f0-64m.json`
+gpu-parity [native 64MiB run=0]: live_interruption_ms=668.3
+gpu-parity [warden 64MiB run=0]: live_interruption_ms=1921.6 stop_to_durable_ms=1692.0 restore_to_ready_ms=3155.9 restore_to_verified_ms=3305.0
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 64 MiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 668.3 [668.3 .. 668.3] (n=1) | 1921.6 [1921.6 .. 1921.6] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 1692.0 [1692.0 .. 1692.0] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 3155.9 [3155.9 .. 3155.9] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 3305.0 [3305.0 .. 3305.0] (n=1) |
+| live_request_to_ack_ms | 676.8 [676.8 .. 676.8] (n=1) | 1963.8 [1963.8 .. 1963.8] (n=1) |
+| live_request_to_durable_ms |  | 3032.6 [3032.6 .. 3032.6] (n=1) |
+| live_ops_before_durable |  | 89 [89 .. 89] (n=1) |
+| stop_request_to_ack_ms |  | 1254.0 [1254.0 .. 1254.0] (n=1) |
+| restore_to_first_op_ms |  | 3160.4 [3160.4 .. 3160.4] (n=1) |
+| source_full_check_ms | 121.4 [121.4 .. 121.4] (n=1) | 155.1 [155.1 .. 155.1] (n=1) |
+| restore_full_check_ms |  | 144.5 [144.5 .. 144.5] (n=1) |
+| live_restore_to_ready_ms |  | 2916.5 [2916.5 .. 2916.5] (n=1) |
+| live_restore_to_verified_ms |  | 3068.9 [3068.9 .. 3068.9] (n=1) |
+| restore_message_to_ready_ms |  | 3133.7 [3133.7 .. 3133.7] (n=1) |
+| helper_resume_ms |  | 3072.0 [3072.0 .. 3072.0] (n=1) |
+| driver_lock_ms | 17.9 [17.9 .. 17.9] (n=1) |  |
+| driver_checkpoint_ms | 394.0 [394.0 .. 394.0] (n=1) |  |
+| driver_restore_ms | 246.7 [246.7 .. 246.7] (n=1) |  |
+| driver_unlock_ms | 18.2 [18.2 .. 18.2] (n=1) |  |
+| device_bytes | 64.0 MiB [64.0 MiB .. 64.0 MiB] (n=1) | 64.0 MiB [64.0 MiB .. 64.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_bytes |  | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_files |  | 292 [292 .. 292] (n=1) |
+| stop_durable_listing_ms |  | 3.6 [3.6 .. 3.6] (n=1) |
+| restore_disk_read_bytes |  | 79.2 MiB [79.2 MiB .. 79.2 MiB] (n=1) |
+| restore_read_calls |  | 806 [806 .. 806] (n=1) |
+| restore_read_call_bytes |  | 94.1 MiB [94.1 MiB .. 94.1 MiB] (n=1) |
+| backing_page_in_calls |  | 111412 [111412 .. 111412] (n=1) |
+| backing_pages_faulted |  | 18448 [18448 .. 18448] (n=1) |
+| backing_blob_reads |  | 373 [373 .. 373] (n=1) |
+| backing_read_bytes |  | 72.1 MiB [72.1 MiB .. 72.1 MiB] (n=1) |
+| cache_dropped_bytes |  | 165.0 MiB [165.0 MiB .. 165.0 MiB] (n=1) |
+| source_peak_rss_bytes | 707.9 MiB [707.9 MiB .. 707.9 MiB] (n=1) | 1017.3 MiB [1017.3 MiB .. 1017.3 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 782.4 MiB [782.4 MiB .. 782.4 MiB] (n=1) |
+| source_pss_bytes | 116.7 MiB [116.7 MiB .. 116.7 MiB] (n=1) | 256.1 MiB [256.1 MiB .. 256.1 MiB] (n=1) |
+| restore_pss_bytes |  | 203.8 MiB [203.8 MiB .. 203.8 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.0 [0.0 .. 0.0] (n=1) |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=1) | 2.3 [2.3 .. 2.3] (n=1) |
+exit=0
+
+######## f1-4g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 4GiB --runs 1 --keep-cache --json <out>/f1-4g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.07s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 4GiB --runs 1 --keep-cache --json <out>/f1-4g-warm.json`
+gpu-parity [native 4096MiB run=0]: live_interruption_ms=5165.4
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=11316.3 stop_to_durable_ms=13424.0 restore_to_ready_ms=8250.8 restore_to_verified_ms=13442.1
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 4 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 5165.4 [5165.4 .. 5165.4] (n=1) | 11316.3 [11316.3 .. 11316.3] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 13424.0 [13424.0 .. 13424.0] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 8250.8 [8250.8 .. 8250.8] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 13442.1 [13442.1 .. 13442.1] (n=1) |
+| live_request_to_ack_ms | 3280.5 [3280.5 .. 3280.5] (n=1) | 11340.6 [11340.6 .. 11340.6] (n=1) |
+| live_request_to_durable_ms |  | 16394.9 [16394.9 .. 16394.9] (n=1) |
+| live_ops_before_durable |  | 2 [2 .. 2] (n=1) |
+| stop_request_to_ack_ms |  | 9172.6 [9172.6 .. 9172.6] (n=1) |
+| restore_to_first_op_ms |  | 8248.2 [8248.2 .. 8248.2] (n=1) |
+| source_full_check_ms | 5138.1 [5138.1 .. 5138.1] (n=1) | 5189.0 [5189.0 .. 5189.0] (n=1) |
+| restore_full_check_ms |  | 5193.9 [5193.9 .. 5193.9] (n=1) |
+| live_restore_to_ready_ms |  | 7451.8 [7451.8 .. 7451.8] (n=1) |
+| live_restore_to_verified_ms |  | 12640.6 [12640.6 .. 12640.6] (n=1) |
+| restore_message_to_ready_ms |  | 8228.4 [8228.4 .. 8228.4] (n=1) |
+| helper_resume_ms |  | 8200.0 [8200.0 .. 8200.0] (n=1) |
+| driver_lock_ms | 26.0 [26.0 .. 26.0] (n=1) |  |
+| driver_checkpoint_ms | 2249.7 [2249.7 .. 2249.7] (n=1) |  |
+| driver_restore_ms | 987.6 [987.6 .. 987.6] (n=1) |  |
+| driver_unlock_ms | 17.1 [17.1 .. 17.1] (n=1) |  |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=1) | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_bytes |  | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_files |  | 794 [794 .. 794] (n=1) |
+| stop_durable_listing_ms |  | 10.8 [10.8 .. 10.8] (n=1) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| restore_read_calls |  | 16949 [16949 .. 16949] (n=1) |
+| restore_read_call_bytes |  | 4126.2 MiB [4126.2 MiB .. 4126.2 MiB] (n=1) |
+| backing_page_in_calls |  | 127540 [127540 .. 127540] (n=1) |
+| backing_pages_faulted |  | 1050819 [1050819 .. 1050819] (n=1) |
+| backing_blob_reads |  | 16501 [16501 .. 16501] (n=1) |
+| backing_read_bytes |  | 4104.8 MiB [4104.8 MiB .. 4104.8 MiB] (n=1) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 4740.0 MiB [4740.0 MiB .. 4740.0 MiB] (n=1) | 10107.9 MiB [10107.9 MiB .. 10107.9 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 8867.6 MiB [8867.6 MiB .. 8867.6 MiB] (n=1) |
+| source_pss_bytes | 116.7 MiB [116.7 MiB .. 116.7 MiB] (n=1) | 4785.5 MiB [4785.5 MiB .. 4785.5 MiB] (n=1) |
+| restore_pss_bytes |  | 4258.1 MiB [4258.1 MiB .. 4258.1 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.0 [0.0 .. 0.0] (n=1) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.7 [0.7 .. 0.7] (n=1) |
+exit=0
+
+######## f2-16g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/f2-16g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.07s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/f2-16g-warm.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20503.4
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=41050.6 stop_to_durable_ms=50406.1 restore_to_ready_ms=25515.3 restore_to_verified_ms=46005.0
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20503.4 [20503.4 .. 20503.4] (n=1) | 41050.6 [41050.6 .. 41050.6] (n=1) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 50406.1 [50406.1 .. 50406.1] (n=1) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 25515.3 [25515.3 .. 25515.3] (n=1) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 46005.0 [46005.0 .. 46005.0] (n=1) |
+| live_request_to_ack_ms | 11449.7 [11449.7 .. 11449.7] (n=1) | 41048.7 [41048.7 .. 41048.7] (n=1) |
+| live_request_to_durable_ms |  | 53076.7 [53076.7 .. 53076.7] (n=1) |
+| live_ops_before_durable |  | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms |  | 35027.1 [35027.1 .. 35027.1] (n=1) |
+| restore_to_first_op_ms |  | 25514.0 [25514.0 .. 25514.0] (n=1) |
+| source_full_check_ms | 20525.3 [20525.3 .. 20525.3] (n=1) | 20767.2 [20767.2 .. 20767.2] (n=1) |
+| restore_full_check_ms |  | 20491.1 [20491.1 .. 20491.1] (n=1) |
+| live_restore_to_ready_ms |  | 27053.9 [27053.9 .. 27053.9] (n=1) |
+| live_restore_to_verified_ms |  | 48441.9 [48441.9 .. 48441.9] (n=1) |
+| restore_message_to_ready_ms |  | 25493.4 [25493.4 .. 25493.4] (n=1) |
+| helper_resume_ms |  | 25466.0 [25466.0 .. 25466.0] (n=1) |
+| driver_lock_ms | 66.5 [66.5 .. 66.5] (n=1) |  |
+| driver_checkpoint_ms | 8046.0 [8046.0 .. 8046.0] (n=1) |  |
+| driver_restore_ms | 3319.6 [3319.6 .. 3319.6] (n=1) |  |
+| driver_unlock_ms | 17.5 [17.5 .. 17.5] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |
+| live_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_bytes |  | 16411.8 MiB [16411.8 MiB .. 16411.8 MiB] (n=1) |
+| stop_snapshot_files |  | 2344 [2344 .. 2344] (n=1) |
+| stop_durable_listing_ms |  | 39.1 [39.1 .. 39.1] (n=1) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| restore_read_calls |  | 66148 [66148 .. 66148] (n=1) |
+| restore_read_call_bytes |  | 16414.3 MiB [16414.3 MiB .. 16414.3 MiB] (n=1) |
+| backing_page_in_calls |  | 176690 [176690 .. 176690] (n=1) |
+| backing_pages_faulted |  | 4196483 [4196483 .. 4196483] (n=1) |
+| backing_blob_reads |  | 65652 [65652 .. 65652] (n=1) |
+| backing_read_bytes |  | 16392.5 MiB [16392.5 MiB .. 16392.5 MiB] (n=1) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 17027.9 MiB [17027.9 MiB .. 17027.9 MiB] (n=1) | 38100.5 MiB [38100.5 MiB .. 38100.5 MiB] (n=1) |
+| restore_peak_rss_bytes |  | 33455.7 MiB [33455.7 MiB .. 33455.7 MiB] (n=1) |
+| source_pss_bytes | 116.7 MiB [116.7 MiB .. 116.7 MiB] (n=1) | 18786.0 MiB [18786.0 MiB .. 18786.0 MiB] (n=1) |
+| restore_pss_bytes |  | 16557.1 MiB [16557.1 MiB .. 16557.1 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.0] (n=1) | 0.9 [0.9 .. 0.9] (n=1) |
+exit=0
+```
+
+</details>
+
+<details>
+<summary>Raw output of the last two 40 GiB invocations, Warden only, with the residency series of the kept one (commit c7a5646a, click to expand)</summary>
+
+```text
+######## g0-64m
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu-parity --columns warden --vram-sizes 64MiB --runs 1 --json <out>/g0-64m.json`
+   Compiling rvisor-warden v0.1.0 (<checkout>/crates/rvisor-warden)
+    Finished `release` profile [optimized] target(s) in 12.89s
+   Compiling rvisor-bench v0.1.0 (<checkout>/crates/rvisor-bench)
+    Finished `release` profile [optimized] target(s) in 7.61s
+     Running `target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 64MiB --runs 1 --json <out>/g0-64m.json`
+gpu-parity [warden 64MiB run=0]: live_interruption_ms=1919.4 stop_to_durable_ms=2445.5 restore_to_ready_ms=2885.2 restore_to_verified_ms=3046.1
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 64 MiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 1919.4 [1919.4 .. 1919.4] (n=1) |
+| **score** stop_to_durable_ms | 2445.5 [2445.5 .. 2445.5] (n=1) |
+| **score** restore_to_ready_ms | 2885.2 [2885.2 .. 2885.2] (n=1) |
+| **score** restore_to_verified_ms | 3046.1 [3046.1 .. 3046.1] (n=1) |
+| live_request_to_ack_ms | 1951.3 [1951.3 .. 1951.3] (n=1) |
+| live_request_to_durable_ms | 4887.4 [4887.4 .. 4887.4] (n=1) |
+| live_ops_before_durable | 268 [268 .. 268] (n=1) |
+| stop_request_to_ack_ms | 1335.2 [1335.2 .. 1335.2] (n=1) |
+| restore_to_first_op_ms | 2889.0 [2889.0 .. 2889.0] (n=1) |
+| source_full_check_ms | 139.2 [139.2 .. 139.2] (n=1) |
+| restore_full_check_ms | 157.2 [157.2 .. 157.2] (n=1) |
+| live_restore_to_ready_ms | 3117.2 [3117.2 .. 3117.2] (n=1) |
+| live_restore_to_verified_ms | 3267.9 [3267.9 .. 3267.9] (n=1) |
+| restore_message_to_ready_ms | 2855.6 [2855.6 .. 2855.6] (n=1) |
+| helper_resume_ms | 2786.0 [2786.0 .. 2786.0] (n=1) |
+| device_bytes | 64.0 MiB [64.0 MiB .. 64.0 MiB] (n=1) |
+| live_snapshot_bytes | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_bytes | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_files | 291 [291 .. 291] (n=1) |
+| stop_durable_listing_ms | 5.2 [5.2 .. 5.2] (n=1) |
+| restore_disk_read_bytes | 79.2 MiB [79.2 MiB .. 79.2 MiB] (n=1) |
+| restore_read_calls | 805 [805 .. 805] (n=1) |
+| restore_read_call_bytes | 94.1 MiB [94.1 MiB .. 94.1 MiB] (n=1) |
+| backing_page_in_calls | 111412 [111412 .. 111412] (n=1) |
+| backing_pages_faulted | 18452 [18452 .. 18452] (n=1) |
+| backing_blob_reads | 373 [373 .. 373] (n=1) |
+| backing_read_bytes | 72.1 MiB [72.1 MiB .. 72.1 MiB] (n=1) |
+| cache_dropped_bytes | 165.1 MiB [165.1 MiB .. 165.1 MiB] (n=1) |
+| source_peak_rss_bytes | 1015.1 MiB [1015.1 MiB .. 1015.1 MiB] (n=1) |
+| restore_peak_rss_bytes | 782.2 MiB [782.2 MiB .. 782.2 MiB] (n=1) |
+| source_pss_bytes | 252.9 MiB [252.9 MiB .. 252.9 MiB] (n=1) |
+| restore_pss_bytes | 203.9 MiB [203.9 MiB .. 203.9 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) |
+| clock_offset_max_ms | 4.5 [4.5 .. 4.5] (n=1) |
+exit=0
+
+######## g1-40g-cold
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask bench gpu-parity --columns warden --vram-sizes 40GiB --runs 1 --json <out>/g1-40g-cold.json`
+    Finished `release` profile [optimized] target(s) in 0.07s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 40GiB --runs 1 --json <out>/g1-40g-cold.json`
+gpu-parity [warden 40960MiB run=0]: live_interruption_ms=95057.2 stop_to_durable_ms=102643.6 ERROR: StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)) (stderr: rvisor-warden: GPU checkpoint resume failed after 180005 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=202318 pages_faulted=5903932 blob_reads=92303 bytes_read=24182505472 zero_faults=110014 warm_cache_hits=0 | rvisor-warden: start from manifest failed: GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)))
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 40 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | failed (see raw rows) |
+| **score** stop_to_durable_ms | failed (see raw rows) |
+| **score** restore_to_ready_ms | failed (see raw rows) |
+| **score** restore_to_verified_ms | failed (see raw rows) |
+
+failed repeats:
+- warden 40 GiB run 0: StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)) (stderr: rvisor-warden: GPU checkpoint resume failed after 180005 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=202318 pages_faulted=5903932 blob_reads=92303 bytes_read=24182505472 zero_faults=110014 warm_cache_hits=0 | rvisor-warden: start from manifest failed: GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)))
+xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
+exit=1
+
+######## g2-40g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/g2-40g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 40GiB --runs 1 --keep-cache --json <out>/g2-40g-warm.json`
+gpu-parity [warden 40960MiB run=0]: live_interruption_ms=95502.9 stop_to_durable_ms=99474.3 restore_to_ready_ms=58024.5 restore_to_verified_ms=109270.6
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 40 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 95502.9 [95502.9 .. 95502.9] (n=1) |
+| **score** stop_to_durable_ms | 99474.3 [99474.3 .. 99474.3] (n=1) |
+| **score** restore_to_ready_ms | 58024.5 [58024.5 .. 58024.5] (n=1) |
+| **score** restore_to_verified_ms | 109270.6 [109270.6 .. 109270.6] (n=1) |
+| live_request_to_ack_ms | 95503.5 [95503.5 .. 95503.5] (n=1) |
+| live_request_to_durable_ms | 103285.2 [103285.2 .. 103285.2] (n=1) |
+| live_ops_before_durable | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms | 79664.3 [79664.3 .. 79664.3] (n=1) |
+| restore_to_first_op_ms | 58022.9 [58022.9 .. 58022.9] (n=1) |
+| source_full_check_ms | 51282.0 [51282.0 .. 51282.0] (n=1) |
+| restore_full_check_ms | 51247.7 [51247.7 .. 51247.7] (n=1) |
+| live_restore_to_ready_ms | 53630.7 [53630.7 .. 53630.7] (n=1) |
+| live_restore_to_verified_ms | 104822.1 [104822.1 .. 104822.1] (n=1) |
+| restore_message_to_ready_ms | 58002.6 [58002.6 .. 58002.6] (n=1) |
+| helper_resume_ms | 57977.0 [57977.0 .. 57977.0] (n=1) |
+| device_bytes | 40960.0 MiB [40960.0 MiB .. 40960.0 MiB] (n=1) |
+| live_snapshot_bytes | 40988.0 MiB [40988.0 MiB .. 40988.0 MiB] (n=1) |
+| stop_snapshot_bytes | 40988.0 MiB [40988.0 MiB .. 40988.0 MiB] (n=1) |
+| stop_snapshot_files | 5466 [5466 .. 5466] (n=1) |
+| stop_durable_listing_ms | 80.7 [80.7 .. 80.7] (n=1) |
+| restore_disk_read_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| restore_read_calls | 164553 [164553 .. 164553] (n=1) |
+| restore_read_call_bytes | 40990.5 MiB [40990.5 MiB .. 40990.5 MiB] (n=1) |
+| backing_page_in_calls | 274996 [274996 .. 274996] (n=1) |
+| backing_pages_faulted | 10488003 [10488003 .. 10488003] (n=1) |
+| backing_blob_reads | 163957 [163957 .. 163957] (n=1) |
+| backing_read_bytes | 40968.8 MiB [40968.8 MiB .. 40968.8 MiB] (n=1) |
+| cache_dropped_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 92641.4 MiB [92641.4 MiB .. 92641.4 MiB] (n=1) |
+| restore_peak_rss_bytes | 82663.1 MiB [82663.1 MiB .. 82663.1 MiB] (n=1) |
+| source_pss_bytes | 46047.5 MiB [46047.5 MiB .. 46047.5 MiB] (n=1) |
+| restore_pss_bytes | 41183.4 MiB [41183.4 MiB .. 41183.4 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) |
+| clock_offset_max_ms | 0.8 [0.8 .. 0.8] (n=1) |
+exit=0
+
+######## g2 residency
+R 14:11:12 
+R 14:11:32 [14:11 n=60 mib=346 cached_mib=346]
+R 14:11:52 [14:11 n=60 mib=346 cached_mib=346]
+R 14:12:12 [14:11 n=60 mib=346 cached_mib=346]
+R 14:12:32 [14:11 n=60 mib=346 cached_mib=346]
+R 14:12:52 [14:11 n=60 mib=346 cached_mib=346]
+R 14:13:12 [14:11 n=60 mib=346 cached_mib=346]
+R 14:13:32 [14:11 n=60 mib=346 cached_mib=346]
+R 14:13:53 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=2992 mib=22402 cached_mib=22402]
+R 14:14:13 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3976 mib=30274 cached_mib=30274] [14:14 n=1490 mib=10713 cached_mib=10713]
+R 14:14:34 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3976 mib=30274 cached_mib=30274] [14:14 n=1490 mib=10713 cached_mib=10713]
+R 14:14:55 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3976 mib=30274 cached_mib=30274] [14:14 n=1490 mib=10713 cached_mib=10713]
+R 14:15:16 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3976 mib=30274 cached_mib=30274] [14:14 n=1490 mib=10713 cached_mib=10713]
+R 14:15:37 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3976 mib=30274 cached_mib=30274] [14:14 n=1490 mib=10713 cached_mib=10713]
+R 14:15:58 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3975 mib=30274 cached_mib=30274] [14:14 n=1490 mib=10713 cached_mib=10713]
+R 14:16:19 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1490 mib=10713 cached_mib=10713] [14:16 n=2783 mib=20786 cached_mib=20786]
+R 14:16:41 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:17:03 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:17:24 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:17:46 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:18:08 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:18:29 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:18:51 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:19:13 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:19:34 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:19:56 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:20:18 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+R 14:20:39 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
 ```
 
 </details>
