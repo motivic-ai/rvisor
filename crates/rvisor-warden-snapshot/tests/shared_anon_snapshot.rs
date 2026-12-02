@@ -2348,11 +2348,12 @@ fn restore_shared_anon_extent_blob_read_error_releases_allocated_extent() {
         &mut lineage,
     );
 
-    // 1. Short blob read inside `restore_shared_anon_extent` after `alloc_extent`.
-    {
+    let expect_failed_restore = |short_on: u64, fail_on: u64, what: &str| -> SnapshotError {
         counting.get_range_calls.store(0, Ordering::Relaxed);
-        counting.fail_get_range_on.store(0, Ordering::Relaxed);
-        counting.short_get_range_on.store(1, Ordering::Relaxed);
+        counting
+            .short_get_range_on
+            .store(short_on, Ordering::Relaxed);
+        counting.fail_get_range_on.store(fail_on, Ordering::Relaxed);
 
         let dst = TestSandbox::new();
         let dst_thread = dst.quiescence.register();
@@ -2377,62 +2378,35 @@ fn restore_shared_anon_extent_blob_read_error_releases_allocated_extent() {
             &mut r_in,
         )
         .err()
-        .expect("expected short blob read error");
-        assert!(
-            matches!(err, SnapshotError::InvalidExtentTree(_)),
-            "expected InvalidExtentTree on short read, got {err:?}"
+        .unwrap_or_else(|| panic!("expected restore error on {what}"));
+        assert_eq!(
+            counting.get_range_calls.load(Ordering::Relaxed),
+            1,
+            "expected exactly one get_range call on {what}"
         );
         assert_eq!(
             dst.pool.live_frames(),
             frames_before,
-            "allocated shared-anon extent must be released on short read"
+            "allocated shared-anon extent must be released on {what}"
         );
         drop(dst.mm);
         assert_eq!(dst.pool.live_frames(), 0);
-    }
+        err
+    };
+
+    // 1. Short blob read inside `restore_shared_anon_extent` after `alloc_extent`.
+    let err = expect_failed_restore(1, 0, "short read");
+    assert!(
+        matches!(err, SnapshotError::InvalidExtentTree(_)),
+        "expected InvalidExtentTree on short read, got {err:?}"
+    );
 
     // 2. Store error inside `restore_shared_anon_extent` after `alloc_extent`.
-    {
-        counting.get_range_calls.store(0, Ordering::Relaxed);
-        counting.short_get_range_on.store(0, Ordering::Relaxed);
-        counting.fail_get_range_on.store(1, Ordering::Relaxed);
-
-        let dst = TestSandbox::new();
-        let dst_thread = dst.quiescence.register();
-        let frames_before = dst.pool.live_frames();
-        let schema = SchemaRegistry::new();
-        let mut r_in = RestoreInput {
-            schema_registry: &schema,
-            clock_rebase: &dst.clocks,
-            tasks: Some(&dst.tasks),
-            mm: Some(&dst.mm),
-            thread: Some(&dst_thread),
-            deferred: None,
-            tables: &mut [],
-            resource_rebuilders: &[],
-            identity_hook: None,
-            clone_hooks: &[],
-        };
-        let err = SnapshotEngine::restore_snapshot(
-            &store,
-            &snap.manifest_id,
-            RestoreOptions::resume(1),
-            &mut r_in,
-        )
-        .err()
-        .expect("expected store error on blob read");
-        assert!(
-            matches!(err, SnapshotError::Blob(_)),
-            "expected Blob error on failed read, got {err:?}"
-        );
-        assert_eq!(
-            dst.pool.live_frames(),
-            frames_before,
-            "allocated shared-anon extent must be released on store error"
-        );
-        drop(dst.mm);
-        assert_eq!(dst.pool.live_frames(), 0);
-    }
+    let err = expect_failed_restore(0, 1, "store error");
+    assert!(
+        matches!(err, SnapshotError::Blob(_)),
+        "expected Blob error on failed read, got {err:?}"
+    );
 
     teardown_sandbox(src, &thread, &[as_b, as_a], &[]);
 }

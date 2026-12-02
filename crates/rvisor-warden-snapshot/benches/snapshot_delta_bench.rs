@@ -27,7 +27,11 @@
 //!    every gap). The `shared-anon (unforked)` sparse rows (`16 MiB`, `256 MiB`) build a
 //!    single-process mapping via `mmap_anonymous` + `copy_out` to 1 page in 100, producing
 //!    shared-anon objects only for resident fault-around ranges. Each size also reports an
-//!    `alloc+release (cal)` harness calibration row (`ExtentPool::alloc_extent` + release).
+//!    `alloc_extent (cal)` harness calibration row (`ExtentPool::alloc_extent` alone, timer
+//!    stopped before `release_range`): `BenchHost::alloc_region` allocates both `pages`
+//!    (`Vec<AtomicPage>`) and `baseline` (`vec![[0u8; PAGE_SIZE]; count]`) via `__rust_alloc`
+//!    (not `alloc_zeroed`, since `[u8; 4096]` does not specialize to `alloc_zeroed`) and
+//!    eagerly zeroes every 4 KiB page of both buffers (2x extent size).
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
@@ -1293,6 +1297,7 @@ fn populate_space_for_shared_anon_bench(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_full_pages(
     mm: &MmManager<BenchPlatform>,
     as_h: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
@@ -1300,6 +1305,7 @@ fn verify_full_pages(
     total_pages: usize,
     resident_pages: &[u64],
     sparse: bool,
+    kind: MappingKindBench,
     label: &str,
 ) {
     let mut expected = [0u8; PAGE_SIZE];
@@ -1326,7 +1332,126 @@ fn verify_full_pages(
                 }
             }
         }
+        if matches!(kind, MappingKindBench::SharedAnonUnforked) {
+            // `resident_pages` steps by 100 while `MmConfig::default()` faults aligned
+            // 16-page windows `[p & !15 .. (p & !15) + 16)`, so `p + 50` always lands in
+            // an unbacked demand-zero gap between windows (or in the trailing gap).
+            for &p in resident_pages {
+                let gap = p + 50;
+                if (gap as usize) < total_pages {
+                    mm.copy_in(as_h, va + gap * PAGE_SIZE_U64, &mut actual)
+                        .unwrap();
+                    if actual != zero {
+                        eprintln!("verify failed: non-zero unbacked gap page {gap} in {label}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_post_restore_delta(
+    store: &Arc<dyn BlobStore>,
+    counting: &CountingBlobStore<LocalDirStore>,
+    manifest_id: &BlobId,
+    va: u64,
+    rewritten_pages: &[u64],
+    rewrite_seed: Option<u64>,
+    rewrite_buf: &mut [u8; PAGE_SIZE],
+    label: &str,
+) -> (f64, f64, u64, u64) {
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let stw2 = StopTheWorldCoordinator::new();
+    let pool2 = Arc::new(ExtentPool::new());
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::clone(&pool2),
+        BenchPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk = ClockRebase::new();
+
+    let rest = {
+        let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+        let mut r_in = RestoreInput {
+            schema_registry: &sr,
+            clock_rebase: &clk,
+            tasks: None,
+            mm: Some(&mm2),
+            thread: Some(&reg2),
+            deferred: None,
+            tables: &mut empty_tables,
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        SnapshotEngine::restore_snapshot(store, manifest_id, RestoreOptions::resume(1), &mut r_in)
+            .unwrap()
+    };
+    let ras = rest.restored_spaces[0].1;
+    let mut lineage = rest.lineage;
+    let cap_in = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw2,
+        quiescence: &q2,
+        clock_rebase: None,
+        mm: Some(&mm2),
+        address_spaces: &[(1, ras)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+
+    let expected_mem_written = if let Some(seed) = rewrite_seed {
+        for &p in rewritten_pages {
+            fill_page(seed, p, rewrite_buf);
+            mm2.copy_out(ras, va + p * PAGE_SIZE_U64, rewrite_buf)
+                .unwrap();
+        }
+        (rewritten_pages.len() as u64) * PAGE_SIZE_U64
+    } else {
+        0
+    };
+
+    counting.reset();
+    let mut opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
+    opts.filter_false_dirty = true;
+    let delta =
+        SnapshotEngine::capture_snapshot(&cap_in, store, opts, &mut lineage, |_| {}).unwrap();
+    let (read_b, write_b) = counting.snapshot();
+    if delta.stats.memory_data_bytes_written != expected_mem_written {
+        let kind_label = if rewrite_seed.is_some() {
+            "1% delta"
+        } else {
+            "empty delta"
+        };
+        eprintln!(
+            "verify failed: {kind_label} wrote {} memory bytes, expected {expected_mem_written} in {label}",
+            delta.stats.memory_data_bytes_written
+        );
+        std::process::exit(1);
+    }
+
+    let stw_ms = (delta.stats.stw_pause_ns as f64) / 1_000_000.0;
+    let commit_ms = (delta.stats.background_commit_ns as f64) / 1_000_000.0;
+
+    for (_, as_h) in rest.restored_spaces {
+        mm2.destroy_address_space(&reg2, as_h).unwrap();
+    }
+    for fc in rest.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    drop(mm2);
+    assert_eq!(pool2.live_frames(), 0);
+
+    (stw_ms, commit_ms, read_b, write_b)
 }
 
 fn run_shared_anon_case(
@@ -1506,7 +1631,16 @@ fn run_shared_anon_case(
                 std::process::exit(1);
             }
             if trial == 0 {
-                verify_full_pages(&mm2, ras, va, total_pages, &resident_pages, sparse, &label);
+                verify_full_pages(
+                    &mm2,
+                    ras,
+                    va,
+                    total_pages,
+                    &resident_pages,
+                    sparse,
+                    kind,
+                    &label,
+                );
             }
 
             restore_ms_list.push(restore_ms);
@@ -1525,115 +1659,35 @@ fn run_shared_anon_case(
             assert_eq!(pool2.live_frames(), 0);
         }
 
-        {
-            let q2 = QuiescenceDomain::new();
-            let ts2 = TableSet::new(Arc::clone(&q2));
-            let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
-            let stw2 = StopTheWorldCoordinator::new();
-            let pool2 = Arc::new(ExtentPool::new());
-            let mm2 = MmManager::new(
-                &ts2,
-                Arc::clone(&pool2),
-                BenchPlatform::new(),
-                MmConfig::default(),
-            )
-            .unwrap();
-            let reg2 = q2.register();
-            let sr = SchemaRegistry::new();
-            let clk = ClockRebase::new();
+        let (d0_stw, d0_commit, d0_read_b, d0_write_b) = run_post_restore_delta(
+            &store,
+            &counting,
+            &manifest_id,
+            va,
+            &rewritten_pages,
+            None,
+            &mut rewrite_buf,
+            &label,
+        );
+        delta0_stw_list.push(d0_stw);
+        delta0_commit_list.push(d0_commit);
+        delta0_read_list.push(d0_read_b);
+        delta0_write_list.push(d0_write_b);
 
-            let rest = {
-                let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] =
-                    [];
-                let mut r_in = RestoreInput {
-                    schema_registry: &sr,
-                    clock_rebase: &clk,
-                    tasks: None,
-                    mm: Some(&mm2),
-                    thread: Some(&reg2),
-                    deferred: None,
-                    tables: &mut empty_tables,
-                    resource_rebuilders: &[],
-                    identity_hook: None,
-                    clone_hooks: &[],
-                };
-                SnapshotEngine::restore_snapshot(
-                    &store,
-                    &manifest_id,
-                    RestoreOptions::resume(1),
-                    &mut r_in,
-                )
-                .unwrap()
-            };
-            let ras = rest.restored_spaces[0].1;
-            let mut lineage = rest.lineage;
-            let cap_in = CaptureInput {
-                tasks: &tasks2,
-                stw: &stw2,
-                quiescence: &q2,
-                clock_rebase: None,
-                mm: Some(&mm2),
-                address_spaces: &[(1, ras)],
-                file_contents: &[],
-                tables: &[],
-                secrets_provider: None,
-            };
-
-            counting.reset();
-            let mut d0_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
-            d0_opts.filter_false_dirty = true;
-            let d0 =
-                SnapshotEngine::capture_snapshot(&cap_in, &store, d0_opts, &mut lineage, |_| {})
-                    .unwrap();
-            let (d0_read_b, d0_write_b) = counting.snapshot();
-            if d0.stats.memory_data_bytes_written != 0 {
-                eprintln!(
-                    "verify failed: empty delta wrote {} memory bytes in {label}",
-                    d0.stats.memory_data_bytes_written
-                );
-                std::process::exit(1);
-            }
-            delta0_stw_list.push((d0.stats.stw_pause_ns as f64) / 1_000_000.0);
-            delta0_commit_list.push((d0.stats.background_commit_ns as f64) / 1_000_000.0);
-            delta0_read_list.push(d0_read_b);
-            delta0_write_list.push(d0_write_b);
-
-            let rewrite_seed = 1000 + trial as u64;
-            for &p in &rewritten_pages {
-                fill_page(rewrite_seed, p, &mut rewrite_buf);
-                mm2.copy_out(ras, va + p * PAGE_SIZE_U64, &rewrite_buf)
-                    .unwrap();
-            }
-
-            counting.reset();
-            let mut d1_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
-            d1_opts.filter_false_dirty = true;
-            let d1 =
-                SnapshotEngine::capture_snapshot(&cap_in, &store, d1_opts, &mut lineage, |_| {})
-                    .unwrap();
-            let (d1_read_b, d1_write_b) = counting.snapshot();
-            let expected_mem_written = (rewritten_pages.len() as u64) * PAGE_SIZE_U64;
-            if d1.stats.memory_data_bytes_written != expected_mem_written {
-                eprintln!(
-                    "verify failed: 1% delta wrote {} memory bytes, expected {expected_mem_written} in {label}",
-                    d1.stats.memory_data_bytes_written
-                );
-                std::process::exit(1);
-            }
-            delta1_stw_list.push((d1.stats.stw_pause_ns as f64) / 1_000_000.0);
-            delta1_commit_list.push((d1.stats.background_commit_ns as f64) / 1_000_000.0);
-            delta1_read_list.push(d1_read_b);
-            delta1_write_list.push(d1_write_b);
-
-            for (_, as_h) in rest.restored_spaces {
-                mm2.destroy_address_space(&reg2, as_h).unwrap();
-            }
-            for fc in rest.lazy_backing_files {
-                mm2.destroy_file_content(&reg2, fc).unwrap();
-            }
-            drop(mm2);
-            assert_eq!(pool2.live_frames(), 0);
-        }
+        let (d1_stw, d1_commit, d1_read_b, d1_write_b) = run_post_restore_delta(
+            &store,
+            &counting,
+            &manifest_id,
+            va,
+            &rewritten_pages,
+            Some(1000 + trial as u64),
+            &mut rewrite_buf,
+            &label,
+        );
+        delta1_stw_list.push(d1_stw);
+        delta1_commit_list.push(d1_commit);
+        delta1_read_list.push(d1_read_b);
+        delta1_write_list.push(d1_write_b);
     }
 
     (
@@ -1667,14 +1721,15 @@ fn run_shared_anon_case(
 
 fn run_extent_alloc_calibration(size_mib: usize) -> RestoreBenchRow {
     let total_pages = ((size_mib * 1024 * 1024) / PAGE_SIZE) as u32;
-    let label = format!("{size_mib:>4} MiB alloc+release (cal)");
+    let label = format!("{size_mib:>4} MiB alloc_extent (cal)");
     let mut ms_list = Vec::with_capacity(SHARED_ANON_TRIALS);
     for _ in 0..SHARED_ANON_TRIALS {
         let pool = ExtentPool::new();
         let t0 = Instant::now();
         let slice = pool.alloc_extent(total_pages).unwrap();
+        let alloc_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         pool.release_range(slice).unwrap();
-        ms_list.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        ms_list.push(alloc_ms);
         assert_eq!(pool.live_frames(), 0);
     }
     RestoreBenchRow {
@@ -1701,58 +1756,57 @@ fn run_shared_anon_never_restored_delta(size_mib: usize, sparse: bool) -> DeltaB
     ));
     let store: Arc<dyn BlobStore> = counting.clone();
 
-    let q = QuiescenceDomain::new();
-    let ts = TableSet::new(Arc::clone(&q));
-    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
-    let stw = StopTheWorldCoordinator::new();
-    let pool = Arc::new(ExtentPool::new());
-    let mm = MmManager::new(
-        &ts,
-        Arc::clone(&pool),
-        BenchPlatform::new(),
-        MmConfig::default(),
-    )
-    .unwrap();
-    let reg = q.register();
-    let as_h = mm.create_address_space(&reg).unwrap();
-    populate_space_for_shared_anon_bench(
-        &mm,
-        &reg,
-        as_h,
-        va,
-        total_pages,
-        &resident_pages,
-        MappingKindBench::SharedAnon,
-    );
-
-    let input = CaptureInput {
-        tasks: &tasks,
-        stw: &stw,
-        quiescence: &q,
-        clock_rebase: None,
-        mm: Some(&mm),
-        address_spaces: &[(1, as_h)],
-        file_contents: &[],
-        tables: &[],
-        secrets_provider: None,
-    };
-    let mut base_lineage = SnapshotLineage::new();
-    let _full = SnapshotEngine::capture_snapshot(
-        &input,
-        &store,
-        CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
-        &mut base_lineage,
-        |_| {},
-    )
-    .unwrap();
-
     let mut stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
     let mut commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
     let mut read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
     let mut write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
 
     for _ in 0..SHARED_ANON_TRIALS {
-        let mut lineage = base_lineage.clone();
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+        let stw = StopTheWorldCoordinator::new();
+        let pool = Arc::new(ExtentPool::new());
+        let mm = MmManager::new(
+            &ts,
+            Arc::clone(&pool),
+            BenchPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap();
+        let reg = q.register();
+        let as_h = mm.create_address_space(&reg).unwrap();
+        populate_space_for_shared_anon_bench(
+            &mm,
+            &reg,
+            as_h,
+            va,
+            total_pages,
+            &resident_pages,
+            MappingKindBench::SharedAnon,
+        );
+
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: None,
+            mm: Some(&mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let mut lineage = SnapshotLineage::new();
+        let _full = SnapshotEngine::capture_snapshot(
+            &input,
+            &store,
+            CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+            &mut lineage,
+            |_| {},
+        )
+        .unwrap();
+
         counting.reset();
         let mut d_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
         d_opts.filter_false_dirty = true;
@@ -1770,11 +1824,11 @@ fn run_shared_anon_never_restored_delta(size_mib: usize, sparse: bool) -> DeltaB
         commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
         read_list.push(read_b);
         write_list.push(write_b);
-    }
 
-    mm.destroy_address_space(&reg, as_h).unwrap();
-    drop(mm);
-    assert_eq!(pool.live_frames(), 0);
+        mm.destroy_address_space(&reg, as_h).unwrap();
+        drop(mm);
+        assert_eq!(pool.live_frames(), 0);
+    }
 
     DeltaBenchRow {
         label,
@@ -1849,7 +1903,7 @@ fn run_shared_anon_section() {
         }
     }
     println!(
-        "Calibration note: `alloc+release (cal)` times ExtentPool::alloc_extent + release_range alone (BenchHost eagerly zeroes 2x host buffers; subtract from Restore to separate harness allocation from snapshot work)."
+        "Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers (`vec![[0u8; PAGE_SIZE]; count]` does not specialize to alloc_zeroed). This is a reference for harness allocation cost inside full-mapping `shared-anon` Restore at 256/1024 MiB (not an exact term to subtract, as page-fault cost can vary across cases); at 16 MiB glibc brk reuse across trials makes it a lower bound not comparable to Restore."
     );
     for m in &unforked_manifests {
         let vma_bytes = (m.size_mib as u64) * 1024 * 1024;
@@ -1870,6 +1924,12 @@ fn run_shared_anon_section() {
 
     println!(
         "\n--- Section 6b: Delta after restore (LocalDirStore, {SHARED_ANON_TRIALS} trials, filter_false_dirty=on) ---"
+    );
+    println!(
+        "Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping."
+    );
+    println!(
+        "Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits (and at 16 MiB, below glibc's 32 MiB M_MMAP_THRESHOLD_MAX, the prior full snapshot's freed 16 MiB CopiedBytes buffer also warms the brk heap for `(live)`)."
     );
     println!(
         "{:<38} | {:<15} | {:<29} | {:<29} | {:>11} | {:>11}",
