@@ -509,12 +509,14 @@ fn terminate_while_moved_exit_in_outbox_rewrites_to_killed_and_ignores_stale_ack
         }),
         30,
     );
-    match stop_resp {
+    let committed_manifest = match stop_resp {
         WorkerMessage::SnapshotResponse(r) => {
             assert_eq!(r.status, SnapshotStatus::Committed, "stop failed: {r:?}");
+            assert!(!r.manifest.is_zero());
+            r.manifest
         }
         other => panic!("expected SnapshotResponse, got {other:?}"),
-    }
+    };
 
     // 2. Receive the initial ExitReport(Moved) on the control plane, and intentionally
     //    withhold ExitAck so the entry remains unacknowledged in `exit_outbox`.
@@ -523,6 +525,10 @@ fn terminate_while_moved_exit_in_outbox_rewrites_to_killed_and_ignores_stale_ack
         WorkerMessage::ExitReport(rep) => {
             assert_eq!(rep.record.job_id, job_id);
             assert_eq!(rep.record.reason, ExitReason::Moved);
+            assert_eq!(
+                rep.result, committed_manifest,
+                "Moved ExitReport must carry the committed stop manifest"
+            );
             rep.record
         }
         other => panic!("expected ExitReport(Moved), got {other:?}"),
@@ -555,6 +561,11 @@ fn terminate_while_moved_exit_in_outbox_rewrites_to_killed_and_ignores_stale_ack
                     assert!(
                         hdr.correlation_id > moved_hdr.correlation_id,
                         "rewritten Killed ExitReport must have strictly newer correlation_id"
+                    );
+                    assert_eq!(
+                        rep.result,
+                        BlobId::ZERO,
+                        "rewritten Killed ExitReport must clear the stop manifest result"
                     );
                     break hdr;
                 }
@@ -648,5 +659,84 @@ fn terminate_while_moved_exit_in_outbox_rewrites_to_killed_and_ignores_stale_ack
             WorkerMessage::ExitReport(_) => continue,
             other => panic!("unexpected frame while awaiting final DrainResponse: {other:?}"),
         }
+    }
+}
+
+/// A stopped job's durable exit outbox entry must preserve the committed stop
+/// manifest in `ExitReport::result` across a worker process restart (journal
+/// replay) between snapshot commit and `ExitAck`.
+#[test]
+fn stopped_job_exit_outbox_carries_manifest_across_worker_restart() {
+    let tmp = TempDir::new("rvisor-stop-manifest-restart");
+    let launcher = write_fake_warden_launcher(&tmp.0, "immediate", None);
+
+    // 1. Start worker #1, spawn a sandbox, and run SnapshotMode::Stop.
+    let (mut child1, mut cp_stream1, listen_addr1, lease_term1) =
+        spawn_and_join_worker(&tmp, &launcher);
+    let job_id = JobId::new(1, 3);
+    spawn_job(&mut cp_stream1, lease_term1, job_id);
+
+    let stop_resp = send_inbound(
+        listen_addr1,
+        &WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: lease_term1,
+            job_id,
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        40,
+    );
+    let committed_manifest = match stop_resp {
+        WorkerMessage::SnapshotResponse(r) => {
+            assert_eq!(r.status, SnapshotStatus::Committed, "stop failed: {r:?}");
+            assert!(!r.manifest.is_zero());
+            r.manifest
+        }
+        other => panic!("expected SnapshotResponse, got {other:?}"),
+    };
+
+    // Receive the first ExitReport(Moved) carrying the stop manifest, then
+    // intentionally withhold ExitAck and crash worker #1.
+    let (_, first_exit) = read_worker_frame(&mut cp_stream1);
+    match first_exit {
+        WorkerMessage::ExitReport(rep) => {
+            assert_eq!(rep.record.job_id, job_id);
+            assert_eq!(rep.record.reason, ExitReason::Moved);
+            assert_eq!(rep.result, committed_manifest);
+        }
+        other => panic!("expected ExitReport(Moved) before restart, got {other:?}"),
+    }
+    child1.kill_and_reap();
+    drop(cp_stream1);
+
+    // 2. Restart worker #2 on the SAME journal-dir and blob-dir. It must replay
+    //    the unacknowledged exit outbox entry with the exact same stop manifest.
+    let (_child2, mut cp_stream2, _listen_addr2, _lease_term2) =
+        spawn_and_join_worker(&tmp, &launcher);
+
+    let (replayed_hdr, replayed_msg) = read_worker_frame(&mut cp_stream2);
+    match replayed_msg {
+        WorkerMessage::ExitReport(rep) => {
+            assert_eq!(rep.record.job_id, job_id);
+            assert_eq!(rep.record.attempt, Attempt(1));
+            assert_eq!(rep.record.epoch, PlacementEpoch(1));
+            assert_eq!(rep.record.reason, ExitReason::Moved);
+            assert_eq!(
+                rep.result, committed_manifest,
+                "replayed ExitReport after worker restart must carry the committed stop manifest"
+            );
+            write_worker_msg(
+                &mut cp_stream2,
+                &WorkerMessage::ExitAck {
+                    job_id: rep.record.job_id,
+                    attempt: rep.record.attempt,
+                    epoch: rep.record.epoch,
+                },
+                replayed_hdr.correlation_id,
+            );
+        }
+        other => panic!("expected replayed ExitReport(Moved) after restart, got {other:?}"),
     }
 }
