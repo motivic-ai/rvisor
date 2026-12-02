@@ -357,6 +357,27 @@ fn send_test_tunnel_datagram(dst: SocketAddr, region_id: u16, tunnel_key: [u8; 3
         .expect("send test tunnel datagram");
 }
 
+fn send_same_region_tunnel_datagram(dst: SocketAddr, region_id: u16, mac_key: Option<[u8; 32]>) {
+    let crypto = TunnelCrypto {
+        inter_region_key: [0; 32],
+        inter_region_key_id: 0,
+        intra_region_key: mac_key,
+    };
+    let hdr = TunnelHeader::unknown_sandbox(
+        JobId::new(9, 999),
+        42,
+        PlacementEpoch(1),
+        region_id,
+        region_id,
+    );
+    let datagram = encode_tunnel_datagram(hdr, &[], &crypto, &NonceGenerator::new())
+        .expect("encode same-region tunnel datagram");
+    UdpSocket::bind("127.0.0.1:0")
+        .expect("bind test tunnel sender")
+        .send_to(&datagram, dst)
+        .expect("send same-region tunnel datagram");
+}
+
 fn sample_envelope(worker_id: u64, job_a: JobId, job_b: JobId) -> HandoverEnvelope {
     HandoverEnvelope {
         worker_id,
@@ -537,6 +558,26 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
         new_net.switch().stats()
     );
     assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
+
+    // The standby switch carries the join key as its same-region MAC key.
+    send_same_region_tunnel_datagram(tunnel_addr, region_id, Some(tunnel_key));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            new_net.switch().stats().tunnel_rx_datagrams == 3
+        }),
+        "new switch did not receive a signed same-region datagram: {:?}",
+        new_net.switch().stats()
+    );
+    assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
+    send_same_region_tunnel_datagram(tunnel_addr, region_id, None);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            new_net.switch().stats().crypto_auth_drops == 1
+        }),
+        "new switch did not drop an unsigned same-region datagram: {:?}",
+        new_net.switch().stats()
+    );
+    assert_eq!(new_net.switch().stats().tunnel_rx_datagrams, 3);
     assert_eq!(new_net.attached_sandbox_count(), 2);
     assert_eq!(new_net.switch().registered_sandbox_count(), 2);
     assert_eq!(
