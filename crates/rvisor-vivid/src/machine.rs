@@ -98,15 +98,18 @@ pub struct ExtraDevices {
     pub disks: Vec<Block<Box<dyn BlockBackend>>>,
     /// Memory the guest gets as persistent-memory disks (`/dev/pmem0`, `/dev/pmem1`, and so on),
     /// attached in this order after the disks. A filesystem on one, mounted with `dax`, maps its
-    /// pages into guest processes without a copy. What the guest writes stays in the machine.
-    /// Each length is a non-zero multiple of 2 MiB.
+    /// pages into guest processes without a copy. What the guest writes stays in the machine:
+    /// every page can be written and a written page is the machine's own, so a machine can come
+    /// to hold its RAM and the whole length of its mapped memory. Each length is a non-zero
+    /// multiple of 2 MiB.
     pub mapped: Vec<Mapped>,
 }
 
 /// The memory of one persistent-memory disk.
 pub enum Mapped {
     /// The whole of a file, mapped privately: the guest's writes never reach it. The file must
-    /// not shrink while the machine has it.
+    /// not shrink while the machine has it: a guest's read of a range that is gone does not
+    /// complete, and the machine does not end with an error for it.
     File(File),
     /// Memory with nothing in it at start, supplied when the guest first touches it.
     Lazy(LazyMapped),
