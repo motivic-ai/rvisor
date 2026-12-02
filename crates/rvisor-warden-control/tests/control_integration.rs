@@ -1928,11 +1928,91 @@ fn guest_ready_reaches_a_client_only_after_its_first_frame() {
         (60, WardenControlMessage::Status(WardenStatus::Running))
     );
     assert_eq!(recv_msg(&mut idle), (0, WardenControlMessage::GuestReady));
-    write_frame(&mut idle, 61, &WardenControlMessage::QueryStatus).unwrap();
+    for corr in [61, 62] {
+        write_frame(&mut idle, corr, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut idle),
+            (corr, WardenControlMessage::Status(WardenStatus::Running))
+        );
+    }
+}
+
+/// Any first frame makes a client eligible, whatever the answer: a lease renewal and a refused
+/// start are in the broadcast when they came first, and get `GuestReady` once after their
+/// answer when the guest was ready first.
+#[test]
+fn guest_ready_follows_the_answer_to_any_first_frame() {
+    let tmp = TempDir::new("rvisor-wc-guest-ready-any-frame");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    let mut starter = connect_client(&sock_path);
+    write_frame(
+        &mut starter,
+        1,
+        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+
+    let renew = WardenControlMessage::RenewLease {
+        lease_deadline_ms: 30_000,
+    };
+    let second_start = WardenControlMessage::StartColdBoot(sample_start(30_000));
+    let first_frame = |sock: &mut UnixStream, corr: u64, msg: &WardenControlMessage| {
+        write_frame(sock, corr, msg).unwrap();
+        match recv_msg(sock) {
+            (c, WardenControlMessage::RenewLeaseAck) => assert_eq!(c, corr),
+            (c, WardenControlMessage::Error { code, .. }) => {
+                assert_eq!((c, code), (corr, error_codes::INVALID_STATE));
+            }
+            other => panic!("first frame {corr}: {other:?}"),
+        }
+    };
+
+    let mut early_renew = connect_client(&sock_path);
+    first_frame(&mut early_renew, 40, &renew);
+    let mut early_refused = connect_client(&sock_path);
+    first_frame(&mut early_refused, 41, &second_start);
+
+    server.notify_guest_ready().unwrap();
+    for sock in [&mut starter, &mut early_renew, &mut early_refused] {
+        assert_eq!(recv_msg(sock), (0, WardenControlMessage::GuestReady));
+    }
+
+    let mut late_renew = connect_client(&sock_path);
+    first_frame(&mut late_renew, 50, &renew);
     assert_eq!(
-        recv_msg(&mut idle),
-        (61, WardenControlMessage::Status(WardenStatus::Running))
+        recv_msg(&mut late_renew),
+        (0, WardenControlMessage::GuestReady)
     );
+    let mut late_refused = connect_client(&sock_path);
+    first_frame(&mut late_refused, 51, &second_start);
+    assert_eq!(
+        recv_msg(&mut late_refused),
+        (0, WardenControlMessage::GuestReady)
+    );
+
+    for sock in [
+        &mut starter,
+        &mut early_renew,
+        &mut early_refused,
+        &mut late_renew,
+        &mut late_refused,
+    ] {
+        for corr in [70, 71] {
+            write_frame(sock, corr, &WardenControlMessage::QueryStatus).unwrap();
+            assert_eq!(
+                recv_msg(sock),
+                (corr, WardenControlMessage::Status(WardenStatus::Running))
+            );
+        }
+    }
 }
 
 #[test]

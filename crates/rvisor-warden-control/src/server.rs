@@ -188,7 +188,8 @@ impl ControlHandle {
 
     /// Record that the guest declared application readiness via `/run/rvisor/ready` and
     /// broadcast [`WardenControlMessage::GuestReady`] (correlation id `0`) to every
-    /// connected client that has not received it yet.
+    /// connected client that has sent a frame and has not received it yet. A client
+    /// that sends its first frame later gets it once, after the answer to that frame.
     ///
     /// Returns [`ControlError::InvalidState`] if called before [`Self::notify_ready`].
     /// Idempotent while running and a no-op once [`Self::notify_exited`] has run.
@@ -217,7 +218,7 @@ impl ControlHandle {
 
             let mut targets = Vec::with_capacity(state.clients.len());
             for entry in state.clients.values_mut() {
-                if !entry.guest_ready_sent && entry.negotiated_version.is_some() {
+                if !entry.guest_ready_sent && entry.spoke {
                     entry.guest_ready_sent = true;
                     targets.push(Arc::clone(&entry.conn));
                 }
@@ -665,7 +666,7 @@ struct ClientEntry {
     conn: Arc<ClientConn>,
     exited_sent: bool,
     guest_ready_sent: bool,
-    negotiated_version: Option<u16>,
+    spoke: bool,
 }
 
 #[derive(Default)]
@@ -721,21 +722,6 @@ impl ClientConn {
             return Ok(());
         }
         self.write_locked(&mut guard, frame)
-    }
-
-    fn send_frame_then_guest_ready(
-        &self,
-        primary: &[u8],
-        guest_ready: Option<&[u8]>,
-    ) -> io::Result<()> {
-        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.write_locked(&mut guard, primary)?;
-        if let Some(gr) = guest_ready
-            && !guard.exited_written
-        {
-            self.write_locked(&mut guard, gr)?;
-        }
-        Ok(())
     }
 
     fn send_frame_then_exited(&self, primary: &[u8], exited: Option<&[u8]>) -> io::Result<()> {
@@ -913,7 +899,7 @@ fn handle_accepted_stream(stream: UnixStream, shared: &Arc<Shared>) {
                 conn: Arc::clone(&conn),
                 exited_sent: false,
                 guest_ready_sent: false,
-                negotiated_version: None,
+                spoke: false,
             },
         );
         (client_id, conn)
@@ -956,7 +942,9 @@ fn connection_loop(
         ) {
             Ok(None) => break,
             Ok(Some((header, msg))) => {
-                if !handle_client_message(client_id, header, msg, &conn, &shared) {
+                if !handle_client_message(client_id, header, msg, &conn, &shared)
+                    || !mark_spoke(client_id, &conn, &shared)
+                {
                     break;
                 }
             }
@@ -973,6 +961,25 @@ fn connection_loop(
     }
 }
 
+/// Make a client whose frame was just handled eligible for `GuestReady`, and send it the one
+/// it missed if the guest was ready first. Runs after the reply so the reply comes first.
+fn mark_spoke(client_id: u64, conn: &ClientConn, shared: &Shared) -> bool {
+    let frame = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = matches!(state.lifecycle, LifecycleState::Running) && state.guest_ready;
+        let Some(entry) = state.clients.get_mut(&client_id) else {
+            return true;
+        };
+        entry.spoke = true;
+        if !ready || entry.guest_ready_sent {
+            return true;
+        }
+        entry.guest_ready_sent = true;
+        WardenControlMessage::GuestReady.encode_frame(0)
+    };
+    frame.is_ok_and(|frame| conn.send_guest_ready_frame(&frame).is_ok())
+}
+
 /// Handle one decoded client message. Returns `true` to keep the connection open,
 /// or `false` if writing a reply failed and the connection should close.
 fn handle_client_message(
@@ -985,7 +992,7 @@ fn handle_client_message(
     let corr_id = header.correlation_id;
     match msg {
         WardenControlMessage::QueryStatus => {
-            let (status_frame, exited_frame, guest_ready_frame) = {
+            let (status_frame, exited_frame) = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let status = state.lifecycle.status();
                 let Ok(status_frame) = WardenControlMessage::Status(status).encode_frame(corr_id)
@@ -1007,36 +1014,14 @@ fn handle_client_message(
                     None
                 };
 
-                // If the guest already declared readiness and this client has not had it yet
-                // (e.g. a reconnecting worker that did not send Hello first), replay once.
-                let can_replay =
-                    matches!(state.lifecycle, LifecycleState::Running) && state.guest_ready;
-                let guest_ready_frame = if let Some(entry) = state.clients.get_mut(&client_id) {
-                    entry.negotiated_version.get_or_insert(header.version);
-                    if can_replay && !entry.guest_ready_sent {
-                        entry.guest_ready_sent = true;
-                        WardenControlMessage::GuestReady.encode_frame(0).ok()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                (status_frame, exited_frame, guest_ready_frame)
+                (status_frame, exited_frame)
             };
 
-            if exited_frame.is_some() {
-                conn.send_frame_then_exited(&status_frame, exited_frame.as_deref())
-                    .is_ok()
-            } else {
-                conn.send_frame_then_guest_ready(&status_frame, guest_ready_frame.as_deref())
-                    .is_ok()
-            }
+            conn.send_frame_then_exited(&status_frame, exited_frame.as_deref())
+                .is_ok()
         }
         WardenControlMessage::StartColdBoot(start) => begin_start(
             client_id,
-            header.version,
             corr_id,
             start.lease_deadline_ms,
             ControlCommand::StartColdBoot(start),
@@ -1045,7 +1030,6 @@ fn handle_client_message(
         ),
         WardenControlMessage::StartFromManifest(start) => begin_start(
             client_id,
-            header.version,
             corr_id,
             start.lease_deadline_ms,
             ControlCommand::StartFromManifest(start),
@@ -1145,29 +1129,7 @@ fn handle_client_message(
                 else {
                     return false;
                 };
-                // Write HelloAck before advertising the negotiated version so a concurrent GuestReady cannot overtake it.
-                if conn.send_frame(&ack_frame).is_err() {
-                    return false;
-                }
-                let guest_ready_frame = {
-                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let can_replay =
-                        matches!(state.lifecycle, LifecycleState::Running) && state.guest_ready;
-                    if let Some(entry) = state.clients.get_mut(&client_id) {
-                        entry.negotiated_version = Some(negotiated_protocol_version);
-                        if can_replay && !entry.guest_ready_sent {
-                            entry.guest_ready_sent = true;
-                            WardenControlMessage::GuestReady.encode_frame(0).ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                guest_ready_frame
-                    .as_deref()
-                    .is_none_or(|gr| conn.send_guest_ready_frame(gr).is_ok())
+                conn.send_frame(&ack_frame).is_ok()
             }
             None => conn
                 .send_error(
@@ -1277,7 +1239,6 @@ fn verify_peer_uid(_stream: &UnixStream) -> bool {
 /// Move an `Idle` warden to `Starting` and hand `command` to the runtime.
 fn begin_start(
     client_id: u64,
-    version: u16,
     corr_id: u64,
     lease_deadline_ms: u64,
     command: ControlCommand,
@@ -1287,9 +1248,6 @@ fn begin_start(
     let err_msg: Option<&'static str> = {
         let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
-        if let Some(entry) = state.clients.get_mut(&client_id) {
-            entry.negotiated_version.get_or_insert(version);
-        }
         match state.lifecycle {
             LifecycleState::Idle => {
                 if let Some(tx) = state.cmd_tx.as_ref() {
