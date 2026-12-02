@@ -396,11 +396,26 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         ))
                     })?;
 
-                let live_tgids: Vec<u32> = task_tree
+                let mut tgid_space: HashMap<u32, Handle<AddressSpace>> = HashMap::new();
+                for t in &task_tree.tasks {
+                    if !tgid_space.contains_key(&t.tgid)
+                        && let Some(th) = self.tasks.find_task_by_tid(t.tid)
+                        && let Some(h) = self.tasks.task_handles(&thread, th)
+                        && h.address_space.is_valid()
+                    {
+                        tgid_space.insert(t.tgid, h.address_space);
+                    }
+                }
+                let live_tgids: Vec<(u32, Handle<AddressSpace>)> = task_tree
                     .thread_groups
                     .iter()
                     .filter(|tg| matches!(tg.lifecycle, ThreadGroupLifecycleSnapshot::Alive))
-                    .map(|tg| tg.tgid)
+                    .map(|tg| {
+                        (
+                            tg.tgid,
+                            tgid_space.get(&tg.tgid).copied().unwrap_or(Handle::INVALID),
+                        )
+                    })
                     .collect();
 
                 let fd_table_refs: Vec<(u32, &FdTable)> = fd_tables_owned
