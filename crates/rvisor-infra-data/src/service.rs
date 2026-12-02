@@ -1506,6 +1506,8 @@ pub struct DataService {
     /// Set once when the node is given grant keys; from then on a `worker` peer needs a grant.
     grant_check: OnceLock<GrantCheck>,
     remote_regions: RemoteRegionPool,
+    /// Unattached CREATEs on the current recovery base. None after serving starts or on Raft.
+    recovery_unattached: Mutex<Option<HashSet<u64>>>,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Arc<Mutex<u64>>,
     apply_queues: Arc<ApplyQueues>,
@@ -1552,6 +1554,7 @@ impl DataService {
         let svc = Self {
             cfg,
             durable_timing: DurableTimingCounters::default(),
+            recovery_unattached: Mutex::new((!log.is_replicated()).then(HashSet::new)),
             log,
             spiller,
             clock,
@@ -1595,12 +1598,7 @@ impl DataService {
             }
         }
 
-        let mut unattached = HashSet::new();
-        svc.sync_from_log_inner(true, (!svc.log.is_replicated()).then_some(&mut unattached))?;
-        for id in unattached {
-            let entry = svc.lookup_object_unchecked(id)?;
-            svc.delete_local_session_object(&entry)?;
-        }
+        svc.sync_from_log_inner(true)?;
         if linearized_term != 0 && svc.log.leader_term().0 == linearized_term && svc.log.is_leader()
         {
             svc.synced_leader_term
@@ -1608,6 +1606,23 @@ impl DataService {
         }
 
         Ok(svc)
+    }
+
+    /// Finish local recovery before accepting requests, after any snapshot restore and replay.
+    pub fn start_serving(&self) -> Result<(), DataError> {
+        let mut recovery = self
+            .recovery_unattached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(unattached) = recovery.as_ref() {
+            for &id in unattached {
+                if let Ok(entry) = self.lookup_object_unchecked(id) {
+                    self.delete_local_session_object(&entry)?;
+                }
+            }
+            *recovery = None;
+        }
+        Ok(())
     }
 
     /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
@@ -1662,7 +1677,7 @@ impl DataService {
 
     fn recover_leadership_locked(&self, term: u64) -> Result<u64, DataError> {
         let _barrier = self.log.linearize_barrier()?;
-        let applied = self.sync_from_log_inner(true, None)?;
+        let applied = self.sync_from_log_inner(true)?;
         if self.log.is_replicated() && (self.log.leader_term().0 != term || !self.log.is_leader()) {
             return Err(self.leadership_error("leadership changed during synchronization"));
         }
@@ -1678,7 +1693,7 @@ impl DataService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !self.log.is_replicated() {
-            return self.sync_from_log_inner(false, None);
+            return self.sync_from_log_inner(false);
         }
         if self.log.is_leader() {
             let term = self.log.leader_term().0;
@@ -1708,14 +1723,11 @@ impl DataService {
 
     fn sync_follower_locked(&self) -> Result<u64, DataError> {
         let prior = self.synced_leader_term.swap(0, Ordering::AcqRel);
-        self.sync_from_log_inner(
-            prior != 0 || self.force_sync_pending.load(Ordering::Acquire),
-            None,
-        )
-        .inspect_err(|_| {
-            // The next follower read must retry the replacement even at the same index.
-            self.synced_leader_term.store(prior, Ordering::Release);
-        })
+        self.sync_from_log_inner(prior != 0 || self.force_sync_pending.load(Ordering::Acquire))
+            .inspect_err(|_| {
+                // The next follower read must retry the replacement even at the same index.
+                self.synced_leader_term.store(prior, Ordering::Release);
+            })
     }
 
     fn settle_catalog(&self, replacing: bool) -> Result<(), DataError> {
@@ -1735,23 +1747,24 @@ impl DataService {
         Ok(())
     }
 
-    fn sync_from_log_inner(
-        &self,
-        force_snapshot_replace: bool,
-        mut unattached: Option<&mut HashSet<u64>>,
-    ) -> Result<u64, DataError> {
+    fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
         if force_snapshot_replace && self.log.is_replicated() {
             self.force_sync_pending.store(true, Ordering::Release);
             self.synced_leader_term.store(0, Ordering::Release);
             self.settle_catalog(true)?;
         }
+        let mut recovery = self
+            .recovery_unattached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_applied = *applied_guard;
 
         if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
             && (force_snapshot_replace || snap_idx > max_applied)
         {
-            let (restored_idx, _restored_term) = self.restore_snapshot_unlocked(&snap_bytes)?;
+            let (restored_idx, _restored_term) =
+                self.restore_snapshot_unlocked(&snap_bytes, recovery.as_mut())?;
             max_applied = restored_idx.max(snap_idx);
             *applied_guard = max_applied;
         }
@@ -1759,7 +1772,9 @@ impl DataService {
         let start_from = max_applied.saturating_add(1);
         let entries = self.log.replay_from(start_from)?;
         // A compacted prefix can contain the fenced OPEN that owns a CREATE in this tail.
-        unattached = unattached.filter(|_| entries.first().is_some_and(|entry| entry.index == 1));
+        let mut unattached = recovery
+            .as_mut()
+            .filter(|_| entries.first().is_some_and(|entry| entry.index == 1));
         for entry in entries {
             if entry.index <= max_applied {
                 continue;
@@ -8165,13 +8180,21 @@ impl DataService {
     /// request that holds an entry from before the restore writes into an object the catalog
     /// no longer has.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+        let mut recovery = self
+            .recovery_unattached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-        let (idx, term) = self.restore_snapshot_unlocked(bytes)?;
+        let (idx, term) = self.restore_snapshot_unlocked(bytes, recovery.as_mut())?;
         *applied_guard = idx;
         Ok((idx, term))
     }
 
-    fn restore_snapshot_unlocked(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+    fn restore_snapshot_unlocked(
+        &self,
+        bytes: &[u8],
+        unattached: Option<&mut HashSet<u64>>,
+    ) -> Result<(u64, LeaderTerm), DataError> {
         if bytes.len() < 40 {
             return Err(DataError::InvalidFrame(format!(
                 "data snapshot truncated: {} bytes < 40",
@@ -8373,6 +8396,9 @@ impl DataService {
             old.close_and_wake();
         }
 
+        if let Some(unattached) = unattached {
+            unattached.clear();
+        }
         Ok((last_applied_index, last_applied_term))
     }
 

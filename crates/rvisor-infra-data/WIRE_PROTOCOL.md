@@ -88,7 +88,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0003` `OpenSession`:
   - Req: `ttl_ms: u64, label: str`
   - Resp: `session_id: u64, expires_at_ms: u64`
-  - On a local log, an ordinary session ends at restart and a fenced session survives. Log order identifies the owner of a session-bound object. Recovery attaches it to the session open at its CREATE. If replay began at index 1 and no session with that number is open at CREATE, recovery logs a DELETE for the surviving object before serving requests. A later OPEN can reuse the number (#2276). The same recovery rule applies to WALs written before this change.
+  - On a local log, an ordinary session ends at restart and a fenced session survives. Log order identifies the owner of a session-bound object. Recovery attaches it to the session open at its CREATE. When a server takes the service after any snapshot restore and replay, it logs one DELETE for each surviving object that a replay from index 1 on the current base found without an open session of its number at CREATE. A later OPEN can reuse the number (#2276). The same recovery rule applies to WALs written before this change.
 - `0x0004` `HeartbeatSession`:
   - Req: `session_id: u64, ttl_ms: u64`
   - Resp: `expires_at_ms: u64`

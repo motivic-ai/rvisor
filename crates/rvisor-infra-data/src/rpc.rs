@@ -855,6 +855,7 @@ impl DataRpcServer {
         max_connections: usize,
     ) -> Result<Self, DataError> {
         let service = Arc::clone(&handler.service);
+        service.start_serving()?;
         let workers = Arc::clone(&handler.workers);
         let handler: Arc<dyn RpcHandler> = Arc::new(handler);
         let mut cfg = RvrpServerConfig {

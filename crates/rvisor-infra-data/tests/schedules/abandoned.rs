@@ -601,20 +601,18 @@ fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
     }
     drop((entry, service, log));
     if !fenced && fail_sync {
-        let log = Arc::new(
-            LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
-        );
+        let (log, service) = group_commit_service(&dir.0);
         log.fail_next_syncs(1);
-        let opening = DataService::open(
-            DataServiceConfig::default(),
-            log,
-            Arc::new(MemoryStore::new()),
-            Arc::new(crate::ManualClock::new(1000)),
-        );
+        let service = Arc::new(service);
+        let endpoint = || ListenEndpoint::Tcp("127.0.0.1:0".into());
+        let binding = DataServer::bind(endpoint(), service.clone());
         assert!(
-            matches!(opening, Err(DataError::Io(_))),
+            matches!(binding, Err(DataError::Io(_))),
             "served before the recovery DELETE synced"
         );
+        // This WAL refuses further appends until reopen. A second frontend must also fail.
+        let rpc = crate::DataRpcServer::start(endpoint(), crate::DataRpcHandler::new(service), 1);
+        assert!(matches!(rpc, Err(DataError::Io(_))));
     }
     for restart in 1..=2 {
         let (log, service) = group_commit_service(&dir.0);
@@ -678,6 +676,72 @@ pub(super) fn serve_without_reaper(
     (server, client)
 }
 
+fn installed_session_survives_restart(aligned: bool) {
+    let src = super::tests::fresh_dir("installed-source");
+    let dst = super::tests::fresh_dir("installed-destination");
+    let image = {
+        let (log, service) = group_commit_service(&src.0);
+        let (server, mut client) = serve_without_reaper(service);
+        let (sid, _) = client
+            .session_open_fenced(60_000, JobId::new(1, 1), 1)
+            .unwrap();
+        assert_eq!((sid, log.last_index()), (1, 1));
+        server
+            .service()
+            .encode_snapshot(log.last_index(), log.leader_term())
+            .unwrap()
+    };
+    let (checkpoint, id, tail) = {
+        let (log, service) = group_commit_service(&dst.0);
+        if aligned {
+            assert_eq!(ordinary_session(&service), 1);
+            assert_eq!(open_fenced_session(&service), 2);
+        }
+        assert_eq!(log.last_index(), u64::from(aligned));
+        assert_eq!(service.restore_snapshot(&image).unwrap().0, 1);
+        let (server, mut client) = serve_without_reaper(service);
+        let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "installed", 1);
+        req.durable_default = true;
+        let id = client.create_or_open(&req).unwrap().object_id;
+        assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
+        let tail = log.last_index();
+        assert_eq!(tail, 2 + u64::from(aligned));
+        (
+            server
+                .service()
+                .encode_snapshot(tail, log.leader_term())
+                .unwrap(),
+            id,
+            tail,
+        )
+    };
+
+    let (log, service) = group_commit_service(&dst.0);
+    let reopened = log.last_index();
+    assert_eq!(service.restore_snapshot(&checkpoint).unwrap().0, tail);
+    let replayed = service.sync_from_log().unwrap();
+    let (_server, mut client) = serve_without_reaper(service);
+    let serving = log.last_index();
+    let value = client
+        .counter_get(id, false)
+        .map_err(|err| err.status_code());
+    let removed = client.close_session(1).unwrap();
+    assert_eq!(
+        (reopened, replayed, serving, value, removed),
+        (tail, tail, tail, Ok(7), 1)
+    );
+}
+
+#[test]
+fn installed_session_on_a_fresh_wal_keeps_its_counter() {
+    installed_session_survives_restart(false);
+}
+
+#[test]
+fn installed_session_replacing_a_different_open_keeps_its_counter() {
+    installed_session_survives_restart(true);
+}
+
 #[test]
 fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
     let dir = super::tests::fresh_dir("compacted-open");
@@ -703,6 +767,13 @@ fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
         (image, id, log.last_index())
     };
 
+    {
+        // Without the compacted prefix, a server cannot establish orphan ownership.
+        let (log, service) = group_commit_service(&dir.0);
+        let (_server, mut client) = serve_without_reaper(service);
+        assert_eq!(client.counter_get(id, false).unwrap(), 7);
+        assert_eq!(log.last_index(), tail);
+    }
     let (log, service) = group_commit_service(&dir.0);
     let reopened = log.last_index();
     assert_eq!(service.restore_snapshot(&snapshot).unwrap().0, 1);
@@ -713,6 +784,60 @@ fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
         .map_err(|err| err.status_code());
     let removed = client.close_session(1).unwrap();
     assert_eq!((reopened, replayed, value, removed), (tail, tail, Ok(7), 1));
+}
+
+#[test]
+fn replay_without_serving_leaves_the_ordinary_orphan_in_the_wal() {
+    let dir = super::tests::fresh_dir("replay-only");
+    let id = {
+        let (_, service) = group_commit_service(&dir.0);
+        attached_counter(&service, ordinary_session(&service))
+    };
+    for _ in 0..2 {
+        let (log, service) = group_commit_service(&dir.0);
+        assert_eq!(service.sync_from_log().unwrap(), 1);
+        assert!(service.lookup_object_unchecked(id).is_ok());
+        assert_eq!((log.last_index(), delete_count(&log, id)), (1, 0));
+    }
+}
+
+#[test]
+fn replay_collects_only_until_the_first_server_takes_the_service() {
+    let dir = super::tests::fresh_dir("first-server");
+    let (log, service) = group_commit_service(&dir.0);
+    let empty = service.encode_snapshot(0, log.leader_term()).unwrap();
+    let sid = ordinary_session(&service);
+    let first = attached_counter(&service, sid);
+    let withdrawn = attached_counter(&service, sid);
+    service.restore_snapshot(&empty).unwrap();
+    assert_eq!(service.sync_from_log().unwrap(), 2);
+    // One candidate disappears between replay and bind.
+    let entry = service.lookup_object_unchecked(withdrawn).unwrap();
+    assert!(service.delete_local_session_object(&entry).unwrap());
+    let service = Arc::new(service);
+    let bind = || {
+        crate::DataServer::bind(
+            crate::ListenEndpoint::Tcp("127.0.0.1:0".into()),
+            service.clone(),
+        )
+        .unwrap()
+    };
+    let _first_server = bind();
+    assert_eq!(
+        (
+            log.last_index(),
+            delete_count(&log, first),
+            delete_count(&log, withdrawn)
+        ),
+        (4, 1, 1)
+    );
+
+    let second = attached_counter(&service, ordinary_session(&service));
+    service.restore_snapshot(&empty).unwrap();
+    assert_eq!(service.sync_from_log().unwrap(), 5);
+    let _second_server = bind();
+    assert!(service.lookup_object_unchecked(second).is_ok());
+    assert_eq!((log.last_index(), delete_count(&log, second)), (5, 0));
 }
 
 thread_local! {
@@ -928,6 +1053,9 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
     };
     let after_close = {
         let (log, service) = group_commit_service(&dir.0);
+        assert_eq!(log.last_index(), 3);
+        service.start_serving().unwrap();
+        assert_eq!(log.last_index(), 4);
         let sessions = service.sessions.lock().unwrap();
         let attachments = &sessions.get(sid).unwrap().ephemeral_objects;
         assert_eq!(attachments.iter().copied().collect::<Vec<_>>(), [owned]);
@@ -953,6 +1081,7 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
         log.last_index()
     };
     let (log, service) = group_commit_service(&dir.0);
+    service.start_serving().unwrap();
     assert!(!service.sessions.lock().unwrap().contains(sid));
     for id in [orphan, owned] {
         assert!(matches!(
@@ -981,6 +1110,9 @@ fn recovery_deletes_an_object_created_before_the_fenced_open() {
         assert_eq!(open_fenced_session(&service), 44);
     }
     let (log, service) = group_commit_service(&dir.0);
+    assert_eq!(log.last_index(), 2);
+    service.start_serving().unwrap();
+    assert_eq!(log.last_index(), 3);
     assert!(matches!(
         service.lookup_object_unchecked(77),
         Err(DataError::NotFound(_))
