@@ -2006,9 +2006,10 @@ impl<A: private::VividArch> Machine<A> {
     /// to missing-only mode and watches `missing` via `userfaultfd` before restoring ISA and
     /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
     /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
-    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
-    /// On x86-64 the machine view, the ISA state's structure and the TSC frequency are checked on
-    /// the fresh KVM machine, and the frequency set there, before `prepare` is called.
+    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before the remaining ISA and device
+    /// state is applied. On x86-64 the machine view, the ISA state's structure and the TSC
+    /// frequency are checked on the fresh KVM machine, and the frequency set there, before
+    /// `prepare` is called.
     ///
     /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
     /// or panics they are closed for good. Otherwise they are closed while the watches are set

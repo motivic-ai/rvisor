@@ -195,7 +195,8 @@ fn select_save_msrs(
 }
 
 /// Whether the vCPU keeps a value written to `msr`. A read alone also succeeds where KVM answers
-/// for registers it does not have (`ignore_msrs`), and such a write is dropped.
+/// for registers it does not have (`ignore_msrs`), and such a write is dropped. A register that
+/// answers the first read and not every call after it is an error: the vCPU may be left changed.
 fn vcpu_holds_msr(vcpu_fd: RawFd, msr: u32, bit: u64) -> Result<bool, PlatformError> {
     let get = || {
         let mut one = [1u64, u64::from(msr), 0];
@@ -206,24 +207,28 @@ fn vcpu_holds_msr(vcpu_fd: RawFd, msr: u32, bit: u64) -> Result<bool, PlatformEr
     let set = |value: u64| {
         let one = [1u64, u64::from(msr), value];
         kvm_ioctl(vcpu_fd, KVM_SET_MSRS, one.as_ptr() as c_long)
-            .map(drop)
+            .map(|count| count == 1)
             .map_err(errno_to_platform_error)
     };
     keeps_a_written_bit(get, set, bit)
 }
 
+/// `get` is `None` and `set` is `false` where KVM completed no entry.
 fn keeps_a_written_bit(
     get: impl Fn() -> Result<Option<u64>, PlatformError>,
-    set: impl Fn(u64) -> Result<(), PlatformError>,
+    set: impl Fn(u64) -> Result<bool, PlatformError>,
     bit: u64,
 ) -> Result<bool, PlatformError> {
     let Some(value) = get()? else {
         return Ok(false);
     };
-    set(value ^ bit)?;
-    let held = get()? == Some(value ^ bit);
-    set(value)?;
-    Ok(held)
+    let written = set(value ^ bit)?;
+    let read = get()?;
+    let put_back = set(value)?;
+    match read {
+        Some(read) if written && put_back => Ok(read == value ^ bit),
+        _ => Err(PlatformError::Backend(EIO)),
+    }
 }
 
 pub(super) fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
@@ -785,6 +790,9 @@ mod tests {
         assert_eq!(read(), before);
         // No register is defined at this index.
         assert_eq!(vcpu_holds_msr(fd, 0x9999_9999, 1), Ok(false));
+        // KVM reads IA32_EFER and completes no entry for a write with a reserved bit set.
+        let short = Err(PlatformError::Backend(EIO));
+        assert_eq!(vcpu_holds_msr(fd, 0xC000_0080, 2), short);
     }
 
     #[test]
@@ -794,16 +802,42 @@ mod tests {
         let read = || Ok(Some(kept.get()));
         let keep = |value| {
             kept.set(value);
-            Ok(())
+            Ok(true)
         };
         assert_eq!(keeps_a_written_bit(read, keep, 1), Ok(true));
         assert_eq!(kept.get(), 2);
-        assert_eq!(keeps_a_written_bit(read, |_| Ok(()), 1), Ok(false));
+        assert_eq!(keeps_a_written_bit(read, |_| Ok(true), 1), Ok(false));
         assert_eq!(keeps_a_written_bit(|| Ok(None), keep, 1), Ok(false));
         let oom = PlatformError::OutOfMemory;
         assert_eq!(keeps_a_written_bit(|| Err(oom), keep, 1), Err(oom));
         assert_eq!(keeps_a_written_bit(read, |_| Err(oom), 1), Err(oom));
         assert_eq!(kept.get(), 2);
+    }
+
+    #[test]
+    fn a_register_that_stops_answering_fails_discovery() {
+        use std::cell::Cell;
+        let short = Err(PlatformError::Backend(EIO));
+        for skipped in 1..=3 {
+            let kept = Cell::new(2u64);
+            let calls = Cell::new(0);
+            let answers = || calls.replace(calls.get() + 1) != skipped;
+            let read = || Ok(answers().then(|| kept.get()));
+            let keep = |value| {
+                let done = answers();
+                if done {
+                    kept.set(value);
+                }
+                Ok(done)
+            };
+            assert_eq!(keeps_a_written_bit(read, keep, 1), short, "call {skipped}");
+            assert_eq!(calls.get(), 4, "call {skipped}");
+            assert_eq!(
+                kept.get(),
+                if skipped == 3 { 3 } else { 2 },
+                "call {skipped}"
+            );
+        }
     }
 
     #[test]
