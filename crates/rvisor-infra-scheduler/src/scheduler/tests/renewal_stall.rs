@@ -407,6 +407,21 @@ fn session_backlog() {
 }
 
 #[test]
+fn backlog_waits_under_a_second_each_are_reported_once_they_add_up_to_one() {
+    let short = SLOW_RENEWAL_PATH * 6 / 10;
+    let mut sum = BacklogWait::default();
+    sum.add(short);
+    assert_eq!(sum.take(), None);
+    // The renewal above started the sum again.
+    sum.add(short);
+    assert_eq!(sum.take(), None);
+    sum.add(short);
+    sum.add(short);
+    assert_eq!(sum.take(), Some((2, short * 2)));
+    assert_eq!(sum.take(), None);
+}
+
+#[test]
 fn session_backlog_waits_add_up_ahead_of_a_renewal() {
     let (shared, lines, starts) = fixture(|_| {});
     with_worker(&shared, |peer, join| {
@@ -440,7 +455,7 @@ fn session_backlog_waits_add_up_ahead_of_a_renewal() {
             write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), corr).unwrap();
         }
         renew(peer, &join);
-        // Two waits, each under the threshold of the per-frame line, a second and more together.
+        // Two waits of the reader, a second and more together.
         for pin in pins {
             starts.recv_timeout(LIMIT).expect("reader blocked");
             thread::sleep(SLOW_RENEWAL_PATH * 6 / 10);
@@ -460,7 +475,7 @@ fn session_backlog_waits_add_up_ahead_of_a_renewal() {
         let (frames, rest) = line[prefix.len()..]
             .split_once(" frames ahead of it waited ")
             .unwrap();
-        assert!(frames.parse::<u32>().unwrap() >= 2, "{line}");
+        assert!(frames.parse::<u64>().unwrap() >= 2, "{line}");
         duration_field(
             rest.strip_suffix(" in all for room in its full session backlog of 4096 frames")
                 .unwrap(),
