@@ -34,8 +34,8 @@ use rvisor_infra_log::{
     MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
 use rvisor_protocol::{
-    CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId,
-    TenantId, WorkerId,
+    BlobId, CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId,
+    ShardId, TenantId, WorkerId,
 };
 
 use crate::backend::BackendError;
@@ -1095,16 +1095,19 @@ impl ShardHandle {
         }
     }
 
-    fn append_exit(
+    fn append_exit_with_result(
         &self,
         term: LeaderTerm,
         record: ExitRecord,
+        result: Option<BlobId>,
     ) -> Result<Result<ExitOutcome, String>, BackendError> {
         match &self.client {
-            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.append_exit(term, record)),
-            ShardClientKind::Embedded(s) => {
-                Ok(s.append_exit(term, record).map_err(|e| e.to_string()))
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.append_exit_with_result(term, record, result))
             }
+            ShardClientKind::Embedded(s) => Ok(s
+                .append_exit_with_result(term, record, result)
+                .map_err(|e| e.to_string())),
         }
     }
 
@@ -1373,11 +1376,21 @@ impl MultiShardBackend {
         term: LeaderTerm,
         record: ExitRecord,
     ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        self.append_exit_with_result(term, record, None)
+    }
+
+    /// Commit an exit together with an optional result blob on `record.job_id.shard` under `term`.
+    pub fn append_exit_with_result(
+        &self,
+        term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
         let handle = self
             .shards
             .get(&record.job_id.shard)
             .ok_or_else(|| BackendError::new(format!("unknown shard {}", record.job_id.shard)))?;
-        handle.append_exit(term, record)
+        handle.append_exit_with_result(term, record, result)
     }
 
     /// Record `manifest` as a snapshot of `job_id` on the job's shard.

@@ -2,6 +2,118 @@
 
 This document records reproducible optimised (`--release`) baseline measurements for the scoreboards in `crates/rvisor-bench/` (`create`, `runtime`, `workloads`, `join --live`, and `drain --sim`). Every command below runs from a clean checkout via `cargo xtask bench ...`, which builds `rvisor-bench` with `--release`.
 
+## Linux runtime workloads, 2026-12-01
+
+Five rotating trials compared identical optimized binaries on a 96-vCPU Intel Xeon 6975P-C KVM host with 480 MiB shared L3, 743.8 GiB RAM, Ubuntu 24.04.5 x86-64 and Linux 7.0.0-1017-aws. The Mac SDK client ran Python 3.14.8 on Apple M5 arm64. Each workload had one CPU and 2 GiB memory. Native and runsc used `systemd-run --scope` limits. The rvisor job's host cgroup reported `cpu.max=100000 100000` and `memory.max=2147483648`. The published columns are the native, runsc and rvisor samples from the same sequential run. Every non-capability workload completed and verified its output in all five trials.
+
+The guest suite used 7-Zip 23.01, STREAM 5.10 and fio 3.39, compiled on Ubuntu x86-64 with GCC 13.3.0 (7-Zip is the official statically linked binary). The release rvisor stack used Rust 1.100.0, integrated tree `8e7ccc37fbec044044d789300bb130bd1803e417`, and the systrap backend. `runsc version release-20261123.2` used `--platform=systrap --network=none --overlay2=none`. Native wrote to a fresh directory on XFS over a three-NVMe RAID0 array. `runsc` used a fresh XFS bind mount on the same array. The SDK used a fresh directory under `/root` in a private rvisor ExtentFs overlay on the prewarmed Python 3.12 image (`sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`).
+
+The [workload guide](runtime_workloads/README.md) gives the exact tool build, runtime options, integrity checks and environment setup. Measurement code was at `7485e7f8`. With the prepared Linux root, its identical tool archive and local SDK credentials, the public reproduction command is
+
+```sh
+python3 crates/rvisor-bench/runtime_workloads/bench.py --host "$WORKER_HOST" \
+  --host-root "$HOST_WORK" --bundle "$TOOL_BUNDLE" --platforms native runsc rvisor \
+  --rvisor-image ubuntu --memory 2048 --runs 5 --out score.jsonl
+python3 crates/rvisor-bench/runtime_workloads/report.py score.jsonl
+```
+
+The report prints the median and full trial range. Each STREAM result is the best timed full-array kernel iteration within that trial and passed upstream array validation. The three 256 MiB arrays together exceed this host's shared L3. Each individual array is smaller than that cache. A formal STREAM main-memory submission requires larger individual arrays on this host. Fio performs CRC32C-verified reads of the full file following writes. POSIX uses an independent byte comparison on both 64 MiB passes.
+
+| Guest workload | native | runsc | rvisor |
+|---|---:|---:|---:|
+| 7-Zip compress (MIPS) | 7753.000 [7649.000–7753.000] | 8192.000 [8100.000–8251.000] | 7235.000 [6941.000–7276.000] |
+| 7-Zip decompress (MIPS) | 7209.000 [7195.000–7214.000] | 6992.000 [6969.000–7007.000] | 7105.000 [7077.000–7116.000] |
+| STREAM Copy (MB/s) | 25444.100 [24195.200–26245.100] | 29366.200 [26783.200–29802.700] | 24285.000 [23648.600–24696.200] |
+| STREAM Scale (MB/s) | 18408.800 [18320.100–19022.400] | 20474.800 [19911.400–20730.200] | 16915.700 [16725.500–17025.700] |
+| STREAM Add (MB/s) | 19195.100 [18752.100–19899.400] | 19839.100 [19616.800–20623.000] | 18274.600 [17694.000–18608.700] |
+| STREAM Triad (MB/s) | 19148.100 [18779.200–19892.500] | 20202.800 [19751.500–20846.700] | 18063.000 [17588.200–18491.100] |
+| fio buffered sequential write (MiB/s) | 2909.091 [2782.609–2909.091] | 1254.902 [1230.769–1280.000] | 1254.902 [1163.636–1333.333] |
+| fio buffered verification read (MiB/s) | 4923.077 [4923.077–4923.077] | 1000.000 [941.176–1103.448] | 2666.667 [1207.547–3047.619] |
+| fio 4 KiB random write (IOPS) | 29897.810 [29049.645–30117.647] | 13255.663 [12154.303–13342.020] | 195047.619 [163840.000–195047.619] |
+| fio 4 KiB verification read (IOPS) | 682666.667 [682666.667–682666.667] | 25440.994 [24824.242–35310.345] | 315076.923 [256000.000–341333.333] |
+| fio direct-requested sequential write (MiB/s) | 1142.857 [1103.448–1163.636] | alignment unverified | alignment unverified |
+| fio direct-requested verification read (MiB/s) | 771.084 [719.101–820.513] | alignment unverified | alignment unverified |
+| POSIX buffered write (MiB/s) | 7438.450 [7318.310–7618.640] | 6270.650 [5585.630–6748.200] | 2074.930 [2012.740–2103.080] |
+| POSIX warm verified read (MiB/s) | 9028.640 [8787.490–9431.970] | 3587.570 [1278.900–4591.540] | 3459.890 [3322.810–3482.400] |
+| POSIX 64 MiB warm read + verify (ms) | 7.089 [6.785–7.283] | 17.839 [13.939–50.043] | 18.498 [18.378–19.261] |
+| POSIX 64 MiB read + verify after DONTNEED (ms) | 12.124 [11.879–12.423] | 12.393 [12.088–13.781] | 34.754 [18.112–56.689] |
+| POSIX fdatasync (ms) | 4.363 [3.661–4.787] | 4.108 [3.729–4.985] | 0.008 [0.007–0.008] |
+
+The score uses fio’s built-in `select` helper timer on all platforms. The default Linux timerfd variant 5 times aborted during guest initialization on rvisor. The original binary completed on native and runsc. An aligned 4 KiB direct-requested write succeeded everywhere. Only native rejected the offset-1 negative control with `EINVAL`, so the sandbox direct-requested speeds remain out of the table.
+
+The warm 64 MiB files contained 16,384 4 KiB pages. After `POSIX_FADV_DONTNEED`, the exposed `mincore` residency was native 0 pages, runsc 16,384 pages, rvisor 16,384 pages. Native and the rvisor root have different sync semantics. The rvisor VFS acknowledges `fdatasync` on built-in image files in memory, and `fadvise64` accepts hints without evicting stored data. The recorded sandbox file rates measure guest-visible I/O on those backings. Crash durability and attached-volume performance require separate tests.
+
+A second pass at `203d9c8a` compared the host block counters for the 64 MiB POSIX operation on the same server. It writes, calls `fdatasync`, verifies the entire file twice (once after the eviction hint), and unlinks it. For native and runsc, `IOAccounting=yes` systemd scopes include process startup. Each of three trials captured the same XFS RAID device (`md0`) at return and one second later. Values below are device MiB from the corresponding scope; component NVMe devices are counted separately by the kernel and excluded from these totals.
+
+```sh
+python3 crates/rvisor-bench/runtime_workloads/bench.py --host "$WORKER_HOST" \
+  --host-root "$HOST_WORK" --bundle "$TOOL_BUNDLE" --platforms native runsc rvisor \
+  --rvisor-image ubuntu --memory 2048 --only posix_seq --runs 3 \
+  --io-scopes "$JOB_SCOPE_GLOBS_JSON" --out block-io.jsonl
+```
+
+| Scope | Verified trials | Block read after 1 s (MiB) | Block written after 1 s (MiB) |
+|---|---:|---:|---:|
+| Native systemd scope, `md0` | 3/3 | 64.000 each | 64.031 each |
+| runsc systemd scope, `md0` | 3/3 | 0 each | 64.031 each |
+| rvisor worker's exact sandbox cgroup | 3/3 | controller unavailable | controller unavailable |
+
+The default rvisor worker delegation enabled CPU, memory and PIDs. Host `/proc/PID/io` deltas for the two stable PIDs directly in its sandbox cgroup were zero for storage reads and writes in all three passes. The broader user slice also contains unrelated work. The two observations have different scope from a per-job `io.stat` reading.
+
+Raw guest scores below list each trial in its original order.
+
+```text
+native 7zip        compress_mips     7753.000, 7753.000, 7649.000, 7688.000, 7753.000
+native 7zip        decompress_mips   7210.000, 7204.000, 7195.000, 7209.000, 7214.000
+native stream      triad_mb_s        18779.200, 19410.100, 19107.100, 19148.100, 19892.500
+native fio_seq     write_mib_s       2909.091, 2782.609, 2782.609, 2909.091, 2909.091
+native fio_seq     read_mib_s        4923.077, 4923.077, 4923.077, 4923.077, 4923.077
+native fio_random  write_iops        29049.645, 30117.647, 29897.810, 29049.645, 30117.647
+native posix_seq   fdatasync_ms      4.787, 3.960, 4.477, 3.661, 4.363
+runsc  7zip        compress_mips     8211.000, 8192.000, 8155.000, 8251.000, 8100.000
+runsc  7zip        decompress_mips   6999.000, 6992.000, 7007.000, 6969.000, 6990.000
+runsc  stream      triad_mb_s        19751.500, 20846.700, 20202.800, 20798.100, 20015.200
+runsc  fio_seq     write_mib_s       1254.902, 1230.769, 1254.902, 1280.000, 1254.902
+runsc  fio_seq     read_mib_s        955.224, 1000.000, 1103.448, 941.176, 1103.448
+runsc  fio_random  write_iops        13342.020, 13255.663, 12154.303, 13003.175, 13255.663
+runsc  posix_seq   fdatasync_ms      4.985, 4.279, 4.108, 4.011, 3.729
+rvisor 7zip        compress_mips     7273.000, 7276.000, 7234.000, 7235.000, 6941.000
+rvisor 7zip        decompress_mips   7105.000, 7097.000, 7116.000, 7115.000, 7077.000
+rvisor stream      triad_mb_s        17588.200, 18063.000, 18230.700, 18491.100, 18038.100
+rvisor fio_seq     write_mib_s       1163.636, 1333.333, 1254.902, 1185.185, 1280.000
+rvisor fio_seq     read_mib_s        1207.547, 2666.667, 3047.619, 1939.394, 3047.619
+rvisor fio_random  write_iops        163840.000, 195047.619, 186181.818, 195047.619, 195047.619
+rvisor posix_seq   fdatasync_ms      0.008, 0.008, 0.008, 0.007, 0.008
+```
+
+### Deployed warden repeat
+
+The updated warden combines snapshot streaming (`32a942a8`) and the KVM clock-frequency change (`0f34a5d4`) at `775bfc2af99380a842b43a3fb53466dbfd65477c`. Both live warden processes in the measured job had SHA-256 `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34`. The job kept one CPU and 2 GiB. The same Mac client drove the same Linux host, release profile, systrap backends, SDK image and five SHA-verified guest binaries as the baseline above. The command and workload options above apply to this repeat, with measurement code at `e323aafd`. Each row gives the median and full range from five new trials. [Per-trial metrics and capability results](runtime_workloads/deployed-x86_64.jsonl)
+
+| Guest workload | native | runsc | rvisor |
+|---|---:|---:|---:|
+| 7-Zip compress (MIPS) | 7727.000 [6377.000–7853.000] | 8216.000 [8155.000–8349.000] | 7259.000 [6851.000–7370.000] |
+| 7-Zip decompress (MIPS) | 7207.000 [7174.000–7212.000] | 6981.000 [6973.000–6987.000] | 7085.000 [7071.000–7091.000] |
+| STREAM Copy (MB/s) | 26670.300 [24493.400–27531.800] | 29552.000 [26885.200–29728.700] | 24387.500 [23455.500–24891.900] |
+| STREAM Scale (MB/s) | 19094.200 [18479.000–19485.800] | 20646.600 [20273.900–20753.300] | 16963.200 [16610.000–17235.500] |
+| STREAM Add (MB/s) | 20030.500 [19281.400–20455.400] | 20475.600 [20118.500–20652.700] | 18307.800 [17621.200–18640.400] |
+| STREAM Triad (MB/s) | 20082.500 [19220.200–20564.500] | 20846.700 [20153.300–20883.400] | 18058.700 [17469.800–18423.900] |
+| fio buffered sequential write (MiB/s) | 2909.091 [2782.609–2909.091] | 1280.000 [1254.902–1280.000] | 1280.000 [1230.769–1280.000] |
+| fio buffered verification read (MiB/s) | 4923.077 [4571.429–4923.077] | 955.224 [914.286–2285.714] | 3047.619 [1729.730–3047.619] |
+| fio 4 KiB random write (IOPS) | 28054.795 [27306.667–28444.444] | 13385.621 [12760.125–13698.997] | 186181.818 [186181.818–195047.619] |
+| fio 4 KiB verification read (IOPS) | 682666.667 [682666.667–682666.667] | 34133.333 [25440.994–39766.990] | 315076.923 [315076.923–315076.923] |
+| fio direct-requested sequential write (MiB/s) | 1185.185 [969.697–1185.185] | alignment unverified | alignment unverified |
+| fio direct-requested verification read (MiB/s) | 790.123 [727.273–831.169] | alignment unverified | alignment unverified |
+| POSIX buffered write (MiB/s) | 7420.580 [7251.310–7465.640] | 6351.830 [6013.430–6552.660] | 2043.040 [1980.940–2087.940] |
+| POSIX warm verified read (MiB/s) | 9178.790 [9140.960–9297.290] | 4172.810 [1130.470–4899.680] | 3750.820 [3295.820–3848.140] |
+| POSIX 64 MiB warm read + verify (ms) | 6.973 [6.884–7.001] | 15.337 [13.062–56.614] | 17.063 [16.631–19.419] |
+| POSIX 64 MiB read + verify after DONTNEED (ms) | 11.920 [11.731–12.130] | 12.908 [12.334–58.959] | 29.379 [17.118–56.507] |
+| POSIX fdatasync (ms) | 4.181 [3.521–4.599] | 4.010 [3.934–4.489] | 0.008 [0.008–0.013] |
+
+Every standard CPU, STREAM and verified file workload passed five times on each platform. Rvisor's five stock fio invocations again exited 134 during timer initialization. The scored fio binary used the upstream `select` helper. Only native Linux returned `EINVAL` for the misaligned direct write. After the 64 MiB file eviction hint, the observed resident page count was zero on native and 16,384 on both runsc and rvisor.
+
+Three further 64 MiB POSIX samples per platform used the same host accounting command and one-second settle interval as the baseline. In each trial the native `md0` scope charged 64.000 MiB read and 64.031 MiB written, and the runsc `md0` scope charged 0.000 MiB read and 64.031 MiB written. The rvisor job's cgroup lacked `io.stat`, and both stable warden PIDs had zero changes to their read, write and cancelled-write storage-byte counters in every trial. These guest-visible filesystem rates apply to the backings described above.
+
 ## Environment & Metadata
 
 - **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
@@ -3015,6 +3127,81 @@ Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
 ```
 
 </details>
+
+## Serial SDK sandbox creates and idle memory
+
+Three repetitions each retained eight fresh rvisor sandboxes on one worker. Each PID 1 wrote a unique marker and then slept. The driver proved that each sandbox could return the marker, empty stderr and exit status 7 through a fresh exec. It terminated and waited for every sandbox before the next trial.
+
+The worker and local client ran on an Intel Xeon 6975P-C with 96 online CPUs and 743.8 GiB of memory, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws. The remote client ran on an Apple M5, macOS 26.5.1 arm64, using an SSH tunnel to that worker. Both clients used CPython 3.14.8. The stack used rustc 1.100.0 `--release`. To reproduce the runtime, merge `16adff54`, `b12c8e57` and `730803d6` onto `70d1e597` (tree `8e7ccc37fbec044044d789300bb130bd1803e417`). Each sandbox requested 1 CPU and 512 MiB. Its locally seeded warm image was built from `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`.
+
+Run the [SDK create benchmark command](serial_create/README.md) at harness revision `f6df5b1e` on each client. For the Mac, supply `--ssh "$WORKER_SSH"` on invocations that specify a runtime cgroup. The raw report below includes only rvisor rows. Each rate is eight creates divided by the timed wall interval. Each duration is the median of the three per-trial median call times.
+
+```text
+client  loop        endpoint        runs  ops/s p50 [min..max]  create p50 ms  proof p50 ms  cgroup slope MiB/job  PSS slope MiB/job
+darwin  create      rvisor-handle    3   54.78 [50.20..57.61]         15.51         45.89                11.64               7.39
+darwin  create      rvisor-ready     3   16.43 [13.98..16.78]         57.39         30.17                11.49               7.40
+darwin  responsive  rvisor-ready     3    9.99 [9.92..10.67]         54.85         30.40
+linux   create      rvisor-handle    3  623.20 [580.00..657.40]          1.35         37.35                11.76               7.40
+linux   create      rvisor-ready     3   23.38 [22.87..24.45]         41.28         15.91                11.68               7.40
+linux   responsive  rvisor-ready     3   20.01 [18.07..20.03]         40.69         10.37
+```
+
+The create loop issued serial batches of 1, 1, 2 and 4 creates. It paused between batches for guest checks and memory observations. A handle-only SDK return allows sandbox startup to overlap the following create. The ready return waits for the warden. The responsive loop required a verified guest response before issuing each subsequent create.
+
+The memory samples cover the worker's delegated cgroup and all sandbox descendants. Each slope is a least-squares fit with a free intercept across 0, 1, 2, 4 and 8 idle sandboxes. Brackets give the full range across three trials.
+
+| Client | Return | Cgroup MiB/retained sandbox | PSS MiB/retained sandbox | 0→8 cgroup MiB | Cgroup after–before MiB |
+|---|---|---:|---:|---:|---:|
+| Mac, SSH tunnel | rvisor-handle | 11.64 [11.52–11.64] | 7.39 [7.39–7.42] | 93.70 [92.88–93.84] | 3.34 [2.15–4.40] |
+| Mac, SSH tunnel | rvisor-ready | 11.49 [11.28–11.58] | 7.40 [7.40–7.41] | 91.17 [91.08–93.18] | 3.25 [1.65–4.20] |
+| Linux, same server | rvisor-handle | 11.76 [11.67–12.15] | 7.40 [7.38–7.41] | 94.74 [94.39–97.77] | 3.70 [2.10–4.51] |
+| Linux, same server | rvisor-ready | 11.68 [11.41–11.72] | 7.40 [7.39–7.41] | 94.12 [92.02–94.31] | 2.75 [2.51–4.31] |
+
+The same-host client observed 23.38 ready returns/s and 20.01 fully verified create-plus-command operations/s in these short trials. The idle cgroup charge grew by a median 94.12 MiB across eight ready-created sandboxes. Userspace proportional resident memory grew by 7.40 MiB per sandbox. File cache and kernel charges contribute to cgroup memory. These cohorts measure single-client operations and low-occupancy idle footprint. They do not establish a concurrent or fleet capacity ceiling.
+
+### Uninterrupted 32-sandbox creates and the KVM clock
+
+The second machine used an Intel Xeon 6975P-C with 192 online CPUs and 371.7 GiB RAM under Ubuntu 24.04.5 LTS, Linux 7.0.0-1017-aws x86-64. The local CPython 3.12.3 client kept all 32 sandboxes alive during each trial. Each sandbox requested 1 CPU and 512 MiB. The first worker inventory reported all 192 CPU cores and 380,643 MiB of allocation capacity available. The same seeded image and release stack were used on this machine. The clock candidate added `0f34a5d4` to the warden, leaving the API, scheduler and worker on the baseline build. Warden SHA-256 was `2c33c81eca03911664739edf4d769898d8d0bcc85943f7ce595eb16e2a1ba5e6` for the baseline and `c96eb2dcc9d07af87bdf8a2296c100e11fee9f4aa4f96d09bf54d4e8f5fe7b43` for the candidate.
+
+Run the [uninterrupted create command](serial_create/README.md) at harness revision `a6328dd0` for each return mode and warden. All timing starts at the first create. The first eight and final eight return rates use their summed SDK call durations. The driver immediately probed the last-created sandbox after all 32 returns, then executed the command in the other 31 sandboxes serially. The post-return probe duration is measured within each trial. The table gives the median and full range across three trials per configuration, with warden order alternating between repetitions.
+
+| Warden | Return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 115.27 [114.15–119.03] | 119.66 [106.88–127.27] | 121.18 [115.95–122.32] | 277.60 [268.83–280.32] | 327.25 [322.99–334.83] | 54.50 [45.40–58.42] | 833.07 [803.71–838.20] |
+| baseline | rvisor-ready | 18.01 [17.71–18.85] | 17.98 [17.36–19.10] | 18.81 [17.78–19.84] | 1776.50 [1697.76–1806.82] | 1783.47 [1712.79–1817.67] | 10.85 [6.98–15.03] | 2247.85 [2170.61–2354.39] |
+| clock | rvisor-ready | 25.39 [24.79–26.04] | 25.01 [24.69–26.27] | 26.25 [25.15–26.65] | 1260.25 [1229.01–1290.91] | 1268.39 [1243.63–1304.67] | 13.76 [8.13–14.62] | 1746.04 [1731.94–1819.15] |
+
+Using the KVM clock increased the median ready-return rate from 18.01 to 25.39 per second in this loop. Its last-created sandbox returned a verified command 1.268 s after the first create. All 288 guest proofs and all terminations completed.
+
+### Uninterrupted creates on the 96-CPU worker
+
+The original 96-CPU worker ran the uninterrupted 32-sandbox control at harness revision `a6328dd0`. Three repetitions per mode used its baseline warden, followed by three repetitions per mode on the combined release warden. These runs used the same worker, scheduler and API, the same warm image and the same resource requests. The local Linux client reached the API over a local route. Before and after the run, the worker reported zero active jobs, all 96,000 CPU-milliseconds and all 761,667 MiB available. The benchmark retained 32 live sandboxes during each trial. On top of the baseline tree, the combined build applied `32a942a8` (streamed checkpoints), `0f34a5d4` (KVM clock) and `d247d540` (test harness). The resulting tree was `710b2c02da70f487cb70d2d987fbfdecddab8b3a`. The deployed release warden had SHA-256 `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34`.
+
+| Warden | SDK return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 1583.15 [1466.63–1821.26] | 1030.91 [830.98–1240.17] | 2295.26 [1680.65–2325.83] | 20.21 [17.57–21.82] | 104.45 [90.71–104.77] | 82.95 [73.14–84.24] | 572.97 [547.25–584.21] |
+| baseline | rvisor-ready | 22.82 [22.70–23.23] | 23.31 [21.42–23.48] | 23.94 [22.71–24.60] | 1401.98 [1377.47–1409.42] | 1412.82 [1390.50–1422.51] | 13.03 [10.84–13.08] | 1906.22 [1849.90–1924.44] |
+| combined | rvisor-handle | 1960.49 [1653.79–2011.43] | 1358.13 [1021.08–1391.85] | 2363.45 [1968.35–2391.01] | 16.32 [15.91–19.35] | 81.16 [55.09–83.00] | 65.25 [35.74–66.68] | 516.76 [516.27–585.06] |
+| combined | rvisor-ready | 77.42 [74.84–78.81] | 63.35 [57.32–63.39] | 85.29 [68.99–86.84] | 413.35 [406.03–427.56] | 423.94 [413.58–434.48] | 7.56 [6.92–10.59] | 865.39 [859.30–900.37] |
+
+The uninterrupted baseline ready loop returned 22.82 sandboxes/s, close to the 23.38/s seen in the smaller batches on this machine. Handle-only calls returned faster in the last quarter of the burst. Output from the last-created sandbox reached the client a median 82.95 ms after the final handle returned. Each all-verified duration includes 32 separately issued guest exec calls. Cross-machine variation was substantial for handle-only calls. The two worker configurations are reported separately.
+
+On the combined release, all 32 ready returns took a median 413.35 ms and sandbox 32 returned its proof by 423.94 ms. The ready-return rate rose from 22.82/s to 77.42/s with the same retained cohort size and resource requests. For handle-only calls, the baseline and combined trial ranges overlap. All 192 guest checks and terminations succeeded on the combined release.
+
+### Counterbalanced warden comparison on the 96-CPU worker
+
+The same server hosted a disposable local stack to check whether benchmark order explained the ready-return difference. Each pair used one API, scheduler, worker and seeded image. The [counterbalanced benchmark command](serial_create/README.md) issued 32 serial ready creates before probing the last-created guest and the remaining 31 guests. The measurement checked the worker inventory before and after each batch. All batches had zero active jobs and all 96 CPUs and 761,667 MiB available at their boundaries. The warden SHA-256 values were `b7eecb229aeb983ee3a5b3ef61591be8c752d5d7c7dcbf263cf3f30331db976d` (baseline) and `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34` (combined). The client verified the selected binary before each batch. The guest workload, harness revision, SDK and optimized warden sources were the same as in the 96-CPU test above.
+
+| Pair | Warden | Ready returns/s | 32 returns ms | Last-created verified ms | All 32 verified ms |
+|---:|---|---:|---:|---:|---:|
+| 1 | baseline | 23.41 | 1367.06 | 1375.62 | 1815.68 |
+| 1 | combined | 87.58 | 365.38 | 380.02 | 850.22 |
+| 2 | combined | 71.14 | 449.84 | 459.44 | 963.83 |
+| 2 | baseline | 23.64 | 1353.45 | 1365.14 | 1835.60 |
+| 3 | baseline | 22.29 | 1435.34 | 1446.60 | 1913.80 |
+| 3 | combined | 81.83 | 391.05 | 404.08 | 957.27 |
+
+The median rates were 23.41 baseline and 81.83 combined ready returns/s. The paired saving across 32 creates was 1001.68 ms (range 903.61–1044.29 ms), or 31.30 ms per create. All 192 guest proofs and terminations completed. The measured change covers the full warden release and create path on this machine.
 
 ## Idle footprint including a Firecracker guest kernel
 

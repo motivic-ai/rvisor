@@ -769,13 +769,50 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
         }]
     );
 
-    // 4. Snapshot -> resume -> second snapshot over TCP RPC: tag tracks incarnation across resume.
+    // 4. Owner record on already-exited job1 records ownership without setting last_snapshot.
+    let m_late = [0xC0; 32];
+    client.record_manifest_owner(job1, m_late).unwrap().unwrap();
+    assert!(client.manifest_owned(77, m_late).unwrap());
+    let q_late = client.query_job(job1).unwrap();
+    assert_eq!(q_late.last_snapshot, None);
+    assert_eq!(q_late.last_snapshot_incarnation, 0);
+
+    // 5. Snapshot -> stop -> resume -> second snapshot over TCP RPC: tag tracks incarnation across resume.
+    let req3 = make_create([0xF4; 16], [0x30; 32], [0x00; 32], 100_000);
+    let job3 = client
+        .append_create(None, req3, 2_600)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    client
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job3, 3, Attempt(1), PlacementEpoch(1), 1, 1),
+        )
+        .unwrap()
+        .unwrap();
     let m_inc1 = [0xCC; 32];
-    client.record_manifest_owner(job1, m_inc1).unwrap().unwrap();
-    let q_pre_resume = client.query_job(job1).unwrap();
+    client.record_manifest_owner(job3, m_inc1).unwrap().unwrap();
+    let q_pre_resume = client.query_job(job3).unwrap();
     assert_eq!(q_pre_resume.last_snapshot, Some(m_inc1));
     assert_eq!(q_pre_resume.last_snapshot_incarnation, 1);
     assert_eq!(q_pre_resume.incarnation, 1);
+    client
+        .append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job3,
+                worker_id: 3,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Moved,
+                exited_at_unix_ms: 2_800,
+            },
+        )
+        .unwrap()
+        .unwrap();
 
     let mut resume_req = make_create([0xF3; 16], m_inc1, [0x00; 32], 100_000);
     resume_req.flags = rvisor_protocol::CreateFlags::new(
@@ -784,19 +821,19 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
         rvisor_protocol::PreemptionOutcome::Move,
         false,
     );
-    resume_req.job_id = job1;
+    resume_req.job_id = job3;
     client
         .append_create(None, resume_req, 3_000)
         .unwrap()
         .unwrap();
-    let q_resumed = client.query_job(job1).unwrap();
+    let q_resumed = client.query_job(job3).unwrap();
     assert_eq!(q_resumed.last_snapshot, Some(m_inc1));
     assert_eq!(q_resumed.last_snapshot_incarnation, 1);
     assert_eq!(q_resumed.incarnation, 2);
 
     let m_inc2 = [0xDD; 32];
-    client.record_manifest_owner(job1, m_inc2).unwrap().unwrap();
-    let q_snap2 = client.query_job(job1).unwrap();
+    client.record_manifest_owner(job3, m_inc2).unwrap().unwrap();
+    let q_snap2 = client.query_job(job3).unwrap();
     assert_eq!(q_snap2.last_snapshot, Some(m_inc2));
     assert_eq!(q_snap2.last_snapshot_incarnation, 2);
     assert_eq!(q_snap2.incarnation, 2);
