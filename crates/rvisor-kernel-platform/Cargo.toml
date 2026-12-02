@@ -86,3 +86,7 @@ harness = false
 [[bench]]
 name = "vcpu_reuse"
 harness = false
+
+[[bench]]
+name = "ram_missing"
+harness = false

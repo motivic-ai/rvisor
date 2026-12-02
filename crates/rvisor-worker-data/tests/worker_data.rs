@@ -22,11 +22,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_protocol::JobId;
 use rvisor_ring::{PeerCred, RingConfig, RingError, RingPair};
 use rvisor_worker_data::{
-    LocalMultiReaderQueue, LocalRing, SeekTarget, UpstreamDataRelay, WorkerDataConfig,
-    WorkerDataDaemon, WorkerDataError, create_local_shm_queue, default_data_ring_pair_config,
-    default_shm_queue_ring_config, run_data_relay_main,
+    LocalMultiReaderQueue, LocalRing, SeekTarget, UpstreamDataRelay, WORKER_DATA_PROTO_VERSION,
+    WorkerDataConfig, WorkerDataDaemon, WorkerDataError, create_local_shm_queue,
+    default_data_ring_pair_config, default_shm_queue_ring_config, run_data_relay_main,
 };
 
 use warden_data::{
@@ -439,12 +440,12 @@ struct EchoUpstreamRelay;
 impl UpstreamDataRelay for EchoUpstreamRelay {
     fn forward(
         &self,
-        sandbox_id: u64,
+        job_id: JobId,
         object_id: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, WorkerDataError> {
-        let mut out = Vec::with_capacity(16 + payload.len());
-        out.extend_from_slice(&sandbox_id.to_le_bytes());
+        let mut out = Vec::with_capacity(JobId::WIRE_LEN + 8 + payload.len());
+        out.extend_from_slice(&job_id.to_le_bytes());
         out.extend_from_slice(&object_id.to_le_bytes());
         out.extend_from_slice(payload);
         Ok(out)
@@ -461,9 +462,9 @@ fn daemon_unix_socket_ring_queue_and_upstream_relay() {
         .with_upstream_relay(Arc::new(EchoUpstreamRelay));
     let handle = daemon.start_unix(&sock).unwrap();
 
-    let mut c1 = WardenDataClient::connect_unix(&sock, 1001).unwrap();
-    let mut c2 = WardenDataClient::connect_unix(&sock, 1002).unwrap();
-    assert_eq!(c1.negotiated_version(), 1);
+    let mut c1 = WardenDataClient::connect_unix(&sock, JobId::new(0, 1001)).unwrap();
+    let mut c2 = WardenDataClient::connect_unix(&sock, JobId::new(0, 1002)).unwrap();
+    assert_eq!(c1.negotiated_version(), WORKER_DATA_PROTO_VERSION);
     c1.ping().unwrap();
     c2.ping().unwrap();
 
@@ -558,8 +559,9 @@ fn daemon_unix_socket_ring_queue_and_upstream_relay() {
     let encoded = snap.encode().unwrap();
     let decoded = DataSessionSnapshot::decode(&encoded).unwrap();
     let clone_guardian = LeaseGuardian::new();
-    let restored = decoded.restore_clone(9999, &clone_guardian);
+    let restored = decoded.restore_clone(JobId::new(0, 9999), &clone_guardian);
     assert_eq!(restored.mode, RestoreMode::Clone);
+    assert_eq!(restored.job_id, JobId::new(0, 9999));
     assert_eq!(clone_guardian.active_lease_count(), 0);
     assert!(restored.in_flight_claims.is_empty());
 
@@ -578,11 +580,21 @@ fn daemon_unix_socket_ring_queue_and_upstream_relay() {
         2
     );
 
-    // Upstream relay hook forwards payload with sandbox_id + object_id.
+    // Upstream relay hook forwards payload with full JobId + object_id.
     let reply = c1.upstream_relay(555, b"hello-upstream").unwrap();
-    assert_eq!(u64::from_le_bytes(reply[0..8].try_into().unwrap()), 1001);
-    assert_eq!(u64::from_le_bytes(reply[8..16].try_into().unwrap()), 555);
-    assert_eq!(&reply[16..], b"hello-upstream");
+    assert_eq!(
+        JobId::from_le_bytes(reply[0..JobId::WIRE_LEN].try_into().unwrap()),
+        JobId::new(0, 1001)
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            reply[JobId::WIRE_LEN..JobId::WIRE_LEN + 8]
+                .try_into()
+                .unwrap()
+        ),
+        555
+    );
+    assert_eq!(&reply[JobId::WIRE_LEN + 8..], b"hello-upstream");
 
     // Clean shutdown even while clients remain open.
     let stats = handle.stats();
@@ -609,7 +621,7 @@ fn daemon_enforces_so_peercred_validator() {
     let _handle = daemon.start_unix(&sock).unwrap();
 
     // Connecting peer should fail during RingPair attach because daemon rejects SO_PEERCRED.
-    let err = WardenDataClient::connect_unix(&sock, 1).unwrap_err();
+    let err = WardenDataClient::connect_unix(&sock, JobId::new(0, 1)).unwrap_err();
     assert!(
         matches!(
             err,
@@ -626,7 +638,7 @@ fn daemon_in_process_ringpair_attach_and_drop() {
     let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(server_ep).unwrap();
 
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 42).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 42)).unwrap();
     client.ping().unwrap();
     let r = client.ring_create_or_open("inproc", 16).unwrap();
     client.ring_append(r.ring_id, b"hi").unwrap();
@@ -667,8 +679,8 @@ fn cross_process_worker_data_daemon_over_scm_rights_ringpair() {
     }
 
     // Two clients from the parent process talk through the separate child daemon process!
-    let mut producer_client = WardenDataClient::connect_unix(&sock, 501).unwrap();
-    let mut consumer_client = WardenDataClient::connect_unix(&sock, 502).unwrap();
+    let mut producer_client = WardenDataClient::connect_unix(&sock, JobId::new(0, 501)).unwrap();
+    let mut consumer_client = WardenDataClient::connect_unix(&sock, JobId::new(0, 502)).unwrap();
 
     let ring_p = producer_client
         .ring_create_or_open("xproc-ring", 256)
@@ -814,7 +826,7 @@ fn end_to_end_resume_and_clone_ring_cursor_restoration() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let _handle = daemon.start_unix(&sock).unwrap();
 
-    let mut parent = WardenDataClient::connect_unix(&sock, 10).unwrap();
+    let mut parent = WardenDataClient::connect_unix(&sock, JobId::new(0, 10)).unwrap();
     let ring = parent.ring_create_or_open("checkpoints", 128).unwrap();
     let msgs: Vec<Vec<u8>> = (0..10u32)
         .map(|i| format!("seq-{i}").into_bytes())
@@ -859,9 +871,9 @@ fn end_to_end_resume_and_clone_ring_cursor_restoration() {
     let decoded = DataSessionSnapshot::decode(&snap_bytes).unwrap();
 
     // Clone connects as a fresh sandbox: 0 leases, 0 queue claims, Ring cursor seeks to 4!
-    let mut clone_client = WardenDataClient::connect_unix(&sock, 20).unwrap();
+    let mut clone_client = WardenDataClient::connect_unix(&sock, JobId::new(0, 20)).unwrap();
     let clone_guardian = LeaseGuardian::new();
-    let restored = decoded.restore_clone(20, &clone_guardian);
+    let restored = decoded.restore_clone(JobId::new(0, 20), &clone_guardian);
     assert_eq!(clone_guardian.active_lease_count(), 0);
     assert!(restored.in_flight_claims.is_empty());
     restored.apply_to_client(&mut clone_client).unwrap();
@@ -906,7 +918,7 @@ fn b1_local_ring_lazy_allocation_and_daemon_resource_caps() {
     let handle = daemon.start_in_process();
     let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(server_ep).unwrap();
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 1).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 1)).unwrap();
 
     // Oversized ring / queue capacity rejected cleanly with InvalidRequest.
     assert!(matches!(
@@ -1033,7 +1045,7 @@ fn b2_multi_reader_queue_expiries_cleanup_visibility_cap_and_fifo_requeue() {
     let handle = daemon.start_in_process();
     let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(server_ep).unwrap();
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 1).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 1)).unwrap();
     assert!(matches!(
         client.queue_create_or_open(
             "bad-vis",
@@ -1205,7 +1217,7 @@ fn b5_ring_fetch_and_queue_get_capped_at_max_batch_items() {
     let handle = daemon.start_in_process();
     let (client_ep, server_ep) = RingPair::create(RingPairConfig::symmetric(ring_cfg)).unwrap();
     handle.attach_endpoint(server_ep).unwrap();
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 7).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 7)).unwrap();
 
     let total = MAX_BATCH_ITEMS + 64;
     let ring = client
@@ -1269,7 +1281,7 @@ fn b6_daemon_multi_queue_delivery_id_isolation() {
     let handle = daemon.start_in_process();
     let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(server_ep).unwrap();
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 11).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 11)).unwrap();
 
     let qa = client
         .queue_create_or_open("alpha", 16, Duration::from_secs(30))
@@ -1317,8 +1329,8 @@ fn m1_same_worker_clone_restore_does_not_clobber_parent_ring_cursor() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let _handle = daemon.start_unix(&sock).unwrap();
 
-    // Parent (sandbox 100) writes 10 items and reads 0..4 (cursor = 4).
-    let mut parent = WardenDataClient::connect_unix(&sock, 100).unwrap();
+    // Parent (job 0:100) writes 10 items and reads 0..4 (cursor = 4).
+    let mut parent = WardenDataClient::connect_unix(&sock, JobId::new(0, 100)).unwrap();
     let p_ring = parent.ring_create_or_open("shared-log", 128).unwrap();
     let msgs: Vec<Vec<u8>> = (0..10u32)
         .map(|i| format!("entry-{i}").into_bytes())
@@ -1337,13 +1349,13 @@ fn m1_same_worker_clone_restore_does_not_clobber_parent_ring_cursor() {
     let next3 = parent.ring_fetch(p_ring.ring_id, 1, 3, 0).unwrap();
     assert_eq!((next3.start_seq, next3.next_seq), (4, 7));
 
-    // Clone connects with a fresh sandbox_id = 200 and restores the snapshot cursor (4) for the
+    // Clone connects with a fresh job_id = 0:200 and restores the snapshot cursor (4) for the
     // SAME reader_id = 1!
-    let mut clone_client = WardenDataClient::connect_unix(&sock, 200).unwrap();
+    let mut clone_client = WardenDataClient::connect_unix(&sock, JobId::new(0, 200)).unwrap();
     let clone_guardian = LeaseGuardian::new();
     let restored = DataSessionSnapshot::decode(&snap_bytes)
         .unwrap()
-        .restore_clone(200, &clone_guardian);
+        .restore_clone(JobId::new(0, 200), &clone_guardian);
     restored.apply_to_client(&mut clone_client).unwrap();
 
     // Clone reads 4..10 independently.
@@ -1407,7 +1419,7 @@ fn m2_ring_fetch_small_max_bytes_returns_one_item_and_oversized_preserves_cursor
     let handle = daemon.start_in_process();
     let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(server_ep).unwrap();
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 5).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 5)).unwrap();
     let r = client.ring_create_or_open("small-max-bytes", 8).unwrap();
     client
         .ring_append_batch(r.ring_id, &[vec![0xAA; 128], vec![0xBB; 128]])
@@ -1502,7 +1514,7 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
 
     let (c1_ep, s1_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(s1_ep).unwrap();
-    let mut c1 = WardenDataClient::connect_endpoint(c1_ep, 1).unwrap();
+    let mut c1 = WardenDataClient::connect_endpoint(c1_ep, JobId::new(0, 1)).unwrap();
     c1.ping().unwrap();
 
     // 3rd session MUST be rejected while 2 are active.
@@ -1539,7 +1551,7 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
     // Now a new session attaches cleanly!
     let (c2_ep, s2_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(s2_ep).unwrap();
-    let mut c2 = WardenDataClient::connect_endpoint(c2_ep, 2).unwrap();
+    let mut c2 = WardenDataClient::connect_endpoint(c2_ep, JobId::new(0, 2)).unwrap();
     c2.ping().unwrap();
     c2.close();
     handle.shutdown();
@@ -1574,7 +1586,7 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
     let t_conn = Instant::now();
     let err = WardenDataClient::connect_unix_with_config(
         &stall_sock,
-        1,
+        JobId::new(0, 1),
         64,
         Some(Duration::from_millis(80)),
     )
@@ -1730,9 +1742,9 @@ fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
             OP_HELLO,
             1,
         );
-        f.extend_from_slice(&1u16.to_le_bytes());
-        f.extend_from_slice(&1u16.to_le_bytes());
-        f.extend_from_slice(&55u64.to_le_bytes());
+        f.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
+        f.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
+        f.extend_from_slice(&JobId::new(0, 55).to_le_bytes());
         finish_frame(&mut f).unwrap();
         f
     };
@@ -1740,15 +1752,27 @@ fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
     // 1) Bad magic.
     send_raw_expect_error(vec![b"NOPE0123456789abcdef".to_vec()], StatusCode::Protocol);
     // 2) Truncated header (< 20 bytes).
-    send_raw_expect_error(vec![b"RVDR\x01\x00".to_vec()], StatusCode::Protocol);
+    send_raw_expect_error(vec![b"RVDR\x02\x00".to_vec()], StatusCode::Protocol);
     // 3) Wrong msg_kind (response sent as request).
     let mut bad_kind = Vec::new();
-    begin_frame(&mut bad_kind, 1, MSG_KIND_RESPONSE, OP_HELLO, 1);
+    begin_frame(
+        &mut bad_kind,
+        WORKER_DATA_PROTO_VERSION,
+        MSG_KIND_RESPONSE,
+        OP_HELLO,
+        1,
+    );
     finish_frame(&mut bad_kind).unwrap();
     send_raw_expect_error(vec![bad_kind], StatusCode::Protocol);
     // 4) Non-Hello first request.
     let mut first_ping = Vec::new();
-    begin_frame(&mut first_ping, 1, MSG_KIND_REQUEST, OP_PING, 1);
+    begin_frame(
+        &mut first_ping,
+        WORKER_DATA_PROTO_VERSION,
+        MSG_KIND_REQUEST,
+        OP_PING,
+        1,
+    );
     finish_frame(&mut first_ping).unwrap();
     send_raw_expect_error(vec![first_ping], StatusCode::Protocol);
     // 5) Unsupported Hello version range.
@@ -1756,7 +1780,7 @@ fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
     begin_frame(&mut bad_hello_ver, 99, MSG_KIND_REQUEST, OP_HELLO, 1);
     bad_hello_ver.extend_from_slice(&99u16.to_le_bytes());
     bad_hello_ver.extend_from_slice(&100u16.to_le_bytes());
-    bad_hello_ver.extend_from_slice(&1u64.to_le_bytes());
+    bad_hello_ver.extend_from_slice(&JobId::new(0, 1).to_le_bytes());
     finish_frame(&mut bad_hello_ver).unwrap();
     send_raw_expect_error(vec![bad_hello_ver], StatusCode::UnsupportedVersion);
     // 6) Duplicate Hello after Hello.
@@ -1771,12 +1795,24 @@ fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
     );
     // 8) Unknown opcode after Hello.
     let mut bad_op = Vec::new();
-    begin_frame(&mut bad_op, 1, MSG_KIND_REQUEST, 0x7E, 2);
+    begin_frame(
+        &mut bad_op,
+        WORKER_DATA_PROTO_VERSION,
+        MSG_KIND_REQUEST,
+        0x7E,
+        2,
+    );
     finish_frame(&mut bad_op).unwrap();
     send_raw_expect_error(vec![valid_hello(), bad_op], StatusCode::Protocol);
     // 9) Trailing bytes on OP_PING after Hello.
     let mut trailing_ping = Vec::new();
-    begin_frame(&mut trailing_ping, 1, MSG_KIND_REQUEST, OP_PING, 2);
+    begin_frame(
+        &mut trailing_ping,
+        WORKER_DATA_PROTO_VERSION,
+        MSG_KIND_REQUEST,
+        OP_PING,
+        2,
+    );
     trailing_ping.push(0xAA);
     finish_frame(&mut trailing_ping).unwrap();
     send_raw_expect_error(vec![valid_hello(), trailing_ping], StatusCode::Protocol);
@@ -1784,7 +1820,7 @@ fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
     // Daemon must remain completely healthy for legitimate clients afterward!
     let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
     handle.attach_endpoint(server_ep).unwrap();
-    let mut healthy = WardenDataClient::connect_endpoint(client_ep, 999).unwrap();
+    let mut healthy = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 999)).unwrap();
     healthy.ping().unwrap();
     let r = healthy.ring_create_or_open("post-adversarial", 8).unwrap();
     healthy.ring_append(r.ring_id, b"alive").unwrap();
@@ -1811,8 +1847,8 @@ fn daemon_restart_inode_safe_unlink_and_zero_session_leak() {
     let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let h1 = v1.start_unix(&sock_path).unwrap();
 
-    let mut c1a = WardenDataClient::connect_unix(&sock_path, 101).unwrap();
-    let mut c1b = WardenDataClient::connect_unix(&sock_path, 102).unwrap();
+    let mut c1a = WardenDataClient::connect_unix(&sock_path, JobId::new(0, 101)).unwrap();
+    let mut c1b = WardenDataClient::connect_unix(&sock_path, JobId::new(0, 102)).unwrap();
     c1a.ping().unwrap();
     c1b.ping().unwrap();
     assert_eq!(h1.stats().active_sessions, 2);
@@ -1841,7 +1877,7 @@ fn daemon_restart_inode_safe_unlink_and_zero_session_leak() {
     drop(c1b);
 
     // New clients connect cleanly to v2 on the same socket path.
-    let mut c2 = WardenDataClient::connect_unix(&sock_path, 201).unwrap();
+    let mut c2 = WardenDataClient::connect_unix(&sock_path, JobId::new(0, 201)).unwrap();
     c2.ping().unwrap();
     assert_eq!(h2.stats().active_sessions, 1);
 
@@ -1866,7 +1902,7 @@ fn daemon_restart_inode_safe_unlink_and_zero_session_leak() {
     drop(c2);
 
     // New clients connect cleanly to v3 via the adopted listener FD.
-    let mut c3 = WardenDataClient::connect_unix(&sock_path, 301).unwrap();
+    let mut c3 = WardenDataClient::connect_unix(&sock_path, JobId::new(0, 301)).unwrap();
     c3.ping().unwrap();
     assert_eq!(h3.stats().active_sessions, 1);
 
@@ -1895,7 +1931,7 @@ fn daemon_side_by_side_upgrade_preserves_ring_and_queue_state() {
     let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let h1 = v1.start_unix(&sock_path).unwrap();
 
-    let mut c1 = WardenDataClient::connect_unix(&sock_path, 42).unwrap();
+    let mut c1 = WardenDataClient::connect_unix(&sock_path, JobId::new(0, 42)).unwrap();
 
     // 1. Populate a bounded LocalRing with capacity 4 and wrap around (6 appends -> retained [2..6)).
     let ring = c1.ring_create_or_open("events", 4).unwrap();
@@ -1948,8 +1984,8 @@ fn daemon_side_by_side_upgrade_preserves_ring_and_queue_state() {
     assert_eq!(h1.stats().active_sessions, 0);
     drop(c1);
 
-    // 4. Connect a new client with the same sandbox_id=42 to v2 and verify ZERO data loss!
-    let mut c2 = WardenDataClient::connect_unix(&sock_path, 42).unwrap();
+    // 4. Connect a new client with the same job_id=0:42 to v2 and verify ZERO data loss!
+    let mut c2 = WardenDataClient::connect_unix(&sock_path, JobId::new(0, 42)).unwrap();
 
     let ring2 = c2.ring_create_or_open("events", 4).unwrap();
     assert_eq!(ring2.ring_id, ring.ring_id);
@@ -2019,4 +2055,300 @@ fn daemon_side_by_side_upgrade_preserves_ring_and_queue_state() {
 
     c2.close();
     assert!(h2.shutdown_with_timeout(Duration::from_secs(2)));
+}
+
+// ===========================================================================
+// 7. Full 80-bit JobId Identity Isolation & Handshake Validation (#1855)
+// ===========================================================================
+
+#[test]
+fn colliding_folded_job_ids_isolate_ring_cursors_and_upstream_identity() {
+    // Under the removed `(shard << 48) ^ sequence` fold, these two valid 80-bit JobIds
+    // produced the exact same u64 (`1`).
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(1, 281_474_976_710_657);
+    assert_eq!((u64::from(job_a.shard) << 48) ^ job_a.sequence, 1);
+    assert_eq!((u64::from(job_b.shard) << 48) ^ job_b.sequence, 1);
+    assert_ne!(job_a, job_b);
+    // Same sequence as job A on another shard: one key if the shard were dropped.
+    let job_c = JobId::new(1, 1);
+
+    let dir = TempTestDir::new("job-id-collision");
+    let sock = dir.path().join("relay.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .with_upstream_relay(Arc::new(EchoUpstreamRelay));
+    let handle = daemon.start_unix(&sock).unwrap();
+
+    let mut client_a = WardenDataClient::connect_unix(&sock, job_a).unwrap();
+    let mut client_b = WardenDataClient::connect_unix(&sock, job_b).unwrap();
+
+    let ring_a = client_a.ring_create_or_open("shared-ring", 32).unwrap();
+    let ring_b = client_b.ring_create_or_open("shared-ring", 32).unwrap();
+    assert_eq!(ring_a.ring_id, ring_b.ring_id);
+
+    let entries: Vec<Vec<u8>> = (0..8u32).map(|i| format!("msg-{i}").into_bytes()).collect();
+    client_a
+        .ring_append_batch(ring_a.ring_id, &entries)
+        .unwrap();
+
+    // Both jobs share the same reader_id on the same ring.
+    const SHARED_READER_ID: u64 = 7;
+
+    // Job A fetches 2 items [0, 2); Job B must still start at 0 and fetch [0, 5).
+    let a1 = client_a
+        .ring_fetch(ring_a.ring_id, SHARED_READER_ID, 2, 0)
+        .unwrap();
+    assert_eq!((a1.start_seq, a1.next_seq), (0, 2));
+    assert_eq!(a1.items[0].payload, b"msg-0");
+    assert_eq!(a1.items[1].payload, b"msg-1");
+
+    let b1 = client_b
+        .ring_fetch(ring_b.ring_id, SHARED_READER_ID, 5, 0)
+        .unwrap();
+    assert_eq!((b1.start_seq, b1.next_seq), (0, 5));
+    assert_eq!(b1.items[0].payload, b"msg-0");
+    assert_eq!(b1.items[4].payload, b"msg-4");
+
+    // Job C starts at 0 as well and fetches [0, 3).
+    let mut client_c = WardenDataClient::connect_unix(&sock, job_c).unwrap();
+    let ring_c = client_c.ring_create_or_open("shared-ring", 32).unwrap();
+    assert_eq!(ring_c.ring_id, ring_a.ring_id);
+    let c1 = client_c
+        .ring_fetch(ring_c.ring_id, SHARED_READER_ID, 3, 0)
+        .unwrap();
+    assert_eq!((c1.start_seq, c1.next_seq), (0, 3));
+
+    // Job A fetches next item -> seq 2 (unaffected by Job B advancing to 5).
+    let a2 = client_a
+        .ring_fetch(ring_a.ring_id, SHARED_READER_ID, 1, 0)
+        .unwrap();
+    assert_eq!((a2.start_seq, a2.next_seq), (2, 3));
+    assert_eq!(a2.items[0].payload, b"msg-2");
+
+    // Job B seeks back to Earliest (0) and reads 1 item -> cursor 1; Job A must still be at 3.
+    let b_seek = client_b
+        .ring_seek(ring_b.ring_id, SHARED_READER_ID, WardenSeekTarget::Earliest)
+        .unwrap();
+    assert_eq!(b_seek.cursor, 0);
+    let b2 = client_b
+        .ring_fetch(ring_b.ring_id, SHARED_READER_ID, 1, 0)
+        .unwrap();
+    assert_eq!((b2.start_seq, b2.next_seq), (0, 1));
+
+    let a3 = client_a
+        .ring_fetch(ring_a.ring_id, SHARED_READER_ID, 1, 0)
+        .unwrap();
+    assert_eq!((a3.start_seq, a3.next_seq), (3, 4));
+    assert_eq!(a3.items[0].payload, b"msg-3");
+
+    // Reconnect Job A: its cursor resumes at 4 while Job B remains at 1.
+    client_a.close();
+    let mut client_a_reconnected = WardenDataClient::connect_unix(&sock, job_a).unwrap();
+    let ring_a2 = client_a_reconnected
+        .ring_create_or_open("shared-ring", 0)
+        .unwrap();
+    let a4 = client_a_reconnected
+        .ring_fetch(ring_a2.ring_id, SHARED_READER_ID, 1, 0)
+        .unwrap();
+    assert_eq!((a4.start_seq, a4.next_seq), (4, 5));
+    assert_eq!(a4.items[0].payload, b"msg-4");
+
+    // Reconnect Job B: its cursor resumes at 1 (unaffected by Job A's reconnect and fetch).
+    client_b.close();
+    let mut client_b_reconnected = WardenDataClient::connect_unix(&sock, job_b).unwrap();
+    let ring_b2 = client_b_reconnected
+        .ring_create_or_open("shared-ring", 0)
+        .unwrap();
+    let b3 = client_b_reconnected
+        .ring_fetch(ring_b2.ring_id, SHARED_READER_ID, 1, 0)
+        .unwrap();
+    assert_eq!((b3.start_seq, b3.next_seq), (1, 2));
+    assert_eq!(b3.items[0].payload, b"msg-1");
+
+    // Upstream relay forwards each job's distinct full 80-bit JobId.
+    let up_a = client_a_reconnected
+        .upstream_relay(99, b"payload-a")
+        .unwrap();
+    let up_b = client_b_reconnected
+        .upstream_relay(99, b"payload-b")
+        .unwrap();
+    assert_eq!(
+        JobId::from_le_bytes(up_a[0..JobId::WIRE_LEN].try_into().unwrap()),
+        job_a
+    );
+    assert_eq!(
+        JobId::from_le_bytes(up_b[0..JobId::WIRE_LEN].try_into().unwrap()),
+        job_b
+    );
+    assert_eq!(&up_a[JobId::WIRE_LEN + 8..], b"payload-a");
+    assert_eq!(&up_b[JobId::WIRE_LEN + 8..], b"payload-b");
+    let up_c = client_c.upstream_relay(99, b"payload-c").unwrap();
+    assert_eq!(
+        JobId::from_le_bytes(up_c[0..JobId::WIRE_LEN].try_into().unwrap()),
+        job_c
+    );
+
+    // The state a daemon hands to its successor keeps one cursor per job.
+    let snap = handle.export_state();
+    let ring_snap = snap
+        .rings
+        .iter()
+        .find(|r| r.name == "shared-ring")
+        .expect("shared-ring in the exported state");
+    let cursors: Vec<(JobId, u64, u64)> = ring_snap
+        .state
+        .cursors
+        .iter()
+        .map(|c| (c.job_id, c.reader_id, c.next_seq))
+        .collect();
+    // Exported in order of (shard, sequence).
+    assert_eq!(
+        cursors,
+        [
+            (job_a, SHARED_READER_ID, 5),
+            (job_c, SHARED_READER_ID, 3),
+            (job_b, SHARED_READER_ID, 2),
+        ]
+    );
+
+    client_a_reconnected.close();
+    client_b_reconnected.close();
+    client_c.close();
+    assert!(handle.shutdown_with_timeout(Duration::from_secs(2)));
+
+    let sock2 = dir.path().join("relay-next.sock");
+    let next = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle2 = next.start_unix(&sock2).unwrap();
+    handle2.import_state(snap).unwrap();
+    for (job, resume_at) in [(job_a, 5), (job_b, 2), (job_c, 3)] {
+        let mut client = WardenDataClient::connect_unix(&sock2, job).unwrap();
+        let ring = client.ring_create_or_open("shared-ring", 0).unwrap();
+        let got = client
+            .ring_fetch(ring.ring_id, SHARED_READER_ID, 1, 0)
+            .unwrap();
+        assert_eq!((got.start_seq, got.next_seq), (resume_at, resume_at + 1));
+        client.close();
+    }
+    assert!(handle2.shutdown_with_timeout(Duration::from_secs(2)));
+}
+
+#[test]
+fn rvdr_hello_decode_rejects_truncated_trailing_zero_and_old_version() {
+    use rvisor_worker_data::{
+        DataResponse, StatusCode,
+        proto::{
+            MSG_KIND_REQUEST, OP_HELLO, begin_frame, decode_request_view, decode_response,
+            finish_frame,
+        },
+    };
+
+    let build_hello = |hdr_ver: u16, min_ver: u16, max_ver: u16, id_bytes: &[u8]| {
+        let mut f = Vec::new();
+        begin_frame(&mut f, hdr_ver, MSG_KIND_REQUEST, OP_HELLO, 1);
+        f.extend_from_slice(&min_ver.to_le_bytes());
+        f.extend_from_slice(&max_ver.to_le_bytes());
+        f.extend_from_slice(id_bytes);
+        finish_frame(&mut f).unwrap();
+        f
+    };
+
+    // 1) Truncated job_id (0, 8, and 9 bytes instead of 10).
+    for truncated_len in [0usize, 8, 9] {
+        let frame = build_hello(
+            WORKER_DATA_PROTO_VERSION,
+            WORKER_DATA_PROTO_VERSION,
+            WORKER_DATA_PROTO_VERSION,
+            &vec![1u8; truncated_len],
+        );
+        assert!(
+            matches!(
+                decode_request_view(&frame),
+                Err(WorkerDataError::Protocol(_))
+            ),
+            "expected Protocol error for truncated id len={truncated_len}"
+        );
+    }
+
+    // 2) Trailing bytes after the 10-byte job_id.
+    let mut trailing_id = JobId::new(3, 42).to_le_bytes().to_vec();
+    trailing_id.push(0xFF);
+    let trailing_frame = build_hello(
+        WORKER_DATA_PROTO_VERSION,
+        WORKER_DATA_PROTO_VERSION,
+        WORKER_DATA_PROTO_VERSION,
+        &trailing_id,
+    );
+    assert!(matches!(
+        decode_request_view(&trailing_frame),
+        Err(WorkerDataError::Protocol(_))
+    ));
+
+    // 3) Invalid zero JobId (shard=0, sequence=0).
+    let zero_frame = build_hello(
+        WORKER_DATA_PROTO_VERSION,
+        WORKER_DATA_PROTO_VERSION,
+        WORKER_DATA_PROTO_VERSION,
+        &JobId::ZERO.to_le_bytes(),
+    );
+    assert!(matches!(
+        decode_request_view(&zero_frame),
+        Err(WorkerDataError::InvalidRequest(_))
+    ));
+
+    // 4) Legacy v1 OP_HELLO (8-byte sandbox_id, min=1, max=1) is rejected as UnsupportedVersion.
+    let legacy_v1 = build_hello(1, 1, 1, &42u64.to_le_bytes());
+    assert!(matches!(
+        decode_request_view(&legacy_v1),
+        Err(WorkerDataError::UnsupportedVersion {
+            found: 1,
+            min: 2,
+            max: 2
+        })
+    ));
+
+    // Also verify end-to-end against a live WorkerDataDaemon over RingPair.
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle = daemon.start_in_process();
+
+    for (frame, expected) in [
+        (
+            build_hello(
+                WORKER_DATA_PROTO_VERSION,
+                WORKER_DATA_PROTO_VERSION,
+                WORKER_DATA_PROTO_VERSION,
+                &[1u8; 8],
+            ),
+            StatusCode::Protocol,
+        ),
+        (trailing_frame, StatusCode::Protocol),
+        (zero_frame, StatusCode::InvalidRequest),
+        (legacy_v1, StatusCode::UnsupportedVersion),
+    ] {
+        let (mut client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+        handle.attach_endpoint(server_ep).unwrap();
+        client_ep
+            .send_blocking(&frame, Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut rx = Vec::new();
+        client_ep
+            .recv_blocking(&mut rx, Some(Duration::from_secs(2)))
+            .unwrap();
+        let (_, resp) = decode_response(&rx).unwrap();
+        match resp {
+            DataResponse::Error { code, .. } => assert_eq!(code, expected as u16),
+            other => panic!("expected Error({expected:?}), got {other:?}"),
+        }
+        client_ep.close();
+    }
+
+    // WardenDataClient::connect_endpoint with JobId::ZERO fails with InvalidRequest.
+    let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(server_ep).unwrap();
+    assert!(matches!(
+        WardenDataClient::connect_endpoint(client_ep, JobId::ZERO),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+
+    assert!(handle.shutdown_with_timeout(Duration::from_secs(2)));
 }

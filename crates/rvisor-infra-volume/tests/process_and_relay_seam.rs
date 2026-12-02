@@ -382,7 +382,10 @@ fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
             c.volume_relay_call(vid, seq, frame)
                 .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
         });
-        assert_eq!(transport.handshake().unwrap(), 2);
+        assert_eq!(
+            transport.handshake().unwrap(),
+            rvisor_warden_volume::VOLUME_PROTO_VERSION
+        );
         let blobs = Arc::new(PagerBlobBridge { client });
         SharedVolumeMount::mount(
             MountConfig::new(volume_id, job, PlacementEpoch(1)),
@@ -931,6 +934,7 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
                 tenant_id: 7, // spoofed by sandbox!
                 job_id: job_t8,
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: vec![],
             },
         })
@@ -1167,4 +1171,352 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
             "operator log line must not name the owning tenant: {line:?}"
         );
     }
+}
+
+/// Real TCP transport to a live `rvisor-infra-volume` server that can swallow one committed reply
+/// after reading it from the socket and immediately close the TCP connection.
+struct DropNextReplyTcpTransport {
+    addr: SocketAddr,
+    conn: Mutex<Option<std::net::TcpStream>>,
+    next_corr: AtomicU64,
+    drop_next_reply: std::sync::atomic::AtomicBool,
+    swallowed_replies: Mutex<Vec<rvisor_warden_volume::VolumeResponse>>,
+}
+
+impl DropNextReplyTcpTransport {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            conn: Mutex::new(None),
+            next_corr: AtomicU64::new(1),
+            drop_next_reply: std::sync::atomic::AtomicBool::new(false),
+            swallowed_replies: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn arm_drop_next_reply(&self) {
+        self.drop_next_reply.store(true, Ordering::SeqCst);
+    }
+
+    fn take_swallowed_replies(&self) -> Vec<rvisor_warden_volume::VolumeResponse> {
+        std::mem::take(&mut *self.swallowed_replies.lock().unwrap())
+    }
+
+    fn write_frame(
+        stream: &mut std::net::TcpStream,
+        msg: &rvisor_warden_volume::VolumeMessage,
+        corr: u64,
+    ) -> Result<(), VolumeClientError> {
+        use std::io::Write;
+        let frame = msg
+            .encode_frame(corr)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        stream
+            .write_all(&frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    }
+
+    fn read_frame(
+        stream: &mut std::net::TcpStream,
+    ) -> Result<
+        (
+            rvisor_warden_volume::VolumeFrameHeader,
+            rvisor_warden_volume::VolumeMessage,
+        ),
+        VolumeClientError,
+    > {
+        use std::io::Read;
+        let mut hdr_buf = [0u8; rvisor_warden_volume::VolumeFrameHeader::WIRE_LEN];
+        stream
+            .read_exact(&mut hdr_buf)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let hdr = rvisor_warden_volume::VolumeFrameHeader::decode(&hdr_buf)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream
+            .read_exact(&mut payload)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let msg = rvisor_warden_volume::VolumeMessage::decode_payload(hdr, &payload)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        Ok((hdr, msg))
+    }
+
+    fn connect_and_handshake(&self) -> Result<std::net::TcpStream, VolumeClientError> {
+        let mut stream = std::net::TcpStream::connect(self.addr)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        Self::write_frame(
+            &mut stream,
+            &rvisor_warden_volume::VolumeMessage::Hello {
+                min_version: rvisor_warden_volume::MIN_VOLUME_PROTO_VERSION,
+                max_version: rvisor_warden_volume::VOLUME_PROTO_VERSION,
+            },
+            corr,
+        )?;
+        match Self::read_frame(&mut stream)? {
+            (_, rvisor_warden_volume::VolumeMessage::HelloAck { negotiated_version })
+                if negotiated_version == rvisor_warden_volume::VOLUME_PROTO_VERSION =>
+            {
+                Ok(stream)
+            }
+            other => Err(VolumeClientError::Disconnected(format!(
+                "unexpected handshake reply: {other:?}"
+            ))),
+        }
+    }
+}
+
+impl rvisor_warden_volume::VolumeTransport for DropNextReplyTcpTransport {
+    fn send_request(
+        &self,
+        env: rvisor_warden_volume::VolumeRequestEnvelope,
+    ) -> Result<rvisor_warden_volume::VolumeResponse, VolumeClientError> {
+        let is_open = matches!(
+            env.request,
+            rvisor_warden_volume::VolumeRequest::OpenSession { .. }
+        );
+        let mut guard = self.conn.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(self.connect_and_handshake()?);
+        }
+        let stream = guard.as_mut().unwrap();
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = Self::write_frame(
+            stream,
+            &rvisor_warden_volume::VolumeMessage::Request(env),
+            corr,
+        ) {
+            *guard = None;
+            return Err(e);
+        }
+        let reply = match Self::read_frame(stream) {
+            Ok((_, rvisor_warden_volume::VolumeMessage::Response(Ok(resp)))) => Ok(resp),
+            Ok((_, rvisor_warden_volume::VolumeMessage::Response(Err(err)))) => {
+                Err(VolumeClientError::from_wire_error(err))
+            }
+            Ok(other) => {
+                *guard = None;
+                return Err(VolumeClientError::Disconnected(format!(
+                    "unexpected reply: {other:?}"
+                )));
+            }
+            Err(e) => {
+                *guard = None;
+                return Err(e);
+            }
+        };
+
+        if !is_open
+            && let Ok(resp) = &reply
+            && self
+                .drop_next_reply
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            // Reply has committed on the real service; swallow it and drop the TCP connection.
+            self.swallowed_replies.lock().unwrap().push(resp.clone());
+            *guard = None;
+            return Err(VolumeClientError::Disconnected(
+                "test proxy swallowed committed reply and closed TCP connection".into(),
+            ));
+        }
+        reply
+    }
+}
+
+struct NoopBlobStore;
+
+impl BlobUploader for NoopBlobStore {
+    fn upload_extent_data(&self, _bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
+        Err(VolumeClientError::BlobIo("unexpected blob upload".into()))
+    }
+}
+
+impl BlobReader for NoopBlobStore {
+    fn read_extent(
+        &self,
+        _blob: &BlobId,
+        _offset: u32,
+        _len: u32,
+    ) -> Result<Vec<u8>, VolumeClientError> {
+        Err(VolumeClientError::BlobIo("unexpected blob read".into()))
+    }
+}
+
+#[test]
+fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once() {
+    let tmp = TempDir::new("dropped-reply-e2e");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+    let stdout = child.stdout.take().expect("capture stdout");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let vol_addr: SocketAddr = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read stdout");
+        assert!(
+            n > 0,
+            "rvisor-infra-volume exited before printing listening="
+        );
+        if let Some(rest) = line.trim().strip_prefix("listening=") {
+            break rest.parse().expect("parse volume SocketAddr");
+        }
+    };
+
+    let vol_id = 808u64;
+    let mut admin = VolumeClient::connect_tcp(vol_addr).unwrap();
+    assert_eq!(
+        admin.handshake().unwrap(),
+        rvisor_infra_volume::VOLUME_PROTO_VERSION
+    );
+    admin
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: vol_id,
+                config: VolumeConfig::default(),
+            },
+        )
+        .unwrap();
+
+    let transport = Arc::new(DropNextReplyTcpTransport::new(vol_addr));
+    let blobs = Arc::new(NoopBlobStore);
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(vol_id, JobId::new(1, 501), PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        blobs,
+    )
+    .expect("mount against real rvisor-infra-volume");
+
+    let dir_b = mount
+        .mkdir(ROOT_INODE, "dst_dir", 0o755, 0, 0)
+        .expect("mkdir dst_dir");
+    assert_eq!(dir_b.nlink, 2);
+
+    // 1. Exclusive Create with reply dropped + TCP closed -> reopen + replay returns original Attr.
+    let sid_before_create = mount.session_info().session_id;
+    transport.arm_drop_next_reply();
+    let created = mount
+        .create(ROOT_INODE, "only_once.txt", 0o644, 0, 0)
+        .expect("exclusive create must succeed exactly once across dropped reply");
+    let sid_after_create = mount.session_info().session_id;
+    assert_ne!(
+        sid_after_create, sid_before_create,
+        "dropped create reply must trigger a real OpenSession reopen"
+    );
+    let swallowed_create = transport.take_swallowed_replies();
+    assert_eq!(swallowed_create.len(), 1);
+    match &swallowed_create[0] {
+        rvisor_warden_volume::VolumeResponse::Attr { attr } => {
+            assert_eq!(
+                attr.inode, created.inode,
+                "replayed Create must return original committed inode from dedup table"
+            );
+            assert_eq!(attr.nlink, 1);
+            assert_eq!(created.nlink, 1);
+        }
+        other => panic!("expected swallowed Attr for Create, got {other:?}"),
+    }
+    // Creating a second file immediately proves the inode allocator did not advance twice.
+    let second = mount
+        .create(ROOT_INODE, "next_file.txt", 0o644, 0, 0)
+        .expect("create second file");
+    assert_eq!(
+        second.inode,
+        created.inode + 1,
+        "replayed Create must not execute twice or skip an inode number"
+    );
+    let root_entries = mount.readdir(ROOT_INODE).unwrap();
+    assert_eq!(
+        root_entries
+            .iter()
+            .filter(|e| e.name == "only_once.txt")
+            .count(),
+        1
+    );
+
+    // 2. Committed Rename with reply dropped + TCP closed -> reopen + replay returns original Attr.
+    let sid_before_rename = mount.session_info().session_id;
+    transport.arm_drop_next_reply();
+    let moved = mount
+        .rename(ROOT_INODE, "only_once.txt", dir_b.inode, "moved_once.txt")
+        .expect("committed rename must succeed exactly once across dropped reply");
+    let sid_after_rename = mount.session_info().session_id;
+    assert_ne!(
+        sid_after_rename, sid_before_rename,
+        "dropped rename reply must trigger a real OpenSession reopen"
+    );
+    let swallowed_rename = transport.take_swallowed_replies();
+    assert_eq!(swallowed_rename.len(), 1);
+    match &swallowed_rename[0] {
+        rvisor_warden_volume::VolumeResponse::Attr { attr } => {
+            assert_eq!(*attr, moved);
+            assert_eq!(moved.inode, created.inode);
+            assert_eq!(moved.parent, dir_b.inode);
+            assert_eq!(moved.nlink, 1);
+        }
+        other => panic!("expected swallowed Attr for Rename, got {other:?}"),
+    }
+    assert!(matches!(
+        mount.lookup(ROOT_INODE, "only_once.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    let looked_up = mount.lookup(dir_b.inode, "moved_once.txt").unwrap();
+    assert_eq!(looked_up.inode, created.inode);
+    assert_eq!(looked_up.nlink, 1);
+    let dst_entries = mount.readdir(dir_b.inode).unwrap();
+    assert_eq!(dst_entries.len(), 1);
+    assert_eq!(dst_entries[0].name, "moved_once.txt");
+
+    // 3. Committed Unlink with reply dropped + TCP closed -> reopen + replay returns Unit (not NotFound).
+    let sid_before_unlink = mount.session_info().session_id;
+    transport.arm_drop_next_reply();
+    mount
+        .unlink(dir_b.inode, "moved_once.txt", false)
+        .expect("committed unlink must succeed exactly once across dropped reply");
+    let sid_after_unlink = mount.session_info().session_id;
+    assert_ne!(
+        sid_after_unlink, sid_before_unlink,
+        "dropped unlink reply must trigger a real OpenSession reopen"
+    );
+    let swallowed_unlink = transport.take_swallowed_replies();
+    assert_eq!(swallowed_unlink.len(), 1);
+    assert!(matches!(
+        swallowed_unlink[0],
+        rvisor_warden_volume::VolumeResponse::Unit
+    ));
+    assert!(matches!(
+        mount.lookup(dir_b.inode, "moved_once.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(mount.readdir(dir_b.inode).unwrap().is_empty());
+    let dir_b_attr = mount.getattr(dir_b.inode).unwrap();
+    assert_eq!(dir_b_attr.nlink, 2);
 }

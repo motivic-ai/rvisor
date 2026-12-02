@@ -3,6 +3,9 @@
 //!
 //! Run in an optimised build with:
 //! `cargo bench -p rvisor-vivid --bench restore_ram`
+//!
+//! Set `RVISOR_VIVID_FIXTURE=<dir>` (containing `vmlinux` and `rootfs.ext4`) to also run the
+//! Linux-guest rows after the hand-assembled rows.
 
 #![forbid(unsafe_code)]
 
@@ -20,21 +23,26 @@ fn main() {
 mod bench {
     use core::sync::atomic::{AtomicU64, Ordering};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+    use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
     use std::os::fd::AsFd;
     use std::path::{Path, PathBuf};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::{Kvm, dirty_page_bytes};
+    use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
     use rvisor_vivid::console;
     use rvisor_vivid::loader::EM_X86_64;
     use rvisor_vivid::ram_image::RamPiece;
     use rvisor_vivid::x86_64::layout::{MIN_RAM_BYTES, RAM_ALIGN};
-    use rvisor_vivid::x86_64::{ConsoleConfig, MachineConfig, MachineExit, X86_64Machine};
+    use rvisor_vivid::x86_64::{
+        ConsoleConfig, MAX_VCPUS, MachineConfig, MachineExit, X86_64Machine,
+    };
 
     const DEFAULT_TRIALS: usize = 30;
     const DEFAULT_RAM_MIB: u64 = 256;
+    const DEFAULT_VCPUS: u8 = 1;
     const DEFAULT_READ_PAGES: u64 = 32;
     const DEFAULT_WRITE_PAGES: u64 = 32;
     const PAGE_BYTES: u64 = 4096;
@@ -43,6 +51,12 @@ mod bench {
     const TRIGGER_OFF: usize = 0x0f00;
     const FILL_BASE: u64 = 0x20_0000;
     const DEADLINE: Duration = Duration::from_secs(15);
+    const LINUX_BOOT_DEADLINE: Duration = Duration::from_secs(30);
+    const LINUX_EXTRA_CMDLINE: &str = "init=/sbin/vivid-init";
+    const LINUX_CONSOLE_OUT_CAP: usize = 64 * 1024;
+    const LINUX_CONSOLE_IN_CAP: usize = 4096;
+    const LINUX_BLOCK_QUEUE_SIZE: u16 = 256;
+    const TAIL_MAX_BYTES: usize = 4096;
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -82,6 +96,7 @@ mod bench {
     struct Params {
         trials: usize,
         ram_bytes: u64,
+        vcpus: u8,
         fill_bytes: u64,
         read_pages: u64,
         write_pages: u64,
@@ -114,6 +129,30 @@ mod bench {
     }
 
     #[derive(Clone, Copy)]
+    enum LinuxArm {
+        Eager,
+        Mapped,
+        MappedPopAll,
+    }
+
+    impl LinuxArm {
+        const ALL: [Self; 3] = [Self::Eager, Self::Mapped, Self::MappedPopAll];
+
+        const fn name(self) -> &'static str {
+            match self {
+                Self::Eager => "eager",
+                Self::Mapped => "mapped",
+                Self::MappedPopAll => "mapped_pop_all",
+            }
+        }
+    }
+
+    enum FixtureState {
+        Found { vmlinux: PathBuf, rootfs: PathBuf },
+        Skipped(&'static str),
+    }
+
+    #[derive(Clone, Copy)]
     struct Sample {
         restore_us: f64,
         reply_us: f64,
@@ -129,6 +168,7 @@ mod bench {
     fn parse_params() -> Params {
         let mut trials = DEFAULT_TRIALS;
         let mut ram_mib = DEFAULT_RAM_MIB;
+        let mut vcpus = DEFAULT_VCPUS;
         let mut fill_mib: Option<u64> = None;
         let mut read_pages = DEFAULT_READ_PAGES;
         let mut write_pages = DEFAULT_WRITE_PAGES;
@@ -153,11 +193,18 @@ mod bench {
                     assert!(trials >= 1, "--trials must be at least 1");
                 }
                 "--ram-mib" => ram_mib = parse_u64(&val, "--ram-mib"),
+                "--vcpus" => {
+                    let raw = parse_u64(&val, "--vcpus");
+                    vcpus = u8::try_from(raw)
+                        .ok()
+                        .filter(|&n| (1..=MAX_VCPUS).contains(&n))
+                        .unwrap_or_else(|| panic!("--vcpus must be in 1..={MAX_VCPUS}, got {raw}"));
+                }
                 "--fill-mib" => fill_mib = Some(parse_u64(&val, "--fill-mib")),
                 "--read-pages" => read_pages = parse_u64(&val, "--read-pages"),
                 "--write-pages" => write_pages = parse_u64(&val, "--write-pages"),
                 other => panic!(
-                    "unrecognized argument: {other} (supported: --trials, --ram-mib, --fill-mib, --read-pages, --write-pages)"
+                    "unrecognized argument: {other} (supported: --trials, --ram-mib, --vcpus, --fill-mib, --read-pages, --write-pages)"
                 ),
             }
         }
@@ -191,9 +238,49 @@ mod bench {
         Params {
             trials,
             ram_bytes,
+            vcpus,
             fill_bytes,
             read_pages,
             write_pages,
+        }
+    }
+
+    fn locate_fixture() -> FixtureState {
+        let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") else {
+            return FixtureState::Skipped("RVISOR_VIVID_FIXTURE is not set");
+        };
+        if dir.is_empty() {
+            return FixtureState::Skipped("RVISOR_VIVID_FIXTURE is empty");
+        }
+        let base = PathBuf::from(dir);
+        let vmlinux = base.join("vmlinux");
+        let rootfs = base.join("rootfs.ext4");
+        if vmlinux.is_file() && rootfs.is_file() {
+            FixtureState::Found { vmlinux, rootfs }
+        } else {
+            FixtureState::Skipped("RVISOR_VIVID_FIXTURE does not contain vmlinux and rootfs.ext4")
+        }
+    }
+
+    fn make_linux_cfg(params: Params, disk_file: File) -> MachineConfig {
+        let backend = FileBlockBackend::new(disk_file).expect("FileBlockBackend::new");
+        let block = Block::new(
+            Box::new(backend) as Box<dyn BlockBackend>,
+            false,
+            LINUX_BLOCK_QUEUE_SIZE,
+        )
+        .expect("Block::new");
+        MachineConfig {
+            ram_bytes: params.ram_bytes,
+            vcpus: params.vcpus,
+            extra_cmdline: String::from(LINUX_EXTRA_CMDLINE),
+            console: ConsoleConfig {
+                output_capacity: LINUX_CONSOLE_OUT_CAP,
+                input_capacity: LINUX_CONSOLE_IN_CAP,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(block),
+            output_capacity: 0,
         }
     }
 
@@ -470,18 +557,130 @@ mod bench {
         (lo, hi)
     }
 
-    pub fn run() {
-        match Kvm::open() {
-            Ok(_) => {}
-            Err(PlatformError::Unsupported) => {
-                println!("restore_ram: /dev/kvm is not available");
-                return;
+    fn warm_page_cache(img_path: &Path, expected_len: u64) {
+        let mut f = File::open(img_path).expect("open ram.img to warm");
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = f.read(&mut buf).expect("warm read");
+            if n == 0 {
+                break;
             }
-            Err(err) => panic!("Kvm::open failed: {err:?}"),
+            total += n as u64;
         }
+        assert_eq!(total, expected_len);
+    }
 
-        let params = parse_params();
-        let page_size = dirty_page_bytes();
+    fn output_tail(bytes: &[u8]) -> String {
+        let start = bytes.len().saturating_sub(TAIL_MAX_BYTES);
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
+    }
+
+    fn wait_console_line_containing(
+        machine: &mut X86_64Machine,
+        prefix: &str,
+        suffix: &str,
+        deadline: Instant,
+        context: &str,
+    ) -> String {
+        let out = machine.console_output();
+        loop {
+            let snap = out.snapshot();
+            let text = String::from_utf8_lossy(&snap);
+            for raw_line in text.split('\n') {
+                let line = raw_line.trim_end_matches('\r');
+                if let Some(start) = line.find(prefix) {
+                    let rest = &line[start + prefix.len()..];
+                    if let Some(end) = rest.find(suffix) {
+                        return rest[..end].to_owned();
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                let hvc = output_tail(&snap);
+                let ser = output_tail(&machine.serial_output().snapshot());
+                let exit = machine.stop();
+                panic!(
+                    "timed out waiting for {context} (exit={exit:?})\n--- hvc0 tail ---\n{hvc}\n--- ttyS0 tail ---\n{ser}"
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_console_after(
+        machine: &X86_64Machine,
+        marker: &[u8],
+        needle: &[u8],
+        deadline: Instant,
+    ) -> bool {
+        let out = machine.console_output();
+        loop {
+            let snap = out.snapshot();
+            if let Some(pos) = snap.windows(marker.len()).position(|w| w == marker) {
+                let tail = &snap[pos + marker.len()..];
+                if tail.windows(needle.len()).any(|w| w == needle) {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn write_console_with_tail(
+        machine: &mut X86_64Machine,
+        bytes: &[u8],
+        deadline: Instant,
+        context: &str,
+    ) {
+        let mut sent = 0usize;
+        while sent < bytes.len() {
+            let n = machine.write_console_input(&bytes[sent..]);
+            if n > 0 {
+                sent += n;
+            } else {
+                if Instant::now() >= deadline {
+                    let hvc = output_tail(&machine.console_output().snapshot());
+                    let ser = output_tail(&machine.serial_output().snapshot());
+                    let exit = machine.stop();
+                    panic!(
+                        "timed out queuing console input for {context} after {sent}/{} bytes \
+                         (exit={exit:?})\n--- hvc0 tail ---\n{hvc}\n--- ttyS0 tail ---\n{ser}",
+                        bytes.len()
+                    );
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn print_arm_row(name: &str, samples: &[Sample]) {
+        let r_us: Vec<f64> = samples.iter().map(|s| s.restore_us).collect();
+        let p_us: Vec<f64> = samples.iter().map(|s| s.reply_us).collect();
+        let rss: Vec<u64> = samples.iter().map(|s| s.rss_kib).collect();
+        let (r_min, r_max) = min_max_f64(&r_us);
+        let (p_min, p_max) = min_max_f64(&p_us);
+        let (rss_min, rss_max) = min_max_u64(&rss);
+        println!(
+            "arm={name:<16} | restore_us: median={:8.1} min={:8.1} max={:8.1} | \
+             reply_us: median={:8.1} min={:8.1} max={:8.1} | \
+             rss_kib: median={:7} min={:7} max={:7}",
+            median_f64(&r_us),
+            r_min,
+            r_max,
+            median_f64(&p_us),
+            p_min,
+            p_max,
+            median_u64(&rss),
+            rss_min,
+            rss_max,
+        );
+    }
+
+    fn run_hand_assembled(params: Params, page_size: u64) {
         let tmp = TempDir::new("bench");
         let fs_type = detect_fs_type(tmp.path());
         let img_path = tmp.path().join("ram.img");
@@ -520,19 +719,7 @@ mod bench {
         }
 
         // Warm the page cache by reading the whole image once sequentially.
-        {
-            let mut f = File::open(&img_path).expect("open ram.img to warm");
-            let mut buf = vec![0u8; 256 * 1024];
-            let mut total = 0u64;
-            loop {
-                let n = f.read(&mut buf).expect("warm read");
-                if n == 0 {
-                    break;
-                }
-                total += n as u64;
-            }
-            assert_eq!(total, params.ram_bytes);
-        }
+        warm_page_cache(&img_path, params.ram_bytes);
 
         let touch = touch_ranges(params);
         let mut samples: [Vec<Sample>; 4] =
@@ -564,27 +751,259 @@ mod bench {
             fs_type
         );
         for (idx, arm) in Arm::ALL.iter().enumerate() {
-            let r_us: Vec<f64> = samples[idx].iter().map(|s| s.restore_us).collect();
-            let p_us: Vec<f64> = samples[idx].iter().map(|s| s.reply_us).collect();
-            let rss: Vec<u64> = samples[idx].iter().map(|s| s.rss_kib).collect();
-            let (r_min, r_max) = min_max_f64(&r_us);
-            let (p_min, p_max) = min_max_f64(&p_us);
-            let (rss_min, rss_max) = min_max_u64(&rss);
-            println!(
-                "arm={:<16} | restore_us: median={:8.1} min={:8.1} max={:8.1} | \
-                 reply_us: median={:8.1} min={:8.1} max={:8.1} | \
-                 rss_kib: median={:7} min={:7} max={:7}",
-                arm.name(),
-                median_f64(&r_us),
-                r_min,
-                r_max,
-                median_f64(&p_us),
-                p_min,
-                p_max,
-                median_u64(&rss),
-                rss_min,
-                rss_max,
+            print_arm_row(arm.name(), &samples[idx]);
+        }
+    }
+
+    struct LinuxTrialCtx<'a> {
+        params: Params,
+        state: &'a [u8],
+        img_path: &'a Path,
+        saved_disk_path: &'a Path,
+        trial_disk_path: &'a Path,
+        page_size: u64,
+    }
+
+    fn prepare_trial_disk(saved_disk_path: &Path, trial_disk_path: &Path) -> File {
+        match fs::remove_file(trial_disk_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => panic!("remove prior trial rootfs: {err}"),
+        }
+        fs::copy(saved_disk_path, trial_disk_path).expect("copy saved rootfs for trial");
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(trial_disk_path)
+            .expect("open trial rootfs rw")
+    }
+
+    fn probe_linux_kernel_release(ctx: &LinuxTrialCtx<'_>) -> String {
+        let disk_file = prepare_trial_disk(ctx.saved_disk_path, ctx.trial_disk_path);
+        let cfg = make_linux_cfg(ctx.params, disk_file);
+        let img_file = File::open(ctx.img_path).expect("open linux ram image for kernel probe");
+        let piece = [RamPiece {
+            image_offset: 0,
+            file: img_file.as_fd(),
+            file_offset: 0,
+            len: ctx.params.ram_bytes,
+        }];
+        let prepared = X86_64Machine::restore_mapped(cfg, ctx.state, &piece)
+            .expect("linux kernel probe restore");
+        let mut guard = StopOnDrop(prepared.start().expect("start linux kernel probe"));
+        let deadline = Instant::now() + DEADLINE;
+        write_console_with_tail(
+            &mut guard.0,
+            b"echo \"KV\"\"ER:$(uname -r):END\"\n",
+            deadline,
+            "linux kernel release probe",
+        );
+        let release = wait_console_line_containing(
+            &mut guard.0,
+            "KVER:",
+            ":END",
+            deadline,
+            "linux kernel release marker",
+        );
+        assert_eq!(guard.0.stop(), MachineExit::Stopped);
+        drop(guard);
+        let _ = fs::remove_file(ctx.trial_disk_path);
+        release
+    }
+
+    fn run_one_linux_trial(
+        arm: LinuxArm,
+        trial: usize,
+        seq: u64,
+        ctx: &LinuxTrialCtx<'_>,
+    ) -> Sample {
+        // Give every trial a fresh private copy of the root disk as it was at the save.
+        let disk_file = prepare_trial_disk(ctx.saved_disk_path, ctx.trial_disk_path);
+        let cfg = make_linux_cfg(ctx.params, disk_file);
+
+        let mut img_file = File::open(ctx.img_path).expect("open linux ram image");
+        let piece = [RamPiece {
+            image_offset: 0,
+            file: img_file.as_fd(),
+            file_offset: 0,
+            len: ctx.params.ram_bytes,
+        }];
+        let cmd = format!("echo r-$((100000+{seq}))-ok\n");
+        let expected = format!("r-{}-ok", 100_000 + seq);
+
+        let t0 = Instant::now();
+        let prepared =
+            match arm {
+                LinuxArm::Eager => X86_64Machine::restore(cfg, ctx.state, &mut img_file)
+                    .expect("linux eager restore"),
+                LinuxArm::Mapped => X86_64Machine::restore_mapped(cfg, ctx.state, &piece)
+                    .expect("linux mapped restore"),
+                LinuxArm::MappedPopAll => {
+                    let p = X86_64Machine::restore_mapped(cfg, ctx.state, &piece)
+                        .expect("linux mapped_pop_all restore");
+                    p.populate_ram(0, ctx.params.ram_bytes)
+                        .expect("linux populate_ram all");
+                    p
+                }
+            };
+        let restore_dur = t0.elapsed();
+
+        let mut guard = StopOnDrop(prepared.start().expect("start restored linux machine"));
+        let deadline = Instant::now() + DEADLINE;
+        write_console_with_tail(
+            &mut guard.0,
+            cmd.as_bytes(),
+            deadline,
+            &format!("linux arm {} trial {trial}", arm.name()),
+        );
+        if !guard.0.wait_console(expected.as_bytes(), deadline) {
+            let hvc = output_tail(&guard.0.console_output().snapshot());
+            let ser = output_tail(&guard.0.serial_output().snapshot());
+            let exit = guard.0.stop();
+            panic!(
+                "linux arm {} trial {trial} did not emit {expected:?} before deadline \
+                 (exit={exit:?})\n--- hvc0 tail ---\n{hvc}\n--- ttyS0 tail ---\n{ser}",
+                arm.name()
             );
+        }
+        let reply_dur = t0.elapsed();
+        let rss_kib = read_rss_kib(ctx.page_size);
+        let exit = guard.0.stop();
+        assert_eq!(
+            exit,
+            MachineExit::Stopped,
+            "unexpected guest exit on linux arm {} trial {trial}: {exit:?}",
+            arm.name()
+        );
+        drop(guard);
+        let _ = fs::remove_file(ctx.trial_disk_path);
+
+        Sample {
+            restore_us: restore_dur.as_secs_f64() * 1e6,
+            reply_us: reply_dur.as_secs_f64() * 1e6,
+            rss_kib,
+        }
+    }
+
+    fn run_linux(params: Params, page_size: u64, vmlinux_path: &Path, rootfs_path: &Path) {
+        let tmp = TempDir::new("linux");
+        let fs_type = detect_fs_type(tmp.path());
+        let saved_disk_path = tmp.path().join("saved-rootfs.ext4");
+        let trial_disk_path = tmp.path().join("trial-rootfs.ext4");
+        let img_path = tmp.path().join("linux-ram.img");
+
+        fs::copy(rootfs_path, &saved_disk_path).expect("copy fixture rootfs.ext4 into temp dir");
+        let setup_disk = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&saved_disk_path)
+            .expect("open setup rootfs copy rw");
+        let mut kernel = File::open(vmlinux_path).expect("open vmlinux");
+
+        let boot_t0 = Instant::now();
+        let mut orig = StopOnDrop(
+            X86_64Machine::start(make_linux_cfg(params, setup_disk), &mut kernel)
+                .expect("start linux setup guest"),
+        );
+        let ready_deadline = boot_t0 + LINUX_BOOT_DEADLINE;
+        if !orig.0.wait_console(b"VIVID-FIXTURE-READY", ready_deadline) {
+            let hvc = output_tail(&orig.0.console_output().snapshot());
+            let ser = output_tail(&orig.0.serial_output().snapshot());
+            let exit = orig.0.stop();
+            panic!(
+                "linux setup guest did not print VIVID-FIXTURE-READY within \
+                 {LINUX_BOOT_DEADLINE:?} (exit={exit:?})\n--- hvc0 tail ---\n{hvc}\n--- ttyS0 tail ---\n{ser}"
+            );
+        }
+        let prompt_deadline = Instant::now() + LINUX_BOOT_DEADLINE;
+        if !wait_console_after(&orig.0, b"VIVID-FIXTURE-READY", b"# ", prompt_deadline) {
+            let hvc = output_tail(&orig.0.console_output().snapshot());
+            let ser = output_tail(&orig.0.serial_output().snapshot());
+            let exit = orig.0.stop();
+            panic!(
+                "linux setup guest shell prompt did not appear after VIVID-FIXTURE-READY \
+                 (exit={exit:?})\n--- hvc0 tail ---\n{hvc}\n--- ttyS0 tail ---\n{ser}"
+            );
+        }
+
+        orig.0.pause().expect("pause linux setup guest");
+        let state = orig.0.save_state().expect("save_state linux");
+        {
+            let mut f = File::create(&img_path).expect("create linux-ram.img");
+            orig.0.save_ram(&mut f).expect("save_ram linux");
+            f.flush().expect("flush linux-ram.img");
+            assert_eq!(
+                f.metadata().expect("linux-ram.img metadata").len(),
+                params.ram_bytes,
+                "saved linux RAM image size mismatch"
+            );
+        }
+        assert_eq!(orig.0.stop(), MachineExit::Stopped);
+        drop(orig);
+
+        warm_page_cache(&img_path, params.ram_bytes);
+
+        let ctx = LinuxTrialCtx {
+            params,
+            state: &state,
+            img_path: &img_path,
+            saved_disk_path: &saved_disk_path,
+            trial_disk_path: &trial_disk_path,
+            page_size,
+        };
+        let kernel_ver = probe_linux_kernel_release(&ctx);
+        let mut samples: [Vec<Sample>; 3] =
+            core::array::from_fn(|_| Vec::with_capacity(params.trials));
+        let mut seq: u64 = 0;
+
+        for trial in 0..params.trials {
+            let order: [usize; 3] = if trial.is_multiple_of(2) {
+                [0, 1, 2]
+            } else {
+                [2, 1, 0]
+            };
+            for idx in order {
+                seq += 1;
+                let arm = LinuxArm::ALL[idx];
+                samples[idx].push(run_one_linux_trial(arm, trial, seq, &ctx));
+            }
+        }
+
+        println!(
+            "restore_ram: guest=linux kernel={} trials={} ram_mib={} vcpus={} fs_type={} \
+             page_cache=warm (no mapped_pop_touch: pages touched by a Linux guest are not known to the benchmark)",
+            kernel_ver,
+            params.trials,
+            params.ram_bytes / (1024 * 1024),
+            params.vcpus,
+            fs_type
+        );
+        for (idx, arm) in LinuxArm::ALL.iter().enumerate() {
+            print_arm_row(arm.name(), &samples[idx]);
+        }
+    }
+
+    pub fn run() {
+        match Kvm::open() {
+            Ok(_) => {}
+            Err(PlatformError::Unsupported) => {
+                println!("restore_ram: /dev/kvm is not available");
+                return;
+            }
+            Err(err) => panic!("Kvm::open failed: {err:?}"),
+        }
+
+        let params = parse_params();
+        let page_size = dirty_page_bytes();
+        run_hand_assembled(params, page_size);
+
+        match locate_fixture() {
+            FixtureState::Found { vmlinux, rootfs } => {
+                run_linux(params, page_size, &vmlinux, &rootfs);
+            }
+            FixtureState::Skipped(reason) => {
+                println!("restore_ram: linux rows skipped ({reason})");
+            }
         }
     }
 }

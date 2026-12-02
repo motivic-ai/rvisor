@@ -757,9 +757,12 @@ mod linux_x86_64 {
         assert_eq!(reply, WardenControlMessage::Ready, "expected Ready");
         let start_to_ready = t_start.elapsed();
 
-        let rec = match warden.recv() {
-            (_, WardenControlMessage::Exited(rec)) => rec,
-            other => panic!("unexpected message waiting for Exited: {other:?}"),
+        let rec = loop {
+            match warden.recv() {
+                (_, WardenControlMessage::GuestReady) => continue,
+                (_, WardenControlMessage::Exited(rec)) => break rec,
+                other => panic!("unexpected message waiting for Exited: {other:?}"),
+            }
         };
         let start_to_exited = t_start.elapsed();
         assert_eq!(

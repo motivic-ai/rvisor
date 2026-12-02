@@ -2390,7 +2390,7 @@ impl DataService {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
             Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
-            Opcode::QueueStatsV2 => self.handle_queue_stats(caller, flags, &req_payload, out),
+            Opcode::QueueStats => self.handle_queue_stats(caller, flags, &req_payload, out),
             Opcode::QueuePeek => self.handle_queue_peek(caller, flags, &req_payload, out),
 
             Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
@@ -4795,9 +4795,9 @@ impl DataService {
         r.finish()?;
 
         let entry =
-            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStatsV2)?;
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStats)?;
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, Opcode::QueueStatsV2, flags, payload)?;
+            let resp = self.forward_object_op(&entry, Opcode::QueueStats, flags, payload)?;
             out.write_raw(&resp);
             return Ok(());
         }
@@ -7341,7 +7341,7 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::RingFetch
             | Opcode::RingSeek
             | Opcode::RingStats
-            | Opcode::QueueStatsV2
+            | Opcode::QueueStats
             | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys

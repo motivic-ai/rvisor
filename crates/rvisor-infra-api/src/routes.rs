@@ -688,7 +688,7 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
 /// that names a snapshot, owned by the operator, and terminated rather than moved on preemption.
 fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     match parsed.runtime {
-        JobRuntime::Rvisor => {}
+        JobRuntime::Rvisor | JobRuntime::Vivid => {}
         JobRuntime::Bare => {
             if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
                 return Err(
@@ -1284,7 +1284,7 @@ fn handle_create_sandbox(
     };
 
     match (parsed.runtime, auth) {
-        (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
+        (JobRuntime::Rvisor | JobRuntime::Vivid, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
         (JobRuntime::Bare, AuthIdentity::Tenant(_) | AuthIdentity::Unauthenticated) => {
             return HttpResponse::error(
                 wants_json,
@@ -1301,7 +1301,7 @@ fn handle_create_sandbox(
 
     let effective_tenant_id = match (parsed.runtime, auth) {
         (JobRuntime::Bare, _) => OPERATOR_TENANT_ID,
-        (JobRuntime::Rvisor, AuthIdentity::Tenant(auth_tid)) => {
+        (JobRuntime::Rvisor | JobRuntime::Vivid, AuthIdentity::Tenant(auth_tid)) => {
             if parsed.explicit_tenant_id && parsed.tenant_id != auth_tid {
                 return HttpResponse::error(
                     wants_json,
@@ -1313,9 +1313,10 @@ fn handle_create_sandbox(
             }
             auth_tid
         }
-        (JobRuntime::Rvisor, AuthIdentity::Admin | AuthIdentity::Unauthenticated) => {
-            parsed.tenant_id
-        }
+        (
+            JobRuntime::Rvisor | JobRuntime::Vivid,
+            AuthIdentity::Admin | AuthIdentity::Unauthenticated,
+        ) => parsed.tenant_id,
     };
 
     // Fail-closed tenant isolation on resume before hitting the shard log (B5).
@@ -2278,16 +2279,19 @@ pub(crate) fn execute_snapshot(
     if mode == SnapshotMode::Stop {
         // Confirm the stop in the log before answering; on an unconfirmed outcome read the
         // job back in case the append or the worker's exit report already landed.
-        let stop = state.backend.append_exit(ExitRecord {
-            record_version: RECORD_VERSION,
-            job_id,
-            reason: ExitReason::Moved,
-            worker_id: placement.worker_id,
-            epoch: placement.epoch,
-            attempt: placement.attempt,
-            exit_code: 0,
-            exited_at_unix_ms: now_unix_ms(),
-        });
+        let stop = state.backend.append_exit_with_result(
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Moved,
+                worker_id: placement.worker_id,
+                epoch: placement.epoch,
+                attempt: placement.attempt,
+                exit_code: 0,
+                exited_at_unix_ms: now_unix_ms(),
+            },
+            Some(resp.manifest),
+        );
         let confirmed = match stop {
             Ok(Ok(ExitOutcome::Recorded { .. })) => true,
             Ok(Ok(ExitOutcome::Deduplicated { record, .. })) => {
@@ -3295,6 +3299,7 @@ impl ResumeTarget {
         match self.prev.runtime {
             JobRuntime::Rvisor => Ok(()),
             JobRuntime::Bare => Err("a `bare` job has no snapshot: it cannot be resumed"),
+            JobRuntime::Vivid => Err("runtime `vivid` is reserved and not yet implemented"),
         }
     }
 
@@ -3896,6 +3901,9 @@ fn parse_job_runtime(s: &str) -> Result<JobRuntime, CreateParseError> {
         "rustvm" => Err(CreateParseError::UnsupportedRuntime(
             "runtime `rustvm` is reserved and not yet implemented".to_owned(),
         )),
+        "vivid" => Err(CreateParseError::UnsupportedRuntime(
+            "runtime `vivid` is reserved and not yet implemented".to_owned(),
+        )),
         other => Err(CreateParseError::InvalidRequest(format!(
             "invalid runtime `{other}`: expected `rvisor` or `bare`"
         ))),
@@ -3940,6 +3948,7 @@ pub(crate) const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
