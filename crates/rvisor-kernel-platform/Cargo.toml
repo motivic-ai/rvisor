@@ -78,3 +78,7 @@ harness = false
 [[bench]]
 name = "live_handover"
 harness = false
+
+[[bench]]
+name = "guest_ram_copy"
+harness = false

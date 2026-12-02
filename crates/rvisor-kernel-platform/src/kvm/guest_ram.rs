@@ -64,15 +64,19 @@ unsafe impl Sync for RamMapping {}
 
 /// One region of guest RAM, mapped into this process.
 ///
-/// Byte-wise [`read`](Self::read)/[`write`](Self::write) and the aligned 2-, 4-,
-/// and 8-byte accessors may be used on overlapping bytes from different threads,
+/// [`read`](Self::read)/[`write`](Self::write) (which copy aligned 8-byte words
+/// with 1-byte head and tail accesses, all relaxed) and the aligned 2-, 4-, and
+/// 8-byte accessors may be used on overlapping bytes from different threads,
 /// and the guest writes the same memory outside the language altogether. Rust's
 /// atomic model, like C++'s, does not define racing atomic accesses of different
 /// sizes; this type relies on what its two targets guarantee, that an aligned
 /// 1-, 2-, 4-, or 8-byte load or store on x86-64 and aarch64 is a single access,
 /// so a racing reader sees some mix of old and new bytes and nothing else, and
-/// on the compiler lowering each atomic access to exactly that instruction. No
-/// non-atomic reference to guest memory is ever formed. Callers that need a
+/// on the compiler lowering each atomic access to exactly that instruction.
+/// During a [`write`](Self::write), a concurrent reader may observe any mix of
+/// old and new bytes across the range; the copy as a whole is not atomic, and
+/// relaxed word stores are not ordered against each other or against byte reads.
+/// No non-atomic reference to guest memory is ever formed. Callers that need a
 /// consistent multi-byte value use one aligned accessor of that width.
 pub struct GuestRam {
     mapping: Arc<RamMapping>,
@@ -177,22 +181,26 @@ impl GuestRam {
         self.mapping.len == 0
     }
 
-    /// Copies `out.len()` bytes starting at `offset` out of guest RAM.
-    pub fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), PlatformError> {
-        let len = u64::try_from(out.len()).map_err(|_| PlatformError::InvalidArgument)?;
+    #[inline]
+    fn checked_range(&self, offset: u64, len: usize) -> Result<usize, PlatformError> {
+        let len = u64::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
         let end = offset
             .checked_add(len)
             .ok_or(PlatformError::InvalidArgument)?;
         if end > self.len() {
             return Err(PlatformError::InvalidArgument);
         }
-        if out.is_empty() {
-            return Ok(());
-        }
-        let off = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
+        usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)
+    }
+
+    /// # Safety
+    ///
+    /// `off + out.len() <= self.mapping.len`.
+    #[inline]
+    unsafe fn load_bytes(&self, off: usize, out: &mut [u8]) {
         // SAFETY: `self.mapping.base` points to a `MAP_SHARED` mapping of
         // `self.mapping.len` bytes kept mapped for the lifetime of
-        // `self.mapping`, and `off + out.len() <= self.mapping.len`.
+        // `self.mapping`, and the caller keeps `off + out.len()` within it.
         // `AtomicU8` has size and alignment 1, so each byte pointer is in
         // bounds and aligned. See `GuestRam` for concurrent access.
         unsafe {
@@ -201,25 +209,16 @@ impl GuestRam {
                 *dst = AtomicU8::from_ptr(src.add(i)).load(Ordering::Relaxed);
             }
         }
-        Ok(())
     }
 
-    /// Copies `data` into guest RAM starting at `offset`.
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), PlatformError> {
-        let len = u64::try_from(data.len()).map_err(|_| PlatformError::InvalidArgument)?;
-        let end = offset
-            .checked_add(len)
-            .ok_or(PlatformError::InvalidArgument)?;
-        if end > self.len() {
-            return Err(PlatformError::InvalidArgument);
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        let off = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
+    /// # Safety
+    ///
+    /// `off + data.len() <= self.mapping.len`.
+    #[inline]
+    unsafe fn store_bytes(&self, off: usize, data: &[u8]) {
         // SAFETY: `self.mapping.base` points to a writable `MAP_SHARED` mapping
         // of `self.mapping.len` bytes kept mapped for the lifetime of
-        // `self.mapping`, and `off + data.len() <= self.mapping.len`.
+        // `self.mapping`, and the caller keeps `off + data.len()` within it.
         // `AtomicU8` has size and alignment 1, so each byte pointer is in
         // bounds and aligned. See `GuestRam` for concurrent access.
         unsafe {
@@ -228,6 +227,104 @@ impl GuestRam {
                 AtomicU8::from_ptr(dst.add(i)).store(byte, Ordering::Relaxed);
             }
         }
+    }
+
+    /// # Safety
+    ///
+    /// `off + 8 * out.len() <= self.mapping.len`, and `off` is a multiple of 8
+    /// unless `out` is empty.
+    #[inline]
+    unsafe fn load_words(&self, off: usize, out: &mut [[u8; 8]]) {
+        // SAFETY: `self.mapping.base` is page-aligned (from `mmap`) and kept
+        // mapped for the lifetime of `self.mapping`. The caller keeps every
+        // word within `self.mapping.len`, and where a word is loaded `off` is
+        // a multiple of 8, so `base.add(off).cast::<u64>().add(i)` is in
+        // bounds and 8-byte aligned, matching `AtomicU64`. See `GuestRam` for
+        // concurrent access.
+        unsafe {
+            let src = self.mapping.base.add(off).cast::<u64>();
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = AtomicU64::from_ptr(src.add(i))
+                    .load(Ordering::Relaxed)
+                    .to_ne_bytes();
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `off + 8 * data.len() <= self.mapping.len`, and `off` is a multiple of 8
+    /// unless `data` is empty.
+    #[inline]
+    unsafe fn store_words(&self, off: usize, data: &[[u8; 8]]) {
+        // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
+        // mapping kept mapped for the lifetime of `self.mapping`. The caller
+        // keeps every word within `self.mapping.len`, and where a word is
+        // stored `off` is a multiple of 8, so
+        // `base.add(off).cast::<u64>().add(i)` is in bounds and 8-byte
+        // aligned, matching `AtomicU64`. See `GuestRam` for concurrent access.
+        unsafe {
+            let dst = self.mapping.base.add(off).cast::<u64>();
+            for (i, &word) in data.iter().enumerate() {
+                AtomicU64::from_ptr(dst.add(i)).store(u64::from_ne_bytes(word), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Copies `out.len()` bytes starting at `offset` out of guest RAM.
+    pub fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), PlatformError> {
+        let off = self.checked_range(offset, out.len())?;
+        let head = (off.wrapping_neg() & 7).min(out.len());
+        let (head_bytes, rest) = out.split_at_mut(head);
+        let (words, tail_bytes) = rest.as_chunks_mut::<8>();
+        let tail_off = off + head + 8 * words.len();
+        // SAFETY: the three pieces are consecutive and together cover
+        // `off..off + out.len()`, which `checked_range` found inside the
+        // mapping. If `words` is not empty, `head` was not cut short by
+        // `min`, so `off + head` is a multiple of 8.
+        unsafe {
+            self.load_bytes(off, head_bytes);
+            self.load_words(off + head, words);
+            self.load_bytes(tail_off, tail_bytes);
+        }
+        Ok(())
+    }
+
+    /// Copies `data` into guest RAM starting at `offset`.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), PlatformError> {
+        let off = self.checked_range(offset, data.len())?;
+        let head = (off.wrapping_neg() & 7).min(data.len());
+        let (head_bytes, rest) = data.split_at(head);
+        let (words, tail_bytes) = rest.as_chunks::<8>();
+        let tail_off = off + head + 8 * words.len();
+        // SAFETY: the three pieces are consecutive and together cover
+        // `off..off + data.len()`, which `checked_range` found inside the
+        // mapping. If `words` is not empty, `head` was not cut short by
+        // `min`, so `off + head` is a multiple of 8.
+        unsafe {
+            self.store_bytes(off, head_bytes);
+            self.store_words(off + head, words);
+            self.store_bytes(tail_off, tail_bytes);
+        }
+        self.mark_written(off, data.len());
+        Ok(())
+    }
+
+    /// The byte-at-a-time copy `read` replaced, kept as the benchmark's baseline.
+    #[doc(hidden)]
+    pub fn read_bytewise(&self, offset: u64, out: &mut [u8]) -> Result<(), PlatformError> {
+        let off = self.checked_range(offset, out.len())?;
+        // SAFETY: `checked_range` found `off..off + out.len()` inside the mapping.
+        unsafe { self.load_bytes(off, out) };
+        Ok(())
+    }
+
+    /// The byte-at-a-time copy `write` replaced, kept as the benchmark's baseline.
+    #[doc(hidden)]
+    pub fn write_bytewise(&self, offset: u64, data: &[u8]) -> Result<(), PlatformError> {
+        let off = self.checked_range(offset, data.len())?;
+        // SAFETY: `checked_range` found `off..off + data.len()` inside the mapping.
+        unsafe { self.store_bytes(off, data) };
         self.mark_written(off, data.len());
         Ok(())
     }
@@ -685,6 +782,210 @@ mod tests {
                 Err(PlatformError::InvalidArgument)
             );
         }
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn read_write_small_offsets_and_lengths_preserve_sentinels() {
+        let (host, region, ram) = alloc_ram(1);
+        const WINDOW: usize = 128;
+        let sentinel: Vec<u8> = (0..WINDOW)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(0xa5))
+            .collect();
+
+        for offset in 0u64..=16 {
+            let off = offset as usize;
+            for len in 0usize..=40 {
+                let payload: Vec<u8> = (0..len)
+                    .map(|i| {
+                        sentinel[off + i]
+                            .wrapping_add(1)
+                            .wrapping_add((i as u8).wrapping_mul(13) % 250)
+                    })
+                    .collect();
+
+                ram.write_bytewise(0, &sentinel).expect("init sentinel");
+                ram.write(offset, &payload).expect("write");
+
+                let mut got = vec![0u8; len];
+                ram.read(offset, &mut got).expect("read");
+                assert_eq!(got, payload, "offset={offset} len={len}");
+
+                let mut expected = sentinel.clone();
+                expected[off..off + len].copy_from_slice(&payload);
+
+                let mut window_bw = vec![0u8; WINDOW];
+                ram.read_bytewise(0, &mut window_bw).expect("read_bytewise");
+                assert_eq!(
+                    window_bw, expected,
+                    "bytewise check offset={offset} len={len}"
+                );
+
+                let mut window_word = vec![0u8; WINDOW];
+                ram.read(0, &mut window_word).expect("read window");
+                assert_eq!(
+                    window_word, expected,
+                    "word check offset={offset} len={len}"
+                );
+
+                // Cross-check word `read` against `write_bytewise`.
+                ram.write_bytewise(0, &sentinel).expect("reset sentinel");
+                ram.write_bytewise(offset, &payload)
+                    .expect("write_bytewise");
+                let mut got_from_bw = vec![0u8; len];
+                ram.read(offset, &mut got_from_bw).expect("read from bw");
+                assert_eq!(got_from_bw, payload, "from bw offset={offset} len={len}");
+            }
+        }
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn read_write_large_lengths_match_reference() {
+        let ps = crate::sys::host_page_size();
+        let lengths = [4095usize, 4096, 4097, 65543];
+        let offsets = [0u64, 1, 3, 7, 8, 4095, 4096, 4099];
+        let max_end = offsets.iter().copied().max().expect("max off") as usize
+            + lengths.iter().copied().max().expect("max len");
+        let pages = max_end.div_ceil(ps) + 1;
+        let (host, region, ram) = alloc_ram(pages);
+        let total = ram.len() as usize;
+
+        let mut reference: Vec<u8> = (0..total)
+            .map(|i| (i.wrapping_mul(29).wrapping_add(0x3c)) as u8)
+            .collect();
+        ram.write_bytewise(0, &reference).expect("init reference");
+
+        let mut whole = vec![0u8; total];
+        let mut whole_bw = vec![0u8; total];
+        let mut seed = 1u8;
+        for &offset in &offsets {
+            let off = offset as usize;
+            for &len in &lengths {
+                seed = seed.wrapping_add(17);
+                let payload: Vec<u8> = (0..len)
+                    .map(|i| (i as u8).wrapping_mul(11).wrapping_add(seed))
+                    .collect();
+
+                reference[off..off + len].copy_from_slice(&payload);
+                ram.write(offset, &payload).expect("write");
+
+                let mut got = vec![0u8; len];
+                ram.read(offset, &mut got).expect("read");
+                assert_eq!(got, payload, "offset={offset} len={len}");
+
+                ram.read(0, &mut whole).expect("read whole");
+                assert_eq!(whole, reference, "whole word offset={offset} len={len}");
+
+                ram.read_bytewise(0, &mut whole_bw)
+                    .expect("read whole bytewise");
+                assert_eq!(whole_bw, reference, "whole bw offset={offset} len={len}");
+            }
+        }
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn read_write_mapping_end_and_one_past_end() {
+        let (host, region, ram) = alloc_ram(2);
+        let len = ram.len();
+        let total = len as usize;
+
+        let sentinel: Vec<u8> = (0..total)
+            .map(|i| (i.wrapping_mul(43).wrapping_add(0x55)) as u8)
+            .collect();
+        ram.write(0, &sentinel).expect("init sentinel");
+        let _ = drain(&ram);
+
+        for copy_len in [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 31, 33] {
+            let start = len - copy_len as u64;
+            let payload: Vec<u8> = (0..copy_len)
+                .map(|i| (i as u8).wrapping_mul(19).wrapping_add(copy_len as u8))
+                .collect();
+
+            ram.write(start, &payload).expect("write at exact end");
+            let mut got = vec![0u8; copy_len];
+            ram.read(start, &mut got).expect("read at exact end");
+            assert_eq!(got, payload, "exact end copy_len={copy_len}");
+            let _ = drain(&ram);
+
+            let reject_payload = vec![0xffu8; copy_len];
+            assert_eq!(
+                ram.write(start + 1, &reject_payload),
+                Err(PlatformError::InvalidArgument),
+                "write past end copy_len={copy_len}"
+            );
+            assert!(drain(&ram).is_empty(), "failed write must not mark pages");
+
+            let mut read_buf = vec![0xeeu8; copy_len];
+            assert_eq!(
+                ram.read(start + 1, &mut read_buf),
+                Err(PlatformError::InvalidArgument),
+                "read past end copy_len={copy_len}"
+            );
+            assert_eq!(read_buf, vec![0xeeu8; copy_len]);
+
+            let mut check = vec![0u8; copy_len];
+            ram.read(start, &mut check).expect("verify unchanged");
+            assert_eq!(check, payload, "failed write altered mapping");
+        }
+
+        // Verify bytes before the largest tail write (33 bytes) remained sentinel.
+        let mut prefix = vec![0u8; total - 33];
+        ram.read(0, &mut prefix).expect("read prefix");
+        assert_eq!(prefix, sentinel[..total - 33]);
+
+        assert_eq!(ram.write(len, &[]), Ok(()));
+        assert_eq!(ram.read(len, &mut []), Ok(()));
+        assert!(drain(&ram).is_empty());
+        assert_eq!(ram.write(len, &[1]), Err(PlatformError::InvalidArgument));
+        assert_eq!(ram.read(len, &mut [0]), Err(PlatformError::InvalidArgument));
+        assert_eq!(
+            ram.write(u64::MAX, &[1]),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.read(u64::MAX, &mut [0]),
+            Err(PlatformError::InvalidArgument)
+        );
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn write_straddling_page_boundary_marks_same_pages_as_bytewise() {
+        let ps = crate::sys::host_page_size() as u64;
+        let (host, region, ram) = alloc_ram(4);
+
+        // One byte on page 0 and one byte on page 1.
+        ram.write(ps - 1, &[0xaa, 0xbb]).expect("word write");
+        let pages_word = drain(&ram);
+        ram.write_bytewise(ps - 1, &[0xcc, 0xdd])
+            .expect("bytewise write");
+        let pages_bw = drain(&ram);
+        assert_eq!(pages_word, vec![0, 1]);
+        assert_eq!(pages_word, pages_bw);
+
+        // One byte on page 0, all of page 1 (word loop), and one byte on page 2.
+        let span = vec![0x5au8; ps as usize + 2];
+        ram.write(ps - 1, &span).expect("multi-page word write");
+        let pages_word = drain(&ram);
+        ram.write_bytewise(ps - 1, &span)
+            .expect("multi-page bytewise write");
+        let pages_bw = drain(&ram);
+        assert_eq!(pages_word, vec![0, 1, 2]);
+        assert_eq!(pages_word, pages_bw);
+
+        let mut buf = vec![0u8; ps as usize + 2];
+        ram.read(ps - 1, &mut buf).expect("read straddling");
+        assert!(drain(&ram).is_empty());
 
         drop(ram);
         host.release_region(region.id).expect("release_region");
