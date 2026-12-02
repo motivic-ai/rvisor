@@ -3322,6 +3322,12 @@ mod tests {
         assert_eq!(resumed.job_id, job_id);
         assert!(!resumed.deduplicated);
         assert_eq!(log.next_sequence(), limit);
+
+        log.next_sequence = limit + 1;
+        assert!(matches!(
+            append(&mut log, test_create_request(JobKind::Sandbox, 3)),
+            Err(LogError::CounterOverflow("job_sequence"))
+        ));
     }
 
     #[test]

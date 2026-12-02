@@ -115,32 +115,9 @@ pub struct AliasBinding {
     pub updated_at_unix_ms: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct JobHomeNetwork {
-    pub(crate) id: u64,
-    private: bool,
-}
-
-impl JobHomeNetwork {
-    pub(crate) fn resolve(
-        job: JobId,
-        placement: Option<rvisor_protocol::PlacementRecord>,
-        tenant: TenantId,
-    ) -> Result<Self, DirectoryError> {
-        let id = match placement {
-            Some(p) if p.network_id == 0 => {
-                return Ok(Self {
-                    id: tenant,
-                    private: false,
-                });
-            }
-            Some(p) => p.network_id,
-            None => job.private_network_id().ok_or_else(|| {
-                DirectoryError::InvalidInput("job has no private network id".into())
-            })?,
-        };
-        Ok(Self { id, private: true })
-    }
+pub(crate) fn private_network_id(job: JobId) -> Result<u64, DirectoryError> {
+    job.private_network_id()
+        .ok_or_else(|| DirectoryError::InvalidInput("job has no private network id".into()))
 }
 
 #[derive(Default)]
@@ -151,7 +128,6 @@ struct AliasStoreInner {
 
 struct NetworkAliases {
     tenant_id: TenantId,
-    private_job: Option<JobId>,
     aliases: HashMap<String, JobId>,
 }
 
@@ -198,29 +174,13 @@ impl TenantAliasDirectory {
         raw_alias: &str,
         job_id: JobId,
     ) -> Result<AliasBinding, DirectoryError> {
-        let home = JobHomeNetwork::resolve(job_id, None, tenant_id)?;
-        self.set_with_home(tenant_id, network_id, raw_alias, job_id, home)
-    }
-
-    pub(crate) fn set_with_home(
-        &self,
-        tenant_id: TenantId,
-        network_id: u64,
-        raw_alias: &str,
-        job_id: JobId,
-        home: JobHomeNetwork,
-    ) -> Result<AliasBinding, DirectoryError> {
-        if network_id & rvisor_protocol::MESH_ID_BIT == 0 && network_id != home.id {
+        let home = private_network_id(job_id)?;
+        if network_id & rvisor_protocol::MESH_ID_BIT == 0 && network_id != home {
             return Err(DirectoryError::Forbidden(
                 "a home-network alias must name a job on that network".into(),
             ));
         }
         let alias = normalize_dns_label(raw_alias).map_err(DirectoryError::InvalidAlias)?;
-        if job_id.is_zero() {
-            return Err(DirectoryError::InvalidInput(
-                "alias target job_id must be non-zero".to_owned(),
-            ));
-        }
         let binding = AliasBinding {
             tenant_id,
             network_id,
@@ -229,24 +189,16 @@ impl TenantAliasDirectory {
             updated_at_unix_ms: now_unix_ms(),
         };
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let private_job = (network_id == home.id && home.private).then_some(job_id);
         let network = guard
             .by_network
             .entry(network_id)
             .or_insert_with(|| NetworkAliases {
                 tenant_id,
-                private_job,
                 aliases: HashMap::new(),
             });
-        // The DNS lookup has no tenant or job scope to disambiguate a numeric collision.
         if network.tenant_id != tenant_id {
             return Err(DirectoryError::Forbidden(format!(
                 "network_id {network_id} belongs to another tenant"
-            )));
-        }
-        if network.private_job != private_job {
-            return Err(DirectoryError::Forbidden(format!(
-                "network_id {network_id} has aliases with a different home owner"
             )));
         }
         network.aliases.insert(alias.clone(), job_id);

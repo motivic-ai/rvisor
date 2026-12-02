@@ -1878,6 +1878,13 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     assert_ne!(job_a, job_b);
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_b);
 
+    assert_eq!(
+        server
+            .aliases()
+            .lookup_by_network(job_a.private_network_id().unwrap(), "web"),
+        None
+    );
+
     // 3. Replay A's CreateSandbox request_id with name="web": must return deduplicated A
     //    WITHOUT rolling back "web" -> A!
     let replay_a1 = client

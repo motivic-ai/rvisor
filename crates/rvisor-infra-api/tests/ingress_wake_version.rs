@@ -17,7 +17,7 @@ use rvisor_infra_api::{
     IngressWakeupRequest, IngressWakeupResult, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{Attempt, JobId, LeaderTerm, PlacementEpoch, PlacementRecord};
+use rvisor_protocol::LeaderTerm;
 
 const ADMIN_KEY: &str = "wake-version-admin-key-01";
 const TENANT_ID: u64 = 10;
@@ -1661,10 +1661,9 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
     let key_a = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
     let key_b = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
 
-    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let cfg = ApiConfig::new(
         "127.0.0.1:0".parse().unwrap(),
-        ApiBackend::EmbeddedLog(log.clone()),
+        ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
     )
     .with_api_key(Some(ADMIN_KEY.into()))
     .with_tenants(tenants)
@@ -1679,22 +1678,6 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
     let job2_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job2_resp.status, 201, "body={}", job2_resp.body);
     let job2 = json_str(&job2_resp.body, "job_id").unwrap();
-
-    for id in [&job1, &job2] {
-        log.append_placement(
-            LeaderTerm(1),
-            PlacementRecord::assigned(
-                parse_job_id(id),
-                1,
-                Attempt(1),
-                PlacementEpoch(1),
-                0,
-                0,
-                1_000,
-            ),
-        )
-        .unwrap();
-    }
 
     // 1. Create hostname A with full non-default pool settings and one replica.
     let create_a = http_req(
@@ -2013,10 +1996,6 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
     );
 }
 
-fn parse_job_id(s: &str) -> JobId {
-    s.parse::<JobId>().expect("job id text")
-}
-
 #[test]
 fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
@@ -2033,7 +2012,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(shared_log.clone()),
+            ApiBackend::EmbeddedLog(shared_log),
         )
         .with_api_key(Some(ADMIN_KEY.into()))
         .with_tenants(tenants)
@@ -2042,7 +2021,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     .expect("start api");
     let addr = api.local_addr();
 
-    // Create one real sandbox for tenant 10 (unplaced -> default network 10) and one for tenant 20.
+    // Create a sandbox for each tenant.
     let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job_a_resp.status, 201, "body={}", job_a_resp.body);
     let job_a = json_str(&job_a_resp.body, "job_id").unwrap();
@@ -2050,20 +2029,6 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     let job_b_resp = http_req(addr, Some(&key_b), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job_b_resp.status, 201, "body={}", job_b_resp.body);
     let job_b = json_str(&job_b_resp.body, "job_id").unwrap();
-    shared_log
-        .append_placement(
-            LeaderTerm(1),
-            PlacementRecord::assigned(
-                parse_job_id(&job_b),
-                1,
-                Attempt(1),
-                PlacementEpoch(1),
-                2002,
-                0,
-                1_000,
-            ),
-        )
-        .unwrap();
 
     let lookup = |host: &str| {
         http_req(
@@ -2074,6 +2039,17 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
             "",
         )
     };
+
+    let owned = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        &format!(
+            r#"{{"hostname":"a1.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-foreign-rep","replicas":[{{"job_id":"{job_a}","endpoint":"127.0.0.1:19501"}}]}}}}"#
+        ),
+    );
+    assert_eq!(owned.status, 201, "{}", owned.body);
 
     // Case (a1): Admin writes a foreign tenant's replica on tenant 10's service;
     // tenant 10 omits both `network_id` and `replicas` when adding a second host.
@@ -2101,7 +2077,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         r#"{"hostname":"b1.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-rep"}}"#,
     );
     assert_eq!(
-        r_a1.status, 403,
+        r_a1.status, 404,
         "case (a1) must reject inherited foreign replica; body={}",
         r_a1.body
     );
@@ -2140,7 +2116,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         r#"{"hostname":"b2.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-missing-rep"}}"#,
     );
     assert_eq!(
-        r_a2.status, 403,
+        r_a2.status, 404,
         "case (a2) must reject inherited nonexistent replica; body={}",
         r_a2.body
     );
@@ -2533,18 +2509,18 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
 fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner_pool() {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let tenants = TenantRegistry::new();
-    for (tid, name) in [(10u64, "alpha"), (20u64, "beta")] {
+    for (tid, name) in [(1001u64, "alpha"), (20u64, "beta")] {
         tenants
             .create_tenant(TenantRecord::new(tid, name, TenantQuotaMode::HomeShard))
             .unwrap();
     }
-    let key_a = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let key_a = tenants.issue_api_key(1001, "ka").unwrap().plaintext_key;
     let key_b = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
 
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(shared_log.clone()),
+            ApiBackend::EmbeddedLog(shared_log),
         )
         .with_api_key(Some(ADMIN_KEY.into()))
         .with_tenants(tenants)
@@ -2553,24 +2529,10 @@ fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner
     .expect("start api");
     let addr = api.local_addr();
 
-    // Tenant A creates a real sandbox placed on network 1001 and registers `svc-owned-by-a`.
+    // Tenant 1001 creates a real sandbox and registers `svc-owned-by-a`.
     let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job_a_resp.status, 201, "body={}", job_a_resp.body);
     let job_a = json_str(&job_a_resp.body, "job_id").unwrap();
-    shared_log
-        .append_placement(
-            LeaderTerm(1),
-            PlacementRecord::assigned(
-                parse_job_id(&job_a),
-                1,
-                Attempt(1),
-                PlacementEpoch(1),
-                1001,
-                0,
-                1_000,
-            ),
-        )
-        .unwrap();
 
     let create_a = http_req(
         addr,
