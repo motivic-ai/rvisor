@@ -9,9 +9,9 @@ use std::sync::Arc;
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    BoundAddress, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DataClient,
-    DataError, DataServer, DataServerHandle, DataService, DataServiceConfig, JobId,
-    LocalWalDataLog, ObjectKind, SystemClock,
+    BinWriter, BoundAddress, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
+    DataClient, DataError, DataServer, DataServerHandle, DataService, DataServiceConfig,
+    FLAG_DURABLE, FLAG_GRANT, JobId, LocalWalDataLog, ObjectKind, Opcode, SystemClock,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
@@ -417,4 +417,114 @@ fn a_newer_grant_for_a_job_takes_the_handle_and_an_older_one_is_refused() {
         .unwrap_err();
     assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
     worker.dict_put(dict, &[(b"k", b"w")], false).unwrap();
+}
+
+/// Durable frames sent in one write are not batched across grants: each runs under the handle
+/// it carries, so one job's frame between two of another's is checked against its own grant.
+#[test]
+fn pipelined_durable_frames_each_run_under_their_own_grant() {
+    let node = Node::start();
+    let mut api = node.api();
+    let ring_a = named(&mut api, ObjectKind::Ring, NS, "a");
+    let ring_b = named(&mut api, ObjectKind::Ring, NS, "b");
+    let mut worker = node.worker();
+    let grant_a = node.grant(&[(ring_a, ObjectKind::Ring, DATA_GRANT_OP_BIT1)]);
+    let mut grant_b = node.grant(&[(ring_b, ObjectKind::Ring, DATA_GRANT_OP_BIT1)]);
+    grant_b.job_id = JobId::new(0, 6);
+    let h_a = worker
+        .present_grant(&node.issuer.issue(&grant_a).unwrap())
+        .unwrap();
+    let h_b = worker
+        .present_grant(&node.issuer.issue(&grant_b).unwrap())
+        .unwrap();
+    assert_ne!(h_a, h_b);
+
+    for (item, handle) in [
+        (&b"a1"[..], h_a),
+        (&b"intruder"[..], h_b),
+        (&b"a2"[..], h_a),
+    ] {
+        let mut frame = BinWriter::with_capacity(64);
+        frame.write_u64(ring_a);
+        frame.write_u32(1);
+        frame.write_bytes(item);
+        frame.write_u32(handle);
+        worker
+            .send_pipelined(
+                Opcode::RingAppend,
+                FLAG_DURABLE | FLAG_GRANT,
+                frame.as_slice(),
+            )
+            .unwrap();
+    }
+    worker.flush().unwrap();
+    let results: Vec<_> = (0..3).map(|_| worker.recv_raw().map(|_| ())).collect();
+    assert!(results[0].is_ok() && results[2].is_ok(), "{results:?}");
+    assert!(
+        matches!(results[1], Err(DataError::NotFound(_))),
+        "{results:?}"
+    );
+    let fetched = api.ring_fetch(ring_a, "", 0, 10, 1 << 20, 0).unwrap();
+    assert_eq!(fetched.items.len(), 2);
+}
+
+/// A grant is newer by `(incarnation, epoch)` in that order, not by its epoch.
+#[test]
+fn a_later_incarnation_with_a_lower_epoch_takes_the_handle() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    let mut worker = node.worker();
+    let mut held = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]);
+    held.epoch = PlacementEpoch(2);
+    let handle = worker
+        .present_grant(&node.issuer.issue(&held).unwrap())
+        .unwrap();
+
+    let mut next = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]);
+    next.incarnation = 2;
+    next.epoch = PlacementEpoch(1);
+    let again = worker
+        .present_grant(&node.issuer.issue(&next).unwrap())
+        .unwrap();
+    assert_eq!(again, handle);
+
+    let err = worker
+        .present_grant(&node.issuer.issue(&held).unwrap())
+        .unwrap_err();
+    assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
+}
+
+#[test]
+fn a_futures_write_token_is_answered_only_with_bit_1() {
+    let node = Node::start();
+    let mut api = node.api();
+    let fut = named(&mut api, ObjectKind::Future, NS, "f");
+    let by_api = api.open_object(NS, "f", Some(ObjectKind::Future)).unwrap();
+    assert!(by_api.read_token != 0 && by_api.write_token != 0);
+
+    let mut reader = node.job(&node.grant(&[(fut, ObjectKind::Future, DATA_GRANT_OP_BIT0)]));
+    let opened = reader
+        .open_object(NS, "f", Some(ObjectKind::Future))
+        .unwrap();
+    assert_eq!(opened.read_token, by_api.read_token);
+    assert_eq!(opened.write_token, 0);
+
+    let mut writer = node.job(&node.grant(&[(fut, ObjectKind::Future, DATA_GRANT_OP_BIT1)]));
+    let opened = writer
+        .open_object(NS, "f", Some(ObjectKind::Future))
+        .unwrap();
+    assert_eq!(opened.write_token, by_api.write_token);
+}
+
+/// Open by name has its own comparison of the grant's namespace.
+#[test]
+fn open_by_name_is_refused_under_a_grant_for_another_namespace() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    let mut wrong_ns = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]);
+    wrong_ns.namespace = "tenant-b".into();
+    let mut job = node.job(&wrong_ns);
+    assert!(is_not_found(&job.open_object(NS, "d", None).unwrap_err()));
 }
