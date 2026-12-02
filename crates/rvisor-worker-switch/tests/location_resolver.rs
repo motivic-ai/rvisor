@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use rvisor_worker_switch::{
-    DEFAULT_MAX_ENTRIES, EgressPolicy, InMemoryAliasDirectory, InMemoryNicPort, LocationEntry,
-    LocationFetch, LocationFetchError, LocationLookup, LocationResolverConfig, ManualClock,
-    MeshSet, MockUpstreamResolver, MonotonicClock, NicFrame, RateLimits,
-    ResolvingLocationDirectory, SandboxRegistration, Switch, SwitchConfig, SwitchStats,
-    UdpTunnelTransport, build_ipv6_udp_packet,
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING_PER_REQUESTER, EgressPolicy, InMemoryAliasDirectory,
+    InMemoryNicPort, LocationAnswer, LocationEntry, LocationFetch, LocationFetchError,
+    LocationLookup, LocationResolverConfig, ManualClock, MeshSet, MockUpstreamResolver,
+    MonotonicClock, NicFrame, RateLimits, ResolvingLocationDirectory, SandboxRegistration, Switch,
+    SwitchConfig, SwitchStats, UdpTunnelTransport, build_ipv6_udp_packet,
 };
 
 type FetchResult = Result<Option<LocationEntry>, LocationFetchError>;
@@ -1642,4 +1642,457 @@ fn insert_racing_in_flight_fetch_respects_epoch_and_store_order() {
     assert_eq!(dir.lookup(job_none), Some(inserted_none));
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_none));
     assert!(rx.try_recv().is_err());
+}
+
+// ============================================================================
+// Per-requester bound on outstanding fetches
+// ============================================================================
+
+fn gated_directory(
+    fake: &Arc<FakeLocationFetch>,
+    clock: &Arc<ManualClock>,
+    cfg: LocationResolverConfig,
+) -> ResolvingLocationDirectory {
+    ResolvingLocationDirectory::with_clock(
+        Arc::clone(fake) as Arc<dyn LocationFetch>,
+        cfg,
+        Arc::clone(clock) as Arc<dyn MonotonicClock>,
+    )
+}
+
+#[test]
+fn one_requester_cannot_fill_the_queue() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(&fake, &clock, LocationResolverConfig::default());
+    let _guard = fake.release_on_drop();
+
+    let scanner = JobId::new(1, 9_001);
+    let other = JobId::new(1, 9_002);
+    let bound = DEFAULT_MAX_PENDING_PER_REQUESTER;
+    assert_eq!(bound, 32);
+
+    for i in 0..100u64 {
+        let answer = dir.lookup_or_pending_for(JobId::new(1, 20_000 + i), scanner);
+        let expected = if (i as usize) < bound {
+            LocationAnswer::Pending
+        } else {
+            LocationAnswer::Absent
+        };
+        assert_eq!(answer, expected, "scan lookup {i}");
+    }
+    let st = dir.stats();
+    assert_eq!(st.misses_enqueued, 32);
+    assert_eq!(st.misses_dropped_requester, 68);
+    assert_eq!(st.misses_dropped_full, 0);
+    assert_eq!(st.pending, 32);
+    assert_eq!(st.requesters_charged, 1);
+
+    let wanted = JobId::new(1, 30_000);
+    assert_eq!(
+        dir.lookup_or_pending_for(wanted, other),
+        LocationAnswer::Pending
+    );
+    let st = dir.stats();
+    assert_eq!(st.misses_enqueued, 33);
+    assert_eq!(st.pending, 33);
+    assert_eq!(st.requesters_charged, 2);
+
+    // A lookup with no requester is not charged to anyone and is not refused.
+    assert_eq!(
+        dir.lookup_or_pending(JobId::new(1, 30_001)),
+        LocationAnswer::Pending
+    );
+    assert_eq!(dir.stats().requesters_charged, 2);
+
+    fake.release_all();
+    wait_until("queue drains", Duration::from_secs(5), || {
+        dir.stats().pending == 0
+    });
+    let st = dir.stats();
+    assert_eq!(st.requesters_charged, 0);
+    assert_eq!(st.fetches_not_found, 34);
+    let log = fake.call_log();
+    assert_eq!(log.len(), 34);
+    let scanned = log
+        .iter()
+        .filter(|(id, _)| (20_000..20_100).contains(&id.sequence))
+        .count();
+    assert_eq!(scanned, 32);
+    assert_eq!(fake.call_count(wanted), 1);
+}
+
+#[test]
+fn requester_charge_is_released_on_every_exit() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = Arc::new(gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            max_pending_per_requester: 2,
+            ..LocationResolverConfig::default()
+        },
+    ));
+    let _guard = fake.release_on_drop();
+
+    let requester = JobId::new(1, 9_100);
+    let id = |n: u64| JobId::new(1, 40_000 + n);
+    let mut probe = 0u64;
+    let mut dropped = 0u64;
+    let mut assert_at_bound = |what: &str| {
+        probe += 1;
+        dropped += 1;
+        assert_eq!(
+            dir.lookup_or_pending_for(JobId::new(1, 50_000 + probe), requester),
+            LocationAnswer::Absent,
+            "{what}"
+        );
+        assert_eq!(dir.stats().misses_dropped_requester, dropped, "{what}");
+        assert_eq!(dir.stats().pending, 2, "{what}");
+    };
+    let enqueue = |n: u64| {
+        assert_eq!(
+            dir.lookup_or_pending_for(id(n), requester),
+            LocationAnswer::Pending,
+            "enqueue {n}"
+        );
+    };
+
+    // One fetch in flight, one queued: the bound.
+    enqueue(1);
+    enqueue(2);
+    fake.wait_for_entered(id(1), 1, Duration::from_secs(5));
+    assert_at_bound("two outstanding");
+
+    // Present.
+    fake.release_once(id(1), Ok(Some(entry(id(1), 10, 7_101, 1))));
+    wait_until("present settles", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 1
+    });
+    enqueue(3);
+    fake.wait_for_entered(id(2), 1, Duration::from_secs(5));
+    assert_at_bound("after present");
+
+    // Absent.
+    fake.release_once(id(2), Ok(None));
+    wait_until("absent settles", Duration::from_secs(5), || {
+        dir.stats().fetches_not_found == 1
+    });
+    enqueue(4);
+    fake.wait_for_entered(id(3), 1, Duration::from_secs(5));
+    assert_at_bound("after absent");
+
+    // Error.
+    fake.release_once(id(3), Err(LocationFetchError::new("down")));
+    wait_until("error settles", Duration::from_secs(5), || {
+        dir.stats().fetches_failed == 1
+    });
+    enqueue(5);
+    fake.wait_for_entered(id(4), 1, Duration::from_secs(5));
+    assert_at_bound("after error");
+
+    // Discarded by `invalidate`: the charge stays until the fetch returns.
+    dir.invalidate(id(4));
+    assert_at_bound("invalidated, still in flight");
+    fake.release_once(id(4), Ok(Some(entry(id(4), 10, 7_104, 1))));
+    wait_until("invalidated fetch returns", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 2
+    });
+    assert_eq!(dir.lookup(id(4)), None);
+    assert_eq!(fake.call_count(id(4)), 1);
+    fake.wait_for_entered(id(5), 1, Duration::from_secs(5));
+    // The plain lookup above enqueued id(4) again, charged to nobody.
+    assert_eq!(dir.stats().pending, 2);
+    assert_eq!(dir.stats().requesters_charged, 1);
+    enqueue(6);
+
+    // Discarded by `on_worker_departed`.
+    dir.on_worker_departed(10);
+    fake.release_once(id(5), Ok(Some(entry(id(5), 10, 7_105, 1))));
+    wait_until("departed fetch returns", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 3
+    });
+    // Outstanding now: id(4) again (nobody's) in flight, id(6) queued.
+    fake.wait_for_entered(id(4), 2, Duration::from_secs(5));
+    enqueue(7);
+    assert_eq!(dir.stats().pending, 3);
+    probe += 1;
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 50_000 + probe), requester),
+        LocationAnswer::Absent
+    );
+
+    // `stop()` drops the queued ones at once; the fetch in flight is nobody's.
+    let stopper = {
+        let dir = Arc::clone(&dir);
+        thread::spawn(move || dir.stop())
+    };
+    wait_until("queued fetches dropped", Duration::from_secs(5), || {
+        dir.stats().pending == 1
+    });
+    assert_eq!(dir.stats().requesters_charged, 0);
+    fake.release_all();
+    stopper.join().unwrap();
+    assert_eq!(dir.stats().pending, 0);
+    assert_eq!(dir.stats().requesters_charged, 0);
+}
+
+#[test]
+fn requester_charge_of_a_fetch_in_flight_at_stop_is_released() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = Arc::new(gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            ..LocationResolverConfig::default()
+        },
+    ));
+    let _guard = fake.release_on_drop();
+
+    let requester = JobId::new(1, 9_150);
+    let first = JobId::new(1, 41_000);
+    for n in 0..3u64 {
+        assert_eq!(
+            dir.lookup_or_pending_for(JobId::new(1, 41_000 + n), requester),
+            LocationAnswer::Pending
+        );
+    }
+    fake.wait_for_entered(first, 1, Duration::from_secs(5));
+    let stopper = {
+        let dir = Arc::clone(&dir);
+        thread::spawn(move || dir.stop())
+    };
+    wait_until("queued fetches dropped", Duration::from_secs(5), || {
+        dir.stats().pending == 1
+    });
+    assert_eq!(dir.stats().requesters_charged, 1);
+    fake.release_all();
+    stopper.join().unwrap();
+    assert_eq!(dir.stats().pending, 0);
+    assert_eq!(dir.stats().requesters_charged, 0);
+}
+
+#[test]
+fn an_outstanding_fetch_is_shared_without_a_charge() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            max_pending_per_requester: 2,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard = fake.release_on_drop();
+
+    let a = JobId::new(1, 9_200);
+    let b = JobId::new(1, 9_201);
+    let id = |n: u64| JobId::new(1, 42_000 + n);
+
+    // A enqueues Y; B asks for Y and is not charged: B can still enqueue its full bound.
+    assert_eq!(dir.lookup_or_pending_for(id(1), a), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(1), b), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(2), b), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(3), b), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(4), b), LocationAnswer::Absent);
+    assert_eq!(dir.stats().misses_dropped_requester, 1);
+
+    // A reaches its bound, then asks for an ID that B enqueued: shared, not refused.
+    assert_eq!(dir.lookup_or_pending_for(id(5), a), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(6), a), LocationAnswer::Absent);
+    assert_eq!(dir.stats().misses_dropped_requester, 2);
+    assert_eq!(dir.lookup_or_pending_for(id(2), a), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(5), a), LocationAnswer::Pending);
+    let st = dir.stats();
+    assert_eq!(st.misses_dropped_requester, 2);
+    assert_eq!(st.misses_enqueued, 4);
+    assert_eq!(st.pending, 4);
+    assert_eq!(st.requesters_charged, 2);
+}
+
+#[test]
+fn a_refresh_is_not_charged_and_not_refused_at_the_requester_bound() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            max_pending_per_requester: 1,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard = fake.release_on_drop();
+
+    let requester = JobId::new(1, 9_300);
+    let served = JobId::new(1, 43_000);
+    let held = entry(served, 10, 7_300, 1);
+    assert!(dir.insert(held));
+
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 43_001), requester),
+        LocationAnswer::Pending
+    );
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 43_002), requester),
+        LocationAnswer::Absent
+    );
+
+    clock.set_ms(1_000 + 11_000);
+    assert_eq!(
+        dir.lookup_or_pending_for(served, requester),
+        LocationAnswer::Found(held)
+    );
+    let st = dir.stats();
+    assert_eq!(st.stale_hits, 1);
+    assert_eq!(st.misses_enqueued, 2);
+    assert_eq!(st.misses_dropped_requester, 1);
+    assert_eq!(st.pending, 2);
+    assert_eq!(st.requesters_charged, 1);
+}
+
+#[test]
+fn requester_bound_of_zero_is_one_and_above_max_pending_is_max_pending() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let requester = JobId::new(1, 9_400);
+
+    let fake = FakeLocationFetch::new_all_blocked();
+    let dir = gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            max_pending_per_requester: 0,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard = fake.release_on_drop();
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 44_000), requester),
+        LocationAnswer::Pending
+    );
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 44_001), requester),
+        LocationAnswer::Absent
+    );
+    assert_eq!(dir.stats().misses_dropped_requester, 1);
+
+    let fake2 = FakeLocationFetch::new_all_blocked();
+    let dir2 = gated_directory(
+        &fake2,
+        &clock,
+        LocationResolverConfig {
+            max_pending: 4,
+            max_pending_per_requester: 100,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard2 = fake2.release_on_drop();
+    for n in 0..4u64 {
+        assert_eq!(
+            dir2.lookup_or_pending_for(JobId::new(1, 44_100 + n), requester),
+            LocationAnswer::Pending
+        );
+    }
+    assert_eq!(
+        dir2.lookup_or_pending_for(JobId::new(1, 44_104), requester),
+        LocationAnswer::Absent
+    );
+    let st = dir2.stats();
+    assert_eq!(st.misses_dropped_requester, 1);
+    assert_eq!(st.misses_dropped_full, 0);
+}
+
+#[test]
+fn requester_charges_return_to_zero_under_concurrent_lookups_and_invalidation() {
+    const REQUESTERS: u64 = 4;
+    const BOUND: usize = 4;
+    const IDS: u64 = 48;
+    const ROUNDS: u64 = 3_000;
+
+    let fake = FakeLocationFetch::new();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = Arc::new(gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            max_pending_per_requester: BOUND,
+            negative_ttl: Duration::ZERO,
+            ..LocationResolverConfig::default()
+        },
+    ));
+    let _guard = fake.release_on_drop();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let disturber = {
+        let dir = Arc::clone(&dir);
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            let mut n = 0u64;
+            while !done.load(Ordering::Acquire) {
+                dir.invalidate(JobId::new(1, 60_000 + n % IDS));
+                if n.is_multiple_of(16) {
+                    dir.on_worker_departed(10);
+                }
+                n += 1;
+                thread::yield_now();
+            }
+        })
+    };
+    let mut handles = Vec::new();
+    for r in 0..REQUESTERS {
+        let dir = Arc::clone(&dir);
+        handles.push(thread::spawn(move || {
+            let requester = JobId::new(1, 9_500 + r);
+            let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(r + 1);
+            for _ in 0..ROUNDS {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let _ = dir.lookup_or_pending_for(JobId::new(1, 60_000 + x % IDS), requester);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    disturber.join().unwrap();
+
+    wait_until("queue drains", Duration::from_secs(10), || {
+        dir.stats().pending == 0
+    });
+    let st = dir.stats();
+    assert_eq!(st.requesters_charged, 0);
+    assert_eq!(
+        st.misses_enqueued,
+        st.fetches_ok + st.fetches_not_found + st.fetches_failed
+    );
+    assert_eq!(st.misses_enqueued as usize, fake.fetches_left());
+
+    // Every requester has its whole bound again.
+    {
+        let mut gate = fake.state.lock().unwrap();
+        gate.default_blocked = true;
+    }
+    for r in 0..REQUESTERS {
+        let requester = JobId::new(1, 9_500 + r);
+        for n in 0..BOUND as u64 {
+            assert_eq!(
+                dir.lookup_or_pending_for(JobId::new(1, 70_000 + r * 100 + n), requester),
+                LocationAnswer::Pending,
+                "requester {r} slot {n}"
+            );
+        }
+        assert_eq!(
+            dir.lookup_or_pending_for(JobId::new(1, 70_000 + r * 100 + 99), requester),
+            LocationAnswer::Absent
+        );
+    }
 }

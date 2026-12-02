@@ -58,9 +58,10 @@ pub use location::{
     MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
 };
 pub use location_resolver::{
-    DEFAULT_ERROR_BACKOFF, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING, DEFAULT_MAX_STALE,
-    DEFAULT_NEGATIVE_TTL, DEFAULT_REFRESH_AFTER, DEFAULT_WORKERS, LocationFetch,
-    LocationFetchError, LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
+    DEFAULT_ERROR_BACKOFF, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING,
+    DEFAULT_MAX_PENDING_PER_REQUESTER, DEFAULT_MAX_STALE, DEFAULT_NEGATIVE_TTL,
+    DEFAULT_REFRESH_AFTER, DEFAULT_WORKERS, LocationFetch, LocationFetchError,
+    LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
 };
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,

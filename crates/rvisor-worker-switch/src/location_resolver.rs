@@ -23,6 +23,19 @@
 //!
 //! - **`max_pending` (default 1024):** caps total outstanding fetches (queued plus in flight).
 //!   When full, new misses are dropped and counted rather than growing the queue unboundedly.
+//! - **`max_pending_per_requester` (default 32):** caps the outstanding fetches one requester
+//!   caused to be enqueued, for lookups made through
+//!   [`LocationLookup::lookup_or_pending_for`]. A fetch is charged to the requester whose miss
+//!   enqueued it, until it leaves the outstanding set. A requester at its bound gets `Absent`
+//!   for a further unknown ID (counted in `misses_dropped_requester`) and nothing is enqueued.
+//!   A lookup for an ID that is already queued or in flight shares that fetch and is never
+//!   charged or refused; the refresh of an entry that is being served is not charged either
+//!   (the table bounds how many of those exist). So a sandbox scanning unknown IDs occupies at
+//!   most this many queue slots, and another sandbox's fetch waits behind at most this many
+//!   per scanning sandbox instead of finding the whole queue taken. The queue itself stays
+//!   first-in first-out. A requester may be unregistered while its fetches are outstanding:
+//!   each charge is released when its fetch settles, and a sandbox registered again under the
+//!   same job ID meanwhile inherits what is still outstanding.
 //! - **`max_entries` (default 65 536):** caps total entries in the table (positive, negative,
 //!   and error marks). Entries live in a slab indexed by `HashMap<JobId, usize>` and linked into
 //!   two intrusive doubly linked lists ordered from oldest-stored (front) to most-recently-stored
@@ -89,6 +102,8 @@ pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(1);
 pub const DEFAULT_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 /// Default cap on queued plus in-flight background fetches.
 pub const DEFAULT_MAX_PENDING: usize = 1024;
+/// Default cap on outstanding fetches charged to one requester.
+pub const DEFAULT_MAX_PENDING_PER_REQUESTER: usize = 32;
 /// Default cap on total entries held in the in-memory directory table.
 pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
 /// Default number of background resolver threads.
@@ -147,8 +162,12 @@ pub struct LocationResolverConfig {
     pub negative_ttl: Duration,
     /// Per-job backoff after an `Err` fetch result before querying again.
     pub error_backoff: Duration,
-    /// Maximum number of distinct job IDs queued or in flight simultaneously.
+    /// Maximum number of distinct job IDs queued or in flight simultaneously, whoever asked.
     pub max_pending: usize,
+    /// Maximum number of those that one requester's misses may have enqueued (see
+    /// [`LocationLookup::lookup_or_pending_for`]). 0 is treated as 1; a value above
+    /// `max_pending` as `max_pending`.
+    pub max_pending_per_requester: usize,
     /// Maximum total entries (positive, negative, and error marks) kept in memory.
     pub max_entries: usize,
     /// Number of background resolver threads (clamped to at least 1).
@@ -163,6 +182,7 @@ impl Default for LocationResolverConfig {
             negative_ttl: DEFAULT_NEGATIVE_TTL,
             error_backoff: DEFAULT_ERROR_BACKOFF,
             max_pending: DEFAULT_MAX_PENDING,
+            max_pending_per_requester: DEFAULT_MAX_PENDING_PER_REQUESTER,
             max_entries: DEFAULT_MAX_ENTRIES,
             workers: DEFAULT_WORKERS,
         }
@@ -180,6 +200,9 @@ pub struct LocationResolverStats {
     pub misses_enqueued: u64,
     /// Lookups that wanted to enqueue a fetch but were dropped because `max_pending` was reached.
     pub misses_dropped_full: u64,
+    /// Lookups that wanted to enqueue a fetch but were dropped because their requester already
+    /// had `max_pending_per_requester` fetches outstanding.
+    pub misses_dropped_requester: u64,
     /// Lookups suppressed by an active negative (`Ok(None)`) or error-backoff (`Err`) mark.
     pub negative_hits: u64,
     /// Background fetches that completed with `Ok(Some(_))`.
@@ -196,6 +219,8 @@ pub struct LocationResolverStats {
     pub entries: usize,
     /// Current number of job IDs queued or in flight in the resolver.
     pub pending: usize,
+    /// Current number of requesters with at least one outstanding fetch charged to them.
+    pub requesters_charged: usize,
 }
 
 type WakeHook = Arc<dyn Fn(JobId) + Send + Sync>;
@@ -207,6 +232,7 @@ struct ResolvedConfig {
     negative_ttl_ms: u64,
     error_backoff_ms: u64,
     max_pending: usize,
+    max_pending_per_requester: usize,
     max_entries: usize,
 }
 
@@ -220,6 +246,10 @@ impl ResolvedConfig {
             negative_ttl_ms: duration_to_ms(cfg.negative_ttl),
             error_backoff_ms: duration_to_ms(cfg.error_backoff),
             max_pending: cfg.max_pending,
+            max_pending_per_requester: cfg
+                .max_pending_per_requester
+                .max(1)
+                .min(cfg.max_pending.max(1)),
             max_entries: cfg.max_entries,
         }
     }
@@ -504,6 +534,8 @@ enum OutstandingState {
         /// Whether settling this fetch must invoke `on_resolved` (true whenever no servable
         /// entry existed when enqueued or a caller observed `Pending`).
         notify_on_settle: bool,
+        /// The requester whose miss enqueued this fetch, if it was made on behalf of one.
+        charged_to: Option<JobId>,
     },
     InFlight {
         /// Monotonic positive-store sequence number when this fetch was popped by a worker.
@@ -517,6 +549,8 @@ enum OutstandingState {
         /// Whether settling this fetch must invoke `on_resolved` (true whenever no servable
         /// entry existed when the fetch started or a caller observed `Pending`).
         notify_on_settle: bool,
+        /// Carried over from `Queued`.
+        charged_to: Option<JobId>,
     },
 }
 
@@ -526,6 +560,9 @@ struct Inner {
     departure_gen: u64,
     pending_queue: VecDeque<JobId>,
     outstanding: HashMap<JobId, OutstandingState>,
+    /// Outstanding fetches per requester they are charged to. No entry at zero, so at most
+    /// one entry per outstanding fetch.
+    charges: HashMap<JobId, usize>,
     stats: LocationResolverStats,
     on_resolved: Option<WakeHook>,
     stopped: bool,
@@ -540,6 +577,7 @@ impl Inner {
             departure_gen: 0,
             pending_queue: VecDeque::with_capacity(prealloc_pending),
             outstanding: HashMap::with_capacity(prealloc_pending),
+            charges: HashMap::with_capacity(prealloc_pending),
             stats: LocationResolverStats::default(),
             on_resolved: None,
             stopped: false,
@@ -554,19 +592,31 @@ impl Inner {
 
     /// Try to enqueue `job_id` for background resolution.
     ///
+    /// `missing` is false for the refresh of an entry that is being served. A miss made on
+    /// behalf of `requester` is charged to it and refused at its bound; an ID that is already
+    /// outstanding is shared, with no charge.
+    ///
     /// Returns `(is_pending, notify_worker)`:
     /// - `is_pending`: `true` if the directory is not stopped and `job_id` is now queued or in
     ///   flight.
     /// - `notify_worker`: `true` if a new entry was queued and a worker should be notified on the
     ///   condition variable after releasing the lock.
-    fn try_enqueue(&mut self, job_id: JobId, max_pending: usize, missing: bool) -> (bool, bool) {
+    fn try_enqueue(
+        &mut self,
+        job_id: JobId,
+        cfg: &ResolvedConfig,
+        missing: bool,
+        requester: Option<JobId>,
+    ) -> (bool, bool) {
         if self.stopped {
             return (false, false);
         }
         if let Some(existing) = self.outstanding.get_mut(&job_id) {
             if missing {
                 match existing {
-                    OutstandingState::Queued { notify_on_settle }
+                    OutstandingState::Queued {
+                        notify_on_settle, ..
+                    }
                     | OutstandingState::InFlight {
                         notify_on_settle, ..
                     } => {
@@ -576,19 +626,48 @@ impl Inner {
             }
             return (true, false);
         }
-        if self.outstanding.len() >= max_pending {
+        let charged_to = if missing { requester } else { None };
+        if let Some(r) = charged_to
+            && self.charges.get(&r).copied().unwrap_or(0) >= cfg.max_pending_per_requester
+        {
+            self.stats.misses_dropped_requester += 1;
+            return (false, false);
+        }
+        if self.outstanding.len() >= cfg.max_pending {
             self.stats.misses_dropped_full += 1;
             return (false, false);
+        }
+        if let Some(r) = charged_to {
+            *self.charges.entry(r).or_insert(0) += 1;
         }
         self.outstanding.insert(
             job_id,
             OutstandingState::Queued {
                 notify_on_settle: missing,
+                charged_to,
             },
         );
         self.pending_queue.push_back(job_id);
         self.stats.misses_enqueued += 1;
         (true, true)
+    }
+
+    /// Release the charge of a fetch that left `outstanding`.
+    fn release_charge(&mut self, state: Option<OutstandingState>) {
+        let (Some(OutstandingState::Queued { charged_to, .. })
+        | Some(OutstandingState::InFlight { charged_to, .. })) = state
+        else {
+            return;
+        };
+        let Some(requester) = charged_to else {
+            return;
+        };
+        if let Some(n) = self.charges.get_mut(&requester) {
+            *n -= 1;
+            if *n == 0 {
+                self.charges.remove(&requester);
+            }
+        }
     }
 
     /// Store `state` for `job_id`, enforcing `max_entries` when inserting a new key.
@@ -630,9 +709,12 @@ impl Shared {
                 let Some(id) = inner.pending_queue.pop_front() else {
                     continue;
                 };
-                let queued_notify = match inner.outstanding.get(&id) {
-                    Some(OutstandingState::Queued { notify_on_settle }) => *notify_on_settle,
-                    _ => true,
+                let (queued_notify, charged_to) = match inner.outstanding.get(&id) {
+                    Some(OutstandingState::Queued {
+                        notify_on_settle,
+                        charged_to,
+                    }) => (*notify_on_settle, *charged_to),
+                    _ => (true, None),
                 };
                 let no_positive_entry =
                     !matches!(inner.table.get(&id), Some(EntryState::Positive { .. }));
@@ -645,6 +727,7 @@ impl Shared {
                         departure_gen,
                         invalidated: false,
                         notify_on_settle: queued_notify || no_positive_entry,
+                        charged_to,
                     },
                 );
                 id
@@ -660,6 +743,7 @@ impl Shared {
             let wake_hook = {
                 let mut inner = self.lock();
                 let outstanding = inner.outstanding.remove(&job_id);
+                inner.release_charge(outstanding);
                 if inner.stopped {
                     return;
                 }
@@ -669,6 +753,7 @@ impl Shared {
                         departure_gen,
                         invalidated,
                         notify_on_settle,
+                        ..
                     }) => (
                         start_seq,
                         invalidated || departure_gen != inner.departure_gen,
@@ -930,6 +1015,7 @@ impl ResolvingLocationDirectory {
         let mut snap = inner.stats;
         snap.entries = inner.table.len();
         snap.pending = inner.outstanding.len();
+        snap.requesters_charged = inner.charges.len();
         snap
     }
 
@@ -947,7 +1033,8 @@ impl ResolvingLocationDirectory {
                     inner.outstanding.get(&id),
                     Some(OutstandingState::Queued { .. })
                 ) {
-                    inner.outstanding.remove(&id);
+                    let dropped = inner.outstanding.remove(&id);
+                    inner.release_charge(dropped);
                 }
             }
             inner.on_resolved.take()
@@ -976,6 +1063,16 @@ impl LocationLookup for ResolvingLocationDirectory {
     }
 
     fn lookup_or_pending(&self, job_id: JobId) -> LocationAnswer {
+        self.answer(job_id, None)
+    }
+
+    fn lookup_or_pending_for(&self, job_id: JobId, requester: JobId) -> LocationAnswer {
+        self.answer(job_id, Some(requester))
+    }
+}
+
+impl ResolvingLocationDirectory {
+    fn answer(&self, job_id: JobId, requester: Option<JobId>) -> LocationAnswer {
         let now = self.shared.clock.now_ms();
         let cfg = self.shared.config;
 
@@ -995,7 +1092,7 @@ impl LocationLookup for ResolvingLocationDirectory {
                     } else if age < cfg.max_stale_ms {
                         inner.stats.stale_hits += 1;
                         let notify = if now >= retry_after_ms {
-                            inner.try_enqueue(job_id, cfg.max_pending, false).1
+                            inner.try_enqueue(job_id, &cfg, false, requester).1
                         } else {
                             false
                         };
@@ -1004,7 +1101,7 @@ impl LocationLookup for ResolvingLocationDirectory {
                         inner.stats.negative_hits += 1;
                         (LocationAnswer::Absent, false)
                     } else {
-                        let (pending, notify) = inner.try_enqueue(job_id, cfg.max_pending, true);
+                        let (pending, notify) = inner.try_enqueue(job_id, &cfg, true, requester);
                         let ans = if pending {
                             LocationAnswer::Pending
                         } else {
@@ -1021,7 +1118,7 @@ impl LocationLookup for ResolvingLocationDirectory {
                     (LocationAnswer::Absent, false)
                 }
                 Some(EntryState::Negative { .. }) | Some(EntryState::Error { .. }) | None => {
-                    let (pending, notify) = inner.try_enqueue(job_id, cfg.max_pending, true);
+                    let (pending, notify) = inner.try_enqueue(job_id, &cfg, true, requester);
                     let ans = if pending {
                         LocationAnswer::Pending
                     } else {
