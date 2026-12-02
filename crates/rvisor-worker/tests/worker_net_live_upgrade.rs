@@ -1399,6 +1399,76 @@ fn assert_edge_is_quiet(edge: &UdpSocket, unexpected: &str) {
 }
 
 #[test]
+fn net_edge_rejects_own_bound_tunnel_address() {
+    let edge = edge_socket();
+    let mut cfg = NetConfig {
+        edge_addrs: vec![edge.local_addr().unwrap()],
+        ..NetConfig::default()
+    };
+    let bound = WorkerNet::bind(&cfg).unwrap();
+    let addr = bound.tunnel_addr();
+    cfg.edge_addrs.push(addr);
+    let err = bound
+        .start(&cfg, 1, REGION, TEST_KEY)
+        .err()
+        .expect("own edge accepted");
+    assert!(
+        err.to_string()
+            .contains(&format!("--net-edge value `{addr}`")),
+        "{err}"
+    );
+
+    cfg.edge_addrs.pop();
+    let bound = WorkerNet::bind(&cfg).unwrap();
+    assert_ne!(bound.tunnel_addr().port(), cfg.edge_addrs[0].port());
+    bound.start(&cfg, 1, REGION, TEST_KEY).unwrap();
+}
+
+#[test]
+fn net_edge_rejects_own_inherited_tunnel_address_and_active_keeps_forwarding() {
+    let tmp = TempDirGuard::new("own-edge");
+    let edge = edge_socket();
+    let mut cfg = NetConfig {
+        edge_addrs: vec![edge.local_addr().unwrap()],
+        ..NetConfig::default()
+    };
+    let active = WorkerNet::start(&cfg, 1, REGION, TEST_KEY).unwrap();
+    let _sandbox = attach_live_sandbox(
+        &active,
+        tmp.path(),
+        EDGE_JOB,
+        PlacementEpoch(1),
+        Instant::now() + Duration::from_secs(60),
+        None,
+    );
+
+    let addr = active.tunnel_addr();
+    cfg.edge_addrs.push(addr);
+    let (tx, rx) = UnixStream::pair().unwrap();
+    active.prepare_live_upgrade(&tx).unwrap();
+    let err = StandbyWorkerNet::prepare_from_peer(&cfg, 1, REGION, TEST_KEY, &rx)
+        .err()
+        .expect("own edge accepted during prepare");
+    assert!(
+        err.to_string()
+            .contains(&format!("--net-edge value `{addr}`")),
+        "{err}"
+    );
+
+    send_edge_syn(
+        &edge,
+        &active,
+        EDGE_JOB,
+        REGION,
+        TunnelFlags::EDGE_INGRESS,
+        TEST_KEY,
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        active.switch().stats().edge_ingress_delivered == 1
+    }));
+}
+
+#[test]
 fn net_edge_delivers_signed_ingress_and_returns_signed_reply_to_sender() {
     let first = edge_socket();
     let sender = edge_socket();

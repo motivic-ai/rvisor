@@ -313,6 +313,13 @@ impl SwitchConfig {
             .then_some(EgressRefusal::ProtectedRange)
     }
 
+    pub(crate) fn validate_tunnel_addr(&self, local_addr: SocketAddr) -> Result<(), SwitchError> {
+        if self.authenticated_edges.contains(&local_addr) {
+            return Err(SwitchError::OwnTunnelEdge(local_addr));
+        }
+        Ok(())
+    }
+
     /// Construct a sensible default configuration for `worker_id` in `region_id`.
     pub fn new(
         worker_id: WorkerId,
@@ -395,6 +402,7 @@ pub struct SandboxRegistration {
 #[derive(Debug)]
 pub enum SwitchError {
     InvalidConfig(&'static str),
+    OwnTunnelEdge(SocketAddr),
     SandboxAlreadyRegistered(JobId),
     SandboxNotFound(JobId),
     StaleEpoch {
@@ -412,6 +420,12 @@ impl core::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidConfig(msg) => write!(f, "invalid switch config: {msg}"),
+            Self::OwnTunnelEdge(addr) => {
+                write!(
+                    f,
+                    "--net-edge value `{addr}` matches the serving tunnel address"
+                )
+            }
             Self::SandboxAlreadyRegistered(id) => {
                 write!(f, "sandbox {}-{} already registered", id.shard, id.sequence)
             }
@@ -842,6 +856,7 @@ impl Switch {
             .address_config
             .validate()
             .map_err(SwitchError::InvalidConfig)?;
+        config.validate_tunnel_addr(transport.local_addr())?;
         let ttl = config.location_cache_ttl_ms;
         let hold_limits = HoldLimits {
             hold_ms: config.location_hold_ms,
