@@ -13,3 +13,7 @@ rvisor-kernel-platform = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "console_probe"
+harness = false
