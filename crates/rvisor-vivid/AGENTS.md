@@ -32,6 +32,10 @@ Vivid is a second job runtime beside the warden. The warden is a userspace Linux
   Queue notifications arrive by `ioeventfd` and interrupts leave by `irqfd`.
 - **Linux direct boot:** an uncompressed kernel image, the boot parameters and command line, and the processor table, written into guest RAM by the monitor.
 - **Save and restore:** the machine configuration, the ISA state blob from the platform crate, and this crate's own device state. Bytes on the host side of a device are not saved: console and serial output, `hvc0` input not yet delivered, and whatever is still in the agent channel's socket. `save_state` refuses while a device holds a chain in flight or bytes read from the socket and not yet given to the guest, so the agent quiesces its channel before a save; a restored machine hands out a fresh socket.
+  Before loading, mapping or preparing guest RAM, an x86-64 restore checks the guest CPUID, saved MSR list and extended-state size, validates the saved ISA state, and sets the saved TSC frequency on every vCPU.
+  The frequency must be between 1 and 2,147,483,647 kHz and KVM must accept it.
+  On hosts without `KVM_CAP_TSC_CONTROL`, KVM accepts a frequency within its tolerance without scaling and a faster one by catch-up, and Vivid takes KVM's answer.
+  `IA32_TSX_CTRL` is saved wherever the first vCPU keeps a value written to it, because KVM in Linux 6.1 lets a guest write it and leaves it out of its MSR index list; no host with that MSR was at hand, so the selection and the write test are tested on other registers.
 
 Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it on this transport), device passthrough, memory ballooning, and the `JobRuntime` byte, which is proposed only after the V0 proof is on `main`.
 
@@ -55,9 +59,11 @@ The transport, queue, console and block behaviours need neither KVM nor a guest 
 cargo xtask test rvisor-vivid acceptance_v0
 ```
 
-The per-job monitor binary (`rvisor-vivid-monitor`, x86-64 Linux; `src/monitor.rs` and `src/bin/rvisor-vivid-monitor.rs`) speaks the `rvisor-warden-control` protocol for the first lifecycle slice (start, ready, terminate, lease fence, exit) and is tested black-box by `tests/monitor.rs`.
+The per-job monitor binary (`rvisor-vivid-monitor`, x86-64 Linux; `src/monitor.rs` and `src/bin/rvisor-vivid-monitor.rs`) speaks the `rvisor-warden-control` protocol for the first lifecycle slice (start, ready, terminate, lease fence, exit) and is tested black-box by `tests/monitor.rs`. Run it with `--probe` alone to print one line, `kvm=<0|1> userfaultfd=<0|1> arch=x86_64`: `kvm=1` means the monitor created and dropped a machine, and `userfaultfd=1` means it opened a kernel-mode userfaultfd. Further keys may follow these three, and readers ignore keys they do not know.
 
 The acceptance names include what a hostile guest may try: malformed and concurrently rewritten queues, a driver that ignores the transport's state machine, unbounded output, corrupt saved state, a fatal exit. Fill in every test body in `tests/acceptance_v0.rs` against your API, do not drop or weaken any required behaviour, remove `#[ignore]` once passing, and run `cargo xtask check`. Tests that need `/dev/kvm` or the guest fixture print the reason and return when it is absent; they never fail for a missing host feature and never pass silently on a host that has it.
+
+The guest agent (`rvisor-vivid-agent`, in `rvisor-guest`) goes into the fixture with `cargo xtask fixtures --vivid --arch x86_64 --vivid-agent built`, which builds it static for the guest's architecture. The fixture's init serves it on the device the kernel command line names (`rvisor.agent=/dev/hvc1`) and starts the console shell when the word is absent, so one image serves the tests that drive a shell and `tests/guest_agent.rs`, which drives the agent through the agent channel of a booted guest (`cargo test -p rvisor-vivid --test guest_agent -- --nocapture`; at the default location it skips, saying so, on a fixture built without the agent; a fixture named with `RVISOR_VIVID_FIXTURE` must have it).
 
 The arm64 machine's tests are `tests/acceptance_v0_arm64.rs` (built only for arm64 Linux). Build the arm64 guest fixture with `cargo xtask fixtures --vivid --arch arm64` (writes `Image`, `kernel.config`, `rootfs.ext4`, and `MANIFEST` under `target/fixtures/arm64-vivid/`). From an x86-64 Linux host, `EL2_PACKAGE=rvisor-vivid bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test acceptance_v0_arm64` runs them under KVM in an emulated arm64 guest; add `EL2_FILES=target/fixtures/arm64-vivid EL2_GUEST_ENV=RVISOR_VIVID_FIXTURE=/files` for the tests that boot Linux, which look for `Image` and `rootfs.ext4` and skip without them.
 

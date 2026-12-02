@@ -3040,8 +3040,13 @@ mod tests {
         let delivered = relay_frame(&mut first);
         let held_back = relay_frame(&mut first);
         assert!(relayed(&mut rx, &delivered));
-        for _ in 0..MAX_RX_SALTS_PER_REGION + MAX_RETIRED_SALTS_PER_REGION {
-            assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
+        // Salts are random 32-bit values: two of 4,161 senders share one about once in 500 runs.
+        let mut salts = HashSet::from([relay_salt(&delivered)]);
+        while salts.len() <= MAX_RX_SALTS_PER_REGION + MAX_RETIRED_SALTS_PER_REGION {
+            let frame = relay_frame(&mut relay_router(1));
+            if salts.insert(relay_salt(&frame)) {
+                assert!(relayed(&mut rx, &frame));
+            }
         }
         let state = &rx.region_peers[&1].rx;
         assert_eq!(state.retired.len(), MAX_RETIRED_SALTS_PER_REGION);

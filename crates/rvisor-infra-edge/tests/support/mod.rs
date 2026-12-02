@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
 pub const DEFAULT_DIRECTORY_EPOCH: &str = "0123456789abcdef";
 #[allow(dead_code)]
 pub const DEFAULT_DIRECTORY_EPOCH_U64: u64 = 0x0123_4567_89ab_cdef;
@@ -242,6 +243,25 @@ impl MockApiServer {
             conn_threads,
             active_streams,
         }
+    }
+
+    /// Hand each request to the test, which can hold, answer, or close the connection.
+    #[allow(dead_code)]
+    pub fn controlled() -> (
+        Self,
+        mpsc::Receiver<(MockHttpRequest, mpsc::Sender<MockHttpResponse>)>,
+    ) {
+        let (requests, received) = mpsc::channel();
+        let server = Self::start(Arc::new(move |req| {
+            let (reply, response) = mpsc::channel();
+            if requests.send((req, reply)).is_err() {
+                return MockHttpResponse::drop_connection();
+            }
+            response
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| MockHttpResponse::drop_connection())
+        }));
+        (server, received)
     }
 
     pub fn addr(&self) -> SocketAddr {
