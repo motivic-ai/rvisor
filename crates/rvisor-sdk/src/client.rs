@@ -521,7 +521,9 @@ impl Client {
     /// Resume a stopped sandbox keeping its `job_id` (`mode="resume"`).
     ///
     /// When `manifest_digest` is `None`, the control plane defaults to the sandbox's recorded
-    /// `last_snapshot` (Issue #402).
+    /// `last_snapshot` (Issue #402). A sandbox that ended any other way than a stop is refused
+    /// (`409 resume_conflict`) and stays ended; [`Self::clone_sandbox`] starts a new one from a
+    /// snapshot of it.
     pub fn resume_sandbox(
         &self,
         id: JobId,
