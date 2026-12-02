@@ -358,7 +358,7 @@ jobs:
           set -euo pipefail
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            qemu-system-arm cpio gcc-aarch64-linux-gnu gcc make flex bison bc xz-utils libelf-dev
+            qemu-system-arm cpio gcc-aarch64-linux-gnu gcc make flex bison bc xz-utils e2fsprogs libelf-dev
           cargo xtask fixtures --arch arm64
           cargo xtask fixtures --vivid --arch arm64
           EL2_DENY='skipping ' bash crates/rvisor-kernel-platform/tests/arm64_el2.sh
