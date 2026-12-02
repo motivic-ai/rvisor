@@ -478,6 +478,9 @@ pub struct SwitchStats {
     /// Egress to a metadata, link-local, loopback or unspecified destination, refused before
     /// the policy.
     pub egress_protected_range_drops: u64,
+    /// Sandbox-to-sandbox frames dropped because the destination job was not local, not cached,
+    /// and [`LocationLookup::lookup`] returned `None`.
+    pub location_miss_drops: u64,
     pub stale_epoch_drops: u64,
     pub lease_fenced_drops: u64,
     pub rate_limited_drops: u64,
@@ -2171,6 +2174,7 @@ impl Switch {
                 // Drop lock to query LocationLookup
                 drop(st);
                 let Some(loc) = self.locations.lookup(dst_id) else {
+                    self.state.lock().unwrap().stats.location_miss_drops += 1;
                     return;
                 };
                 let mut st = self.state.lock().unwrap();
