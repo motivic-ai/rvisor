@@ -273,6 +273,10 @@ mod bench {
         async_ready_boot: f64,
         private_kib_ready: Option<f64>,
         private_kib_end: Option<f64>,
+        /// Everything the origin was asked for from the build of the machine to the last piece
+        /// of work, which is more than the counts by Ready and of the pieces of work add up to.
+        requests_end: f64,
+        kib_end: f64,
         phases: [Phase; PHASES.len()],
         /// The origin's windows in the order the run asked for them.
         order: Vec<u64>,
@@ -687,21 +691,21 @@ exec /sbin/vivid-init
         type_line(
             m,
             "T() { arm=$1; shift; rm -f /tmp/stop; L & \
-             h0=$(hyp); t0=$(up); \"$@\" >/dev/null 2>&1; t1=$(up); h1=$(hyp); \
+             h0=$(hyp); t0=$(up); \"$@\" >/dev/null 2>&1; rc=$?; t1=$(up); h1=$(hyp); \
              touch /tmp/stop; wait; \
-             echo \"TRIAL arm=$arm t0=$t0 t1=$t1 $(cat /tmp/b) h0=$h0 h1=$h1\"; }",
+             echo \"TRIAL arm=$arm rc=$rc t0=$t0 t1=$t1 $(cat /tmp/b) h0=$h0 h1=$h1\"; }",
         );
         type_line(m, "echo \"BO\"\"OT hyp=$(hyp)\"");
         run.async_ready_boot = field(&wait_line(m, "BOOT hyp="), "hyp");
 
         let work = [
             String::from(
-                "T exec /bin/sh -c 'ps; df; free; id; uname -a; stat /; date; hostname; uptime; \
+                "T exec /bin/sh -e -c 'ps; df; free; id; uname -a; stat /; date; hostname; uptime; \
                  ip addr; ifconfig; wc /proc/version; sed -n 1p /proc/version; mktemp -u'",
             ),
             String::from("T meta ls -lR /corpus"),
             format!(
-                "T files /bin/sh -c 'd=0; while [ $d -lt {CORPUS_DIRS} ]; do cat /corpus/d$d/*; \
+                "T files /bin/sh -e -c 'd=0; while [ $d -lt {CORPUS_DIRS} ]; do cat /corpus/d$d/*; \
                  d=$((d+{FILES_EVERY})); done'"
             ),
             String::from("T read dd if=/corpus/big of=/dev/null bs=65536"),
@@ -711,6 +715,7 @@ exec /sbin/vivid-init
             type_line(m, line);
             let trial = wait_line(m, &format!("TRIAL arm={} ", PHASES[index]));
             let after = counts();
+            assert_eq!(field(&trial, "rc"), 0.0, "the work failed: {trial}");
             run.phases[index] = Phase {
                 wait_ms: (field(&trial, "t1") - field(&trial, "t0")) * 1000.0,
                 pause_ms: field(&trial, "p") * 10.0,
@@ -719,6 +724,8 @@ exec /sbin/vivid-init
                 kib: (after.1 - before.1) as f64 / 1024.0,
             };
         }
+        let (requests, bytes) = counts();
+        (run.requests_end, run.kib_end) = (requests as f64, bytes as f64 / 1024.0);
         if root.mapped() {
             run.private_kib_end = Some(private_kib(&mut machine.0));
         }
@@ -883,7 +890,8 @@ exec /sbin/vivid-init
                 println!(
                     "run root={root} fetch={label} trial={trial} ready_ms={:.0} first_ms={:.0} \
                      requests_ready={:.0} kib_ready={:.0} async_ready_boot={:.0} \
-                     private_kib_ready={} private_kib_end={} overlay_setup_ms={}",
+                     private_kib_ready={} private_kib_end={} overlay_setup_ms={} \
+                     requests_end={:.0} kib_end={:.0}",
                     run.ready_ms,
                     run.first_ms,
                     run.requests_ready,
@@ -895,6 +903,8 @@ exec /sbin/vivid-init
                         .map_or(String::from("-"), |k| format!("{k:.0}")),
                     run.overlay_setup_ms
                         .map_or(String::from("-"), |ms| format!("{ms:.0}")),
+                    run.requests_end,
+                    run.kib_end,
                 );
                 for (phase, name) in run.phases.iter().zip(PHASES) {
                     println!(
@@ -920,7 +930,8 @@ exec /sbin/vivid-init
             println!(
                 "root={root:<6} fetch={label:<7} | ready_ms={} | first_command_ms={} | \
                  requests_to_ready={} | kib_to_ready={} | async_ready_at_first_command={} | \
-                 private_kib_at_ready={} | private_kib_at_end={} | overlay_setup_ms={}",
+                 private_kib_at_ready={} | private_kib_at_end={} | overlay_setup_ms={} | \
+                 requests_at_end={} | kib_at_end={}",
                 spread(runs, |r| r.ready_ms),
                 spread(runs, |r| r.first_ms),
                 spread(runs, |r| r.requests_ready),
@@ -929,6 +940,8 @@ exec /sbin/vivid-init
                 optional(|r| r.private_kib_ready),
                 optional(|r| r.private_kib_end),
                 optional(|r| r.overlay_setup_ms),
+                spread(runs, |r| r.requests_end),
+                spread(runs, |r| r.kib_end),
             );
             for (index, name) in PHASES.iter().enumerate() {
                 println!(
