@@ -219,7 +219,7 @@ pub enum Error {
     KernelOutsideRam {
         /// Kernel start physical address.
         kernel_start: u64,
-        /// Kernel end physical address.
+        /// Kernel end physical address, exclusive; `u64::MAX` when the end would wrap.
         kernel_end: u64,
     },
     /// Loaded kernel ended above the boot page tables' identity-mapped range.

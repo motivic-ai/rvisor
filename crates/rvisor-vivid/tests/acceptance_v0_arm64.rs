@@ -1335,9 +1335,9 @@ fn malformed_kernel_image_ends_with_an_error_and_a_faulting_guest_stops() {
             .expect("image outside guest RAM must fail before any vCPU runs");
         assert_eq!(
             err,
-            Error::OutOfRange {
-                addr: RAM_BASE.raw(),
-                len: MIN_RAM_BYTES + 0x1000,
+            Error::KernelOutsideRam {
+                kernel_start: RAM_BASE.raw(),
+                kernel_end: RAM_BASE.raw() + MIN_RAM_BYTES + 0x1000,
             }
         );
     }
