@@ -18,9 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer};
 
@@ -283,6 +283,7 @@ fn make_spawn_item(job_id: JobId, epoch: PlacementEpoch, req_seed: u64) -> Spawn
         epoch,
         tenant_id: 1,
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         source: SpawnSource::ColdBoot {
             spec: BlobId::new(
                 BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),

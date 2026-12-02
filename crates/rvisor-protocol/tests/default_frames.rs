@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Default frames are framed at protocol version 5 (`DEFAULT_FRAME_VERSION == PROTOCOL_VERSION == 5`)
-//! and match `golden/default_frames_v5.txt` byte for byte; versions 1 through 4 are refused at
+//! Default frames are framed at protocol version 6 (`DEFAULT_FRAME_VERSION == PROTOCOL_VERSION == 6`)
+//! and match `golden/default_frames_v6.txt` byte for byte; versions 1 through 5 are refused at
 //! header decode before any payload is touched.
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelResponse,
     CancelStatus, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader,
-    HashAlgorithm, HostArch, HostProbe, JobId, JobLimits, JoinRequest, JoinResponse, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    HashAlgorithm, HostArch, HostProbe, JobId, JobLimits, JobRuntime, JoinRequest, JoinResponse,
+    LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
     RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts,
     SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
     SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
@@ -17,7 +17,7 @@ use rvisor_protocol::{
     WorkerMessage, is_supported_version, negotiate_protocol_version,
 };
 
-const GOLDEN: &str = include_str!("golden/default_frames_v5.txt");
+const GOLDEN: &str = include_str!("golden/default_frames_v6.txt");
 
 fn join() -> JoinRequest {
     JoinRequest {
@@ -32,6 +32,8 @@ fn join() -> JoinRequest {
             total_memory_mib: 16384,
             total_cpu_millis: 8000,
             has_kvm: true,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: true,
             reclaim_notice_ms: 120_000,
             gpu_count: 2,
@@ -92,6 +94,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                             spec: BlobId::new(index, [0xAA; 32]),
                         },
                         mode: SpawnMode::Clone,
+                        runtime: JobRuntime::Rvisor,
                         limits: JobLimits {
                             cpu_millis: 1000,
                             memory_mib: 256,
@@ -111,6 +114,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                             spec: BlobId::ZERO,
                         },
                         mode: SpawnMode::Resume,
+                        runtime: JobRuntime::Rvisor,
                         limits: JobLimits {
                             cpu_millis: 2000,
                             memory_mib: 1024,
@@ -391,7 +395,7 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn default_frames_are_v5_and_byte_identical_to_the_golden_file() {
+fn default_frames_are_v6_and_byte_identical_to_the_golden_file() {
     let golden: Vec<&str> = GOLDEN.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(lines(), golden);
 
@@ -408,14 +412,14 @@ fn default_frames_are_v5_and_byte_identical_to_the_golden_file() {
 }
 
 #[test]
-fn older_versions_1_to_4_are_refused_for_every_golden_frame() {
-    assert_eq!(PROTOCOL_VERSION, 5);
-    assert_eq!(negotiate_protocol_version(1, 4), None);
-    assert_eq!(negotiate_protocol_version(4, 4), None);
-    assert_eq!(negotiate_protocol_version(1, 5), Some(5));
-    assert_eq!(negotiate_protocol_version(5, 5), Some(5));
+fn older_versions_1_to_5_are_refused_for_every_golden_frame() {
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(negotiate_protocol_version(1, 5), None);
+    assert_eq!(negotiate_protocol_version(5, 5), None);
+    assert_eq!(negotiate_protocol_version(1, 6), Some(6));
+    assert_eq!(negotiate_protocol_version(6, 6), Some(6));
 
-    for old_ver in 1u16..=4 {
+    for old_ver in 1u16..=5 {
         let err = WireError::UnsupportedVersion(old_ver);
         for (name, msg) in worker_samples() {
             assert_eq!(
@@ -464,10 +468,10 @@ fn older_versions_1_to_4_are_refused_for_every_golden_frame() {
     }
 }
 
-/// Both `FrameHeader::decode` and `FrameHeader::decode_worker` accept only `PROTOCOL_VERSION` (5)
+/// Both `FrameHeader::decode` and `FrameHeader::decode_worker` accept only `PROTOCOL_VERSION` (6)
 /// and refuse every other version before touching payload bytes.
 #[test]
-fn frame_header_accepts_only_protocol_version_5() {
+fn frame_header_accepts_only_protocol_version_6() {
     for version in 0..=PROTOCOL_VERSION + 1 {
         for msg_type in 0..=u16::MAX {
             let header = FrameHeader {
