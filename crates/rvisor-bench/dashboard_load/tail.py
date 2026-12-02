@@ -71,11 +71,18 @@ def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None
         raise ValueError("rvisor API URL is not configured; set RVISOR_API_URL or pass --url")
     if any(ch in raw for ch in ("\r", "\n", "\x00")):
         raise ValueError("API URL contains illegal control characters")
-    parsed = urllib.parse.urlsplit(raw)
+    # No message here repeats the URL or the parser's own text: either can hold a credential.
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid API URL: expected http://host[:port] or https://host[:port]") from None
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("API URL must not carry credentials")
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ValueError("unsupported HTTP API URL: expected http://host[:port] or https://host[:port]")
+    if port == 0 or parsed.query or parsed.fragment:
+        raise ValueError("API URL must not carry port 0, a query or a fragment")
     return raw
 
 
@@ -804,7 +811,7 @@ def main(argv: list[str] | None = None) -> int:
         for sig, prev in prev_signals.items():
             signal.signal(sig, prev)
 
-    if stopped_by:
+    if stopped_by and complete["interrupted"]:
         return 128 + stopped_by[0]
     return 0 if complete["ok"] else 1
 

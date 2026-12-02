@@ -7,12 +7,14 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 from typing import Any, Callable
 import unittest
+import unittest.mock
 import urllib.parse
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -504,7 +506,14 @@ class OutputTailerTests(unittest.TestCase):
         self.assertEqual(c2["route_violations"]["next_mismatch"]["count"], 7)
         self.assertEqual(len(c2["route_violations"]["next_mismatch"]["samples"]), 5)
 
-    def _tail(self, srv: _FakeOutputServer, clock: _FakeClock, polls: int, **kw: Any) -> dict[str, Any]:
+    def _tail(
+        self,
+        srv: _FakeOutputServer,
+        clock: _FakeClock,
+        polls: int,
+        on_record: Callable[[dict[str, Any]], None] | None = None,
+        **kw: Any,
+    ) -> dict[str, Any]:
         return tail_mod.OutputTailer(
             "0:1",
             url=srv.url,
@@ -514,7 +523,7 @@ class OutputTailerTests(unittest.TestCase):
             wall_clock_ms=clock.wall_ms,
             sleep_fn=clock.sleep,
             **kw,
-        ).run()
+        ).run(on_record=on_record)
 
     def test_reader_continues_from_what_it_fed_whatever_next_says(self) -> None:
         for name, first in (
@@ -546,13 +555,21 @@ class OutputTailerTests(unittest.TestCase):
 
     def test_offset_headers_missing_or_not_numbers(self) -> None:
         key = "rv-tail-key-0123456789"
+        long_value = "x\ty" * 100
         cases = (
-            ("offset not a number", {"X-Rvisor-Output-Offset": f"oops {key}"}, "invalid_offset_header"),
-            ("offset missing", {"X-Rvisor-Output-Offset": None}, "invalid_offset_header"),
-            ("next not a number", {"X-Rvisor-Output-Next": f"-1 {key}"}, "invalid_next_header"),
-            ("next missing", {"X-Rvisor-Output-Next": None}, "invalid_next_header"),
+            ("offset not a number", {"X-Rvisor-Output-Offset": f"oops {key}"}, ("invalid_offset_header",)),
+            ("offset missing", {"X-Rvisor-Output-Offset": None}, ("invalid_offset_header",)),
+            ("offset long", {"X-Rvisor-Output-Offset": long_value}, ("invalid_offset_header",)),
+            ("next not a number", {"X-Rvisor-Output-Next": f"-1 {key}"}, ("invalid_next_header",)),
+            ("next missing", {"X-Rvisor-Output-Next": None}, ("invalid_next_header",)),
+            ("next long", {"X-Rvisor-Output-Next": long_value}, ("invalid_next_header",)),
+            (
+                "both missing",
+                {"X-Rvisor-Output-Offset": None, "X-Rvisor-Output-Next": None},
+                ("invalid_offset_header", "invalid_next_header"),
+            ),
         )
-        for name, override, kind in cases:
+        for name, override, kinds in cases:
             with self.subTest(name):
                 ring = _BoundedChatterRing(ring_bytes=65_536)
                 ring.write_lines(5)
@@ -560,12 +577,24 @@ class OutputTailerTests(unittest.TestCase):
                 def on_req(call_idx: int, _asked: int) -> dict[str, Any] | None:
                     return {"headers_override": override} if call_idx == 0 else None
 
+                records: list[dict[str, Any]] = []
                 with _FakeOutputServer(ring, api_key=key, on_request=on_req) as srv:
-                    complete = self._tail(srv, _FakeClock(), 2, api_key=key)
+                    complete = self._tail(srv, _FakeClock(), 2, on_record=records.append, api_key=key)
                     asked = [c["asked"] for c in srv.calls]
-                # Bytes that cannot be placed are asked for again; bytes that can are not.
-                self.assertEqual(asked[:2], [0, 0] if kind == "invalid_offset_header" else [0, ring.end])
-                self.assertEqual(complete["route_violations"][kind]["count"], 1)
+                # Bytes that cannot be placed are asked for again and not counted; bytes that can are not.
+                unplaced = "invalid_offset_header" in kinds
+                self.assertEqual(asked[:2], [0, 0] if unplaced else [0, ring.end])
+                reads = [r for r in records if r["type"] == "read"]
+                self.assertEqual(reads[0]["bytes"], 0 if unplaced else ring.end)
+                self.assertEqual(sum(r["bytes"] for r in reads), complete["bytes"])
+                self.assertEqual(sorted(complete["route_violations"]), sorted(kinds))
+                for kind in kinds:
+                    violation = complete["route_violations"][kind]
+                    self.assertEqual(violation["count"], 1)
+                    value = violation["samples"][0]["value"]
+                    if value is not None:
+                        self.assertLessEqual(len(value), 64)
+                        self.assertTrue(value.isprintable(), value)
                 self.assertFalse(complete["ok"])
                 self.assertTrue(complete["checker"]["ok"], complete["checker"])
                 self.assertEqual(complete["bytes"], ring.end)
@@ -578,38 +607,72 @@ class OutputTailerTests(unittest.TestCase):
         clock = _FakeClock()
 
         def on_req(call_idx: int, _asked: int) -> dict[str, Any] | None:
-            clock.advance(0.010 * (10 - call_idx))
+            clock.advance(0.001 * (200 - call_idx))
             return None
 
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
                 "0:1",
                 url=srv.url,
-                duration=10.0,
+                duration=200.0,
                 interval=1.0,
                 clock=clock.monotonic,
                 wall_clock_ms=clock.wall_ms,
                 sleep_fn=clock.sleep,
             ).run()
         lat = complete["read_latency_ms"]
-        self.assertEqual(lat["count"], 10)
-        self.assertAlmostEqual(lat["p50"], 50.0, places=3)
-        self.assertAlmostEqual(lat["p99"], 100.0, places=3)
-        self.assertAlmostEqual(lat["max"], 100.0, places=3)
+        self.assertEqual(lat["count"], 200)
+        self.assertAlmostEqual(lat["p50"], 100.0, places=3)
+        self.assertAlmostEqual(lat["p99"], 198.0, places=3)
+        self.assertAlmostEqual(lat["max"], 200.0, places=3)
 
-    def test_api_url_with_credentials_is_refused_and_never_echoed(self) -> None:
-        for url in ("http://user:hunter2pass@127.0.0.1:9", "ftp://user:hunter2pass@127.0.0.1"):
-            with self.subTest(url.split(":")[0]):
+    def test_api_url_that_could_hold_a_credential_is_refused_and_never_echoed(self) -> None:
+        urls = (
+            "http://user:hunter2pass@127.0.0.1:9",
+            "ftp://user:hunter2pass@127.0.0.1",
+            "user:hunter2pass@127.0.0.1:9",
+            "http://user:hunter2pass",
+            "http://user:hunter2pass%40127.0.0.1:8080",
+            "http://[::1]:hunter2pass",
+            "http://127.0.0.1:9/?key=hunter2pass",
+            "http://127.0.0.1:9/#hunter2pass",
+            "http://@127.0.0.1:9",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+        )
+        for url in urls:
+            with self.subTest(url):
+                with self.assertRaises(ValueError) as ctx:
+                    tail_mod.resolve_api_url(url)
+                self.assertNotIn("hunter2pass", str(ctx.exception))
+                self.assertNotIn("127.0.0.1", str(ctx.exception))
+        for url in urls[:4]:
+            with self.subTest(f"cli {url}"):
                 res = _run_tail_cli(
                     ["0:1", "--duration", "0.05", "--interval", "0.05"],
                     env_overrides={"RVISOR_API_URL": url},
                 )
                 self.assertEqual(res.returncode, 2, res.stderr)
                 self.assertNotIn("hunter2pass", res.stderr + res.stdout)
+        for url in ("http://127.0.0.1:9", "https://example.test/base/", "HTTP://[::1]:8080"):
+            self.assertEqual(tail_mod.resolve_api_url(url), url)
+
+    def test_main_puts_the_signal_handlers_back(self) -> None:
+        ring = _BoundedChatterRing(ring_bytes=65_536)
+        ring.write_lines(3)
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        with tempfile.TemporaryDirectory(prefix="rvisor-tail-test-") as td, _FakeOutputServer(ring) as srv:
+            out = Path(td) / "tail.jsonl"
+            with unittest.mock.patch.dict(os.environ, _tail_env({}), clear=True):
+                status = tail_mod.main(
+                    ["0:1", "--url", srv.url, "--duration", "0.1", "--interval", "0.05", "--out", str(out)]
+                )
+            last = json.loads(out.read_text(encoding="utf-8").strip().splitlines()[-1])
+        self.assertEqual(status, 0, last)
+        self.assertFalse(last["interrupted"])
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
 
     def test_a_signal_ends_the_run_with_its_record_and_the_shell_status(self) -> None:
-        import signal
-
         for sig, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
             with self.subTest(sig.name):
                 ring = _BoundedChatterRing(ring_bytes=65_536)

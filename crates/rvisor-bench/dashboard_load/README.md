@@ -139,7 +139,7 @@ Each poll emits one `type: "read"` record:
 - `intended_latency_s`: `max(0, done_s - intended_send_s)`
 - `offset_asked`: byte offset requested in `?offset=`
 - `offset_served`: integer from `X-Rvisor-Output-Offset` (`null` on error or invalid header)
-- `bytes`: response body length in bytes (`0` on error)
+- `bytes`: bytes given to the checker (`0` on error, and `0` for a body dropped because `X-Rvisor-Output-Offset` was missing or not a number); these sum to the end record's `bytes`
 - `offset_next`: integer from `X-Rvisor-Output-Next` (`null` on error or invalid header)
 - `status`: HTTP status code (`0` on transport error)
 - `error_kind`: `null` on HTTP 200; otherwise a low-cardinality kind (`http_<status>`, `connection_closed`, `timeout`, `connection_refused`, `http_error`, `os_error`, `transport_error`)
