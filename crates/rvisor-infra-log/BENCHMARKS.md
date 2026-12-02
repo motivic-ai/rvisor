@@ -886,3 +886,132 @@ exit=0 end=15:48:19 load=135.07 125.44 118.80
 === bench_raft 02f90cd load=135.07 125.44 118.80 start=15:48:19
 exit=0 end=15:49:32 load=84.37 113.58 115.27
 ```
+
+---
+
+## SharedShardLog Group-Commit Run — 2026-12-01 (3 back-to-back runs)
+
+Reproducible release-mode measurements of `SharedShardLog`'s leader-follower WAL group commit (`SyncMode::Always` on real files in fresh temporary directories), added to `examples/bench_log.rs`. Only the new `SharedShardLog` section is recorded here; earlier sections above are left untouched and not compared against this run.
+
+### Command
+
+```sh
+cargo run --release -p rvisor-infra-log --example bench_log
+```
+
+Benchmark source: [`examples/bench_log.rs`](examples/bench_log.rs).
+
+### Environment & Metadata
+
+- **Commit:** `5681e9a270ea772ff855313a2b6cd469f153a367` (`5681e9a2`, branch `control/write-path-stall`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `--release` (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (96 online cores, 1 thread/core; 4.5 MiB L1d, 6 MiB L1i, 192 MiB L2, 480 MiB L3), 743 GiB RAM, shared host
+- **OS / Kernel:** Ubuntu 24.04, Linux `7.0.0-1017-aws` (`x86_64`)
+- **Filesystem:** `ext4` (`rw,relatime,discard,errors=remount-ro,commit=30`; detected at runtime as `tempdir filesystem: ext4`)
+- **Host load & exit status:** 3 back-to-back invocations, all exit 0; 1-minute load average 7.97 → 10.21 (Run 1), 10.21 → 11.60 (Run 2), 11.60 → 11.19 (Run 3)
+
+### Summary & Spread Across 3 Runs
+
+| Row | ops/s (min–max) | WAL syncs (min–max) | rec/sync (min–max) | p50 µs (min–max) | p99 µs (min–max) |
+|---|---:|---:|---:|---:|---:|
+| `shared create (W= 1)` (`N=200`) | 236–343 | 200 | 1.00 | 2,800.0–3,949.4 | 4,046.1–7,415.3 |
+| `shared create (W= 4)` (`N=800`) | 477–706 | 359–375 | 2.13–2.23 | 5,335.3–6,714.4 | 8,522.0–16,406.5 |
+| `shared create (W=16)` (`N=3200`) | 2,147–2,413 | 399–400 | 8.00–8.02 | 6,102.0–6,938.8 | 11,082.1–16,524.8 |
+| `shared create (W=64)` (`N=12800`) | 8,140–8,924 | 400 | 32.00 | 6,763.7–7,492.5 | 10,829.6–14,109.7 |
+| `shared lifecycle 3x (W= 1)` (`N=192`, 64 jobs) | 293–310 | 192 | 1.00 | 3,041.2–3,321.1 | 4,263.3–6,477.1 |
+| `shared lifecycle 3x (W= 4)` (`N=768`, 256 jobs) | 633–675 | 345–360 | 2.13–2.23 | 5,604.1–5,632.7 | 7,668.5–11,213.9 |
+| `shared lifecycle 3x (W=16)` (`N=3072`, 1024 jobs) | 2,353–2,555 | 384 | 8.00 | 6,060.6–6,290.0 | 8,418.4–10,703.1 |
+| `shared lifecycle 3x (W=64)` (`N=12288`, 4096 jobs) | 8,948–9,368 | 384 | 32.00 | 6,566.7–6,968.5 | 9,668.5–11,289.0 |
+| `shared query_job (baseline)` (1 reader, 0 writers) | 9.99M–10.89M | 0 | - | 0.06–0.07 | 0.07 |
+| `shared query_job (W=16 wr)` (1 reader, 16 writers) | 9.98M–10.84M | 109–165 | 8.55–8.60 | 0.06–0.07 | 0.07 |
+| `shared append_placements (B= 1)` (`128×1`) | 306–351 | 128 | 1.00 | 2,871.8–3,048.1 | 3,251.2–6,888.9 |
+| `shared append_placement  (B= 1)` (`128×1` loop) | 309–344 | 128 | 1.00 | 2,886.7–3,092.7 | 3,667.0–5,367.2 |
+| `shared append_placements (B=16)` (`16×16`) | 5,254–5,665 | 16 | 16.00 | 2,846.3–3,050.4 | 3,062.6–3,459.1 |
+| `shared append_placement  (B=16)` (`16×16` loop) | 320–346 | 256 | 1.00 | 45,926.6–49,103.8 | 50,114.1–62,837.8 |
+| `shared append_placements (B=64)` (`8×64`) | 18,933–21,333 | 8 | 64.00 | 2,870.0–3,147.8 | 3,257.5–4,747.3 |
+| `shared append_placement  (B=64)` (`8×64` loop) | 318–339 | 512 | 1.00 | 190,642.6–201,643.9 | 192,284.4–213,260.4 |
+
+### Raw Output (New Section, Verbatim)
+
+```text
+--- Run 1 ---
+--- SharedShardLog group-commit (SyncMode::Always, file-backed WAL) ---
+tempdir filesystem: ext4
+note: lifecycle counts 3 durable records/job as 3 ops (jobs/s = ops/s / 3); placement rows report per-batch latency for B records; reader rows run 1 thread over 1000 seeded jobs (syncs/rec/sync reflect background writers)
+benchmark                             ops/s    syncs rec/sync      p50 us      p99 us  notes
+shared create (W= 1)                    236      200     1.00     3949.42     7415.29  N=200
+shared create (W= 4)                    477      375     2.13     6714.44    16406.52  N=800
+shared create (W=16)                   2147      400     8.00     6938.81    14517.69  N=3200
+shared create (W=64)                   8140      400    32.00     7492.46    12522.99  N=12800
+shared lifecycle 3x (W= 1)              310      192     1.00     3192.84     4263.26  N=192 (64 jobs)
+shared lifecycle 3x (W= 4)              667      360     2.13     5632.71     7668.48  N=768 (256 jobs)
+shared lifecycle 3x (W=16)             2555      384     8.00     6060.64     8418.35  N=3072 (1024 jobs)
+shared lifecycle 3x (W=64)             8948      384    32.00     6968.52     9668.51  N=12288 (4096 jobs)
+shared query_job (baseline)        10057946        0        -        0.06        0.07  N=5028976
+shared query_job (W=16 wr)         10706071      156     8.60        0.06        0.07  N=5353037 (wr=1341)
+shared append_placements (B= 1)         333      128     1.00     2948.19     3635.50  N=128 (128x1)
+shared append_placement  (B= 1)         339      128     1.00     2904.45     4512.18  N=128 (128x1)
+shared append_placements (B=16)        5665       16    16.00     2846.25     3062.64  N=256 (16x16)
+shared append_placement  (B=16)         331      256     1.00    47935.56    52246.30  N=256 (16x16)
+shared append_placements (B=64)       20500        8    64.00     3147.76     3257.53  N=512 (8x64)
+shared append_placement  (B=64)         328      512     1.00   193827.47   213260.44  N=512 (8x64)
+--- Run 2 ---
+--- SharedShardLog group-commit (SyncMode::Always, file-backed WAL) ---
+tempdir filesystem: ext4
+note: lifecycle counts 3 durable records/job as 3 ops (jobs/s = ops/s / 3); placement rows report per-batch latency for B records; reader rows run 1 thread over 1000 seeded jobs (syncs/rec/sync reflect background writers)
+benchmark                             ops/s    syncs rec/sync      p50 us      p99 us  notes
+shared create (W= 1)                    343      200     1.00     2799.99     4046.14  N=200
+shared create (W= 4)                    668      359     2.23     5663.27    11877.34  N=800
+shared create (W=16)                   2189      399     8.02     6525.86    16524.80  N=3200
+shared create (W=64)                   8435      400    32.00     6944.75    14109.65  N=12800
+shared lifecycle 3x (W= 1)              302      192     1.00     3041.19     6477.07  N=192 (64 jobs)
+shared lifecycle 3x (W= 4)              633      360     2.13     5623.20    10705.06  N=768 (256 jobs)
+shared lifecycle 3x (W=16)             2353      384     8.00     6289.98    10703.12  N=3072 (1024 jobs)
+shared lifecycle 3x (W=64)             9070      384    32.00     6576.20    11288.99  N=12288 (4096 jobs)
+shared query_job (baseline)         9985514        0        -        0.07        0.07  N=4992760
+shared query_job (W=16 wr)          9978430      109     8.57        0.07        0.07  N=4989218 (wr=934)
+shared append_placements (B= 1)         306      128     1.00     3048.06     6888.94  N=128 (128x1)
+shared append_placement  (B= 1)         309      128     1.00     3092.69     5367.15  N=128 (128x1)
+shared append_placements (B=16)        5318       16    16.00     3050.42     3459.11  N=256 (16x16)
+shared append_placement  (B=16)         320      256     1.00    49103.76    62837.80  N=256 (16x16)
+shared append_placements (B=64)       18933        8    64.00     3124.32     4747.31  N=512 (8x64)
+shared append_placement  (B=64)         318      512     1.00   201643.89   208613.92  N=512 (8x64)
+--- Run 3 ---
+--- SharedShardLog group-commit (SyncMode::Always, file-backed WAL) ---
+tempdir filesystem: ext4
+note: lifecycle counts 3 durable records/job as 3 ops (jobs/s = ops/s / 3); placement rows report per-batch latency for B records; reader rows run 1 thread over 1000 seeded jobs (syncs/rec/sync reflect background writers)
+benchmark                             ops/s    syncs rec/sync      p50 us      p99 us  notes
+shared create (W= 1)                    312      200     1.00     3070.08     4490.19  N=200
+shared create (W= 4)                    706      375     2.13     5335.27     8521.97  N=800
+shared create (W=16)                   2413      400     8.00     6102.00    11082.05  N=3200
+shared create (W=64)                   8924      400    32.00     6763.68    10829.61  N=12800
+shared lifecycle 3x (W= 1)              293      192     1.00     3321.14     5666.49  N=192 (64 jobs)
+shared lifecycle 3x (W= 4)              675      345     2.23     5604.11    11213.89  N=768 (256 jobs)
+shared lifecycle 3x (W=16)             2433      384     8.00     6127.11     9561.25  N=3072 (1024 jobs)
+shared lifecycle 3x (W=64)             9368      384    32.00     6566.69    10166.95  N=12288 (4096 jobs)
+shared query_job (baseline)        10890871        0        -        0.06        0.07  N=5445437
+shared query_job (W=16 wr)         10839327      165     8.55        0.06        0.07  N=5419665 (wr=1411)
+shared append_placements (B= 1)         347      128     1.00     2871.75     3251.22  N=128 (128x1)
+shared append_placement  (B= 1)         344      128     1.00     2886.70     3666.95  N=128 (128x1)
+shared append_placements (B=16)        5254       16    16.00     3036.06     3450.26  N=256 (16x16)
+shared append_placement  (B=16)         346      256     1.00    45926.60    50114.07  N=256 (16x16)
+shared append_placements (B=64)       21333        8    64.00     2870.01     3418.45  N=512 (8x64)
+shared append_placement  (B=64)         339      512     1.00   190642.56   192284.39  N=512 (8x64)
+```
+
+### What Was Decided
+
+1. **Coalescing and throughput scaling across concurrent writers (`W = 1, 4, 16, 64`):**
+   - On both pure `append_create` and mixed `create + placement + exit` lifecycles, `W = 1` performs exactly 1 WAL `fdatasync` per record (`rec/sync = 1.00`, `236–343` creates/s and `293–310` lifecycle rec/s).
+   - With concurrent writers, leader-follower group commit consistently coalesced **`2.13–2.23`** records/sync at `W = 4`, **`8.00–8.02`** records/sync at `W = 16`, and **`32.00`** records/sync at `W = 64` (~`W / 2` per sync as writers alternate across two in-flight waves). Across all 3 runs, durable throughput scaled cleanly without overlapping spreads: `236–343` → `477–706` → `2,147–2,413` → `8,140–8,924` creates/s, and `293–310` → `633–675` → `2,353–2,555` → `8,948–9,368` lifecycle rec/s (`2,983–3,123` full jobs/s at `W = 64`).
+   - Per-op `p50` rose from one `fdatasync` at `W = 1` (`2.80–3.95 ms` creates, `3.04–3.32 ms` lifecycle) to roughly two `fdatasync`s at `W = 4..64` (`5.34–7.49 ms` creates, `5.60–6.97 ms` lifecycle), because a writer arriving while a leader sync is active waits for that sync plus its own batch's sync. Across `W = 4`, `W = 16`, and `W = 64`, the `p99` spreads overlap (`8.52–16.41 ms`, `11.08–16.52 ms`, `10.83–14.11 ms` for creates; `7.67–11.21 ms`, `8.42–10.70 ms`, `9.67–11.29 ms` for lifecycle), and create `p50` overlaps between adjacent `W` values (`W = 4` vs `16` and `16` vs `64`), so nothing is decided about per-op latency differences among `W = 4`, `16`, and `64` on this shared host.
+2. **Readers do not block on WAL `fdatasync`:**
+   - While `W = 16` writers performed `109–165` WAL syncs (`934–1,411` creates, `8.55–8.60` rec/sync) during the 500 ms read window, the concurrent `query_job` reader measured **`p50 = 0.06–0.07 µs`** and **`p99 = 0.07 µs`** (`9.98M–10.84M ops/s`), matching the zero-writer baseline (**`p50 = 0.06–0.07 µs`**, **`p99 = 0.07 µs`**, `9.99M–10.89M ops/s`) against ~2.8–4.0 ms disk syncs. Because baseline and concurrent reader `ops/s` spreads overlap completely, nothing is decided about any throughput gap between them; what is settled is that readers do not wait on WAL syncs at `p50` or `p99`.
+3. **Batched `append_placements` vs `append_placement` loop:**
+   - At `B = 1` (`128` records), both paths perform `128` syncs (`1.00` rec/sync) and their `ops/s` (`306–351` vs `309–344`), `p50` (`2.87–3.05 ms` vs `2.89–3.09 ms`), and `p99` (`3.25–6.89 ms` vs `3.67–5.37 ms`) spreads overlap completely; nothing is decided between them at `B = 1`.
+   - At `B = 16` (`256` records), `append_placements` cuts WAL syncs 16× (`16` vs `256`), lifting throughput from `320–346` to `5,254–5,665` placements/s and cutting per-batch `p50` from `45.93–49.10 ms` to `2.85–3.05 ms`.
+   - At `B = 64` (`512` records), `append_placements` cuts WAL syncs 64× (`8` vs `512`), lifting throughput from `318–339` to `18,933–21,333` placements/s and cutting per-batch `p50` from `190.64–201.64 ms` to `2.87–3.15 ms`.
+4. **Not measured here:**
+   - Direct before/after comparison against the pre-group-commit mutex implementation in the same binary (the `W = 1` and `append_placement` loop rows stand in as the 1-sync-per-record reference within each run).
+   - Remote TCP/mTLS `LogServer`/`LogClient` overhead, full API/scheduler/worker end-to-end stacks, bare-metal local NVMe `fdatasync`, and `arm64` Linux.
