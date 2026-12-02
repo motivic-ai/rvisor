@@ -933,8 +933,9 @@ impl SandboxEnding {
         self.changed.notify_all();
     }
 
-    fn is_requested(&self) -> bool {
-        self.lock().requested
+    fn is_ending(&self) -> bool {
+        let st = self.lock();
+        st.requested || st.moved
     }
 
     /// Claim the coming exit for a committed snapshot, unless the sandbox was
@@ -972,6 +973,18 @@ impl GuestReadySink for ControlReadySink {
     }
 }
 
+fn dispatch_guest_ready(
+    server: &WardenControlServer,
+    ending: &SandboxEnding,
+    guest_ready_sent: &mut bool,
+) {
+    if *guest_ready_sent || ending.is_ending() {
+        return;
+    }
+    *guest_ready_sent = true;
+    let _ = server.notify_guest_ready();
+}
+
 fn on_guest_ready(
     server: &WardenControlServer,
     sandbox: &RunningSandbox,
@@ -979,11 +992,7 @@ fn on_guest_ready(
     guest_ready_sent: &mut bool,
 ) {
     sandbox.guestfs().set_ready_sink(None);
-    if *guest_ready_sent || term_state.ending.is_requested() {
-        return;
-    }
-    *guest_ready_sent = true;
-    let _ = server.notify_guest_ready();
+    dispatch_guest_ready(server, &term_state.ending, guest_ready_sent);
 }
 
 enum MonitorEvent {
@@ -1256,5 +1265,190 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn guest_ready_suppressed_after_stop_snapshot_committed() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicU64;
+
+        use rvisor_protocol::{
+            BlobClass, BlobId, BlobTag, HashAlgorithm, WardenControlMessage, WardenStatus,
+        };
+        use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
+
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new() -> Self {
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("rvisor-ctrl-stop-ready-{}-{n}", std::process::id()));
+                std::fs::create_dir_all(&dir).expect("create temp dir");
+                Self(dir)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let recv = |stream: &mut UnixStream| {
+            let (hdr, msg) = read_frame(stream, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+                .expect("read frame")
+                .expect("expected frame");
+            (hdr.correlation_id, msg)
+        };
+        let connect = |sock: &Path| {
+            let s = UnixStream::connect(sock).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            s
+        };
+
+        let tmp = TempDir::new();
+        let sock = tmp.0.join("warden.sock");
+        let server = WardenControlServer::bind(&sock).expect("bind server");
+        let mut client = connect(&sock);
+
+        let start = WardenStartColdBoot {
+            job_id: JobId::new(1, 77),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0x22; 32],
+            ),
+            lease_deadline_ms: 30_000,
+        };
+        write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
+        assert_eq!(
+            server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+            Some(ControlCommand::StartColdBoot(start))
+        );
+        server.notify_ready().unwrap();
+        assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
+
+        let ending = Arc::new(SandboxEnding::default());
+        let (event_tx, event_rx) = mpsc::channel::<MonitorEvent>();
+        let guest_tx = Arc::new(Mutex::new(event_tx));
+        let sink = ControlReadySink {
+            tx: Arc::downgrade(&guest_tx),
+        };
+        let mut guest_ready_sent = false;
+
+        write_frame(
+            &mut client,
+            2,
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: PlacementEpoch(1),
+                mode: SnapshotMode::Stop,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            }),
+        )
+        .unwrap();
+        let Some(ControlCommand::Snapshot {
+            client_id,
+            correlation_id,
+            ..
+        }) = server.recv_command_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected Snapshot command");
+        };
+
+        let committed = WardenSnapshotCommitted {
+            manifest: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0x33; 32],
+            ),
+            captured_parts: SnapshotParts::FS_AND_MEMORY,
+            bytes_written: 128,
+        };
+        let hold_ending = Arc::clone(&ending);
+        let hold_handle = server.handle();
+        let hold_thread = thread::spawn(move || {
+            assert!(hold_ending.claim_moved());
+            hold_handle
+                .notify_snapshot_result(client_id, correlation_id, Ok(committed))
+                .unwrap();
+            hold_ending.wait_requested(STOP_HOLD);
+        });
+
+        assert_eq!(
+            recv(&mut client),
+            (2, WardenControlMessage::SnapshotCommitted(committed))
+        );
+
+        sink.on_ready();
+        let ev = event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("injected MonitorEvent::GuestReady");
+        assert!(matches!(ev, MonitorEvent::GuestReady));
+        dispatch_guest_ready(&server, &ending, &mut guest_ready_sent);
+        assert!(!guest_ready_sent);
+
+        write_frame(&mut client, 3, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv(&mut client),
+            (3, WardenControlMessage::Status(WardenStatus::Running))
+        );
+        write_frame(&mut client, 4, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv(&mut client),
+            (4, WardenControlMessage::Status(WardenStatus::Running))
+        );
+
+        let mut late = connect(&sock);
+        write_frame(&mut late, 5, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv(&mut late),
+            (5, WardenControlMessage::Status(WardenStatus::Running))
+        );
+        write_frame(&mut late, 6, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv(&mut late),
+            (6, WardenControlMessage::Status(WardenStatus::Running))
+        );
+
+        write_frame(
+            &mut client,
+            7,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        )
+        .unwrap();
+        assert!(matches!(
+            server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+            Some(ControlCommand::Terminate(_))
+        ));
+        ending.request();
+        hold_thread.join().expect("hold thread panicked");
+
+        let rec = build_exit_record(
+            &StartIdentity::from(&start),
+            &SandboxCompletion {
+                result: Ok(TaskExit::Signaled {
+                    signo: SIGKILL,
+                    core_dump: false,
+                }),
+                stats: None,
+                live_frames_after_teardown: 0,
+                root_export: None,
+                volume_sync_error: None,
+            },
+            true,
+            false,
+            ending.moved(),
+        );
+        assert_eq!(rec.reason, ExitReason::Moved);
+        server.notify_exited(rec).unwrap();
+        assert_eq!(recv(&mut client), (7, WardenControlMessage::Exited(rec)));
+        assert_eq!(recv(&mut late), (7, WardenControlMessage::Exited(rec)));
+        server.shutdown();
+        assert_eq!(
+            read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN).unwrap(),
+            None
+        );
     }
 }
