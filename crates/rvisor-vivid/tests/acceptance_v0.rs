@@ -8657,6 +8657,128 @@ mod x86_64_machine_tests {
     }
 
     #[test]
+    fn mapped_device_limit_uses_the_built_and_saved_machine_views() {
+        use sha2::Digest;
+
+        if !kvm_available() {
+            return;
+        }
+        let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
+        let config = |lens: &[u64], mut first_prepare: Option<MappedPrepare>| {
+            let mut cfg = spinner_config();
+            let device = |&len| {
+                Mapped::Lazy(LazyMapped {
+                    len,
+                    missing: Some(vec![]),
+                    prepare: first_prepare.take(),
+                    resolve: Box::new(|_, _, _| unreachable!()),
+                })
+            };
+            cfg.extra.mapped = lens.iter().map(device).collect();
+            cfg
+        };
+        let saved = |lens: &[u64]| {
+            let mut machine =
+                X86_64Machine::start(config(lens, None), &mut Cursor::new(&elf)).unwrap();
+            machine.pause().unwrap();
+            let state = machine.save_state().unwrap();
+            assert_eq!(machine.stop(), MachineExit::Stopped);
+            state
+        };
+        // The state with EAX[7:0] of its view's CPUID.80000008H replaced, and the header's digest;
+        // nothing when the view's extended range does not reach that leaf or lacks it.
+        let with_bits = |state: &[u8], bits: u8| {
+            let mut state = state.to_vec();
+            let (view, end) = snapshot_section_bounds(&state)[4];
+            let count = u32::from_le_bytes(state[view + 4..view + 8].try_into().unwrap()) as usize;
+            let entries = state[view + 8..view + 8 + count * 28]
+                .as_chunks_mut::<28>()
+                .0;
+            let word = |e: &[u8; 28], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+            let reaches = entries
+                .iter()
+                .any(|e| word(e, 0) == 0x8000_0000 && word(e, 12) >= 0x8000_0008);
+            let leaf = entries
+                .iter_mut()
+                .find(|e| word(e, 0) == 0x8000_0008)
+                .filter(|_| reaches)?;
+            leaf[12] = bits;
+            let digest = sha2::Sha256::digest([&state[..8], &state[view..end]].concat());
+            state[12..44].copy_from_slice(&digest);
+            assert_eq!(X86_64::gpa_bits(&state[view..end]), Ok(bits));
+            Some(state)
+        };
+        let restores = |state: &[u8], lens: &[u64]| {
+            [
+                X86_64Machine::restore_mapped(config(lens, None), state, &[]).err(),
+                X86_64Machine::restore_partial(config(lens, None), state, &[(0, 0)], |_| {
+                    Ok(|_, _| Ok(()))
+                })
+                .err(),
+            ]
+        };
+
+        let ram_only = saved(&[]);
+        let (view, end) = snapshot_section_bounds(&ram_only)[4];
+        let bits = X86_64::gpa_bits(&ram_only[view..end]).unwrap();
+        let limit = 1u64 << bits;
+        let start = device_memory_start(MIN_RAM_BYTES).unwrap().raw();
+        eprintln!("built Vivid machine maps {bits} guest physical address bits");
+        let refused = Some(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ));
+
+        // Built view: the last of two devices crosses the limit, or the only one does when
+        // nothing fits above RAM. Either way the first device's prepare callback must never run.
+        let first_prepare: MappedPrepare = Box::new(|_| panic!("reserved the first device"));
+        let crossing = if start < limit {
+            vec![PMEM_ALIGN, limit - start]
+        } else {
+            vec![PMEM_ALIGN]
+        };
+        assert_eq!(
+            X86_64Machine::build(
+                config(&crossing, Some(first_prepare)),
+                &mut Cursor::new(&elf)
+            )
+            .err(),
+            refused,
+        );
+
+        // Saved view too narrow for RAM alone, with no device.
+        let Some(narrow) = with_bits(&ram_only, 24) else {
+            eprintln!(
+                "the built view's width cannot be narrowed by its CPUID: saved cases not run"
+            );
+            return;
+        };
+        let ram_refused = Some(Error::RamSizeOverflow {
+            bytes: MIN_RAM_BYTES,
+        });
+        assert_eq!(
+            X86_64Machine::restore(config(&[], None), &narrow, &mut Cursor::new(&[])).err(),
+            ram_refused
+        );
+        assert_eq!(restores(&narrow, &[]), [ram_refused; 2]);
+
+        // Saved views narrower than the built one, from a machine whose two devices fit.
+        let lens = [PMEM_ALIGN, 1 << 32];
+        if start + PMEM_ALIGN + (1 << 32) > limit {
+            eprintln!(
+                "{bits} bits leave no room for 2 MiB and 4 GiB devices: saved device cases not run"
+            );
+            return;
+        }
+        let seed = saved(&lens);
+        // At 33 bits only the last device crosses; at 32 bits both are outside.
+        assert!(start + PMEM_ALIGN <= 1 << 33 && start + PMEM_ALIGN + (1 << 32) > 1 << 33);
+        for bits in [33, 32] {
+            let state = with_bits(&seed, bits).unwrap();
+            assert_eq!(restores(&state, &lens), [refused; 2]);
+        }
+    }
+
+    #[test]
     fn saved_machine_view_digest_matches_host_probe() {
         if !kvm_available() {
             return;
