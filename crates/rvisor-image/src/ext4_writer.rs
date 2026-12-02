@@ -1645,6 +1645,8 @@ mod tests {
             x("user.ccc", 9),
             x("security.x", 300),
             x("user.c", 1),
+            x("user.zz", 300),
+            x("user.aaa", 300),
         ];
         let mut body = [0u8; INODE_SIZE - 128 - EXTRA_ISIZE];
         let block = encode_xattrs(&xattrs, &mut body)
@@ -1663,9 +1665,17 @@ mod tests {
         assert_eq!(block[..4], XATTR_MAGIC.to_le_bytes());
         let outside = xattr_entries(&block, 32, 0);
         let order: Vec<(u8, &[u8])> = outside.iter().map(|e| (e.0, e.1.as_slice())).collect();
+        // Shorter names first within an index: `zz` before `aaa`.
         assert_eq!(
             order,
-            [(1, b"a".as_slice()), (1, b"bb"), (4, b"z"), (6, b"x")]
+            [
+                (1, b"a".as_slice()),
+                (1, b"bb"),
+                (1, b"zz"),
+                (1, b"aaa"),
+                (4, b"z"),
+                (6, b"x")
+            ]
         );
         assert!(outside.iter().all(|e| e.2.len() == 300));
 
@@ -1773,6 +1783,88 @@ mod tests {
         assert_eq!((word(36), word(40), word(44)), (1, hash + 1, 2));
         assert_eq!(hash & 1, 0);
         assert_eq!(word(48) & 1, 0, "the third leaf starts a hash of its own");
+    }
+
+    /// The inode ext4's lookup reaches for a name: at each index level the last entry whose hash
+    /// is not above the name's (`dx_probe`), then the leaf, then the next leaf for as long as its
+    /// index entry continues the same hash (`ext4_htree_next_block`).
+    fn lookup(blocks: &[u8], seed: &[u32; 4], name: &[u8]) -> Option<u32> {
+        let word = |at: usize| u32::from_le_bytes(blocks[at..at + 4].try_into().unwrap());
+        let count = |index: usize| (word(index) >> 16) as usize;
+        let probe = |index: usize, hash: u32| {
+            let (mut p, mut q) = (1, count(index) - 1);
+            while p <= q {
+                let m = p + (q - p) / 2;
+                if word(index + 8 * m) > hash {
+                    q = m - 1;
+                } else {
+                    p = m + 1;
+                }
+            }
+            p - 1
+        };
+        let under = |(index, at): (usize, usize)| word(index + 8 * at + 4) as usize * BS;
+        let hash = dir_hash(name, seed);
+        let mut frames = vec![(32, probe(32, hash))];
+        if blocks[30] == 1 {
+            let node = under(frames[0]) + 8;
+            frames.push((node, probe(node, hash)));
+        }
+        loop {
+            let leaf = under(*frames.last().unwrap());
+            let mut at = leaf;
+            while at < leaf + BS {
+                let rec = u16::from_le_bytes([blocks[at + 4], blocks[at + 5]]) as usize;
+                let len = blocks[at + 6] as usize;
+                if word(at) != 0 && &blocks[at + 8..at + 8 + len] == name {
+                    return Some(word(at));
+                }
+                assert!(rec >= 12, "a record of {rec} bytes at {at}");
+                at += rec;
+            }
+            let mut level = frames.len();
+            loop {
+                level = level.checked_sub(1)?;
+                frames[level].1 += 1;
+                if frames[level].1 < count(frames[level].0) {
+                    break;
+                }
+            }
+            if word(frames[level].0 + 8 * frames[level].1) & !1 != hash {
+                return None;
+            }
+            for lower in level + 1..frames.len() {
+                frames[lower] = (under(frames[lower - 1]) + 8, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn every_name_is_found_by_the_kernels_walk_of_the_index() {
+        let seed = [1, 2, 3, 4];
+        // 19 names of 200 bytes fill a leaf: 10,000 make 527 leaves under two index nodes.
+        let names: Vec<Vec<u8>> = (0..10_000)
+            .map(|i| format!("{i:0200}").into_bytes())
+            .collect();
+        let (blocks, indexed) = build_dir(50, 2, entries(&names), &seed, 0).expect("build");
+        assert!(indexed);
+        assert_eq!((blocks[30], blocks.len() / BS), (1, 1 + 2 + 527));
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(lookup(&blocks, &seed, name), Some(100 + i as u32), "{i}");
+        }
+        assert_eq!(
+            lookup(&blocks, &seed, format!("{:0200}", 10_000).as_bytes()),
+            None
+        );
+
+        // One index level, and two names of one hash on either side of a leaf boundary.
+        let (names, _) = names_with_a_split_hash(&seed);
+        let (blocks, _) = build_dir(50, 2, entries(&names), &seed, 0).expect("build");
+        assert_eq!(blocks[30], 0);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(lookup(&blocks, &seed, name), Some(100 + i as u32), "{i}");
+        }
+        assert_eq!(lookup(&blocks, &seed, b"absent"), None);
     }
 
     #[cfg(target_os = "linux")]
