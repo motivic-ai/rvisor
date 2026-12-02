@@ -68,8 +68,8 @@ const LISTED_MSRS: &[u32] = &[
 ];
 
 // KVM in Linux 6.1 lets a guest write IA32_TSX_CTRL where the host has it and leaves it out of
-// its index list, so it is saved wherever a vCPU can read it.
-const UNLISTED_MSRS: &[u32] = &[0x0000_0122];
+// its index list, so it is saved wherever a vCPU holds it. Beside each index, a bit to try.
+const UNLISTED_MSRS: &[(u32, u64)] = &[(0x0000_0122, 1)];
 
 const ALWAYS_SAVED_MSRS: &[u32] = &[
     0x0000_02ff, // MTRRdefType
@@ -174,23 +174,56 @@ pub(super) fn query_save_msrs(kvm_fd: RawFd, vcpu_fd: RawFd) -> Result<Vec<u32>,
             .map_err(errno_to_platform_error)?;
     }
     let actual = (buf[0] as usize).min(nmsrs);
-    Ok(select_save_msrs(&buf[1..1 + actual], |msr| {
-        let mut one = [1u64, u64::from(msr), 0];
-        matches!(
-            kvm_ioctl(vcpu_fd, KVM_GET_MSRS, one.as_mut_ptr() as c_long),
-            Ok(1)
-        )
-    }))
+    select_save_msrs(&buf[1..1 + actual], |msr, bit| {
+        vcpu_holds_msr(vcpu_fd, msr, bit)
+    })
 }
 
-fn select_save_msrs(listed: &[u32], vcpu_reads: impl Fn(u32) -> bool) -> Vec<u32> {
-    let mut msrs: Vec<u32> = LISTED_MSRS
-        .iter()
-        .copied()
-        .filter(|msr| listed.contains(msr) || (UNLISTED_MSRS.contains(msr) && vcpu_reads(*msr)))
-        .collect();
+fn select_save_msrs(
+    listed: &[u32],
+    vcpu_holds: impl Fn(u32, u64) -> Result<bool, PlatformError>,
+) -> Result<Vec<u32>, PlatformError> {
+    let mut msrs = Vec::with_capacity(LISTED_MSRS.len() + ALWAYS_SAVED_MSRS.len());
+    for &msr in LISTED_MSRS {
+        let unlisted = UNLISTED_MSRS.iter().find(|&&(index, _)| index == msr);
+        if listed.contains(&msr) || matches!(unlisted, Some(&(_, bit)) if vcpu_holds(msr, bit)?) {
+            msrs.push(msr);
+        }
+    }
     msrs.extend_from_slice(ALWAYS_SAVED_MSRS);
-    msrs
+    Ok(msrs)
+}
+
+/// Whether the vCPU keeps a value written to `msr`. A read alone also succeeds where KVM answers
+/// for registers it does not have (`ignore_msrs`), and such a write is dropped.
+fn vcpu_holds_msr(vcpu_fd: RawFd, msr: u32, bit: u64) -> Result<bool, PlatformError> {
+    let get = || {
+        let mut one = [1u64, u64::from(msr), 0];
+        kvm_ioctl(vcpu_fd, KVM_GET_MSRS, one.as_mut_ptr() as c_long)
+            .map(|count| (count == 1).then_some(one[2]))
+            .map_err(errno_to_platform_error)
+    };
+    let set = |value: u64| {
+        let one = [1u64, u64::from(msr), value];
+        kvm_ioctl(vcpu_fd, KVM_SET_MSRS, one.as_ptr() as c_long)
+            .map(drop)
+            .map_err(errno_to_platform_error)
+    };
+    keeps_a_written_bit(get, set, bit)
+}
+
+fn keeps_a_written_bit(
+    get: impl Fn() -> Result<Option<u64>, PlatformError>,
+    set: impl Fn(u64) -> Result<(), PlatformError>,
+    bit: u64,
+) -> Result<bool, PlatformError> {
+    let Some(value) = get()? else {
+        return Ok(false);
+    };
+    set(value ^ bit)?;
+    let held = get()? == Some(value ^ bit);
+    set(value)?;
+    Ok(held)
 }
 
 pub(super) fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
@@ -707,19 +740,70 @@ mod tests {
     use crate::{Kvm, MachineArch};
 
     #[test]
-    fn an_msr_kvm_does_not_list_is_saved_where_a_vcpu_reads_it() {
+    fn an_msr_kvm_does_not_list_is_saved_where_a_vcpu_holds_it() {
         const TSX_CTRL: u32 = 0x122;
         let listed = [0x10, 0xe1, TSX_CTRL, 0x140];
         let unlisted = [0x10, 0xe1, 0x140];
-        let with = select_save_msrs(&listed, |_| false);
+        let with = select_save_msrs(&listed, |_, _| Ok(false)).unwrap();
         assert_eq!(with[..4], listed);
         assert_eq!(with[4..], *ALWAYS_SAVED_MSRS);
-        assert_eq!(select_save_msrs(&unlisted, |msr| msr == TSX_CTRL), with);
-        let without = select_save_msrs(&unlisted, |_| false);
+        let held = |msr, bit| Ok(msr == TSX_CTRL && bit == 1);
+        assert_eq!(select_save_msrs(&unlisted, held).unwrap(), with);
+        let without = select_save_msrs(&unlisted, |_, _| Ok(false)).unwrap();
         assert_eq!(without[..3], unlisted);
-        // Only the MSRs named as possibly unlisted are probed.
-        assert_eq!(select_save_msrs(&[], |_| true)[0], TSX_CTRL);
-        assert_eq!(select_save_msrs(&[], |_| true)[1..], *ALWAYS_SAVED_MSRS);
+        // Only the MSRs named as possibly unlisted are tried, and a failed try fails the build.
+        let all = select_save_msrs(&[], |_, _| Ok(true)).unwrap();
+        assert_eq!(all[0], TSX_CTRL);
+        assert_eq!(all[1..], *ALWAYS_SAVED_MSRS);
+        assert_eq!(
+            select_save_msrs(&unlisted, |_, _| Err(PlatformError::OutOfMemory)),
+            Err(PlatformError::OutOfMemory)
+        );
+    }
+
+    #[test]
+    fn a_vcpu_holds_an_msr_it_keeps_and_not_one_it_lacks() {
+        let kvm = match Kvm::open() {
+            Ok(kvm) => kvm,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping MSR test: /dev/kvm unavailable");
+                return;
+            }
+            Err(e) => panic!("open KVM: {e}"),
+        };
+        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+        let vcpu = machine.vcpus[0].lock().unwrap();
+        let fd = vcpu.as_raw_fd();
+        const SYSENTER_CS: u32 = 0x174;
+        let read = || {
+            let mut one = [1u64, u64::from(SYSENTER_CS), 0];
+            kvm_ioctl(fd, KVM_GET_MSRS, one.as_mut_ptr() as c_long).unwrap();
+            one[2]
+        };
+        let before = read();
+        assert_eq!(vcpu_holds_msr(fd, SYSENTER_CS, 8), Ok(true));
+        assert_eq!(read(), before);
+        // No register is defined at this index.
+        assert_eq!(vcpu_holds_msr(fd, 0x9999_9999, 1), Ok(false));
+    }
+
+    #[test]
+    fn a_register_that_drops_its_writes_is_not_held() {
+        use std::cell::Cell;
+        let kept = Cell::new(2u64);
+        let read = || Ok(Some(kept.get()));
+        let keep = |value| {
+            kept.set(value);
+            Ok(())
+        };
+        assert_eq!(keeps_a_written_bit(read, keep, 1), Ok(true));
+        assert_eq!(kept.get(), 2);
+        assert_eq!(keeps_a_written_bit(read, |_| Ok(()), 1), Ok(false));
+        assert_eq!(keeps_a_written_bit(|| Ok(None), keep, 1), Ok(false));
+        let oom = PlatformError::OutOfMemory;
+        assert_eq!(keeps_a_written_bit(|| Err(oom), keep, 1), Err(oom));
+        assert_eq!(keeps_a_written_bit(read, |_| Err(oom), 1), Err(oom));
+        assert_eq!(kept.get(), 2);
     }
 
     #[test]

@@ -13,7 +13,7 @@ Vivid is a second job runtime beside the warden. The warden is a userspace Linux
   Before loading, mapping or preparing guest RAM, an x86-64 restore checks the guest CPUID, saved MSR list and extended-state size, validates the saved ISA state, and sets the saved TSC frequency on every vCPU.
   The frequency must be between 1 and 2,147,483,647 kHz and KVM must accept it.
   On hosts without `KVM_CAP_TSC_CONTROL`, KVM accepts a frequency within its tolerance without scaling and a faster one by catch-up, and Vivid takes KVM's answer.
-  `IA32_TSX_CTRL` is saved wherever the first vCPU can read it, because KVM in Linux 6.1 lets a guest write it and leaves it out of its MSR index list; no host with that MSR was at hand, so only the selection is tested.
+  `IA32_TSX_CTRL` is saved wherever the first vCPU keeps a value written to it, because KVM in Linux 6.1 lets a guest write it and leaves it out of its MSR index list; no host with that MSR was at hand, so the selection and the write test are tested on other registers.
 
 Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it on this transport), device passthrough, memory ballooning, and the `JobRuntime` byte, which is proposed only after the V0 proof is on `main`.
 
