@@ -1580,6 +1580,10 @@ mod tests {
             buf: Vec::new(),
             file,
             committed_file_len: WAL_HEADER_LEN as u64,
+            poisoned: false,
+            sync_count: Arc::new(AtomicU64::new(0)),
+            sync_hook: None,
+            post_wal_rename_hook: None,
         };
         storage.append(&rec).unwrap();
         storage.sync().unwrap();

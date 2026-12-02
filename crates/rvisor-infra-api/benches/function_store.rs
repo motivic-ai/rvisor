@@ -387,6 +387,8 @@ impl BenchMockWorker {
                         attempt: Attempt(1),
                         exit_code: 0,
                         exited_at_unix_ms: 1_700_000_001_000,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                 );
                 let reply = WorkerMessage::TerminateResponse(TerminateResponse {
@@ -430,6 +432,7 @@ fn place_pending_jobs(log: &SharedShardLog) {
                         PlacementEpoch(1),
                         0,
                         0,
+                        1_000,
                     ),
                 )
                 .is_ok()

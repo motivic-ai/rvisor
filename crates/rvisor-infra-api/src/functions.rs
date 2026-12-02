@@ -3994,6 +3994,8 @@ mod tests {
                                     attempt: Attempt(1),
                                     exit_code: 0,
                                     exited_at_unix_ms: now_unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 },
                             );
                             let reply = WorkerMessage::TerminateResponse(TerminateResponse {
@@ -4029,6 +4031,7 @@ mod tests {
                                             PlacementEpoch(1),
                                             0,
                                             0,
+                                            1_000,
                                         ),
                                     )
                                     .is_ok()
@@ -4068,7 +4071,7 @@ mod tests {
             use rvisor_protocol::{Attempt, PlacementEpoch, PlacementRecord};
             let _ = log.append_placement(
                 rvisor_protocol::LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(job_id, 77, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             );
             log.report_ready(ReadyReport {
                 job_id,
@@ -5250,6 +5253,8 @@ mod tests {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .unwrap();
