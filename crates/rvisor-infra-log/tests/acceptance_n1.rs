@@ -37,6 +37,7 @@ fn make_create_request(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateReq
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -72,6 +73,7 @@ fn make_resume_request(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 

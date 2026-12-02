@@ -201,6 +201,7 @@ fn make_create(req_id: RequestId, tier: JobTier, deadline_unix_ms: u64) -> JobCr
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -975,6 +976,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     shared_log
         .append_create(None, resume_req, now)
@@ -1439,6 +1441,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         shared_log
             .append_create(None, resume, now)
