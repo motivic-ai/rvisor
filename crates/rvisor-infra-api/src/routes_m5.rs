@@ -13,7 +13,7 @@ use crate::cursor::{
 use crate::directory::{
     BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord,
-    IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_TENANT_ID, PatchUpsertOutcome,
+    IngressTarget, IngressTlsMode, JobHomeNetwork, PLATFORM_WILDCARD_TENANT_ID, PatchUpsertOutcome,
     PrivateKeyBytes, ReplicaEndpoint, ReplicaPoolPatch, ReplicaState,
 };
 use crate::http::{HttpRequest, HttpResponse};
@@ -931,51 +931,18 @@ fn handle_put_alias(
     let tenant_id = resolve_caller_tenant_id(auth, req, body_tid);
     let body_network_id = get_non_null(&obj, "network_id").and_then(JsonValue::as_u64);
 
-    // Fail-closed sandbox & network ownership check for tenant callers (B4):
-    // NEVER allow aliasing a nonexistent/foreign JobId or claiming a foreign network_id.
-    let network_id = match auth {
-        AuthIdentity::Tenant(auth_tid) => {
-            let status = match state.backend.query_job(job_id) {
-                Ok(st) => st,
-                Err(err) => return backend_unavailable_response(&err, true),
-            };
-            if !status.found
-                || status
-                    .create_request
-                    .is_none_or(|r| r.tenant_id != auth_tid)
-            {
-                return HttpResponse::error(
-                    true,
-                    404,
-                    "Not Found",
-                    "not_found",
-                    &format!("sandbox {} not found", job_id),
-                );
-            }
-            let allowed_network_id = status
-                .placement
-                .map(|p| p.network_id)
-                .filter(|&nid| nid != 0)
-                .unwrap_or(auth_tid);
-            if let Some(req_net) = body_network_id {
-                if req_net != allowed_network_id {
-                    return HttpResponse::error(
-                        true,
-                        403,
-                        "Forbidden",
-                        "forbidden",
-                        "network_id does not match tenant's owned sandbox network",
-                    );
-                }
-                req_net
-            } else {
-                allowed_network_id
-            }
-        }
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => body_network_id.unwrap_or(tenant_id),
+    let home = match job_home_network(state, auth, job_id, false) {
+        Ok(home) => home,
+        Err(resp) => return resp,
     };
-
-    match state.aliases.set(tenant_id, network_id, alias, job_id) {
+    let network_id = body_network_id.unwrap_or(home.id);
+    if matches!(auth, AuthIdentity::Tenant(_)) && network_id != home.id {
+        return network_mismatch();
+    }
+    match state
+        .aliases
+        .set_with_home(tenant_id, network_id, alias, job_id, home)
+    {
         Ok(binding) => HttpResponse::json(200, "OK", &alias_binding_to_json(&binding)),
         Err(err) => map_directory_error(&err),
     }
@@ -1482,21 +1449,24 @@ fn handle_ingress_upsert_route(
     };
 
     match parsed_target {
-        ParsedIngressTarget::SingleJob(target) => {
-            // B3: Fail-closed target ownership & network validation for tenant callers.
-            if let AuthIdentity::Tenant(auth_tid) = auth {
-                let IngressTarget::SingleJob {
-                    job_id, network_id, ..
-                } = &target
-                else {
-                    unreachable!()
-                };
-                if let Err(resp) =
-                    verify_tenant_job_and_network(state, auth_tid, *job_id, *network_id)
-                {
-                    return resp;
-                }
-            }
+        ParsedIngressTarget::SingleJob {
+            job_id,
+            network_id,
+            port,
+            tls_mode,
+            auth_mode,
+        } => {
+            let network_id = match resolve_ingress_network(state, auth, job_id, network_id, false) {
+                Ok(id) => id,
+                Err(resp) => return resp,
+            };
+            let target = IngressTarget::SingleJob {
+                job_id,
+                network_id,
+                port,
+                tls_mode,
+                auth_mode,
+            };
             match state.ingress.upsert_route_replacing(
                 tenant_id,
                 is_admin,
@@ -1552,11 +1522,11 @@ fn handle_ingress_upsert_route(
                         }
                     } else {
                         for rep in &resolved_reps {
-                            if let Err(resp) = verify_tenant_job_and_network_inner(
+                            if let Err(resp) = resolve_ingress_network(
                                 state,
-                                auth_tid,
+                                auth,
                                 rep.job_id,
-                                resolved_net,
+                                Some(resolved_net),
                                 redact_job_id,
                             ) {
                                 return resp;
@@ -1648,32 +1618,18 @@ fn drop_tokens_if_service_gone(state: &ApiState, old: &IngressRouteRecord) {
     }
 }
 
-/// Fail-closed verification that `job_id` exists, belongs to `auth_tid`, and `network_id`
-/// matches the sandbox's placement network (or `auth_tid` when unplaced/default network 0).
-fn verify_tenant_job_and_network(
+fn job_home_network(
     state: &ApiState,
-    auth_tid: TenantId,
+    auth: AuthIdentity,
     job_id: JobId,
-    network_id: u64,
-) -> Result<(), HttpResponse> {
-    verify_tenant_job_and_network_inner(state, auth_tid, job_id, network_id, false)
-}
-
-fn verify_tenant_job_and_network_inner(
-    state: &ApiState,
-    auth_tid: TenantId,
-    job_id: JobId,
-    network_id: u64,
     redact_job_id: bool,
-) -> Result<(), HttpResponse> {
+) -> Result<JobHomeNetwork, HttpResponse> {
     let status = state
         .backend
         .query_job(job_id)
         .map_err(|err| backend_unavailable_response(&err, true))?;
-    if !status.found
-        || status
-            .create_request
-            .is_none_or(|r| r.tenant_id != auth_tid)
+    if let AuthIdentity::Tenant(tid) = auth
+        && (!status.found || status.create_request.is_none_or(|r| r.tenant_id != tid))
     {
         if redact_job_id {
             return Err(HttpResponse::error(
@@ -1692,21 +1648,40 @@ fn verify_tenant_job_and_network_inner(
             &format!("sandbox {} not found", job_id),
         ));
     }
-    let allowed_network_id = status
-        .placement
-        .map(|p| p.network_id)
-        .filter(|&nid| nid != 0)
-        .unwrap_or(auth_tid);
-    if network_id != allowed_network_id {
-        return Err(HttpResponse::error(
-            true,
-            403,
-            "Forbidden",
-            "forbidden",
-            "network_id does not match tenant's owned sandbox network",
-        ));
+    let tenant = status
+        .create_request
+        .map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+    JobHomeNetwork::resolve(job_id, status.placement, tenant)
+        .map_err(|err| map_directory_error(&err))
+}
+
+fn network_mismatch() -> HttpResponse {
+    HttpResponse::error(
+        true,
+        403,
+        "Forbidden",
+        "forbidden",
+        "network_id does not match tenant's owned sandbox network",
+    )
+}
+
+fn resolve_ingress_network(
+    state: &ApiState,
+    auth: AuthIdentity,
+    job_id: JobId,
+    network_id: Option<u64>,
+    redact_job_id: bool,
+) -> Result<u64, HttpResponse> {
+    if let Some(id) = network_id
+        && !matches!(auth, AuthIdentity::Tenant(_))
+    {
+        return Ok(id);
     }
-    Ok(())
+    let home = job_home_network(state, auth, job_id, redact_job_id)?.id;
+    if network_id.is_some_and(|id| id != home) {
+        return Err(network_mismatch());
+    }
+    Ok(home)
 }
 
 fn handle_ingress_delete_route(
@@ -2113,7 +2088,13 @@ fn parse_tier_quota_json(val: &JsonValue, defaults: TierQuota) -> Result<TierQuo
 }
 
 enum ParsedIngressTarget {
-    SingleJob(IngressTarget),
+    SingleJob {
+        job_id: JobId,
+        network_id: Option<u64>,
+        port: u16,
+        tls_mode: IngressTlsMode,
+        auth_mode: ServiceAuthMode,
+    },
     ReplicaPool(ReplicaPoolPatch),
 }
 
@@ -2146,9 +2127,7 @@ fn parse_ingress_target_json(
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| "`target.job_id` is required for single_job target".to_owned())?;
             let job_id = parse_job_id(job_id_str)?;
-            let network_id = get_non_null(target_obj, "network_id")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(tenant_id);
+            let network_id = get_non_null(target_obj, "network_id").and_then(JsonValue::as_u64);
             let port_u64 = get_non_null(target_obj, "port")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(8080);
@@ -2157,13 +2136,13 @@ fn parse_ingress_target_json(
                 Some(s) => IngressTlsMode::parse(s)?,
                 None => IngressTlsMode::Terminate,
             };
-            Ok(ParsedIngressTarget::SingleJob(IngressTarget::SingleJob {
+            Ok(ParsedIngressTarget::SingleJob {
                 job_id,
                 network_id,
                 port,
                 tls_mode,
                 auth_mode: auth_mode.unwrap_or_default(),
-            }))
+            })
         }
         "replica_pool" | "replica-pool" => {
             let service_id = get_non_null(target_obj, "service_id")
@@ -2791,6 +2770,21 @@ mod tests {
         let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
         let job1 = seed_job(&log, 10, 1);
         let job2 = seed_job(&log, 10, 2);
+        for id in [job1, job2] {
+            log.append_placement(
+                LeaderTerm(1),
+                rvisor_protocol::PlacementRecord::assigned(
+                    id,
+                    1,
+                    rvisor_protocol::Attempt(1),
+                    rvisor_protocol::PlacementEpoch(1),
+                    0,
+                    0,
+                    1_000,
+                ),
+            )
+            .unwrap();
+        }
 
         let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
         let srv = ApiServer::start(

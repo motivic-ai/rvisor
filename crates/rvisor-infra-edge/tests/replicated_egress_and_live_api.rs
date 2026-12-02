@@ -1819,22 +1819,30 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     // Endpoint 3: `GET /v1/internal/aliases` wired into real Switch DNS Proxy!
     // =========================================================================
 
+    // An alias on a home network names the job whose home it is, so the name lives on the
+    // target's network and the asking sandbox is registered on it below.
     let target_alias_job = JobId::new(0, 42);
+    let alias_network = target_alias_job.private_network_id().unwrap();
     let alias_put = raw_http_request(
         api_addr,
         "PUT",
         "/v1/aliases/db-primary",
         &admin_hdrs,
-        r#"{"tenant_id":10,"network_id":100,"job_id":"job-000000000000001a"}"#,
+        r#"{"tenant_id":10,"job_id":"job-000000000000001a"}"#,
     );
     assert_eq!(alias_put.status, 200, "put alias body={}", alias_put.body);
 
     // Direct `ApiIngressDirectory::lookup_alias` check against live `rvisor-infra-api`.
     assert_eq!(
-        api_dir.lookup_alias(100, "db-primary").unwrap(),
+        api_dir.lookup_alias(alias_network, "db-primary").unwrap(),
         Some(target_alias_job)
     );
-    assert_eq!(api_dir.lookup_alias(100, "no-such-alias").unwrap(), None);
+    assert_eq!(
+        api_dir
+            .lookup_alias(alias_network, "no-such-alias")
+            .unwrap(),
+        None
+    );
 
     // Wire `ApiIngressDirectory` directly into a real `rvisor-worker-switch::Switch` DNS proxy
     // and verify a real IPv6 UDP/53 `AAAA` query resolves `db-primary.rvisor.internal`!
@@ -1860,7 +1868,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         .register_sandbox(SandboxRegistration {
             job_id: JobId::new(0, 1),
             tenant_id: 10,
-            network_id: 100,
+            network_id: alias_network,
             epoch: PlacementEpoch(1),
             lease_deadline_ms: 100_000,
             egress_blocks: vec![],
@@ -1876,7 +1884,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         .register_sandbox(SandboxRegistration {
             job_id: target_alias_job,
             tenant_id: 10,
-            network_id: 100,
+            network_id: alias_network,
             epoch: PlacementEpoch(1),
             lease_deadline_ms: 100_000,
             egress_blocks: vec![],

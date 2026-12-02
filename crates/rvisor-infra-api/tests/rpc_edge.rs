@@ -1863,6 +1863,13 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     let job_a = JobId::new(resp_a.job_shard, resp_a.job_seq);
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_a);
 
+    assert_eq!(
+        server
+            .aliases()
+            .lookup_by_network(job_a.private_network_id().unwrap(), "web"),
+        Some(job_a)
+    );
+
     // 2. Rebind "web" to sandbox B.
     let req_b = base_create_req([0xB2; 16], "web");
     let resp_b = client.create_sandbox(&req_b, &opts).expect("create B");

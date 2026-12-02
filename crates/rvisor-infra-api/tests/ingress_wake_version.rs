@@ -1661,9 +1661,10 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
     let key_a = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
     let key_b = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
 
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let cfg = ApiConfig::new(
         "127.0.0.1:0".parse().unwrap(),
-        ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        ApiBackend::EmbeddedLog(log.clone()),
     )
     .with_api_key(Some(ADMIN_KEY.into()))
     .with_tenants(tenants)
@@ -1678,6 +1679,22 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
     let job2_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job2_resp.status, 201, "body={}", job2_resp.body);
     let job2 = json_str(&job2_resp.body, "job_id").unwrap();
+
+    for id in [&job1, &job2] {
+        log.append_placement(
+            LeaderTerm(1),
+            PlacementRecord::assigned(
+                parse_job_id(id),
+                1,
+                Attempt(1),
+                PlacementEpoch(1),
+                0,
+                0,
+                1_000,
+            ),
+        )
+        .unwrap();
+    }
 
     // 1. Create hostname A with full non-default pool settings and one replica.
     let create_a = http_req(

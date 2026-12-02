@@ -745,7 +745,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        &format!(r#"{{"job_id":"{a1_id_str}","network_id":10}}"#),
+        &format!(r#"{{"job_id":"{a1_id_str}"}}"#),
     );
     assert_eq!(put_alias_a.status, 200, "body={}", put_alias_a.body);
 
@@ -879,7 +879,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
         ],
-        &format!(r#"{{"job_id":"{b1_id_str}","network_id":20}}"#),
+        &format!(r#"{{"job_id":"{b1_id_str}"}}"#),
     );
     assert_eq!(put_alias_b.status, 200);
     assert_eq!(
@@ -1115,7 +1115,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(shared_log),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
         )
         .with_api_key(Some("admin-secret".into()))
         .with_tenants(tenants)
@@ -1153,6 +1153,10 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
     assert_eq!(s2.status, 201, "body={}", s2.body);
     let s2_id = extract_json_str(&s2.body, "job_id").unwrap();
+
+    for id in [&s1_id, &s2_id] {
+        place_on_legacy_network(&shared_log, parse_job_id_str(id));
+    }
 
     // 1. Platform wildcard label accepted & normalized lowercase; lookup resolves immediately.
     let wild_route = http_send(
@@ -2820,6 +2824,248 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     );
 }
 
+fn place_on_legacy_network(log: &SharedShardLog, job: JobId) {
+    log.append_placement(
+        LeaderTerm(1),
+        PlacementRecord::assigned(job, 1, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
+    )
+    .unwrap();
+}
+
+struct HomeNetworkApi {
+    log: SharedShardLog,
+    api: ApiServer,
+    owner: String,
+    other: String,
+}
+
+impl HomeNetworkApi {
+    const ADMIN: &'static str = "Bearer admin-home";
+
+    fn new() -> Self {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let tenants = TenantRegistry::new();
+        let key = |id, name| {
+            tenants
+                .create_tenant(TenantRecord::new(id, name, TenantQuotaMode::HomeShard))
+                .unwrap();
+            format!(
+                "Bearer {}",
+                tenants.issue_api_key(id, name).unwrap().plaintext_key
+            )
+        };
+        let owner = key(20, "owner");
+        let other = key(2, "other");
+        let api = ApiServer::start(
+            ApiConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                ApiBackend::EmbeddedLog(log.clone()),
+            )
+            .with_api_key(Some("admin-home".into()))
+            .with_tenants(tenants)
+            .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+        )
+        .unwrap();
+        Self {
+            log,
+            api,
+            owner,
+            other,
+        }
+    }
+
+    fn request(&self, auth: &str, method: &str, path: &str, body: &str) -> RawHttpResp {
+        http_send(
+            self.api.local_addr(),
+            method,
+            path,
+            &[
+                ("Authorization", auth),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        )
+    }
+
+    fn job(&self, auth: &str, placement: Option<u64>) -> JobId {
+        let resp = self.request(auth, "POST", "/v1/sandboxes", "{}");
+        assert_eq!(resp.status, 201, "{}", resp.body);
+        let id = parse_job_id_str(&extract_json_str(&resp.body, "job_id").unwrap());
+        if let Some(net) = placement {
+            self.log
+                .append_placement(
+                    LeaderTerm(1),
+                    PlacementRecord::assigned(id, 1, Attempt(1), PlacementEpoch(1), net, 0, 1_000),
+                )
+                .unwrap();
+        }
+        id
+    }
+}
+
+#[test]
+fn home_network_alias_defaults_and_ownership() {
+    let h = HomeNetworkApi::new();
+    for (placement, home) in [(None, 1), (Some(1200), 1200), (Some(0), 20)] {
+        let id = h.job(&h.owner, placement);
+        for auth in [&*h.owner, HomeNetworkApi::ADMIN] {
+            let resp = h.request(
+                auth,
+                "PUT",
+                "/v1/aliases/web",
+                &format!(r#"{{"tenant_id":20,"job_id":"{id}"}}"#),
+            );
+            assert_eq!(resp.status, 200, "{}", resp.body);
+            assert_eq!(extract_json_u64(&resp.body, "network_id"), Some(home));
+        }
+        let foreign = h.request(
+            &h.other,
+            "PUT",
+            "/v1/aliases/web",
+            &format!(r#"{{"job_id":"{id}","network_id":{home}}}"#),
+        );
+        assert_eq!(foreign.status, 404);
+        let wrong = h.request(
+            &h.owner,
+            "PUT",
+            "/v1/aliases/web",
+            &format!(r#"{{"job_id":"{id}","network_id":99}}"#),
+        );
+        assert_eq!(wrong.status, 403);
+        let mesh = rvisor_protocol::MESH_ID_BIT | 99;
+        let named = h.request(
+            HomeNetworkApi::ADMIN,
+            "PUT",
+            "/v1/aliases/mesh-web",
+            &format!(r#"{{"tenant_id":20,"job_id":"{id}","network_id":{mesh}}}"#),
+        );
+        assert_eq!(named.status, 200, "{}", named.body);
+        assert_eq!(extract_json_u64(&named.body, "network_id"), Some(mesh));
+    }
+}
+
+#[test]
+fn home_network_single_job_ingress_defaults_and_ownership() {
+    let h = HomeNetworkApi::new();
+    for (placement, home) in [(Some(1200), 1200), (None, 2), (Some(0), 20)] {
+        let id = h.job(&h.owner, placement);
+        let route = |auth: &str, network: &str| {
+            h.request(auth, "POST", "/v1/ingress/routes", &format!(r#"{{"tenant_id":20,"hostname":"web.apps.rvisor.local","target":{{"kind":"single_job","job_id":"{id}"{network}}}}}"#))
+        };
+        for auth in [&*h.owner, HomeNetworkApi::ADMIN] {
+            let resp = route(auth, "");
+            assert_eq!(resp.status, 201, "{}", resp.body);
+            assert_eq!(extract_json_u64(&resp.body, "network_id"), Some(home));
+        }
+        assert_eq!(
+            route(&h.owner, &format!(r#","network_id":{home}"#)).status,
+            201
+        );
+        assert_eq!(route(&h.owner, r#","network_id":99"#).status, 403);
+        let foreign = h.request(
+            &h.other,
+            "POST",
+            "/v1/ingress/routes",
+            &format!(
+                r#"{{"hostname":"other.apps.rvisor.local","job_id":"{id}","network_id":{home}}}"#
+            ),
+        );
+        assert_eq!(foreign.status, 404);
+    }
+}
+
+#[test]
+fn home_network_alias_cannot_name_another_job() {
+    let h = HomeNetworkApi::new();
+    let legacy = h.job(&h.owner, Some(0));
+    let private = h.job(&h.owner, Some(2));
+    let pending = h.job(&h.owner, None);
+    for network in [private, pending] {
+        let id = network.private_network_id().unwrap();
+        let resp = h.request(
+            HomeNetworkApi::ADMIN,
+            "PUT",
+            "/v1/aliases/other",
+            &format!(r#"{{"tenant_id":20,"job_id":"{legacy}","network_id":{id}}}"#),
+        );
+        assert_eq!(resp.status, 403, "{}", resp.body);
+        assert_eq!(h.api.aliases().lookup_by_network(id, "other"), None);
+    }
+    for job in [legacy, h.job(&h.owner, Some(0))] {
+        let resp = h.request(
+            &h.owner,
+            "PUT",
+            "/v1/aliases/legacy",
+            &format!(r#"{{"job_id":"{job}","network_id":20}}"#),
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        assert_eq!(h.api.aliases().lookup_by_network(20, "legacy"), Some(job));
+    }
+}
+
+#[test]
+fn home_network_legacy_jobs_share_a_tenant_even_if_one_id_matches() {
+    let h = HomeNetworkApi::new();
+    let first = h.job(&h.other, Some(0));
+    let second = h.job(&h.other, Some(0));
+    assert_eq!(second.private_network_id(), Some(2));
+    for id in [first, second] {
+        let resp = h.request(
+            &h.other,
+            "PUT",
+            "/v1/aliases/db",
+            &format!(r#"{{"job_id":"{id}"}}"#),
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        assert_eq!(h.api.aliases().lookup_by_network(2, "db"), Some(id));
+    }
+}
+
+#[test]
+fn home_network_alias_collision_preserves_legacy_owner() {
+    let h = HomeNetworkApi::new();
+    let legacy = h.job(&h.other, Some(0));
+    let private = h.job(&h.owner, None);
+    assert_eq!(private.private_network_id(), Some(2));
+    let put = |auth, alias, job| {
+        h.request(
+            auth,
+            "PUT",
+            &format!("/v1/aliases/{alias}"),
+            &format!(r#"{{"job_id":"{job}"}}"#),
+        )
+    };
+    assert_eq!(put(&h.other, "db", legacy).status, 200);
+    for name in ["unused", "db"] {
+        let denied = put(&h.owner, name, private);
+        assert_eq!(denied.status, 403, "{}", denied.body);
+        assert!(
+            denied.body.contains("belongs to another tenant"),
+            "{}",
+            denied.body
+        );
+    }
+    assert_eq!(h.request(&h.owner, "GET", "/v1/aliases/db", "").status, 404);
+    assert_eq!(
+        h.request(&h.owner, "DELETE", "/v1/aliases/db", "").status,
+        404
+    );
+    assert_eq!(
+        h.api.aliases().lookup_by_network_owner(2, "db"),
+        Some((2, legacy))
+    );
+    assert_eq!(h.api.aliases().lookup_by_network(2, "unused"), None);
+    assert_eq!(
+        h.request(&h.other, "DELETE", "/v1/aliases/db", "").status,
+        200
+    );
+    assert_eq!(put(&h.owner, "db", private).status, 200);
+    assert_eq!(
+        h.api.aliases().lookup_by_network_owner(2, "db"),
+        Some((20, private))
+    );
+}
+
 #[test]
 fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
@@ -2847,7 +3093,7 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
     let auth_a = format!("Bearer {ka}");
     let auth_b = format!("Bearer {kb}");
 
-    // Tenant A creates a_job and places it on network_id = 1001; Tenant B creates b_job (unplaced -> network_id = 20).
+    // Tenant A creates a_job and places it on network_id = 1001; Tenant B creates b_job on its own pending network.
     let a_resp = http_send(
         addr,
         "POST",
@@ -2881,6 +3127,8 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
     assert_eq!(b_resp.status, 201);
     let b_id_str = extract_json_str(&b_resp.body, "job_id").unwrap();
     let b_id = parse_job_id_str(&b_id_str);
+
+    let b_network = b_id.private_network_id().unwrap();
 
     // B3: Tenant B CANNOT point an ingress route at Tenant A's job, a nonexistent job,
     //     a mismatched network_id, or a ReplicaPool containing even one foreign job!
@@ -2941,7 +3189,7 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
                     "target": {{
                         "kind": "replica_pool",
                         "service_id": "mix",
-                        "network_id": 20,
+                        "network_id": {b_network},
                         "replicas": [
                             {{"job_id": "{b_id_str}", "endpoint": "[fd00::2]:80"}},
                             {{"job_id": "{a_id_str}", "endpoint": "[fd00::1]:80"}}
@@ -3880,7 +4128,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     let addr = api.local_addr();
 
     // Seed an alias, a ready replica-pool route, and the platform wildcard cert.
-    api.aliases().set(10, 100, "web", JobId::new(0, 7)).unwrap();
+    api.aliases()
+        .set(10, 100, "web", JobId::new(0, 100))
+        .unwrap();
     api.ingress()
         .upsert_route(
             10,
@@ -3898,7 +4148,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
                 max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
-                    job_id: JobId::new(0, 7),
+                    job_id: JobId::new(0, 100),
                     endpoint: "127.0.0.1:9001".to_owned(),
                     state: ReplicaState::Ready,
                     reported_load_score: 10,
@@ -4171,7 +4421,7 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(shared_log),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
         )
         .with_api_key(Some("admin-alias-key".into()))
         .with_tenants(tenants),
@@ -4213,6 +4463,10 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
         "job_id",
     )
     .unwrap();
+
+    for id in [&job_a1, &job_b1] {
+        place_on_legacy_network(&shared_log, parse_job_id_str(id));
+    }
 
     assert_eq!(
         http_send(
@@ -4736,9 +4990,7 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
                 ("Authorization", &auth_a),
                 ("Content-Type", "application/json"),
             ],
-            &format!(
-                r#"{{"hostname":"alpha.apps.rvisor.local","job_id":"{job_a}","network_id":10}}"#
-            ),
+            &format!(r#"{{"hostname":"alpha.apps.rvisor.local","job_id":"{job_a}"}}"#),
         )
         .status,
         201
@@ -4797,9 +5049,7 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
                 ("Authorization", &auth_a),
                 ("Content-Type", "application/json"),
             ],
-            &format!(
-                r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_a}","network_id":10,"cert_id":7}}"#
-            ),
+            &format!(r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_a}","cert_id":7}}"#),
         )
         .status,
         201
@@ -4829,9 +5079,7 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
                 ("Authorization", &auth_a),
                 ("Content-Type", "application/json"),
             ],
-            &format!(
-                r#"{{"hostname":"pending.tenant-a.example","job_id":"{job_a}","network_id":10}}"#
-            ),
+            &format!(r#"{{"hostname":"pending.tenant-a.example","job_id":"{job_a}"}}"#),
         )
         .status,
         201
@@ -5037,9 +5285,7 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
                 ("Authorization", &auth_b),
                 ("Content-Type", "application/json"),
             ],
-            &format!(
-                r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_b}","network_id":20}}"#
-            ),
+            &format!(r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_b}"}}"#),
         )
         .status,
         201
@@ -5390,7 +5636,7 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(shared_log),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
         )
         .with_api_key(Some("admin-b1-sec".into()))
         .with_tenants(tenants)
@@ -5433,6 +5679,10 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
         "job_id",
     )
     .unwrap();
+
+    for id in [&job_a, &job_b] {
+        place_on_legacy_network(&shared_log, parse_job_id_str(id));
+    }
 
     // 1. Tenant A binds `shop.apps.rvisor.local` -> `service_id: "web"` (scaled to zero).
     let bind_a = http_send(

@@ -115,14 +115,55 @@ pub struct AliasBinding {
     pub updated_at_unix_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct JobHomeNetwork {
+    pub(crate) id: u64,
+    private: bool,
+}
+
+impl JobHomeNetwork {
+    pub(crate) fn resolve(
+        job: JobId,
+        placement: Option<rvisor_protocol::PlacementRecord>,
+        tenant: TenantId,
+    ) -> Result<Self, DirectoryError> {
+        let id = match placement {
+            Some(p) if p.network_id == 0 => {
+                return Ok(Self {
+                    id: tenant,
+                    private: false,
+                });
+            }
+            Some(p) => p.network_id,
+            None => job.private_network_id().ok_or_else(|| {
+                DirectoryError::InvalidInput("job has no private network id".into())
+            })?,
+        };
+        Ok(Self { id, private: true })
+    }
+}
+
 #[derive(Default)]
 struct AliasStoreInner {
     by_tenant: BTreeMap<(TenantId, String), AliasBinding>,
-    /// Stores `(owning_tenant_id, job_id)` so cross-tenant writes/deletes can never
-    /// hijack or remove another tenant's internal DNS binding (B4).
-    by_network: HashMap<(u64, String), (TenantId, JobId)>,
-    /// Binds each `network_id` to its sole owning `TenantId` once claimed (B4).
-    network_owners: HashMap<u64, TenantId>,
+    by_network: HashMap<u64, NetworkAliases>,
+}
+
+struct NetworkAliases {
+    tenant_id: TenantId,
+    private_job: Option<JobId>,
+    aliases: HashMap<String, JobId>,
+}
+
+impl AliasStoreInner {
+    fn remove_network_alias(&mut self, binding: &AliasBinding) {
+        if let Some(network) = self.by_network.get_mut(&binding.network_id) {
+            network.aliases.remove(&binding.alias);
+            if network.aliases.is_empty() {
+                self.by_network.remove(&binding.network_id);
+            }
+        }
+    }
 }
 
 /// Strictly tenant-isolated sandbox alias directory (`(tenant_id, alias) -> JobId`).
@@ -146,7 +187,7 @@ impl TenantAliasDirectory {
         Self::default()
     }
 
-    /// Bind `(tenant_id, alias)` to `job_id` (scoped to `network_id`).
+    /// Bind an alias on the job's derived private network or on a mesh.
     ///
     /// Enforces exclusive per-tenant ownership of each `network_id` so one tenant
     /// can never overwrite or delete another tenant's internal DNS entries.
@@ -157,6 +198,23 @@ impl TenantAliasDirectory {
         raw_alias: &str,
         job_id: JobId,
     ) -> Result<AliasBinding, DirectoryError> {
+        let home = JobHomeNetwork::resolve(job_id, None, tenant_id)?;
+        self.set_with_home(tenant_id, network_id, raw_alias, job_id, home)
+    }
+
+    pub(crate) fn set_with_home(
+        &self,
+        tenant_id: TenantId,
+        network_id: u64,
+        raw_alias: &str,
+        job_id: JobId,
+        home: JobHomeNetwork,
+    ) -> Result<AliasBinding, DirectoryError> {
+        if network_id & rvisor_protocol::MESH_ID_BIT == 0 && network_id != home.id {
+            return Err(DirectoryError::Forbidden(
+                "a home-network alias must name a job on that network".into(),
+            ));
+        }
         let alias = normalize_dns_label(raw_alias).map_err(DirectoryError::InvalidAlias)?;
         if job_id.is_zero() {
             return Err(DirectoryError::InvalidInput(
@@ -171,36 +229,32 @@ impl TenantAliasDirectory {
             updated_at_unix_ms: now_unix_ms(),
         };
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(&owner) = guard.network_owners.get(&network_id)
-            && owner != tenant_id
-        {
+        let private_job = (network_id == home.id && home.private).then_some(job_id);
+        let network = guard
+            .by_network
+            .entry(network_id)
+            .or_insert_with(|| NetworkAliases {
+                tenant_id,
+                private_job,
+                aliases: HashMap::new(),
+            });
+        // The DNS lookup has no tenant or job scope to disambiguate a numeric collision.
+        if network.tenant_id != tenant_id {
             return Err(DirectoryError::Forbidden(format!(
                 "network_id {network_id} belongs to another tenant"
             )));
         }
-        if let Some(&(owner, _)) = guard.by_network.get(&(network_id, alias.clone()))
-            && owner != tenant_id
-        {
+        if network.private_job != private_job {
             return Err(DirectoryError::Forbidden(format!(
-                "alias `{alias}` on network_id {network_id} belongs to another tenant"
+                "network_id {network_id} has aliases with a different home owner"
             )));
         }
-        guard.network_owners.entry(network_id).or_insert(tenant_id);
-
-        if let Some(prev) = guard
-            .by_tenant
-            .insert((tenant_id, alias.clone()), binding.clone())
+        network.aliases.insert(alias.clone(), job_id);
+        if let Some(prev) = guard.by_tenant.insert((tenant_id, alias), binding.clone())
             && prev.network_id != network_id
-            && guard
-                .by_network
-                .get(&(prev.network_id, alias.clone()))
-                .is_some_and(|(owner, _)| *owner == tenant_id)
         {
-            guard.by_network.remove(&(prev.network_id, alias.clone()));
+            guard.remove_network_alias(&prev);
         }
-        guard
-            .by_network
-            .insert((network_id, alias), (tenant_id, job_id));
         Ok(binding)
     }
 
@@ -215,14 +269,8 @@ impl TenantAliasDirectory {
     pub fn delete(&self, tenant_id: TenantId, raw_alias: &str) -> Option<AliasBinding> {
         let alias = normalize_dns_label(raw_alias).ok()?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.by_tenant.remove(&(tenant_id, alias.clone()))?;
-        if guard
-            .by_network
-            .get(&(removed.network_id, alias.clone()))
-            .is_some_and(|(owner, _)| *owner == tenant_id)
-        {
-            guard.by_network.remove(&(removed.network_id, alias));
-        }
+        let removed = guard.by_tenant.remove(&(tenant_id, alias))?;
+        guard.remove_network_alias(&removed);
         Some(removed)
     }
 
@@ -239,12 +287,8 @@ impl TenantAliasDirectory {
 
     /// Network-scoped DNS proxy lookup seam (`(network_id, alias) -> JobId`, Issue #12 §3).
     pub fn lookup_by_network(&self, network_id: u64, raw_alias: &str) -> Option<JobId> {
-        let alias = normalize_dns_label(raw_alias).ok()?;
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .by_network
-            .get(&(network_id, alias))
-            .map(|(_, job_id)| *job_id)
+        self.lookup_by_network_owner(network_id, raw_alias)
+            .map(|(_, job_id)| job_id)
     }
 
     /// Network-scoped lookup returning both the owning [`TenantId`] and [`JobId`].
@@ -255,7 +299,8 @@ impl TenantAliasDirectory {
     ) -> Option<(TenantId, JobId)> {
         let alias = normalize_dns_label(raw_alias).ok()?;
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        guard.by_network.get(&(network_id, alias)).copied()
+        let network = guard.by_network.get(&network_id)?;
+        Some((network.tenant_id, *network.aliases.get(&alias)?))
     }
 
     /// Return the first lexicographic alias bound to `(tenant_id, job_id)`, if any.
@@ -2358,29 +2403,29 @@ mod tests {
     #[test]
     fn alias_directory_isolates_tenants_and_supports_network_lookup() {
         let dir = TenantAliasDirectory::new();
-        let b1 = dir.set(1, 100, "Web-App", JobId::new(0, 1)).unwrap();
+        let b1 = dir.set(1, 100, "Web-App", JobId::new(0, 100)).unwrap();
         assert_eq!(b1.alias, "web-app");
 
-        let b2 = dir.set(2, 200, "web-app", JobId::new(1, 9)).unwrap();
-        assert_eq!(b2.job_id, JobId::new(1, 9));
+        let b2 = dir.set(2, 200, "web-app", JobId::new(0, 200)).unwrap();
+        assert_eq!(b2.job_id, JobId::new(0, 200));
 
-        assert_eq!(dir.get(1, "WEB-APP").unwrap().job_id, JobId::new(0, 1));
-        assert_eq!(dir.get(2, "web-app").unwrap().job_id, JobId::new(1, 9));
+        assert_eq!(dir.get(1, "WEB-APP").unwrap().job_id, JobId::new(0, 100));
+        assert_eq!(dir.get(2, "web-app").unwrap().job_id, JobId::new(0, 200));
         assert_eq!(dir.get(3, "web-app"), None);
 
         assert_eq!(
             dir.lookup_by_network(100, "web-app"),
-            Some(JobId::new(0, 1))
+            Some(JobId::new(0, 100))
         );
         assert_eq!(
             dir.lookup_by_network(200, "web-app"),
-            Some(JobId::new(1, 9))
+            Some(JobId::new(0, 200))
         );
         assert_eq!(dir.lookup_by_network(100, "missing"), None);
 
         assert!(dir.delete(1, "web-app").is_some());
         assert_eq!(dir.get(1, "web-app"), None);
-        assert_eq!(dir.get(2, "web-app").unwrap().job_id, JobId::new(1, 9));
+        assert_eq!(dir.get(2, "web-app").unwrap().job_id, JobId::new(0, 200));
     }
 
     #[test]
