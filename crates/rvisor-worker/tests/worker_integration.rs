@@ -7,7 +7,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -102,10 +102,19 @@ fn write_fake_warden_launcher(dir: &Path, mode: &str) -> PathBuf {
          exec \"{}\" --exact fake_warden_helper_mode --nocapture\n",
         exe.display()
     );
-    fs::write(&script_path, script).expect("write fake warden launcher");
-    let mut perms = fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms).expect("chmod launcher");
+    assert!(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#,
+                "write-script"
+            ])
+            .arg(&script_path)
+            .arg(script)
+            .status()
+            .unwrap()
+            .success()
+    );
     script_path
 }
 
@@ -1098,6 +1107,15 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
 
 #[test]
 fn restart_reattaches_live_warden_and_terminates() {
+    restart_reattaches_and_terminates(JobRuntime::Rvisor);
+}
+
+#[test]
+fn restart_reattaches_live_vivid_without_a_monitor_configured() {
+    restart_reattaches_and_terminates(JobRuntime::Vivid);
+}
+
+fn restart_reattaches_and_terminates(runtime: JobRuntime) {
     let tmp = TempDir::new("rvisor-n4-reattach-live");
     let blob_dir = tmp.0.join("blobs");
     let journal_dir = tmp.0.join("journal");
@@ -1134,9 +1152,49 @@ fn restart_reattaches_live_warden_and_terminates() {
     drop(conn1);
     worker1.kill_and_reap();
 
-    // 3. Restart worker 2; it re-attaches via QueryStatus -> Status(Running).
+    let vivid_paths = (runtime == JobRuntime::Vivid).then(|| {
+        let store = rvisor_worker::journal::JournalStore::open(journal_dir.clone()).unwrap();
+        let mut data = store.load().unwrap();
+        let [active] = data.active_jobs.as_mut_slice() else {
+            panic!("expected one active job")
+        };
+        active.runtime = JobRuntime::Vivid;
+        let socket = active.control_socket_path.clone();
+        let journal = active.exit_journal_path.clone();
+        let dir = journal.with_extension("d");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("disk"), b"job data").unwrap();
+        store.save(&data).unwrap();
+        (socket, journal, dir)
+    });
+
     let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
-    let (mut conn2, _) = accept_and_join(&cp, 31, 2);
+    let (mut conn2, probe) = accept_and_join(&cp, 31, 2);
+
+    if runtime == JobRuntime::Vivid {
+        use rvisor_protocol::{SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus};
+        assert!(!probe.vivid);
+        for mode in [SnapshotMode::Stop, SnapshotMode::Move] {
+            write_worker_msg(
+                &mut conn2,
+                &WorkerMessage::SnapshotRequest(SnapshotRequest {
+                    leader_term: LeaderTerm(2),
+                    lease_term: LeaseTerm(2),
+                    job_id: item.job_id,
+                    epoch: item.epoch,
+                    mode,
+                    parts: SnapshotParts::FS_AND_MEMORY,
+                }),
+                400,
+            );
+            let (_, resp) = read_worker_frame(&mut conn2);
+            assert!(
+                matches!(&resp, WorkerMessage::SnapshotResponse(r)
+                if r.status == SnapshotStatus::Failed && r.message.contains("NotCheckpointable")),
+                "{resp:?}"
+            );
+        }
+    }
 
     // Verify CancelRequest sees the re-attached sandbox as Running.
     write_worker_msg(
@@ -1190,6 +1248,18 @@ fn restart_reattaches_live_warden_and_terminates() {
         },
         403,
     );
+
+    if let Some((socket, journal, dir)) = vivid_paths {
+        assert_eq!(
+            fs::read_to_string(blob_dir.join("terminated-1.txt")).unwrap(),
+            "1500"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while socket.exists() || journal.exists() || dir.exists() {
+            assert!(Instant::now() < deadline, "Vivid job files survived exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     drop(conn2);
     worker2.kill_and_reap();

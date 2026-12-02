@@ -1,7 +1,8 @@
 //! What the worker knows about the `vivid` runtime: whether this host can run the monitor,
 //! and the monitor's command line. Device and ioctl knowledge stays in the monitor.
 
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -13,6 +14,7 @@ use crate::cli::VividConfig;
 
 /// Host tools a Vivid job's writable root disk is made and read with.
 const DISK_TOOLS: [&str; 2] = ["mke2fs", "debugfs"];
+const MAX_PROBE_LINE: u64 = 4096;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What this worker advertises for the runtime (`HostProbe::vivid`,
@@ -35,8 +37,12 @@ pub fn probe(
         return Err("/dev/kvm is not usable".into());
     }
     for tool in DISK_TOOLS {
-        if !tool_dirs.iter().any(|dir| dir.join(tool).is_file()) {
-            return Err(format!("`{tool}` is not on PATH"));
+        if !tool_dirs.iter().any(|dir| {
+            dir.join(tool)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }) {
+            return Err(format!("no executable `{tool}` on PATH"));
         }
     }
     let line = run_probe(&config.monitor_bin, PROBE_TIMEOUT)?;
@@ -74,8 +80,26 @@ pub(crate) fn advertise(
     }
 }
 
+fn read_probe_line(reader: &mut impl BufRead) -> io::Result<String> {
+    let mut line = Vec::new();
+    reader
+        .take(MAX_PROBE_LINE + 1)
+        .read_until(b'\n', &mut line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.len() as u64 > MAX_PROBE_LINE {
+        return Err(io::Error::other("probe line exceeds 4096 bytes"));
+    }
+    if line.is_empty() {
+        return Err(io::Error::other("empty probe line"));
+    }
+    String::from_utf8(line).map_err(io::Error::other)
+}
+
 fn run_probe(monitor_bin: &Path, timeout: Duration) -> Result<String, String> {
     let name = monitor_bin.display();
+    let deadline = Instant::now() + timeout;
     let mut child = Command::new(monitor_bin)
         .arg("--probe")
         .stdin(Stdio::null())
@@ -83,29 +107,35 @@ fn run_probe(monitor_bin: &Path, timeout: Duration) -> Result<String, String> {
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|err| format!("`{name} --probe` did not start: {err}"))?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("`{name} --probe` did not finish in {timeout:?}"));
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let result = (|| {
+        thread::Builder::new().spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let _ = tx.send(read_probe_line(&mut reader));
+            let _ = io::copy(&mut reader, &mut io::sink());
+        })?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::other(format!("did not finish in {timeout:?}")));
             }
-            Err(err) => return Err(format!("`{name} --probe`: {err}")),
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(io::Error::other(format!("ended with {status}")));
+                }
+                return rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|err| io::Error::other(format!("no probe line: {err}")))?;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
         }
-    };
-    if !status.success() {
-        return Err(format!("`{name} --probe` ended with {status}"));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        stdout
-            .read_to_string(&mut out)
-            .map_err(|err| format!("`{name} --probe`: {err}"))?;
-    }
-    Ok(out.lines().next().unwrap_or_default().to_owned())
+    result.map_err(|err| format!("`{name} --probe`: {err}"))
 }
 
 /// The monitor's arguments for one job, before the configured ones. Not a warden's: the
@@ -128,10 +158,26 @@ pub(crate) fn monitor_args(
     args
 }
 
+#[cfg(test)]
+pub(crate) fn write_script(path: &Path, body: &str) {
+    assert!(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#,
+                "write-script"
+            ])
+            .arg(path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -152,8 +198,7 @@ mod tests {
 
         fn script(&self, name: &str, body: &str) -> PathBuf {
             let path = self.0.join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_script(&path, body);
             path
         }
 
@@ -215,7 +260,7 @@ mod tests {
             ("echo 'kvm=1'; exit 3", "ended with"),
             ("echo 'kvm=0 userfaultfd=1'", "kvm=1"),
             ("echo 'nokvm=1 kvm=10 kvm'", "kvm=1"),
-            ("exit 0", "kvm=1"),
+            ("exit 0", "empty probe line"),
         ] {
             let (config, dirs) = tmp.host(body);
             let said = why(probe(&config, true, &dirs));
@@ -228,6 +273,83 @@ mod tests {
         assert!(said.contains("did not finish"), "{said}");
         config.monitor_bin = tmp.0.join("absent");
         assert!(why(probe(&config, true, &dirs)).contains("did not start"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vivid_probe_obeys_the_deadline_with_inherited_stdout() {
+        use rustix::process::{Pid, WaitOptions, set_child_subreaper, wait};
+        const HELPER: &str = "RVISOR_VIVID_INHERITED_STDOUT_TEST";
+        if std::env::var_os(HELPER).is_none() {
+            let name = thread::current().name().unwrap().to_owned();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(HELPER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        // Adopt the probe's orphaned writers in this isolated test process.
+        set_child_subreaper(Some(Pid::INIT)).unwrap();
+        struct ReapWriters;
+        impl Drop for ReapWriters {
+            fn drop(&mut self) {
+                while matches!(
+                    wait(WaitOptions::empty()),
+                    Ok(_) | Err(rustix::io::Errno::INTR)
+                ) {}
+            }
+        }
+        let _reap = ReapWriters;
+        let tmp = TempDir::new();
+        let timeout = Duration::from_millis(200);
+        let script = tmp.script("silent", "sleep 1 &");
+        let start = Instant::now();
+        let err = run_probe(&script, timeout).unwrap_err();
+        assert!(err.contains("no probe line"), "{err}");
+        assert!(start.elapsed() < Duration::from_millis(750));
+
+        let script = tmp.script("ready", "echo kvm=1; sleep 1 &");
+        assert_eq!(run_probe(&script, timeout).unwrap(), "kvm=1");
+    }
+
+    #[test]
+    fn a_vivid_probe_drains_large_and_non_utf8_trailing_output() {
+        let tmp = TempDir::new();
+        for tail in [
+            "dd if=/dev/zero bs=1048576 count=1 2>/dev/null",
+            r"printf '\377'",
+        ] {
+            let (config, dirs) = tmp.host(&format!("echo kvm=1; {tail}"));
+            assert!(probe(&config, true, &dirs).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_vivid_probe_bounds_the_first_line() {
+        let tmp = TempDir::new();
+        let padded = format!("kvm=1{}", " ".repeat(4091));
+        let script = tmp.script("monitor", &format!("echo '{padded}'"));
+        assert_eq!(run_probe(&script, PROBE_TIMEOUT).unwrap(), padded);
+        let script = tmp.script("monitor", &format!("echo '{padded}x'"));
+        assert!(
+            run_probe(&script, PROBE_TIMEOUT)
+                .unwrap_err()
+                .contains("4096")
+        );
+    }
+
+    #[test]
+    fn vivid_disk_tools_must_be_executable() {
+        let tmp = TempDir::new();
+        let (config, dirs) = tmp.host("echo kvm=1");
+        fs::set_permissions(tmp.0.join("debugfs"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(probe(&config, true, &dirs).unwrap_err().contains("debugfs"));
     }
 
     #[test]

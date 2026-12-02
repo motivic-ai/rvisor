@@ -3252,7 +3252,7 @@ fn process_single_spawn_item(
     leader_term: LeaderTerm,
     lease_term: LeaseTerm,
     item: SpawnItem,
-) -> io::Result<()> {
+) -> io::Result<Option<JoinHandle<()>>> {
     let admission = if let Some(ref validator) = shared.spec_validator {
         // Phase 1: check fencing, tombstones, idempotency, deadline, and draining
         // before performing any spec lookup outside the worker state mutex.
@@ -3387,12 +3387,13 @@ fn process_single_spawn_item(
                 decision: AdmitDecision::Admitted,
             });
             let _ = writer.send(&reply, correlation_id);
-            if let Err(err) = spawn_fresh_supervisor(Arc::clone(shared), *launch_spec) {
-                eprintln!("rvisor-worker: failed to spawn supervisor thread: {err}");
+            match spawn_fresh_supervisor(Arc::clone(shared), *launch_spec) {
+                Ok(handle) => return Ok(Some(handle)),
+                Err(err) => eprintln!("rvisor-worker: failed to spawn supervisor thread: {err}"),
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6582,12 +6583,14 @@ mod tests {
         handle_spawn_batch(shared, writer, 9, batch).unwrap();
     }
 
-    /// A Vivid job goes to the monitor with the monitor's own command line and a job
-    /// directory, is a job with no snapshot yet, and leaves nothing behind when it ends.
-    #[test]
-    fn a_vivid_job_starts_under_the_monitor_and_leaves_nothing_behind() {
-        use rvisor_warden_control::WardenControlMessage;
-        use std::os::unix::fs::PermissionsExt;
+    const VIVID_COLD_BOOT: SpawnSource = SpawnSource::ColdBoot { spec: BlobId::ZERO };
+
+    fn exercise_vivid_launch(
+        source: SpawnSource,
+        refuse: bool,
+        on_ready: impl FnOnce(&WorkerShared, SpawnItem, rvisor_warden_control::WardenControlMessage),
+    ) -> JournalData {
+        use rvisor_warden_control::{ExitJournal, WardenControlMessage};
         use std::os::unix::net::UnixListener;
 
         struct Seen(Arc<Mutex<Vec<JobRuntime>>>);
@@ -6600,21 +6603,14 @@ mod tests {
         }
 
         let tmp = TestTempDir::new("rvisor-unit-vivid-launch");
-        // The stand-in records its arguments once its job directory exists, and stays up.
-        let argv = tmp.0.join("monitor-argv");
-        let monitor_bin = tmp.0.join("fake-monitor.sh");
-        fs::write(
+        let monitor_bin = tmp.0.join("monitor");
+        crate::vivid::write_script(
             &monitor_bin,
-            format!(
-                "#!/bin/sh\n[ -d \"$2\" ] && printf '%s\\n' \"$@\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nexec sleep 20\n",
-                argv.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&monitor_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
+            r#"printf '%s\n' "$@" > "$2/argv.tmp" && mv "$2/argv.tmp" "$2/argv"
+exec sleep 20"#,
+        );
         let runtimes = Arc::new(Mutex::new(Vec::new()));
-        let (shared, writer, mut replies) = vivid_test_worker(
+        let (mut shared, writer, mut replies) = vivid_test_worker(
             &tmp,
             Some(VividConfig {
                 monitor_bin,
@@ -6623,29 +6619,72 @@ mod tests {
             vec![Arc::new(Seen(Arc::clone(&runtimes)))],
         );
 
+        Arc::get_mut(&mut shared).unwrap().net =
+            Some(WorkerNet::start(&crate::net::NetConfig::default(), 1, 0, [0; 32]).unwrap());
         let job_id = JobId::new(3, 41);
-        let item = vivid_item(job_id, SpawnSource::ColdBoot { spec: BlobId::ZERO });
-        let (socket_path, exit_journal_path) =
-            shared.sandbox_paths(job_id, item.attempt, item.epoch);
-        let job_dir = bare::job_dir(&exit_journal_path);
+        let item = vivid_item(job_id, source);
+        let (socket, journal) = shared.sandbox_paths(job_id, item.attempt, item.epoch);
+        let dir = bare::job_dir(&journal);
+        thread::scope(|scope| {
+            if let Some(handle) =
+                process_single_spawn_item(&shared, &writer, 9, LeaderTerm(1), LeaseTerm(1), item)
+                    .unwrap()
+            {
+                scope.spawn(move || handle.join().unwrap());
+            }
+            let mut reply = || {
+                read_worker_frame(&mut replies)
+                    .unwrap()
+                    .expect("worker reply")
+                    .1
+            };
+            assert!(
+                matches!(reply(), WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted)
+            );
 
-        // The monitor's control socket: `Ready` to the start, the guest's exit when told.
-        let (finish, finished) = std::sync::mpsc::channel::<()>();
-        let (sock, argv_written) = (socket_path.clone(), argv.clone());
-        let monitor = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !argv_written.exists() && Instant::now() < deadline {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join("argv").exists() {
+                assert!(Instant::now() < deadline, "monitor did not publish argv");
                 thread::sleep(Duration::from_millis(5));
             }
-            let listener = UnixListener::bind(&sock).unwrap();
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = crate::wire::WardenFrameReader::new();
-            let crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(start)) =
-                reader.read_next(&mut stream).unwrap()
-            else {
-                panic!("expected StartColdBoot");
+            let args: Vec<_> = fs::read_to_string(dir.join("argv"))
+                .unwrap()
+                .lines()
+                .map(PathBuf::from)
+                .collect();
+            assert_eq!(
+                args,
+                [
+                    Path::new("--job-dir"),
+                    &dir,
+                    Path::new("--control-socket"),
+                    &socket,
+                    Path::new("--exit-journal"),
+                    &journal,
+                    Path::new("--kernel=/boot/vmlinux"),
+                ]
+            );
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("accept monitor connection: {e}"),
+                }
             };
-            let mut send = |msg: WardenControlMessage, seq| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let crate::wire::FrameRead::Frame(_, start) = crate::wire::WardenFrameReader::new()
+                .read_next(&mut stream)
+                .unwrap()
+            else {
+                panic!("missing start frame")
+            };
+            let mut send = |msg, seq| {
                 crate::wire::write_warden_frame_with_version(
                     &mut stream,
                     DEFAULT_FRAME_VERSION,
@@ -6654,85 +6693,119 @@ mod tests {
                 )
                 .unwrap()
             };
-            send(WardenControlMessage::Ready, 1);
-            finished.recv().unwrap();
-            send(
-                WardenControlMessage::Exited(ExitRecord {
-                    record_version: rvisor_protocol::RECORD_VERSION,
-                    job_id: start.job_id,
-                    reason: ExitReason::Exited,
-                    worker_id: start.worker_id,
-                    epoch: start.epoch,
-                    attempt: start.attempt,
-                    exit_code: 0,
-                    exited_at_unix_ms: now_unix_ms(),
-                    cpu_usec_total: 0,
-                    mem_byte_ms_total: 0,
-                }),
-                2,
-            );
-            start
+            let record = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                worker_id: 1,
+                attempt: item.attempt,
+                epoch: item.epoch,
+                reason: ExitReason::Exited,
+                exit_code: 42,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            };
+            if refuse {
+                ExitJournal::write_atomic(&journal, &record).unwrap();
+                send(
+                    WardenControlMessage::Error {
+                        code: -95,
+                        message: "start refused".into(),
+                    },
+                    1,
+                );
+                assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(&ev.outcome, ReadyOutcome::Failed { code: -95, message } if message == "start refused")));
+            } else {
+                send(WardenControlMessage::Ready, 1);
+                assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(ev.outcome, ReadyOutcome::Ready { .. })));
+                assert_eq!(*runtimes.lock().unwrap(), [JobRuntime::Vivid]);
+                on_ready(&shared, item, start);
+                ExitJournal::write_atomic(&journal, &record).unwrap();
+                send(WardenControlMessage::Exited(record), 2);
+            }
         });
+        assert!(!dir.exists(), "job directory survived");
+        assert!(!socket.exists(), "socket survived");
+        assert!(!journal.exists(), "exit journal survived");
+        shared.journal.load().unwrap()
+    }
 
-        spawn_one(&shared, &writer, item);
-        let mut next = || read_worker_frame(&mut replies).unwrap().expect("a reply").1;
-        assert!(matches!(
-            next(),
-            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
-        ));
-        assert!(matches!(
-            next(),
-            WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
-        ));
-
-        let args: Vec<PathBuf> = fs::read_to_string(&argv)
-            .unwrap()
-            .lines()
-            .map(PathBuf::from)
-            .collect();
-        assert_eq!(
-            args,
-            [
-                Path::new("--job-dir"),
-                job_dir.as_path(),
-                Path::new("--control-socket"),
-                socket_path.as_path(),
-                Path::new("--exit-journal"),
-                exit_journal_path.as_path(),
-                Path::new("--kernel=/boot/vmlinux"),
-            ]
-        );
-        assert!(job_dir.is_dir());
-        assert_eq!(*runtimes.lock().unwrap(), [JobRuntime::Vivid]);
-        {
+    #[test]
+    fn a_vivid_job_starts_under_the_monitor_and_leaves_nothing_behind() {
+        exercise_vivid_launch(VIVID_COLD_BOOT, false, |shared, item, _| {
+            assert_eq!(shared.net().unwrap().attached_sandbox_count(), 0);
             let state = shared.state.lock().unwrap();
-            let entry = &state.sandboxes[&job_id];
+            let entry = &state.sandboxes[&item.job_id];
             assert_eq!(entry.record.runtime, JobRuntime::Vivid);
             assert!(!entry.is_checkpointable && !entry.has_gpu && entry.console.is_none());
-        }
+        });
+    }
 
-        finish.send(()).unwrap();
-        let start = monitor.join().unwrap();
-        assert_eq!(
-            (start.job_id, start.epoch, start.spec_blob),
-            (job_id, item.epoch, BlobId::ZERO)
-        );
-        // The job's files go after its exit is in the worker's journal.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while shared.state.lock().unwrap().sandboxes.contains_key(&job_id)
-            || job_dir.exists()
-            || socket_path.exists()
-            || exit_journal_path.exists()
-        {
-            assert!(
-                Instant::now() < deadline,
-                "left behind: job dir {}, socket {}, exit journal {}",
-                job_dir.exists(),
-                socket_path.exists(),
-                exit_journal_path.exists()
+    #[test]
+    fn vivid_cold_boot_carries_the_remaining_fenced_lease() {
+        exercise_vivid_launch(VIVID_COLD_BOOT, false, |shared, item, start| {
+            let rvisor_warden_control::WardenControlMessage::StartColdBoot(start) = start else {
+                panic!("expected StartColdBoot")
+            };
+            assert_eq!(
+                (start.job_id, start.attempt, start.epoch, start.spec_blob),
+                (item.job_id, item.attempt, item.epoch, BlobId::ZERO)
             );
-            thread::sleep(Duration::from_millis(10));
-        }
+            let remaining = shared.remaining_fenced_lease_ms();
+            assert!(remaining > 0 && (remaining..=25_000).contains(&start.lease_deadline_ms));
+        });
+    }
+
+    #[test]
+    fn vivid_manifest_start_carries_the_manifest_spec_and_mode() {
+        let manifest = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [7; 32]);
+        let spec = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [8; 32]);
+        exercise_vivid_launch(
+            SpawnSource::Manifest { manifest, spec },
+            false,
+            |_, item, start| {
+                let rvisor_warden_control::WardenControlMessage::StartFromManifest(start) = start
+                else {
+                    panic!("expected StartFromManifest")
+                };
+                assert_eq!(
+                    (start.job_id, start.manifest, start.spec_blob, start.mode),
+                    (item.job_id, manifest, spec, item.mode)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn vivid_exposure_terminates_a_fresh_job() {
+        exercise_vivid_launch(VIVID_COLD_BOOT, false, |shared, item, _| {
+            assert_eq!(
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .exposure
+                    .job_preemption_outcome(item.job_id),
+                Some(PreemptionOutcome::Terminate)
+            );
+        });
+    }
+
+    #[test]
+    fn vivid_failed_start_reports_the_refusal_and_cleans_up() {
+        let data = exercise_vivid_launch(VIVID_COLD_BOOT, true, |_, _, _| unreachable!());
+        assert!(data.active_jobs.is_empty());
+        assert_eq!(data.completed_requests[0].outcome, CompletedOutcome::Failed);
+    }
+
+    #[test]
+    fn vivid_committed_exit_removes_the_monitor_journal() {
+        let data = exercise_vivid_launch(VIVID_COLD_BOOT, false, |_, _, _| {});
+        assert!(data.active_jobs.is_empty());
+        assert_eq!(data.exit_outbox.len(), 1);
+        assert_eq!(data.exit_outbox[0].record.exit_code, 42);
     }
 
     /// Without a monitor a Vivid item is not run here; with one, only a sandbox's sources

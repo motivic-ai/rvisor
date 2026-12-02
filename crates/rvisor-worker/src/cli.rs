@@ -610,7 +610,21 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             "--vivid-monitor-bin" => {
                 vivid_monitor_bin = Some(PathBuf::from(next_val("--vivid-monitor-bin")?));
             }
-            "--vivid-monitor-arg" => vivid_monitor_args.push(next_val("--vivid-monitor-arg")?),
+            "--vivid-monitor-arg" => {
+                let arg = next_val("--vivid-monitor-arg")?;
+                let flag = arg.split('=').next().unwrap();
+                match flag {
+                    "--root-disk" => {
+                        return Err("every Vivid job would write the same --root-disk. Per-job disks are not supported yet".into());
+                    }
+                    "--job-dir" | "--control-socket" | "--exit-journal" => {
+                        return Err(format!(
+                            "the worker already supplies {flag} for each Vivid job"
+                        ));
+                    }
+                    _ => vivid_monitor_args.push(arg),
+                }
+            }
             "--net" => {
                 if inline_val.is_some() {
                     return Err("--net does not take a value".into());
@@ -1416,16 +1430,35 @@ mod tests {
         // An argument is passed on as written, with its own `=` and in the order given.
         assert_eq!(
             vivid(&[
-                "--vivid-monitor-arg=--kernel=/boot/vmlinux",
+                "--vivid-monitor-arg=--kernel=/boot/k",
                 "--vivid-monitor-bin=/opt/monitor",
                 "--vivid-monitor-arg",
-                "--vcpus=2",
+                "--vcpus",
+                "--vivid-monitor-arg",
+                "2",
             ]),
             Ok(Some(VividConfig {
                 monitor_bin: PathBuf::from("/opt/monitor"),
-                monitor_args: vec!["--kernel=/boot/vmlinux".into(), "--vcpus=2".into()],
+                monitor_args: vec!["--kernel=/boot/k".into(), "--vcpus".into(), "2".into()],
             }))
         );
+
+        for flag in [
+            "--root-disk",
+            "--job-dir",
+            "--control-socket",
+            "--exit-journal",
+        ] {
+            for arg in [flag.to_string(), format!("{flag}=/shared")] {
+                let err = vivid(&[
+                    "--vivid-monitor-bin=/opt/monitor",
+                    "--vivid-monitor-arg",
+                    &arg,
+                ])
+                .unwrap_err();
+                assert!(err.contains(flag), "{err}");
+            }
+        }
 
         let err = vivid(&["--vivid-monitor-arg=--vcpus=2"]).unwrap_err();
         assert!(err.contains("--vivid-monitor-bin"), "{err}");

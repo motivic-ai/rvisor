@@ -1693,6 +1693,10 @@ fn nested_warden_guest_cgroup_layout_limits_pid_placement_and_teardown() {
             fs::read_to_string(flat_dir.join("cgroup.procs")).unwrap(),
             "61616\n"
         );
+        assert_eq!(
+            hook.existing_guest_cgroup_path(flat_job_id, 1, PlacementEpoch(1)),
+            Some(flat_dir)
+        );
         hook.on_exit_committed(flat_job_id, 1, PlacementEpoch(1));
     }
 

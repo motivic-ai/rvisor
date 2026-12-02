@@ -280,12 +280,12 @@ impl CgroupV2Hook {
         epoch: PlacementEpoch,
     ) -> Option<PathBuf> {
         let job_dir = self.root.join(job_cgroup_dir_name(job_id, attempt, epoch));
-        let dir = if self.policy.nested_warden_guest || job_dir.join("guest").is_dir() {
-            job_dir.join("guest")
+        let guest = job_dir.join("guest");
+        if guest.is_dir() {
+            Some(guest)
         } else {
-            job_dir
-        };
-        dir.is_dir().then_some(dir)
+            job_dir.is_dir().then_some(job_dir)
+        }
     }
 
     /// Sample memory, CPU time, and PSI stall telemetry for an active job placement.
