@@ -17,6 +17,12 @@
 //! cargo bench -p rvisor-worker-data --bench ring_spin
 //! ```
 //!
+//! Old defaults against new, interleaved by round (the forwarded request at four delays, with
+//! two variants that tell the receive spin's effect from the client's):
+//! ```sh
+//! cargo bench -p rvisor-worker-data --bench ring_spin -- --compare-defaults --rounds 100
+//! ```
+//!
 //! Run quick smoke check:
 //! ```sh
 //! cargo bench -p rvisor-worker-data --bench ring_spin -- --smoke
@@ -1425,11 +1431,13 @@ fn run_compare_defaults(cfg: BenchConfig) {
         }
     }
     println!("\n--- Compare (d) {rounds}-Round Summary (median [min..max]) ---");
+    // `slow`: rounds whose p50 is at least 1.2 times the median round's.
     println!(
-        "  {:>8} | {:14} | {:>27} | {:>27} | {:>25} | {:>23}",
+        "  {:>8} | {:14} | {:>27} | {:>4} | {:>27} | {:>25} | {:>23}",
         "delay_us",
         "variant",
         "p50_us med [min..max]",
+        "slow",
         "p99_us med [min..max]",
         "cli_cpu med [min..max]",
         "wake med [min..max]"
@@ -1438,11 +1446,12 @@ fn run_compare_defaults(cfg: BenchConfig) {
         for (v_idx, &(label, _, _, _)) in d_variants.iter().enumerate() {
             let cell = d_idx * d_variants.len() + v_idx;
             let (p50m, p50l, p50h) = median_min_max(&d_p50[cell]);
+            let slow = d_p50[cell].iter().filter(|&&p| p >= 1.2 * p50m).count();
             let (p99m, p99l, p99h) = median_min_max(&d_p99[cell]);
             let (cm, cl, ch) = median_min_max(&d_ccpu[cell]);
             let (wm, wl, wh) = median_min_max(&d_wake[cell]);
             println!(
-                "  {delay_us:8} | {label:14} | {p50m:8.2} [{p50l:8.2}..{p50h:8.2}] | {p99m:8.2} [{p99l:8.2}..{p99h:8.2}] | {cm:7.2} [{cl:7.2}..{ch:7.2}] | {wm:.4} [{wl:.4}..{wh:.4}]"
+                "  {delay_us:8} | {label:14} | {p50m:8.2} [{p50l:8.2}..{p50h:8.2}] | {slow:4} | {p99m:8.2} [{p99l:8.2}..{p99h:8.2}] | {cm:7.2} [{cl:7.2}..{ch:7.2}] | {wm:.4} [{wl:.4}..{wh:.4}]"
             );
         }
     }
@@ -1484,29 +1493,42 @@ pub fn run_smoke() {
 fn main() {
     let mut smoke = false;
     let mut compare_defaults = false;
-    for arg in std::env::args().skip(1) {
+    let mut rounds = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--smoke" => smoke = true,
             "--compare-defaults" => compare_defaults = true,
+            "--rounds" => match args.next().and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) if n > 0 => rounds = Some(n),
+                _ => {
+                    eprintln!("--rounds takes a positive number");
+                    std::process::exit(2);
+                }
+            },
             "--bench" => {}
             other => {
                 eprintln!(
-                    "unknown argument {other:?} (supported: --smoke, --compare-defaults, --bench)"
+                    "unknown argument {other:?} (supported: --smoke, --compare-defaults, --rounds N, --bench)"
                 );
                 std::process::exit(2);
             }
         }
     }
+    let mut cfg = if smoke {
+        BenchConfig::smoke()
+    } else {
+        BenchConfig::full()
+    };
+    if let Some(n) = rounds {
+        cfg.rounds = n;
+    }
     if compare_defaults {
-        let cfg = if smoke {
-            BenchConfig::smoke()
-        } else {
-            BenchConfig::full()
-        };
         run_compare_defaults(cfg);
     } else if smoke {
-        run_smoke();
+        run_all(cfg);
+        run_compare_defaults(cfg);
     } else {
-        run_all(BenchConfig::full());
+        run_all(cfg);
     }
 }
