@@ -57,11 +57,21 @@ impl Gate {
         }
     }
 
-    #[inline]
     fn closed(&self, first: usize, last: usize) -> bool {
         page_words(first, last, |word, mask| {
             self.bits[word].load(Ordering::SeqCst) & mask != 0
         })
+    }
+
+    /// `closed`, small enough to inline into every accessor: also `true` when the pages are
+    /// not all in one word, which leaves the answer to `closed`.
+    #[inline(always)]
+    fn may_be_closed(&self, first: usize, last: usize) -> bool {
+        first / 64 != last / 64
+            || self.bits.get(first / 64).is_none_or(|word| {
+                let mask = (u64::MAX >> (63 - (last % 64 - first % 64))) << (first % 64);
+                word.load(Ordering::SeqCst) & mask != 0
+            })
     }
 }
 
@@ -656,12 +666,21 @@ impl GuestRam {
     /// mapping. Only a reserved region can be watched; one that never was costs one load here.
     #[inline]
     fn ready(&self, off: usize, len: usize) -> Result<(), PlatformError> {
-        if !self.mapping.reserved || len == 0 {
-            return Ok(());
+        if self.mapping.reserved
+            && len != 0
+            && let Some(gate) = self.mapping.gate.get()
+            && gate.may_be_closed(off >> gate.page_shift, (off + len - 1) >> gate.page_shift)
+        {
+            return self.ready_gated(gate, off, len);
         }
-        let Some(gate) = self.mapping.gate.get() else {
-            return Ok(());
-        };
+        Ok(())
+    }
+
+    // Out of line: inlined, the whole check costs every accessor registers and a stack frame,
+    // on regions with no gate too (`benches/guest_ram_copy.rs` shows it on a 64-byte copy).
+    #[cold]
+    #[inline(never)]
+    fn ready_gated(&self, gate: &Gate, off: usize, len: usize) -> Result<(), PlatformError> {
         let shift = gate.page_shift;
         let (first, last) = (off >> shift, (off + len - 1) >> shift);
         if !gate.closed(first, last) {
@@ -2363,6 +2382,18 @@ mod tests {
         assert!(!gate.closed(5, 5));
         gate.open(60, 70);
         assert!(!gate.closed(0, 191));
+        // The inlined check answers for pages in one word and defers for the rest.
+        assert!(!gate.may_be_closed(0, 63));
+        assert!(!gate.may_be_closed(64, 64));
+        assert!(gate.may_be_closed(63, 64));
+        assert!(gate.may_be_closed(192, 192));
+        gate.close(70, 1);
+        assert!(gate.may_be_closed(70, 70));
+        assert!(gate.may_be_closed(64, 127));
+        assert!(!gate.may_be_closed(64, 69));
+        assert!(!gate.may_be_closed(71, 127));
+        assert!(!gate.may_be_closed(0, 63));
+
         gate.close(0, 192);
         assert!(gate.closed(0, 0) && gate.closed(191, 191));
     }
