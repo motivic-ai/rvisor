@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_guest::agent::Client;
+use rvisor_guest::agent::{Client, ClientError};
 use rvisor_protocol::{LifecycleEvent, WardenExec, WardenExecResult};
 use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
 use rvisor_vivid::x86_64::{ConsoleConfig, MachineConfig, MachineExit, X86_64Machine};
@@ -85,17 +85,24 @@ fn guest_agent_serves_on_the_second_console() {
         }
         result => drop(result.expect("open /dev/kvm")),
     }
-    let fixture = std::env::var_os("RVISOR_VIVID_FIXTURE").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid"),
-        PathBuf::from,
-    );
+    let named = std::env::var_os("RVISOR_VIVID_FIXTURE").map(PathBuf::from);
+    let fixture = named.clone().unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid")
+    });
     let manifest = match fs::read_to_string(fixture.join("MANIFEST")) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            eprintln!("skipping guest agent test: fixture MANIFEST is absent");
+        Err(err) if err.kind() == io::ErrorKind::NotFound && named.is_none() => {
+            eprintln!("skipping guest agent test: no fixture has been built");
             return;
         }
         result => result.expect("read fixture MANIFEST"),
     };
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line.starts_with("rootfs.ext4_sha256=")),
+        "{} is not a Vivid fixture manifest",
+        fixture.join("MANIFEST").display()
+    );
     if !manifest
         .lines()
         .any(|line| line.starts_with("vivid_agent_sha256="))
@@ -158,7 +165,27 @@ fn guest_agent_serves_on_the_second_console() {
     );
     all_bytes(&mut client);
 
-    client.quiesce(1, Duration::from_secs(10)).unwrap();
+    // The agent frees an exec's slot after writing its result, so a quiesce sent at once can
+    // still be refused for it.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match client.quiesce(1, Duration::from_secs(10)) {
+            Ok(()) => break,
+            Err(ClientError::Refused { message, .. })
+                if message.contains("an exec is running") && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("quiesce: {err}"),
+        }
+    }
+    assert!(
+        matches!(
+            client.exec(command(&["/bin/true"])),
+            Err(ClientError::Refused { ref message, .. }) if message.contains("quiesced")
+        ),
+        "a quiesced agent ran an exec"
+    );
     client.release(1).unwrap();
     let guest_time = |client: &mut Client<_, _>| {
         let result = client.exec(command(&["/bin/date", "+%s"])).unwrap();

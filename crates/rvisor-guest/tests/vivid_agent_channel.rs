@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, poll};
@@ -114,20 +116,29 @@ fn channel_pty_is_binary_clean() {
             .unwrap(),
     );
     let stderr = agent.0.stderr.take().unwrap();
-    assert!(
-        readable(&stderr, WAIT).unwrap(),
-        "agent did not open the pty"
-    );
-    let line = BufReader::new(stderr).lines().next().unwrap().unwrap();
-    assert_eq!(line, format!("serving on {}", path.display()));
-    let master = File::from(master);
-    let mut client = Client::hello(PtyReader(master.try_clone().unwrap()), master).unwrap();
-    all_bytes(&mut client);
-    let (reader, _) = client.into_parts();
-    assert!(
-        !readable(&reader.0, Duration::ZERO).unwrap(),
-        "unexpected echo after reply"
-    );
+    let serving = format!("serving on {}", path.display());
+    // Reads have their own timeout; a write to an agent that stopped draining the pty does not.
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        assert!(
+            readable(&stderr, WAIT).unwrap(),
+            "agent did not open the pty"
+        );
+        let line = BufReader::new(stderr).lines().next().unwrap().unwrap();
+        assert_eq!(line, serving);
+        let master = File::from(master);
+        let mut client = Client::hello(PtyReader(master.try_clone().unwrap()), master).unwrap();
+        all_bytes(&mut client);
+        let (reader, _) = client.into_parts();
+        assert!(
+            !readable(&reader.0, Duration::ZERO).unwrap(),
+            "unexpected echo after reply"
+        );
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(WAIT)
+        .expect("the exchange over the pty failed or did not finish in time");
 }
 
 #[test]
@@ -154,4 +165,24 @@ fn channel_unix_socket_serves_without_termios() {
         client.exec(command(&["/bin/echo", "socket"])).unwrap(),
         exited(0, b"socket\n", b"")
     );
+}
+
+#[test]
+fn channel_refuses_what_is_not_a_device_or_a_socket() {
+    let tmp = TempDir::new();
+    let path = tmp.0.join("plain");
+    fs::write(&path, b"not a channel").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-vivid-agent"))
+        .arg("--channel")
+        .arg(&path)
+        .current_dir(&tmp.0)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a character device or a socket"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"not a channel");
 }

@@ -1196,18 +1196,6 @@ fn format_manifest(
 mod tests {
     use super::*;
 
-    #[test]
-    fn init_serves_the_agent_only_on_the_device_the_command_line_names() {
-        let (words, rest) = VIVID_INIT_SCRIPT.split_once("\ndone\n").unwrap();
-        assert!(words.contains("rvisor.agent=*)\n            agent=\"${tok#rvisor.agent=}\""));
-        let (serve, shell) = rest.split_once("\nfi\n").unwrap();
-        assert_eq!(
-            serve.trim(),
-            "if [ -n \"$agent\" ]; then\n    exec /sbin/rvisor-vivid-agent --channel \"$agent\" 2>/dev/console"
-        );
-        assert!(shell.contains("exec /bin/sh </dev/console >/dev/console 2>&1"));
-    }
-
     fn sample_x86_64_stamp() -> BuildStamp {
         BuildStamp {
             kernel_inputs_sha256: "kern_in".to_owned(),

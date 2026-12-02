@@ -15,10 +15,13 @@ fn serve_channel(
     use rustix::io::Errno;
     use rustix::termios::{InputModes, OptionalActions, tcgetattr, tcsetattr};
 
-    let file = if path.metadata()?.file_type().is_socket() {
+    let kind = path.metadata()?.file_type();
+    let file = if kind.is_socket() {
         File::from(OwnedFd::from(UnixStream::connect(path)?))
-    } else {
+    } else if kind.is_char_device() {
         OpenOptions::new().read(true).write(true).open(path)?
+    } else {
+        return Err("not a character device or a socket".into());
     };
     match tcgetattr(&file) {
         Ok(mut attrs) => {
