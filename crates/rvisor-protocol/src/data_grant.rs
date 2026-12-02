@@ -1,10 +1,19 @@
 //! Signed binary data grant (`DataGrant`) authorizing a single job placement to
 //! access a bounded set of objects in `rvisor-infra-data`.
 //!
-//! One current binary encoding (`RVDG`, version `1`, little-endian, zero implicit
+//! One current binary encoding (`RVDG`, version `2`, little-endian, zero implicit
 //! padding). The API signs the bytes with Ed25519 over [`DATA_GRANT_DOMAIN`]
 //! followed by the encoded signed bytes; the warden and `rvisor-infra-data` decode
 //! and verify them via `rvisor-infra-svid`.
+//!
+//! # Who may present a grant
+//!
+//! [`DataGrant::holder`] is the SPIFFE identity of the worker the grant was issued to, as
+//! the API authenticated it. The data service compares it byte for byte with the identity
+//! of the connection that presents the grant, so a grant is of no use to another worker.
+//! It names the identity and not a certificate: a rotated certificate presents as before.
+//! `worker_id` stays for the record; nothing can check it against a connection, since a
+//! worker's certificate exists before the join that assigns the number.
 //!
 //! # Operation bits per object kind
 //!
@@ -32,9 +41,11 @@ use crate::ids::{Attempt, JobId, PlacementEpoch, WorkerId};
 pub const DATA_GRANT_MAGIC: [u8; 4] = *b"RVDG";
 
 /// Current and only supported [`DataGrant`] wire version.
-pub const DATA_GRANT_VERSION: u16 = 1;
+pub const DATA_GRANT_VERSION: u16 = 2;
 
-/// Domain separation prefix prepended to the signed bytes before Ed25519 signing.
+/// Domain separation prefix prepended to the signed bytes before Ed25519 signing. It names
+/// what the signature is for and does not move with [`DATA_GRANT_VERSION`], which is itself
+/// in the signed bytes.
 pub const DATA_GRANT_DOMAIN: &[u8] = b"rvisor.data-grant.v1";
 
 /// Length in bytes of the trailing Ed25519 signature.
@@ -46,6 +57,13 @@ pub const MAX_DATA_GRANT_AUDIENCE_LEN: usize = 128;
 /// Maximum UTF-8 byte length of [`DataGrant::namespace`] (`1..=255`).
 pub const MAX_DATA_GRANT_NAMESPACE_LEN: usize = 255;
 
+/// Maximum byte length of [`DataGrant::holder`] (`1..=255`).
+pub const MAX_DATA_GRANT_HOLDER_LEN: usize = 255;
+
+/// What every [`DataGrant::holder`] starts with: it is a whole SPIFFE URI, with its trust
+/// domain, never the path alone.
+pub const DATA_GRANT_HOLDER_SCHEME: &str = "spiffe://";
+
 /// Maximum number of [`DataGrantEntry`] items carried by one [`DataGrant`].
 pub const MAX_DATA_GRANT_ENTRIES: usize = 64;
 
@@ -56,7 +74,7 @@ pub const DATA_GRANT_ENTRY_WIRE_LEN: usize = 10;
 ///
 /// Layout (little-endian):
 /// - `0..4`: magic (`"RVDG"`)
-/// - `4..6`: `version: u16` (`1`)
+/// - `4..6`: `version: u16` (`2`)
 /// - `6..10`: `kid: u32`
 /// - `10..20`: `job_id: [u8; 10]` ([`JobId`])
 /// - `20..28`: `incarnation: u64`
@@ -73,6 +91,8 @@ pub const MAX_DATA_GRANT_SIGNED_LEN: usize = DATA_GRANT_FIXED_HEADER_LEN
     + MAX_DATA_GRANT_AUDIENCE_LEN
     + 1
     + MAX_DATA_GRANT_NAMESPACE_LEN
+    + 1
+    + MAX_DATA_GRANT_HOLDER_LEN
     + 1
     + MAX_DATA_GRANT_ENTRIES * DATA_GRANT_ENTRY_WIRE_LEN;
 
@@ -166,7 +186,7 @@ impl DataGrantEntry {
 ///
 /// Wire layout (little-endian, zero implicit padding):
 /// - `0..4`: magic (`"RVDG"`)
-/// - `4..6`: `version: u16` (`1`)
+/// - `4..6`: `version: u16` (`2`)
 /// - `6..10`: `kid: u32`
 /// - `10..20`: `job_id: [u8; 10]` ([`JobId::to_le_bytes`])
 /// - `20..28`: `incarnation: u64` (non-zero)
@@ -177,6 +197,7 @@ impl DataGrantEntry {
 /// - `56..58`: `ephemeral_kinds: u16` (subset of [`DATA_GRANT_EPHEMERAL_KINDS_MASK`])
 /// - `58..`: `audience`: `u8` length (`1..=128`), then UTF-8 bytes
 /// - next: `namespace`: `u8` length (`1..=255`), then UTF-8 bytes
+/// - next: `holder`: `u8` length (`1..=255`), then UTF-8 bytes starting with `spiffe://`
 /// - next: `entry_count: u8` (`0..=64`)
 /// - next: `entries`: `entry_count` × 10-byte [`DataGrantEntry`], strictly ascending by `(object_id, kind)`
 /// - final 64 bytes (outside signed bytes): Ed25519 signature over `DATA_GRANT_DOMAIN || signed_bytes`
@@ -202,6 +223,9 @@ pub struct DataGrant {
     pub audience: String,
     /// Data namespace (1..=255 UTF-8 bytes).
     pub namespace: String,
+    /// SPIFFE URI of the worker that may present this grant (1..=255 bytes, starting with
+    /// [`DATA_GRANT_HOLDER_SCHEME`]), as the issuer authenticated it.
+    pub holder: String,
     /// Per-object grants, strictly ascending by `(object_id, kind)` (0..=64 entries).
     pub entries: Vec<DataGrantEntry>,
 }
@@ -223,6 +247,12 @@ impl DataGrant {
         }
         if self.namespace.is_empty() || self.namespace.len() > MAX_DATA_GRANT_NAMESPACE_LEN {
             return Err(WireError::InvalidField("data_grant.namespace"));
+        }
+        if self.holder.len() > MAX_DATA_GRANT_HOLDER_LEN
+            || !self.holder.starts_with(DATA_GRANT_HOLDER_SCHEME)
+            || self.holder.len() == DATA_GRANT_HOLDER_SCHEME.len()
+        {
+            return Err(WireError::InvalidField("data_grant.holder"));
         }
         if self.entries.len() > MAX_DATA_GRANT_ENTRIES {
             return Err(WireError::InvalidField("data_grant.entries"));
@@ -253,6 +283,8 @@ impl DataGrant {
             + 1
             + self.namespace.len()
             + 1
+            + self.holder.len()
+            + 1
             + self.entries.len() * DATA_GRANT_ENTRY_WIRE_LEN;
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&DATA_GRANT_MAGIC);
@@ -269,6 +301,8 @@ impl DataGrant {
         out.extend_from_slice(self.audience.as_bytes());
         out.push(self.namespace.len() as u8);
         out.extend_from_slice(self.namespace.as_bytes());
+        out.push(self.holder.len() as u8);
+        out.extend_from_slice(self.holder.as_bytes());
         out.push(self.entries.len() as u8);
         for entry in &self.entries {
             out.extend_from_slice(&entry.object_id.to_le_bytes());
@@ -429,6 +463,28 @@ fn decode_signed_prefix(bytes: &[u8]) -> Result<(DataGrant, usize), WireError> {
             actual: bytes.len(),
         });
     }
+    let holder_len = bytes[off] as usize;
+    off += 1;
+    if holder_len == 0 {
+        return Err(WireError::InvalidField("data_grant.holder"));
+    }
+    if bytes.len() < off + holder_len {
+        return Err(WireError::BufferTooShort {
+            expected: off + holder_len,
+            actual: bytes.len(),
+        });
+    }
+    let holder = core::str::from_utf8(&bytes[off..off + holder_len])
+        .map_err(|_| WireError::InvalidField("data_grant.holder"))?
+        .to_owned();
+    off += holder_len;
+
+    if bytes.len() < off + 1 {
+        return Err(WireError::BufferTooShort {
+            expected: off + 1,
+            actual: bytes.len(),
+        });
+    }
     let entry_count = bytes[off] as usize;
     off += 1;
     if entry_count > MAX_DATA_GRANT_ENTRIES {
@@ -466,6 +522,7 @@ fn decode_signed_prefix(bytes: &[u8]) -> Result<(DataGrant, usize), WireError> {
         ephemeral_kinds,
         audience,
         namespace,
+        holder,
         entries,
     };
     grant.validate()?;

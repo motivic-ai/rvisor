@@ -129,6 +129,8 @@ fn default_probe(arch: HostArch, reclaimable: bool) -> HostProbe {
         total_memory_mib: 8192,
         total_cpu_millis: 4000,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 30_000 } else { 0 },
         gpu_count: 0,
@@ -890,7 +892,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
             record: ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id,
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: w1_join.worker_id,
                 epoch: first.epoch,
                 attempt: first.attempt,
@@ -1386,7 +1388,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                 record: ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
-                    reason: ExitReason::Exited,
+                    reason: ExitReason::Moved,
                     worker_id: w_join.worker_id,
                     epoch: current_item.epoch,
                     attempt: current_item.attempt,
@@ -1993,8 +1995,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
     );
     assert_eq!(sched.total_reservations(), 0);
 
-    // 4. Invalid ImageBuild records (missing spec digest, Resume mode, manifest digest)
-    //    are refused and never placed, without blocking a subsequent Sandbox.
+    // 4. Invalid ImageBuild records (missing spec digest, manifest digest) are refused and
+    //    never placed, without blocking a subsequent Sandbox.
     let mut no_spec_req = build_req;
     no_spec_req.request_id = [0xF2; 16];
     no_spec_req.spec_digest = [0u8; 32];
@@ -2012,10 +2014,11 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
         PreemptionOutcome::Terminate,
         false,
     );
-    let resume_job = shared_log
-        .append_create(None, resume_req, now)
-        .expect("append resume ImageBuild")
-        .job_id;
+    // A build is never stopped, so the log itself refuses to resume one.
+    assert!(matches!(
+        shared_log.append_create(None, resume_req, now),
+        Err(rvisor_infra_log::LogError::ResumePreconditionFailed { job_id, .. }) if job_id == build_job
+    ));
 
     let mut manifest_req = build_req;
     manifest_req.request_id = [0xF4; 16];
@@ -2054,11 +2057,6 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
             no_spec_job,
             no_spec_req,
             SpawnBuildError::ImageBuildMissingSpec,
-        ),
-        (
-            resume_job,
-            resume_req,
-            SpawnBuildError::ImageBuildNonFreshMode(CreateMode::Resume),
         ),
         (
             manifest_job,
@@ -4365,7 +4363,7 @@ fn repeat_exit_with_unusable_result_acks_for_image_build_and_untracked_sandbox()
 }
 
 #[test]
-fn join_negotiates_protocol_version_5_end_to_end_and_refuses_older_versions() {
+fn join_negotiates_the_current_protocol_version_end_to_end_and_refuses_older_versions() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
         .expect("start scheduler");
 
@@ -4392,7 +4390,7 @@ fn join_negotiates_protocol_version_5_end_to_end_and_refuses_older_versions() {
     old_payload.push(47);
     old_payload.extend_from_slice(&[0x44; 32]);
 
-    for old_ver in 1u16..=4 {
+    for old_ver in 1u16..rvisor_protocol::PROTOCOL_VERSION {
         let mut payload = old_payload.clone();
         if old_ver == 4 {
             payload.extend_from_slice(&0u16.to_le_bytes());
@@ -4419,32 +4417,32 @@ fn join_negotiates_protocol_version_5_end_to_end_and_refuses_older_versions() {
     }
     assert_eq!(sched.worker_count(), 0);
 
-    // 2. Current v5 JoinRequest negotiates protocol version 5 end to end.
-    let mut stream = TcpStream::connect(sched.local_addr()).expect("connect v5");
+    // 2. A JoinRequest at PROTOCOL_VERSION negotiates that version end to end.
+    let mut stream = TcpStream::connect(sched.local_addr()).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let join = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
-        identity: "v5-worker".into(),
+        identity: "current-worker".into(),
         listen_addr: "127.0.0.1:0".into(),
         tunnel_addr: String::new(),
         probe: default_probe(HostArch::X86_64, false),
     });
     let frame = join
         .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 42)
-        .expect("encode v5 join");
-    let req_hdr = FrameHeader::decode_worker(&frame).expect("decode v5 req hdr");
-    assert_eq!(req_hdr.version, 5);
-    stream.write_all(&frame).expect("send v5 join");
+        .expect("encode join");
+    let req_hdr = FrameHeader::decode_worker(&frame).expect("decode req hdr");
+    assert_eq!(req_hdr.version, rvisor_protocol::PROTOCOL_VERSION);
+    stream.write_all(&frame).expect("send join");
 
     let mut resp_hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream
         .read_exact(&mut resp_hdr_buf)
         .expect("read JoinResponse header");
     let resp_hdr = FrameHeader::decode_worker(&resp_hdr_buf).expect("decode resp hdr");
-    assert_eq!(resp_hdr.version, 5);
+    assert_eq!(resp_hdr.version, rvisor_protocol::PROTOCOL_VERSION);
     assert_eq!(resp_hdr.correlation_id, 42);
     let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + resp_hdr.payload_len as usize);
     full.extend_from_slice(&resp_hdr_buf);
@@ -4454,7 +4452,10 @@ fn join_negotiates_protocol_version_5_end_to_end_and_refuses_older_versions() {
         .expect("read JoinResponse payload");
     match WorkerMessage::decode_frame(&full).expect("decode JoinResponse") {
         (_, WorkerMessage::JoinResponse(resp)) => {
-            assert_eq!(resp.negotiated_protocol_version, 5);
+            assert_eq!(
+                resp.negotiated_protocol_version,
+                rvisor_protocol::PROTOCOL_VERSION
+            );
         }
         other => panic!("expected JoinResponse, got {other:?}"),
     }

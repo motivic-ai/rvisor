@@ -630,21 +630,21 @@ fn target_compatibility_planner_refuses_all_mismatches() {
         Err(GpuMigrationError::TargetPlatformUnsupported)
     );
 
-    // 4b. Model name mismatch
-    let mut wrong_model = base_assigned.clone();
-    wrong_model.model_name = "NVIDIA A100-SXM4-80GB".into();
-    assert!(matches!(
+    // 4b. Different display model_name with matching PCI ID / driver / MIG profile -> accepted.
+    let mut alt_model = base_assigned.clone();
+    alt_model.model_name = "H100 SXM (display-only spelling)".into();
+    assert!(
         plan_gpu_migration_target(
             &src_hw,
             Some(src_mib),
             &GpuTargetCapabilities {
                 target_supports_gpu: true,
-                target_gpus: vec![wrong_model],
+                target_gpus: vec![alt_model],
                 target_gpu_class: None,
             }
-        ),
-        Err(GpuMigrationError::HardwareMismatch { .. })
-    ));
+        )
+        .is_ok()
+    );
 
     // 4c. PCI vendor/device mismatch
     let mut wrong_pci = base_assigned.clone();

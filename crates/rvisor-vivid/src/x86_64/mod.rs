@@ -11,5 +11,5 @@ pub use layout::ram_regions;
 pub use machine::{
     AgentChannelConfig, ConsoleConfig, ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, ExitCounters,
     ExtraDevices, FatalExit, LazyMapped, MachineConfig, MachineExit, Mapped, MappedMemory,
-    MappedResolver, MappedSink, PreparedMachine, X86_64Machine,
+    MappedPrepare, MappedResolver, MappedSink, PreparedMachine, X86_64Machine,
 };

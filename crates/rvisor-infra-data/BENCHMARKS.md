@@ -10577,3 +10577,89 @@ Reaper tick, 10k catalog                         med    0.000 ms  (0.000-0.002, 
 Create+Delete churn, 10k catalog (4t, no viewer)     137852 ops/s  p50=   24.5us  p99=   46.5us  max=  5796.2us  (n=40000)
 Create+Delete churn, 10k catalog (4t + 1 viewer)     130405 ops/s  p50=   24.9us  p99=   65.2us  max=  4274.8us  (n=40000)
 ```
+
+## What checking a job's grant costs (`job_grant`, #1606)
+
+### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+Three parts. Each compares its variants inside one invocation, a round at a time in an order that rotates, and prints the median of the rounds with the fastest and the slowest round. `--rounds <n>` changes the number of rounds (30 by default).
+
+- **(a) The check alone**, in process: one read of the service clock and one `JobGrant::check_object` for `DictGet`, 2,000,000 a round, for a grant of 1 entry and one of 64 (the most a grant holds), beside the clock read by itself.
+- **(b) A request** over loopback mTLS, 5,000 a round on one connection per variant: `DictGet` of one 64-byte value and `RingAppend` of 64 bytes, sent by an `api` peer (no grant and no check) and by a `worker` peer under a grant of 2 entries and of 64.
+- **(c) Taking up a job**, 50 a round: `GrantPresent` on a connection that is already open, against a new mTLS connection and a `Ping`, which is what one connection per job would cost in place of a handle.
+
+### Environment
+
+- **Commit**: `6ef5325b` (the tree the three invocations below ran at; this record is the commit after it).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (the optimised `release` profile).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs, 248 GiB of memory). The host is shared, so the command was run three times back to back and all three outputs are below.
+
+### Decided
+
+1. **The grant is checked on every request, clock included.** The check adds 3 ns to a request for a grant of one entry and 23 ns for a grant of 64 (37.8 to 38.8 ns and 57.7 to 59.2 ns against 34.6 to 35.4 ns for the clock read, over the three runs). The clock read is the larger part, 35 ns, and it is what makes a grant stop at its expiry without being presented again. Together that is under 60 ns on a request that takes 25 µs over loopback.
+2. **Over the wire the check cannot be seen.** In (b) a request under a grant is between 5.4% faster and 6.4% slower than the same request from a peer with no grant, the sign changes from run to run and from row to row, and in every pair the ranges of the rounds overlap. Nothing is decided by (b) beyond that the cost is below what this host resolves.
+3. **A handle on a shared connection, not a connection per job.** Presenting a grant takes 65 to 75 µs at the median (a signature check and one exchange). A new mTLS connection with one `Ping` takes 5.1 ms, about seventy times as long, and would be paid for every job at every data endpoint, with a server thread held per job. The handle costs four bytes a request and the lookup counted in (a) and (b).
+
+### Not measured
+
+- **arm64**, and a host that is not shared.
+- **A real network.** Loopback makes the request as short as it gets, so the check's share is at its largest here.
+- **The relay's side.** Nothing presents grants yet outside the tests; what a worker pays to keep handles for its jobs comes with that change.
+- **Many grants on one connection.** A presentation scans the connection's grants for the job (at most 4,096); (c) presents 50 a round on a connection that grows to about 1,500, and its slowest rounds are in the output.
+
+### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.4 to 35.3]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.8 ns  [37.6 to 38.5]  +8.8% of the first row's median
+  clock + check, grant of 64 entries                 57.7 ns  [57.2 to 58.6]  +66.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.9 us  [24.4 to 33.9]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.5 us  [24.6 to 39.5]  -5.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        28.4 us  [25.1 to 37.8]  +5.4% of the first row's median
+  RingAppend, api peer, no grant                     25.9 us  [14.2 to 35.5]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       25.5 us  [24.4 to 34.8]  -1.5% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.5 us  [14.7 to 32.8]  -1.3% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 74.9 us  [66.5 to 101.3]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5122.2 us  [5056.3 to 5156.6]  +6737.9% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               35.4 ns  [34.6 to 37.2]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    38.8 ns  [37.7 to 40.2]  +9.6% of the first row's median
+  clock + check, grant of 64 entries                 59.2 ns  [57.5 to 60.9]  +67.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.5 us  [24.6 to 49.1]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         26.3 us  [25.1 to 35.4]  -0.8% of the first row's median
+  DictGet, worker under a grant of 64 entries        25.1 us  [24.6 to 30.5]  -5.4% of the first row's median
+  RingAppend, api peer, no grant                     25.4 us  [24.6 to 33.0]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       27.0 us  [25.0 to 39.2]  +6.4% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.7 us  [24.7 to 39.0]  +1.0% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 65.5 us  [54.8 to 108.4]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5119.6 us  [5065.3 to 5135.9]  +7721.9% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.6 ns  [34.4 to 35.4]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.9 ns  [37.6 to 38.5]  +9.4% of the first row's median
+  clock + check, grant of 64 entries                 57.7 ns  [57.2 to 58.3]  +66.5% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        25.4 us  [24.7 to 33.4]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.4 us  [24.6 to 35.2]  -0.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        26.8 us  [24.4 to 33.8]  +5.5% of the first row's median
+  RingAppend, api peer, no grant                     25.4 us  [24.9 to 31.0]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       25.9 us  [24.9 to 35.2]  +1.7% of the first row's median
+  RingAppend, worker under a grant of 64 entries       26.8 us  [24.7 to 38.8]  +5.3% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 69.1 us  [65.8 to 107.8]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5116.3 us  [5054.4 to 5144.9]  +7305.8% of the first row's median
+```

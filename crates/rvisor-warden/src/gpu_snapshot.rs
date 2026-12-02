@@ -20,19 +20,24 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use rvisor_blob::{BlobError, BlobId, BlobStore, IndexEnvelope, IndexKind};
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::{ExtentRun, RegionId};
+use rvisor_protocol::{WardenExec, WardenExecResult};
+use rvisor_warden_gpu::driver_layer::CHECKPOINT_HELPER_BIN;
 use rvisor_warden_gpu::nvidia::{AssignedGpu, GpuUuid, NvidiaProxy};
+use rvisor_warden_gpu::object_tree::RmObjectTreeSnapshot;
 use rvisor_warden_gpu::passthrough::BrokerTransport;
 use rvisor_warden_gpu::pinned::{ExtentMemoryOps, PinnedExtentTracker};
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxDevices, SandboxGpus};
 use rvisor_warden_gpu::snapshot::{
     CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError, CustomStorageSink,
-    DeviceRemapping, GpuExtentRef, GpuSnapshotImage, GpuSnapshotOrchestrator, RestoreReport,
-    SandboxProcessControl, SnapshotError as GpuSnapshotError,
+    DeviceRemapping, GpuExtentRef, GpuHardwareSpec, GpuSnapshotImage, GpuSnapshotOrchestrator,
+    GpuSnapshotState, RestoreReport, SandboxProcessControl, SnapshotError as GpuSnapshotError,
 };
 use rvisor_warden_snapshot::{GpuSnapshotMeta, SnapshotError, SnapshotManifest, SnapshotParts};
 
 use crate::error::WardenError;
+use crate::exec::GuestExecutor;
 
 // ---------------------------------------------------------------------------
 // Canonical GpuSnapshotMeta::config_flags layout
@@ -813,7 +818,8 @@ pub fn restore_gpu_from_manifest<'s, B: BrokerTransport>(
 /// Enforces:
 /// 1. Non-GPU sandboxes refuse `SnapshotParts::GPU`.
 /// 2. GPU sandboxes require `SnapshotParts::GPU`.
-/// 3. `SnapshotParts::GPU` requires `SnapshotParts::MEMORY`.
+/// 3. `SnapshotParts::GPU` requires `SnapshotParts::MEMORY` and
+///    `SnapshotParts::FILESYSTEM`.
 /// 4. GPU sandboxes check `InstalledSandboxGpus::is_checkpointable()` BEFORE any
 ///    lock or thread spawn and refuse non-checkpointable state (MIG, UVM,
 ///    graphics/video, DXG, etc.) with `"NotCheckpointable: ..."`.
@@ -824,6 +830,7 @@ pub fn validate_control_snapshot_request(
 ) -> Result<(), String> {
     let wants_gpu = parts.contains(rvisor_protocol::SnapshotParts::GPU);
     let wants_mem = parts.contains(rvisor_protocol::SnapshotParts::MEMORY);
+    let wants_fs = parts.contains(rvisor_protocol::SnapshotParts::FILESYSTEM);
     if !has_gpus && wants_gpu {
         return Err("GPU snapshot requested on a sandbox without GPUs".into());
     }
@@ -832,6 +839,9 @@ pub fn validate_control_snapshot_request(
     }
     if wants_gpu && !wants_mem {
         return Err("GPU snapshot requires SnapshotParts::MEMORY".into());
+    }
+    if wants_gpu && !wants_fs {
+        return Err("GPU snapshot requires SnapshotParts::FILESYSTEM".into());
     }
     if has_gpus {
         let Some(gpus) = installed_gpus else {
@@ -844,26 +854,232 @@ pub fn validate_control_snapshot_request(
     Ok(())
 }
 
-/// Probe whether a live CUDA checkpoint/restore driver is usable on this host
-/// and return the fail-closed diagnostic message when unavailable.
-///
-/// Never panics and never fabricates a checkpoint or restore.
-pub fn probe_live_gpu_checkpoint_driver_unavailable(operation: &str) -> String {
-    #[cfg(target_os = "linux")]
-    {
-        match rvisor_warden_gpu::cuda_checkpoint::LibcudaCheckpointDriver::open() {
-            Ok(_driver) => format!(
-                "live GPU {operation} driver unavailable on this host: warden-side CUDA process {operation} orchestration is not yet wired"
-            ),
-            Err(err) => format!("live GPU {operation} driver unavailable on this host: {err}"),
+/// Lock timeout passed to `rvisor-gpu-checkpoint quiesce --timeout-ms <N>`.
+pub const GPU_CHECKPOINT_QUIESCE_TIMEOUT_MS: u64 = 15_000;
+
+/// Overall executor deadline for a guest `rvisor-gpu-checkpoint` invocation.
+/// Larger than [`GPU_CHECKPOINT_QUIESCE_TIMEOUT_MS`] so the helper can unlock
+/// and exit cleanly with code 3 before the executor kills it. `resume` after a
+/// start from a manifest pages the checkpoint back in from the snapshot, which
+/// took 84 s for 4 GiB of device memory on an L40S.
+pub const GPU_CHECKPOINT_EXEC_TIMEOUT_MS: u64 = 180_000;
+
+const MAX_HELPER_STDOUT_BYTES: usize = 256;
+
+const HELPER_EXIT_USAGE: i32 = 2;
+const HELPER_EXIT_LOCK_TIMEOUT: i32 = 3;
+const HELPER_EXIT_NOT_SUPPORTED: i32 = 4;
+
+/// Classified error from `rvisor-gpu-checkpoint`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HelperError {
+    pub message: String,
+    /// `false` only when the helper guarantees nothing was locked or
+    /// checkpointed (`ENOENT` or exits 2, 3, 4).
+    pub needs_rollback: bool,
+}
+
+fn assigned_gpus_from_sandbox_gpus(gpus: &SandboxGpus) -> Result<Vec<AssignedGpu>, WardenError> {
+    match &gpus.devices {
+        SandboxDevices::Nvidia {
+            driver,
+            gpus: configs,
+            ..
+        } => Ok(configs
+            .iter()
+            .enumerate()
+            .map(|(idx, cfg)| AssignedGpu {
+                virtual_index: idx as u32,
+                virtual_gpu_id: 0x10000 + idx as u32,
+                host_minor: cfg.host_minor,
+                host_gpu_id: cfg.host_gpu_id,
+                pci_domain: cfg.pci_domain,
+                pci_bus: cfg.pci_bus,
+                pci_slot: cfg.pci_slot,
+                pci_function: cfg.pci_function,
+                pci_vendor_id: cfg.pci_vendor_id,
+                pci_device_id: cfg.pci_device_id,
+                model_name: cfg.model_name.clone(),
+                driver_version: if cfg.driver_version.is_empty() {
+                    driver.clone()
+                } else {
+                    cfg.driver_version.clone()
+                },
+                host_uuid: cfg.uuid,
+                total_vram_bytes: cfg.total_vram_bytes,
+                mig_slice: cfg.mig_slice.clone(),
+                guest_uuid: cfg.guest_uuid.unwrap_or(cfg.uuid),
+                guest_pci: cfg.guest_pci,
+            })
+            .collect()),
+        SandboxDevices::Dxg { .. } => Err(WardenError::Gpu(
+            "WSL2 /dev/dxg sandboxes do not support GPU snapshot/restore".into(),
+        )),
+    }
+}
+
+/// Build the minimal [`GpuSnapshotImage`] recorded in a manifest for a
+/// guest-helper-quiesced GPU snapshot (card identity and `GuestRam` storage).
+pub fn build_helper_gpu_snapshot_image(
+    gpus: &SandboxGpus,
+) -> Result<GpuSnapshotImage, WardenError> {
+    let assigned = assigned_gpus_from_sandbox_gpus(gpus)?;
+    let hardware = GpuHardwareSpec::from_assigned(&assigned)
+        .map_err(|err| WardenError::Gpu(err.to_string()))?;
+    Ok(GpuSnapshotImage {
+        hardware,
+        state: GpuSnapshotState {
+            headroom_bytes: 0,
+            tracked_vram_bytes: 0,
+            guest_ram_checkpoint_bytes: 0,
+            spilled_bytes: 0,
+            spill_window_bytes: None,
+            storage_mode: CheckpointStorageMode::GuestRam,
+            gate_armed: false,
+            parked_tasks: Vec::new(),
+            object_tree: RmObjectTreeSnapshot::default(),
+        },
+        cuda_processes: Vec::new(),
+        pinned_extents: Vec::new(),
+        custom_storage_extents: Vec::new(),
+    })
+}
+
+/// Compute the UUID remapping from a validated GPU manifest image onto `target_gpus`.
+pub fn compute_gpu_restore_remapping(
+    image: &GpuSnapshotImage,
+    target_gpus: &SandboxGpus,
+) -> Result<DeviceRemapping, WardenError> {
+    let target_assigned = assigned_gpus_from_sandbox_gpus(target_gpus)?;
+    DeviceRemapping::compute(&image.hardware, &target_assigned).map_err(|err| match err {
+        GpuSnapshotError::HardwareMismatch { reason } => WardenError::GpuHardwareMismatch(reason),
+        err => WardenError::Gpu(err.to_string()),
+    })
+}
+
+/// Sanitise the guest-controlled stdout of `rvisor-gpu-checkpoint` to the
+/// first non-empty bounded, control-character-free line.
+pub fn sanitize_helper_stdout(raw: &[u8]) -> String {
+    let mut trimmed = String::new();
+    for line in raw.split(|&b| b == b'\n' || b == b'\r') {
+        let decoded = String::from_utf8_lossy(line);
+        let mut clean = String::with_capacity(decoded.len().min(MAX_HELPER_STDOUT_BYTES));
+        for ch in decoded.chars() {
+            if ch == '\t' {
+                clean.push(' ');
+            } else if !ch.is_control() {
+                clean.push(ch);
+            }
+        }
+        let t = clean.trim();
+        if !t.is_empty() {
+            trimmed = t.to_owned();
+            break;
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        format!(
-            "live GPU {operation} driver unavailable on this host: CUDA checkpoint/restore requires Linux"
-        )
+    if trimmed.len() <= MAX_HELPER_STDOUT_BYTES {
+        return trimmed;
     }
+    let suffix = "...";
+    let mut end = MAX_HELPER_STDOUT_BYTES.saturating_sub(suffix.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &trimmed[..end])
+}
+
+/// Build the argv for `rvisor-gpu-checkpoint resume`, adding `--map old=new`
+/// for each GPU whose UUID differs between manifest and target.
+pub fn build_resume_argv(remapping: Option<&DeviceRemapping>) -> Vec<String> {
+    let mut argv = vec![CHECKPOINT_HELPER_BIN.to_owned(), "resume".to_owned()];
+    if let Some(remap) = remapping {
+        for (&old_uuid, &new_uuid) in &remap.uuid_map {
+            if old_uuid != new_uuid {
+                argv.push("--map".to_owned());
+                argv.push(format!("{old_uuid}={new_uuid}"));
+            }
+        }
+    }
+    argv
+}
+
+/// Translate the result of a `rvisor-gpu-checkpoint <step>` exec into a
+/// fail-closed error carrying the step name, exit code, sanitised stdout line,
+/// and whether a rollback `resume` is required.
+pub fn classify_helper_result(step: &str, result: &WardenExecResult) -> Result<(), HelperError> {
+    match result {
+        WardenExecResult::Exited { exit_code: 0, .. } => Ok(()),
+        WardenExecResult::Exited {
+            exit_code, stdout, ..
+        } => {
+            let line = sanitize_helper_stdout(stdout);
+            let (reason, needs_rollback) = match *exit_code {
+                HELPER_EXIT_USAGE => ("refused: usage error", false),
+                HELPER_EXIT_LOCK_TIMEOUT => ("refused: lock timeout", false),
+                HELPER_EXIT_NOT_SUPPORTED => ("refused: not checkpointable", false),
+                _ => ("failed", true),
+            };
+            let message = if line.is_empty() {
+                format!("GPU {step} {reason} (exit {exit_code})")
+            } else {
+                format!("GPU {step} {reason} (exit {exit_code}): {line}")
+            };
+            Err(HelperError {
+                message,
+                needs_rollback,
+            })
+        }
+        WardenExecResult::Failed { code, message } => {
+            if *code == -Errno::ENOENT.raw() {
+                Err(HelperError {
+                    message: format!(
+                        "GPU {step} refused: checkpoint helper `{CHECKPOINT_HELPER_BIN}` missing ({message})"
+                    ),
+                    needs_rollback: false,
+                })
+            } else if *code == -Errno::ETIMEDOUT.raw() {
+                Err(HelperError {
+                    message: format!("GPU {step} failed: checkpoint helper timed out ({message})"),
+                    needs_rollback: true,
+                })
+            } else {
+                Err(HelperError {
+                    message: format!(
+                        "GPU {step} failed: could not execute checkpoint helper (code {code}: {message})"
+                    ),
+                    needs_rollback: true,
+                })
+            }
+        }
+    }
+}
+
+pub(crate) fn run_gpu_checkpoint_quiesce(executor: &GuestExecutor) -> Result<(), HelperError> {
+    let result = executor.exec(WardenExec {
+        argv: vec![
+            CHECKPOINT_HELPER_BIN.to_owned(),
+            "quiesce".to_owned(),
+            "--timeout-ms".to_owned(),
+            GPU_CHECKPOINT_QUIESCE_TIMEOUT_MS.to_string(),
+        ],
+        env: Vec::new(),
+        workdir: None,
+        timeout_ms: GPU_CHECKPOINT_EXEC_TIMEOUT_MS,
+    });
+    classify_helper_result("quiesce", &result)
+}
+
+pub(crate) fn run_gpu_checkpoint_resume(
+    executor: &GuestExecutor,
+    remapping: Option<&DeviceRemapping>,
+) -> Result<(), String> {
+    let result = executor.exec(WardenExec {
+        argv: build_resume_argv(remapping),
+        env: Vec::new(),
+        workdir: None,
+        timeout_ms: GPU_CHECKPOINT_EXEC_TIMEOUT_MS,
+    });
+    classify_helper_result("resume", &result).map_err(|err| err.message)
 }
 
 /// Validate GPU manifest pairing, anti-tamper metadata/extent-tree integrity,
@@ -872,14 +1088,15 @@ pub fn probe_live_gpu_checkpoint_driver_unavailable(operation: &str) -> String {
 /// - Returns `Ok(None)` for a non-GPU sandbox restoring a non-GPU manifest.
 /// - Fails closed with [`WardenError::Gpu`] on any GPU/non-GPU mismatch, missing
 ///   `SnapshotParts::MEMORY`/`GPU`, tampered `GpuSnapshotMeta` or `"RVGE"` extent
-///   tree, DXG target, or hardware/PCI/driver/count mismatch.
-/// - Returns `Ok(Some(image))` when a GPU manifest is valid and compatible with
-///   `target_gpus`.
+///   tree, or DXG target, and with [`WardenError::GpuHardwareMismatch`] when the
+///   target's PCI id, driver version, slice profile or GPU count differs.
+/// - Returns `Ok(Some((image, remapping)))` when a GPU manifest is valid and
+///   compatible with `target_gpus`.
 pub fn validate_gpu_manifest_for_restore(
     manifest: &SnapshotManifest,
     target_gpus: Option<&SandboxGpus>,
     store: &dyn BlobStore,
-) -> Result<Option<GpuSnapshotImage>, WardenError> {
+) -> Result<Option<(GpuSnapshotImage, DeviceRemapping)>, WardenError> {
     let manifest_has_gpu =
         manifest.gpu_meta.is_some() || manifest.parts.contains(SnapshotParts::GPU);
     match (target_gpus, manifest.gpu_meta.as_ref()) {
@@ -903,47 +1120,8 @@ pub fn validate_gpu_manifest_for_restore(
             }
             let image = unpack_gpu_snapshot_meta(meta, store)
                 .map_err(|err| WardenError::Gpu(err.to_string()))?;
-            let target_assigned = match &gpus.devices {
-                SandboxDevices::Nvidia {
-                    driver,
-                    gpus: configs,
-                    ..
-                } => configs
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, cfg)| AssignedGpu {
-                        virtual_index: idx as u32,
-                        virtual_gpu_id: 0x10000 + idx as u32,
-                        host_minor: cfg.host_minor,
-                        host_gpu_id: cfg.host_gpu_id,
-                        pci_domain: cfg.pci_domain,
-                        pci_bus: cfg.pci_bus,
-                        pci_slot: cfg.pci_slot,
-                        pci_function: cfg.pci_function,
-                        pci_vendor_id: cfg.pci_vendor_id,
-                        pci_device_id: cfg.pci_device_id,
-                        model_name: cfg.model_name.clone(),
-                        driver_version: if cfg.driver_version.is_empty() {
-                            driver.clone()
-                        } else {
-                            cfg.driver_version.clone()
-                        },
-                        host_uuid: cfg.uuid,
-                        total_vram_bytes: cfg.total_vram_bytes,
-                        mig_slice: cfg.mig_slice.clone(),
-                        guest_uuid: cfg.guest_uuid.unwrap_or(cfg.uuid),
-                        guest_pci: cfg.guest_pci,
-                    })
-                    .collect::<Vec<_>>(),
-                SandboxDevices::Dxg { .. } => {
-                    return Err(WardenError::Gpu(
-                        "WSL2 /dev/dxg sandboxes do not support GPU snapshot restore".into(),
-                    ));
-                }
-            };
-            DeviceRemapping::compute(&image.hardware, &target_assigned)
-                .map_err(|err| WardenError::Gpu(err.to_string()))?;
-            Ok(Some(image))
+            let remapping = compute_gpu_restore_remapping(&image, gpus)?;
+            Ok(Some((image, remapping)))
         }
     }
 }
@@ -952,8 +1130,6 @@ pub fn validate_gpu_manifest_for_restore(
 mod tests {
     use super::*;
     use rvisor_blob::{MemoryStore, hash_data};
-    use rvisor_warden_gpu::object_tree::RmObjectTreeSnapshot;
-    use rvisor_warden_gpu::snapshot::{GpuHardwareSpec, GpuSnapshotState};
 
     fn sample_image(
         storage_mode: CheckpointStorageMode,
@@ -1244,5 +1420,198 @@ mod tests {
             encode_gpu_extent_tree_envelope(&[mismatch_extent_len], &store),
             Err(SnapshotError::InvalidExtentTree(_))
         ));
+    }
+
+    #[test]
+    fn helper_stdout_is_bounded_single_line_and_sanitised() {
+        let raw = b"  \x1b[31mrefused:\tmanaged\x00memory\nsecond line ignored\n";
+        assert_eq!(sanitize_helper_stdout(raw), "[31mrefused: managedmemory");
+
+        let leading_blank = b"\n  \r\n\tfirst real line\nsecond line\n";
+        assert_eq!(sanitize_helper_stdout(leading_blank), "first real line");
+
+        let long = vec![b'a'; 400];
+        let out = sanitize_helper_stdout(&long);
+        assert!(out.len() <= MAX_HELPER_STDOUT_BYTES);
+        assert!(out.ends_with("..."));
+    }
+
+    #[test]
+    fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
+        assert!(
+            classify_helper_result(
+                "quiesce",
+                &WardenExecResult::Exited {
+                    exit_code: 0,
+                    stdout: b"ok pids=1\n".to_vec(),
+                    stderr: Vec::new(),
+                },
+            )
+            .is_ok()
+        );
+
+        let err1 = classify_helper_result(
+            "quiesce",
+            &WardenExecResult::Exited {
+                exit_code: 1,
+                stdout: b"failed: undo failed\n".to_vec(),
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(err1.needs_rollback);
+        assert!(err1.message.contains("exit 1"), "{}", err1.message);
+
+        let err2 = classify_helper_result(
+            "quiesce",
+            &WardenExecResult::Exited {
+                exit_code: 2,
+                stdout: b"usage: bad arg\n".to_vec(),
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(!err2.needs_rollback);
+        assert!(err2.message.contains("exit 2"), "{}", err2.message);
+
+        let err4 = classify_helper_result(
+            "quiesce",
+            &WardenExecResult::Exited {
+                exit_code: 4,
+                stdout: b"not_supported: pid 2 managed memory\n".to_vec(),
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(!err4.needs_rollback);
+        assert!(err4.message.contains("quiesce"), "{}", err4.message);
+        assert!(
+            err4.message.contains("not checkpointable"),
+            "{}",
+            err4.message
+        );
+        assert!(err4.message.contains("exit 4"), "{}", err4.message);
+        assert!(err4.message.contains("managed memory"), "{}", err4.message);
+
+        let err3 = classify_helper_result(
+            "quiesce",
+            &WardenExecResult::Exited {
+                exit_code: 3,
+                stdout: b"timeout: lock\n".to_vec(),
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(!err3.needs_rollback);
+        assert!(err3.message.contains("lock timeout"), "{}", err3.message);
+        assert!(err3.message.contains("exit 3"), "{}", err3.message);
+        assert!(err3.message.contains("timeout: lock"), "{}", err3.message);
+
+        let err_sig = classify_helper_result(
+            "quiesce",
+            &WardenExecResult::Exited {
+                exit_code: 137,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(err_sig.needs_rollback);
+        assert!(err_sig.message.contains("exit 137"), "{}", err_sig.message);
+
+        let err_missing = classify_helper_result(
+            "resume",
+            &WardenExecResult::Failed {
+                code: -Errno::ENOENT.raw(),
+                message: "sandbox exec: No such file or directory".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(!err_missing.needs_rollback);
+        assert!(
+            err_missing.message.contains("resume"),
+            "{}",
+            err_missing.message
+        );
+        assert!(
+            err_missing.message.contains("missing"),
+            "{}",
+            err_missing.message
+        );
+        assert!(
+            err_missing.message.contains(CHECKPOINT_HELPER_BIN),
+            "{}",
+            err_missing.message
+        );
+
+        let err_timeout = classify_helper_result(
+            "quiesce",
+            &WardenExecResult::Failed {
+                code: -Errno::ETIMEDOUT.raw(),
+                message: "sandbox exec: Connection timed out".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err_timeout.needs_rollback);
+        assert!(
+            err_timeout.message.contains("timed out"),
+            "{}",
+            err_timeout.message
+        );
+
+        let err_e2big = classify_helper_result(
+            "quiesce",
+            &WardenExecResult::Failed {
+                code: -Errno::E2BIG.raw(),
+                message: "sandbox exec: Argument list too long".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err_e2big.needs_rollback);
+    }
+
+    #[test]
+    fn build_helper_gpu_snapshot_image_refuses_unknown_pci_id() {
+        let mut flags = rvisor_warden_gpu::sandbox::GpuFlags::default();
+        flags
+            .set("--gpu-broker", "/tmp/unused.sock".into())
+            .unwrap();
+        flags.set("--nvidia-driver", "580.196.11".into()).unwrap();
+        flags
+            .set(
+                "--nvidia-gpu",
+                "minor=0,id=0x100,uuid=GPU-01020304-0506-0708-090a-0b0c0d0e0f10,pci=0000:01:00.0"
+                    .into(),
+            )
+            .unwrap();
+        let gpus = flags.resolve().unwrap().unwrap();
+        let err = build_helper_gpu_snapshot_image(&gpus)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn build_resume_argv_emits_map_only_for_changed_uuids() {
+        let u1 = GpuUuid([0x11; 16]);
+        let u2 = GpuUuid([0x22; 16]);
+        let u3 = GpuUuid([0x33; 16]);
+        let mut remap = DeviceRemapping::default();
+        remap.uuid_map.insert(u1, u1);
+        remap.uuid_map.insert(u2, u3);
+        let argv = build_resume_argv(Some(&remap));
+        assert_eq!(
+            argv,
+            vec![
+                "rvisor-gpu-checkpoint".to_owned(),
+                "resume".to_owned(),
+                "--map".to_owned(),
+                format!("{u2}={u3}"),
+            ]
+        );
+        assert_eq!(
+            build_resume_argv(None),
+            vec!["rvisor-gpu-checkpoint".to_owned(), "resume".to_owned()]
+        );
     }
 }
