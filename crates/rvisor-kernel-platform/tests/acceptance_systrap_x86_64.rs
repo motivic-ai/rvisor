@@ -3270,9 +3270,6 @@ fn systrap_x86_64_mt_destroy_address_space_with_live_vcpus() {
     mt::destroy_space_with_live_vcpus(systrap_mt());
 }
 
-/// One MM thread plus one vCPU thread per concurrently running vCPU, tids taken from the
-/// kernel, every thread under seccomp (the MM thread with one filter, vCPU threads with
-/// the inherited MM-thread filter plus their own), and idle threads reused.
 /// What a `vfork` child that calls `execve` does to its parent's stub: its vCPU runs in the
 /// parent's space, gets a new FP image, runs in another space and is destroyed.
 #[test]
@@ -3301,6 +3298,9 @@ fn systrap_x86_64_vcpu_that_leaves_a_space_releases_its_thread_there() {
     );
 }
 
+/// One MM thread plus one vCPU thread per concurrently running vCPU, tids taken from the
+/// kernel, every thread under seccomp (the MM thread with one filter, vCPU threads with
+/// the inherited MM-thread filter plus their own), and idle threads reused.
 #[test]
 fn systrap_x86_64_mt_per_thread_tids_filters_and_reuse() {
     let plat = systrap_mt();

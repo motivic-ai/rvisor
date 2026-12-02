@@ -52,3 +52,7 @@ harness = false
 [[bench]]
 name = "live_upgrade_cutover"
 harness = false
+
+[[bench]]
+name = "job_series"
+harness = false

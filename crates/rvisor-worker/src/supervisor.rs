@@ -839,9 +839,11 @@ pub fn spawn_reattached_supervisor(
     reattached: ReattachedWarden,
 ) -> io::Result<thread::JoinHandle<()>> {
     let job_id = reattached.record.job_id;
+    let attempt = reattached.record.attempt;
     let control = Arc::clone(&reattached.control);
     let shared_rollback = Arc::clone(&shared);
     let name = format!("reattach-{}-{}", job_id.shard, job_id.sequence);
+    shared.register_reattached_job_series(&reattached.record);
     match thread::Builder::new().name(name).spawn(move || {
         monitor_warden_until_exit(
             shared,
@@ -856,6 +858,7 @@ pub fn spawn_reattached_supervisor(
         Err(err) => {
             control.mark_closed();
             shared_rollback.rollback_reattached_in_memory(job_id);
+            shared_rollback.discard_job_series(job_id, attempt);
             Err(err)
         }
     }
@@ -1015,6 +1018,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
                     let _ = fs::remove_file(&spec.exit_journal_path);
                     if after_spawn_ran {
+                        shared.discard_job_series(spec.item.job_id, spec.item.attempt);
                         shared.run_on_exit_committed_hooks(
                             spec.item.job_id,
                             spec.item.attempt.0,
