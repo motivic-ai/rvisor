@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use rvisor_protocol::{
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, ExitReason,
-    ExitRecord, FrameHeader, LeaseFence, WardenControlConfig, WardenControlMessage,
+    ExitRecord, FrameError, FrameHeader, LeaseFence, WardenControlConfig, WardenControlMessage,
     WardenControlServer, WardenStartColdBoot, WardenStatus, WardenTerminate, error_codes,
     read_frame, write_frame,
 };
@@ -1844,4 +1844,421 @@ fn guest_ready_and_exited_concurrent_broadcast_preserves_ordering() {
             );
         }
     }
+}
+
+fn wait_connected_clients(server: &WardenControlServer, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.connected_clients() != expected && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        server.connected_clients(),
+        expected,
+        "expected {expected} connected clients"
+    );
+}
+
+#[test]
+fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_v2_hello() {
+    let tmp = TempDir::new("rvisor-wc-guest-ready-idle-v2");
+    for iter in 0..10u64 {
+        let sock_path = tmp.0.join(format!("warden-{iter}.sock"));
+        let server = WardenControlServer::bind(&sock_path).unwrap();
+
+        let mut starter = connect_client(&sock_path);
+        write_frame(
+            &mut starter,
+            1,
+            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        )
+        .unwrap();
+        let _ = server
+            .recv_command_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        server.notify_ready().unwrap();
+        assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+
+        let mut idle = connect_client(&sock_path);
+        wait_connected_clients(&server, 2);
+
+        server.notify_guest_ready().unwrap();
+        assert_eq!(
+            recv_msg(&mut starter),
+            (0, WardenControlMessage::GuestReady)
+        );
+        write_frame(&mut starter, 2, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut starter),
+            (2, WardenControlMessage::Status(WardenStatus::Running))
+        );
+
+        let hello = WardenControlMessage::Hello {
+            min_protocol_version: 1,
+            max_protocol_version: 2,
+        }
+        .encode_frame_with_version(1, 10)
+        .unwrap();
+        idle.write_all(&hello).unwrap();
+
+        assert_eq!(
+            recv_msg(&mut idle),
+            (
+                10,
+                WardenControlMessage::HelloAck {
+                    negotiated_protocol_version: 2,
+                }
+            ),
+            "iter {iter}"
+        );
+        assert_eq!(
+            recv_msg(&mut idle),
+            (0, WardenControlMessage::GuestReady),
+            "iter {iter}"
+        );
+
+        write_frame(&mut idle, 11, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut idle),
+            (11, WardenControlMessage::Status(WardenStatus::Running)),
+            "iter {iter}"
+        );
+        write_frame(&mut idle, 12, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut idle),
+            (12, WardenControlMessage::Status(WardenStatus::Running)),
+            "iter {iter}"
+        );
+    }
+}
+
+#[test]
+fn guest_ready_idle_client_negotiating_v1_never_receives_guest_ready() {
+    let tmp = TempDir::new("rvisor-wc-guest-ready-idle-v1");
+    for iter in 0..10u64 {
+        let sock_path = tmp.0.join(format!("warden-{iter}.sock"));
+        let server = WardenControlServer::bind(&sock_path).unwrap();
+
+        let mut starter = connect_client(&sock_path);
+        write_frame(
+            &mut starter,
+            1,
+            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        )
+        .unwrap();
+        let _ = server
+            .recv_command_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        server.notify_ready().unwrap();
+        assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+
+        let mut idle_v1 = connect_client(&sock_path);
+        wait_connected_clients(&server, 2);
+
+        server.notify_guest_ready().unwrap();
+        assert_eq!(
+            recv_msg(&mut starter),
+            (0, WardenControlMessage::GuestReady)
+        );
+        write_frame(&mut starter, 2, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut starter),
+            (2, WardenControlMessage::Status(WardenStatus::Running))
+        );
+
+        let v1_hello = WardenControlMessage::Hello {
+            min_protocol_version: 1,
+            max_protocol_version: 1,
+        }
+        .encode_frame_with_version(1, 20)
+        .unwrap();
+        idle_v1.write_all(&v1_hello).unwrap();
+        assert_eq!(
+            recv_msg(&mut idle_v1),
+            (
+                20,
+                WardenControlMessage::HelloAck {
+                    negotiated_protocol_version: 1,
+                }
+            ),
+            "iter {iter}"
+        );
+
+        let v1_query = WardenControlMessage::QueryStatus
+            .encode_frame_with_version(1, 21)
+            .unwrap();
+        idle_v1.write_all(&v1_query).unwrap();
+        assert_eq!(
+            recv_msg(&mut idle_v1),
+            (21, WardenControlMessage::Status(WardenStatus::Running)),
+            "iter {iter}"
+        );
+
+        write_frame(&mut idle_v1, 22, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut idle_v1),
+            (22, WardenControlMessage::Status(WardenStatus::Running)),
+            "iter {iter}"
+        );
+    }
+}
+
+#[test]
+fn guest_ready_query_status_without_hello_respects_frame_version() {
+    let tmp = TempDir::new("rvisor-wc-guest-ready-query-only");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    let mut starter = connect_client(&sock_path);
+    write_frame(
+        &mut starter,
+        1,
+        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+
+    let mut early_v1 = connect_client(&sock_path);
+    early_v1
+        .write_all(
+            &WardenControlMessage::QueryStatus
+                .encode_frame_with_version(1, 30)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut early_v1),
+        (30, WardenControlMessage::Status(WardenStatus::Running))
+    );
+
+    let mut idle_v1 = connect_client(&sock_path);
+    let mut idle_v2 = connect_client(&sock_path);
+    wait_connected_clients(&server, 4);
+
+    server.notify_guest_ready().unwrap();
+    assert_eq!(
+        recv_msg(&mut starter),
+        (0, WardenControlMessage::GuestReady)
+    );
+    write_frame(&mut starter, 2, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut starter),
+        (2, WardenControlMessage::Status(WardenStatus::Running))
+    );
+
+    early_v1
+        .write_all(
+            &WardenControlMessage::QueryStatus
+                .encode_frame_with_version(1, 31)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut early_v1),
+        (31, WardenControlMessage::Status(WardenStatus::Running))
+    );
+
+    idle_v1
+        .write_all(
+            &WardenControlMessage::QueryStatus
+                .encode_frame_with_version(1, 40)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut idle_v1),
+        (40, WardenControlMessage::Status(WardenStatus::Running))
+    );
+    idle_v1
+        .write_all(
+            &WardenControlMessage::QueryStatus
+                .encode_frame_with_version(1, 41)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut idle_v1),
+        (41, WardenControlMessage::Status(WardenStatus::Running))
+    );
+
+    let mut late_v1 = connect_client(&sock_path);
+    late_v1
+        .write_all(
+            &WardenControlMessage::QueryStatus
+                .encode_frame_with_version(1, 50)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut late_v1),
+        (50, WardenControlMessage::Status(WardenStatus::Running))
+    );
+    late_v1
+        .write_all(
+            &WardenControlMessage::QueryStatus
+                .encode_frame_with_version(1, 51)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut late_v1),
+        (51, WardenControlMessage::Status(WardenStatus::Running))
+    );
+
+    write_frame(&mut idle_v2, 60, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut idle_v2),
+        (60, WardenControlMessage::Status(WardenStatus::Running))
+    );
+    assert_eq!(
+        recv_msg(&mut idle_v2),
+        (0, WardenControlMessage::GuestReady)
+    );
+    write_frame(&mut idle_v2, 61, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut idle_v2),
+        (61, WardenControlMessage::Status(WardenStatus::Running))
+    );
+}
+
+#[test]
+fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
+    use rvisor_protocol::{WardenExec, WardenExecResult};
+
+    let tmp = TempDir::new("rvisor-wc-write-timeout-close");
+    let sock_path = tmp.0.join("warden.sock");
+    let cfg = WardenControlConfig {
+        write_timeout: Duration::from_millis(60),
+        ..WardenControlConfig::default()
+    };
+    let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
+
+    let mut healthy = connect_client(&sock_path);
+    write_frame(
+        &mut healthy,
+        1,
+        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut healthy), (1, WardenControlMessage::Ready));
+
+    let mut stalled = connect_client(&sock_path);
+    write_frame(
+        &mut stalled,
+        10,
+        &WardenControlMessage::Hello {
+            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut stalled),
+        (
+            10,
+            WardenControlMessage::HelloAck {
+                negotiated_protocol_version: PROTOCOL_VERSION,
+            }
+        )
+    );
+
+    let exec_req = WardenExec {
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        workdir: None,
+        timeout_ms: rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS,
+    };
+    stalled
+        .write_all(
+            &WardenControlMessage::Exec(exec_req)
+                .encode_frame_with_version(PROTOCOL_VERSION, 11)
+                .unwrap(),
+        )
+        .unwrap();
+    let Some(ControlCommand::Exec { client_id, .. }) =
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected Exec command from stalled client");
+    };
+    assert_eq!(server.connected_clients(), 2);
+
+    // Stop reading on `stalled` and push ExecResult frames until a write times out.
+    let payload = WardenExecResult::Exited {
+        exit_code: 0,
+        stdout: vec![b'x'; 16 * 1024],
+        stderr: vec![],
+    };
+    let fill_deadline = Instant::now() + Duration::from_secs(2);
+    let mut slow_writes = 0usize;
+    for seq in 0..2048u64 {
+        if server.connected_clients() < 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < fill_deadline,
+            "stalled client did not disconnect after {seq} writes ({slow_writes} slow)"
+        );
+        let t = Instant::now();
+        server
+            .handle()
+            .notify_exec_result(client_id, 100 + seq, payload.clone())
+            .unwrap();
+        if t.elapsed() >= Duration::from_millis(45) {
+            slow_writes += 1;
+        }
+        if slow_writes > 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    wait_connected_clients(&server, 1);
+
+    let rec = sample_exit(0, ExitReason::Exited);
+    server.notify_exited(rec).unwrap();
+    assert_eq!(
+        recv_msg(&mut healthy),
+        (0, WardenControlMessage::Exited(rec))
+    );
+
+    let mut complete_frames = 0usize;
+    let mut saw_truncated = false;
+    loop {
+        match read_frame(&mut stalled, DEFAULT_MAX_FRAME_PAYLOAD_LEN) {
+            Ok(None) => break,
+            Ok(Some((_, WardenControlMessage::ExecResult(_)))) => {
+                complete_frames += 1;
+            }
+            Ok(Some((_, WardenControlMessage::Exited(_)))) => {
+                panic!("Exited must not appear on stalled client after write failure");
+            }
+            Ok(Some(other)) => {
+                panic!("unexpected frame while draining stalled client: {other:?}");
+            }
+            Err(FrameError::Truncated { .. }) => {
+                saw_truncated = true;
+                break;
+            }
+            Err(err) => panic!("corrupted frame while draining stalled client: {err}"),
+        }
+    }
+    assert!(
+        complete_frames > 0,
+        "expected at least one complete frame before write timeout (saw_truncated={saw_truncated})"
+    );
+    let mut tail = [0u8; 1];
+    assert_eq!(
+        stalled.read(&mut tail).unwrap(),
+        0,
+        "bytes followed EOF or truncated frame on stalled client"
+    );
 }

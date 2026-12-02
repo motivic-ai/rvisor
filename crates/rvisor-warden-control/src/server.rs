@@ -217,7 +217,7 @@ impl ControlHandle {
 
             let mut targets = Vec::with_capacity(state.clients.len());
             for entry in state.clients.values_mut() {
-                if !entry.guest_ready_sent && entry.negotiated_version.is_none_or(|v| v >= 2) {
+                if !entry.guest_ready_sent && entry.negotiated_version.is_some_and(|v| v >= 2) {
                     entry.guest_ready_sent = true;
                     targets.push(Arc::clone(&entry.conn));
                 }
@@ -1009,14 +1009,16 @@ fn handle_client_message(
 
                 // If the guest already declared readiness and this client has not had it yet
                 // (e.g. a reconnecting worker that did not send Hello first), replay once.
-                let guest_ready_frame = if matches!(state.lifecycle, LifecycleState::Running)
-                    && state.guest_ready
-                    && let Some(entry) = state.clients.get_mut(&client_id)
-                    && !entry.guest_ready_sent
-                    && entry.negotiated_version.is_none_or(|v| v >= 2)
-                {
-                    entry.guest_ready_sent = true;
-                    WardenControlMessage::GuestReady.encode_frame(0).ok()
+                let can_replay =
+                    matches!(state.lifecycle, LifecycleState::Running) && state.guest_ready;
+                let guest_ready_frame = if let Some(entry) = state.clients.get_mut(&client_id) {
+                    let version = *entry.negotiated_version.get_or_insert(header.version);
+                    if can_replay && !entry.guest_ready_sent && version >= 2 {
+                        entry.guest_ready_sent = true;
+                        WardenControlMessage::GuestReady.encode_frame(0).ok()
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -1034,6 +1036,7 @@ fn handle_client_message(
         }
         WardenControlMessage::StartColdBoot(start) => begin_start(
             client_id,
+            header.version,
             corr_id,
             start.lease_deadline_ms,
             ControlCommand::StartColdBoot(start),
@@ -1042,6 +1045,7 @@ fn handle_client_message(
         ),
         WardenControlMessage::StartFromManifest(start) => begin_start(
             client_id,
+            header.version,
             corr_id,
             start.lease_deadline_ms,
             ControlCommand::StartFromManifest(start),
@@ -1141,6 +1145,10 @@ fn handle_client_message(
                 else {
                     return false;
                 };
+                // Write HelloAck before advertising the negotiated version so a concurrent GuestReady cannot overtake it.
+                if conn.send_frame(&ack_frame).is_err() {
+                    return false;
+                }
                 let guest_ready_frame = {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     let can_replay = negotiated_protocol_version >= 2
@@ -1158,8 +1166,9 @@ fn handle_client_message(
                         None
                     }
                 };
-                conn.send_frame_then_guest_ready(&ack_frame, guest_ready_frame.as_deref())
-                    .is_ok()
+                guest_ready_frame
+                    .as_deref()
+                    .is_none_or(|gr| conn.send_guest_ready_frame(gr).is_ok())
             }
             None => conn
                 .send_error(
@@ -1269,6 +1278,7 @@ fn verify_peer_uid(_stream: &UnixStream) -> bool {
 /// Move an `Idle` warden to `Starting` and hand `command` to the runtime.
 fn begin_start(
     client_id: u64,
+    version: u16,
     corr_id: u64,
     lease_deadline_ms: u64,
     command: ControlCommand,
@@ -1278,6 +1288,9 @@ fn begin_start(
     let err_msg: Option<&'static str> = {
         let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
+        if let Some(entry) = state.clients.get_mut(&client_id) {
+            entry.negotiated_version.get_or_insert(version);
+        }
         match state.lifecycle {
             LifecycleState::Idle => {
                 if let Some(tx) = state.cmd_tx.as_ref() {
