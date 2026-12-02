@@ -1046,20 +1046,20 @@ impl<'a> DnsProxy<'a> {
 
         let question = req.questions[0].clone();
 
-        // Only class IN; the question is echoed.
-        if question.qclass != DNS_CLASS_IN {
-            return DnsProxyOutcome {
-                response_wire: build_error_response(req.id, Some(question), RCODE_REFUSED),
-                learned_allowances: Vec::new(),
-                ambiguous_alias: false,
-            };
-        }
-
         // The name: printable ASCII, labels of 1..=63 bytes, at most 253 bytes.
         let qname = normalize_domain(&question.name);
         if !is_valid_query_name(&question.name, &qname) {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, None, RCODE_FORMERR),
+                learned_allowances: Vec::new(),
+                ambiguous_alias: false,
+            };
+        }
+
+        // Only class IN. Checked after the name, so the echoed question is a valid one.
+        if question.qclass != DNS_CLASS_IN {
+            return DnsProxyOutcome {
+                response_wire: build_error_response(req.id, Some(question), RCODE_REFUSED),
                 learned_allowances: Vec::new(),
                 ambiguous_alias: false,
             };
@@ -4608,6 +4608,35 @@ options timeout:2 attempts:2
             );
             assert!(!out.ambiguous_alias);
         }
+
+        // A name that is refused is refused first: nothing invalid is echoed back.
+        let wire = DnsMessage {
+            id: 808,
+            flags: 0x0100,
+            questions: vec![DnsQuestion {
+                name: "caf\u{e9}.example.com".into(),
+                qtype: DNS_TYPE_A,
+                qclass: DNS_CLASS_CH,
+            }],
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additional: Vec::new(),
+        }
+        .encode();
+        let out = proxy.handle_query(
+            &wire,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &allow_all,
+            1000,
+            resolve,
+        );
+        let resp = DnsMessage::parse(&out.response_wire).unwrap();
+        assert_eq!(resp.rcode(), RCODE_FORMERR);
+        assert!(resp.questions.is_empty());
 
         assert_eq!(aliases.calls(), 0);
         assert!(upstream.observed_queries().is_empty());
