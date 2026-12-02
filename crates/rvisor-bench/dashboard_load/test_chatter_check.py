@@ -497,6 +497,85 @@ class ChatterCheckerTests(unittest.TestCase):
         self.assertEqual(final["lines"], 3)
         self.assertEqual(final["unterminated_bytes"], 0)
 
+    def test_carry_bound_trip_ending_stream_reports_unterminated_offset_and_length(self) -> None:
+        prefix, _ = make_stream(2)
+        line_start = len(prefix)
+        run1 = b"a" * 40_000
+        run2 = b"b" * 30_000
+        self.assertGreater(len(run1) + len(run2), MAX_CARRY_BYTES)
+
+        # Stream ends right on the run that trips MAX_CARRY_BYTES.
+        c1 = ChatterChecker()
+        c1.feed(0, prefix)
+        c1.feed(line_start, run1)
+        c1.feed(line_start + len(run1), run2)
+        c1.finish(complete=True)
+        s1 = c1.summary()
+        self.assertEqual(s1["lines"], 2)
+        self.assertEqual(s1["violations"]["parse_error"]["count"], 1)
+        self.assertEqual(s1["unterminated_bytes"], len(run1) + len(run2))
+        self.assertEqual(s1["violations"]["unterminated"]["count"], 1)
+        sample1 = s1["violations"]["unterminated"]["samples"][0]
+        self.assertEqual((sample1["offset"], sample1["length"]), (line_start, len(run1) + len(run2)))
+
+        # Stream continues with more bytes without a newline before ending.
+        run3 = b"c" * 1234
+        c2 = ChatterChecker()
+        c2.feed(0, prefix)
+        c2.feed(line_start, run1)
+        c2.feed(line_start + len(run1), run2)
+        c2.feed(line_start + len(run1) + len(run2), run3)
+        c2.finish(complete=True)
+        s2 = c2.summary()
+        total_tail = len(run1) + len(run2) + len(run3)
+        self.assertEqual(s2["unterminated_bytes"], total_tail)
+        self.assertEqual(s2["violations"]["unterminated"]["count"], 1)
+        sample2 = s2["violations"]["unterminated"]["samples"][0]
+        self.assertEqual((sample2["offset"], sample2["length"]), (line_start, total_tail))
+
+        # Incomplete stream counts the abandoned bytes in unterminated_bytes without a violation.
+        c3 = ChatterChecker()
+        c3.feed(0, prefix)
+        c3.feed(line_start, run1)
+        c3.feed(line_start + len(run1), run2)
+        c3.finish(complete=False)
+        s3 = c3.summary()
+        self.assertEqual(s3["unterminated_bytes"], len(run1) + len(run2))
+        self.assertNotIn("unterminated", s3["violations"])
+
+    def test_finish_complete_twice_reports_nothing_new(self) -> None:
+        stream, spans = make_stream(5)
+
+        # Leftover in _carry.
+        c_carry = ChatterChecker()
+        c_carry.feed(0, stream[:-5])
+        c_carry.finish(complete=True)
+        s1 = c_carry.summary()
+        c_carry.finish(complete=True)
+        self.assertEqual(c_carry.summary(), s1)
+        self.assertEqual(s1["violations"]["unterminated"]["count"], 1)
+
+        # Leftover in _discarded_tail after a gap.
+        cut = spans[3][0] + 5
+        c_gap = ChatterChecker()
+        c_gap.feed(0, stream[: spans[2][0]])
+        c_gap.gap(spans[2][0], cut)
+        c_gap.feed(cut, b"half a line")
+        c_gap.finish(complete=True)
+        s2 = c_gap.summary()
+        c_gap.finish(complete=True)
+        self.assertEqual(c_gap.summary(), s2)
+        self.assertEqual(s2["violations"]["unterminated"]["count"], 1)
+
+        # Leftover in _discarded_tail after carry bound trips.
+        c_trip = ChatterChecker()
+        c_trip.feed(0, b"x" * (MAX_CARRY_BYTES + 10))
+        c_trip.finish(complete=True)
+        s3 = c_trip.summary()
+        c_trip.finish(complete=True)
+        self.assertEqual(c_trip.summary(), s3)
+        self.assertEqual(s3["violations"]["unterminated"]["count"], 1)
+
     def test_delay_histogram_and_negative_delays(self) -> None:
         base_ms = 1_700_000_000_000
         stream, spans = make_stream(100, base_unix_ms=base_ms)
