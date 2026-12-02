@@ -349,8 +349,7 @@ impl GuestRam {
         // watched afterwards would read as zeroes without its resolver being asked. `EINVAL`
         // is a kernel built without transparent huge pages.
         // SAFETY: `[base, base + len_usize)` was just mapped above.
-        let advised =
-            unsafe { crate::sys::madvise(base, len_usize, crate::sys::MADV_NOHUGEPAGE) };
+        let advised = unsafe { crate::sys::madvise(base, len_usize, crate::sys::MADV_NOHUGEPAGE) };
         if let Err(errno) = advised
             && errno != EINVAL
         {
