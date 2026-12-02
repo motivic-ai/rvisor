@@ -34,8 +34,7 @@ impl TempDir {
             "rvisor-image-ctx-http-{label}-{}-{id}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::create_dir(&dir).expect("create temp dir");
         Self(dir)
     }
 
@@ -800,6 +799,36 @@ fn mid_stream_cutoff_leaves_server_healthy_and_commits_nothing_partial() {
     let ctx_hex = r_tar.json().get_str("context").unwrap().to_owned();
     let r_list = conn.request("GET", &format!("/v1/contexts/{ctx_hex}/listing"), &[], &[]);
     assert_eq!(r_list.status, 200);
+}
+
+#[test]
+fn tar_upload_returns_a_server_error_for_a_missing_spool() {
+    let dir = TempDir::new("missing-spool");
+    let spool = dir.path().join("private-spool");
+    let server = ServerGuard::spawn_with_env(dir.path(), &[("TMPDIR", spool.to_str().unwrap())]);
+
+    // Fill the default 256 MiB budget, then spill one byte. Compress as we write so
+    // the client only holds one file and the compressed request.
+    let mut tar = tar::Builder::new(zstd::Encoder::new(Vec::new(), 1).unwrap());
+    let file = vec![0; 64 * 1024];
+    for i in 0..=4096 {
+        let data = if i == 4096 { &file[..1] } else { &file[..] };
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, i.to_string(), data).unwrap();
+    }
+    let compressed = tar.into_inner().unwrap().finish().unwrap();
+    let resp = server.connect().request(
+        "PUT",
+        "/v1/contexts/tar",
+        &[("Content-Encoding", "zstd")],
+        &compressed,
+    );
+    let body = String::from_utf8(resp.body).unwrap();
+    assert_eq!(resp.status, 500, "{body}");
+    assert!(!body.contains("private-spool"), "{body}");
 }
 
 #[test]
