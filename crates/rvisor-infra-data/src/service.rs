@@ -586,9 +586,11 @@ struct RaftCompactionTracker {
     next_retry_at: Option<Instant>,
 }
 
-/// Core multi-primitive data service.
 /// What durable writes spent waiting for an object's gate and in `DataLog::append` /
 /// `append_batch` (in Raft mode, the whole replicated commit), summed since start.
+/// Writes enqueued to the log without waiting (`append_enqueue`, `append_enqueue_prefixed`,
+/// `append_batch_enqueue`: the local group-commit path and a same-object burst) count their
+/// gate wait and are not in `commits` or `commit_ns`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct DurableTiming {
     pub gate_waits: u64,
@@ -605,6 +607,7 @@ struct DurableTimingCounters {
     commit_ns: AtomicU64,
 }
 
+/// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
     durable_timing: DurableTimingCounters,
