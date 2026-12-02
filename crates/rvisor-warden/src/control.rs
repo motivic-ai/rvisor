@@ -600,6 +600,7 @@ fn start_sandbox_from_manifest(
         fs,
     )?;
     if let Some(ref remapping) = gpu_remapping {
+        let before = sandbox.backing_stats();
         let resume_start = Instant::now();
         if let Err(msg) =
             crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping))
@@ -612,6 +613,17 @@ fn start_sandbox_from_manifest(
         eprintln!(
             "rvisor-warden: GPU checkpoint resume took {} ms",
             resume_start.elapsed().as_millis()
+        );
+        let after = sandbox.backing_stats();
+        eprintln!(
+            "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={}",
+            args.platform,
+            after.page_in_calls - before.page_in_calls,
+            after.pages_faulted - before.pages_faulted,
+            after.blob_reads - before.blob_reads,
+            after.bytes_read - before.bytes_read,
+            after.zero_faults - before.zero_faults,
+            after.warm_cache_hits - before.warm_cache_hits,
         );
     }
     Ok(sandbox)
