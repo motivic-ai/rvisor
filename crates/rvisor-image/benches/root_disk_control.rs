@@ -3,18 +3,24 @@
 //! The host half of the control row of the root-disk comparison: one corpus from its tar to a
 //! private disk per job, by the path a Vivid job takes today.
 //!
-//! `cargo bench -p rvisor-image --bench root_disk_control -- <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--keep]`
+//! `cargo bench -p rvisor-image --bench root_disk_control -- <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--mkfs-erofs <path>] [--keep]`
 //!
 //! Phases, one line each: the corpus as a tar, ingest into a local store, the image as an ext4
 //! disk by this crate's own writer and then by `mke2fs` and `debugfs`, each with `e2fsck` and
 //! three files read back, the tool-built disk as an extent tree in the store, the base file on a
 //! worker with an empty cache, a private copy per job, and a capture after a few pages are
-//! written. Then the other shape of root: the image as one read-only EROFS lower (`fsck.erofs`
+//! written. With `--mkfs-erofs <path>`, ingest is followed by the upstream tar-to-lower build
+//! (`--quiet --preserve-mtime -Enoinline_data --tar`) and a check with `fsck.erofs` where
+//! installed. Compare its time with the sum of `ingest` and `image_to_erofs`.
+//! Then the other shape of root: the image as one read-only EROFS lower (`fsck.erofs`
 //! over it where erofs-utils is installed), the lower as an extent tree in the store, its file
 //! on a worker with an empty cache, and an empty ext4 upper per job in place of a copy. Each
 //! line has the wall and CPU time, this process's peak memory and the bytes read from and
 //! written to a block device (the tools are child processes: their CPU time and device bytes are
-//! counted, their memory is not).
+//! included). `tool_peak_rss_kib` is the peak of `mkfs.erofs` from
+//! GNU time, or `unavailable` without it. Immediately after `image_to_erofs`, the benchmark
+//! repeats the build against the same store in a fresh process. The `image_to_erofs_alone`
+//! line reports that child's time, peak resident memory and device bytes.
 //! Everything is under a new directory in `--work`, removed at the end unless `--keep` is given.
 //! Nothing here boots a guest.
 
@@ -55,7 +61,7 @@ mod linux {
     };
     use sha2::{Digest as _, Sha256};
 
-    const USAGE: &str = "usage: root_disk_control <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--keep]";
+    const USAGE: &str = "usage: root_disk_control <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--mkfs-erofs <path>] [--keep]";
     const MIB: u64 = 1 << 20;
     const PAGE: u64 = 4096;
     const WRITTEN_PAGES: u64 = 1024;
@@ -231,12 +237,112 @@ mod linux {
         digest
     }
 
+    fn checked_output(cmd: &mut Command) -> Result<Vec<u8>, String> {
+        let output = cmd.output();
+        let program = cmd.get_program().to_string_lossy();
+        let output = output.map_err(|e| format!("{program}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{program}: {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    fn check_lower(name: &str, path: &Path) -> Result<(), String> {
+        phase(
+            name,
+            || match Command::new("fsck.erofs").arg(path).output() {
+                Ok(out) if out.status.success() => Ok("clean"),
+                Ok(out) => Err(format!(
+                    "fsck.erofs: {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim_end()
+                )),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok("not_installed"),
+                Err(err) => Err(format!("fsck.erofs: {err}")),
+            },
+            |fsck| format!("fsck_erofs={fsck}"),
+        )?;
+        Ok(())
+    }
+
+    fn mkfs_lower(tool: &Path, tar: &Path, dir: &RunDir) -> Result<(), String> {
+        let version = checked_output(Command::new(tool).arg("--version"))?;
+        let version = String::from_utf8_lossy(&version);
+        let version = version
+            .lines()
+            .next()
+            .ok_or("mkfs.erofs --version gave no version")?
+            .replace(char::is_whitespace, "_");
+        let path = dir.path.join("root-lower-mkfs.erofs");
+        let time = Path::new("/usr/bin/time");
+        let rss = dir.path.join("mkfs-rss");
+        let timed = time.exists();
+        let mut cmd = if timed {
+            let mut cmd = Command::new(time);
+            cmd.args(["-f", "%M", "-o"]).arg(&rss).arg(tool);
+            cmd
+        } else {
+            Command::new(tool)
+        };
+        cmd.args(["--quiet", "--preserve-mtime", "-Enoinline_data", "--tar"])
+            .arg(&path)
+            .arg(tar);
+        phase(
+            "tar_to_lower_mkfs",
+            || {
+                checked_output(&mut cmd)?;
+                let peak = if timed {
+                    fs::read_to_string(&rss).map_err(|e| e.to_string())?
+                } else {
+                    "unavailable".to_owned()
+                };
+                Ok((fs::metadata(&path).map_err(|e| e.to_string())?, peak))
+            },
+            |(meta, peak)| {
+                format!(
+                    "size_bytes={} allocated_bytes={} tool_version={version} tool_peak_rss_kib={}",
+                    meta.len(),
+                    meta.blocks() * 512,
+                    peak.trim()
+                )
+            },
+        )?;
+        check_lower("check_lower_mkfs", &path)?;
+        if !dir.keep {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn lower_alone(store: &str, key: &str, path: &str) -> Result<(), String> {
+        let store = LocalDirStore::open(store).map_err(|e| e.to_string())?;
+        let image_id = rvisor_blob::parse_key(key).map_err(|e| e.to_string())?;
+        phase(
+            "image_to_erofs_alone",
+            || build_root_lower(&store, &image_id, Path::new(path)).map_err(|e| e.to_string()),
+            |s| format!("size_bytes={}", s.size_bytes),
+        )?;
+        Ok(())
+    }
+
     pub fn run() -> Result<(), String> {
         let mut args = std::env::args().skip(1);
+        let mut mkfs_erofs = None;
         let (mut name, mut work, mut seed, mut jobs, mut keep) =
             (None, None, DEFAULT_CORPUS_SEED, 4u32, false);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--lower-alone" => {
+                    let store = args.next().ok_or(USAGE)?;
+                    let key = args.next().ok_or(USAGE)?;
+                    let path = args.next().ok_or(USAGE)?;
+                    return lower_alone(&store, &key, &path);
+                }
+                "--mkfs-erofs" => mkfs_erofs = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
                 "--work" => work = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
                 "--seed" => seed = args.next().and_then(|s| s.parse().ok()).ok_or(USAGE)?,
                 "--jobs" => jobs = args.next().and_then(|s| s.parse().ok()).ok_or(USAGE)?,
@@ -328,6 +434,9 @@ mod linux {
             },
         )?;
         let (image_id, store_after_ingest) = (ingested.0.image_id, ingested.1.0);
+        if let Some(tool) = mkfs_erofs {
+            mkfs_lower(&tool, &tar_path, &dir)?;
+        }
         fs::remove_file(&tar_path).map_err(|e| text(&e))?;
 
         // A quarter more than the builder's minimum, to the next 64 MiB: room for a job to write.
@@ -540,24 +649,17 @@ mod linux {
                 )
             },
         )?;
-        phase(
-            "check_lower",
-            || {
-                let fsck = Command::new("fsck.erofs")
-                    .arg(&lower_path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                match fsck {
-                    Ok(status) if status.success() => Ok("clean"),
-                    Ok(status) => Err(format!("fsck.erofs: {status}")),
-                    Err(err) if err.kind() == ErrorKind::NotFound => Ok("not_installed"),
-                    Err(err) => Err(format!("fsck.erofs: {err}")),
-                }
-            },
-            |fsck| format!("fsck_erofs={fsck}"),
+        let alone_path = dir.path.join("root-lower-alone.erofs");
+        let line = checked_output(
+            Command::new(std::env::current_exe().map_err(|e| text(&e))?)
+                .arg("--lower-alone")
+                .arg(&store_dir)
+                .arg(rvisor_blob::format_key(&image_id).map_err(|e| text(&e))?)
+                .arg(&alone_path),
         )?;
+        print!("{}", String::from_utf8_lossy(&line));
+        fs::remove_file(alone_path).map_err(|e| text(&e))?;
+        check_lower("check_lower", &lower_path)?;
         let store_before_lower = tree_bytes(&store_dir).map_err(|e| text(&e))?.0;
         let lower_file = File::open(&lower_path).map_err(|e| text(&e))?;
         let lower_tree = phase(
