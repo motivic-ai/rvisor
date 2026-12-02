@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::error::{BrokerError, Result};
 use crate::sys;
@@ -222,6 +223,7 @@ pub struct SharedArena {
     base: u64,
     size: usize,
     allocator: Mutex<FreeList>,
+    retired: AtomicBool,
 }
 
 impl SharedArena {
@@ -241,6 +243,7 @@ impl SharedArena {
             base,
             size,
             allocator: Mutex::new(FreeList::new(size)),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -262,6 +265,7 @@ impl SharedArena {
             base: expected_base,
             size,
             allocator: Mutex::new(FreeList::new(size)),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -348,6 +352,25 @@ impl SharedArena {
         Ok(())
     }
 
+    /// Permanently stops new leases from this allocator. Existing leases remain valid.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn active_allocator(&self) -> Result<MutexGuard<'_, FreeList>> {
+        let fl = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // Check under the lock so a lease cannot be freed between this check and allocation.
+        if self.is_retired() {
+            Err(BrokerError::Closed)
+        } else {
+            Ok(fl)
+        }
+    }
+
     /// Allocates a cache-line-aligned parameter slot of at least `len` bytes.
     pub fn alloc(&self, len: usize) -> Result<ArenaLease<'_>> {
         self.alloc_aligned(len, ARENA_SLOT_ALIGN)
@@ -355,6 +378,7 @@ impl SharedArena {
 
     /// Allocates an `align`-aligned parameter slot of at least `len` bytes.
     pub fn alloc_aligned(&self, len: usize, align: usize) -> Result<ArenaLease<'_>> {
+        let mut fl = self.active_allocator()?;
         if len == 0 {
             return Err(BrokerError::InvalidArgument(
                 "cannot allocate zero-length arena lease".into(),
@@ -365,7 +389,6 @@ impl SharedArena {
                 "arena alignment {align} must be a non-zero power of two"
             )));
         }
-        let mut fl = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
         let Some((offset, reserved_len)) = fl.alloc(len, align) else {
             return Err(BrokerError::Busy);
         };
@@ -382,6 +405,7 @@ impl SharedArena {
     /// Useful after a warden upgrade to safely inspect or reuse a known arena region
     /// through an exclusive [`ArenaLease`] without raw unchecked pointer access.
     pub fn alloc_at(&self, offset: usize, len: usize) -> Result<ArenaLease<'_>> {
+        let mut fl = self.active_allocator()?;
         if len == 0 {
             return Err(BrokerError::InvalidArgument(
                 "cannot allocate zero-length arena lease".into(),
@@ -393,7 +417,6 @@ impl SharedArena {
             )));
         }
         self.validate_range(offset as u64, len as u64)?;
-        let mut fl = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
         let Some(reserved_len) = fl.alloc_at(offset, len) else {
             return Err(BrokerError::Busy);
         };
@@ -603,6 +626,27 @@ mod tests {
         assert!(matches!(
             lease.read(usize::MAX, &mut buf),
             Err(BrokerError::ArenaOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn retirement_refuses_new_leases_and_preserves_live_ones() {
+        let arena = SharedArena::create(0x0000_3140_0000_0000, 128 * 1024).unwrap();
+        let mut lease = arena.alloc(8).unwrap();
+        lease.write_u64(0, 42).unwrap();
+        let offset = lease.offset();
+
+        arena.retire();
+        assert!(matches!(arena.alloc(8), Err(BrokerError::Closed)));
+        assert!(matches!(
+            arena.alloc_aligned(8, 128),
+            Err(BrokerError::Closed)
+        ));
+        assert_eq!(lease.read_u64(0).unwrap(), 42);
+        drop(lease);
+        assert!(matches!(
+            arena.alloc_at(offset, 8),
+            Err(BrokerError::Closed)
         ));
     }
 
