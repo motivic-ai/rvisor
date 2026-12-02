@@ -17,7 +17,8 @@ from types import SimpleNamespace
 import unittest
 
 import rvisor
-from rvisor import DataClient, DeployedFunction, FunctionAdmission, NotFoundError, deploy_function, replica
+from rvisor import ApiError, Client, DataClient, DeployedFunction, FunctionAdmission, NotFoundError, deploy_function, replica
+from rvisor.transport import RawHttpResponse
 
 from test_data import _MockRvdtServer
 
@@ -67,6 +68,7 @@ class _Api:
         self.pool = None
         self.requests: list[tuple[str, dict]] = []
         self.admissions = 0
+        self.refusals: list[ApiError] = []
         self.valid_for_ms = 60_000
 
     def frontend_quotas(self):
@@ -91,6 +93,8 @@ class _Api:
 
     def admit_function(self, name, **scope):
         self.admissions += 1
+        if self.refusals:
+            raise self.refusals.pop(0)
         return FunctionAdmission(revision=self.pool.revision, queue_object_id=self.pool.queue_object_id,
                                  ready_replicas=1, starting_replicas=0, valid_for_ms=self.valid_for_ms)
 
@@ -253,6 +257,34 @@ class DeployedFunctionTests(unittest.TestCase):
         self.assertEqual((done, ran, answer["job_id"], answer["attempts"]), (True, [1], "job-here", 3))
         self.assertFalse(replica.run_call(lambda: 1, b"not a call", attempts=1, namespace="tenant-7", job_id="j",
                                           data_client=self.data))
+
+    def test_a_refused_admission_is_asked_again_when_the_api_says_when_and_the_deadline_allows(self) -> None:
+        self.deploy(self.module.add)
+        self.start_replica()
+        self.api.refusals = [ApiError(429, "full", code="queue_full", retry_after_s=0),
+                             ApiError(503, "no slot", code="replica_spawn_exhausted", retry_after_s=0)]
+        self.assertEqual(self.function("add").remote(1, 2), 3)
+        self.assertEqual(self.api.admissions, 3)
+        # Coming back would be after the deadline, the refusal says nothing about when, or it is
+        # another refusal: the caller gets it at once.
+        for refusal in (ApiError(429, "full", code="queue_full", retry_after_s=5),
+                        ApiError(429, "full", code="queue_full"),
+                        ApiError(409, "no spec", code="missing_spec_digest", retry_after_s=0)):
+            self.api.refusals = [refusal]
+            start = time.monotonic()
+            with self.assertRaises(ApiError) as caught:
+                self.function("add").remote(1, _deadline=2.0)
+            self.assertIs(caught.exception, refusal)
+            self.assertLess(time.monotonic() - start, 1.0)
+
+        # The client reads the header off any refused request.
+        def refused(headers: dict[str, str]) -> ApiError:
+            with self.assertRaises(ApiError) as caught:
+                Client._raise_api_error(RawHttpResponse(429, "Too Many Requests", headers, b'{"error":"queue_full","queued":6}'))
+            return caught.exception
+
+        self.assertEqual((refused({"retry-after": "1"}).code, refused({"retry-after": "1"}).retry_after_s), ("queue_full", 1))
+        self.assertIsNone(refused({}).retry_after_s)
 
     def test_a_replica_without_its_environment_says_so(self) -> None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("RVISOR_")}

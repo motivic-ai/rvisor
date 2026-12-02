@@ -463,11 +463,11 @@ class Client(WorkflowsMixin):
         # the guest could not start the command.
         if code == "exec_failed" and resp.status == 422:
             raise ExecFailedError(resp.status, message, code=code, body=raw_text)
+        raw_retry_after = resp.header("retry-after")
+        retry_after_s = _parse_ascii_uint(
+            raw_retry_after.strip() if raw_retry_after is not None else None
+        )
         if code == "exec_busy":
-            raw_retry_after = resp.header("retry-after")
-            retry_after_s = _parse_ascii_uint(
-                raw_retry_after.strip() if raw_retry_after is not None else None
-            )
             raise ExecBusyError(
                 resp.status,
                 message,
@@ -491,7 +491,7 @@ class Client(WorkflowsMixin):
             raise ExecLimitError(resp.status, message, code=code, body=raw_text)
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
-        raise ApiError(resp.status, message, code=code, body=raw_text)
+        raise ApiError(resp.status, message, code=code, body=raw_text, retry_after_s=retry_after_s)
 
     def health(self) -> HealthStatus:
         """Call `GET /healthz` (an RVRP `PING` when the client has no HTTP endpoint)."""
@@ -2025,7 +2025,7 @@ class Client(WorkflowsMixin):
 
         The answer names the revision and the queue to push to. With no replica ready or
         starting, the API starts the first one. `429 queue_full` and
-        `503 replica_spawn_exhausted` are raised as `ApiError`.
+        `503 replica_spawn_exhausted` are raised as `ApiError` with `retry_after_s`.
         """
         seg = validate_path_segment(name, "name")
         path = self._with_optional_tenant_query(f"/v1/functions/{seg}/admissions", tenant_id, allow_zero=True)

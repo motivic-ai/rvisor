@@ -16,7 +16,8 @@ class TransportError(RvisorError):
 
 
 class ApiError(RvisorError):
-    """Non-2xx HTTP response returned by the rvisor control plane."""
+    """Non-2xx HTTP response returned by the rvisor control plane. `retry_after_s` is the
+    response's `Retry-After`, when it carried one."""
 
     def __init__(
         self,
@@ -25,11 +26,13 @@ class ApiError(RvisorError):
         *,
         code: str | None = None,
         body: str | None = None,
+        retry_after_s: int | None = None,
     ) -> None:
         self.status = status
         self.code = code
         self.message = message
         self.body = body
+        self.retry_after_s = retry_after_s
         detail = f"HTTP {status}"
         if code:
             detail += f" ({code})"
@@ -106,8 +109,7 @@ class ExecBusyError(ApiError):
         body: str | None = None,
         retry_after_s: int | None = None,
     ) -> None:
-        self.retry_after_s = retry_after_s
-        super().__init__(status, message, code=code, body=body)
+        super().__init__(status, message, code=code, body=body, retry_after_s=retry_after_s)
 
 
 class DataError(RvisorError):

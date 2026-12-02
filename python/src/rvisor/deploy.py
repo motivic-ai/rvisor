@@ -23,7 +23,7 @@ from typing import Any, Callable, Mapping
 from .client import Client
 from .data import Dict, Future, FutureHandle, Queue, get_default_data_client
 from .data_client import DataClient
-from .errors import NotFoundError, RvisorError, TimeoutError as RvisorTimeoutError
+from .errors import ApiError, NotFoundError, RvisorError, TimeoutError as RvisorTimeoutError
 from .replica import (
     ENV_ENTRY,
     ENV_FUNCTION,
@@ -62,6 +62,9 @@ class CallResult:
     value: Any
     job_id: str
     attempts: int
+
+
+_COME_BACK = ("queue_full", "replica_spawn_exhausted")
 
 
 def _tenant_of(client: Client, tenant_id: int | None) -> int:
@@ -177,14 +180,24 @@ class DeployedFunction:
         self._admission: Any = None
         self._admitted_until = 0.0
 
-    def _queue_object_id(self) -> int:
+    def _queue_object_id(self, deadline: float) -> int:
         """The current revision's queue. While replicas are ready the API's answer is reused
-        for as long as it says, so a warm call costs no extra round trip."""
-        now = time.monotonic()
-        if self._admission is None or now >= self._admitted_until:
-            scope = {} if self._tenant_id is None else {"tenant_id": self._tenant_id}
-            self._admission = self._client.admit_function(self.name, **scope)
-            self._admitted_until = now + self._admission.valid_for_ms / 1000.0
+        for as long as it says, so a warm call costs no extra round trip. A refusal that says
+        when to come back (a full queue, no replica could be started) is asked again then, if
+        that is before `deadline`."""
+        if self._admission is not None and time.monotonic() < self._admitted_until:
+            return self._admission.queue_object_id
+        scope = {} if self._tenant_id is None else {"tenant_id": self._tenant_id}
+        while True:
+            try:
+                self._admission = self._client.admit_function(self.name, **scope)
+                break
+            except ApiError as refused:
+                wait = refused.retry_after_s
+                if refused.code not in _COME_BACK or wait is None or time.monotonic() + wait >= deadline:
+                    raise
+                time.sleep(max(wait, 0.05))
+        self._admitted_until = time.monotonic() + self._admission.valid_for_ms / 1000.0
         return self._admission.queue_object_id
 
     def spawn(self, *args: Any, _deadline: float = 30.0, **kwargs: Any) -> DeployedCall:
@@ -194,7 +207,7 @@ class DeployedFunction:
         deadline = time.monotonic() + _deadline
         if self._namespace is None:
             self._namespace = namespace_for_tenant(_tenant_of(self._client, self._tenant_id))
-        queue_object_id = self._queue_object_id()
+        queue_object_id = self._queue_object_id(deadline)
         call_id = secrets.token_hex(8)
         future_name = f"fn/{self.name}/call/{call_id}"
         handle, _ = Future(future_name, namespace=self._namespace, codec="bytes", data_client=self._data)
