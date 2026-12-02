@@ -108,10 +108,23 @@ pub enum UnresolvedSync {
     Lost,
 }
 
+/// Default object-gate wait budget, matching the Raft node's default proposal wait.
+pub(crate) const DEFAULT_PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Abstract append-only replicated log mirroring `rvisor-infra-log::raft::ReplicatedLog`.
 pub trait DataLog: Send + Sync {
     /// Append a single serialized state-machine command and return its 1-based index.
     fn append(&self, payload: &[u8]) -> Result<u64, DataError>;
+
+    /// Upper bound for an object gate waiting for outstanding writes.
+    fn proposal_timeout(&self) -> Duration {
+        DEFAULT_PROPOSAL_TIMEOUT
+    }
+
+    /// Order a read with the actor's delivery of proposal receipts.
+    fn actor_read_index(&self) -> Result<u64, DataError> {
+        self.linearize_barrier()
+    }
 
     /// Number of proposals refused before append by the replicated log.
     fn refusal_generation(&self) -> u64 {

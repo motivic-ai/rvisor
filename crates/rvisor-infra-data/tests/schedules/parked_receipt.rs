@@ -1,0 +1,219 @@
+//! A real three-voter log. Delay delivery of its parked receipt to the data service
+//! across the lease barrier, then release it when the actor answers the second read.
+use super::*;
+use rvisor_infra_data::{DataLogEntry, UnresolvedSync};
+
+struct DelayedReceipt {
+    log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
+    hold: AtomicBool,
+}
+
+impl DataLog for DelayedReceipt {
+    fn append(&self, p: &[u8]) -> Result<u64, DataError> {
+        self.log.append(p)
+    }
+    fn append_batch(&self, p: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+        self.log.append_batch(p)
+    }
+    fn append_enqueue_for_term(
+        &self,
+        p: &[u8],
+        term: Option<LeaderTerm>,
+        generation: Option<u64>,
+    ) -> Result<(u64, u64), DataError> {
+        self.log.append_enqueue_for_term(p, term, generation)
+    }
+    fn wait_synced_index(&self, tok: u64) -> Result<u64, DataError> {
+        self.log.wait_synced_index(tok)
+    }
+    fn is_unresolved(&self, tok: u64) -> bool {
+        self.log.is_unresolved(tok)
+    }
+    fn poll_unresolved(&self, tok: u64) -> UnresolvedSync {
+        if self.hold.load(Ordering::Acquire) {
+            UnresolvedSync::Pending
+        } else {
+            self.log.poll_unresolved(tok)
+        }
+    }
+    fn forget_unresolved(&self, tok: u64) {
+        self.log.forget_unresolved(tok);
+    }
+    fn linearize_barrier(&self) -> Result<u64, DataError> {
+        self.log.linearize_barrier()
+    }
+    fn actor_read_index(&self) -> Result<u64, DataError> {
+        let index = self.log.read_index()?;
+        self.hold.store(false, Ordering::Release);
+        Ok(index)
+    }
+    fn replay_from(&self, i: u64) -> Result<Vec<DataLogEntry>, DataError> {
+        self.log.replay_from(i)
+    }
+    fn leader_term(&self) -> LeaderTerm {
+        self.log.leader_term()
+    }
+    fn advance_leader_term(&self, t: LeaderTerm) -> Result<LeaderTerm, DataError> {
+        self.log.advance_leader_term(t)
+    }
+    fn last_index(&self) -> u64 {
+        self.log.last_index()
+    }
+    fn compact_up_to(&self, i: u64) -> Result<(), DataError> {
+        self.log.compact_up_to(i)
+    }
+    fn flush(&self) -> Result<(), DataError> {
+        self.log.flush()
+    }
+    fn is_replicated(&self) -> bool {
+        true
+    }
+    fn is_leader(&self) -> bool {
+        self.log.is_leader()
+    }
+}
+
+#[test]
+fn parked_write_read_sees_a_put_already_applied_on_a_follower() {
+    let (cl, leader, followers) = cluster_with_short_write_wait("parked-read");
+    let adapter = Arc::new(DelayedReceipt {
+        log: cl.replicas[&leader].raft_log.clone(),
+        hold: AtomicBool::new(true),
+    });
+    let service = DataService::open(
+        DataServiceConfig::default(),
+        adapter.clone(),
+        Arc::new(MemoryStore::new()),
+        cl.clock.clone(),
+    )
+    .unwrap();
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(service))
+        .unwrap()
+        .with_reaper(false)
+        .spawn();
+    let mut client = DataClient::connect(server.bound_addr()).unwrap();
+    bound_client_waits(&client);
+    let q = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "read", "queue"))
+        .unwrap()
+        .object_id;
+    client.queue_put_batch(q, &["seed"], true).unwrap();
+    let before = adapter.last_index();
+    set_partitioned(&cl, &followers, true);
+    assert!(matches!(
+        client.queue_put_batch(q, &["late"], true),
+        Err(DataError::Timeout(_))
+    ));
+    reconnect_and_wait(&cl, &followers, before, 1);
+    let mut observer = cl.replicas[&followers[0]].client();
+    bound_client_waits(&observer);
+    let visible = observer.queue_peek(q, None, 10, 64, true).unwrap().entries;
+    assert_eq!(visible.len(), 2);
+    assert!(adapter.hold.load(Ordering::Acquire));
+    let seen = client.queue_peek(q, None, 10, 64, false).unwrap().entries;
+    let messages = |entries: Vec<rvisor_infra_data::QueuePeekEntry>| {
+        entries
+            .into_iter()
+            .map(|e| (e.seq, e.preview))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(messages(seen), messages(visible));
+}
+
+#[test]
+fn parked_write_put_and_piggyback_expiry_share_an_index() {
+    let (cl, leader, followers) = cluster_with_short_write_wait("atomic-queue-write");
+    let (_server, mut writer) = service_without_snapshots_or_reaper(&cl, leader);
+    bound_client_waits(&writer);
+    let q = writer
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "atomic",
+            "queue",
+        ))
+        .unwrap()
+        .object_id;
+    writer
+        .queue_put_batch_with_max_wait(q, &["expire"], 10, true)
+        .unwrap();
+    cl.clock.advance_ms(20);
+    assert_eq!(writer.queue_stats(q).unwrap().total_expired, 1);
+    let before = cl.replicas[&leader].raft.last_index();
+    writer.queue_put_batch(q, &["keep"], true).unwrap();
+    assert_eq!(cl.replicas[&leader].raft.last_index(), before + 1);
+    cl.wait_all_applied(before + 1, Duration::from_secs(8));
+    let state = cl.replicas[&followers[0]]
+        .raft
+        .query_state(move |sm| sm_queue_stats(sm, q))
+        .unwrap();
+    assert_eq!((state.queued, state.total_expired), (1, 1));
+    // A one-call removal and an ack of a claimed delivery use the same record rule.
+    for auto_ack in [true, false] {
+        if !auto_ack {
+            writer.queue_put_batch(q, &["next"], true).unwrap();
+        }
+        let delivery = if auto_ack {
+            None
+        } else {
+            Some(writer.queue_get(q, "worker", 1, 0, 60_000, false).unwrap()[0].delivery_id)
+        };
+        writer
+            .queue_put_batch_with_max_wait(q, &["expire too"], 10, true)
+            .unwrap();
+        cl.clock.advance_ms(20);
+        let expired = if auto_ack { 2 } else { 3 };
+        assert_eq!(writer.queue_stats(q).unwrap().total_expired, expired);
+        let before = cl.replicas[&leader].raft.last_index();
+        if let Some(did) = delivery {
+            assert_eq!(writer.queue_ack(q, &[did], true).unwrap(), 1);
+        } else {
+            assert_eq!(
+                writer
+                    .queue_get(q, "worker", 1, 0, 60_000, true)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(cl.replicas[&leader].raft.last_index(), before + 1);
+        cl.wait_all_applied(before + 1, Duration::from_secs(8));
+        let state = cl.replicas[&followers[0]]
+            .raft
+            .query_state(move |sm| sm_queue_stats(sm, q))
+            .unwrap();
+        assert_eq!(
+            (state.queued, state.total_expired, state.total_acked),
+            (0, expired, expired - 1)
+        );
+    }
+}
+
+#[test]
+fn parked_write_gate_deadline_preserves_the_predecessor() {
+    let (cl, leader, followers) = cluster_with_short_write_wait("gate-deadline");
+    let mut client = cl.replicas[&leader].client();
+    bound_client_waits(&client);
+    let q = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "deadline",
+            "counter",
+        ))
+        .unwrap()
+        .object_id;
+    client.counter_add(q, 1, true).unwrap();
+    let before = cl.replicas[&leader].raft.last_index();
+    set_partitioned(&cl, &followers, true);
+    assert!(matches!(
+        client.counter_add(q, 1, true),
+        Err(DataError::Timeout(_))
+    ));
+    let start = Instant::now();
+    assert!(matches!(
+        client.counter_cas(q, 2, 50, true),
+        Err(DataError::Timeout(_))
+    ));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    reconnect_and_wait(&cl, &followers, before, 1);
+    assert_eq!(client.counter_add(q, 1, true).unwrap(), 3);
+}

@@ -916,6 +916,7 @@ impl DataRpcServer {
         if let Some(h) = self.reaper.take() {
             let _ = h.join();
         }
+        self.service.discard_final_applies();
     }
 }
 

@@ -38,6 +38,7 @@ enum Action {
     HoldAfterCommit,
     HoldIndexUpdate,
     HoldBeforeAppend,
+    PanicBeforeAppend,
 }
 
 #[derive(Default)]
@@ -151,7 +152,12 @@ impl DataLog for ScheduledLog {
         term: Option<LeaderTerm>,
         dependency: Option<u64>,
     ) -> Result<(u64, u64), DataError> {
+        self.park_serial();
         let mode = std::mem::take(&mut *self.next_action.lock().unwrap());
+        assert!(
+            mode != Action::PanicBeforeAppend,
+            "writer unwound before append"
+        );
         if mode == Action::HoldBeforeAppend {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
@@ -701,4 +707,21 @@ fn forced_snapshot_includes_pending_same_term_commit() {
     join(timer);
     assert_eq!(client(&server).counter_get(oid, false).unwrap(), 1);
     assert_eq!(restored, before + 1);
+}
+
+#[test]
+fn parked_write_pre_submit_unwind_releases_the_reservation() {
+    let (log, server, mut client, id) = setup(ObjectKind::Counter);
+    *log.next_action.lock().unwrap() = Action::PanicBeforeAppend;
+    let mut request = BinWriter::new();
+    request.write_u64(id);
+    request.write_i64(1);
+    let mut out = BinWriter::new();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        server
+            .service()
+            .dispatch_frame(Opcode::CounterAdd, 0, 1, request.into_vec(), &mut out)
+    }));
+    assert!(panic.is_err());
+    assert_eq!(client.counter_set(id, 7, true).unwrap(), (0, 7));
 }

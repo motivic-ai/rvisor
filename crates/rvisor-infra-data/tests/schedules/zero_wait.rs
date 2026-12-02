@@ -21,21 +21,24 @@ fn zero_wait_get_retries_if_the_put_applies_after_its_empty_peek() {
     let (seq, expiry) = queue.reserve_put(1, 0, 0);
     let writer_entry = entry.clone();
     let clock = svc.clock().clone();
-    let key = entry.pending_applies.enqueue(
-        1,
-        0,
-        Box::new(move || {
-            let PrimitiveBody::Queue(queue) = &writer_entry.body else {
-                unreachable!()
-            };
-            queue.commit_put_batch(
-                seq,
-                expiry,
-                vec![StoredValue::from_slice(b"ready")],
-                clock.as_ref(),
-            );
-        }),
-    );
+    let key = entry
+        .pending_applies
+        .enqueue(
+            1,
+            0,
+            Box::new(move || {
+                let PrimitiveBody::Queue(queue) = &writer_entry.body else {
+                    unreachable!()
+                };
+                queue.commit_put_batch(
+                    seq,
+                    expiry,
+                    vec![StoredValue::from_slice(b"ready")],
+                    clock.as_ref(),
+                );
+            }),
+        )
+        .unwrap();
     AFTER_EMPTY_PEEK.set(Some(Box::new(move || {
         entry.pending_applies.finish_and_drain(key, true)
     })));

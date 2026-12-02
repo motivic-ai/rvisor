@@ -395,6 +395,7 @@ impl DataServer {
         if let Some(reaper) = reaper {
             let _ = reaper.join();
         }
+        self.service.discard_final_applies();
         res
     }
 

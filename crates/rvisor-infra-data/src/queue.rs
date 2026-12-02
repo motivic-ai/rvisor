@@ -126,6 +126,38 @@ enum SelectedReady {
 }
 
 impl QueueInner {
+    fn replay_expired(&mut self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        self.wal_tracked = true;
+        let mut newly_expired = 0u64;
+        for &seq in seqs {
+            self.drain_front_tombstones();
+            if let Some(idx) = self.find_ready_index(seq) {
+                if idx == 0 {
+                    let item = self.pop_ready_front().unwrap();
+                    self.remove_wait_expiry(item.expire_at_ms, item.seq);
+                    self.pinned_ready_seqs.remove(&seq);
+                    if !self.tombstones.remove(&seq) {
+                        newly_expired += 1;
+                    }
+                } else {
+                    let exp = self.ready[idx].expire_at_ms;
+                    self.remove_wait_expiry(exp, seq);
+                    self.pinned_ready_seqs.remove(&seq);
+                    if self.tombstones.insert(seq) {
+                        newly_expired += 1;
+                    }
+                }
+            }
+            self.pending_expired_seqs.remove(&seq);
+        }
+        self.total_expired += newly_expired;
+        self.drain_front_tombstones();
+        self.maybe_compact_ready();
+    }
+
     #[inline]
     fn live_ready_len(&self) -> usize {
         self.ready.len() - self.tombstones.len()
@@ -847,7 +879,19 @@ impl QueueObject {
         items: Vec<StoredValue>,
         now_ms: u64,
     ) {
+        self.replay_put_with_expiry(first_seq, expire_at_ms, items, now_ms, &[]);
+    }
+
+    pub(crate) fn replay_put_with_expiry(
+        &self,
+        first_seq: u64,
+        expire_at_ms: u64,
+        items: Vec<StoredValue>,
+        now_ms: u64,
+        expired: &[u64],
+    ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.replay_expired(expired);
         g.wal_tracked = true;
         if !items.is_empty() {
             g.push_ready_batch(first_seq, expire_at_ms, put_stamp(now_ms), items);
@@ -1609,42 +1653,21 @@ impl QueueObject {
     /// Counts each live message removed; a seq already expired locally (in `pending_expired_seqs`)
     /// is removed from the pending set without double-counting; unknown seqs are ignored.
     pub fn replay_expire_seqs(&self, seqs: &[u64]) {
-        if seqs.is_empty() {
-            return;
-        }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.wal_tracked = true;
-        let mut newly_expired = 0u64;
-        for &seq in seqs {
-            g.drain_front_tombstones();
-            if let Some(idx) = g.find_ready_index(seq) {
-                if idx == 0 {
-                    let item = g.pop_ready_front().unwrap();
-                    g.remove_wait_expiry(item.expire_at_ms, item.seq);
-                    g.pinned_ready_seqs.remove(&seq);
-                    if !g.tombstones.remove(&seq) {
-                        newly_expired += 1;
-                    }
-                } else {
-                    let exp = g.ready[idx].expire_at_ms;
-                    g.remove_wait_expiry(exp, seq);
-                    g.pinned_ready_seqs.remove(&seq);
-                    if g.tombstones.insert(seq) {
-                        newly_expired += 1;
-                    }
-                }
-            }
-            g.pending_expired_seqs.remove(&seq);
-        }
-        g.total_expired += newly_expired;
-        g.drain_front_tombstones();
-        g.maybe_compact_ready();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay_expired(seqs);
     }
 
     /// Remove specific acknowledged sequence numbers during WAL replay (reconstructing durable
     /// queue state after a crash/restart).
     pub fn replay_ack_seqs(&self, seqs: &[u64]) {
+        self.replay_ack_with_expiry(seqs, &[]);
+    }
+
+    pub(crate) fn replay_ack_with_expiry(&self, seqs: &[u64], expired: &[u64]) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.replay_expired(expired);
         g.wal_tracked = true;
         if seqs.is_empty() {
             return;

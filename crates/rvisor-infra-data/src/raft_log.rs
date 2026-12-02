@@ -193,6 +193,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     snapshot_provider: Option<SnapshotProvider>,
     compaction_status_provider: Option<CompactionStatusProvider>,
     estimated_snapshot_bytes_provider: Option<EstimatedSnapshotBytesProvider>,
+    proposal_timeout: Duration,
     next_pending_token: AtomicU64,
     pending_proposals: Mutex<HashMap<u64, PendingProposal>>,
 }
@@ -219,6 +220,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             snapshot_provider: None,
             compaction_status_provider: None,
             estimated_snapshot_bytes_provider: None,
+            proposal_timeout: crate::log::DEFAULT_PROPOSAL_TIMEOUT,
             next_pending_token: AtomicU64::new(1),
             pending_proposals: Mutex::new(HashMap::new()),
         }
@@ -259,6 +261,12 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             .unwrap_or_else(|e| e.into_inner())
             .insert(tok, pending);
         Ok(tok)
+    }
+
+    /// Use the node's configured proposal wait as the budget for a wait under an object gate.
+    pub fn with_proposal_timeout(mut self, timeout: Duration) -> Self {
+        self.proposal_timeout = timeout;
+        self
     }
 
     /// Attach a `NodeId -> client service address` lookup table used to populate
@@ -479,13 +487,10 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 .ok()
         });
         Self {
-            log: node,
-            peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
             compaction_status_provider: Some(status_provider),
             estimated_snapshot_bytes_provider: Some(est_provider),
-            next_pending_token: AtomicU64::new(1),
-            pending_proposals: Mutex::new(HashMap::new()),
+            ..Self::new(node)
         }
     }
 }
@@ -590,7 +595,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         let receipts = match pending.wait_or_keep() {
             Ok(res) => res.map_err(|e| self.map_propose_error(e))?,
             Err(kept) => {
-                // The entry is in the log and may yet commit: keep the handle under its token
+                // The actor may still append or commit this proposal. Keep the handle
                 // so the caller can learn the outcome (`poll_unresolved`).
                 self.pending_proposals
                     .lock()
@@ -701,6 +706,14 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         } else {
             Err(self.not_leader_error(self.log.leader_id(), self.log.leader_term()))
         }
+    }
+
+    fn proposal_timeout(&self) -> Duration {
+        self.proposal_timeout
+    }
+
+    fn actor_read_index(&self) -> Result<u64, DataError> {
+        self.read_index()
     }
 
     fn linearize_barrier(&self) -> Result<u64, DataError> {
