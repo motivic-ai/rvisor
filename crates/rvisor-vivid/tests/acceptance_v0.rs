@@ -4097,6 +4097,8 @@ mod x86_64_machine_tests {
         }
     }
 
+    // DIAGNOSTIC (issue #1938), not for merge: boots the fixture once per kernel command line
+    // variant and prints the whole serial log of each.
     pub(super) fn run_every_configured_vcpu_comes_online() {
         if !kvm_available() {
             return;
@@ -4104,60 +4106,67 @@ mod x86_64_machine_tests {
         let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
             return;
         };
+        let variants = [
+            "",
+            "lapic=notscdeadline",
+            "nolapic_timer",
+            "noapic",
+            "no-kvmclock",
+            "nox2apic",
+            "mitigations=off",
+        ];
+        let mut failed = Vec::new();
+        for (idx, extra) in variants.iter().enumerate() {
+            let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, &format!("diag{idx}"));
+            let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+            let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
+                .expect("Block::new");
+            let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
 
-        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "smp4");
-        let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
-        let block =
-            Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
-        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
-
-        let t0 = Instant::now();
-        let mut machine = X86_64Machine::start(
-            MachineConfig {
-                ram_bytes: GUEST_RAM_BYTES,
-                vcpus: 4,
-                extra_cmdline: String::from(
-                    "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot",
-                ),
-                console: ConsoleConfig {
-                    output_capacity: 64 * 1024,
-                    input_capacity: 4096,
-                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            let t0 = Instant::now();
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: GUEST_RAM_BYTES,
+                    vcpus: 4,
+                    extra_cmdline: format!(
+                        "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot \
+                         apic=debug ignore_loglevel {extra}"
+                    ),
+                    console: ConsoleConfig {
+                        output_capacity: 64 * 1024,
+                        input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                    },
+                    root_disk: Some(block),
+                    output_capacity: 0,
                 },
-                root_disk: Some(block),
-                output_capacity: 0,
-            },
-            &mut kernel,
-        )
-        .expect("X86_64Machine::start (4 vCPUs)");
+                &mut kernel,
+            )
+            .expect("X86_64Machine::start (4 vCPUs)");
 
-        // Linux's virtio_console registers hvc0 after SMP bring-up and drops the printk replay
-        // because init_port_console calls hvc_alloc before adding the port to pdrvdata.consoles;
-        // capture early boot on the 8250 (ttyS0) while keeping hvc0 as /dev/console.
-        let saw_smp = machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
-        let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
-        let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
-        if !saw_smp || !saw_ready || exit != Some(MachineExit::Reset) {
-            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let saw_smp =
+                machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
+            let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+            let exit = machine.wait_exit(Instant::now() + Duration::from_secs(5));
+            let counters = machine.exit_counters();
             let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
-            let _ = machine.stop();
-            panic!(
-                "4-vCPU guest check failed (saw_smp={saw_smp}, saw_ready={saw_ready}, \
-                 exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            let stop = machine.stop();
+            let ok = saw_ready && exit == Some(MachineExit::Reset);
+            eprintln!(
+                "=== DIAG variant {idx} extra={extra:?} ok={ok} saw_smp={saw_smp} \
+                 saw_ready={saw_ready} exit={exit:?} stop={stop:?} elapsed={:?} \
+                 counters={counters:?}\n--- DIAG ttyS0 ({} lines) ---\n{ser}\n=== DIAG end \
+                 variant {idx} ===",
+                t0.elapsed(),
+                ser.lines().count()
             );
+            if !ok {
+                failed.push(*extra);
+            }
         }
-        let counters = machine.exit_counters();
-        assert_eq!(
-            counters.queue_notify_exits, 0,
-            "4-vCPU Linux boot must have zero QueueNotify vCPU exits (counters={counters:?})"
-        );
         assert!(
-            counters.mmio_exits > 0,
-            "4-vCPU Linux boot must have non-zero MMIO exits (counters={counters:?})"
-        );
-        eprintln!(
-            "vivid 4-vCPU boot+SMP+reboot completed in {:?}",
-            t0.elapsed()
+            failed.is_empty(),
+            "DIAG variants that did not boot: {failed:?}"
         );
     }
 
