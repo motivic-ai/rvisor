@@ -1171,8 +1171,66 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         Ok(applied)
     }
 
-    /// Publish everything this mount still holds unpublished: every active directory lease's
-    /// pending batch, then every cached inode that still has dirty data.
+    /// Drain already-queued (deferred and transport-pushed) recall notices without polling the
+    /// service or retrying unrelated pending releases, reusing [`Self::process_recall_notices`].
+    ///
+    /// Stops after the first transport-wide failure and re-defers any remaining notices so an
+    /// unreachable service pays only one failed attempt and recovery still handles them.
+    fn drain_local_recalls_for_sync(&self) -> (u32, Option<VolumeClientError>, bool) {
+        let mut first_err: Option<VolumeClientError> = None;
+        let mut transport_failed = false;
+        let pushed_notices = match self.session.drain_transport_recalls() {
+            Ok(pushed) => pushed,
+            Err(err) => {
+                if is_transport_wide_failure(&err) {
+                    return (0, Some(err), true);
+                }
+                first_err = Some(err);
+                Vec::new()
+            }
+        };
+        let notices = {
+            let mut rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+            for notice in pushed_notices {
+                rs.push_deferred_recall(notice);
+            }
+            std::mem::take(&mut rs.deferred_recalls)
+        };
+
+        let mut outcomes = Vec::new();
+        let mut iter = notices.into_iter();
+        while let Some(notice) = iter.next() {
+            if let Err(err) = self.process_recall_notices(vec![notice], &mut outcomes) {
+                let abort = is_transport_wide_failure(&err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                if abort {
+                    transport_failed = true;
+                    let mut rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+                    for remaining in iter {
+                        rs.push_deferred_recall(remaining);
+                    }
+                    break;
+                }
+            }
+        }
+
+        let ops_flushed = outcomes
+            .into_iter()
+            .fold(0u32, |acc, outcome| match outcome {
+                RecallOutcome::Dir(DirRecallOutcome::Released { ops_flushed, .. }) => {
+                    acc.saturating_add(ops_flushed)
+                }
+                _ => acc,
+            });
+        (ops_flushed, first_err, transport_failed)
+    }
+
+    /// Publish everything this mount still holds unpublished: first handle any already-received
+    /// (deferred or transport-pushed) recall notices without polling the service, then flush
+    /// every active directory lease's pending batch, then publish every cached inode that still
+    /// has dirty data.
     ///
     /// Attempts all pending batches and dirty inodes without holding any internal mutex across
     /// an RPC or blob upload. Returns the total number of applied directory-batch operations if
@@ -1180,25 +1238,26 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// error annotated with how many dirty inodes or batched operations remain.
     pub fn sync_mount(&self) -> Result<u32, VolumeClientError> {
         let discarded_before = self.dir_leases.discarded_ops_total();
-        let mut total_applied = 0u32;
-        let mut first_err: Option<VolumeClientError> = None;
+        let (mut total_applied, mut first_err, mut transport_failed) =
+            self.drain_local_recalls_for_sync();
         let mut failed_dir_roots: HashSet<InodeId> = HashSet::new();
-        let mut transport_failed = false;
 
-        for root_dir in self.dir_leases.pending_batch_roots() {
-            match self.flush_dir_batch(root_dir) {
-                Ok(applied) => {
-                    total_applied = total_applied.saturating_add(applied);
-                }
-                Err(err) => {
-                    failed_dir_roots.insert(root_dir);
-                    let abort = is_transport_wide_failure(&err);
-                    if first_err.is_none() {
-                        first_err = Some(err);
+        if !transport_failed {
+            for root_dir in self.dir_leases.pending_batch_roots() {
+                match self.flush_dir_batch(root_dir) {
+                    Ok(applied) => {
+                        total_applied = total_applied.saturating_add(applied);
                     }
-                    if abort {
-                        transport_failed = true;
-                        break;
+                    Err(err) => {
+                        failed_dir_roots.insert(root_dir);
+                        let abort = is_transport_wide_failure(&err);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        if abort {
+                            transport_failed = true;
+                            break;
+                        }
                     }
                 }
             }

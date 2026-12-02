@@ -2603,6 +2603,7 @@ enum RpcTag {
     ReleaseLease,
     Publish,
     PublishDirBatch,
+    PollRecalls,
     Other,
 }
 
@@ -2619,6 +2620,7 @@ fn classify_request(req: &VolumeRequest) -> RpcTag {
         VolumeRequest::ReleaseLease { .. } => RpcTag::ReleaseLease,
         VolumeRequest::Publish { .. } => RpcTag::Publish,
         VolumeRequest::PublishDirBatch { .. } => RpcTag::PublishDirBatch,
+        VolumeRequest::PollRecalls { .. } => RpcTag::PollRecalls,
         _ => RpcTag::Other,
     }
 }
@@ -4398,16 +4400,15 @@ fn sync_mount_with_nothing_unpublished_sends_no_publish_or_lease_acquire() {
     sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
     assert_eq!(handle.volume_fs().sync_mount().unwrap(), 1);
 
-    // Clear RPC log and call sync_mount() again with nothing unpublished.
+    // Clear RPC log and call sync_mount() again with nothing unpublished (and with the recall
+    // thread never having run, even while this mount still holds its directory lease).
     transport.take_rpcs();
     assert_eq!(handle.volume_fs().sync_mount().unwrap(), 0);
 
     let rpcs = transport.take_rpcs();
     assert!(
-        !rpcs.contains(&RpcTag::Publish)
-            && !rpcs.contains(&RpcTag::PublishDirBatch)
-            && !rpcs.contains(&RpcTag::AcquireLease),
-        "sync_mount with nothing unpublished must send no publish or lease acquire, got: {rpcs:?}"
+        rpcs.is_empty(),
+        "sync_mount with nothing unpublished and no deferred/pushed recalls must send no RPCs (and never PollRecalls), got: {rpcs:?}"
     );
     assert!(handle.take_last_error().is_none());
 }
