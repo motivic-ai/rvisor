@@ -314,6 +314,8 @@ pub enum Error {
     MachineEnded,
     /// Operation requires the machine to be paused.
     NotPaused,
+    /// Saving or restoring a machine that has a mapped file is not implemented.
+    MappedFileNotSaved,
     /// Saved machine state did not start with the expected magic bytes.
     SnapshotBadMagic,
     /// Saved machine state carried an unsupported format version.
@@ -360,6 +362,16 @@ pub enum Error {
         /// Actual byte length of the backing file.
         file_len: u64,
     },
+    /// A post-prepare guest RAM placement reached outside the declared missing ranges.
+    RamPieceOutsideMissing {
+        /// Piece offset in the raw guest RAM image.
+        image_offset: u64,
+        /// Piece length in bytes.
+        len: u64,
+    },
+    /// The guest RAM image handle no longer places anything: `prepare` failed, the watches are
+    /// being set up, or the machine it belonged to is gone.
+    RamImageClosed,
 }
 
 impl fmt::Display for Error {
@@ -569,6 +581,12 @@ impl fmt::Display for Error {
             }
             Self::MachineEnded => write!(f, "machine has already ended"),
             Self::NotPaused => write!(f, "machine is not paused"),
+            Self::MappedFileNotSaved => {
+                write!(
+                    f,
+                    "a machine with a mapped file cannot be saved or restored"
+                )
+            }
             Self::SnapshotBadMagic => write!(f, "saved machine state has invalid magic"),
             Self::SnapshotUnsupportedVersion(v) => {
                 write!(f, "unsupported saved machine state version {v}")
@@ -607,6 +625,11 @@ impl fmt::Display for Error {
                 f,
                 "guest RAM image piece file range {file_offset:#x}..+{len:#x} exceeds file length {file_len:#x}"
             ),
+            Self::RamPieceOutsideMissing { image_offset, len } => write!(
+                f,
+                "guest RAM image range {image_offset:#x}..+{len:#x} extends outside declared missing ranges"
+            ),
+            Self::RamImageClosed => write!(f, "guest RAM image handle is closed"),
         }
     }
 }

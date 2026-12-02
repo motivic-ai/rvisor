@@ -2,10 +2,10 @@
 //! `rvisor-blob` spilling, group-commit WAL replay, Raft regional replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -472,11 +472,23 @@ enum BurstPrepareResult {
     ImmediateErr(FrameHeader, DataError),
 }
 
+const REAPER_IDLE: u8 = 0;
+const REAPER_REGISTERED: u8 = 1;
+const REAPER_RETIRED: u8 = 2;
+static NEXT_REAPER_KEY: AtomicU64 = AtomicU64::new(1);
+
 struct ObjectEntry {
     meta: ObjectMeta,
     create_params: CreateOrOpenReq,
     /// Fast-path Acquire load ONLY flipped to `true` AFTER `WAL_CMD_CREATE_OBJECT` has committed.
     logged_in_wal_fast: AtomicBool,
+    /// Key of this entry in `ReaperRegistry`, unique per entry: a snapshot restore builds new
+    /// entries under the same object ids, and the two must not share a registry slot.
+    reaper_key: u64,
+    /// `REAPER_IDLE`, `REAPER_REGISTERED` (in `local` for Ring/Dict, `leader` for Queue/Lock) or
+    /// `REAPER_RETIRED` (left the catalog; never registered again). Written only under the
+    /// registry lock of the entry's kind.
+    reaper_state: AtomicU8,
     /// Serializes `WAL_CMD_CREATE_OBJECT` logging so no concurrent thread can race ahead of it.
     wal_create_mu: Mutex<bool>,
     /// Per-object durable write gate serializing durable WAL append + in-memory mutation order.
@@ -498,10 +510,39 @@ impl ObjectEntry {
             meta,
             create_params,
             logged_in_wal_fast: AtomicBool::new(logged),
+            reaper_key: NEXT_REAPER_KEY.fetch_add(1, Ordering::Relaxed),
+            reaper_state: AtomicU8::new(REAPER_IDLE),
             wal_create_mu: Mutex::new(logged),
             durable_gate: Mutex::new(()),
             pending_applies: DurableApplyQueue::new(),
             body,
+        }
+    }
+
+    #[inline]
+    fn reaper_registered(&self) -> bool {
+        self.reaper_state.load(Ordering::Acquire) == REAPER_REGISTERED
+    }
+
+    fn needs_local_tick(&self) -> bool {
+        match &self.body {
+            PrimitiveBody::Ring(r) => r.has_async_waiters_locked(),
+            PrimitiveBody::Dict(d) => d.has_scan_index_locked(),
+            PrimitiveBody::Queue(_)
+            | PrimitiveBody::Lock(_)
+            | PrimitiveBody::Future(_)
+            | PrimitiveBody::Counter(_) => false,
+        }
+    }
+
+    fn needs_leader_tick(&self) -> bool {
+        match &self.body {
+            PrimitiveBody::Queue(q) => q.needs_tick(),
+            PrimitiveBody::Lock(l) => l.needs_tick(),
+            PrimitiveBody::Ring(_)
+            | PrimitiveBody::Dict(_)
+            | PrimitiveBody::Future(_)
+            | PrimitiveBody::Counter(_) => false,
         }
     }
 
@@ -551,6 +592,211 @@ struct CatalogState {
     by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher>,
 }
 
+/// Coverage comparison between the full-catalog reference scan and [`ReaperRegistry`] for
+/// invariant tests.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReaperCoverageReport {
+    pub missing_local: Vec<u64>,
+    pub missing_leader: Vec<u64>,
+    pub missing_standalone: Vec<(u64, u64)>,
+    /// Objects whose registered state disagrees with their presence in the registry.
+    pub inconsistent: Vec<u64>,
+    pub full_scan_local: usize,
+    pub full_scan_leader: usize,
+    pub full_scan_standalone: usize,
+    pub registered_local: usize,
+    pub registered_leader: usize,
+    pub registered_standalone: usize,
+}
+
+impl ReaperCoverageReport {
+    pub fn is_complete(&self) -> bool {
+        self.missing_local.is_empty()
+            && self.missing_leader.is_empty()
+            && self.missing_standalone.is_empty()
+            && self.inconsistent.is_empty()
+    }
+}
+
+/// Active-object registry for [`DataService::tick_reaper`], keyed by `ObjectEntry::reaper_key`.
+///
+/// Lock-order invariant: `local`, `leader`, and `standalone` are pure leaf locks (never held
+/// while acquiring `catalog`, `sessions`, `durable_gate`, or any primitive inner lock). When
+/// more than one is touched in the same scope (`restore_snapshot_unlocked`, audit), they are
+/// acquired in fixed order `local -> leader -> standalone`.
+///
+/// On a follower `leader` is a superset of what a tick would find: a lease that runs out or is
+/// force-released with its session writes no record, so the lock stays registered until a
+/// release, a delete, a restore, or this node's first tick as leader.
+struct ReaperRegistry {
+    local: Mutex<ReaperMap>,
+    leader: Mutex<ReaperMap>,
+    /// `(expires_at_ms, object_id, reaper_key)`.
+    standalone: Mutex<BTreeSet<(u64, u64, u64)>>,
+    visit_count: AtomicU64,
+}
+
+type ReaperMap = HashMap<u64, Weak<ObjectEntry>, FastBuildHasher>;
+
+impl ReaperRegistry {
+    fn new() -> Self {
+        Self {
+            local: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
+            leader: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
+            standalone: Mutex::new(BTreeSet::new()),
+            visit_count: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn register_in(map_mu: &Mutex<ReaperMap>, entry: &Arc<ObjectEntry>) {
+        if entry.reaper_state.load(Ordering::Acquire) != REAPER_IDLE {
+            return;
+        }
+        let mut g = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if entry.reaper_state.load(Ordering::Acquire) != REAPER_IDLE {
+            return;
+        }
+        g.insert(entry.reaper_key, Arc::downgrade(entry));
+        entry
+            .reaper_state
+            .store(REAPER_REGISTERED, Ordering::Release);
+    }
+
+    #[inline]
+    fn register_local(&self, entry: &Arc<ObjectEntry>) {
+        Self::register_in(&self.local, entry);
+    }
+
+    #[inline]
+    fn register_leader(&self, entry: &Arc<ObjectEntry>) {
+        Self::register_in(&self.leader, entry);
+    }
+
+    /// Remove `entry` and leave it in `state`. Returns whether it was registered.
+    fn remove_in(map_mu: &Mutex<ReaperMap>, entry: &ObjectEntry, state: u8) -> bool {
+        let mut g = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = entry.reaper_state.load(Ordering::Acquire);
+        if prev == REAPER_RETIRED {
+            return false;
+        }
+        g.remove(&entry.reaper_key);
+        entry.reaper_state.store(state, Ordering::Release);
+        if g.is_empty() && g.capacity() > 1024 {
+            g.shrink_to(0);
+        }
+        prev == REAPER_REGISTERED
+    }
+
+    /// Race-free unregister protocol (zero lock nesting):
+    /// 1. Remove from the registry map and set `REAPER_IDLE` under the leaf lock.
+    /// 2. Re-check `needs_tick()` under the primitive's own lock, synchronizing with any mutator
+    ///    that raced with step 1: either the mutator locked the primitive first (so step 2 sees
+    ///    its state and re-registers) or step 2 unlocked first (so the mutator's `Acquire` load
+    ///    sees `REAPER_IDLE` and re-registers).
+    fn unregister_local_if_idle(&self, entry: &Arc<ObjectEntry>) {
+        if Self::remove_in(&self.local, entry, REAPER_IDLE) && entry.needs_local_tick() {
+            self.register_local(entry);
+        }
+    }
+
+    fn unregister_leader_if_idle(&self, entry: &Arc<ObjectEntry>) {
+        if Self::remove_in(&self.leader, entry, REAPER_IDLE) && entry.needs_leader_tick() {
+            self.register_leader(entry);
+        }
+    }
+
+    fn register_standalone(&self, entry: &ObjectEntry) {
+        if let Some(exp) = entry.meta.standalone_expires_at_ms {
+            self.standalone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((exp, entry.meta.object_id, entry.reaper_key));
+        }
+    }
+
+    /// `entry` has left the catalog: drop it from the registry and refuse it from now on, so an
+    /// operation that still holds it cannot put it back.
+    fn retire(&self, entry: &ObjectEntry) {
+        if let Some(exp) = entry.meta.standalone_expires_at_ms {
+            self.standalone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(exp, entry.meta.object_id, entry.reaper_key));
+        }
+        match entry.meta.kind {
+            ObjectKind::Ring | ObjectKind::Dict => {
+                Self::remove_in(&self.local, entry, REAPER_RETIRED);
+            }
+            ObjectKind::Queue | ObjectKind::Lock | ObjectKind::RLock | ObjectKind::RWLock => {
+                Self::remove_in(&self.leader, entry, REAPER_RETIRED);
+            }
+            ObjectKind::Future | ObjectKind::Counter => {}
+        }
+    }
+
+    fn snapshot_active(map_mu: &Mutex<ReaperMap>) -> Vec<Arc<ObjectEntry>> {
+        let mut g = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(g.len());
+        g.retain(|_, weak| {
+            if let Some(arc) = weak.upgrade() {
+                out.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        if g.is_empty() && g.capacity() > 1024 {
+            g.shrink_to(0);
+        }
+        out
+    }
+
+    fn snapshot_local(&self) -> Vec<Arc<ObjectEntry>> {
+        Self::snapshot_active(&self.local)
+    }
+
+    fn snapshot_leader(&self) -> Vec<Arc<ObjectEntry>> {
+        Self::snapshot_active(&self.leader)
+    }
+
+    fn pop_expired_standalone(&self, now_ms: u64) -> Vec<(u64, u64)> {
+        let mut g = self.standalone.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while let Some(&(exp, oid, key)) = g.first() {
+            if exp > now_ms {
+                break;
+            }
+            g.pop_first();
+            out.push((oid, key));
+        }
+        out
+    }
+
+    /// A snapshot restore replaced the catalog: retire every entry it replaced and install the
+    /// registry built from the restored ones.
+    fn replace_all(
+        &self,
+        replaced: &[Arc<ObjectEntry>],
+        new_leader: ReaperMap,
+        new_standalone: BTreeSet<(u64, u64, u64)>,
+    ) {
+        let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
+        let mut standalone = self.standalone.lock().unwrap_or_else(|e| e.into_inner());
+        for old in replaced {
+            old.reaper_state.store(REAPER_RETIRED, Ordering::Release);
+        }
+        local.clear();
+        *leader = new_leader;
+        *standalone = new_standalone;
+    }
+}
+
 impl CatalogState {
     #[inline]
     fn get_by_name(&self, namespace: &str, name: &str) -> Option<u64> {
@@ -586,9 +832,11 @@ struct RaftCompactionTracker {
     next_retry_at: Option<Instant>,
 }
 
-/// Core multi-primitive data service.
 /// What durable writes spent waiting for an object's gate and in `DataLog::append` /
 /// `append_batch` (in Raft mode, the whole replicated commit), summed since start.
+/// Writes enqueued to the log without waiting (`append_enqueue`, `append_enqueue_prefixed`,
+/// `append_batch_enqueue`: the local group-commit path and a same-object burst) count their
+/// gate wait and are not in `commits` or `commit_ns`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct DurableTiming {
     pub gate_waits: u64,
@@ -605,6 +853,7 @@ struct DurableTimingCounters {
     commit_ns: AtomicU64,
 }
 
+/// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
     durable_timing: DurableTimingCounters,
@@ -613,6 +862,7 @@ pub struct DataService {
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
     sessions: Mutex<SessionTable>,
+    reaper: Arc<ReaperRegistry>,
     /// Serializes WAL-before-mutate `SessionOpenFenced` epoch checks/revocations against
     /// concurrent session-bound `LockAcquire`, `LockRenew`, and `LockRelease`. Always acquired
     /// outermost (before `entry.durable_gate`, `self.sessions`, and lock inner mutexes) and
@@ -665,6 +915,7 @@ impl DataService {
                 by_name: HashMap::with_hasher(FastBuildHasher::new()),
             }),
             sessions: Mutex::new(SessionTable::new()),
+            reaper: Arc::new(ReaperRegistry::new()),
             fenced_session_gate: Mutex::new(()),
             remote_regions,
             applied_index: Mutex::new(0),
@@ -1166,36 +1417,31 @@ impl DataService {
         // Reap local async ring long-poll waiters and idle derived dict scan indexes on every
         // node regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` / `DictScan` calls run
         // on followers too, and both touch only node-local derived state (no WAL writes).
-        {
-            let (ring_entries, dict_entries): (Vec<Arc<ObjectEntry>>, Vec<Arc<ObjectEntry>>) = {
-                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-                let mut rings = Vec::new();
-                let mut dicts = Vec::new();
-                for entry in cat.by_id.values() {
-                    match &entry.body {
-                        PrimitiveBody::Ring(_) => rings.push(Arc::clone(entry)),
-                        PrimitiveBody::Dict(d) if d.has_scan_index() => {
-                            dicts.push(Arc::clone(entry));
+        let local_entries = self.reaper.snapshot_local();
+        if !local_entries.is_empty() {
+            let mut now_inst: Option<Instant> = None;
+            let mut now_ms_local: Option<u64> = None;
+            let idle_ms = self.cfg.dict_scan_index_idle_ms;
+            self.reaper
+                .visit_count
+                .fetch_add(local_entries.len() as u64, Ordering::Relaxed);
+            for entry in local_entries {
+                match &entry.body {
+                    PrimitiveBody::Ring(r) => {
+                        let now = *now_inst.get_or_insert_with(Instant::now);
+                        if !r.reap_async_waiters_check(now) {
+                            self.reaper.unregister_local_if_idle(&entry);
                         }
-                        _ => {}
                     }
-                }
-                (rings, dicts)
-            };
-            if !ring_entries.is_empty() {
-                let now = Instant::now();
-                for entry in ring_entries {
-                    if let PrimitiveBody::Ring(r) = &entry.body {
-                        r.reap_async_waiters(now);
-                    }
-                }
-            }
-            if !dict_entries.is_empty() {
-                let now_ms = self.clock.now_ms();
-                let idle_ms = self.cfg.dict_scan_index_idle_ms;
-                for entry in dict_entries {
-                    if let PrimitiveBody::Dict(d) = &entry.body {
+                    PrimitiveBody::Dict(d) => {
+                        let now_ms = *now_ms_local.get_or_insert_with(|| self.clock.now_ms());
                         d.drop_index_if_idle(now_ms, idle_ms);
+                        if !d.has_scan_index() {
+                            self.reaper.unregister_local_if_idle(&entry);
+                        }
+                    }
+                    _ => {
+                        self.reaper.unregister_local_if_idle(&entry);
                     }
                 }
             }
@@ -1225,38 +1471,18 @@ impl DataService {
             let _ = self.close_session(sid);
         }
 
-        // 2. Snapshot current entries without holding catalog lock while ticking individual objects.
-        let snapshot: Vec<Arc<ObjectEntry>> = {
-            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            cat.by_id.values().cloned().collect()
-        };
-
-        let mut expired_standalone = Vec::new();
-        for entry in snapshot {
-            if let Some(exp) = entry.meta.standalone_expires_at_ms
-                && exp <= now_ms
-            {
-                expired_standalone.push(entry.meta.object_id);
-                continue;
-            }
-            match &entry.body {
-                PrimitiveBody::Queue(q) => {
-                    q.tick(now_ms);
-                    self.flush_queue_expired_seqs(&entry, q);
-                }
-                PrimitiveBody::Lock(l) => {
-                    l.tick(now_ms);
-                }
-                _ => {}
-            }
-        }
-
+        // 2. Reap expired standalone ephemeral objects (`standalone_expires_at_ms <= now_ms`)
+        //    before ticking leader bodies so expired standalone queues/locks are not ticked.
+        let expired_standalone = self.reaper.pop_expired_standalone(now_ms);
         if !expired_standalone.is_empty() {
-            let mut removed = Vec::new();
+            let mut removed = Vec::with_capacity(expired_standalone.len());
             {
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                for oid in expired_standalone {
-                    if let Some(entry) = cat.by_id.remove(&oid) {
+                for (oid, key) in expired_standalone {
+                    if let Some(cur) = cat.by_id.get(&oid)
+                        && cur.reaper_key == key
+                        && let Some(entry) = cat.by_id.remove(&oid)
+                    {
                         if !entry.meta.ephemeral {
                             cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
                         }
@@ -1264,11 +1490,107 @@ impl DataService {
                     }
                 }
             }
+            self.reaper
+                .visit_count
+                .fetch_add(removed.len() as u64, Ordering::Relaxed);
             for e in removed {
+                self.reaper.retire(&e);
                 e.close_and_wake();
                 let _ = self.persist_delete_if_logged(&e);
             }
         }
+
+        // 3. Tick registered queues and locks without holding the catalog or registry lock.
+        let leader_entries = self.reaper.snapshot_leader();
+        if !leader_entries.is_empty() {
+            self.reaper
+                .visit_count
+                .fetch_add(leader_entries.len() as u64, Ordering::Relaxed);
+            for entry in leader_entries {
+                match &entry.body {
+                    PrimitiveBody::Queue(q) => {
+                        let (_, mut still_needs, has_pending_expired) = q.tick_and_check(now_ms);
+                        if has_pending_expired {
+                            self.flush_queue_expired_seqs(&entry, q);
+                            still_needs = q.needs_tick();
+                        }
+                        if !still_needs {
+                            self.reaper.unregister_leader_if_idle(&entry);
+                        }
+                    }
+                    PrimitiveBody::Lock(l) => {
+                        let (_, still_needs) = l.tick_and_check(now_ms);
+                        if !still_needs {
+                            self.reaper.unregister_leader_if_idle(&entry);
+                        }
+                    }
+                    _ => {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cumulative number of objects visited by [`Self::tick_reaper`] (local + leader body ticks
+    /// plus expired standalone object removals). Intended for idle-tick tests.
+    #[doc(hidden)]
+    pub fn reaper_visit_count(&self) -> u64 {
+        self.reaper.visit_count.load(Ordering::Relaxed)
+    }
+
+    /// Compare what a full-catalog pass would need to tick against [`ReaperRegistry`], and each
+    /// entry's registered state against its presence there. Intended for invariant tests, which
+    /// call it with no operation in flight.
+    #[doc(hidden)]
+    pub fn reaper_verify_coverage(&self) -> ReaperCoverageReport {
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let needs: Vec<(&Arc<ObjectEntry>, bool, bool)> = cat
+            .by_id
+            .values()
+            .map(|e| (e, e.needs_local_tick(), e.needs_leader_tick()))
+            .collect();
+        let local_g = self.reaper.local.lock().unwrap_or_else(|e| e.into_inner());
+        let leader_g = self.reaper.leader.lock().unwrap_or_else(|e| e.into_inner());
+        let standalone_g = self
+            .reaper
+            .standalone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut rep = ReaperCoverageReport {
+            registered_local: local_g.len(),
+            registered_leader: leader_g.len(),
+            registered_standalone: standalone_g.len(),
+            ..ReaperCoverageReport::default()
+        };
+        for (entry, needs_local, needs_leader) in needs {
+            let oid = entry.meta.object_id;
+            let in_local = local_g.contains_key(&entry.reaper_key);
+            let in_leader = leader_g.contains_key(&entry.reaper_key);
+            if needs_local {
+                rep.full_scan_local += 1;
+                if !in_local {
+                    rep.missing_local.push(oid);
+                }
+            }
+            if needs_leader {
+                rep.full_scan_leader += 1;
+                if !in_leader {
+                    rep.missing_leader.push(oid);
+                }
+            }
+            if let Some(exp) = entry.meta.standalone_expires_at_ms {
+                rep.full_scan_standalone += 1;
+                if !standalone_g.contains(&(exp, oid, entry.reaper_key)) {
+                    rep.missing_standalone.push((exp, oid));
+                }
+            }
+            if entry.reaper_registered() != (in_local || in_leader) {
+                rep.inconsistent.push(oid);
+            }
+        }
+        rep
     }
 
     /// Push dirty regional CRDT deltas (`Dict` LWW-Element-Map and `Counter` PN-Counter) to all
@@ -1926,7 +2248,10 @@ impl DataService {
             },
         ) {
             Ok(Ok(true)) => Ok(Ok(TryRingFetch::Ready)),
-            Ok(Ok(false)) => Ok(Ok(TryRingFetch::Parked)),
+            Ok(Ok(false)) => {
+                self.reaper.register_local(&entry);
+                Ok(Ok(TryRingFetch::Parked))
+            }
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Err(e),
         }
@@ -2794,6 +3119,8 @@ impl DataService {
         }
 
         let clock = Arc::clone(&self.clock);
+        let reaper = Arc::clone(&self.reaper);
+        let entry_arc = Arc::clone(&entry);
         let run_apply = move |entry_ref: &ObjectEntry,
                               tasks: Vec<ApplyTask>,
                               outputs: &BurstOutputSlots| {
@@ -2857,8 +3184,12 @@ impl DataService {
                         let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
                             unreachable!();
                         };
+                        let had_items = !stored.is_empty();
                         let resp =
                             queue.commit_put_batch(first_seq, expire_at_ms, stored, clock.as_ref());
+                        if expire_at_ms > 0 && had_items {
+                            reaper.register_leader(&entry_arc);
+                        }
                         enc.write_u64(resp.first_seq);
                         enc.write_u64(resp.last_seq);
                         enc.write_u64(resp.backlog);
@@ -3158,6 +3489,7 @@ impl DataService {
                 }
             }
             for e in &removed {
+                self.reaper.retire(e);
                 e.close_and_wake();
             }
         }
@@ -3277,6 +3609,7 @@ impl DataService {
             }
         }
         for e in &removed {
+            self.reaper.retire(e);
             e.close_and_wake();
         }
         self.release_session_locks(held_locks, self.clock.now_ms());
@@ -3476,6 +3809,7 @@ impl DataService {
             if !ephemeral {
                 cat.insert_by_name(&req.namespace, req.name.clone(), object_id);
             }
+            self.reaper.register_standalone(&entry);
             (entry, true)
         };
 
@@ -3503,6 +3837,7 @@ impl DataService {
                         .unwrap_or_else(|e| e.into_inner())
                         .detach_ephemeral(entry.meta.session_id, entry.meta.object_id);
                 }
+                self.reaper.retire(&entry);
             }
             entry.close_and_wake();
             return Err(err);
@@ -3578,6 +3913,7 @@ impl DataService {
         };
 
         if let Some(e) = removed {
+            self.reaper.retire(&e);
             e.close_and_wake();
             out.write_u8(1);
         } else {
@@ -4261,9 +4597,19 @@ impl DataService {
                 }
                 queue.commit_expire_seqs(&expire_seqs);
             }
-            queue.commit_put_batch(first_seq, expire_at_ms, stored, self.clock.as_ref())
+            let had_items = !stored.is_empty();
+            let resp = queue.commit_put_batch(first_seq, expire_at_ms, stored, self.clock.as_ref());
+            if expire_at_ms > 0 && had_items {
+                self.reaper.register_leader(&entry);
+            }
+            resp
         } else {
-            queue.put_batch(stored, max_wait_ms, self.clock.as_ref())
+            let had_items = !stored.is_empty();
+            let resp = queue.put_batch(stored, max_wait_ms, self.clock.as_ref());
+            if max_wait_ms > 0 && had_items {
+                self.reaper.register_leader(&entry);
+            }
+            resp
         };
 
         out.write_u64(resp.first_seq);
@@ -4391,6 +4737,9 @@ impl DataService {
             cancel_ref,
             out,
         )?;
+        if !delivery_ids.is_empty() {
+            self.reaper.register_leader(&entry);
+        }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
             if let Err(err) = self.log.linearize_barrier() {
@@ -4555,14 +4904,18 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        queue.peek_into_writer(
+        let res = queue.peek_into_writer(
             after_seq,
             limit,
             preview_bytes,
             self.clock.now_ms(),
             &self.spiller,
             out,
-        )
+        );
+        if !entry.reaper_registered() && queue.has_peek_index() {
+            self.reaper.register_leader(&entry);
+        }
+        res
     }
 
     // -----------------------------------------------------------------------
@@ -4943,7 +5296,7 @@ impl DataService {
             unreachable!();
         };
         let now_ms = self.clock.now_ms();
-        dict.scan_into_writer(
+        let res = dict.scan_into_writer(
             prefix,
             after_key,
             limit,
@@ -4951,7 +5304,11 @@ impl DataService {
             now_ms,
             &self.spiller,
             out,
-        )
+        );
+        if dict.has_scan_index() {
+            self.reaper.register_local(&entry);
+        }
+        res
     }
 
     fn handle_dict_tx(
@@ -5450,6 +5807,7 @@ impl DataService {
                     w.write_u64(plan.now_ms);
                     self.commit_wal_bytes(w.as_slice())?;
                     let granted = lock.commit_acquire(holder_id, plan)?;
+                    self.reaper.register_leader(&entry);
                     if let Some(sid) = holder_session_id {
                         self.sessions
                             .lock()
@@ -6283,6 +6641,8 @@ impl DataService {
         let mut by_id = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
         let mut by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher::new());
+        let mut new_leader_reaper: ReaperMap = HashMap::with_hasher(FastBuildHasher::new());
+        let mut new_standalone_reaper = BTreeSet::new();
         let mut any_durable_default = false;
 
         for _ in 0..object_count {
@@ -6362,6 +6722,15 @@ impl DataService {
                     by_name.insert(req.namespace, ns_map);
                 }
             }
+            if let Some(exp) = entry.meta.standalone_expires_at_ms {
+                new_standalone_reaper.insert((exp, object_id, entry.reaper_key));
+            }
+            if entry.needs_leader_tick() {
+                entry
+                    .reaper_state
+                    .store(REAPER_REGISTERED, Ordering::Release);
+                new_leader_reaper.insert(entry.reaper_key, Arc::downgrade(&entry));
+            }
             by_id.insert(object_id, entry);
         }
 
@@ -6408,11 +6777,15 @@ impl DataService {
 
         let old_entries: Vec<Arc<ObjectEntry>> = {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-            let old = std::mem::replace(&mut cat.by_id, by_id);
+            let old: Vec<_> = std::mem::replace(&mut cat.by_id, by_id)
+                .into_values()
+                .collect();
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
             *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
-            old.into_values().collect()
+            self.reaper
+                .replace_all(&old, new_leader_reaper, new_standalone_reaper);
+            old
         };
         self.any_durable_default
             .store(any_durable_default, Ordering::Release);
@@ -6483,6 +6856,7 @@ impl DataService {
                     remote_object_id: None,
                 };
                 let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
+                self.reaper.register_standalone(&entry);
                 cat.by_id.insert(object_id, entry);
                 if !ephemeral {
                     cat.insert_by_name(&req.namespace, req.name, object_id);
@@ -6547,6 +6921,8 @@ impl DataService {
                         .unwrap_or_else(|e| e.into_inner())
                         .detach_ephemeral(entry.meta.session_id, object_id);
                 }
+                drop(cat);
+                self.reaper.retire(&entry);
             }
             WAL_CMD_RING_APPEND => {
                 let object_id = r.read_u64()?;
@@ -6627,7 +7003,11 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
+                    let had_items = !items.is_empty();
                     q.replay_put_batch(first_seq, expire_at_ms, items, self.clock.now_ms());
+                    if expire_at_ms > 0 && had_items {
+                        self.reaper.register_leader(&entry);
+                    }
                 }
             }
             WAL_CMD_QUEUE_EXPIRE_SEQS => {
@@ -6642,6 +7022,9 @@ impl DataService {
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_expire_seqs(&seqs);
+                    if entry.reaper_registered() && !q.needs_tick() {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
                 }
             }
             WAL_CMD_QUEUE_ACK_SEQS => {
@@ -6656,6 +7039,9 @@ impl DataService {
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_ack_seqs(&seqs);
+                    if entry.reaper_registered() && !q.needs_tick() {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
                 }
             }
             WAL_CMD_DICT_PUT => {
@@ -6810,12 +7196,14 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
-                    && let Some(sid) = parse_session_holder_id(holder_id)
                 {
-                    self.sessions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .attach_lock(sid, object_id, holder_id.to_owned(), resp.fencing_token);
+                    self.reaper.register_leader(&entry);
+                    if let Some(sid) = parse_session_holder_id(holder_id) {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .attach_lock(sid, object_id, holder_id.to_owned(), resp.fencing_token);
+                    }
                 }
             }
             WAL_CMD_LOCK_RENEW => {
@@ -6827,8 +7215,10 @@ impl DataService {
                 r.finish()?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
+                    && l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms)
+                        .is_ok()
                 {
-                    let _ = l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms);
+                    self.reaper.register_leader(&entry);
                 }
             }
             WAL_CMD_LOCK_RELEASE => {
@@ -6839,13 +7229,18 @@ impl DataService {
                 r.finish()?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
-                    && let Ok(0) = l.replay_release(holder_id, fencing_token, now_ms)
-                    && let Some(sid) = parse_session_holder_id(holder_id)
                 {
-                    self.sessions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .detach_lock(sid, object_id, holder_id);
+                    if let Ok(0) = l.replay_release(holder_id, fencing_token, now_ms)
+                        && let Some(sid) = parse_session_holder_id(holder_id)
+                    {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .detach_lock(sid, object_id, holder_id);
+                    }
+                    if entry.reaper_registered() && !l.needs_tick() {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
                 }
             }
             WAL_CMD_FUTURE_RESOLVE => {
@@ -8142,5 +8537,77 @@ mod tests {
                 "empty namespace map must be removed on last delete"
             );
         }
+    }
+
+    #[test]
+    fn an_entry_that_left_the_catalog_cannot_register_with_the_reaper_again() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let entry = |svc: &DataService| Arc::clone(&svc.catalog.read().unwrap().by_id[&oid]);
+
+        let replaced = entry(&svc);
+        let snap = svc
+            .capture_frozen_snapshot(1, LeaderTerm(1))
+            .unwrap()
+            .encode()
+            .unwrap();
+        svc.restore_snapshot(&snap).unwrap();
+        svc.reaper.register_leader(&replaced);
+        svc.reaper.unregister_leader_if_idle(&replaced);
+        assert!(svc.reaper.leader.lock().unwrap().is_empty());
+        assert_eq!(
+            replaced.reaper_state.load(Ordering::Acquire),
+            REAPER_RETIRED
+        );
+
+        let deleted = entry(&svc);
+        svc.reaper.register_leader(&deleted);
+        let mut del = BinWriter::with_capacity(8);
+        del.write_u64(oid);
+        let mut out = BinWriter::with_capacity(8);
+        svc.dispatch_frame_for_conn(1, Opcode::DeleteObject, 0, 1, del.into_vec(), &mut out)
+            .0
+            .unwrap();
+        svc.reaper.register_leader(&deleted);
+        assert!(svc.reaper.leader.lock().unwrap().is_empty());
+    }
+    /// The storage lead's probe from the second review of #1931. A delete has taken its entry
+    /// out of the catalog and not yet retired it when a restore reinstalls the id: the late
+    /// `retire` must not remove the restored entry's slot. It is why the registry is keyed per
+    /// entry and not per object id.
+    #[test]
+    fn retiring_a_deleted_entry_after_a_restore_keeps_the_restored_one() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let mut put = BinWriter::with_capacity(32);
+        put.write_u64(oid);
+        put.write_u64(3_600_000);
+        put.write_u32(1);
+        put.write_bytes(b"m");
+        let mut out = BinWriter::with_capacity(32);
+        svc.dispatch_frame_for_conn(1, Opcode::QueuePut, 0, 1, put.into_vec(), &mut out)
+            .0
+            .unwrap();
+        let snap = svc
+            .capture_frozen_snapshot(1, LeaderTerm(1))
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        // The delete handler's two steps, with a restore between them.
+        let deleted = svc.catalog.write().unwrap().by_id.remove(&oid).unwrap();
+        svc.restore_snapshot(&snap).unwrap();
+        svc.reaper.retire(&deleted);
+
+        let restored = Arc::clone(&svc.catalog.read().unwrap().by_id[&oid]);
+        assert!(restored.needs_leader_tick());
+        let report = svc.reaper_verify_coverage();
+        assert!(report.is_complete(), "{report:?}");
     }
 }

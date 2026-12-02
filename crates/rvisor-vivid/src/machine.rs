@@ -1,7 +1,8 @@
 //! ISA-neutral Vivid machine construction and vCPU execution loop.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::io::{Read, Seek, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -24,7 +25,10 @@ use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
 use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
-use crate::ram_image::{RamPiece, RegionPiece, plan_ram_pieces};
+use crate::pmem::{PMEM_ALIGN, Pmem};
+use crate::ram_image::{
+    RamImage, RamPiece, RegionPiece, WatchedImage, plan_missing_ranges, plan_ram_pieces,
+};
 use crate::serial::Serial8250;
 use crate::snapshot::{
     DecodedSnapshot, DeviceSnapshotState, DiskSnapshotConfig, MachineSnapshotConfig,
@@ -94,6 +98,12 @@ pub struct ExtraDevices {
     /// Further virtio block devices, attached in this order after the agent channel. With a
     /// root disk the guest names them `/dev/vdb`, `/dev/vdc` and so on.
     pub disks: Vec<Block<Box<dyn BlockBackend>>>,
+    /// Files the guest gets as persistent-memory disks (`/dev/pmem0`, `/dev/pmem1`, and so on),
+    /// attached in this order after the disks. A filesystem on one, mounted with `dax`, maps the
+    /// file's pages into guest processes without a copy. Each file is mapped privately: what the
+    /// guest writes stays in the machine and never reaches the file. A file's length is a
+    /// non-zero multiple of 2 MiB, and the file must not shrink while the machine has it.
+    pub mapped: Vec<File>,
 }
 
 /// Configuration for building a Vivid machine.
@@ -146,6 +156,7 @@ struct BuiltConfig {
     root_disk: Option<DiskSnapshotConfig>,
     agent_channel: Option<AgentChannelConfig>,
     extra_disks: Vec<DiskSnapshotConfig>,
+    mapped_files: usize,
 }
 
 fn disk_snapshot_config(blk: &Block<Box<dyn BlockBackend>>) -> DiskSnapshotConfig {
@@ -352,6 +363,7 @@ mod private {
     use crate::loader::LoadedKernel;
     use crate::mem::{GuestAddress, GuestMemory};
     use crate::output::ConsoleOutput;
+    use crate::ram_image::WatchedImage;
     use crate::serial::Serial8250;
 
     use super::{BuiltConfig, MachineExit, MmioDeviceSlot, RunControl};
@@ -370,6 +382,9 @@ mod private {
         // `kickers` precedes `machine` so kickers drop their `RunPage` references before `machine`.
         pub(super) kickers: Vec<Kicker>,
         pub machine: KvmMachine<A>,
+        // Dropped after `machine` (and after vCPU/device threads join) and before `mem`. Its
+        // own drop closes the `RamImage` handle before the watches end.
+        pub(super) _missing_watches: Option<WatchedImage>,
         pub(super) mem: GuestMemory,
     }
 
@@ -408,6 +423,10 @@ mod private {
         fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError>;
 
         fn virtio_mmio_addr(index: u32) -> Option<GuestAddress>;
+
+        /// Where guest physical memory that is not RAM starts on a machine with `ram_bytes` of
+        /// RAM, or `None` if the architecture has no place for it.
+        fn device_memory_start(ram_bytes: u64) -> Option<GuestAddress>;
 
         fn virtio_irq_line(irqchip: &Self::IrqChip, index: u32) -> Option<u32>;
 
@@ -886,6 +905,7 @@ fn build_unbooted<A: private::VividArch>(
             .iter()
             .map(disk_snapshot_config)
             .collect(),
+        mapped_files: config.extra.mapped.len(),
     };
 
     let registry = Arc::new(BackingRegistry::new());
@@ -927,7 +947,7 @@ fn build_unbooted<A: private::VividArch>(
         mem_regions.push((base, ram));
     }
 
-    let mem = GuestMemory::new(mem_regions)?;
+    let mut mem = GuestMemory::new(mem_regions)?;
 
     let mut devices = Vec::with_capacity(3);
     let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(3);
@@ -1054,41 +1074,45 @@ fn build_unbooted<A: private::VividArch>(
     };
 
     for disk in config.extra.disks {
-        let slot_idx = u32::try_from(devices.len())
-            .map_err(|_| Error::Device("virtio-mmio extra disk slot overflow"))?;
-        let base = A::virtio_mmio_addr(slot_idx)
-            .ok_or(Error::Device(
-                "no virtio-mmio address available for extra disk",
-            ))?
-            .raw();
-        let end = base
-            .checked_add(A::VIRTIO_MMIO_SIZE)
-            .ok_or(Error::Device("virtio-mmio extra disk window overflow"))?;
-        let irq_line = A::virtio_irq_line(&machine.irqchip, slot_idx)
-            .ok_or(Error::Device("no IRQ line available for extra disk"))?;
-        let irq_fd = EventFd::new().map_err(Error::Platform)?;
-        machine
-            .vm
-            .irqfd(irq_line, irq_fd.as_fd())
-            .map_err(Error::Platform)?;
-        let notify_fd = EventFd::new().map_err(Error::Platform)?;
-        let notify_addr = base.checked_add(REG_QUEUE_NOTIFY).ok_or(Error::Device(
-            "virtio-mmio extra disk notify address overflow",
+        attach_device(
+            &machine,
+            &mut devices,
+            &mut mmio_specs,
+            Box::new(disk),
+            &EXTRA_DISK_ERRORS,
+        )?;
+    }
+
+    let mut device_memory = A::device_memory_start(config.ram_bytes);
+    for (index, file) in config.extra.mapped.iter().enumerate() {
+        let len = file.metadata().map_err(|e| Error::Io(e.kind()))?.len();
+        if len == 0 || !len.is_multiple_of(PMEM_ALIGN) {
+            return Err(Error::Device(
+                "a mapped file's length is not a non-zero multiple of 2 MiB",
+            ));
+        }
+        let start = device_memory.ok_or(Error::Device(
+            "no guest address available for a mapped file",
         ))?;
+        device_memory = start.checked_add(len);
+        let ram = GuestRam::reserve(len).map_err(Error::Platform)?;
+        ram.map_piece(0, file.as_fd(), 0, len)
+            .map_err(Error::Platform)?;
+        let ram = Arc::new(ram);
+        let ram_slot = u32::try_from(regions.len() + index)
+            .map_err(|_| Error::Device("mapped file memory slot overflow"))?;
         machine
             .vm
-            .ioeventfd(notify_addr, 4, notify_fd.as_fd())
+            .set_ram(ram_slot, start.raw(), &ram, false)
             .map_err(Error::Platform)?;
-        devices.push(MmioDeviceSlot {
-            base,
-            end,
-            transport: Mutex::new(MmioTransport::new(Box::new(disk))?),
-            irq: IrqFdInterrupt { fd: irq_fd },
-            notify: notify_fd,
-            console_handle: None,
-            agent_socket: None,
-        });
-        mmio_specs.push((base, irq_line));
+        mem.add_device_region(start, ram)?;
+        attach_device(
+            &machine,
+            &mut devices,
+            &mut mmio_specs,
+            Box::new(Pmem::new(start, len)?),
+            &MAPPED_FILE_ERRORS,
+        )?;
     }
 
     let output_cap = if config.output_capacity == 0 {
@@ -1110,9 +1134,71 @@ fn build_unbooted<A: private::VividArch>(
     })
 }
 
+struct AttachErrors {
+    address: &'static str,
+    irq_line: &'static str,
+    overflow: &'static str,
+}
+
+const EXTRA_DISK_ERRORS: AttachErrors = AttachErrors {
+    address: "no virtio-mmio address available for extra disk",
+    irq_line: "no IRQ line available for extra disk",
+    overflow: "virtio-mmio extra disk address overflow",
+};
+
+const MAPPED_FILE_ERRORS: AttachErrors = AttachErrors {
+    address: "no virtio-mmio address available for mapped file",
+    irq_line: "no IRQ line available for mapped file",
+    overflow: "virtio-mmio mapped file address overflow",
+};
+
+/// Gives `device` the next virtio-mmio slot, its interrupt line and its notification eventfd.
+fn attach_device<A: private::VividArch>(
+    machine: &KvmMachine<A>,
+    devices: &mut Vec<MmioDeviceSlot>,
+    mmio_specs: &mut Vec<(u64, u32)>,
+    device: Box<dyn VirtioDevice>,
+    errors: &AttachErrors,
+) -> Result<(), Error> {
+    let slot_idx = u32::try_from(devices.len()).map_err(|_| Error::Device(errors.overflow))?;
+    let base = A::virtio_mmio_addr(slot_idx)
+        .ok_or(Error::Device(errors.address))?
+        .raw();
+    let end = base
+        .checked_add(A::VIRTIO_MMIO_SIZE)
+        .ok_or(Error::Device(errors.overflow))?;
+    let irq_line =
+        A::virtio_irq_line(&machine.irqchip, slot_idx).ok_or(Error::Device(errors.irq_line))?;
+    let irq_fd = EventFd::new().map_err(Error::Platform)?;
+    machine
+        .vm
+        .irqfd(irq_line, irq_fd.as_fd())
+        .map_err(Error::Platform)?;
+    let notify_fd = EventFd::new().map_err(Error::Platform)?;
+    let notify_addr = base
+        .checked_add(REG_QUEUE_NOTIFY)
+        .ok_or(Error::Device(errors.overflow))?;
+    machine
+        .vm
+        .ioeventfd(notify_addr, 4, notify_fd.as_fd())
+        .map_err(Error::Platform)?;
+    devices.push(MmioDeviceSlot {
+        base,
+        end,
+        transport: Mutex::new(MmioTransport::new(device)?),
+        irq: IrqFdInterrupt { fd: irq_fd },
+        notify: notify_fd,
+        console_handle: None,
+        agent_socket: None,
+    });
+    mmio_specs.push((base, irq_line));
+    Ok(())
+}
+
 fn finish_shared<A: private::VividArch>(
     unbooted: UnbootedMachine<A>,
     cmdline: String,
+    missing_watches: Option<WatchedImage>,
 ) -> Arc<SharedState<A>> {
     let kickers = unbooted.machine.vcpus.iter().map(|v| v.kicker()).collect();
     let total_threads = unbooted.devices.len() + unbooted.machine.vcpus.len();
@@ -1129,6 +1215,7 @@ fn finish_shared<A: private::VividArch>(
         devices: unbooted.devices,
         kickers,
         machine: unbooted.machine,
+        _missing_watches: missing_watches,
         mem: unbooted.mem,
     })
 }
@@ -1180,6 +1267,9 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
 ) -> Result<ValidatedRestore<'a, A>, Error> {
     if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
         return Err(Error::InvalidVcpuCount);
+    }
+    if !config.extra.mapped.is_empty() {
+        return Err(Error::MappedFileNotSaved);
     }
     let regions = A::ram_regions(config.ram_bytes)?;
     let (console_dev, console_handle) = Console::new(
@@ -1317,6 +1407,18 @@ fn restore_into_shared<A: private::VividArch>(
     Ok(())
 }
 
+fn io_error_to_platform(err: &io::Error) -> PlatformError {
+    if let Some(code) = err.raw_os_error() {
+        return PlatformError::Backend(code);
+    }
+    match err.kind() {
+        io::ErrorKind::OutOfMemory => PlatformError::OutOfMemory,
+        io::ErrorKind::InvalidInput => PlatformError::InvalidArgument,
+        io::ErrorKind::Unsupported => PlatformError::Unsupported,
+        _ => PlatformError::Backend(5), // EIO
+    }
+}
+
 /// A validated, loaded Vivid machine whose vCPUs have not yet been started.
 pub struct PreparedMachine<A: private::VividArch> {
     shared: Arc<SharedState<A>>,
@@ -1436,7 +1538,7 @@ impl<A: private::VividArch> Machine<A> {
         )?;
 
         Ok(PreparedMachine {
-            shared: finish_shared(unbooted, cmdline),
+            shared: finish_shared(unbooted, cmdline, None),
         })
     }
 
@@ -1475,7 +1577,7 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             None,
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, Some(ram))?;
         Ok(PreparedMachine { shared })
     }
@@ -1507,7 +1609,96 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             Some(&planned),
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), None);
+        restore_into_shared(&shared, &validated.decoded, None)?;
+        Ok(PreparedMachine { shared })
+    }
+
+    /// Rebuilds an unbooted Vivid machine from `config` and `state` whose guest RAM image is only
+    /// partly resident on the host.
+    ///
+    /// Validates `config`, `state`, and `missing` before opening KVM or reserving memory, reserves
+    /// every RAM region, calls `prepare(handle)` to place resident ranges, then switches `handle`
+    /// to missing-only mode and watches `missing` via `userfaultfd` before restoring ISA and
+    /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
+    /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
+    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
+    ///
+    /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
+    /// or panics they are closed for good. Otherwise they are closed while the watches are set
+    /// up, serve the missing ranges for the life of the machine, and are closed again before
+    /// the machine's watches end; see [`RamImage`].
+    ///
+    /// If the resolver `R` returns an error (or returns `Ok(())` without supplying the faulting
+    /// page), that page becomes inaccessible: a vCPU touching it ends the machine with
+    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], while a monitor or device thread
+    /// touching it takes `SIGSEGV`.
+    ///
+    /// The cause of a failure does not come back through this API: an error from `prepare` is
+    /// returned as [`Error::Io`] with its kind only, and an error from the resolver shows only
+    /// as the machine's fatal exit. A caller that needs the cause records it inside `prepare`
+    /// and the resolver.
+    pub fn restore_partial<P, R>(
+        config: MachineConfig,
+        state: &[u8],
+        missing: &[(u64, u64)],
+        prepare: P,
+    ) -> Result<PreparedMachine<A>, Error>
+    where
+        P: FnOnce(RamImage) -> io::Result<R>,
+        R: FnMut(u64, u64) -> io::Result<()> + Send + 'static,
+    {
+        let validated = validate_restore_inputs::<A>(&config, state)?;
+        let page_size = dirty_page_bytes();
+        let planned_missing = plan_missing_ranges(&validated.regions, missing, page_size)?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let kvm_machine =
+            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            validated.agent_channel,
+            &validated.regions,
+            kvm_machine,
+            Some(&[]),
+        )?;
+
+        let region_rams = unbooted.mem.region_rams();
+        let handle = RamImage::new(&region_rams, page_size, planned_missing.merged_image_ranges)?;
+        // Dropped on every way out of here, a panic in `prepare` included; that closes the handle.
+        let mut watched = WatchedImage::new(handle.clone());
+        let resolver = prepare(handle).map_err(|err| Error::Io(err.kind()))?;
+
+        watched.watch(|| {
+            let mut watches = Vec::with_capacity(planned_missing.per_region.len());
+            if planned_missing.per_region.is_empty() {
+                return Ok(watches);
+            }
+            let resolver = Arc::new(Mutex::new(resolver));
+            for region_plan in planned_missing.per_region {
+                let (_, ram) =
+                    region_rams
+                        .get(region_plan.region_index)
+                        .ok_or(Error::SnapshotMalformed(
+                            "missing region index out of bounds",
+                        ))?;
+                let resolver_cb = Arc::clone(&resolver);
+                let image_base = region_plan.image_base;
+                let watch = ram
+                    .watch_missing(&region_plan.ranges, move |region_offset, len| {
+                        let image_offset = image_base + region_offset;
+                        let mut cb = lock_unpoison(&resolver_cb);
+                        (cb)(image_offset, len).map_err(|err| io_error_to_platform(&err))
+                    })
+                    .map_err(Error::Platform)?;
+                watches.push(watch);
+            }
+            Ok(watches)
+        })?;
+
+        let shared = finish_shared(unbooted, String::new(), Some(watched));
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
     }
@@ -1640,10 +1831,14 @@ impl<A: private::VividArch> Machine<A> {
     /// Captures the versioned machine state blob (configuration, platform configuration, ISA
     /// state, 8250 serial registers, and virtio-mmio transport and queue state).
     ///
-    /// Refused with [`Error::NotPaused`] unless the machine is currently paused. Checks that no
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused, and with
+    /// [`Error::MappedFileNotSaved`] for a machine with a mapped file. Checks that no
     /// virtio device has an in-flight chain. Host-side buffers that are not guest state (captured
     /// console/serial output and console input not yet delivered to the guest) are not saved.
     pub fn save_state(&self) -> Result<Vec<u8>, Error> {
+        if self.shared.built_config.mapped_files != 0 {
+            return Err(Error::MappedFileNotSaved);
+        }
         if !self.shared.control.is_fully_parked() {
             return Err(Error::NotPaused);
         }
@@ -1674,9 +1869,13 @@ impl<A: private::VividArch> Machine<A> {
     /// Writes guest RAM to `out` region by region in ascending guest physical address order,
     /// matching the stream order consumed by [`Self::restore`].
     ///
-    /// Refused with [`Error::NotPaused`] unless the machine is currently paused. Host-side buffers
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused, and with
+    /// [`Error::MappedFileNotSaved`] for a machine with a mapped file. Host-side buffers
     /// that are not guest state (captured output and undelivered console input) are not included.
     pub fn save_ram(&self, out: &mut dyn Write) -> Result<(), Error> {
+        if self.shared.built_config.mapped_files != 0 {
+            return Err(Error::MappedFileNotSaved);
+        }
         if !self.shared.control.is_fully_parked() {
             return Err(Error::NotPaused);
         }

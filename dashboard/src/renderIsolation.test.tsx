@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SandboxGrid } from './components/SandboxGrid';
 import { sandboxRowElementId } from './components/SandboxRow';
+import { jobIdText } from './jobIdText';
 import { dashInstrumentation, resetRowRenderCount } from './metrics';
 import { SandboxStore } from './store';
 import type { RawSandbox } from './types';
@@ -15,7 +16,7 @@ function makeRows(count: number): RawSandbox[] {
   const rows: RawSandbox[] = [];
   for (let i = 1; i <= count; i++) {
     rows.push({
-      job_id: `0:${i}`,
+      job_id: jobIdText(0, i),
       state: 'running',
       runtime: 'rvisor',
       tenant_id: 1,
@@ -121,7 +122,7 @@ describe('SandboxRow memoization and virtualization', () => {
     });
     expect(dashInstrumentation.renders - rendersBeforeOffscreen).toBe(0);
 
-    // Poll 2: mutate 2 visible rows (0:2 and 0:5) + 5 offscreen rows ->
+    // Poll 2: mutate 2 visible rows (sequences 2 and 5) + 5 offscreen rows ->
     // EXACTLY 2 row renders (the 2 changed visible rows), 0 renders for all other mounted rows!
     const rendersBeforeVisible = dashInstrumentation.renders;
     const nextVisible = nextOffscreen.map((r, idx) => {
@@ -145,14 +146,14 @@ describe('SandboxRow memoization and virtualization', () => {
     // Changing selection re-renders only the newly selected row (1 render).
     const rendersBeforeSelect = dashInstrumentation.renders;
     await act(async () => {
-      root.render(<GridHarness store={store} selectedId="0:3" />);
+      root.render(<GridHarness store={store} selectedId="job-0000000000000003" />);
     });
     expect(dashInstrumentation.renders - rendersBeforeSelect).toBe(1);
 
     // Moving selection to another row re-renders only the previous and next selected rows (2 renders).
     const rendersBeforeMove = dashInstrumentation.renders;
     await act(async () => {
-      root.render(<GridHarness store={store} selectedId="0:4" />);
+      root.render(<GridHarness store={store} selectedId="job-0000000000000004" />);
     });
     expect(dashInstrumentation.renders - rendersBeforeMove).toBe(2);
 
@@ -197,20 +198,20 @@ describe('SandboxRow memoization and virtualization', () => {
     await act(async () => {
       viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
     });
-    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('0:1'));
-    expect(document.getElementById(sandboxRowElementId('0:1'))?.dataset.jobId).toBe('0:1');
+    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('job-0000000000000001'));
+    expect(document.getElementById(sandboxRowElementId('job-0000000000000001'))?.dataset.jobId).toBe('job-0000000000000001');
 
     await act(async () => {
       viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
     });
-    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('0:2'));
-    expect(document.getElementById(sandboxRowElementId('0:2'))?.dataset.jobId).toBe('0:2');
+    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('job-0000000000000002'));
+    expect(document.getElementById(sandboxRowElementId('job-0000000000000002'))?.dataset.jobId).toBe('job-0000000000000002');
 
     await act(async () => {
       viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
     });
-    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('0:500'));
-    expect(document.getElementById(sandboxRowElementId('0:500'))?.dataset.jobId).toBe('0:500');
+    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('job-00000000000000fm'));
+    expect(document.getElementById(sandboxRowElementId('job-00000000000000fm'))?.dataset.jobId).toBe('job-00000000000000fm');
 
     store.dispose();
   });

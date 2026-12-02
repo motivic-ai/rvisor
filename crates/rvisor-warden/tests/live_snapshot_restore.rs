@@ -1837,10 +1837,10 @@ fn live_x86_64_restored_and_cloned_guests_read_effective_job_id() {
     // Resume preserves the captured job_id (7:42), and Clone exposes the new job_id (9:99).
     let clone_job = JobId::new(9, 99);
     for (options, expected_line) in [
-        (RestoreOptions::resume(1), "JOB=7:42\n"),
+        (RestoreOptions::resume(1), "JOB=job-003g00000000001a\n"),
         (
             RestoreOptions::clone_sandbox(1, clone_job, None),
-            "JOB=9:99\n",
+            "JOB=job-004g000000000033\n",
         ),
     ] {
         console.capture.clear();
@@ -2194,6 +2194,12 @@ fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
         assert!(
             snap2.stats.clean_pages_reused >= CLEAN_SHARED_PAGES,
             "{backend:?} expected at least {CLEAN_SHARED_PAGES} clean pages reused in snap2, got {:?}",
+            snap2.stats
+        );
+        // Private pages alone satisfy the count above; the untouched shared pages are not read.
+        assert!(
+            snap2.stats.dirty_pages_scanned < CLEAN_SHARED_PAGES,
+            "{backend:?} snap2 scanned the untouched shared pages: {:?}",
             snap2.stats
         );
 

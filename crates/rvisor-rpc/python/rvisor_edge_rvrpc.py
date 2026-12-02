@@ -24,6 +24,7 @@ class SandboxState(enum.IntEnum):
     PENDING = 0
     RUNNING = 1
     EXITED = 2
+    STOPPED = 3
 
 class RestoreMode(enum.IntEnum):
     RESUME = 0
@@ -235,6 +236,7 @@ class SandboxRecord:
     exit_code: int
     exit_count: int
     name: str
+    last_snapshot: bytes
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
@@ -252,6 +254,8 @@ class SandboxRecord:
         parts.append(struct.pack('<Q', self.exit_count))
         _b = self.name.encode('utf-8')
         parts.append(struct.pack('<I', len(_b)) + _b)
+        if len(self.last_snapshot) != 32: raise ValueError('last_snapshot must be 32 bytes')
+        parts.append(self.last_snapshot)
         body = b''.join(parts)
         return struct.pack('<I', len(body)) + body
 
@@ -295,6 +299,8 @@ class SandboxRecord:
         (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
         if cur + _slen > sub_len: raise ValueError('truncated string body for name')
         name = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
+        if cur + 32 > sub_len: raise ValueError('truncated bytes32 field last_snapshot')
+        last_snapshot = bytes(sub[cur:cur + 32]); cur += 32
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -310,6 +316,7 @@ class SandboxRecord:
             exit_code=exit_code,
             exit_count=exit_count,
             name=name,
+            last_snapshot=last_snapshot,
         ), end
 
     @classmethod

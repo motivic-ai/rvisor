@@ -3490,7 +3490,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             platform,
             guest_bin,
             &[
-                format!("--job-id={}:{}", job_a.shard, job_a.sequence),
+                format!("--job-id={}", job_a),
                 format!("--nic-socket={}", sock_path.display()),
             ],
             &guest_args,

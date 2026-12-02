@@ -2906,6 +2906,88 @@ fn refused_mprotect_commits_the_confirmed_runs_and_fails_the_space() {
     assert_eq!(pool.live_frames(), 1);
 }
 
+/// `mprotect` stops at the first refused `protect`: a run after it is neither sent to
+/// the platform nor recorded, so the record never claims more than the platform did.
+#[test]
+fn refused_mprotect_stops_at_the_first_refusal() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = HookPlatform::new(MockPlatform::new_arm64_ptrace(host));
+    let mm = one_page_fault_mm(&pool, &platform);
+    let thread = mm.quiescence().register();
+    let rw = Prot::READ.union(Prot::WRITE);
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let va = mm
+        .mmap_anonymous(
+            &thread,
+            as1,
+            0,
+            5 * PAGE_U64,
+            rw,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    let pages = [va, va + 2 * PAGE_U64, va + 4 * PAGE_U64];
+    for page in pages {
+        mm.handle_fault(as1, page, Access::WRITE).unwrap();
+    }
+
+    let protects = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&protects);
+    platform.set_on_protect(Some(move |_, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        false
+    }));
+    platform.set_fail_protect_at(1);
+    assert_eq!(
+        mm.mprotect(&thread, as1, va, 5 * PAGE_U64, Prot::READ),
+        Err(MmError::Platform(PlatformError::InvalidArgument))
+    );
+    assert_eq!(protects.load(Ordering::SeqCst), 1);
+    for page in pages {
+        assert_eq!(mm.installed_prot(as1, page), Ok(Some(rw)));
+    }
+
+    mm.destroy_address_space(&thread, as1).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}
+
+/// Dropping the manager releases the frames a refused `munmap` left held.
+#[test]
+fn dropping_the_manager_releases_the_frames_of_a_refused_munmap() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = HookPlatform::new(MockPlatform::new_arm64_ptrace(host));
+    let mm = one_page_fault_mm(&pool, &platform);
+    let thread = mm.quiescence().register();
+    let rw = Prot::READ.union(Prot::WRITE);
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let va = mm
+        .mmap_anonymous(
+            &thread,
+            as1,
+            0,
+            2 * PAGE_U64,
+            rw,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    mm.handle_fault(as1, va, Access::WRITE).unwrap();
+    mm.handle_fault(as1, va + PAGE_U64, Access::WRITE).unwrap();
+
+    platform.set_fail_next_unmaps(1);
+    assert!(mm.munmap(&thread, as1, va, 2 * PAGE_U64).is_err());
+    assert!(pool.live_frames() > 1);
+
+    drop(thread);
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
 // Audit #7 [MEDIUM]: fork_cow races with (a) truncate(shrink)+truncate(regrow) ABA and
 // (b) munmap+destroy_file_content must never install stale CoW-private pages or dangling VMAs.
 #[test]

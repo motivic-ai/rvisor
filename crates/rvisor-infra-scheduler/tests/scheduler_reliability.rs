@@ -106,6 +106,9 @@ fn make_create(request_id: [u8; 16], cpu_millis: u32, memory_mib: u32) -> JobCre
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -143,6 +146,7 @@ fn join_worker(addr: SocketAddr, identity: &str, probe: HostProbe) -> (TcpStream
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe,
     });
     send_frame(&mut stream, &join, 1);
