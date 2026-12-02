@@ -76,10 +76,12 @@ const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
     /// Replicated term synchronized at mutation admission (zero outside that request).
     static ADMITTED_TERM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The request was sent to its object's home region: the answer is that region's.
+    /// This object operation was forwarded to its home region.
     static FORWARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A read moved a reader's cursor on this member.
-    static MOVED_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The successful answer was read from this member's catalog.
+    static OBSERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The request may have had an effect that this member did not log.
+    static UNLOGGED_EFFECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -797,6 +799,11 @@ impl ObjectEntry {
         }
     }
 
+    fn needs_creation_record(&self, replicated: bool) -> bool {
+        self.meta.remote_object_id.is_none()
+            && (replicated || !self.meta.ephemeral || self.meta.durable_default)
+    }
+
     fn is_remote_global(&self, local_region: &str) -> bool {
         self.meta.consistency == Consistency::Global
             && !self.meta.home_region.is_empty()
@@ -1367,20 +1374,39 @@ impl DataService {
         self.recover_leadership_locked(term).map(|_| term)
     }
 
-    fn term_stands(&self, term: u64) -> bool {
+    fn term_stands(&self, term: u64, answer: &Result<(), DataError>) -> bool {
+        // These two statuses can depend on object state. A same-term recovery preserves them,
+        // but an election can invalidate them.
+        let validation = matches!(
+            answer,
+            Err(DataError::InvalidArgument(_) | DataError::InvalidFrame(_))
+        );
         term == 0
             || (self.log.leader_term().0 == term
-                && self.synced_leader_term.load(Ordering::Acquire) == term)
+                && (validation || self.synced_leader_term.load(Ordering::Acquire) == term))
     }
 
-    /// Confirms an answer taken from local state without a proposal. A barrier that succeeds
-    /// in a later term says nothing for a catalog synchronized in an earlier one.
-    fn confirm_local_answer(&self, term: u64) -> Result<(), DataError> {
-        self.log.linearize_barrier()?;
-        if !self.term_stands(term) {
-            return Err(self.leadership_error("leadership changed before the answer was confirmed"));
-        }
-        Ok(())
+    /// A zero term requires only the barrier. A catalog answer also needs its admission term.
+    fn confirm_local_answer(
+        &self,
+        term: u64,
+        answer: &Result<(), DataError>,
+        unlogged_effect: bool,
+    ) -> Result<(), DataError> {
+        let confirmation = self.log.linearize_barrier().and_then(|_| {
+            if self.term_stands(term, answer) {
+                Ok(())
+            } else {
+                Err(self.leadership_error("admission term no longer stands"))
+            }
+        });
+        confirmation.map_err(|err| {
+            if unlogged_effect {
+                DataError::Timeout(format!("could not confirm the unlogged change: {err}"))
+            } else {
+                err
+            }
+        })
     }
 
     fn leadership_error(&self, msg: &str) -> DataError {
@@ -1611,6 +1637,8 @@ impl DataService {
             w.write_u8(WAL_CMD_DELETE_OBJECT);
             w.write_u64(entry.meta.object_id);
             self.commit_wal_bytes(w.as_slice())?;
+        } else {
+            UNLOGGED_EFFECT.set(true);
         }
         gate.retired = Some(Retirement::Deleted);
         Ok(())
@@ -2495,17 +2523,17 @@ impl DataService {
 
     /// Serialize per-object `WAL_CMD_CREATE_OBJECT` persistence via `entry.wal_create_mu` so no
     /// concurrent thread can ever observe `logged == true` before `WAL_CMD_CREATE_OBJECT` has
-    /// actually been committed to WAL + quorum!
-    fn ensure_object_logged(&self, entry: &ObjectEntry) -> Result<(), DataError> {
+    /// actually been committed to WAL + quorum. Returns whether this call appended CREATE.
+    fn ensure_object_logged(&self, entry: &ObjectEntry) -> Result<bool, DataError> {
         if entry.logged_in_wal_fast.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(false);
         }
         let mut logged = entry
             .wal_create_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if *logged {
-            return Ok(());
+            return Ok(false);
         }
         let (read_token, write_token) = match &entry.body {
             PrimitiveBody::Future(f) => f.tokens(),
@@ -2523,7 +2551,7 @@ impl DataService {
         self.commit_wal_bytes(w.as_slice())?;
         *logged = true;
         entry.logged_in_wal_fast.store(true, Ordering::Release);
-        Ok(())
+        Ok(true)
     }
 
     fn lookup_object_unchecked(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
@@ -2901,30 +2929,35 @@ impl DataService {
             // A barrier that succeeded in a later term says nothing for a catalog synchronized
             // in an earlier one, whether the read found a value there or found nothing.
             let term = ADMITTED_TERM.replace(0);
-            if !FORWARDED.get() && !self.term_stands(term) {
+            if !FORWARDED.get() && !self.term_stands(term, &res) {
                 out.clear();
                 // A refusal says nothing happened, and the cursor has moved.
-                let err = if MOVED_CURSOR.get() {
-                    DataError::Timeout("leadership changed after the read moved its cursor".into())
+                let err = if UNLOGGED_EFFECT.get() {
+                    DataError::Timeout(
+                        "read admission term no longer stands after a cursor operation".into(),
+                    )
                 } else {
-                    self.leadership_error("leadership changed during the read")
+                    self.leadership_error("read admission term no longer stands")
                 };
                 return (Err(err), payload);
             }
             return (res, payload);
         }
-        // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
-        // object) was judged on local state, which a deposed leader may hold stale.
-        CONFIRMED.set(false);
+
         let (res, payload) =
             self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
         let term = ADMITTED_TERM.replace(0);
+        let bind_term = !FORWARDED.get() && (res.is_err() || OBSERVED.get());
         if !CONFIRMED.get()
             && !matches!(
                 res,
-                Err(DataError::NotLeader { .. } | DataError::Draining(_))
+                Err(DataError::NotLeader { .. } | DataError::Draining(_) | DataError::Timeout(_))
             )
-            && let Err(err) = self.confirm_local_answer(if FORWARDED.get() { 0 } else { term })
+            && let Err(err) = self.confirm_local_answer(
+                if bind_term { term } else { 0 },
+                &res,
+                UNLOGGED_EFFECT.get(),
+            )
         {
             out.clear();
             return (Err(err), payload);
@@ -2944,8 +2977,10 @@ impl DataService {
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
         ADMITTED_TERM.set(0);
+        CONFIRMED.set(false);
+        OBSERVED.set(false);
         FORWARDED.set(false);
-        MOVED_CURSOR.set(false);
+        UNLOGGED_EFFECT.set(false);
         out.clear();
         if self.shutdown.load(Ordering::Relaxed) && opcode != Opcode::Ping {
             return (
@@ -4194,6 +4229,7 @@ impl DataService {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(session_id);
             if !open {
+                OBSERVED.set(true);
                 return Ok(0);
             }
             let mut w = BinWriter::with_capacity(16);
@@ -4255,6 +4291,7 @@ impl DataService {
                     grant.grant().job_id
                 )));
             }
+            OBSERVED.set(true);
             return self.open_named(caller, &req.namespace, &req.name, Some(req.kind), out);
         }
         let resp = self.create_or_open_internal(req)?;
@@ -4267,16 +4304,11 @@ impl DataService {
     /// not commit is given to the next one.
     fn creation_pending(&self, entry: &ObjectEntry) -> bool {
         !entry.logged_in_wal_fast.load(Ordering::Acquire)
-            && entry.meta.remote_object_id.is_none()
-            && (!entry.meta.ephemeral || entry.meta.durable_default || self.log.is_replicated())
+            && entry.needs_creation_record(self.log.is_replicated())
     }
 
-    fn open_existing(
-        &self,
-        entry: &ObjectEntry,
-        req: &CreateOrOpenReq,
-    ) -> Result<CreateOrOpenResp, DataError> {
-        if self.creation_pending(entry) {
+    fn open_existing(&self, entry: &ObjectEntry) -> Result<(CreateOrOpenResp, bool), DataError> {
+        let appended = if self.creation_pending(entry) {
             // Wait at the gate behind the creation, or log it in its place.
             match self
                 .durable_gate(entry)
@@ -4287,25 +4319,24 @@ impl DataService {
                 }
                 other => other?,
             }
-        }
-        if entry.meta.kind != req.kind {
-            return Err(DataError::KindMismatch(format!(
-                "object '{}/{}' already exists with kind {:?}, requested {:?}",
-                req.namespace, req.name, entry.meta.kind, req.kind
-            )));
-        }
+        } else {
+            false
+        };
         let (read_token, write_token) = match &entry.body {
             PrimitiveBody::Future(f) => f.tokens(),
             _ => (0, 0),
         };
-        Ok(CreateOrOpenResp {
-            object_id: entry.meta.object_id,
-            created: false,
-            kind: entry.meta.kind,
-            consistency: entry.meta.consistency,
-            read_token,
-            write_token,
-        })
+        Ok((
+            CreateOrOpenResp {
+                object_id: entry.meta.object_id,
+                created: false,
+                kind: entry.meta.kind,
+                consistency: entry.meta.consistency,
+                read_token,
+                write_token,
+            },
+            appended,
+        ))
     }
 
     pub fn create_or_open_internal(
@@ -4348,6 +4379,36 @@ impl DataService {
             req.home_region = self.cfg.region_name.clone();
         }
 
+        let confirm_observation = |home_answered| -> Result<(), DataError> {
+            if unconfirmed {
+                self.confirm_local_answer(term, &Ok(()), home_answered)?;
+            } else {
+                OBSERVED.set(true);
+            }
+            Ok(())
+        };
+        let open_existing = |entry: &ObjectEntry, home_answered| {
+            let (resp, appended) = self.open_existing(entry).map_err(|err| {
+                if home_answered {
+                    DataError::Timeout(format!(
+                        "home answered CREATE before the local open failed: {err}"
+                    ))
+                } else {
+                    err
+                }
+            })?;
+            if !appended {
+                confirm_observation(home_answered)?;
+            }
+            if entry.meta.kind != req.kind {
+                return Err(DataError::KindMismatch(format!(
+                    "object '{}/{}' already exists with kind {:?}, requested {:?}",
+                    req.namespace, req.name, entry.meta.kind, req.kind
+                )));
+            }
+            Ok(resp)
+        };
+
         // Fast check for existing named object.
         if !ephemeral {
             let existing = {
@@ -4356,11 +4417,7 @@ impl DataService {
                     .and_then(|id| cat.by_id.get(&id).cloned())
             };
             if let Some(entry) = existing {
-                let resp = self.open_existing(&entry, &req)?;
-                if unconfirmed {
-                    self.confirm_local_answer(term)?;
-                }
-                return Ok(resp);
+                return open_existing(&entry, false);
             }
         }
 
@@ -4382,6 +4439,7 @@ impl DataService {
                 0,
                 fw.as_slice(),
             )?;
+            UNLOGGED_EFFECT.set(true);
             let mut rr = BinReader::new(&resp_bytes);
             let remote_resp = CreateOrOpenResp::decode(&mut rr)?;
             rr.finish()?;
@@ -4417,16 +4475,17 @@ impl DataService {
                 && let Some(existing) = cat.by_id.get(&existing_id).cloned()
             {
                 drop(cat);
-                let resp = self.open_existing(&existing, &req)?;
-                if unconfirmed {
-                    self.confirm_local_answer(term)?;
-                }
-                return Ok(resp);
+                return open_existing(&existing, is_remote_global);
             }
 
             // Publication must precede the settler's catalog walk or follow the replacement.
             if term != 0 && self.synced_leader_term.load(Ordering::Acquire) != term {
-                return Err(self.leadership_error("catalog changed while creating the object"));
+                let msg = "catalog changed while creating the object";
+                return Err(if is_remote_global {
+                    DataError::Timeout(msg.into())
+                } else {
+                    self.leadership_error(msg)
+                });
             }
             let object_id = cat.next_object_id;
             if ephemeral && req.session_id != 0 {
@@ -4479,8 +4538,7 @@ impl DataService {
         // Persist named or always-durable objects to WAL + quorum immediately; roll back catalog
         // insertion if WAL/quorum persistence fails!
         if created
-            && (!entry.meta.ephemeral || entry.meta.durable_default || self.log.is_replicated())
-            && !is_remote_global
+            && entry.needs_creation_record(self.log.is_replicated())
             && let Err(err) = self
                 .durable_gate(&entry)
                 .and_then(|_gate| self.ensure_object_logged(&entry))
@@ -4521,6 +4579,9 @@ impl DataService {
             return Err(err);
         }
 
+        if is_remote_global {
+            confirm_observation(true)?;
+        }
         Ok(CreateOrOpenResp {
             object_id: entry.meta.object_id,
             created,
@@ -4541,37 +4602,13 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = {
-            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = cat.by_id.get(&object_id) else {
-                out.write_u8(0);
-                return Ok(());
-            };
-            if let Err(unauth) =
-                authorize_reserved(caller, entry.meta.reserved_namespace, Opcode::DeleteObject)
-            {
-                if can_read_reserved(caller) {
-                    return Err(unauth);
-                }
+        let entry = match self.lookup_object(caller, object_id, Opcode::DeleteObject) {
+            Err(DataError::NotFound(_)) => {
+                OBSERVED.set(true);
                 out.write_u8(0);
                 return Ok(());
             }
-            if let Caller::Job(grant) = caller {
-                match grant.check_object(
-                    Opcode::DeleteObject,
-                    object_id,
-                    entry.meta.kind,
-                    &entry.meta.namespace,
-                    self.clock.now_ms(),
-                ) {
-                    Err(DataError::NotFound(_)) => {
-                        out.write_u8(0);
-                        return Ok(());
-                    }
-                    checked => checked?,
-                }
-            }
-            Arc::clone(entry)
+            found => found?,
         };
 
         // Forward Global deletes to home_region FIRST and propagate errors (except NotFound)
@@ -5104,6 +5141,7 @@ impl DataService {
             let PrimitiveBody::Ring(ref ring) = entry.body else {
                 unreachable!();
             };
+            OBSERVED.set(stored.is_empty());
             ring.append_batch(stored)
         };
 
@@ -5153,7 +5191,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
-        MOVED_CURSOR.set(!reader_id.is_empty());
+        UNLOGGED_EFFECT.set(!reader_id.is_empty());
         ring.fetch_into_writer(
             reader_id,
             from_seq,
@@ -5191,7 +5229,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
-        MOVED_CURSOR.set(true);
+        UNLOGGED_EFFECT.set(true);
         let resp = ring.seek(reader_id, target_seq)?;
         out.write_u64(resp.new_cursor);
         out.write_u64(resp.earliest_seq);
@@ -5360,6 +5398,8 @@ impl DataService {
                 Err(err) => return (Err(err), recycled),
             }
         } else {
+            // Even an empty put can reap expired waiting messages.
+            UNLOGGED_EFFECT.set(true);
             let had_items = !stored.is_empty();
             let resp = queue.put_batch(stored, max_wait_ms, self.clock.as_ref());
             if max_wait_ms > 0 && had_items {
@@ -5505,21 +5545,17 @@ impl DataService {
                     entry.pending_applies.wait_in_flight();
                     continue;
                 }
-                let Some(dl) = deadline else {
-                    out.clear();
-                    out.write_u32(0);
-                    return Ok(());
-                };
-                if queue.is_closed() || self.shutdown.load(Ordering::Relaxed) {
-                    out.clear();
-                    out.write_u32(0);
-                    return Ok(());
+                if let Some(dl) = deadline
+                    && !queue.is_closed()
+                    && !self.shutdown.load(Ordering::Relaxed)
+                    && queue.wait_for_ready(dl, self.clock.as_ref(), &self.shutdown, cancel_ref)?
+                {
+                    continue;
                 }
-                if !queue.wait_for_ready(dl, self.clock.as_ref(), &self.shutdown, cancel_ref)? {
-                    out.clear();
-                    out.write_u32(0);
-                    return Ok(());
-                }
+                OBSERVED.set(true);
+                out.clear();
+                out.write_u32(0);
+                return Ok(());
             }
         }
 
@@ -5536,12 +5572,14 @@ impl DataService {
             cancel_ref,
             out,
         )?;
-        if !delivery_ids.is_empty() {
+        if delivery_ids.is_empty() {
+            OBSERVED.set(true);
+        } else {
             self.reaper.register_leader(&entry);
         }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
-            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get()) {
+            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get(), &Ok(()), false) {
                 queue.nack(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }
@@ -5642,6 +5680,7 @@ impl DataService {
                     entry.pending_applies.wait_in_flight();
                     continue;
                 }
+                OBSERVED.set(true);
                 break 0;
             }
         } else {
@@ -5678,6 +5717,7 @@ impl DataService {
             unreachable!();
         };
         let requeued = queue.nack(&dids, self.clock.now_ms());
+        UNLOGGED_EFFECT.set(true);
         out.write_u32(requeued);
         Ok(())
     }
@@ -5892,6 +5932,7 @@ impl DataService {
                 d.put_batch(pairs, now_ms)
             })?
         } else {
+            OBSERVED.set(pairs.is_empty());
             dict.put_batch(pairs, now_ms)
         };
         out.write_u64(version);
@@ -5950,6 +5991,7 @@ impl DataService {
                 d.delete_batch(&keys, now_ms)
             })?
         } else {
+            OBSERVED.set(keys.is_empty());
             dict.delete_batch(&keys, now_ms)
         };
         out.write_u32(deleted);
@@ -6019,11 +6061,14 @@ impl DataService {
             let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
-                DictCasPreview::Mismatch { version, current } => crate::proto::DictCasResp {
-                    swapped: false,
-                    version,
-                    current,
-                },
+                DictCasPreview::Mismatch { version, current } => {
+                    OBSERVED.set(true);
+                    crate::proto::DictCasResp {
+                        swapped: false,
+                        version,
+                        current,
+                    }
+                }
                 DictCasPreview::Match => {
                     self.ensure_object_logged(&entry)?;
                     let mut w = BinWriter::with_capacity(64);
@@ -6334,6 +6379,7 @@ impl DataService {
             let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             if dict.is_empty() {
+                OBSERVED.set(true);
                 (0, dict.version())
             } else {
                 self.ensure_object_logged(&entry)?;
@@ -6541,10 +6587,13 @@ impl DataService {
             let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             match counter.preview_cas(expected, new_value)? {
-                CounterCasPreview::Mismatch(cur) => crate::proto::CounterCasResp {
-                    swapped: false,
-                    current_value: cur,
-                },
+                CounterCasPreview::Mismatch(cur) => {
+                    OBSERVED.set(true);
+                    crate::proto::CounterCasResp {
+                        swapped: false,
+                        current_value: cur,
+                    }
+                }
                 CounterCasPreview::Match(checked) => {
                     self.ensure_object_logged(&entry)?;
                     let mut w = BinWriter::with_capacity(24);
@@ -6993,7 +7042,10 @@ impl DataService {
         let (delivery_id, already_acked) = {
             let _gate = self.durable_gate(&entry)?;
             match fut.plan_subscriber(read_token, subscriber_id)? {
-                FutureSubscribePlan::Existing { delivery_id, acked } => (delivery_id, acked),
+                FutureSubscribePlan::Existing { delivery_id, acked } => {
+                    OBSERVED.set(true);
+                    (delivery_id, acked)
+                }
                 FutureSubscribePlan::New { delivery_id } => {
                     self.ensure_object_logged(&entry)?;
                     let mut w = BinWriter::with_capacity(32 + subscriber_id.len());
@@ -7078,6 +7130,7 @@ impl DataService {
             self.commit_wal_bytes(w.as_slice())?;
             fut.ack_notification(delivery_id)
         } else {
+            OBSERVED.set(true);
             false
         };
         out.write_u8(u8::from(acked));
