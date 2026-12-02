@@ -79,7 +79,7 @@ pub struct MonitorConfig {
     pub exit_journal: PathBuf,
     /// Path to the uncompressed Linux kernel (ELF on x86-64, flat `Image` on arm64).
     pub kernel: PathBuf,
-    /// Optional uncompressed cpio archive to load at boot (x86-64 only).
+    /// Optional uncompressed cpio archive to load at boot.
     pub initrd: Option<PathBuf>,
     /// Optional path to a writable root disk image (never created or copied).
     pub root_disk: Option<PathBuf>,
@@ -588,12 +588,10 @@ mod tests {
         for err in [Error::ElfBadMagic, Error::ImageBadMagic, outside_ram] {
             assert_eq!(classify_vivid_error(err).0, error_codes::ELF_LOAD_FAILED);
         }
-        for err in [Error::InitrdTooLarge, Error::InitrdUnsupported] {
-            assert_eq!(
-                classify_vivid_error(err).0,
-                error_codes::RUNTIME_INIT_FAILED
-            );
-        }
+        assert_eq!(
+            classify_vivid_error(Error::InitrdTooLarge).0,
+            error_codes::RUNTIME_INIT_FAILED
+        );
         assert_eq!(
             classify_vivid_error(Error::CmdlineNotAscii).0,
             error_codes::ELF_LOAD_FAILED
