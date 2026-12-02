@@ -77,7 +77,9 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 1024 * 1024;
 const ROOT_DISK_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-disk-v1\0";
 const FS_UUID_DOMAIN: &[u8] = b"rvisor-vivid-fs-uuid-v1\0";
 const HASH_SEED_DOMAIN: &[u8] = b"rvisor-vivid-hash-seed-v1\0";
-const ROOT_LOWER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-lower-erofs-v2\0";
+const ROOT_LOWER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-lower-erofs-v3\0";
+/// What the guest's init mounts over. It creates nothing in the image, so a lower has them.
+const ROOT_LOWER_MOUNTPOINTS: [&[u8]; 4] = [b"dev", b"proc", b"run", b"sys"];
 const ROOT_UPPER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-upper-ext4-v1\0";
 
 /// What `mke2fs` reads instead of the host's `mke2fs.conf`. One inode ratio at every size, so
@@ -559,6 +561,9 @@ pub fn root_lower_key(image_id: &BlobId) -> Digest {
 /// One file serves every job of the image. It is uncompressed, with all metadata first and each
 /// regular file contiguous, and its length is a multiple of [`ROOT_LOWER_ALIGN`], so a guest can
 /// mount it from a block device or map it (DAX). Two builds under one key are the same bytes.
+/// The root has `dev`, `proc`, `run` and `sys`: those the image lacks are added as empty
+/// directories (`0755 root:root`), because the guest's init mounts over them and creates
+/// nothing in the image.
 /// The tree passes the path, name and device-number checks a root disk's does, and the limits
 /// of the EROFS layout; the inode-count and staged-byte budgets of [`build_root_disk`] do not
 /// apply.
@@ -569,7 +574,8 @@ pub fn build_root_lower<S: BlobStore + ?Sized>(
 ) -> Result<RootLowerStats, ImageError> {
     let reader = ImageReader::load(store, image_id)?;
     let image = reader.index();
-    let tree = MergedTree::build(image, &[])?;
+    let mut tree = MergedTree::build(image, &[])?;
+    tree.add_missing_root_dirs(&ROOT_LOWER_MOUNTPOINTS);
     let summary = tree.summarize_and_validate(image)?;
     let lower_key = root_lower_key(image_id);
 
@@ -927,6 +933,29 @@ impl MergedTree {
         }
 
         Ok(())
+    }
+
+    /// Add each of `names` the root lacks as an empty directory (`0755 root:root`). A name the
+    /// image has is left as it is, whatever it is.
+    fn add_missing_root_dirs(&mut self, names: &[&[u8]]) {
+        for &name in names {
+            if matches!(&self.nodes[0].payload, NodePayload::Directory(root) if root.contains_key(name))
+            {
+                continue;
+            }
+            let new_dir = self.nodes.len();
+            self.nodes.push(DiskNode {
+                kind: InodeKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                payload: NodePayload::Directory(BTreeMap::new()),
+                xattrs: Vec::new(),
+            });
+            self.insert_dirent(0, name.to_vec(), new_dir);
+        }
     }
 
     fn insert_dirent(&mut self, dir_idx: usize, name: Vec<u8>, child_idx: usize) {
