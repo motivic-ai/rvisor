@@ -32,8 +32,9 @@ use rvisor_protocol::{
     WorkerMessage,
 };
 use rvisor_rpc::edge::{
-    EdgeServiceClient, JobTier as RpcTier, PreemptionOutcome as RpcPreemption, RestoreMode,
-    RestoreSandboxRequest, SnapshotMode as RpcSnapshotMode, SnapshotSandboxRequest,
+    EdgeServiceClient, GetSandboxRequest, JobTier as RpcTier, ListSandboxesRequest,
+    PreemptionOutcome as RpcPreemption, RestoreMode, RestoreSandboxRequest, SandboxState,
+    SnapshotMode as RpcSnapshotMode, SnapshotSandboxRequest,
 };
 use rvisor_rpc::{CallOptions, ClientConn, ClientConnectConfig, StatusCode};
 
@@ -696,6 +697,113 @@ fn rvrp_snapshot_resume_and_clone() {
         )
         .unwrap_err();
     assert_eq!(missing.code, StatusCode::NotFound);
+}
+
+/// Issue #2021: a paused job is `Stopped` over RVRP, with its stop snapshot, on get and on list
+/// and to a client that never held it; a terminal exit stays `Exited`.
+#[test]
+fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
+    let stack = Stack::start();
+    let paused = stack.create_running(r#"{"request_id":"00000000000000000000000000000021"}"#);
+    let exited = stack.create_running(r#"{"request_id":"00000000000000000000000000000022"}"#);
+    let connect = || {
+        EdgeServiceClient::new(
+            ClientConn::connect(
+                stack.api.rpc_addr().unwrap(),
+                ClientConnectConfig::default(),
+            )
+            .expect("connect RVRP"),
+        )
+    };
+    let opts = CallOptions::default().with_deadline(Duration::from_secs(5));
+    let pauser = connect();
+    let snap = pauser
+        .snapshot_sandbox(
+            &SnapshotSandboxRequest {
+                job_shard: paused.shard,
+                job_seq: paused.sequence,
+                mode: RpcSnapshotMode::Stop,
+            },
+            &opts,
+        )
+        .expect("stop snapshot");
+    assert_eq!(snap.manifest_digest, MANIFEST);
+    stack
+        .log
+        .append_exit(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: exited,
+                reason: ExitReason::Exited,
+                worker_id: WORKER,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 7,
+                exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+        )
+        .unwrap();
+
+    let client = connect();
+    let both = |job: JobId| {
+        let got = client
+            .get_sandbox(
+                &GetSandboxRequest {
+                    job_shard: job.shard,
+                    job_seq: job.sequence,
+                },
+                &opts,
+            )
+            .expect("get");
+        let listed = client
+            .list_sandboxes(&ListSandboxesRequest { limit: 0 }, &opts)
+            .expect("list")
+            .sandboxes
+            .into_iter()
+            .find(|r| (r.job_shard, r.job_seq) == (job.shard, job.sequence))
+            .expect("listed");
+        assert_eq!(got, listed);
+        got
+    };
+
+    let rec = both(paused);
+    assert_eq!(
+        (rec.state, rec.last_snapshot),
+        (SandboxState::Stopped, MANIFEST)
+    );
+    let (_, http) = stack.get(&format!("/v1/sandboxes/{paused}"));
+    assert!(http.contains(r#""state":"stopped""#), "{http}");
+    assert!(http.contains(&manifest_hex()), "{http}");
+
+    let rec = both(exited);
+    assert_eq!(
+        (rec.state, rec.exit_code, rec.last_snapshot),
+        (SandboxState::Exited, 7, [0; 32])
+    );
+
+    client
+        .restore_sandbox(
+            &RestoreSandboxRequest {
+                request_id: [0xe4; 16],
+                manifest_digest: MANIFEST,
+                mode: RestoreMode::Resume,
+                job_shard: paused.shard,
+                job_seq: paused.sequence,
+                tier: RpcTier::OnDemand,
+                preemption: RpcPreemption::Move,
+                wait_ready: false,
+                cpu_millis: 0,
+                memory_mib: 0,
+                name: String::new(),
+            },
+            &opts,
+        )
+        .expect("resume");
+    let rec = both(paused);
+    assert_eq!((rec.state, rec.exit_count), (SandboxState::Pending, 0));
 }
 
 fn restore_body(mode: &str, manifest: &[u8; 32], request_id: u8, extra: &str) -> String {
