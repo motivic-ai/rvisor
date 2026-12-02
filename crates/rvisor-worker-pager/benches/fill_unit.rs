@@ -202,6 +202,9 @@ fn read(store: &PagerCacheBlobStore, blob: &Blob, offset: usize, len: usize) {
     );
 }
 
+/// One read: a blob, an offset in it and a length.
+type Touch<'a> = (&'a Blob, usize, usize);
+
 /// What one pass asked of the upstream and how long it took.
 #[derive(Clone, Copy, Default)]
 struct Pass {
@@ -216,7 +219,7 @@ struct Pass {
 }
 
 /// Runs `touches` in order, timing each.
-fn pass(store: &PagerCacheBlobStore, fx: &Fixture, touches: &[(&Blob, usize, usize)]) -> Pass {
+fn pass(store: &PagerCacheBlobStore, fx: &Fixture, touches: &[Touch<'_>]) -> Pass {
     fx.upstream.take();
     let mut each = Vec::with_capacity(touches.len());
     let mut pages = BTreeSet::new();
@@ -328,12 +331,12 @@ fn run_unit(unit: usize, repeats: usize, dir: &Path) {
 
     for (upstream, delayed) in [("instant", false), ("delayed", true)] {
         let fx = fixture(delayed);
-        let dense: Vec<(&Blob, usize, usize)> = fx
+        let dense: Vec<Touch<'_>> = fx
             .full
             .iter()
             .flat_map(|b| (0..DEFAULT_BLOB_CAP / MIB).map(move |i| (b, i * MIB, MIB)))
             .collect();
-        let sparse: Vec<(&Blob, usize, usize)> = scattered
+        let sparse: Vec<Touch<'_>> = scattered
             .iter()
             .map(|page| {
                 let at = page * PAGE;
@@ -341,20 +344,19 @@ fn run_unit(unit: usize, repeats: usize, dir: &Path) {
             })
             .collect();
         // The last page of one blob and the first of the next: adjacent extents, two blobs.
-        let seams: Vec<(&Blob, usize, usize)> = fx
+        let seams: Vec<Touch<'_>> = fx
             .full
             .windows(2)
             .flat_map(|w| [(&w[0], DEFAULT_BLOB_CAP - PAGE, PAGE), (&w[1], 0, PAGE)])
             .collect();
-        let short: Vec<(&Blob, usize, usize)> =
-            fx.short.iter().map(|b| (b, 0, SHORT_LEN)).collect();
+        let short: Vec<Touch<'_>> = fx.short.iter().map(|b| (b, 0, SHORT_LEN)).collect();
         // A read inside a packed blob at an offset that is no unit's start, then its short end.
         let tail = [
             (&fx.tail, 3 * MIB + 7 * PAGE, 3 * PAGE),
             (&fx.tail, TAIL_LEN - 2 * PAGE, 2 * PAGE),
         ];
 
-        let rows: [(&str, &[(&Blob, usize, usize)]); 5] = [
+        let rows: [(&str, &[Touch<'_>]); 5] = [
             ("dense_48mib", &dense),
             ("scattered_256_pages", &sparse),
             ("seams_between_blobs", &seams),
