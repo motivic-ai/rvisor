@@ -117,6 +117,27 @@ impl GpuHardwareSpec {
     /// Build a hardware spec from an active [`NvidiaProxy`]'s assigned GPUs.
     pub fn from_assigned(gpus: &[AssignedGpu]) -> Result<Self, SnapshotError> {
         let first = gpus.first().ok_or(SnapshotError::NoAssignedGpus)?;
+        for (idx, gpu) in gpus.iter().enumerate() {
+            if gpu.pci_vendor_id == 0 || gpu.pci_device_id == 0 {
+                return Err(SnapshotError::HardwareMismatch {
+                    reason: format!(
+                        "GPU {idx} PCI ID {:04x}:{:04x} is unknown (0); cannot snapshot without a known PCI ID",
+                        gpu.pci_vendor_id, gpu.pci_device_id
+                    ),
+                });
+            }
+            if (gpu.pci_vendor_id, gpu.pci_device_id) != (first.pci_vendor_id, first.pci_device_id)
+                || gpu.driver_version != first.driver_version
+                || gpu.mig_slice.as_ref().map(|m| &m.slice_profile)
+                    != first.mig_slice.as_ref().map(|m| &m.slice_profile)
+            {
+                return Err(SnapshotError::HardwareMismatch {
+                    reason: format!(
+                        "GPU {idx} differs from GPU 0 in PCI ID, driver version or slice profile; cannot snapshot a mixed set"
+                    ),
+                });
+            }
+        }
         Ok(Self {
             model_name: first.model_name.clone(),
             pci_vendor_id: first.pci_vendor_id,
@@ -160,9 +181,25 @@ impl DeviceRemapping {
                 ),
             });
         }
+        if source.pci_vendor_id == 0 || source.pci_device_id == 0 {
+            return Err(SnapshotError::HardwareMismatch {
+                reason: format!(
+                    "snapshot PCI ID {:04x}:{:04x} is unknown (0)",
+                    source.pci_vendor_id, source.pci_device_id
+                ),
+            });
+        }
 
         let mut uuid_map = BTreeMap::new();
         for (idx, (&old_uuid, target)) in source.gpu_uuids.iter().zip(target_gpus).enumerate() {
+            if target.pci_vendor_id == 0 || target.pci_device_id == 0 {
+                return Err(SnapshotError::HardwareMismatch {
+                    reason: format!(
+                        "GPU {idx} target PCI ID {:04x}:{:04x} is unknown (0)",
+                        target.pci_vendor_id, target.pci_device_id
+                    ),
+                });
+            }
             if target.pci_vendor_id != source.pci_vendor_id
                 || target.pci_device_id != source.pci_device_id
             {

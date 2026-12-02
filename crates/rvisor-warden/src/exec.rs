@@ -61,34 +61,6 @@ impl GuestExecutor {
         }
     }
 
-    pub(crate) fn check_executable(&self, program: &str) -> Result<(), Errno> {
-        let active = match self.teardown.try_read() {
-            Ok(active) => active,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(Errno::EBUSY),
-        };
-        if !*active {
-            return Err(Errno::ESRCH);
-        }
-        let k = self.kernel.upgrade().ok_or(Errno::ESRCH)?;
-        let thread = self.domain.register();
-        let vfs = k.vfs().ok_or(Errno::ENOSYS)?;
-        let tasks = k.tasks();
-        let init = tasks.init_thread_group();
-        let init_task = tasks
-            .thread_group_meta(&thread, init)
-            .ok_or(Errno::ESRCH)?
-            .leader;
-        let handles = tasks.task_handles(&thread, init_task).ok_or(Errno::ESRCH)?;
-        let path = self
-            .env
-            .get("PATH")
-            .map(String::as_str)
-            .unwrap_or(DEFAULT_PATH);
-        let mut argv = vec![program.as_bytes().to_vec()];
-        resolve(vfs, &thread, handles.fs_context, program, path, &mut argv).map(|_| ())
-    }
-
     pub(crate) fn exec(&self, req: WardenExec) -> WardenExecResult {
         match self.execute(req) {
             Ok(out) => out,

@@ -1066,171 +1066,177 @@ pub fn handover_live_sandbox_blue_with_gpu<B: BrokerTransport + 'static>(
     let mut data_snapshot_bytes_opt = encoded_data_snapshot;
     let mut outcome_slot: Option<BlueHandoverOutcome> = None;
 
-    let committed = snapshotter.snapshot_and_end(store, capture_options, &mut |committed| {
-        struct LiveBlueGpuCallbacks<'a, 'b, B: BrokerTransport + 'static> {
-            committed: &'a CommittedSnapshot,
-            build_id: u32,
-            min_compatible_build: u32,
-            schema_epoch: u32,
-            job_id: JobId,
-            placement_epoch: PlacementEpoch,
-            handover_id: u64,
-            broker_socket_path: &'a [u8],
-            quiesce_timeout: Duration,
-            table_images: Option<Vec<(TableImageDescriptor, OwnedFd)>>,
-            external_fds: Option<Vec<(ExternalFdDescriptor, OwnedFd)>>,
-            data_snapshot_bytes: Option<Vec<u8>>,
-            gpu_state: Option<&'b mut BlueGpuHandoverState<B>>,
-        }
+    let allow_gpu_dev_fds = gpu_state.is_some();
+    let committed = snapshotter.snapshot_and_end_allowing_gpu_fds(
+        store,
+        capture_options,
+        allow_gpu_dev_fds,
+        &mut |committed| {
+            struct LiveBlueGpuCallbacks<'a, 'b, B: BrokerTransport + 'static> {
+                committed: &'a CommittedSnapshot,
+                build_id: u32,
+                min_compatible_build: u32,
+                schema_epoch: u32,
+                job_id: JobId,
+                placement_epoch: PlacementEpoch,
+                handover_id: u64,
+                broker_socket_path: &'a [u8],
+                quiesce_timeout: Duration,
+                table_images: Option<Vec<(TableImageDescriptor, OwnedFd)>>,
+                external_fds: Option<Vec<(ExternalFdDescriptor, OwnedFd)>>,
+                data_snapshot_bytes: Option<Vec<u8>>,
+                gpu_state: Option<&'b mut BlueGpuHandoverState<B>>,
+            }
 
-        impl<B: BrokerTransport + 'static> BlueHandoverCallbacks<OwnedFd>
-            for LiveBlueGpuCallbacks<'_, '_, B>
-        {
-            fn prepare(&mut self) -> Result<(HandoverEnvelope, Vec<OwnedFd>), HandoverError> {
-                let mut fds: Vec<OwnedFd> = Vec::new();
+            impl<B: BrokerTransport + 'static> BlueHandoverCallbacks<OwnedFd>
+                for LiveBlueGpuCallbacks<'_, '_, B>
+            {
+                fn prepare(&mut self) -> Result<(HandoverEnvelope, Vec<OwnedFd>), HandoverError> {
+                    let mut fds: Vec<OwnedFd> = Vec::new();
 
-                // 1. Pack the encoded SnapshotManifest into a zero-copy anonymous payload FD.
-                let manifest_bytes = self
-                    .committed
-                    .manifest
-                    .encode()
-                    .map_err(HandoverError::from)?;
-                let manifest_fd = create_payload_fd(&manifest_bytes)?;
-                let manifest_fd_idx = u32::try_from(fds.len()).map_err(|_| {
-                    HandoverError::Protocol("handover FD count overflows u32".into())
-                })?;
-                fds.push(manifest_fd);
-
-                let mut extents = vec![ExtentPayloadDescriptor {
-                    object_id: 0,
-                    label: "snapshot_manifest".into(),
-                    byte_len: manifest_bytes.len() as u64,
-                    fd_index: manifest_fd_idx,
-                    sha256: None,
-                }];
-
-                // 1b. Optionally attach an encoded DataSessionSnapshot payload FD.
-                if let Some(data_bytes) = self.data_snapshot_bytes.take() {
-                    let data_fd = create_payload_fd(&data_bytes)?;
-                    let data_fd_idx = u32::try_from(fds.len()).map_err(|_| {
+                    // 1. Pack the encoded SnapshotManifest into a zero-copy anonymous payload FD.
+                    let manifest_bytes = self
+                        .committed
+                        .manifest
+                        .encode()
+                        .map_err(HandoverError::from)?;
+                    let manifest_fd = create_payload_fd(&manifest_bytes)?;
+                    let manifest_fd_idx = u32::try_from(fds.len()).map_err(|_| {
                         HandoverError::Protocol("handover FD count overflows u32".into())
                     })?;
-                    fds.push(data_fd);
-                    extents.push(ExtentPayloadDescriptor {
+                    fds.push(manifest_fd);
+
+                    let mut extents = vec![ExtentPayloadDescriptor {
                         object_id: 0,
-                        label: DATA_SESSION_SNAPSHOT_EXTENT_LABEL.into(),
-                        byte_len: data_bytes.len() as u64,
-                        fd_index: data_fd_idx,
+                        label: "snapshot_manifest".into(),
+                        byte_len: manifest_bytes.len() as u64,
+                        fd_index: manifest_fd_idx,
                         sha256: None,
-                    });
-                }
+                    }];
 
-                // 2. Attach any table image FDs.
-                let mut tables = Vec::new();
-                if let Some(items) = self.table_images.take() {
-                    for (mut desc, fd) in items {
-                        desc.fd_index = u32::try_from(fds.len()).map_err(|_| {
+                    // 1b. Optionally attach an encoded DataSessionSnapshot payload FD.
+                    if let Some(data_bytes) = self.data_snapshot_bytes.take() {
+                        let data_fd = create_payload_fd(&data_bytes)?;
+                        let data_fd_idx = u32::try_from(fds.len()).map_err(|_| {
                             HandoverError::Protocol("handover FD count overflows u32".into())
                         })?;
-                        fds.push(fd);
-                        tables.push(desc);
+                        fds.push(data_fd);
+                        extents.push(ExtentPayloadDescriptor {
+                            object_id: 0,
+                            label: DATA_SESSION_SNAPSHOT_EXTENT_LABEL.into(),
+                            byte_len: data_bytes.len() as u64,
+                            fd_index: data_fd_idx,
+                            sha256: None,
+                        });
+                    }
+
+                    // 2. Attach any table image FDs.
+                    let mut tables = Vec::new();
+                    if let Some(items) = self.table_images.take() {
+                        for (mut desc, fd) in items {
+                            desc.fd_index = u32::try_from(fds.len()).map_err(|_| {
+                                HandoverError::Protocol("handover FD count overflows u32".into())
+                            })?;
+                            fds.push(fd);
+                            tables.push(desc);
+                        }
+                    }
+
+                    // 3. Attach any caller-supplied external host FDs (console, pipes, NIC, pager).
+                    let mut ext_descs = Vec::new();
+                    if let Some(items) = self.external_fds.take() {
+                        for (mut desc, fd) in items {
+                            desc.fd_index = u32::try_from(fds.len()).map_err(|_| {
+                                HandoverError::Protocol("handover FD count overflows u32".into())
+                            })?;
+                            fds.push(fd);
+                            ext_descs.push(desc);
+                        }
+                    }
+
+                    // 4. Attach optional GPU chardev handover state ("RVGH") + GPU backing device FDs
+                    //    + "RVGW" inline metadata.
+                    let inline_payload = if let Some(ref mut state) = self.gpu_state {
+                        let (payload, _exported) = prepare_blue_gpu_payload(
+                            state,
+                            self.broker_socket_path,
+                            self.quiesce_timeout,
+                            &mut fds,
+                            &mut extents,
+                            &mut ext_descs,
+                        )?;
+                        payload
+                    } else {
+                        GpuHandoverInlineMeta::no_gpu().encode()?
+                    };
+
+                    let expected_fd_count = u32::try_from(fds.len()).map_err(|_| {
+                        HandoverError::Protocol("handover expected FD count overflows u32".into())
+                    })?;
+
+                    let envelope = HandoverEnvelope {
+                        metadata: HandoverMetadata {
+                            build_id: self.build_id,
+                            min_compatible_build: self.min_compatible_build,
+                            schema_epoch: self.schema_epoch,
+                            job_id: self.job_id,
+                            placement_epoch: self.placement_epoch,
+                            handover_id: self.handover_id,
+                        },
+                        tables,
+                        extents,
+                        external_fds: ext_descs,
+                        manifest_id: Some(self.committed.manifest_id),
+                        inline_payload,
+                        expected_fd_count,
+                    };
+                    Ok((envelope, fds))
+                }
+
+                fn thaw_on_rollback(&mut self) {
+                    if let Some(ref mut state) = self.gpu_state {
+                        rollback_blue_gpu(state);
+                    }
+                    // `snapshot_and_end` thaws automatically when we return `false`.
+                }
+
+                fn exit_after_commit(&mut self) {
+                    if let Some(ref mut state) = self.gpu_state {
+                        retire_blue_gpu_after_commit(state);
+                    }
+                    // `snapshot_and_end` queues SIGKILL before unfreezing when we return `true`.
+                }
+            }
+
+            impl<B: BrokerTransport + 'static> Drop for LiveBlueGpuCallbacks<'_, '_, B> {
+                fn drop(&mut self) {
+                    if let Some(ref mut state) = self.gpu_state {
+                        rollback_blue_gpu(state);
                     }
                 }
-
-                // 3. Attach any caller-supplied external host FDs (console, pipes, NIC, pager).
-                let mut ext_descs = Vec::new();
-                if let Some(items) = self.external_fds.take() {
-                    for (mut desc, fd) in items {
-                        desc.fd_index = u32::try_from(fds.len()).map_err(|_| {
-                            HandoverError::Protocol("handover FD count overflows u32".into())
-                        })?;
-                        fds.push(fd);
-                        ext_descs.push(desc);
-                    }
-                }
-
-                // 4. Attach optional GPU chardev handover state ("RVGH") + GPU backing device FDs
-                //    + "RVGW" inline metadata.
-                let inline_payload = if let Some(ref mut state) = self.gpu_state {
-                    let (payload, _exported) = prepare_blue_gpu_payload(
-                        state,
-                        self.broker_socket_path,
-                        self.quiesce_timeout,
-                        &mut fds,
-                        &mut extents,
-                        &mut ext_descs,
-                    )?;
-                    payload
-                } else {
-                    GpuHandoverInlineMeta::no_gpu().encode()?
-                };
-
-                let expected_fd_count = u32::try_from(fds.len()).map_err(|_| {
-                    HandoverError::Protocol("handover expected FD count overflows u32".into())
-                })?;
-
-                let envelope = HandoverEnvelope {
-                    metadata: HandoverMetadata {
-                        build_id: self.build_id,
-                        min_compatible_build: self.min_compatible_build,
-                        schema_epoch: self.schema_epoch,
-                        job_id: self.job_id,
-                        placement_epoch: self.placement_epoch,
-                        handover_id: self.handover_id,
-                    },
-                    tables,
-                    extents,
-                    external_fds: ext_descs,
-                    manifest_id: Some(self.committed.manifest_id),
-                    inline_payload,
-                    expected_fd_count,
-                };
-                Ok((envelope, fds))
             }
 
-            fn thaw_on_rollback(&mut self) {
-                if let Some(ref mut state) = self.gpu_state {
-                    rollback_blue_gpu(state);
-                }
-                // `snapshot_and_end` thaws automatically when we return `false`.
-            }
-
-            fn exit_after_commit(&mut self) {
-                if let Some(ref mut state) = self.gpu_state {
-                    retire_blue_gpu_after_commit(state);
-                }
-                // `snapshot_and_end` queues SIGKILL before unfreezing when we return `true`.
-            }
-        }
-
-        impl<B: BrokerTransport + 'static> Drop for LiveBlueGpuCallbacks<'_, '_, B> {
-            fn drop(&mut self) {
-                if let Some(ref mut state) = self.gpu_state {
-                    rollback_blue_gpu(state);
-                }
-            }
-        }
-
-        let mut cb = LiveBlueGpuCallbacks {
-            committed,
-            build_id,
-            min_compatible_build,
-            schema_epoch,
-            job_id,
-            placement_epoch,
-            handover_id,
-            broker_socket_path: &broker_socket_path,
-            quiesce_timeout,
-            table_images: table_images_opt.take(),
-            external_fds: external_fds_opt.take(),
-            data_snapshot_bytes: data_snapshot_bytes_opt.take(),
-            gpu_state: gpu_state.as_deref_mut(),
-        };
-        let out = run_blue_handover(transport, lease_fence, injector, &mut cb);
-        let should_kill_blue = out.commit_sent;
-        outcome_slot = Some(out);
-        should_kill_blue
-    })?;
+            let mut cb = LiveBlueGpuCallbacks {
+                committed,
+                build_id,
+                min_compatible_build,
+                schema_epoch,
+                job_id,
+                placement_epoch,
+                handover_id,
+                broker_socket_path: &broker_socket_path,
+                quiesce_timeout,
+                table_images: table_images_opt.take(),
+                external_fds: external_fds_opt.take(),
+                data_snapshot_bytes: data_snapshot_bytes_opt.take(),
+                gpu_state: gpu_state.as_deref_mut(),
+            };
+            let out = run_blue_handover(transport, lease_fence, injector, &mut cb);
+            let should_kill_blue = out.commit_sent;
+            outcome_slot = Some(out);
+            should_kill_blue
+        },
+    )?;
 
     let stw_pause = stw_start.elapsed();
     let outcome = outcome_slot.ok_or_else(|| {

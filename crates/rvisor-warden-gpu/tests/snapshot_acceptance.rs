@@ -29,10 +29,11 @@ use rvisor_warden_gpu::scrub::{
     MockGpuHealthChecker, MockGpuScrubber, ScrubError, ScrubManagerError,
 };
 use rvisor_warden_gpu::snapshot::{
-    CheckpointStorageMode, CudaDriverError, DeviceMappingFault, GPU_SNAPSHOT_MAGIC,
-    GPU_SNAPSHOT_VERSION, GpuSnapshotImage, GpuSnapshotOrchestrator, InMemoryCustomStorageSink,
-    MockCudaCheckpointDriver, MockCudaProcessState, MockSandboxProcessControl,
-    SandboxProcessControl, SnapshotConfig, SnapshotError, TaskInfo,
+    CheckpointStorageMode, CudaDriverError, DeviceMappingFault, DeviceRemapping,
+    GPU_SNAPSHOT_MAGIC, GPU_SNAPSHOT_VERSION, GpuHardwareSpec, GpuSnapshotImage,
+    GpuSnapshotOrchestrator, InMemoryCustomStorageSink, MockCudaCheckpointDriver,
+    MockCudaProcessState, MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig,
+    SnapshotError, TaskInfo,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -277,7 +278,7 @@ fn live_snapshot_resume_and_clone_with_uuid_remap_and_inherited_headroom() {
 }
 
 #[test]
-fn restore_enforces_exact_card_model_pci_id_and_driver_version_match() {
+fn restore_enforces_pci_id_and_driver_version_match() {
     let src_gpu = h100_gpu(0, 0x100, 0x11);
     let src_proxy = NvidiaProxy::new(
         MockNvidiaBroker::new(vec![src_gpu.clone()]),
@@ -365,6 +366,93 @@ fn restore_enforces_exact_card_model_pci_id_and_driver_version_match() {
         ),
         Err(SnapshotError::HardwareMismatch { .. })
     ));
+}
+
+#[test]
+fn pci_id_zero_is_rejected_for_snapshot_and_remapping() {
+    let to_assigned = |gpu: HostGpuConfig| {
+        NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        )
+        .assigned_gpus()
+        .to_vec()
+    };
+
+    let mut unknown_dev = h100_gpu(0, 0x100, 0x11);
+    unknown_dev.pci_device_id = 0;
+    let unknown_dev_assigned = to_assigned(unknown_dev);
+    let err = GpuHardwareSpec::from_assigned(&unknown_dev_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown PCI ID refusal from from_assigned, got {err:?}"
+    );
+
+    let mut unknown_vendor = h100_gpu(0, 0x100, 0x12);
+    unknown_vendor.pci_vendor_id = 0;
+    let unknown_vendor_assigned = to_assigned(unknown_vendor);
+    let err = GpuHardwareSpec::from_assigned(&unknown_vendor_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown PCI vendor refusal from from_assigned, got {err:?}"
+    );
+
+    let valid_assigned = to_assigned(h100_gpu(0, 0x100, 0x21));
+    let valid_spec = GpuHardwareSpec::from_assigned(&valid_assigned).unwrap();
+
+    // Target with pci_device_id == 0 is rejected.
+    let err = DeviceRemapping::compute(&valid_spec, &unknown_dev_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown target PCI ID refusal, got {err:?}"
+    );
+
+    // Source with pci_device_id == 0 is rejected even if target is also 0.
+    let mut unknown_spec = valid_spec.clone();
+    unknown_spec.pci_device_id = 0;
+    let err = DeviceRemapping::compute(&unknown_spec, &unknown_dev_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown source PCI ID refusal when both are 0, got {err:?}"
+    );
+
+    // Source with pci_vendor_id == 0 is rejected.
+    let mut unknown_vendor_spec = valid_spec;
+    unknown_vendor_spec.pci_vendor_id = 0;
+    let err = DeviceRemapping::compute(&unknown_vendor_spec, &valid_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown source PCI vendor refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn a_mixed_set_of_gpus_is_refused_when_the_snapshot_is_taken() {
+    let assigned = |gpus: Vec<HostGpuConfig>| {
+        NvidiaProxy::new(
+            MockNvidiaBroker::new(gpus.clone()),
+            gpus,
+            CapabilityMask::DEFAULT_COMPUTE,
+        )
+        .assigned_gpus()
+        .to_vec()
+    };
+    let same = assigned(vec![h100_gpu(0, 0x100, 0x11), h100_gpu(1, 0x200, 0x12)]);
+    GpuHardwareSpec::from_assigned(&same).unwrap();
+
+    let mut other_card = h100_gpu(1, 0x200, 0x12);
+    other_card.pci_device_id = 0x2900;
+    let mut other_driver = h100_gpu(1, 0x200, 0x12);
+    other_driver.driver_version = "615.71.09".into();
+    for second in [other_card, other_driver] {
+        let mixed = assigned(vec![h100_gpu(0, 0x100, 0x11), second]);
+        let err = GpuHardwareSpec::from_assigned(&mixed).unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("mixed set")),
+            "{err:?}"
+        );
+    }
 }
 
 #[test]

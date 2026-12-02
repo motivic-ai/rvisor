@@ -442,7 +442,7 @@ mod install {
     enum InstalledKind {
         Nvidia {
             proxy: Arc<NvidiaProxy<GpuioBrokerTransport>>,
-            _device_file: Arc<NvidiaDeviceFile<GpuioBrokerTransport>>,
+            device_file: Arc<NvidiaDeviceFile<GpuioBrokerTransport>>,
         },
         Dxg {
             proxy: Arc<DxgProxy<GpuioBrokerTransport>>,
@@ -455,6 +455,15 @@ mod install {
         pub fn nvidia_proxy(&self) -> Option<&Arc<NvidiaProxy<GpuioBrokerTransport>>> {
             match &self.kind {
                 InstalledKind::Nvidia { proxy, .. } => Some(proxy),
+                InstalledKind::Dxg { .. } => None,
+            }
+        }
+
+        /// Returns the installed NVIDIA chardev file if this sandbox uses NVIDIA GPUs.
+        #[must_use]
+        pub fn nvidia_device_file(&self) -> Option<&Arc<NvidiaDeviceFile<GpuioBrokerTransport>>> {
+            match &self.kind {
+                InstalledKind::Nvidia { device_file, .. } => Some(device_file),
                 InstalledKind::Dxg { .. } => None,
             }
         }
@@ -639,10 +648,7 @@ mod install {
                     }
                     .map_err(|e| format!("cannot create NVIDIA device files: {e:?}"))?;
                     Ok(InstalledSandboxGpus {
-                        kind: InstalledKind::Nvidia {
-                            proxy,
-                            _device_file: device_file,
-                        },
+                        kind: InstalledKind::Nvidia { proxy, device_file },
                     })
                 }
                 SandboxDevices::Dxg { adapters } => {

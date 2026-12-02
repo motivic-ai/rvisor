@@ -589,12 +589,22 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         "wire protocol must reject SnapshotParts::GPU without SnapshotParts::MEMORY"
     );
 
+    let snapshot_gpu_no_fs = WardenControlMessage::Snapshot(WardenSnapshot {
+        epoch: PlacementEpoch(1),
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts(SnapshotParts::MEMORY.0 | SnapshotParts::GPU.0),
+    });
+    assert!(
+        snapshot_gpu_no_fs.encode_frame(3).is_err(),
+        "wire protocol must reject SnapshotParts::GPU without SnapshotParts::FILESYSTEM"
+    );
+
     let snapshot_all = WardenControlMessage::Snapshot(WardenSnapshot {
         epoch: PlacementEpoch(1),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
     });
-    conn.write_all(&snapshot_all.encode_frame(3).unwrap())
+    conn.write_all(&snapshot_all.encode_frame(4).unwrap())
         .unwrap();
     match read_frame(&mut conn) {
         WardenControlMessage::Error { message, .. } => assert!(
@@ -605,7 +615,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     }
 
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-    conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
+    conn.write_all(&kill.encode_frame(5).unwrap()).unwrap();
     let exit = loop {
         if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
             break rec.reason;

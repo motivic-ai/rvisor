@@ -2399,16 +2399,23 @@ impl FsSnapshotGuard {
     ///   supported open FDs are captured into `RVFS0001` (`VfsSnapshot`), so only
     ///   genuinely uncaptured state (an image root without a durable source,
     ///   `mmap`-promoted `TmpFs`, held advisory file locks) is rejected here and
-    ///   unsupported FDs fail closed during `VfsSnapshot::capture_filtered`.
+    ///   unsupported FDs (including open GPU device nodes) fail closed during
+    ///   `VfsSnapshot::capture_filtered`.
     /// - When `parts` does not include [`SnapshotParts::FILESYSTEM`], `--tty`, open FDs,
     ///   `FsContext`, and `TmpFs` remain strictly checked against the boot baseline,
-    ///   exempting `/run/rvisor` and (when `parts` includes [`SnapshotParts::GPU`])
-    ///   registered GPU device nodes installed in `/dev` for this sandbox.
+    ///   exempting only `/run/rvisor`. Open GPU device nodes are refused because a
+    ///   quiesced CUDA process holds none; zero-checkpoint handover uses
+    ///   [`Self::check_for_parts_with_gpu_fds`] to exempt them.
     pub fn check_for_parts(&self, parts: SnapshotParts) -> Result<(), SnapshotError> {
+        self.check_for_parts_with_gpu_fds(parts, false)
+    }
+
+    pub(crate) fn check_for_parts_with_gpu_fds(
+        &self,
+        parts: SnapshotParts,
+        allow_gpu_dev_fds: bool,
+    ) -> Result<(), SnapshotError> {
         let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
-        // After `rvisor-gpu-checkpoint quiesce`, a checkpointed CUDA process holds no
-        // `/dev/nvidia*` FDs; any that remain must refuse the snapshot.
-        let allow_gpu_dev_fds = false;
         match self.uncaptured_state(allow_fs_capture, allow_gpu_dev_fds) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(

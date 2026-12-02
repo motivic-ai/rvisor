@@ -428,21 +428,6 @@ fn maps_mentions_cuda_lib(maps_text: &str) -> bool {
     })
 }
 
-fn maps_has_no_pathnames(maps_text: &str) -> bool {
-    let mut saw_entry = false;
-    for line in maps_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        saw_entry = true;
-        if maps_pathname(trimmed).is_some_and(|(_, path)| !path.is_empty()) {
-            return false;
-        }
-    }
-    saw_entry
-}
-
 pub fn discover_nvidia_pids(
     proc_root: &Path,
     self_pid: i32,
@@ -475,7 +460,7 @@ pub fn discover_nvidia_pids(
         let matched = has_fd
             || (include_libcuda_maps
                 && fs::read_to_string(pid_dir.join("maps"))
-                    .is_ok_and(|m| maps_mentions_cuda_lib(&m) || maps_has_no_pathnames(&m)));
+                    .is_ok_and(|m| maps_mentions_cuda_lib(&m)));
         if matched {
             pids.push(pid);
         }
@@ -2977,17 +2962,9 @@ mod tests {
         )
         .unwrap();
 
-        fs::create_dir_all(proc.join("50/fd")).unwrap();
-        symlink("/dev/null", proc.join("50/fd/0")).unwrap();
-        fs::write(
-            proc.join("50/maps"),
-            "00400000-00401000 r--p 00000000 00:00 0\n",
-        )
-        .unwrap();
-
         assert_eq!(discover_nvidia_pids(proc, 30, false), vec![10]);
         assert_eq!(discover_nvidia_pids(proc, 999, false), vec![10, 30]);
-        assert_eq!(discover_nvidia_pids(proc, 999, true), vec![10, 20, 30, 50]);
+        assert_eq!(discover_nvidia_pids(proc, 999, true), vec![10, 20, 30]);
 
         run_serve_self_test().unwrap();
     }
