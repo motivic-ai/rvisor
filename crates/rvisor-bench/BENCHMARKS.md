@@ -8034,7 +8034,7 @@ snapshot, and with the source still launching, a second warden starts from that 
 `SpawnMode::Clone` under another job id, on the same card. `--clone` exists only in the Warden column and cannot be
 combined with `--restore-fault`.
 
-- **Commands (sixteen invocations in three chains, in this order),** with `--columns warden --runs 1 --clone` and
+- **Commands (eighteen invocations in four chains, in this order),** with `--columns warden --runs 1 --clone` and
   `--json <file>` on each:
   1. `cargo xtask bench gpu-parity --vram-sizes 64MiB`
   2. `--vram-sizes 4GiB`
@@ -8052,6 +8052,8 @@ combined with `--restore-fault`.
   14. `--vram-sizes 16GiB --keep-cache`
   15. `--vram-sizes 16GiB`
   16. `--vram-sizes 24GiB --keep-cache`
+  17. `--vram-sizes 64MiB`
+  18. `--vram-sizes 24GiB --keep-cache`
 
   One invocation per column of each table, one after another, on a shared virtual machine: no spread is reported
   and nothing is decided from a difference between two cells.
@@ -8060,17 +8062,25 @@ combined with `--restore-fault`.
   checks, later the same day on the same machine and card. Commands 11 to 16 ran `57b02f70`, later again the same
   day on the same machine and card: it answers a review of `757ccee0`'s code (the host's clock is checked over the
   whole row, a start of the watch after the source fails the row, and the checks after the clone's `Ready` are one
-  function that the crate's tests drive without a card). The head differs from `57b02f70` in this file only.
+  function that the crate's tests drive without a card). Commands 17 and 18 ran `9a10e54d`, later again the same
+  day on the same machine and card: it answers a review of `57b02f70`'s code (every check of the watch compares
+  the watch's first sample with the start of the source, on the path that skips the clone as well; an
+  acknowledgment read before its request, or a launch sequence that cannot be followed, fails the row). The head
+  differs from `9a10e54d` in this file only.
 - **Toolchain, profile and machine:** those of the record above (`cargo xtask bench`, `--release`; a shared x86-64
   cloud virtual machine with one NVIDIA L40S, 46,068 MiB, driver 615.71.09). By the author's account nothing else
-  of the author's used the card or built on the machine during a measurement.
+  of the author's used the card or built on the machine during a measurement. Commands 17 and 18 had first been
+  run at the same commit while the author's builds of two other branches ran on the machine; both exited 0, and
+  that output is set aside and not in this file.
 - **Checks, same host:** at `434f9eb4` before command 1, `cargo fmt --all -- --check` exit 0,
   `cargo xtask test rvisor-bench gpu` exit 0 (64 + 7 + 8 passed) and `cargo xtask check` exit 0. At `757ccee0`
   before command 7, the same three exit 0 (66 + 7 + 8 passed). The author compared the tree on the host with its
   commit, blob by blob, after command 6 and before and after commands 7 to 10 (2,263 files each time, none
   different, none extra); the output of those comparisons is not in this file. At `57b02f70` before command 11,
   `cargo fmt --all -- --check` exit 0, `cargo xtask test rvisor-bench` exit 0 (175 passed) and `cargo xtask check`
-  exit 0, with the tree compared the same way before them (2,284 files, none different, none extra).
+  exit 0, with the tree compared the same way before them (2,284 files, none different, none extra). At
+  `9a10e54d` before the first run of commands 17 and 18, the same three exit 0 (176 passed), with the tree
+  compared the same way before them (2,284 files, none different, none extra).
 
 ### What a clone row does and checks
 
@@ -8096,12 +8106,20 @@ and sends `StartFromManifest` with `SpawnMode::Clone`. The row fails unless:
   monotonic clock, taken from before the source starts (the first is required, then one attempt after every 10 ms
   of sleep), allow a movement above 100 ms; when a probe's own two stamps do; or when the harness read a line
   more than 100 ms from the line's stamp;
-- from `57b02f70` (commands 11 to 16): the watch of the host's clock took its first sample before the source's
-  broker was spawned; each check of it takes a closing sample and fails without one; and it is checked not only at
+- from `57b02f70` (commands 11 to 16): a clone that fits fails when the watch of the host's clock took its first
+  sample after the instant read before the source's broker is spawned; each check of the watch takes a closing
+  sample and fails without one; and it is checked not only at
   the end of the clone phase but also when the clone does not fit, and at the end of the row after the last
   restore has been verified. In commands 7 to 10 it was checked at the end of the clone phase only, so the
   source's `Stop` and the two later restores of those rows, and with them `stop_to_durable_ms` and the later
-  `*_to_verified_ms`, are outside it, and a closing sample that could not be taken was not an error.
+  `*_to_verified_ms`, are outside it, and a closing sample that could not be taken was not an error;
+- from `9a10e54d` (commands 17 and 18): every check of the watch compares its first sample with the source's
+  start, so a row that skips the clone is covered as well (command 16 was not: its watch was started in the same
+  place, and nothing compared the two). The watch and the source are started by one function, the watch first; a
+  first sample read at the same instant as the source's start passes, the order of execution deciding.
+  `live_interruption_ms` fails when the acknowledgment of the snapshot was read before its request (before, such
+  a pair gave 0 ms when both selected the same launch) and when the launch numbers across the snapshot cannot be
+  followed.
 
 The row then continues as on `main`: the `Stop` snapshot of the source, the restore of it, and a `Resume` of the
 same live snapshot with the source gone.
@@ -8220,6 +8238,40 @@ and its clock watch was checked on that path and at the end of the row.
   22,686 ms). One invocation each on a shared machine, at three commits; no
   difference is read.
 
+### A clone that fits and one that does not, at `9a10e54d`
+
+Commands 17 and 18:
+
+| | 64 MiB, dropped | 24 GiB, kept |
+|---|---|---|
+| `clone_to_ready_ms` | 3,095 | unavailable |
+| `clone_to_verified_ms` | 3,252 | unavailable |
+| `clone_helper_resume_ms` | 3,008 | unavailable |
+| `clone_disk_read_bytes` | 79 MiB | unavailable |
+| `clone_source_longest_gap_ms` | 10.8 | unavailable |
+| `clone_device_used_bytes` | 994 MiB | unavailable |
+| `live_restore_to_ready_ms`: the same snapshot as a `Resume`, later in the row, the source gone | 2,787 | 37,900 |
+| `live_restore_to_verified_ms` | 2,938 | 68,765 |
+| `live_restore_disk_read_bytes` | 79 MiB | 0 MiB |
+| `live_interruption_ms` | 1,965 | 57,950 |
+| `stop_to_durable_ms` | 1,662 | 67,352 |
+| `restore_to_ready_ms` | 2,985 | 36,279 |
+| `restore_to_verified_ms` | 3,138 | 67,020 |
+| `clock_offset_max_ms` | 2.4 | 0.6 |
+| exit status of the command | 0 | 0 |
+
+The clone metrics of the 24 GiB column are unavailable with the reason `26225934336 bytes used + 25769803776 probe bytes + 512 MiB exceeds 48305799168 bytes total`; the rest of that row ran,
+and its clock watch, with the comparison against the source's start, was checked on that path and at the end of
+the row.
+
+- **Both rows pass,** the 64 MiB one with every check of the list above and the 24 GiB one without a clone.
+- **The numbers are of the size of commands 11 and 16.** At 64 MiB `clone_to_ready_ms` is
+  3,095 ms (command 11: 3,060 ms). At 24 GiB
+  `live_interruption_ms` is 57,950 ms and `stop_to_durable_ms`
+  67,352 ms (command 16: 57,869 ms
+  and 67,216 ms). One invocation each on a shared machine, at two commits;
+  no difference is read.
+
 ### Limits
 
 - **The order of events is read from wall-clock stamps.** A step of the host's wall clock during the clone could
@@ -8254,14 +8306,14 @@ and its clock watch was checked on that path and at the end of the row.
 
 ### Not Measured Here
 
-- 40 GiB at a commit that has the clock checks (the 24 GiB row of command 16 takes the same path); any repeat of
+- 40 GiB at a commit that has the clock checks (the 24 GiB rows of commands 16 and 18 take the same path); any repeat of
   a condition on one commit; `--runs` above 1; a row in which a clock check fires on a real step, or in which the
   watch started late or could not take its closing sample (the first of those two has a unit test, the second
   none).
 - The native and `runsc` columns: the clone mode has none.
 - A clone through a worker or the SDK; warden replacement; MIG; arm64; bare metal.
 
-21 whole-number values in this section come from a value that the scoreboard's text output prints as `.5`,
+25 whole-number values in this section come from a value that the scoreboard's text output prints as `.5`,
 so the rounding cannot be redone from the raw output below. Their values in the `--json` file of the command,
 by the author's account (the files are not in this record):
 
@@ -8288,6 +8340,10 @@ by the author's account (the files are not in this record):
 | 14 | `restore_to_verified_ms` | 43409.46176 | 43,409 |
 | 15 | `live_restore_to_verified_ms` | 148552.548352 | 148,553 |
 | 15 | `stop_to_durable_ms` | 46241.499648 | 46,241 |
+| 17 | `restore_to_verified_ms` | 3137.515776 | 3,138 |
+| 18 | `live_interruption_ms` | 57949.547723 | 57,950 |
+| 18 | `live_restore_to_ready_ms` | 37899.516589 | 37,900 |
+| 18 | `restore_to_ready_ms` | 36279.491742 | 36,279 |
 
 <details>
 <summary>Raw output of commands 1 to 6 in the order they ran, verbatim except that build-progress lines are left out and absolute paths are replaced by `<checkout>` and `<out>` (click to expand)</summary>
@@ -9233,6 +9289,145 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 xtask check exit=0
 ==> All checks passed.
 21:06:28Z
+```
+
+</details>
+
+<details>
+<summary>Raw output of commands 17 and 18 in the order they ran, with the same omissions and replacements; then the output of the checks at `9a10e54d` (click to expand)</summary>
+
+```text
+######## ak1-64m-clone
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --clone --vram-sizes 64MiB --json <out>/ak1-64m-clone.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --clone --vram-sizes 64MiB --json <out>/ak1-64m-clone.json`
+gpu-parity [warden 64MiB run=0]: live_interruption_ms=1965.2 stop_to_durable_ms=1662.4 restore_to_ready_ms=2984.6 restore_to_verified_ms=3137.5
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+clone: live snapshot on the source GPU
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 64 MiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 1965.2 [1965.2 .. 1965.2] (n=1) |
+| **score** stop_to_durable_ms | 1662.4 [1662.4 .. 1662.4] (n=1) |
+| **score** restore_to_ready_ms | 2984.6 [2984.6 .. 2984.6] (n=1) |
+| **score** restore_to_verified_ms | 3137.5 [3137.5 .. 3137.5] (n=1) |
+| live_request_to_ack_ms | 2007.6 [2007.6 .. 2007.6] (n=1) |
+| live_request_to_durable_ms | 3069.0 [3069.0 .. 3069.0] (n=1) |
+| live_ops_before_durable | 90 [90 .. 90] (n=1) |
+| stop_request_to_ack_ms | 1222.2 [1222.2 .. 1222.2] (n=1) |
+| restore_to_first_op_ms | 2991.7 [2991.7 .. 2991.7] (n=1) |
+| source_full_check_ms | 147.8 [147.8 .. 147.8] (n=1) |
+| restore_full_check_ms | 145.8 [145.8 .. 145.8] (n=1) |
+| live_restore_to_ready_ms | 2787.4 [2787.4 .. 2787.4] (n=1) |
+| live_restore_to_verified_ms | 2937.7 [2937.7 .. 2937.7] (n=1) |
+| clone_to_ready_ms | 3095.4 [3095.4 .. 3095.4] (n=1) |
+| clone_to_verified_ms | 3252.4 [3252.4 .. 3252.4] (n=1) |
+| clone_helper_resume_ms | 3008.0 [3008.0 .. 3008.0] (n=1) |
+| clone_disk_read_bytes | 79.2 MiB [79.2 MiB .. 79.2 MiB] (n=1) |
+| clone_source_longest_gap_ms | 10.8 [10.8 .. 10.8] (n=1) |
+| clone_device_used_bytes | 994.0 MiB [994.0 MiB .. 994.0 MiB] (n=1) |
+| restore_message_to_ready_ms | 2962.5 [2962.5 .. 2962.5] (n=1) |
+| helper_resume_ms | 2895.0 [2895.0 .. 2895.0] (n=1) |
+| device_bytes | 64.0 MiB [64.0 MiB .. 64.0 MiB] (n=1) |
+| live_snapshot_bytes | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_bytes | 91.6 MiB [91.6 MiB .. 91.6 MiB] (n=1) |
+| stop_snapshot_files | 291 [291 .. 291] (n=1) |
+| stop_durable_listing_ms | 7.1 [7.1 .. 7.1] (n=1) |
+| restore_disk_read_bytes | 79.3 MiB [79.3 MiB .. 79.3 MiB] (n=1) |
+| live_restore_disk_read_bytes | 79.2 MiB [79.2 MiB .. 79.2 MiB] (n=1) |
+| restore_read_calls | 806 [806 .. 806] (n=1) |
+| restore_read_call_bytes | 94.1 MiB [94.1 MiB .. 94.1 MiB] (n=1) |
+| backing_page_in_calls | 111411 [111411 .. 111411] (n=1) |
+| backing_pages_faulted | 18405 [18405 .. 18405] (n=1) |
+| backing_blob_reads | 372 [372 .. 372] (n=1) |
+| backing_read_bytes | 71.9 MiB [71.9 MiB .. 71.9 MiB] (n=1) |
+| cache_dropped_bytes | 165.1 MiB [165.1 MiB .. 165.1 MiB] (n=1) |
+| source_peak_rss_bytes | 1013.2 MiB [1013.2 MiB .. 1013.2 MiB] (n=1) |
+| restore_peak_rss_bytes | 782.9 MiB [782.9 MiB .. 782.9 MiB] (n=1) |
+| source_pss_bytes | 252.9 MiB [252.9 MiB .. 252.9 MiB] (n=1) |
+| restore_pss_bytes | 204.3 MiB [204.3 MiB .. 204.3 MiB] (n=1) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) |
+| clock_offset_max_ms | 2.4 [2.4 .. 2.4] (n=1) |
+exit=0
+
+######## ak2-24g-clone-nofit
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --clone --vram-sizes 24GiB --keep-cache --json <out>/ak2-24g-clone-nofit.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --clone --vram-sizes 24GiB --keep-cache --json <out>/ak2-24g-clone-nofit.json`
+gpu-parity [warden 24576MiB run=0]: live_interruption_ms=57949.5 stop_to_durable_ms=67351.6 restore_to_ready_ms=36279.5 restore_to_verified_ms=67020.0
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+clone: live snapshot on the source GPU
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 24 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 57949.5 [57949.5 .. 57949.5] (n=1) |
+| **score** stop_to_durable_ms | 67351.6 [67351.6 .. 67351.6] (n=1) |
+| **score** restore_to_ready_ms | 36279.5 [36279.5 .. 36279.5] (n=1) |
+| **score** restore_to_verified_ms | 67020.0 [67020.0 .. 67020.0] (n=1) |
+| live_request_to_ack_ms | 57950.7 [57950.7 .. 57950.7] (n=1) |
+| live_request_to_durable_ms | 72290.9 [72290.9 .. 72290.9] (n=1) |
+| live_ops_before_durable | 1 [1 .. 1] (n=1) |
+| stop_request_to_ack_ms | 48651.2 [48651.2 .. 48651.2] (n=1) |
+| restore_to_first_op_ms | 36277.2 [36277.2 .. 36277.2] (n=1) |
+| source_full_check_ms | 30736.0 [30736.0 .. 30736.0] (n=1) |
+| restore_full_check_ms | 30742.7 [30742.7 .. 30742.7] (n=1) |
+| live_restore_to_ready_ms | 37899.5 [37899.5 .. 37899.5] (n=1) |
+| live_restore_to_verified_ms | 68765.2 [68765.2 .. 68765.2] (n=1) |
+| clone_to_ready_ms | unavailable: 26225934336 bytes used + 25769803776 probe bytes + 512 MiB exceeds 48305799168 bytes total |
+| clone_to_verified_ms | unavailable: 26225934336 bytes used + 25769803776 probe bytes + 512 MiB exceeds 48305799168 bytes total |
+| clone_helper_resume_ms | unavailable: 26225934336 bytes used + 25769803776 probe bytes + 512 MiB exceeds 48305799168 bytes total |
+| clone_disk_read_bytes | unavailable: 26225934336 bytes used + 25769803776 probe bytes + 512 MiB exceeds 48305799168 bytes total |
+| clone_source_longest_gap_ms | unavailable: 26225934336 bytes used + 25769803776 probe bytes + 512 MiB exceeds 48305799168 bytes total |
+| clone_device_used_bytes | unavailable: 26225934336 bytes used + 25769803776 probe bytes + 512 MiB exceeds 48305799168 bytes total |
+| restore_message_to_ready_ms | 36257.2 [36257.2 .. 36257.2] (n=1) |
+| helper_resume_ms | 36232.0 [36232.0 .. 36232.0] (n=1) |
+| device_bytes | 24576.0 MiB [24576.0 MiB .. 24576.0 MiB] (n=1) |
+| live_snapshot_bytes | 24603.9 MiB [24603.9 MiB .. 24603.9 MiB] (n=1) |
+| stop_snapshot_bytes | 24603.9 MiB [24603.9 MiB .. 24603.9 MiB] (n=1) |
+| stop_snapshot_files | 3384 [3384 .. 3384] (n=1) |
+| stop_durable_listing_ms | 45.6 [45.6 .. 45.6] (n=1) |
+| restore_disk_read_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| live_restore_disk_read_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| restore_read_calls | 98939 [98939 .. 98939] (n=1) |
+| restore_read_call_bytes | 24606.2 MiB [24606.2 MiB .. 24606.2 MiB] (n=1) |
+| backing_page_in_calls | 209460 [209460 .. 209460] (n=1) |
+| backing_pages_faulted | 6293699 [6293699 .. 6293699] (n=1) |
+| backing_blob_reads | 98421 [98421 .. 98421] (n=1) |
+| backing_read_bytes | 24584.8 MiB [24584.8 MiB .. 24584.8 MiB] (n=1) |
+| cache_dropped_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| source_peak_rss_bytes | 55328.3 MiB [55328.3 MiB .. 55328.3 MiB] (n=1) |
+| restore_peak_rss_bytes | 49852.5 MiB [49852.5 MiB .. 49852.5 MiB] (n=1) |
+| source_pss_bytes | 27390.9 MiB [27390.9 MiB .. 27390.9 MiB] (n=1) |
+| restore_pss_bytes | 24760.4 MiB [24760.4 MiB .. 24760.4 MiB] (n=1) |
+| clock_offset_min_ms | 0.1 [0.1 .. 0.1] (n=1) |
+| clock_offset_max_ms | 0.6 [0.6 .. 0.6] (n=1) |
+exit=0
+
+######## checks at 9a10e54d
+22:11:50Z
+fmt exit=0
+scheduler build exit=0
+test rvisor-bench exit=0
+test result: ok. 121 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.11s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+xtask check exit=0
+==> All checks passed.
+22:12:46Z
 ```
 
 </details>
