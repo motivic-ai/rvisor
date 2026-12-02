@@ -17,3 +17,7 @@ workspace = true
 [[bench]]
 name = "console_probe"
 harness = false
+
+[[bench]]
+name = "restore_ram"
+harness = false
