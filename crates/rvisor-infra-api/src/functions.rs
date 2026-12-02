@@ -32,15 +32,22 @@
 //!      releases the tail). Any path that creates jobs for pending slots and loses its
 //!      compare-and-set (`resolve_intents`, `reserve_and_spawn_slots`) re-reads the entry and
 //!      terminates each created job that is neither a tracked replica nor still pending there
-//!      (used only to stop orphans, never to attach; slot numbers are never reused).
+//!      (used only to stop orphans, never to attach; slot numbers are never reused). When that
+//!      terminate fails while the same Function and revision remain in the store, the job is
+//!      recorded on that revision as `stopping` and not `terminate_delivered` by compare-and-set
+//!      so `resolve_intents` and the background poll finish the stop.
 //! - Bounds:
 //!   - Finishing a pending slot recovers the job id through the log's `RequestId` dedup table,
 //!     which lasts for `DEFAULT_DEADLINE_OFFSET_MS`. Past that window, if the log has forgotten
 //!     a request id the create makes a second job and the first keeps running untracked, and if
 //!     the log answers `RequestExpired` the slot is dropped. While any API process runs, the
 //!     background poll finishes intents within `FUNCTION_STORE_POLL_INTERVAL`.
-//!   - A process that dies between its create and its orphan stop, having lost the race to a
-//!     slot release, leaves a running job nobody tracks.
+//!   - A process that dies between its create and its orphan stop (or before recording a failed
+//!     orphan stop), having lost the race to a slot release, leaves a running job nobody tracks.
+//!     The same bound applies when an orphan terminate and its retry both fail after the entry
+//!     is deleted, deleted and recreated, or its revision retired (or when the revision's
+//!     replica list is already at `MAX_ENCODED_REPLICAS_PER_REVISION`), where there is nowhere
+//!     to record the stop.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1793,28 +1800,127 @@ where
     }
 }
 
+fn is_created_job_wanted(
+    orig_entry: &FunctionPoolEntry,
+    fresh: Option<&FunctionPoolEntry>,
+    rev: u64,
+    slot: u64,
+    job_id: JobId,
+) -> bool {
+    fresh.is_some_and(|fresh| {
+        fresh.slot_seed == orig_entry.slot_seed
+            && fresh.generation == orig_entry.generation
+            && fresh.revisions.get(&rev).is_some_and(|fresh_rev| {
+                fresh_rev.replicas.iter().any(|r| r.job_id == job_id)
+                    || fresh_rev.pending_slots.contains(&slot)
+            })
+    })
+}
+
 /// Stop jobs created for pending slots by a process whose compare-and-set lost, whenever the
 /// re-read entry neither tracks the job nor still lists its slot as pending (or the pool/revision
 /// was replaced or removed). Used only to stop orphans, never to attach; slot numbers are never
 /// reused, so an unwanted job cannot become wanted later.
+///
+/// When `terminate_one_replica` returns `Err`, records the job on its revision as
+/// `TrackedReplica { job_id, stopping: true, terminate_delivered: false }` by compare-and-set
+/// against `fresh` (retrying on CAS mismatch up to `MAX_FUNCTION_CAS_RETRIES`) so `resolve_intents`
+/// and the background poll finish the stop. When there is nowhere to record it (entry gone,
+/// different Function, retired revision, or replica list at `MAX_ENCODED_REPLICAS_PER_REVISION`),
+/// retries the terminate once more and returns.
 fn cleanup_unwanted_created_jobs(
     state: &ApiState,
     orig_entry: &FunctionPoolEntry,
-    fresh_entry: Option<&FunctionPoolEntry>,
+    mut fresh: Option<LoadedEntry>,
     created_jobs: &[(u64, u64, JobId)],
-) {
+) -> Result<Option<LoadedEntry>, HttpResponse> {
+    if created_jobs.is_empty() {
+        return Ok(fresh);
+    }
+    let tenant_id = orig_entry.current.tenant_id;
+    let name = &orig_entry.current.name;
+    let mut first_recorded_err: Option<HttpResponse> = None;
+
     for &(rev, slot, job_id) in created_jobs {
-        let still_wanted = fresh_entry.is_some_and(|fresh| {
-            fresh.slot_seed == orig_entry.slot_seed
-                && fresh.generation == orig_entry.generation
-                && fresh.revisions.get(&rev).is_some_and(|fresh_rev| {
-                    fresh_rev.replicas.iter().any(|r| r.job_id == job_id)
-                        || fresh_rev.pending_slots.contains(&slot)
-                })
-        });
-        if !still_wanted {
-            let _ = terminate_one_replica(state, job_id, AuthIdentity::Admin);
+        let mut cas_conflicts = 0usize;
+        loop {
+            if is_created_job_wanted(
+                orig_entry,
+                fresh.as_ref().map(|l| &l.entry),
+                rev,
+                slot,
+                job_id,
+            ) {
+                break;
+            }
+            let term_err = match terminate_one_replica(state, job_id, AuthIdentity::Admin) {
+                Ok(_) => break,
+                Err(resp) => resp,
+            };
+
+            let record_candidate = fresh.as_ref().and_then(|loaded| {
+                let entry = &loaded.entry;
+                if entry.slot_seed != orig_entry.slot_seed
+                    || entry.generation != orig_entry.generation
+                {
+                    return None;
+                }
+                let stored_rev = entry.revisions.get(&rev)?;
+                if stored_rev.replicas.iter().any(|r| r.job_id == job_id)
+                    || stored_rev.pending_slots.contains(&slot)
+                    || stored_rev.replicas.len() >= MAX_ENCODED_REPLICAS_PER_REVISION
+                {
+                    return None;
+                }
+                let mut next = entry.clone();
+                next.revisions.get_mut(&rev)?.replicas.push(TrackedReplica {
+                    job_id,
+                    stopping: true,
+                    terminate_delivered: false,
+                });
+                Some((loaded.raw.as_slice(), next))
+            });
+
+            let Some((expected_raw, candidate)) = record_candidate else {
+                // Nowhere to record the stop (entry deleted/recreated, revision retired, or
+                // replica list full): try the terminate once more and return.
+                let _ = terminate_one_replica(state, job_id, AuthIdentity::Admin);
+                break;
+            };
+
+            match state
+                .functions
+                .cas_entry(tenant_id, name, Some(expected_raw), Some(&candidate))
+            {
+                Ok(Some(new_raw)) => {
+                    fresh = Some(LoadedEntry {
+                        entry: candidate,
+                        raw: new_raw,
+                    });
+                    if first_recorded_err.is_none() {
+                        first_recorded_err = Some(term_err);
+                    }
+                    break;
+                }
+                Ok(None) => unreachable!(),
+                Err(CasEntryError::CasMismatch { current }) => {
+                    fresh = current.map(|b| *b);
+                    cas_conflicts += 1;
+                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                        break;
+                    }
+                }
+                Err(CasEntryError::Unavailable(_) | CasEntryError::Encode(_)) => {
+                    let _ = terminate_one_replica(state, job_id, AuthIdentity::Admin);
+                    break;
+                }
+            }
         }
+    }
+
+    match first_recorded_err {
+        Some(err_resp) => Err(err_resp),
+        None => Ok(fresh),
     }
 }
 
@@ -1929,12 +2035,8 @@ fn resolve_intents(
                     .functions
                     .cas_entry(tenant_id, name, Some(&loaded.raw), Some(&candidate))
             {
-                cleanup_unwanted_created_jobs(
-                    state,
-                    entry,
-                    fresh.as_deref().map(|l| &l.entry),
-                    &created_jobs,
-                );
+                let _ =
+                    cleanup_unwanted_created_jobs(state, entry, fresh.map(|b| *b), &created_jobs);
             }
             return Err(err_resp);
         }
@@ -1952,19 +2054,15 @@ fn resolve_intents(
             }
             Ok(None) => unreachable!(),
             Err(CasEntryError::CasMismatch { current: next }) => {
-                cleanup_unwanted_created_jobs(
-                    state,
-                    entry,
-                    next.as_deref().map(|l| &l.entry),
-                    &created_jobs,
-                );
+                let next =
+                    cleanup_unwanted_created_jobs(state, entry, next.map(|b| *b), &created_jobs)?;
                 cas_conflicts += 1;
                 if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                     return Err(store_conflict_response(
                         "exhausted compare-and-set retries resolving function intents",
                     ));
                 }
-                current = next.map(|b| *b);
+                current = next;
             }
             Err(CasEntryError::Unavailable(msg)) => {
                 return Err(store_unavailable_response(&msg));
@@ -2148,10 +2246,10 @@ where
                 .iter()
                 .map(|&(slot, job_id, _)| (revision, slot, job_id))
                 .collect();
-            cleanup_unwanted_created_jobs(
+            let _ = cleanup_unwanted_created_jobs(
                 state,
                 &intent_entry,
-                fresh.as_deref().map(|l| &l.entry),
+                fresh.map(|b| *b),
                 &created_jobs,
             );
         }
@@ -2178,12 +2276,7 @@ where
             .iter()
             .map(|&(slot, job_id, _)| (revision, slot, job_id))
             .collect();
-        cleanup_unwanted_created_jobs(
-            state,
-            &intent_entry,
-            fresh.as_deref().map(|l| &l.entry),
-            &created_jobs,
-        );
+        cleanup_unwanted_created_jobs(state, &intent_entry, fresh.map(|b| *b), &created_jobs)?;
         return Ok(None);
     }
     if *skipped_slots > MAX_REPLICA_SLOT_SKIPS {
@@ -3807,6 +3900,7 @@ mod tests {
         term_handle: Option<JoinHandle<()>>,
         placer_handle: Option<JoinHandle<()>>,
         terminates_received: Arc<Mutex<Vec<JobId>>>,
+        fail_next_terminates: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl InProcessWorker {
@@ -3819,7 +3913,7 @@ mod tests {
             };
             use std::io::{Read as _, Write as _};
             use std::net::TcpListener;
-            use std::sync::atomic::AtomicBool;
+            use std::sync::atomic::{AtomicBool, AtomicUsize};
 
             const WORKER_ID: WorkerId = 77;
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind test worker");
@@ -3843,10 +3937,12 @@ mod tests {
 
             let stop = Arc::new(AtomicBool::new(false));
             let terminates_received = Arc::new(Mutex::new(Vec::new()));
+            let fail_next_terminates = Arc::new(AtomicUsize::new(0));
 
             let stop_term = Arc::clone(&stop);
             let log_term = log.clone();
             let rec_term = Arc::clone(&terminates_received);
+            let fail_term = Arc::clone(&fail_next_terminates);
             let term_handle = thread::spawn(move || {
                 while !stop_term.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -3876,6 +3972,14 @@ mod tests {
                                 continue;
                             };
                             rec_term.lock().unwrap().push(req.job_id);
+                            if fail_term
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    n.checked_sub(1)
+                                })
+                                .is_ok()
+                            {
+                                continue;
+                            }
                             let _ = log_term.append_exit(
                                 rvisor_protocol::LeaderTerm(1),
                                 ExitRecord {
@@ -3952,6 +4056,7 @@ mod tests {
                 term_handle: Some(term_handle),
                 placer_handle,
                 terminates_received,
+                fail_next_terminates,
             }
         }
 
@@ -5223,6 +5328,251 @@ mod tests {
             "skip-limit release race left untracked live jobs"
         );
         assert!(live.is_empty());
+    }
+
+    #[test]
+    fn release_race_failed_orphan_terminate_records_stopping_and_resolve_finishes() {
+        use crate::router::TenantQuotaMode;
+        use crate::tenancy::TenantRecord;
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        let create_body = format!(
+            r#"{{"name":"race-term-fail","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":801,"min_replicas":0,"max_replicas":4}}"#
+        );
+        let scale_body = r#"{"tenant_id":1,"name":"race-term-fail","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#;
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let worker = InProcessWorker::start(log.clone(), false);
+        let shared = Arc::new(MemoryFunctionBacking::new());
+
+        let setup_state = make_test_api_state(log.clone(), shared.clone());
+        let resp = dispatch_functions(
+            &test_http_req("POST", "/v1/functions", None, &create_body),
+            AuthIdentity::Tenant(1),
+            &setup_state,
+        );
+        assert_eq!(resp.status, 201);
+
+        let (a_res_tx, a_res_rx) = mpsc::channel();
+        let (a_go_tx, a_go_rx) = mpsc::channel();
+        let backing_a = Arc::new(PauseAfterPendingCas {
+            inner: Arc::clone(&shared),
+            target_pending: vec![0, 1],
+            paused_tx: Mutex::new(Some(a_res_tx)),
+            resume_rx: Mutex::new(Some(a_go_rx)),
+        });
+        let state_a = make_test_api_state(log.clone(), backing_a);
+        let mut disabled = TenantRecord::new(1, "t1", TenantQuotaMode::HomeShard);
+        disabled.enabled = false;
+        state_a.tenants.create_tenant(disabled).unwrap();
+
+        let (b_cas_tx, b_cas_rx) = mpsc::channel();
+        let (b_go_tx, b_go_rx) = mpsc::channel();
+        let backing_b = Arc::new(PauseBeforeFirstCas {
+            inner: Arc::clone(&shared),
+            paused_tx: Mutex::new(Some(b_cas_tx)),
+            resume_rx: Mutex::new(Some(b_go_rx)),
+        });
+        let state_b = make_test_api_state(log.clone(), backing_b);
+
+        let state_a_t = Arc::clone(&state_a);
+        let thread_a = thread::spawn(move || {
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, scale_body),
+                &state_a_t,
+            )
+        });
+        a_res_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("A reserved [0, 1]");
+
+        let state_b_t = Arc::clone(&state_b);
+        let thread_b = thread::spawn(move || resolve_intents(&state_b_t, 1, "race-term-fail"));
+        b_cas_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("B created jobs for [0, 1]");
+        let created = live_fn_jobs(&log);
+        assert_eq!(created.len(), 2);
+        for jid in &created {
+            InProcessWorker::place_now(&log, *jid);
+        }
+
+        a_go_tx.send(()).unwrap();
+        let resp_a = thread_a.join().unwrap();
+        assert_eq!(resp_a.status, 403);
+        let after_a = setup_state
+            .functions
+            .load_entry_fresh(1, "race-term-fail")
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert!(after_a.revisions[&1].pending_slots.is_empty());
+        assert!(after_a.revisions[&1].replicas.is_empty());
+
+        // Inject one transient worker terminate failure so the first orphan stop returns Err.
+        worker.fail_next_terminates.store(1, Ordering::Release);
+        b_go_tx.send(()).unwrap();
+        let res_b = thread_b.join().unwrap();
+
+        // The failed orphan stop must be recorded on rev 1 as stopping && !terminate_delivered,
+        // while the second orphan (whose terminate succeeded) needs no record.
+        let after_b = setup_state
+            .functions
+            .load_entry_fresh(1, "race-term-fail")
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert!(after_b.revisions[&1].pending_slots.is_empty());
+        let live_after_b: BTreeSet<JobId> = live_fn_jobs(&log).into_iter().collect();
+        let tracked_after_b: BTreeSet<JobId> = after_b.revisions[&1]
+            .replicas
+            .iter()
+            .map(|r| r.job_id)
+            .collect();
+        assert_eq!(
+            live_after_b, tracked_after_b,
+            "failed orphan terminate left untracked live job"
+        );
+        assert_eq!(after_b.revisions[&1].replicas.len(), 1);
+        let recorded = after_b.revisions[&1].replicas[0];
+        assert!(recorded.stopping);
+        assert!(!recorded.terminate_delivered);
+        assert!(res_b.is_err(), "expected transient terminate error from B");
+        assert_eq!(worker.fail_next_terminates.load(Ordering::Acquire), 0);
+
+        // One subsequent resolve_intents terminates and removes the recorded stopping orphan.
+        let resolved = resolve_intents(&setup_state, 1, "race-term-fail")
+            .expect("resolve_intents finishes recorded stopping orphan")
+            .expect("entry still present");
+        assert!(resolved.entry.revisions[&1].pending_slots.is_empty());
+        assert!(resolved.entry.revisions[&1].replicas.is_empty());
+        assert!(
+            live_fn_jobs(&log).is_empty(),
+            "live job remained on log after resolve_intents"
+        );
+    }
+
+    #[test]
+    fn release_race_deleted_entry_retries_orphan_terminate_once() {
+        use crate::router::TenantQuotaMode;
+        use crate::tenancy::TenantRecord;
+        use std::sync::mpsc;
+
+        // Run the release race with the entry deleted before B's cleanup runs.
+        let run_deleted_case = |name: &str, fail_count: usize| {
+            let create_body = format!(
+                r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":802,"min_replicas":0,"max_replicas":4}}"#
+            );
+            let scale_body = format!(
+                r#"{{"tenant_id":1,"name":"{name}","revision":1,"desired_replicas":1,"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}}}"#
+            );
+
+            let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+                0,
+                rvisor_protocol::LeaderTerm(1),
+            ));
+            let worker = InProcessWorker::start(log.clone(), false);
+            let shared = Arc::new(MemoryFunctionBacking::new());
+
+            let setup_state = make_test_api_state(log.clone(), shared.clone());
+            let resp = dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &create_body),
+                AuthIdentity::Tenant(1),
+                &setup_state,
+            );
+            assert_eq!(resp.status, 201);
+
+            let (a_res_tx, a_res_rx) = mpsc::channel();
+            let (a_go_tx, a_go_rx) = mpsc::channel();
+            let backing_a = Arc::new(PauseAfterPendingCas {
+                inner: Arc::clone(&shared),
+                target_pending: vec![0],
+                paused_tx: Mutex::new(Some(a_res_tx)),
+                resume_rx: Mutex::new(Some(a_go_rx)),
+            });
+            let state_a = make_test_api_state(log.clone(), backing_a);
+            let mut disabled = TenantRecord::new(1, "t1", TenantQuotaMode::HomeShard);
+            disabled.enabled = false;
+            state_a.tenants.create_tenant(disabled).unwrap();
+
+            let (b_cas_tx, b_cas_rx) = mpsc::channel();
+            let (b_go_tx, b_go_rx) = mpsc::channel();
+            let backing_b = Arc::new(PauseBeforeFirstCas {
+                inner: Arc::clone(&shared),
+                paused_tx: Mutex::new(Some(b_cas_tx)),
+                resume_rx: Mutex::new(Some(b_go_rx)),
+            });
+            let state_b = make_test_api_state(log.clone(), backing_b);
+
+            let state_a_t = Arc::clone(&state_a);
+            let scale_body_t = scale_body.clone();
+            let thread_a = thread::spawn(move || {
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_body_t),
+                    &state_a_t,
+                )
+            });
+            a_res_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("A reserved [0]");
+
+            let state_b_t = Arc::clone(&state_b);
+            let name_t = name.to_owned();
+            let thread_b = thread::spawn(move || resolve_intents(&state_b_t, 1, &name_t));
+            b_cas_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("B created job for [0]");
+            let created = live_fn_jobs(&log);
+            assert_eq!(created.len(), 1);
+            let orphan_job = created[0];
+            InProcessWorker::place_now(&log, orphan_job);
+
+            // A hits 403 and releases [0], then the Function is deleted before B's CAS runs.
+            a_go_tx.send(()).unwrap();
+            assert_eq!(thread_a.join().unwrap().status, 403);
+            let del_resp = dispatch_functions(
+                &test_http_req("DELETE", &format!("/v1/functions/{name}"), None, ""),
+                AuthIdentity::Tenant(1),
+                &setup_state,
+            );
+            assert_eq!(del_resp.status, 200);
+            assert!(
+                setup_state
+                    .functions
+                    .load_entry_fresh(1, name)
+                    .unwrap()
+                    .is_none()
+            );
+
+            worker
+                .fail_next_terminates
+                .store(fail_count, Ordering::Release);
+            b_go_tx.send(()).unwrap();
+            let res_b = thread_b.join().unwrap().expect("resolve_intents Ok(None)");
+            assert!(res_b.is_none());
+
+            let attempts = worker.terminates_received.lock().unwrap().clone();
+            let remaining = live_fn_jobs(&log);
+            (orphan_job, attempts, remaining)
+        };
+
+        // Entry deleted, first terminate fails, retry succeeds: 2 attempts made and nothing left.
+        let (job_ok, attempts_ok, remaining_ok) = run_deleted_case("race-del-retry-ok", 1);
+        assert_eq!(attempts_ok, vec![job_ok, job_ok]);
+        assert!(
+            remaining_ok.is_empty(),
+            "second terminate attempt should have stopped orphan"
+        );
+
+        // Remaining bound: entry deleted and both terminate attempts fail — there is nowhere to
+        // record the stop, so the orphan remains live untracked after the second attempt returns.
+        let (job_fail, attempts_fail, remaining_fail) = run_deleted_case("race-del-retry-fail", 2);
+        assert_eq!(attempts_fail, vec![job_fail, job_fail]);
+        assert_eq!(remaining_fail, vec![job_fail]);
     }
 
     #[test]

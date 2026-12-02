@@ -27,9 +27,12 @@
 //! and undelivered stops well within that window.
 //!
 //! A process that creates a job for a pending slot and loses its compare-and-set stops that
-//! job if the re-read entry neither tracks it nor still lists the slot as pending; if that
-//! process dies between its create and that stop, having lost the race to a slot release,
-//! that job remains running untracked.
+//! job if the re-read entry neither tracks it nor still lists the slot as pending, or records it
+//! as `stopping` (not `terminate_delivered`) on the same Function and revision when that terminate
+//! fails so the poll finishes it. If that process dies before stopping or recording it, having
+//! lost the race to a slot release, or if the terminate and its retry both fail when there is
+//! nowhere to record it (entry deleted, deleted and recreated, revision retired, or replica list
+//! at `MAX_ENCODED_REPLICAS_PER_REVISION`), that job remains running untracked.
 //!
 //! ```text
 //! Offset / Field                  Type / Format
