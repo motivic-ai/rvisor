@@ -138,7 +138,7 @@ arm=mapped_pop_touch | restore_us: median=  2483.9 min=  1682.6 max=  5174.8 | r
 
 ### Linux guest (`restore_ram` with `RVISOR_VIVID_FIXTURE`)
 
-With `RVISOR_VIVID_FIXTURE` naming a fixture directory (`vmlinux` and `rootfs.ext4`, as `cargo xtask fixtures --vivid --arch x86_64` writes them under `target/fixtures/x86_64-vivid/`), the same invocation goes on to a Linux guest after the rows above. It boots the fixture (1 vCPU, 256 MiB) over a private copy of the root disk to a shell prompt on `hvc0`, pauses, saves state and RAM to a file, stops that machine and reads the image once to bring it into the page cache. Three arms alternate, order reversed every second trial, 30 trials each: `eager`, `mapped` and `mapped_pop_all` as above. There is no `mapped_pop_touch` arm, because the benchmark does not know which pages a Linux guest touches before it replies. Before each trial's clock starts the root disk as it was at the save is copied to a fresh file; the clock runs from the restore call until the guest has echoed a line typed on `hvc0` whose text is unique to the trial.
+With `RVISOR_VIVID_FIXTURE` naming a fixture directory (`vmlinux` and `rootfs.ext4`, as `cargo xtask fixtures --vivid --arch x86_64` writes them under `target/fixtures/x86_64-vivid/`), the same invocation goes on to a Linux guest after the rows above. It boots the fixture (1 vCPU, 256 MiB) over a private copy of the root disk to a shell prompt on `hvc0`, pauses, saves state and RAM to a file, stops that machine and reads the image once to bring it into the page cache. Three arms alternate, order reversed every second trial, 30 trials each: `eager`, `mapped` and `mapped_pop_all` as above. There is no `mapped_pop_touch` arm, because the benchmark does not know which pages a Linux guest touches before it replies. With three arms and the order reversed, `mapped` is always the second of a trial. One unmeasured `restore_mapped` before the first trial reads the guest's kernel release. Before each trial's clock starts the root disk as it was at the save is copied to a fresh file; the clock runs from the restore call until the guest has echoed a line typed on `hvc0` whose text is unique to the trial.
 
 - **Command:** `RVISOR_VIVID_FIXTURE=target/fixtures/x86_64-vivid cargo bench -p rvisor-vivid --bench restore_ram`
 - **Commit:** the commit that added this section.
@@ -155,10 +155,13 @@ Medians of the Linux rows in the three back-to-back invocations, lowest to highe
 | `mapped` | 2910.2 to 3740.4 | 50866.7 to 52980.6 | 11144 to 11228 |
 | `mapped_pop_all` | 7313.6 to 7990.8 | 54144.4 to 57797.7 | 265472 to 265516 |
 
+`rss_kib` is the whole process's resident set while the machine exists, and the three figures are not the same kind of memory. `restore` does not write pages of the image that are all zero, so the eager figure is mostly the image's non-zero pages, each a copy private to this machine. The mapped figures are mostly pages of the image file in the page cache, which every machine restored from that file shares, plus what the guest has written.
+
 **Decided from it:**
 
 - **Mapping is faster than copying for a Linux guest too.** The median reply is 50.87 to 52.98 ms mapped against 85.78 to 93.27 ms eager, 32.94 to 42.40 ms apart in the three invocations, and across all 90 trials per arm the slowest mapped trial (56.46 ms) is faster than the fastest eager one (83.50 ms). `restore_mapped` stays the way to restore an image that is on the host.
-- **Populating the whole image ahead does not pay here either.** It adds 3.28 to 4.82 ms to the median reply in each invocation, against a 2.11 ms spread of the `mapped` median between invocations, and brings the whole image into the resident set. The trial ranges of the two arms overlap in 2 of the 3 invocations, so this rests on the medians. `populate_ram` stays a call the embedder makes.
+- **Populating the whole image ahead costs 4.17 to 4.72 ms of restore time** (the `restore_us` medians, against between-invocation spreads of 0.83 ms for `mapped` and 0.68 ms for `mapped_pop_all`) and brings the whole image into the resident set. `populate_ram` stays a call the embedder makes.
+- **Whether it changes the time to the reply: nothing decided.** Its median reply is 3.28 to 4.82 ms later than `mapped` in each invocation, but the `mapped_pop_all` median itself moves 3.65 ms between invocations (2.11 ms for `mapped`), which is wider than the smallest of those gaps, and the trial ranges of the two arms overlap in 2 of the 3 invocations.
 
 **Not measured:** as for the rows above (page cache cold, a partly resident image, RAM above 3.25 GiB, bare metal), and more than one vCPU, which `--vcpus` allows and no recorded run used.
 
