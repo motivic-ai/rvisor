@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod dns;
 pub mod gso;
 pub mod location;
+pub mod location_resolver;
 pub mod nic;
 pub mod policy;
 pub mod policy_spec;
@@ -53,6 +54,11 @@ pub use gso::{
 pub use location::{
     InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
     MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
+};
+pub use location_resolver::{
+    DEFAULT_ERROR_BACKOFF, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING, DEFAULT_MAX_STALE,
+    DEFAULT_NEGATIVE_TTL, DEFAULT_REFRESH_AFTER, DEFAULT_WORKERS, LocationFetch,
+    LocationFetchError, LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
 };
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
