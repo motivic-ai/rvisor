@@ -84,6 +84,13 @@ pub(super) fn start(
     config
         .validate()
         .map_err(|e| format!("invalid --edge-ingress-addr: {e}"))?;
+    if client.bearer_token.is_none() && client.signer_token.is_none() {
+        return Err(
+            "--tun requires an API credential (--router-token, --api-token or --api-token-file): \
+             the locations route answers nothing without one"
+                .into(),
+        );
+    }
 
     #[cfg(not(target_os = "linux"))]
     {

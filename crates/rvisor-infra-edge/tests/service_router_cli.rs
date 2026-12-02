@@ -1221,7 +1221,7 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
     assert_eq!(backend_a.accepted(), a_after_unhealthy + 6);
 }
 
-fn tun_args(key_path: &str) -> [(&str, &str); 6] {
+fn tun_args(key_path: &str) -> [(&str, &str); 7] {
     [
         ("--tun", "edge0"),
         ("--tunnel-bind", "127.0.0.1:0"),
@@ -1229,7 +1229,18 @@ fn tun_args(key_path: &str) -> [(&str, &str); 6] {
         ("--region", "1"),
         ("--edge-ingress-addr", "fd00:7276:3::1"),
         ("--api", "127.0.0.1:0"),
+        ("--api-token", "edge-signer-test"),
     ]
+}
+
+#[test]
+fn cli_router_refuses_tun_without_an_api_credential() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    std::fs::write(&path, &secret).unwrap();
+    let args = tun_args(path.to_str().unwrap());
+    assert_tun_refused(&args[..6], "--api-token", &secret);
 }
 
 fn assert_tun_refused(args: &[(&str, &str)], flag: &str, secret: &str) {
@@ -1257,7 +1268,7 @@ fn cli_router_requires_tun_flags_together() {
     for &(option, value) in &args[1..5] {
         assert_tun_refused(&[(option, value)], option, &secret);
     }
-    for &(option, _) in &args[1..] {
+    for &(option, _) in &args[1..6] {
         let missing: Vec<_> = args
             .iter()
             .copied()
