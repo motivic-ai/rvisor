@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rvisor_kernel_core::{PlatformError, RegionId};
+#[cfg(target_os = "linux")]
+use rvisor_kernel_core::PlatformError;
+use rvisor_kernel_core::RegionId;
 
 /// Configurable console output sink used by [`LinuxHost`] and [`PortableHost`].
 pub type ConsoleSink = Arc<dyn Fn(&[u8]) + Send + Sync>;

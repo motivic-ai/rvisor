@@ -129,50 +129,67 @@ mod x86_64_linux {
         }
     }
 
+    /// Checks a probe's exit status, its line and its reasons, and returns the reason for `kvm`
+    /// and for `userfaultfd`: `None` where the line says 1. Lines on standard error that are not
+    /// the monitor's (a loader's warning) are passed over.
+    fn probe_report(context: &str, run: (ExitStatus, String, String)) -> [Option<String>; 2] {
+        let (status, stdout, stderr) = run;
+        assert_eq!(status.code(), Some(0), "{context}: {stderr}");
+        let bits = stdout
+            .strip_prefix("kvm=")
+            .and_then(|rest| rest.strip_suffix(" arch=x86_64\n"))
+            .and_then(|rest| rest.split_once(" userfaultfd="));
+        let Some((kvm, userfaultfd)) = bits else {
+            panic!("{context}: {stdout:?}")
+        };
+        let mut reasons = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("rvisor-vivid-monitor: "));
+        let report = [("kvm: ", kvm), ("userfaultfd: ", userfaultfd)].map(|(key, bit)| match bit {
+            "1" => None,
+            "0" => match reasons.next().and_then(|line| line.strip_prefix(key)) {
+                Some(reason) if !reason.is_empty() => Some(reason.to_owned()),
+                _ => panic!("{context}: no reason for {key}0: {stderr}"),
+            },
+            _ => panic!("{context}: {stdout:?}"),
+        });
+        assert_eq!(reasons.next(), None, "{context}: {stderr}");
+        report
+    }
+
     /// The binary's line says what the two library probes say in this process.
     #[test]
     fn probe_reports_host_capabilities() {
-        let kvm = probe_kvm();
-        let userfaultfd = probe_userfaultfd();
-        let (status, stdout, stderr) =
+        let expected = [probe_kvm().is_ok(), probe_userfaultfd().is_ok()];
+        let run =
             ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-        assert_eq!(status.code(), Some(0), "{stderr}");
+        let report = probe_report("host", run);
         assert_eq!(
-            stdout,
-            format!(
-                "kvm={} userfaultfd={} arch=x86_64\n",
-                u8::from(kvm.is_ok()),
-                u8::from(userfaultfd.is_ok())
-            ),
-            "{stderr}"
+            report.each_ref().map(Option::is_none),
+            expected,
+            "{report:?}"
         );
-        let mut reasons = stderr.lines();
-        for (key, available) in [("kvm", kvm.is_ok()), ("userfaultfd", userfaultfd.is_ok())] {
-            if !available {
-                let prefix = format!("rvisor-vivid-monitor: {key}: ");
-                let reason = reasons.next().expect("missing probe diagnostic");
-                assert!(
-                    reason.strip_prefix(&prefix).is_some_and(|s| !s.is_empty()),
-                    "{reason}"
-                );
-            }
-        }
-        assert_eq!(reasons.next(), None, "{stderr}");
     }
 
-    /// Under a descriptor limit the probe either builds a machine or says `kvm=0` for want of
-    /// descriptors (errno 24), whichever step ran out. Five is enough to open `/dev/kvm` and a
-    /// `userfaultfd` by either route and too few for a VM with a vCPU.
+    /// A probe that runs out of descriptors says `kvm=0` and gives errno 24 as the reason,
+    /// whichever step ran out. The child closes descriptors 3 to 9, so under a limit of `n` it
+    /// has exactly `n - 3` free whatever the test harness passed down. Two are too few for
+    /// `/dev/kvm`, a VM and a vCPU; how many are enough is the machine builder's business and is
+    /// not asserted. The probe without a limit says whether this host builds a machine at all.
     #[test]
     fn probe_says_kvm_0_when_it_runs_out_of_descriptors() {
-        if let Err(err) = probe_kvm() {
-            eprintln!("skipping the descriptor limits: this host builds no machine ({err})");
+        let run =
+            ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        if let [Some(reason), _] = probe_report("no limit", run) {
+            eprintln!("skipping the descriptor limits: this host builds no machine ({reason})");
             return;
         }
-        let userfaultfd = u8::from(probe_userfaultfd().is_ok());
-        for limit in 4..=16 {
+        for limit in 4..=10 {
             let child = Command::new("sh")
-                .args(["-c", "ulimit -n \"$1\" && exec \"$0\" --probe"])
+                .args([
+                    "-c",
+                    "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ulimit -n \"$1\" && exec \"$0\" --probe",
+                ])
                 .arg(monitor_bin())
                 .arg(limit.to_string())
                 .stdin(Stdio::null())
@@ -180,23 +197,12 @@ mod x86_64_linux {
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("spawn sh");
-            let (status, stdout, stderr) = ChildGuard { child: Some(child) }
+            let run = ChildGuard { child: Some(child) }
                 .wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-            assert_eq!(status.code(), Some(0), "limit {limit}: {stderr}");
-            if stdout == format!("kvm=1 userfaultfd={userfaultfd} arch=x86_64\n") {
-                assert!(limit > 5 && stderr.is_empty(), "limit {limit}: {stderr}");
-                continue;
+            match &probe_report(&format!("limit {limit}"), run)[0] {
+                None => assert!(limit > 5, "a machine built with {} descriptors", limit - 3),
+                Some(reason) => assert!(reason.contains("errno 24"), "limit {limit}: {reason}"),
             }
-            assert_eq!(
-                stdout,
-                format!("kvm=0 userfaultfd={userfaultfd} arch=x86_64\n"),
-                "limit {limit}: {stderr}"
-            );
-            assert!(
-                stderr.starts_with("rvisor-vivid-monitor: kvm: ") && stderr.contains("errno 24"),
-                "limit {limit}: {stderr}"
-            );
-            assert!(limit < 16, "the probe built no machine with 16 descriptors");
         }
     }
 
