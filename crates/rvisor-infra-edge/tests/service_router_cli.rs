@@ -1220,3 +1220,89 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
     );
     assert_eq!(backend_a.accepted(), a_after_unhealthy + 6);
 }
+
+fn tun_args(key_path: &str) -> [(&str, &str); 6] {
+    [
+        ("--tun", "edge0"),
+        ("--tunnel-bind", "127.0.0.1:0"),
+        ("--tunnel-key-file", key_path),
+        ("--region", "1"),
+        ("--edge-ingress-addr", "fd00:7276:3::1"),
+        ("--api", "127.0.0.1:0"),
+    ]
+}
+
+fn assert_tun_refused(args: &[(&str, &str)], flag: &str, secret: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+        .args(["service-router", "--run-ms", "0"])
+        .args(args.iter().flat_map(|&(k, v)| [k, v]))
+        .output()
+        .unwrap();
+    let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert!(!output.contains(secret), "key in service-router output");
+    assert!(
+        !out.status.success() && !output.contains("ready"),
+        "{output}"
+    );
+    assert!(output.contains(flag), "missing {flag} in {output}");
+}
+
+#[test]
+fn cli_router_requires_tun_flags_together() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    std::fs::write(&path, &secret).unwrap();
+    let args = tun_args(path.to_str().unwrap());
+    for &(option, value) in &args[1..5] {
+        assert_tun_refused(&[(option, value)], option, &secret);
+    }
+    for &(option, _) in &args[1..] {
+        let missing: Vec<_> = args
+            .iter()
+            .copied()
+            .filter(|(flag, _)| *flag != option)
+            .collect();
+        assert_tun_refused(&missing, option, &secret);
+    }
+    for (option, invalid) in [
+        ("--tun", ""),
+        ("--tun", "interface-name-too-long-for-linux"),
+        ("--tunnel-bind", "bad"),
+        ("--tunnel-bind", "0.0.0.0:0"),
+        ("--tunnel-bind", "[::]:0"),
+        ("--region", "65536"),
+        ("--region", "-1"),
+        ("--edge-ingress-addr", "127.0.0.1"),
+        ("--edge-ingress-addr", "fd00:7276:2::1"),
+    ] {
+        let mut bad = args;
+        bad.iter_mut().find(|(k, _)| *k == option).unwrap().1 = invalid;
+        assert_tun_refused(&bad, option, &secret);
+    }
+}
+
+#[test]
+fn cli_router_refuses_missing_unreadable_and_malformed_key_files() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    let args = tun_args(path.to_str().unwrap());
+    assert_tun_refused(&args, "--tunnel-key-file", &secret);
+    assert_tun_refused(
+        &tun_args(tmp.0.to_str().unwrap()),
+        "--tunnel-key-file",
+        &secret,
+    );
+    for contents in [
+        secret[..62].to_string(),
+        format!("{}zZ", &secret[..62]),
+        format!("{secret}\nextra"),
+        format!("{secret}\n\n"),
+        format!("{secret}\r\n"),
+        "0".repeat(64),
+    ] {
+        std::fs::write(&path, &contents).unwrap();
+        assert_tun_refused(&args, "--tunnel-key-file", &contents[..62]);
+    }
+}

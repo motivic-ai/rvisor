@@ -255,7 +255,8 @@ mod linux_impl {
 
             let (req_recv_buf, req_send_buf) = router.udp_socket_buffer_sizes();
             let tunnel_key = router.intra_region_key();
-            let tunnel_sock = UdpSocket::bind(config.tunnel_bind)?;
+            let tunnel_sock = UdpSocket::bind(config.tunnel_bind)
+                .map_err(|e| io::Error::new(e.kind(), format!("--tunnel-bind: {e}")))?;
             let inter_region_sock = UdpSocket::bind(config.inter_region_bind)?;
 
             let effective_tunnel_bufs =

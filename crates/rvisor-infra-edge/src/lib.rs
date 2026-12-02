@@ -17,6 +17,7 @@ pub mod proxy_tier;
 pub mod router;
 pub mod service_domains;
 pub mod service_router;
+mod service_router_tun;
 pub mod sni_proxy;
 pub mod svid_mtls;
 pub mod tun_uplink;
@@ -733,6 +734,8 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let tun = service_router_tun::start(args, api_client_cfg.as_ref())?;
+    let tun_suffix = tun.as_ref().map_or("", |tun| tun.ready_suffix.as_str());
     let auth_feed = match &api_client_cfg {
         Some(client) => {
             let mut cfg = ServiceAuthFeedConfig::new(client.clone(), &service_id, tenant_id);
@@ -891,14 +894,14 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
     if api_host_check {
         println!(
-            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api",
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api{tun_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
         );
     } else {
         println!(
-            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}",
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}{tun_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
@@ -1093,6 +1096,8 @@ fn print_usage() {
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires --api and Linux CAP_NET_ADMIN; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
+         \x20   The edge brings up NAME with the fd00:7276:3::/48 ingress address as a /128. Configure the host route with: ip -6 route add fd00:7276::/48 dev NAME src IPV6\n\
          \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
