@@ -1997,6 +1997,11 @@ mod tests {
         assert!(err.message.contains("several log endpoints"), "{err}");
         let err = backend.job_and_workers(job).unwrap_err();
         assert!(err.message.contains("several log endpoints"), "{err}");
+
+        // A redirect back to the first endpoint leaves both known.
+        replicas.redirect_to(first.local_addr());
+        let err = backend.job_and_workers(job).unwrap_err();
+        assert!(err.message.contains("several log endpoints"), "{err}");
     }
 
     #[test]

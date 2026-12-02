@@ -105,6 +105,7 @@ fn create(log: &SharedShardLog, request: u8, environment_id: u32, mesh_ids: [u64
         environment_id,
         mesh_ids,
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     log.append_create(Some(TERM), create, 1_700_000_000_000)
         .unwrap()
@@ -379,8 +380,10 @@ fn one_log_does_not_answer_for_another_shards_job() {
     register(&log, 77, "", "10.0.0.7:7000");
     let job = create(&log, 1, 0, [0; 4]);
     place(&log, job, 77, 1, home(job));
-    // The same sequence in another shard: this log has no such job, and cannot say it is absent.
-    let foreign = JobId::new(pack_shard_id(REGION, 3).unwrap(), job.sequence);
+    // The same sequence in another shard, of this region and with this shard's number in
+    // another region: this log has no such job, and cannot say it is absent.
+    let foreign = [pack_shard_id(REGION, 3), pack_shard_id(63, 2)]
+        .map(|shard| JobId::new(shard.unwrap(), job.sequence));
 
     let server = LogServer::bind("127.0.0.1:0", log.clone()).unwrap();
     for backend in [
@@ -392,8 +395,10 @@ fn one_log_does_not_answer_for_another_shards_job() {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""tunnel_addr":"10.0.0.7:7000""#), "{body}");
 
-        let (status, body) = locate(&api, foreign);
-        assert_eq!(status, 503, "{body}");
-        assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+        for foreign in foreign {
+            let (status, body) = locate(&api, foreign);
+            assert_eq!(status, 503, "{foreign}: {body}");
+            assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+        }
     }
 }
