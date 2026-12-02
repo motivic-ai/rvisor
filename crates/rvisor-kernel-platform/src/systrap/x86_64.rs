@@ -8433,7 +8433,9 @@ mod tests {
         let image = |byte: u8| {
             let mut img = init.clone();
             img[XMM0].fill(byte);
-            img[XSTATE_BV] |= 0b11;
+            if host_xsave().has_header() {
+                img[XSTATE_BV] |= 0b11;
+            }
             img
         };
         // The hook reads `a`'s FP state as another thread could at that moment.
