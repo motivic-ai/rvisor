@@ -1663,8 +1663,8 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
 const CLOCK_STEP_LIMIT: Duration = Duration::from_millis(100);
 
 /// The lowest and highest wall-clock minus monotonic reading of the host that its samples allow,
-/// the first before the watch is returned and then one after every 10 ms of sleep until it is
-/// dropped.
+/// the first before the watch is returned and then one attempt after every 10 ms of sleep until
+/// it is dropped.
 struct ClockWatch {
     stop: Arc<AtomicBool>,
     range: Arc<Mutex<Option<(i128, i128)>>>,
