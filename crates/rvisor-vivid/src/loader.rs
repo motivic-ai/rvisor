@@ -939,8 +939,9 @@ mod tests {
         if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
             let dir = PathBuf::from(dir);
             let p = dir.join("vmlinux");
+            // An arm64 fixture directory holds a flat `Image` and no ELF `vmlinux`.
+            #[cfg(not(target_arch = "x86_64"))]
             if !p.is_file() && dir.join("Image").is_file() {
-                // `RVISOR_VIVID_FIXTURE` holds an arm64 flat `Image`, not an x86-64 ELF `vmlinux`.
                 return None;
             }
             assert!(
@@ -959,8 +960,8 @@ mod tests {
     fn loads_fixture_vmlinux_if_present() {
         let Some(path) = locate_fixture_vmlinux() else {
             eprintln!(
-                "skipping fixture vmlinux test: RVISOR_VIVID_FIXTURE is unset and \
-                 target/fixtures/x86_64-vivid/vmlinux does not exist"
+                "skipping fixture vmlinux test: no x86-64 `vmlinux` in RVISOR_VIVID_FIXTURE or \
+                 target/fixtures/x86_64-vivid"
             );
             return;
         };
