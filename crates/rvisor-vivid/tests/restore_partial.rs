@@ -939,6 +939,166 @@ fn restore_partial_failing_resolver_ends_machine_without_hanging() {
     );
 }
 
+fn emit_store32(code: &mut Vec<u8>, addr: u64, val: u32) {
+    emit_mov_r64_imm64(code, 0xbb, addr); // mov rbx, addr
+    code.extend_from_slice(&[0xc7, 0x03]); // mov dword [rbx], val
+    code.extend_from_slice(&val.to_le_bytes());
+}
+
+const TX_TEXT: &[u8; 4] = b"tx-1";
+
+/// Hand-assembled guest that drives the console as a driver would. It maps the console's
+/// registers (the boot page tables stop at 1 GiB), readies both queues with one transmit chain
+/// whose buffer is at `buf_addr`, emits `R` and waits on `[SEG_BASE + TRIGGER_OFF]`. Then it
+/// makes the chain available, notifies the device and spins. After the wait it does not touch
+/// the buffer's page.
+fn build_console_tx_guest_elf(buf_addr: u64) -> Vec<u8> {
+    use rvisor_vivid::mmio::{
+        REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_QUEUE_DESC_LOW, REG_QUEUE_DEVICE_LOW,
+        REG_QUEUE_DRIVER_LOW, REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_READY, REG_QUEUE_SEL,
+        REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
+    };
+    use rvisor_vivid::x86_64::layout::{PDPT_ADDR, virtio_mmio_addr};
+
+    // Each queue: descriptors, available ring, used ring, a page apart.
+    const RX_DESC: u64 = READ_BASE;
+    const TX_DESC: u64 = READ_BASE + 0x3000;
+    const PAGE_DIRECTORY: u64 = READ_BASE + 0x6000;
+
+    let regs = virtio_mmio_addr(0).expect("console slot").raw();
+    let mut code = Vec::new();
+
+    // One present, writable 2 MiB page for the registers, under a page directory of its own.
+    emit_store32(
+        &mut code,
+        PAGE_DIRECTORY + ((regs >> 21) & 0x1ff) * 8,
+        (regs & !0x1f_ffff) as u32 | 0x83,
+    );
+    emit_store32(
+        &mut code,
+        PDPT_ADDR.raw() + (regs >> 30) * 8,
+        PAGE_DIRECTORY as u32 | 0x3,
+    );
+
+    let driver = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+    let mut writes = vec![
+        (REG_STATUS, STATUS_ACKNOWLEDGE),
+        (REG_STATUS, driver),
+        (REG_DRIVER_FEATURES_SEL, 1),
+        (REG_DRIVER_FEATURES, 1),
+        (REG_STATUS, driver | STATUS_FEATURES_OK),
+    ];
+    for (queue, desc) in [(console::RX_QUEUE, RX_DESC), (console::TX_QUEUE, TX_DESC)] {
+        writes.extend([
+            (REG_QUEUE_SEL, queue as u32),
+            (REG_QUEUE_NUM, 8),
+            (REG_QUEUE_DESC_LOW, desc as u32),
+            (REG_QUEUE_DRIVER_LOW, (desc + 0x1000) as u32),
+            (REG_QUEUE_DEVICE_LOW, (desc + 0x2000) as u32),
+            (REG_QUEUE_READY, 1),
+        ]);
+    }
+    writes.push((REG_STATUS, driver | STATUS_FEATURES_OK | STATUS_DRIVER_OK));
+    for (offset, val) in writes {
+        emit_store32(&mut code, regs + offset, val);
+    }
+
+    // Descriptor 0 of the transmit queue is the buffer; the ring's entries are all 0.
+    emit_store32(&mut code, TX_DESC, buf_addr as u32);
+    emit_store32(&mut code, TX_DESC + 8, TX_TEXT.len() as u32);
+    emit_store32(&mut code, buf_addr, u32::from_le_bytes(*TX_TEXT));
+
+    emit_serial_imm(&mut code, b'R');
+    emit_mov_r64_imm64(&mut code, 0xbb, SEG_BASE + TRIGGER_OFF as u64);
+    code.extend_from_slice(&[0x8a, 0x03]); // mov al, [rbx]
+    code.extend_from_slice(&[0x84, 0xc0]); // test al, al
+    code.extend_from_slice(&[0x74, 0xfa]); // jz -6
+
+    emit_mov_r64_imm64(&mut code, 0xbb, TX_DESC + 0x1000 + 2); // the available ring's index
+    code.extend_from_slice(&[0x66, 0xc7, 0x03, 0x01, 0x00]); // mov word [rbx], 1
+    emit_store32(&mut code, regs + REG_QUEUE_NOTIFY, console::TX_QUEUE as u32);
+    code.extend_from_slice(&[0xeb, 0xfe]); // jmp -2
+
+    wrap_single_segment_elf(&code)
+}
+
+/// The guest hands the console a transmit buffer in a missing page and does not touch the page
+/// itself, so the device thread is the one that reaches it. When the resolver supplies the page
+/// the console sends the bytes. When the resolver fails the machine ends with
+/// `MachineExit::DeviceError` for the console's slot, carrying the platform error, and nothing is
+/// sent.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
+    if !require_kvm() {
+        return;
+    }
+
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new("device-thread");
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest(&build_console_tx_guest_elf(FAIL_ADDR), &img_path);
+    let img_file = Arc::new(File::open(&img_path).expect("open ram.img"));
+
+    for fail in [false, true] {
+        let img_p = Arc::clone(&img_file);
+        let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let asked_cb = Arc::clone(&asked);
+        let missing = [(FAIL_ADDR, ps)];
+        let Some(prepared) =
+            restore_partial_or_skip(make_cfg(MIN_RAM_BYTES), &state, &missing, move |handle| {
+                handle
+                    .map_piece(0, img_p.as_fd(), 0, FAIL_ADDR)
+                    .map_err(io::Error::other)?;
+                handle
+                    .map_piece(
+                        FAIL_ADDR + ps,
+                        img_p.as_fd(),
+                        FAIL_ADDR + ps,
+                        MIN_RAM_BYTES - (FAIL_ADDR + ps),
+                    )
+                    .map_err(io::Error::other)?;
+                Ok(move |image_offset: u64, len: u64| {
+                    asked_cb.lock().expect("asked lock").push(image_offset);
+                    if fail {
+                        return Err(io::Error::other("injected missing-page fetch failure"));
+                    }
+                    handle
+                        .map_piece(image_offset, img_p.as_fd(), image_offset, len)
+                        .map_err(io::Error::other)
+                })
+            })
+        else {
+            return;
+        };
+
+        let mut machine = StopOnDrop(prepared.start().expect("start console guest"));
+        let console = machine.0.console_output();
+        let sent = console.wait_for(TX_TEXT, Instant::now() + DEADLINE);
+        if !fail {
+            assert!(sent, "the console did not send the buffer");
+            assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
+            assert_eq!(machine.0.stop(), MachineExit::Stopped);
+            continue;
+        }
+
+        let exit = machine
+            .0
+            .wait_exit(Instant::now() + DEADLINE)
+            .expect("the machine must end when a device thread reaches the refused page");
+        // 14 is EFAULT, the error `GuestRam` gives for a page its resolver refused.
+        assert_eq!(
+            exit,
+            MachineExit::DeviceError {
+                device: 0,
+                error: PlatformError::Backend(14),
+            }
+        );
+        assert!(!sent && console.snapshot().is_empty());
+        assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
+        assert_eq!(machine.0.stop(), exit);
+    }
+}
+
 /// Refuses empty, misaligned, out-of-image, and overlapping `missing` ranges before KVM is opened
 /// or `prepare` runs, and after `prepare` returns refuses `fill` and `map_piece` outside `missing`
 /// without altering RAM while allowing both anywhere inside `prepare`.

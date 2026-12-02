@@ -173,7 +173,7 @@ fn classify_vivid_error(err: Error) -> (i32, String) {
 fn map_exit_outcome(exit: &MachineExit, lease_expired: bool) -> (ExitReason, i32) {
     match exit {
         MachineExit::PowerOff | MachineExit::Reset => (ExitReason::Exited, 0),
-        MachineExit::Error { .. } => (ExitReason::Failed, -1),
+        MachineExit::Error { .. } | MachineExit::DeviceError { .. } => (ExitReason::Failed, -1),
         MachineExit::Stopped => {
             if lease_expired {
                 (ExitReason::Failed, -1)
