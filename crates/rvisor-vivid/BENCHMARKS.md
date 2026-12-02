@@ -385,3 +385,176 @@ arm=eager            | restore_us: median= 46584.2 min= 45007.9 max= 48355.4 | r
 arm=mapped           | restore_us: median=  2910.2 min=  1779.2 max=  3786.0 | reply_us: median= 52834.7 min= 49650.4 max= 56455.3 | rss_kib: median=  11200 min=  11196 max=  11264
 arm=mapped_pop_all   | restore_us: median=  7313.6 min=  5636.7 max=  9333.7 | reply_us: median= 57106.0 min= 55392.1 max= 61439.2 | rss_kib: median= 265512 min= 265508 max= 265512
 ```
+
+## A task waiting for cold data: what the rest of the guest gets done (`mapped_cold`)
+
+Issue #1971 asks what a guest does while it waits for a page of a guest-mapped lower that is not on the host yet. `Mapped::Lazy` is that case in this crate: device memory that starts empty and that a resolver supplies on first touch. This benchmark holds each cold piece back for a fixed time on the host and watches a second task in the guest, a shell loop that counts and notes the longest step between two of its own readings of the clock.
+
+The foreground task waits in one of five ways:
+
+| arm | what waits | who touches the cold data |
+|---|---|---|
+| `sleep` | `sleep 0.5`, the control | nobody |
+| `blk` | one 4 KiB read of a cold block of a virtio-blk disk, held 500 ms | the device thread, on the host |
+| `pmem-read` | one 4 KiB read of `/dev/pmem1` (raw, through the block layer), cold page held 500 ms | the guest kernel, copying |
+| `dax-read` | `read` of four pages of a file on a `dax` mount of `/dev/pmem0`, each cold page held 50 ms | the guest kernel, copying |
+| `pmem-exec` | a program run from that mount that has not run before, each cold page held 50 ms | the program itself, in user mode (and the kernel, where starting it reads a cold page) |
+
+### Environment
+
+- **Machine:** Intel Xeon 6975P-C, 96 online vCPUs; KVM virtual machine with nested VT-x; shared with other builds, nothing pinned
+- **OS:** Ubuntu 24.04, Linux `7.0.0-1017-aws` x86_64
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
+- **Commit:** `3718a725`, the commit that added this section.
+- **Guest:** Linux 6.1.193, 256 MiB, `HZ=250`. "Not preemptible" is the fixture as `cargo xtask fixtures --vivid --arch x86_64` builds it at this commit (`CONFIG_PREEMPT_NONE=y`). "Preemptible" is the same command in a second checkout whose `fixtures/vivid/x86_64.config` has one more line, `CONFIG_PREEMPT=y`. That line is not committed, so the preemptible rows cannot be had with one command from this checkout; they are here as a measurement of an alternative, and nothing below is decided from them alone.
+
+### Command
+
+```sh
+RVISOR_VIVID_FIXTURE=<fixture directory> RVISOR_VIVID_VCPUS=<1 or 2> cargo bench -p rvisor-vivid --bench mapped_cold
+```
+
+Nine invocations back to back with one binary, three rounds of: not preemptible with one vCPU, preemptible with one vCPU, not preemptible with two vCPUs. Each boots one guest and runs 12 trials of each arm, interleaved.
+
+### Result
+
+Each cell is the range of the three invocations' medians; "longest pause, worst" is the largest value in any trial of the three. The guest's clock (`/proc/uptime`) steps in 10 ms, so a longest pause of 10 ms is a loop that was never seen to stop. "Share" is the loop's count per second of the wait, over the control's.
+
+**One vCPU, kernel not preemptible (the fixture):**
+
+| arm | wait (ms) | loop's longest pause (ms) | worst | loop's share of the control | lowest |
+|---|---|---|---|---|---|
+| `sleep` | 500 to 510 | 10 | 60 | 1.00 | 0.94 |
+| `blk` | 505 to 510 | 10 | 20 | 1.01 to 1.03 | 0.95 |
+| `pmem-read` | 1010 | 500 | 650 | 0.51 to 0.52 | 0.44 |
+| `dax-read` | 200 | 50 | 110 | 0.53 to 0.54 | 0.46 |
+| `pmem-exec` | 155 to 160 | 10 | 60 | 1.00 to 1.02 | 0.91 |
+
+**One vCPU, kernel preemptible:**
+
+| arm | wait (ms) | loop's longest pause (ms) | worst | loop's share of the control | lowest |
+|---|---|---|---|---|---|
+| `sleep` | 505 to 510 | 10 | 10 | 1.00 | 0.98 |
+| `blk` | 505 to 510 | 10 | 20 | 1.01 | 0.97 |
+| `pmem-read` | 1010 | 500 | 550 | 0.51 | 0.43 |
+| `dax-read` | 100 to 110 | 10 | 70 | 0.55 to 0.58 | 0.41 |
+| `pmem-exec` | 155 to 160 | 10 | 100 | 1.00 to 1.01 | 0.95 |
+
+**Two vCPUs, kernel not preemptible:**
+
+| arm | wait (ms) | loop's longest pause (ms) | worst | loop's share of the control | lowest |
+|---|---|---|---|---|---|
+| `sleep` | 500 | 10 | 20 | 1.00 | 0.93 |
+| `blk` | 500 | 10 | 10 | 1.02 | 0.96 |
+| `pmem-read` | 500 to 505 | 10 | 10 | 1.00 to 1.01 | 0.81 |
+| `dax-read` | 100 | 10 | 10 | 1.04 to 1.06 | 0.90 |
+| `pmem-exec` | 150 | 10 | 10 | 0.98 to 1.02 | 0.83 |
+
+`dax-read` waited in 9 of its 12 trials in every invocation; in the other three the four pages were already there. `async_page_ready` in the raw output is the guest's count of KVM's "page ready" interrupts during a trial: 0 in every trial of every arm but `pmem-exec`, where the median was 3 in every one-vCPU invocation (both kernels) and 3, 0 and 0 in the three with two vCPUs (in the last two no trial saw one).
+
+### Decision
+
+- **A cold block read does not stop the guest.** Beside it the loop runs as it does beside a sleep, on every configuration. This is the baseline a guest-mapped lower is compared with.
+- **A cold mapped page that a program touches in user mode does not stop the guest either, and the monitor does nothing for it.** KVM tells the guest the page is not there, the guest runs the loop, and "page ready" wakes the program: the loop's longest pause stays at the clock's step in the median trial and its rate is the control's. So `Mapped::Lazy` goes in as it is, a watch and a resolver, with no path of its own in the vCPU loop. The worst pauses under `pmem-exec` with one vCPU (50 to 100 ms, one or two page delays) would fit trials in which starting the program made the kernel read a cold page; that was not checked.
+- **A cold mapped page that the guest kernel reads stops a one-vCPU guest for the whole wait.** With the fixture's kernel the loop's longest pause is the host's delay: 500 ms under `pmem-read`, 50 ms a page under `dax-read`. The wait of 1010 ms for a 500 ms delay, and the loop's share of about a half, fit a guest scheduler that charges the stalled task for the time it stood still and then runs the loop alone for as long again; that reading is mine and is not measured apart.
+- **Not decided here, for #1971:** what a guest-mapped lower does about that. Measured: a second vCPU removes the stop in every arm. A preemptible guest kernel removes it for `read` on a `dax` file (longest pause 10 ms, the loop at 0.55 to 0.58 of the control during the wait) and not for the block layer of `/dev/pmemN` (still 500 ms); those rows rest on an uncommitted fixture line. Not measured: supplying ahead of the reader.
+- The fixture's kernel stays as it is.
+
+### Not measured
+
+A host that is not shared. A real fetch: the delay is a sleep in the resolver, and the page then comes from a file in the host's page cache. Delays other than 500 ms and 50 ms. More than two vCPUs, and two vCPUs with both busy. A preemptible kernel with two vCPUs. Metadata of a filesystem on the device (the guest's ext4 reads it through the block layer; no arm isolates it). EROFS. The arm64 machine, which has no mapped devices. What the mapped file's page structures and the watch cost in memory.
+
+### Raw output
+
+```text
+--- guest kernel preemption: none, vCPUs: 1 (`/proc/loadavg` 1, 5, 15 min before: 2.89 4.93 6.84)
+mapped_cold: trials=12 vcpus=1 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 91333 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.97 max=1.04 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=510 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.98 max=1.05 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=1010 min=1000 max=1210 | loop_longest_pause_ms: median=500 min=500 max=650 | loop_share_of_control: median=0.51 min=0.44 max=0.52 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=160 min=60 max=1730 | loop_longest_pause_ms: median=10 min=10 max=60 | loop_share_of_control: median=1.00 min=0.91 max=1.05 | async_page_ready: median=3 min=1 max=34
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=200 min=110 max=450 | loop_longest_pause_ms: median=50 min=50 max=100 | loop_share_of_control: median=0.53 min=0.46 max=0.56 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: preempt, vCPUs: 1 (`/proc/loadavg` 1, 5, 15 min before: 3.79 4.89 6.76)
+mapped_cold: trials=12 vcpus=1 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 90984 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=510 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.99 max=1.05 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=510 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=20 | loop_share_of_control: median=1.01 min=0.98 max=1.05 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=1010 min=1000 max=1210 | loop_longest_pause_ms: median=500 min=500 max=510 | loop_share_of_control: median=0.51 min=0.44 max=0.52 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=160 min=50 max=1730 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.97 max=1.27 | async_page_ready: median=3 min=1 max=34
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=100 min=50 max=260 | loop_longest_pause_ms: median=10 min=10 max=70 | loop_share_of_control: median=0.58 min=0.41 max=0.67 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: none, vCPUs: 2 (`/proc/loadavg` 1, 5, 15 min before: 4.29 4.89 6.70)
+mapped_cold: trials=12 vcpus=2 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 88122 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.98 max=1.04 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=500 min=500 max=520 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.02 min=0.96 max=1.06 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.81 max=1.06 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=150 min=50 max=1770 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.92 max=1.05 | async_page_ready: median=3 min=1 max=34
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=100 min=50 max=210 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.05 min=1.01 max=1.08 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: none, vCPUs: 1 (`/proc/loadavg` 1, 5, 15 min before: 6.22 5.36 6.81)
+mapped_cold: trials=12 vcpus=1 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 90658 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=510 min=500 max=520 | loop_longest_pause_ms: median=10 min=10 max=60 | loop_share_of_control: median=1.00 min=0.94 max=1.05 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=505 min=500 max=520 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.03 min=0.98 max=1.07 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=1010 min=1000 max=1210 | loop_longest_pause_ms: median=500 min=500 max=650 | loop_share_of_control: median=0.52 min=0.44 max=0.53 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=160 min=50 max=1750 | loop_longest_pause_ms: median=10 min=10 max=50 | loop_share_of_control: median=1.02 min=0.92 max=1.29 | async_page_ready: median=3 min=1 max=34
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=200 min=110 max=400 | loop_longest_pause_ms: median=50 min=50 max=60 | loop_share_of_control: median=0.54 min=0.53 max=0.58 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: preempt, vCPUs: 1 (`/proc/loadavg` 1, 5, 15 min before: 5.76 5.33 6.75)
+mapped_cold: trials=12 vcpus=1 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 92056 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=505 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.98 max=1.04 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=505 min=500 max=520 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.97 max=1.06 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=1010 min=1000 max=1210 | loop_longest_pause_ms: median=500 min=500 max=510 | loop_share_of_control: median=0.51 min=0.43 max=0.53 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=160 min=50 max=1790 | loop_longest_pause_ms: median=10 min=10 max=100 | loop_share_of_control: median=1.00 min=0.95 max=1.27 | async_page_ready: median=3 min=1 max=34
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=100 min=60 max=210 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=0.56 min=0.53 max=0.59 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: none, vCPUs: 2 (`/proc/loadavg` 1, 5, 15 min before: 5.55 5.32 6.70)
+mapped_cold: trials=12 vcpus=2 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 87389 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=20 | loop_share_of_control: median=1.00 min=0.94 max=1.04 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.02 min=0.99 max=1.06 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.82 max=1.07 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=150 min=50 max=1720 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.02 min=0.83 max=1.12 | async_page_ready: median=0 min=0 max=0
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=100 min=50 max=210 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.04 min=0.90 max=1.10 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: none, vCPUs: 1 (`/proc/loadavg` 1, 5, 15 min before: 6.61 5.59 6.76)
+mapped_cold: trials=12 vcpus=1 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 90654 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=510 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.98 max=1.05 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=505 min=500 max=530 | loop_longest_pause_ms: median=10 min=10 max=20 | loop_share_of_control: median=1.03 min=0.95 max=1.06 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=1010 min=1000 max=1210 | loop_longest_pause_ms: median=500 min=500 max=650 | loop_share_of_control: median=0.52 min=0.44 max=0.53 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=155 min=60 max=1730 | loop_longest_pause_ms: median=10 min=10 max=50 | loop_share_of_control: median=1.02 min=0.91 max=1.06 | async_page_ready: median=3 min=1 max=34
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=200 min=100 max=440 | loop_longest_pause_ms: median=50 min=50 max=110 | loop_share_of_control: median=0.54 min=0.48 max=0.64 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: preempt, vCPUs: 1 (`/proc/loadavg` 1, 5, 15 min before: 5.99 5.51 6.69)
+mapped_cold: trials=12 vcpus=1 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 90709 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=510 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.99 max=1.05 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=510 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.99 max=1.05 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=1010 min=1000 max=1210 | loop_longest_pause_ms: median=500 min=500 max=550 | loop_share_of_control: median=0.51 min=0.44 max=0.53 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=155 min=50 max=1730 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.96 max=1.26 | async_page_ready: median=3 min=1 max=34
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=110 min=50 max=210 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=0.55 min=0.54 max=0.67 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+--- guest kernel preemption: none, vCPUs: 2 (`/proc/loadavg` 1, 5, 15 min before: 5.78 5.50 6.65)
+mapped_cold: trials=12 vcpus=2 ram_mib=256 delay_ms=500 exec_page_delay_ms=50 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_VCPUS=<n>)
+control: the loop counts 88296 a second beside a sleeping task
+arm=sleep     | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.00 min=0.93 max=1.03 | async_page_ready: median=0 min=0 max=0
+arm=blk       | ran=12 waited=12 | wait_ms: median=500 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.02 min=0.99 max=1.06 | async_page_ready: median=0 min=0 max=0
+arm=pmem-read | ran=12 waited=12 | wait_ms: median=505 min=500 max=510 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.01 min=0.81 max=1.03 | async_page_ready: median=0 min=0 max=0
+arm=pmem-exec | ran=12 waited=12 | wait_ms: median=150 min=50 max=1730 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=0.98 min=0.92 max=1.03 | async_page_ready: median=0 min=0 max=0
+arm=dax-read  | ran=12 waited=9 | wait_ms: median=100 min=50 max=210 | loop_longest_pause_ms: median=10 min=10 max=10 | loop_share_of_control: median=1.06 min=0.96 max=1.09 | async_page_ready: median=0 min=0 max=0
+pmem0 pages held back after the warm-up: 99
+cold units in the order reached: disk=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] pmem1=[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+```
