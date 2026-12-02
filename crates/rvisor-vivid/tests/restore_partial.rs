@@ -722,8 +722,8 @@ fn linux_restore_config(disk_file: File, vcpus: u8, cmdline: &str) -> MachineCon
     }
 }
 
-/// Linux 6.1 and later map the system-time page when its MSR is set; 5.15 defers it to the
-/// vCPU's next run, and the releases between were not read.
+/// KVM's system-time setter maps the page at once at Linux 6.1 and 7.0 and defers it to the
+/// vCPU's next run at 5.15; those are the tags read, so anything below 6.1 counts as deferring.
 fn kvm_maps_system_time_at_restore() -> bool {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
     let mut numbers = release

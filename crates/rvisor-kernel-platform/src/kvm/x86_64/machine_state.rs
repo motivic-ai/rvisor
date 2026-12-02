@@ -618,9 +618,9 @@ fn decode_state(
 
 impl X86_64 {
     /// Guest physical byte ranges KVM may access while this saved ISA state is set, including
-    /// addresses outside the machine's memory slots. Linux 6.1 and later map the system-time
-    /// page when its MSR is set; Linux 5.15 only records the address until the vCPU runs, so
-    /// there that range is listed and not accessed.
+    /// addresses outside the machine's memory slots. The system-time setter read at Linux 6.1
+    /// and 7.0 maps its page at once; the one at 5.15 only records the address until the vCPU
+    /// runs, so there that range is listed and not accessed.
     pub fn restore_guest_ranges(
         config: &(X86_64VmConfig, Vec<X86_64VcpuConfig>),
         view: &[u8],

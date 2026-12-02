@@ -693,7 +693,7 @@ mod private {
             Ok(Self::LAYOUT_END)
         }
 
-        /// Guest physical `(address, len)` ranges KVM accesses while a saved ISA state is set.
+        /// Guest physical `(address, len)` ranges KVM may access while a saved ISA state is set.
         fn restore_accesses(
             _config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
             _view: &[u8],
@@ -2060,9 +2060,13 @@ impl<A: private::VividArch> Machine<A> {
     /// On x86-64 these are the pages KVM accesses when the saved registers are set: each vCPU's
     /// paravirtual wall clock, its enabled system-time page, and the page-directory pointers of
     /// a vCPU in legacy PAE paging. A source that names no page in RAM adds nothing. Vivid's own
-    /// device restore reads no guest RAM. On Linux 6.1 and later the list is exactly what a
-    /// restore touches; Linux 5.15 leaves the system-time page until the vCPU runs, so there it
-    /// can hold one page more per distinct system-time page.
+    /// device restore reads no guest RAM.
+    ///
+    /// The list bounds what a restore touches; a restore need not touch all of it. KVM's setter
+    /// in Linux 5.15 leaves the system-time page until the vCPU runs, where the one in 6.1 and
+    /// 7.0 maps it at once, and a wall clock whose first page cannot be supplied is given up
+    /// before its second. On Linux 7.0, with every page supplied, the pages touched were the
+    /// list.
     ///
     /// What the guest and the device threads touch once the machine starts is not listed. The
     /// state is decoded, not validated: for one that a restore refuses (a configuration that
