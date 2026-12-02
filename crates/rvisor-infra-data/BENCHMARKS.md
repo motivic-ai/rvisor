@@ -10663,3 +10663,105 @@ job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
   GrantPresent on an open connection                 69.1 us  [65.8 to 107.8]  +0.0% of the first row's median
   a new mTLS connection and a Ping                 5116.3 us  [5054.4 to 5144.9]  +7305.8% of the first row's median
 ```
+
+## What a job's fence costs (`job_grant`, #1606)
+
+### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+The benchmark of the section above with two additions, compared the same way (variants inside one invocation, a round at a time in an order that rotates, the median of 30 rounds with the fastest and the slowest):
+
+- **In (a)**, a fourth row: the clock read, the check and the look at the job's fence that every request under a presented grant makes (one atomic load and a compare while the fence has not moved).
+- **(d) What the fence costs a presentation**, on a node whose local log syncs every commit (`WalFdatasyncGroupCommit`, in a fresh directory under the system's temporary directory), over loopback mTLS: a job's first `GrantPresent`, which raises the job's fence and commits one record, 50 a round, each for a different job; the same 50 grants presented again, ten passes a round, which commit nothing; and a durable `DictPut` of 64 bytes by an `api` peer, 50 a round, which is one commit on the same log.
+
+In (c) every grant is a job's first, so since this change each presentation there also raises a fence, on a log kept in memory.
+
+### Environment
+
+- **Commit**: `d1348139` (the tree the three invocations below ran at; this record is the commit after it).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (the optimised `release` profile).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs, 248 GiB of memory). The log of (d) is on the host's root volume, ext4 on an NVMe-attached cloud volume. The host is shared, so the command was run three times back to back and all three outputs are below.
+
+### Decided
+
+1. **Every request under a grant is compared with its job's fence.** The look adds 0.7 to 0.8 ns to the check (38.4 ns in all three runs against 37.6 to 37.7 ns without it). It is what stops a superseded placement's handle on another connection while its grant has not expired.
+2. **The fence a grant raises is committed, not kept in memory.** A job's first presentation on a shard takes 4.3 to 4.4 ms at the median, and a durable `DictPut` on the same log takes 4.1 to 4.3 ms in the same runs: the difference is between 0.1% and 4.0%, and the ranges of the rounds overlap in all three. So the raise costs one commit and nothing measurable beyond it. It is paid once for each placement of a job on each shard it has a grant for; the same grant presented again commits nothing and takes 0.12 ms at the median. Kept in memory instead, the fence would be gone after a restart or a leader change until the current placement presented again, and the superseded placement's unexpired grant would be accepted in between.
+3. **(c) is unchanged by the raise on a log in memory**: 67 to 75 µs at the median, against 65 to 75 µs in the section above.
+
+### Not measured
+
+- **A Raft group.** There the raise is a quorum commit and not one local `fdatasync`; (d) is a single node. The comparison that carries over is that it costs what any other durable write costs on that deployment.
+- **A disk other than this one.** One commit here is about 4 ms; the raise follows whatever the log's commit costs.
+- **Why the repeated presentation in (d) is slower than a presentation in (c)** (122 µs against 67 to 75 µs at the median, with rounds from 65 to 346 µs), when it does less. The rounds of (d) alternate with ones that sleep in `fdatasync`; I did not separate that effect.
+- **arm64**, a host that is not shared, a real network.
+
+### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.5 to 35.0]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.6 ns  [37.4 to 38.0]  +8.2% of the first row's median
+  clock + check, grant of 64 entries                 57.5 ns  [57.1 to 57.9]  +65.5% of the first row's median
+  clock + check + fence, grant of 1 entry            38.4 ns  [38.1 to 38.7]  +10.6% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.1 us  [24.7 to 40.5]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.0 us  [24.5 to 32.3]  -4.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        26.1 us  [24.7 to 32.3]  +0.2% of the first row's median
+  RingAppend, api peer, no grant                     26.7 us  [24.6 to 42.3]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       27.0 us  [24.5 to 38.3]  +1.0% of the first row's median
+  RingAppend, worker under a grant of 64 entries       26.9 us  [24.8 to 35.1]  +0.8% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 71.9 us  [64.8 to 89.8]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5121.5 us  [5067.8 to 5144.8]  +7019.4% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     4328.4 us  [4039.0 to 4635.6]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       122.5 us  [65.5 to 267.9]  -97.2% of the first row's median
+  a durable DictPut, api peer                      4325.8 us  [4052.6 to 4679.8]  -0.1% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.4 to 35.1]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.7 ns  [37.4 to 38.1]  +8.4% of the first row's median
+  clock + check, grant of 64 entries                 57.6 ns  [57.3 to 58.1]  +65.9% of the first row's median
+  clock + check + fence, grant of 1 entry            38.4 ns  [38.2 to 38.9]  +10.5% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.8 us  [24.9 to 31.6]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.8 us  [25.0 to 36.1]  -3.7% of the first row's median
+  DictGet, worker under a grant of 64 entries        25.8 us  [24.5 to 31.8]  -3.7% of the first row's median
+  RingAppend, api peer, no grant                     26.2 us  [24.8 to 33.7]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       27.6 us  [25.0 to 39.1]  +5.4% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.7 us  [24.9 to 32.8]  -1.7% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 67.3 us  [55.7 to 93.9]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5124.1 us  [5076.2 to 5142.1]  +7508.7% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     4281.4 us  [3849.9 to 4705.7]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       122.7 us  [66.5 to 342.4]  -97.1% of the first row's median
+  a durable DictPut, api peer                      4109.0 us  [3704.3 to 4399.5]  -4.0% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.5 to 35.1]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.6 ns  [37.4 to 38.3]  +8.4% of the first row's median
+  clock + check, grant of 64 entries                 57.6 ns  [57.3 to 58.2]  +65.9% of the first row's median
+  clock + check + fence, grant of 1 entry            38.4 ns  [38.2 to 39.0]  +10.7% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        25.2 us  [24.3 to 34.8]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.0 us  [24.3 to 30.9]  -1.0% of the first row's median
+  DictGet, worker under a grant of 64 entries        25.5 us  [24.7 to 32.0]  +1.1% of the first row's median
+  RingAppend, api peer, no grant                     25.6 us  [24.4 to 38.2]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       26.2 us  [24.8 to 33.2]  +2.3% of the first row's median
+  RingAppend, worker under a grant of 64 entries       27.0 us  [24.9 to 45.7]  +5.5% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 74.7 us  [65.7 to 98.0]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5123.0 us  [5058.8 to 5145.3]  +6760.7% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     4380.8 us  [4194.3 to 4704.8]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       121.9 us  [66.3 to 346.2]  -97.2% of the first row's median
+  a durable DictPut, api peer                      4314.7 us  [4107.6 to 4684.6]  -1.5% of the first row's median
+```
