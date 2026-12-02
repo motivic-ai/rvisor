@@ -326,6 +326,10 @@ jobs:
       - name: Vivid tests that boot Linux must have booted it, not skipped
         if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         timeout-minutes: 5
+        env:
+          # With one test thread the harness prints a test's name before its output, so neither
+          # the pass line nor the confirmation line would be a line of its own.
+          RUST_TEST_THREADS: "2"
         run: |
           set -euo pipefail
           if ! { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then

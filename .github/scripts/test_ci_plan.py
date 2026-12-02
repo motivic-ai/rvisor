@@ -83,12 +83,16 @@ class Plan(unittest.TestCase):
             "crates/rvisor-vivid/src/lib.rs",
             "crates/rvisor-kernel-platform/src/lib.rs",
             "crates/rvisor-guest/src/bin/rvisor-vivid-agent.rs",
+            "crates/rvisor-protocol/src/lib.rs",
         ):
             check, tests, test_filter, _stack, _warden, _gpu, vivid = ci_plan.plan([path])
             self.assertTrue(check, path)
             self.assertEqual(tests, "--workspace", path)
             self.assertTrue(vivid, path)
             self.assertIn("package(rvisor-vivid)", test_filter, path)
+
+        _, _, _, _, _, _, newc_vivid = ci_plan.plan(["crates/xtask/src/newc.rs"])
+        self.assertTrue(newc_vivid)
 
         _, _, _, _, _, _, lease_vivid = ci_plan.plan(["crates/rvisor-lease/src/lib.rs"])
         self.assertFalse(lease_vivid)
