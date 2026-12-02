@@ -1865,6 +1865,7 @@ impl VfsSnapshot {
                                 }
                             }
                             guard.restored_ofds.push(fh);
+                            ops.snapshot_restored(thread, fh, backend_id, backend_aux);
                             continue;
                         }
                         Err(e) => {
