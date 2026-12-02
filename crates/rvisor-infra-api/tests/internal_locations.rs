@@ -20,6 +20,7 @@ use rvisor_protocol::{
 };
 
 const ADMIN: &str = "admin-locations";
+const SIGNER: &str = "signer-locations";
 const REGION: u8 = 3;
 const TERM: LeaderTerm = LeaderTerm(1);
 
@@ -45,6 +46,7 @@ impl Fixture {
                 ApiBackend::EmbeddedLog(log.clone()),
             )
             .with_api_key(Some(ADMIN.into()))
+            .with_ingress_signer_token(Some(SIGNER.into()))
             .with_tenants(tenants),
         )
         .unwrap();
@@ -282,7 +284,7 @@ fn a_placement_on_a_worker_nobody_registered_is_unavailable() {
 }
 
 #[test]
-fn only_the_admin_key_reads_a_location() {
+fn the_admin_key_and_the_ingress_signer_token_read_a_location() {
     let mut f = Fixture::new();
     let job = f.job(0, [0; 4]);
     f.worker(77, "10.0.0.7:7000");
@@ -291,8 +293,12 @@ fn only_the_admin_key_reads_a_location() {
 
     assert_eq!(f.request("GET", &path, None).0, 401);
     assert_eq!(f.request("GET", &path, Some(&f.tenant_key)).0, 403);
-    assert_eq!(f.request("GET", &path, Some(ADMIN)).0, 200);
+    assert_eq!(f.request("GET", &path, Some("not-a-key")).0, 401);
+    let admin = f.request("GET", &path, Some(ADMIN));
+    assert_eq!(admin.0, 200);
+    assert_eq!(f.request("GET", &path, Some(SIGNER)), admin);
     assert_eq!(f.request("POST", &path, Some(ADMIN)).0, 405);
+    assert_eq!(f.request("POST", &path, Some(SIGNER)).0, 405);
     assert_eq!(
         f.request("GET", "/v1/internal/locations/not-a-job", Some(ADMIN))
             .0,
