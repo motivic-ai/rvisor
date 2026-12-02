@@ -4,6 +4,9 @@
 //! with independent per-item replies, fencing, cancellation tombstones,
 //! termination routing, drain handling, and exit outbox delivery.
 
+mod exec;
+pub use exec::{EXEC_REPLAY_CACHE_CAPACITY, ExecReplayCache, ExecReplayError};
+
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -822,6 +825,8 @@ pub struct WorkerShared {
     shutdown_cv: Condvar,
     shutdown: AtomicBool,
     in_flight_snapshots: AtomicUsize,
+    in_flight_execs: AtomicUsize,
+    exec_replay: Mutex<exec::ExecReplayCache>,
     next_corr_id: AtomicU64,
     next_snapshot_id: AtomicU64,
 }
@@ -1172,6 +1177,8 @@ impl WorkerShared {
             shutdown_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             in_flight_snapshots: AtomicUsize::new(0),
+            in_flight_execs: AtomicUsize::new(0),
+            exec_replay: Mutex::new(exec::ExecReplayCache::new()),
             next_corr_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
         }))
@@ -2508,6 +2515,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         shutdown_cv: Condvar::new(),
         shutdown: AtomicBool::new(false),
         in_flight_snapshots: AtomicUsize::new(0),
+        in_flight_execs: AtomicUsize::new(0),
+        exec_replay: Mutex::new(exec::ExecReplayCache::new()),
         next_corr_id: AtomicU64::new(1_000_000),
         next_snapshot_id: AtomicU64::new(1),
     });
@@ -2860,7 +2869,7 @@ fn run_connection_loop(
 
         let (hdr, msg) = frame;
         // An inbound `--listen` peer may deliver only what the API sends there: direct
-        // terminate, snapshot, and console requests (all gated by `peer_auth`: HMAC-SHA256 when
+        // terminate, snapshot, exec, and console requests (all gated by `peer_auth`: HMAC-SHA256 when
         // `--peer-key-file` is set, loopback-only otherwise; issue #419). Everything else arrives
         // on the outbound control-plane session the worker opened itself.
         if is_inbound_peer
@@ -2872,11 +2881,28 @@ fn run_connection_loop(
                     | WorkerMessage::AuthenticatedSnapshotRequest(_)
                     | WorkerMessage::ConsoleAttachRequest(_)
                     | WorkerMessage::ConsoleReadRequest(_)
+                    | WorkerMessage::ExecRequest(_)
             )
         {
             continue;
         }
+        let exec_authorized = is_inbound_peer
+            && matches!(msg, WorkerMessage::ExecRequest(_))
+            && shared.inbound_peer_authorized(&stream, &msg);
         match msg {
+            WorkerMessage::ExecRequest(req) if is_inbound_peer => {
+                let job_id = req.job_id;
+                let response = rvisor_protocol::WorkerExecResponse {
+                    job_id,
+                    result: exec::run(&shared, req, exec_authorized),
+                };
+                return crate::wire::write_worker_frame_with_version(
+                    &mut stream,
+                    rvisor_protocol::PROTOCOL_VERSION,
+                    &WorkerMessage::ExecResponse(response),
+                    hdr.correlation_id,
+                );
+            }
             WorkerMessage::SpawnBatch(batch) => {
                 if let Err(err) = handle_spawn_batch(&shared, &writer, hdr.correlation_id, batch) {
                     eprintln!("rvisor-worker: journal persistence error during SpawnBatch: {err}");
@@ -5259,6 +5285,8 @@ mod tests {
             shutdown_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             in_flight_snapshots: AtomicUsize::new(0),
+            in_flight_execs: AtomicUsize::new(0),
+            exec_replay: Mutex::new(exec::ExecReplayCache::new()),
             next_corr_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
         })
@@ -6464,6 +6492,136 @@ mod tests {
                     .contains(&(JobId::new(1, i as u64 + 1), PlacementEpoch(1)))
             );
         }
+    }
+
+    #[test]
+    fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
+        use rvisor_protocol::{
+            EXEC_REQUEST_WINDOW_MS, JobLimits, JobRuntime, WardenExec, WardenExecResult,
+            WorkerExecRequest,
+        };
+        let tmp = TestTempDir::new("rvisor-unit-exec-replay");
+        let shared = make_test_shared(
+            &tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        );
+        *shared.exec_replay.lock().unwrap() =
+            ExecReplayCache::with_capacity_and_window(2, EXEC_REQUEST_WINDOW_MS);
+
+        let make_req_for = |job_id: JobId, id: u8, issued: u64| WorkerExecRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch: PlacementEpoch(1),
+            request_id: [id; 16],
+            issued_unix_ms: issued,
+            exec: WardenExec {
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: None,
+                timeout_ms: 1000,
+            },
+            auth: [0; 32],
+        };
+        let t0 = 1_700_000_000_000u64;
+
+        // Missing or unready sandboxes must fail placement lookup without consuming a replay entry.
+        assert!(matches!(
+            exec::run_at(&shared, make_req_for(JobId::new(0, 99), 9, t0), true, t0),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        assert_eq!(shared.exec_replay.lock().unwrap().len(), 0);
+
+        let add_sandbox = |job_id: JobId, ready: bool| {
+            let control = Arc::new(SandboxControl::new());
+            if ready {
+                control.mark_ready();
+            }
+            shared.state.lock().unwrap().sandboxes.insert(
+                job_id,
+                ActiveSandboxEntry {
+                    record: ActiveSandboxRecord {
+                        job_id,
+                        request_id: [0; 16],
+                        attempt: Attempt(1),
+                        epoch: PlacementEpoch(1),
+                        worker_id: 1,
+                        limits: JobLimits {
+                            cpu_millis: 100,
+                            memory_mib: 64,
+                        },
+                        deadline_unix_ms: u64::MAX,
+                        control_socket_path: tmp.0.join(format!("no-{}.sock", job_id.sequence)),
+                        exit_journal_path: tmp.0.join(format!("exit-{}.bin", job_id.sequence)),
+                        runtime: JobRuntime::Rvisor,
+                        is_image_build: false,
+                    },
+                    control,
+                    console: None,
+                    tenant_id: 1,
+                    is_checkpointable: true,
+                    has_gpu: false,
+                },
+            );
+        };
+        add_sandbox(JobId::new(0, 2), false);
+        assert!(matches!(
+            exec::run_at(&shared, make_req_for(JobId::new(0, 2), 9, t0), true, t0),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        assert_eq!(shared.exec_replay.lock().unwrap().len(), 0);
+
+        // Out-of-window fails with -74 before placement lookup.
+        assert!(matches!(
+            exec::run_at(
+                &shared,
+                make_req_for(JobId::new(0, 99), 9, t0 + EXEC_REQUEST_WINDOW_MS + 1),
+                true,
+                t0,
+            ),
+            WardenExecResult::Failed { code: -74, ref message }
+                if message.contains("time window")
+        ));
+
+        let ready_job = JobId::new(0, 1);
+        add_sandbox(ready_job, true);
+        let make_req = |id: u8, issued: u64| make_req_for(ready_job, id, issued);
+
+        // Admitted into the replay cache (reaches warden connect, which fails with -5 on missing sock).
+        assert!(matches!(
+            exec::run_at(&shared, make_req(1, t0), true, t0),
+            WardenExecResult::Failed { code: -5, .. }
+        ));
+        assert!(matches!(
+            exec::run_at(&shared, make_req(2, t0), true, t0),
+            WardenExecResult::Failed { code: -5, .. }
+        ));
+        // Cache is full of live entries -> refuses with -16 (busy) without evicting id 1 or 2.
+        assert!(matches!(
+            exec::run_at(&shared, make_req(3, t0), true, t0),
+            WardenExecResult::Failed { code: -16, .. }
+        ));
+        // Live entries 1 and 2 are still present (duplicate -> -74, not -16).
+        assert!(matches!(
+            exec::run_at(&shared, make_req(1, t0), true, t0),
+            WardenExecResult::Failed { code: -74, ref message }
+                if message.contains("duplicate")
+        ));
+        // At exact expiry boundary (t0 + window), entries are still live -> still busy (-16).
+        let at_edge = t0 + EXEC_REQUEST_WINDOW_MS;
+        assert!(matches!(
+            exec::run_at(&shared, make_req(3, at_edge), true, at_edge),
+            WardenExecResult::Failed { code: -16, .. }
+        ));
+        // One millisecond past expiry, entries 1 and 2 age out and id 3 is admitted.
+        let after = at_edge + 1;
+        assert!(matches!(
+            exec::run_at(&shared, make_req(3, after), true, after),
+            WardenExecResult::Failed { code: -5, .. }
+        ));
+        assert_eq!(shared.exec_replay.lock().unwrap().len(), 1);
     }
 
     #[test]

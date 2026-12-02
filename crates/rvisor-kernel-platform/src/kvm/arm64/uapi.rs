@@ -10,7 +10,6 @@ pub(super) const KVM_CAP_ARM_PSCI_0_2: c_long = 102;
 pub(super) const KVM_CAP_ARM_VM_IPA_SIZE: c_long = 165;
 pub(super) const KVM_CAP_ARM_NISV_TO_USER: c_long = 177;
 pub(super) const KVM_CAP_ARM_INJECT_EXT_DABT: c_long = 178;
-pub(super) const KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP: c_long = 225;
 
 // Ioctl numbers (`include/uapi/linux/kvm.h`, `arch/arm64/include/uapi/asm/kvm.h`).
 pub(super) const KVM_GET_VCPU_EVENTS: c_long = 0x8040_ae9f;
