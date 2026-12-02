@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SandboxGrid } from './components/SandboxGrid';
 import { sandboxRowElementId } from './components/SandboxRow';
-import { jobIdText } from './jobIdText';
+import { jobIdText, workerIdText } from './jobIdText';
 import { dashInstrumentation, resetRowRenderCount } from './metrics';
 import { SandboxStore } from './store';
 import type { RawSandbox } from './types';
@@ -20,7 +20,7 @@ function makeRows(count: number): RawSandbox[] {
       state: 'running',
       runtime: 'rvisor',
       tenant_id: 1,
-      worker_id: (i % 8) + 1,
+      worker_id: workerIdText((i % 8) + 1),
       attempt: 1,
       epoch: 1,
       control_endpoint: `127.0.0.1:${4101 + (i % 8)}`,
