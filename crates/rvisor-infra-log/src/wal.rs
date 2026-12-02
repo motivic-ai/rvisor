@@ -273,9 +273,7 @@ impl<F: WalSink> WalStorage<F> {
             .sink_seek(SeekFrom::Start(self.committed_file_len));
     }
 
-    pub(crate) fn append(&mut self, record: &WalRecord) -> Result<(), LogError> {
-        let mut frame = [0u8; STACK_FRAME_CAP];
-        let len = encode_wal_frame(record, &mut frame)?;
+    fn append_encoded(&mut self, bytes: &[u8]) -> Result<(), LogError> {
         match self.sync_mode {
             SyncMode::Always => {
                 if !self.buf.is_empty() {
@@ -283,39 +281,45 @@ impl<F: WalSink> WalStorage<F> {
                 }
                 if let Err(err) = self
                     .file
-                    .sink_write_all(&frame[..len])
+                    .sink_write_all(bytes)
                     .and_then(|()| self.sync_data_file())
                 {
                     self.rollback_to_committed();
                     return Err(LogError::Io(err));
                 }
-                self.committed_file_len += len as u64;
+                self.committed_file_len += bytes.len() as u64;
             }
             SyncMode::Buffered => {
-                if self.buf.len() + len >= self.buf_threshold {
-                    // Flush existing committed frames BEFORE buffering the new frame so a
-                    // transient I/O error never leaves an uncommitted frame in `self.buf`.
+                if self.buf.len() + bytes.len() >= self.buf_threshold {
+                    // Flush existing committed frames BEFORE buffering or writing the new
+                    // bytes so an I/O error never leaves an uncommitted prefix in `self.buf`.
                     if !self.buf.is_empty() {
                         self.flush()?;
                     }
-                    if len >= self.buf_threshold {
-                        if let Err(err) = self.file.sink_write_all(&frame[..len]) {
+                    if bytes.len() >= self.buf_threshold {
+                        if let Err(err) = self.file.sink_write_all(bytes) {
                             self.rollback_to_committed();
                             return Err(LogError::Io(err));
                         }
-                        self.committed_file_len += len as u64;
+                        self.committed_file_len += bytes.len() as u64;
                         return Ok(());
                     }
                 }
-                self.buf.extend_from_slice(&frame[..len]);
+                self.buf.extend_from_slice(bytes);
             }
         }
         Ok(())
     }
 
-    /// Append a batch of records in one contiguous write and (under [`SyncMode::Always`])
-    /// a single `fdatasync`. On any write or sync error, rolls back the entire batch so no
-    /// partial suffix remains committed in the WAL.
+    pub(crate) fn append(&mut self, record: &WalRecord) -> Result<(), LogError> {
+        let mut frame = [0u8; STACK_FRAME_CAP];
+        let len = encode_wal_frame(record, &mut frame)?;
+        self.append_encoded(&frame[..len])
+    }
+
+    /// Append a batch of records atomically as one encoded slice (with a single
+    /// `fdatasync` under [`SyncMode::Always`]). On any write or sync error, rolls back
+    /// the entire batch so neither a buffered nor a written prefix survives.
     pub(crate) fn append_batch(&mut self, records: &[WalRecord]) -> Result<(), LogError> {
         if records.is_empty() {
             return Ok(());
@@ -323,35 +327,13 @@ impl<F: WalSink> WalStorage<F> {
         if records.len() == 1 {
             return self.append(&records[0]);
         }
-        match self.sync_mode {
-            SyncMode::Always => {
-                if !self.buf.is_empty() {
-                    self.flush()?;
-                }
-                let mut encoded = Vec::with_capacity(records.len() * 128);
-                let mut frame = [0u8; STACK_FRAME_CAP];
-                for record in records {
-                    let len = encode_wal_frame(record, &mut frame)?;
-                    encoded.extend_from_slice(&frame[..len]);
-                }
-                if let Err(err) = self
-                    .file
-                    .sink_write_all(&encoded)
-                    .and_then(|()| self.sync_data_file())
-                {
-                    self.rollback_to_committed();
-                    return Err(LogError::Io(err));
-                }
-                self.committed_file_len += encoded.len() as u64;
-                Ok(())
-            }
-            SyncMode::Buffered => {
-                for record in records {
-                    self.append(record)?;
-                }
-                Ok(())
-            }
+        let mut encoded = Vec::with_capacity(records.len() * 128);
+        let mut frame = [0u8; STACK_FRAME_CAP];
+        for record in records {
+            let len = encode_wal_frame(record, &mut frame)?;
+            encoded.extend_from_slice(&frame[..len]);
         }
+        self.append_encoded(&encoded)
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), LogError> {
@@ -776,6 +758,7 @@ mod tests {
     struct FaultFile {
         file: File,
         fail_write_after_bytes: Option<usize>,
+        fail_write_after_total_bytes: Option<usize>,
         fail_sync: bool,
         set_len_calls: usize,
         seek_calls: usize,
@@ -786,6 +769,7 @@ mod tests {
             Self {
                 file,
                 fail_write_after_bytes: None,
+                fail_write_after_total_bytes: None,
                 fail_sync: false,
                 set_len_calls: 0,
                 seek_calls: 0,
@@ -795,6 +779,18 @@ mod tests {
 
     impl WalSink for FaultFile {
         fn sink_write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            if let Some(remaining) = self.fail_write_after_total_bytes.as_mut() {
+                if buf.len() > *remaining {
+                    let to_write = *remaining;
+                    *remaining = 0;
+                    if to_write > 0 {
+                        Write::write_all(&mut self.file, &buf[..to_write])?;
+                    }
+                    return Err(std::io::Error::other("injected write_all failure"));
+                }
+                *remaining -= buf.len();
+                return Write::write_all(&mut self.file, buf);
+            }
             if let Some(prefix_len) = self.fail_write_after_bytes {
                 let to_write = prefix_len.min(buf.len());
                 if to_write > 0 {
@@ -949,6 +945,190 @@ mod tests {
         let (_, _, records, valid_len) = load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
         assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
         assert_eq!(records, vec![term_record(1, 2), term_record(2, 3)]);
+    }
+
+    #[test]
+    fn wal_append_batch_atomic_in_always_mode() {
+        let tmp = TempDir::new("rvisor-wal-batch-always");
+        let wal_path = tmp.0.join(WAL_FILE_NAME);
+        let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+        let mut storage = WalStorage {
+            dir: tmp.0.clone(),
+            shard_id: 0,
+            sync_mode: SyncMode::Always,
+            buf_threshold: STACK_FRAME_CAP,
+            buf: Vec::new(),
+            file: FaultFile::new(file),
+            committed_file_len: WAL_HEADER_LEN as u64,
+            sync_count: Arc::new(AtomicU64::new(0)),
+            sync_hook: None,
+        };
+
+        // Commit record 1 (28 bytes) cleanly.
+        storage.append(&term_record(1, 2)).unwrap();
+        let len_after_1 = storage.committed_file_len;
+        assert_eq!(len_after_1, (WAL_HEADER_LEN + 28) as u64);
+
+        // Inject a failure 36 bytes into the batch write (all 28 bytes of r1 + 8 bytes of r2).
+        storage.file.fail_write_after_total_bytes = Some(36);
+        let err = storage
+            .append_batch(&[term_record(2, 3), term_record(3, 4)])
+            .unwrap_err();
+        assert!(matches!(err, LogError::Io(_)));
+        assert_eq!(storage.committed_file_len, len_after_1);
+        assert!(storage.buf.is_empty());
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), len_after_1);
+        assert_eq!(storage.file.file.stream_position().unwrap(), len_after_1);
+
+        // Following batch succeeds and reopen replays strictly monotonic committed records.
+        storage.file.fail_write_after_total_bytes = None;
+        storage
+            .append_batch(&[term_record(2, 10), term_record(3, 11)])
+            .unwrap();
+        drop(storage);
+
+        let (_, _, records, valid_len) = load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+        assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
+        assert_eq!(
+            records,
+            vec![term_record(1, 2), term_record(2, 10), term_record(3, 11)]
+        );
+        let reopened = crate::ShardLog::open(&tmp.0, 0, LeaderTerm(1)).unwrap();
+        assert_eq!(reopened.log_index(), 3);
+        assert_eq!(reopened.leader_term(), LeaderTerm(11));
+    }
+
+    #[test]
+    fn wal_append_batch_atomic_in_buffered_mode() {
+        // Case 1: prior committed record in self.buf (28B), buf_threshold = 48.
+        {
+            let tmp = TempDir::new("rvisor-wal-batch-buffered-preflush");
+            let wal_path = tmp.0.join(WAL_FILE_NAME);
+            let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+            let mut storage = WalStorage {
+                dir: tmp.0.clone(),
+                shard_id: 0,
+                sync_mode: SyncMode::Buffered,
+                buf_threshold: 48,
+                buf: Vec::with_capacity(48),
+                file: FaultFile::new(file),
+                committed_file_len: WAL_HEADER_LEN as u64,
+                sync_count: Arc::new(AtomicU64::new(0)),
+                sync_hook: None,
+            };
+
+            // r0 sits buffered (28B).
+            storage.append(&term_record(1, 2)).unwrap();
+            assert_eq!(storage.buf.len(), 28);
+            assert_eq!(storage.committed_file_len, WAL_HEADER_LEN as u64);
+
+            // If flushing prior buf fails, nothing of the new batch is buffered or written.
+            storage.file.fail_write_after_total_bytes = Some(10);
+            let err = storage
+                .append_batch(&[term_record(2, 3), term_record(3, 4)])
+                .unwrap_err();
+            assert!(matches!(err, LogError::Io(_)));
+            assert_eq!(storage.buf.len(), 28);
+            assert_eq!(storage.committed_file_len, WAL_HEADER_LEN as u64);
+            assert_eq!(
+                fs::metadata(&wal_path).unwrap().len(),
+                WAL_HEADER_LEN as u64
+            );
+            assert_eq!(
+                storage.file.file.stream_position().unwrap(),
+                WAL_HEADER_LEN as u64
+            );
+
+            // Let prior buf (28B) flush cleanly, then fail on the write carrying the batch.
+            storage.file.fail_write_after_total_bytes = Some(28 + 10);
+            let err = storage
+                .append_batch(&[term_record(2, 3), term_record(3, 4)])
+                .unwrap_err();
+            assert!(matches!(err, LogError::Io(_)));
+            let len_after_r0 = (WAL_HEADER_LEN + 28) as u64;
+            assert!(
+                storage.buf.is_empty(),
+                "failed batch must not leave a buffered prefix"
+            );
+            assert_eq!(storage.committed_file_len, len_after_r0);
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), len_after_r0);
+            assert_eq!(storage.file.file.stream_position().unwrap(), len_after_r0);
+
+            // Following batch succeeds and reopen replays strictly monotonic committed records.
+            storage.file.fail_write_after_total_bytes = None;
+            storage
+                .append_batch(&[term_record(2, 10), term_record(3, 11)])
+                .unwrap();
+            storage.sync().unwrap();
+            drop(storage);
+
+            let (_, _, records, valid_len) =
+                load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
+            assert_eq!(
+                records,
+                vec![term_record(1, 2), term_record(2, 10), term_record(3, 11)]
+            );
+            let reopened = crate::ShardLog::open(&tmp.0, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(reopened.log_index(), 3);
+            assert_eq!(reopened.leader_term(), LeaderTerm(11));
+        }
+
+        // Case 2: direct-write path in Buffered (buf_threshold = 24 < 28B frame),
+        // failing 36 bytes into a 56-byte two-record batch (inside the second record).
+        {
+            let tmp = TempDir::new("rvisor-wal-batch-buffered-direct");
+            let wal_path = tmp.0.join(WAL_FILE_NAME);
+            let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+            let mut storage = WalStorage {
+                dir: tmp.0.clone(),
+                shard_id: 0,
+                sync_mode: SyncMode::Buffered,
+                buf_threshold: 24,
+                buf: Vec::with_capacity(24),
+                file: FaultFile::new(file),
+                committed_file_len: WAL_HEADER_LEN as u64,
+                sync_count: Arc::new(AtomicU64::new(0)),
+                sync_hook: None,
+            };
+
+            storage.append(&term_record(1, 2)).unwrap();
+            let len_after_1 = storage.committed_file_len;
+            assert_eq!(len_after_1, (WAL_HEADER_LEN + 28) as u64);
+            assert!(storage.buf.is_empty());
+
+            // 36 bytes allows all of r1 (28B) plus 8B of r2 before failing.
+            storage.file.fail_write_after_total_bytes = Some(36);
+            let err = storage
+                .append_batch(&[term_record(2, 3), term_record(3, 4)])
+                .unwrap_err();
+            assert!(matches!(err, LogError::Io(_)));
+            assert!(storage.buf.is_empty());
+            assert_eq!(storage.committed_file_len, len_after_1);
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), len_after_1);
+            assert_eq!(storage.file.file.stream_position().unwrap(), len_after_1);
+
+            storage.file.fail_write_after_total_bytes = None;
+            storage
+                .append_batch(&[term_record(2, 20), term_record(3, 21)])
+                .unwrap();
+            storage.sync().unwrap();
+            drop(storage);
+
+            let (_, _, records, valid_len) =
+                load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
+            assert_eq!(
+                records,
+                vec![term_record(1, 2), term_record(2, 20), term_record(3, 21)]
+            );
+            let reopened = crate::ShardLog::open(&tmp.0, 0, LeaderTerm(1)).unwrap();
+            assert_eq!(reopened.log_index(), 3);
+            assert_eq!(reopened.leader_term(), LeaderTerm(21));
+        }
     }
 
     #[test]
