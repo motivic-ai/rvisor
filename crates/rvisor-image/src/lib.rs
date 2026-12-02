@@ -9,6 +9,7 @@
 
 pub mod build;
 pub mod context_upload;
+pub mod corpus;
 pub mod delta;
 pub mod dockerfile;
 pub mod error;
@@ -38,6 +39,11 @@ pub use context_upload::{
     MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult, TarContextResult,
     commit as commit_context, data_blob_id, index_blob_id, ingest_tar as ingest_context_tar,
     listing as context_listing, missing as missing_context_digests, put_files as put_context_files,
+};
+pub use corpus::{
+    CORPUS_MANIFEST_FORMAT, CORPUS_MTIME_EPOCH, CORPUS_SAMPLE_FILES, CORPUS_XATTR_NAME,
+    CorpusContent, CorpusDigest, CorpusFile, CorpusKind, CorpusManifest, CorpusSpec, CorpusSymlink,
+    DEFAULT_CORPUS_SEED,
 };
 pub use delta::{
     DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,
