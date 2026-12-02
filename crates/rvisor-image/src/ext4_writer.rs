@@ -326,7 +326,7 @@ struct Entry<'a> {
     hash: u32,
 }
 
-const fn file_type(kind: InodeKind) -> u8 {
+pub(crate) const fn file_type(kind: InodeKind) -> u8 {
     match kind {
         InodeKind::Regular => 1,
         InodeKind::Directory => 2,

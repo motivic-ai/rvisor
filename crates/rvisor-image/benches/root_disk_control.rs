@@ -9,10 +9,13 @@
 //! disk by this crate's own writer and then by `mke2fs` and `debugfs`, each with `e2fsck` and
 //! three files read back, the tool-built disk as an extent tree in the store, the base file on a
 //! worker with an empty cache, a private copy per job, and a capture after a few pages are
-//! written. Each line has the wall and CPU time, this process's peak memory and the bytes it had
-//! read from and written to a block device (the tools are separate processes, counted in the CPU
-//! time only). Everything is under a new directory in `--work`, removed at the end unless
-//! `--keep` is given. Nothing here boots a guest.
+//! written. Then the other shape of root: the image as one read-only EROFS lower (`fsck.erofs`
+//! over it where erofs-utils is installed), the lower as an extent tree in the store, its file
+//! on a worker with an empty cache, and an empty ext4 upper per job in place of a copy. Each
+//! line has the wall and CPU time, this process's peak memory and the bytes it had read from and
+//! written to a block device (the tools are separate processes, counted in the CPU time only).
+//! Everything is under a new directory in `--work`, removed at the end unless `--keep` is given.
+//! Nothing here boots a guest.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -42,8 +45,8 @@ mod linux {
     use rvisor_blob::{BlobId, ExtentTree, LocalDirStore};
     use rvisor_image::{
         CorpusDigest, CorpusSpec, DEFAULT_CORPUS_SEED, ImageConfig, ImageReader, IngestOptions,
-        RootDiskOptions, RootDiskWriter, build_root_disk, ingest_rootfs_tar, min_root_disk_size,
-        root_disk_tools,
+        RootDiskOptions, RootDiskWriter, build_root_disk, build_root_lower, build_root_upper,
+        ingest_rootfs_tar, min_root_disk_size, root_disk_tools,
     };
     use rvisor_worker_pager::{
         BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, PagerError, ResolvedRange,
@@ -507,6 +510,90 @@ mod linux {
                         s.index_bytes_written,
                         s.subtrees_reused,
                         store.0 - store_after_publish
+                    )
+                },
+            )?;
+        }
+        // The lower's phases use none of the copies, and a large corpus would not fit beside them.
+        for (disk, path) in job_disks {
+            drop(disk);
+            if !keep {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        if !keep {
+            let _ = fs::remove_file(&disk_path);
+        }
+
+        // The other shape: one read-only EROFS lower for every job of the image, and an empty
+        // ext4 upper per job in place of a copy.
+        let lower_path = dir.path.join("root-lower.erofs");
+        phase(
+            "image_to_erofs",
+            || build_root_lower(&store, &image_id, &[], &lower_path).map_err(|e| text(&e)),
+            |s| {
+                format!(
+                    "size_bytes={} allocated_bytes={} meta_bytes={} inodes={} xattrs={}",
+                    s.size_bytes, s.allocated_bytes, s.meta_bytes, s.inode_count, s.xattr_count
+                )
+            },
+        )?;
+        phase(
+            "check_lower",
+            || {
+                let fsck = Command::new("fsck.erofs")
+                    .arg(&lower_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                match fsck {
+                    Ok(status) if status.success() => Ok("clean"),
+                    Ok(status) => Err(format!("fsck.erofs: {status}")),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok("not_installed"),
+                    Err(err) => Err(format!("fsck.erofs: {err}")),
+                }
+            },
+            |fsck| format!("fsck_erofs={fsck}"),
+        )?;
+        let store_before_lower = tree_bytes(&store_dir).map_err(|e| text(&e))?.0;
+        let lower_file = File::open(&lower_path).map_err(|e| text(&e))?;
+        let lower_tree = phase(
+            "lower_to_tree",
+            || {
+                let (tree, stats) =
+                    write_disk_tree(&store, &lower_file, DiskTreeWriteOptions::default())
+                        .map_err(|e| text(&e))?;
+                Ok((tree, stats, tree_bytes(&store_dir).map_err(|e| text(&e))?))
+            },
+            |(_, s, store)| {
+                format!(
+                    "data_bytes_read={} hole_bytes_skipped={} zero_bytes_skipped={} data_bytes_written={} index_bytes_written={} data_blobs={} index_nodes={} store_bytes_added={}",
+                    s.data_bytes_read, s.hole_bytes_skipped, s.zero_data_bytes_skipped,
+                    s.extent.data_bytes_written, s.extent.index_bytes_written,
+                    s.extent.data_blobs_written, s.extent.index_nodes_written,
+                    store.0 - store_before_lower
+                )
+            },
+        )
+        .map(|(tree, _, _)| tree)?;
+        let lower_base = cache
+            .path_for(lower_tree.root_blob())
+            .map_err(|e| text(&e))?;
+        phase(
+            "lower_on_empty_cache",
+            || ensure(&lower_tree),
+            |_| format!("allocated_bytes={}", allocated(&lower_base).unwrap_or(0)),
+        )?;
+        for job in 0..jobs {
+            let path = dir.path.join("jobs").join(format!("upper-{job}.ext4"));
+            phase(
+                "job_upper",
+                || build_root_upper(size_bytes, &path).map_err(|e| text(&e)),
+                |()| {
+                    format!(
+                        "job={job} size_bytes={size_bytes} allocated_bytes={}",
+                        allocated(&path).unwrap_or(0)
                     )
                 },
             )?;

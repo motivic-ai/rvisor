@@ -43,3 +43,27 @@ What holds the native writer:
   directory deeper than the current one.
 - `benches/root_disk_control.rs` runs both writers in one invocation; its record is in
   `BENCHMARKS.md`.
+
+## A shared lower and a private upper (`build_root_lower`, `build_root_upper`, `erofs_writer`)
+
+The other shape of a Vivid root: one read-only EROFS image per image, the same file for every job,
+and per job an empty ext4 with `/upper` and `/work` for overlayfs. `erofs_writer` writes
+uncompressed EROFS with 4 KiB blocks and 64-byte inodes: all metadata first, then each regular
+file as one run of blocks (`FLAT_PLAIN`, which Linux 6.1 also maps under `dax=always`).
+
+What the format asks that a listing does not show:
+
+- The last name of a directory block ends at a zero byte or with the 4 KiB block. The kernel's
+  lookup (`find_target_dirent`) lets it run to the block's end, also in the short last block kept
+  after the inode, where the next inode follows. So a directory that does not end with a block
+  counts one zero byte into its size. `readdir` stops at the size and works without it.
+- `.` and `..` are entries among the others and sorted with them by byte: `!` and `-` come first.
+- Data kept after an inode ends in the block the inode's attributes end in, and an inode does not
+  cross a block.
+- The superblock has block 0 to itself, because its checksum covers the rest of that block.
+
+What checks it: the reader in `tests/root_lower.rs`, written from `fs/erofs` of Linux 6.1, finds
+names by the kernel's two binary searches and runs on every Linux host. `fsck.erofs` and
+`dump.erofs` run where erofs-utils is installed and the tests print `SKIPPED` where it is not,
+which includes CI's image today. The fixture guest kernel is built without
+`CONFIG_EROFS_FS_XATTR`, so a guest mounts a lower and does not see its attributes.

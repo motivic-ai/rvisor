@@ -18,7 +18,7 @@ use rvisor_image::{
 
 #[path = "support/vivid_images.rs"]
 mod vivid_images;
-use vivid_images::{ImageTreeBuilder, NodeSpec, build_synthetic_image};
+use vivid_images::{ImageTreeBuilder, NodeSpec, build_rich_image, build_synthetic_image};
 
 struct TempDir {
     path: PathBuf,
@@ -277,125 +277,6 @@ fn dir_entry_count(dir: &Path) -> usize {
 
 /// Build the comprehensive test image covering all inode types, modes, owners, xattrs, hard links,
 /// sparse files, symlinks, and timestamps.
-fn build_rich_image(
-    store: &LocalDirStore,
-) -> (rvisor_blob::BlobId, rvisor_image::ImageIndex, Vec<u8>) {
-    let mut b = ImageTreeBuilder::new();
-    b.root_spec(NodeSpec::dir(0o755).mtime(1_700_000_000, 0));
-
-    // Nested directories with distinct modes, owners, mtimes, and xattrs.
-    b.add_dir(
-        &[b"etc", b"app"],
-        NodeSpec::dir(0o750)
-            .owner(100, 200)
-            .mtime(315_532_800, 0) // 1980-01-01
-            .xattr(b"user.dir.tag", b"nested-dir-value"),
-    );
-    b.add_dir(&[b"var", b"tmp"], NodeSpec::dir(0o1777).owner(0, 0));
-    b.add_dir(&[b"var", b"shared"], NodeSpec::dir(0o2750).owner(500, 600));
-    // Mode 0000 directory: staging must still be readable/removable by the invoking user!
-    b.add_dir(
-        &[b"opt", b"restricted"],
-        NodeSpec::dir(0o000).owner(1234, 5678),
-    );
-    b.add_file(
-        store,
-        &[b"opt", b"restricted", b"secret"],
-        b"inside-0000-dir",
-        NodeSpec::file(0o000).owner(1234, 5678),
-    );
-
-    // Empty file.
-    b.add_file(
-        store,
-        &[b"empty"],
-        b"",
-        NodeSpec::file(0o644).mtime(0, 0), // 1970-01-01
-    );
-
-    // Multi-megabyte file with non-block-aligned size (3 MiB + 137 bytes).
-    let big_len = 3 * 1024 * 1024 + 137;
-    let mut big_bytes = vec![0u8; big_len];
-    for (i, byte) in big_bytes.iter_mut().enumerate() {
-        *byte = ((i.wrapping_mul(131) ^ (i >> 7) ^ 0x5a) as u8) | 1;
-    }
-    b.add_file(
-        store,
-        &[b"big.bin"],
-        &big_bytes,
-        NodeSpec::file(0o640).owner(1000, 1000),
-    );
-
-    // Sparse-looking file of zeros (2 MiB).
-    b.add_sparse_file(
-        store,
-        &[b"zeros.bin"],
-        2 * 1024 * 1024,
-        &[],
-        NodeSpec::file(0o644),
-    );
-
-    // Short symlink (<= 60 bytes) and long symlink (> 60 bytes).
-    b.add_symlink(
-        &[b"short.lnk"],
-        b"/empty",
-        NodeSpec::symlink()
-            .owner(42, 43)
-            .xattr(b"user.sym.tag", b"short-sym"),
-    );
-    let long_target = format!("/etc/app/{}", "target_segment_".repeat(6));
-    assert!(long_target.len() > 60);
-    b.add_symlink(&[b"long.lnk"], long_target.as_bytes(), NodeSpec::symlink());
-
-    // Hard link pair with setuid mode, non-root owner, and xattrs (security.capability + user.*).
-    let vfs_cap_v2: [u8; 20] = [
-        0x01, 0x00, 0x00, 0x02, // VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE
-        0x00, 0x20, 0x00, 0x00, // CAP_NET_RAW
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    let hard_node = b.add_file(
-        store,
-        &[b"hard", b"a"],
-        b"shared-hardlink-payload",
-        NodeSpec::file(0o4755)
-            .owner(100_000, 200_000)
-            .mtime(4_102_444_800, 123_456_789) // 2100-01-01 + nsec
-            .xattr(XATTR_SECURITY_CAPABILITY, vfs_cap_v2)
-            .xattr(b"user.rvisor.meta", b"val\x00with\xffbinary"),
-    );
-    b.add_hardlink(&[b"hard", b"b"], hard_node);
-
-    // Pre-epoch mtime (-1 = 1969-12-31 23:59:59).
-    b.add_file(
-        store,
-        &[b"pre_epoch"],
-        b"1969",
-        NodeSpec::file(0o644).mtime(-1, 0),
-    );
-
-    // FIFO + hard-linked FIFO pair + char device + block device.
-    let fifo = b.add_fifo(
-        &[b"dev", b"pipe_a"],
-        NodeSpec::file(0o640)
-            .owner(10, 20)
-            .xattr(b"user.fifo.tag", b"fifo-val"),
-    );
-    b.add_hardlink(&[b"dev", b"pipe_b"], fifo);
-
-    b.add_char_device(
-        &[b"dev", b"null"],
-        1,
-        3,
-        NodeSpec::file(0o666)
-            .owner(0, 5)
-            .xattr(b"user.dev.tag", b"chr-val"),
-    );
-    b.add_block_device(&[b"dev", b"loop0"], 7, 0, NodeSpec::file(0o660).owner(0, 6));
-
-    let (id, index) = b.finish(store);
-    (id, index, big_bytes)
-}
-
 #[test]
 fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
     rich_image(RootDiskWriter::Tools);

@@ -30,9 +30,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, BlobStore, Digest};
+use rvisor_blob::{BlobId, BlobStore, Digest, MemoryStore};
 use sha2::{Digest as _, Sha256};
 
+use crate::erofs_writer::{ErofsParams, write_erofs};
 use crate::error::ImageError;
 use crate::ext4_writer::{Ext4Params, write_ext4};
 use crate::format::{
@@ -43,6 +44,10 @@ use crate::reader::{ImageReader, MAX_SYMLINK_DEPTH};
 
 /// Fixed ext4 block size used for Vivid root disks (4 KiB).
 pub const ROOT_DISK_BLOCK_SIZE: u64 = 4096;
+
+/// A root lower's length is a multiple of this, so that the file can also be mapped into a guest
+/// as persistent memory, which takes whole units of 2 MiB.
+pub const ROOT_LOWER_ALIGN: u64 = 2 * 1024 * 1024;
 
 /// Default wall-clock timeout applied to each external tool invocation (`mke2fs`, `debugfs`).
 pub const DEFAULT_ROOT_DISK_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -72,6 +77,8 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 1024 * 1024;
 const ROOT_DISK_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-disk-v1\0";
 const FS_UUID_DOMAIN: &[u8] = b"rvisor-vivid-fs-uuid-v1\0";
 const HASH_SEED_DOMAIN: &[u8] = b"rvisor-vivid-hash-seed-v1\0";
+const ROOT_LOWER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-lower-erofs-v1\0";
+const ROOT_UPPER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-upper-ext4-v1\0";
 
 /// What `mke2fs` reads instead of the host's `mke2fs.conf`. One inode ratio at every size, so
 /// the inode count is `size / 16384` unless `-N` asks for more.
@@ -265,8 +272,16 @@ pub fn root_disk_key(image_id: &BlobId, opts: &RootDiskOptions) -> Digest {
     h.update(ROOT_DISK_KEY_DOMAIN);
     h.update(image_id.to_bytes());
     h.update(opts.size_bytes.to_le_bytes());
-    h.update((opts.overlay.len() as u64).to_le_bytes());
-    for entry in &opts.overlay {
+    hash_overlay(&mut h, &opts.overlay);
+    if opts.writer == RootDiskWriter::Native {
+        h.update(b"native-ext4-v1");
+    }
+    h.finalize().into()
+}
+
+fn hash_overlay(h: &mut Sha256, overlay: &[RootDiskOverlayEntry]) {
+    h.update((overlay.len() as u64).to_le_bytes());
+    for entry in overlay {
         h.update((entry.path.len() as u64).to_le_bytes());
         h.update(entry.path.as_bytes());
         match &entry.kind {
@@ -288,10 +303,6 @@ pub fn root_disk_key(image_id: &BlobId, opts: &RootDiskOptions) -> Digest {
         h.update(entry.uid.to_le_bytes());
         h.update(entry.gid.to_le_bytes());
     }
-    if opts.writer == RootDiskWriter::Native {
-        h.update(b"native-ext4-v1");
-    }
-    h.finalize().into()
 }
 
 /// Estimate the minimum 4 KiB-aligned ext4 disk size in bytes needed to hold `image` plus
@@ -505,6 +516,164 @@ fn build<S: BlobStore + ?Sized>(
         mke2fs_duration,
         debugfs_duration,
     })
+}
+
+// ---------------------------------------------------------------------------
+// A shared read-only lower and a private upper
+// ---------------------------------------------------------------------------
+
+/// Summary statistics returned by [`build_root_lower`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RootLowerStats {
+    /// Deterministic cache key for `(image_id, overlay)`.
+    pub lower_key: Digest,
+    /// Length of the image: what its content takes, up to the next [`ROOT_LOWER_ALIGN`].
+    pub size_bytes: u64,
+    /// On-disk allocated bytes of the output file.
+    pub allocated_bytes: u64,
+    /// The leading bytes that hold every inode, attribute, directory and symlink target; file
+    /// data is everything after them.
+    pub meta_bytes: u64,
+    /// Total reachable inodes.
+    pub inode_count: u64,
+    /// Total logical regular-file bytes.
+    pub file_bytes: u64,
+    /// Total extended attributes.
+    pub xattr_count: u64,
+    /// Total special inodes (`CharDevice`, `BlockDevice`, `Fifo`).
+    pub special_inode_count: u64,
+}
+
+/// Compute the deterministic cache key of the lower built from `(image_id, overlay)`.
+pub fn root_lower_key(image_id: &BlobId, overlay: &[RootDiskOverlayEntry]) -> Digest {
+    let mut h = Sha256::new();
+    h.update(ROOT_LOWER_KEY_DOMAIN);
+    h.update(image_id.to_bytes());
+    hash_overlay(&mut h, overlay);
+    h.finalize().into()
+}
+
+/// Build `image_id` in `store` plus `overlay` as a read-only EROFS image, atomically written to
+/// `out`: the lower of a root whose writes go to a private upper ([`build_root_upper`]).
+///
+/// One file serves every job of the image. It is uncompressed, with all metadata first and each
+/// regular file contiguous, and its length is a multiple of [`ROOT_LOWER_ALIGN`], so a guest can
+/// mount it from a block device or map it (DAX). Two builds under one key are the same bytes. The tree passes the checks a root disk's does, so what one accepts the other does.
+pub fn build_root_lower<S: BlobStore + ?Sized>(
+    store: &S,
+    image_id: &BlobId,
+    overlay: &[RootDiskOverlayEntry],
+    out: &Path,
+) -> Result<RootLowerStats, ImageError> {
+    let reader = ImageReader::load(store, image_id)?;
+    let image = reader.index();
+    let tree = MergedTree::build(image, overlay)?;
+    let summary = tree.summarize_and_validate(image)?;
+    let lower_key = root_lower_key(image_id, overlay);
+
+    let tmp_out = unique_sibling_tmp_path(out)?;
+    let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_out)?;
+    let written = write_erofs(
+        store,
+        image,
+        &tree,
+        &file,
+        &ErofsParams {
+            uuid: derive_uuid_bytes(FS_UUID_DOMAIN, &lower_key),
+            time: E2FSPROGS_FAKE_TIME_SECS as u32,
+        },
+    )?;
+    let size_bytes = written.size_bytes.next_multiple_of(ROOT_LOWER_ALIGN);
+    file.set_len(size_bytes)?;
+    drop(file);
+    fs::rename(&tmp_out, out)?;
+    tmp_out_guard.disarm();
+    Ok(RootLowerStats {
+        lower_key,
+        size_bytes,
+        allocated_bytes: allocated_file_bytes(out)?,
+        meta_bytes: written.meta_bytes,
+        inode_count: written.inodes,
+        file_bytes: summary.logical_bytes,
+        xattr_count: written.xattrs,
+        special_inode_count: written.special_inodes,
+    })
+}
+
+/// Build an ext4 file system of `size_bytes` that holds two empty directories, `/upper` and
+/// `/work`, atomically written to `out`: what overlayfs needs to put a writable root over a
+/// read-only lower ([`build_root_lower`]). No external tool runs, and the bytes depend on the
+/// size alone.
+pub fn build_root_upper(size_bytes: u64, out: &Path) -> Result<(), ImageError> {
+    if size_bytes < MIN_EXT4_DISK_BYTES || !size_bytes.is_multiple_of(ROOT_DISK_BLOCK_SIZE) {
+        return Err(ImageError::InvalidFormat(format!(
+            "root upper size_bytes ({size_bytes}) must be a multiple of {ROOT_DISK_BLOCK_SIZE} bytes and at least {MIN_EXT4_DISK_BYTES}"
+        )));
+    }
+    let dir = |children: &[(&[u8], usize)]| DiskNode {
+        kind: InodeKind::Directory,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        mtime_sec: E2FSPROGS_FAKE_TIME_SECS,
+        mtime_nsec: 0,
+        payload: NodePayload::Directory(
+            children
+                .iter()
+                .map(|&(name, node)| (name.to_vec(), node))
+                .collect(),
+        ),
+        xattrs: Vec::new(),
+    };
+    let tree = MergedTree {
+        nodes: vec![dir(&[(b"upper", 1), (b"work", 2)]), dir(&[]), dir(&[])],
+    };
+    // No node is a file of an image, so neither of these is read.
+    let (store, image) = (
+        MemoryStore::new(),
+        ImageIndex {
+            config: Default::default(),
+            refs: Vec::new(),
+            inodes: Vec::new(),
+            dirents: Vec::new(),
+            extents: Vec::new(),
+            string_pool: Vec::new(),
+            xattrs: BTreeMap::new(),
+        },
+    );
+    let mut h = Sha256::new();
+    h.update(ROOT_UPPER_KEY_DOMAIN);
+    h.update(size_bytes.to_le_bytes());
+    let key: Digest = h.finalize().into();
+
+    let tmp_out = unique_sibling_tmp_path(out)?;
+    let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_out)?;
+    file.set_len(size_bytes)?;
+    write_ext4(
+        &store,
+        &image,
+        &tree,
+        &file,
+        &Ext4Params {
+            size_bytes,
+            uuid: derive_uuid_bytes(FS_UUID_DOMAIN, &key),
+            hash_seed: derive_uuid_bytes(HASH_SEED_DOMAIN, &key),
+            time: E2FSPROGS_FAKE_TIME_SECS as u32,
+            min_inodes: 0,
+        },
+    )?;
+    drop(file);
+    fs::rename(&tmp_out, out)?;
+    tmp_out_guard.disarm();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
