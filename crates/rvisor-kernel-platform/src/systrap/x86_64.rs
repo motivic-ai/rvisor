@@ -427,6 +427,27 @@ const FUTEX_POLL_NS: i64 = 50_000_000;
 /// `mm_ack_seq`). Internal RPCs normally finish in ~2 µs; exceeding 500 ms
 /// indicates a compromised or wedged stub, which warden kills and reaps fail-closed.
 const INTERNAL_RPC_TIMEOUT_NS: u64 = 500_000_000;
+/// Longest range one `CMD_MUNMAP` or `CMD_MPROTECT` carries. Linux takes time in proportion to
+/// the pages and mappings a range holds, and one RPC over several GiB outlasts the deadline
+/// above.
+const MM_RANGE_RPC_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The pieces a range goes to the stub in: ascending, back to back, none longer than
+/// [`MM_RANGE_RPC_MAX_BYTES`], and one empty piece for an empty range.
+fn mm_range_pieces(addr: u64, len: u64) -> impl Iterator<Item = (u64, u64)> {
+    let mut done = 0;
+    let mut sent_any = false;
+    core::iter::from_fn(move || {
+        if sent_any && done == len {
+            return None;
+        }
+        sent_any = true;
+        let piece = (len - done).min(MM_RANGE_RPC_MAX_BYTES);
+        let at = addr + done;
+        done += piece;
+        Some((at, piece))
+    })
+}
 
 /// Adaptive spin: after `n` consecutive timed-out spins a waiter skips spinning for
 /// its next `2^min(n, SPIN_MAX_LEVEL) - 1` waits.
@@ -5298,14 +5319,38 @@ impl StubProcess {
         Ok(())
     }
 
+    /// Sends `cmd` over `[addr, addr + len)` piece by piece ([`mm_range_pieces`]), so that each
+    /// reply stays inside [`INTERNAL_RPC_TIMEOUT_NS`] however much the range holds.
+    ///
+    /// An error on the first piece is returned with the stub as it was. An error on a later
+    /// piece ends the stub: the range is then applied in part, which no caller accounts for.
+    fn mm_range_rpc_locked(
+        &self,
+        mm: &mut MmInner,
+        cmd: u32,
+        addr: u64,
+        len: u64,
+        arg: u64,
+    ) -> Result<(), PlatformError> {
+        for (at, piece) in mm_range_pieces(addr, len) {
+            if let Err(err) = self.mm_rpc_locked(mm, cmd, [at, piece, arg, 0, 0, 0], None) {
+                if at != addr {
+                    self.terminate_and_reap();
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     fn rpc_mprotect(&self, addr: u64, len: u64, prot: u64) -> Result<(), PlatformError> {
         let mut mm = self.lock_mm();
-        self.mm_rpc_locked(&mut mm, CMD_MPROTECT, [addr, len, prot, 0, 0, 0], None)
+        self.mm_range_rpc_locked(&mut mm, CMD_MPROTECT, addr, len, prot)
     }
 
     fn rpc_munmap(&self, addr: u64, len: u64) -> Result<(), PlatformError> {
         let mut mm = self.lock_mm();
-        self.mm_rpc_locked(&mut mm, CMD_MUNMAP, [addr, len, 0, 0, 0, 0], None)?;
+        self.mm_range_rpc_locked(&mut mm, CMD_MUNMAP, addr, len, 0)?;
         // Backings are released after their last unmap: stop pinning them in the stub. The
         // unmap already took effect, so a failed close (stub already killed) is not its error.
         let _ = self.close_dead_fds_locked(&mut mm);
@@ -9243,6 +9288,199 @@ mod tests {
                 .map(str::to_owned)
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_range_is_cut_into_back_to_back_pieces_of_bounded_length() {
+        const MAX: u64 = MM_RANGE_RPC_MAX_BYTES;
+        let pieces = |addr, len| mm_range_pieces(addr, len).collect::<Vec<_>>();
+        assert_eq!(pieces(0x1000, 0), [(0x1000, 0)]);
+        assert_eq!(pieces(0x1000, 0x1000), [(0x1000, 0x1000)]);
+        assert_eq!(pieces(0x1000, MAX), [(0x1000, MAX)]);
+        assert_eq!(
+            pieces(0x1000, MAX + 0x1000),
+            [(0x1000, MAX), (0x1000 + MAX, 0x1000)]
+        );
+        assert_eq!(
+            pieces(0, 3 * MAX - 0x1000),
+            [(0, MAX), (MAX, MAX), (2 * MAX, MAX - 0x1000)]
+        );
+        // The longest range a caller can pass: the pieces tile it exactly.
+        let (addr, len) = (0x1000u64, (1u64 << 47) - 0x2000);
+        let mut next = addr;
+        for (at, piece) in mm_range_pieces(addr, len) {
+            assert_eq!(at, next);
+            assert!(piece > 0 && piece <= MAX);
+            next = at + piece;
+        }
+        assert_eq!(next, addr + len);
+    }
+
+    #[test]
+    fn unmap_and_protect_send_a_long_range_in_bounded_pieces() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_core::Host;
+
+        const MIB: u64 = 1024 * 1024;
+        const SOLID_BASE: u64 = 0x8_0000_0000;
+        const SOLID_LEN: u64 = 160 * MIB;
+        const SPARSE_BASE: u64 = 0x10_0000_0000;
+        const SPARSE_LEN: u64 = 3 * 1024 * MIB;
+        const SMALL_LEN: u64 = 256 * 1024;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+        let solid = host
+            .alloc_backing(SOLID_LEN as usize)
+            .expect("alloc solid backing");
+        let small = host
+            .alloc_backing(SMALL_LEN as usize)
+            .expect("alloc small backing");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        let stub = plat.get_space(space).expect("get_space");
+        let rpcs = || stub.lock_mm().mm_seq;
+        let vmas_in = |lo: u64, len: u64| -> Vec<String> {
+            guest_vma_lines(pid, lo + len)
+                .expect("live stub must have /proc/pid/maps")
+                .into_iter()
+                .filter(|line| {
+                    line.split_once('-')
+                        .and_then(|(start, _)| u64::from_str_radix(start, 16).ok())
+                        .is_some_and(|start| start >= lo)
+                })
+                .collect()
+        };
+
+        // One mapping longer than two pieces: `protect` reaches all of it, in three RPCs.
+        plat.map(
+            space,
+            GuestRange::new(SOLID_BASE, SOLID_LEN),
+            MapSource::Extents(ExtentRun {
+                region: solid.id,
+                offset: 0,
+                len: SOLID_LEN,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map solid");
+        let before = rpcs();
+        plat.protect(space, GuestRange::new(SOLID_BASE, SOLID_LEN), Prot::READ)
+            .expect("protect solid");
+        assert_eq!(
+            u64::from(rpcs().wrapping_sub(before)),
+            SOLID_LEN.div_ceil(MM_RANGE_RPC_MAX_BYTES)
+        );
+        let solid_vmas = vmas_in(SOLID_BASE, SOLID_LEN);
+        assert!(!solid_vmas.is_empty());
+        for line in &solid_vmas {
+            let perms = line.split_whitespace().nth(1).expect("perms column");
+            assert!(perms.starts_with("r--"), "not read-only: {line}");
+        }
+        plat.unmap(space, GuestRange::new(SOLID_BASE, SOLID_LEN))
+            .expect("unmap solid");
+        assert_eq!(vmas_in(SOLID_BASE, SOLID_LEN), Vec::<String>::new());
+
+        // 3 GiB holding one small mapping per MiB, with a mapping right below and right above:
+        // one `unmap` removes every one of the first and neither of the second.
+        let small_mappings = SPARSE_LEN / MIB;
+        let guards = [SPARSE_BASE - SMALL_LEN, SPARSE_BASE + SPARSE_LEN];
+        for at in (0..small_mappings)
+            .map(|i| SPARSE_BASE + i * MIB)
+            .chain(guards)
+        {
+            plat.map(
+                space,
+                GuestRange::new(at, SMALL_LEN),
+                MapSource::Extents(ExtentRun {
+                    region: small.id,
+                    offset: 0,
+                    len: SMALL_LEN,
+                }),
+                Prot::READ,
+            )
+            .expect("map small");
+        }
+        assert_eq!(
+            vmas_in(SPARSE_BASE, SPARSE_LEN).len() as u64,
+            small_mappings
+        );
+        let before = rpcs();
+        plat.unmap(space, GuestRange::new(SPARSE_BASE, SPARSE_LEN))
+            .expect("unmap sparse");
+        assert_eq!(
+            u64::from(rpcs().wrapping_sub(before)),
+            SPARSE_LEN / MM_RANGE_RPC_MAX_BYTES
+        );
+        assert_eq!(vmas_in(SPARSE_BASE, SPARSE_LEN), Vec::<String>::new());
+        for at in guards {
+            assert_eq!(vmas_in(at, SMALL_LEN).len(), 1, "guard at {at:#x}");
+        }
+
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space");
+    }
+
+    #[test]
+    fn a_failed_later_piece_ends_the_stub_and_a_failed_first_piece_does_not() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_core::Host;
+
+        const BASE: u64 = 0x8_0000_0000;
+        const HOLE: u64 = 0x10_0000_0000;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+        let backing = host
+            .alloc_backing(MM_RANGE_RPC_MAX_BYTES as usize)
+            .expect("alloc backing");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        plat.map(
+            space,
+            GuestRange::new(BASE, MM_RANGE_RPC_MAX_BYTES),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: 0,
+                len: MM_RANGE_RPC_MAX_BYTES,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map one piece");
+
+        // Nothing is mapped at `HOLE`: the first piece fails and the stub is as it was.
+        assert!(
+            plat.protect(
+                space,
+                GuestRange::new(HOLE, 2 * MM_RANGE_RPC_MAX_BYTES),
+                Prot::READ
+            )
+            .is_err()
+        );
+        assert!(guest_vma_lines(pid, BASE + MM_RANGE_RPC_MAX_BYTES).is_some());
+        plat.protect(
+            space,
+            GuestRange::new(BASE, MM_RANGE_RPC_MAX_BYTES),
+            Prot::READ,
+        )
+        .expect("the stub still answers after a failed first piece");
+
+        // The first piece is mapped and the second is not: the range is applied in part.
+        assert!(
+            plat.protect(
+                space,
+                GuestRange::new(BASE, 2 * MM_RANGE_RPC_MAX_BYTES),
+                Prot::READ.union(Prot::WRITE)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            guest_vma_lines(pid, BASE + MM_RANGE_RPC_MAX_BYTES),
+            None,
+            "the stub outlived a range applied in part"
+        );
     }
 
     #[test]

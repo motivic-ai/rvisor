@@ -3933,6 +3933,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(elf),
         )
@@ -4016,6 +4017,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut kernel,
             )
@@ -4067,6 +4069,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut kernel,
             )
@@ -4126,6 +4129,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -4137,13 +4141,15 @@ mod x86_64_machine_tests {
         let saw_smp = machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
         let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
         let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
-        if !saw_smp || !saw_ready || exit != Some(MachineExit::Reset) {
+        // Without it the guest has no kvm-clock and calibrates against the PIT.
+        let saw_kvm = machine.wait_serial(b"Hypervisor detected: KVM", Instant::now());
+        if !saw_smp || !saw_ready || !saw_kvm || exit != Some(MachineExit::Reset) {
             let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
             let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
             let _ = machine.stop();
             panic!(
                 "4-vCPU guest check failed (saw_smp={saw_smp}, saw_ready={saw_ready}, \
-                 exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                 saw_kvm={saw_kvm}, exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
             );
         }
         let counters = machine.exit_counters();
@@ -4191,6 +4197,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4231,6 +4238,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4277,6 +4285,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4309,6 +4318,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4347,6 +4357,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4710,6 +4721,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(elf),
         )
@@ -4960,6 +4972,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(spin_elf.clone()),
             )
@@ -4995,6 +5008,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(spin_elf),
             )
@@ -5264,6 +5278,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -5338,6 +5353,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -5497,6 +5513,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -5706,6 +5723,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             }
         };
 
@@ -6570,6 +6588,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(make_block(&guest.disk, true, 64)),
                 output_capacity: 8192,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf.clone()),
         )
@@ -6597,6 +6616,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 64)),
             output_capacity: 8192,
+            agent_channel: None,
         };
 
         let check_refused = |cfg: MachineConfig, blob: &[u8], expected_field: &'static str| {
@@ -6687,6 +6707,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(spin_elf),
         )
@@ -6820,6 +6841,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(make_block(&guest.disk, true, 16)),
                 output_capacity: 8192,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -6855,6 +6877,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 8192,
+            agent_channel: None,
         };
 
         // 2a. Every truncation length 0..state.len() is refused without panic.
@@ -6991,6 +7014,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 1024 * 1024,
+            agent_channel: None,
         };
 
         let mut all_console_bytes: Vec<u8> = Vec::new();
@@ -7457,6 +7481,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 4096,
+            agent_channel: None,
         };
 
         let mut machine = X86_64Machine::start(make_cfg(), &mut Cursor::new(guest.elf))
@@ -7774,6 +7799,7 @@ mod mapped_restore_tests {
             },
             root_disk: None,
             output_capacity: 4096,
+            agent_channel: None,
         }
     }
 
@@ -8729,6 +8755,7 @@ mod serial_restore_test {
             },
             root_disk: None,
             output_capacity: 4096,
+            agent_channel: None,
         };
 
         let mut machine = MachineGuard::new(

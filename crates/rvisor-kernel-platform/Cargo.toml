@@ -90,3 +90,7 @@ harness = false
 [[bench]]
 name = "ram_missing"
 harness = false
+
+[[bench]]
+name = "mm_range_piece"
+harness = false

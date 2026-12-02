@@ -123,6 +123,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.clients < 1:
         print("error: --clients must be >= 1", file=sys.stderr)
         return 2
+    if args.hot_keys < 1:
+        print("error: --hot-keys must be >= 1", file=sys.stderr)
+        return 2
     if args.payload_bytes < 8:
         print("error: --payload-bytes must be >= 8", file=sys.stderr)
         return 2
@@ -179,6 +182,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         duration_s=duration_s,
         post_mark_duration_s=post_mark_duration_s,
         payload_bytes=args.payload_bytes,
+        hot_keys=args.hot_keys,
         queue_visibility_timeout_s=args.queue_visibility_timeout,
         drain_timeout_s=args.drain_timeout,
         seed=args.seed,
@@ -214,6 +218,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 timeout=args.timeout,
                 open_timeout=args.open_timeout,
                 queue_visibility_timeout=args.queue_visibility_timeout,
+                queue_ack=args.queue_ack,
                 ring_capacity=args.ring_capacity,
             )
         else:
@@ -313,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--duration", type=float, default=None)
     p_run.add_argument("--post-mark-duration", type=float, default=None)
     p_run.add_argument("--payload-bytes", type=int, default=64)
+    p_run.add_argument("--hot-keys", type=int, default=1)
     p_run.add_argument("--out-dir", default=None)
     p_run.add_argument("--mark-file", default=None)
     p_run.add_argument("--parallel-workloads", action="store_true")
@@ -322,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--timeout", type=float, default=10.0)
     p_run.add_argument("--open-timeout", type=float, default=30.0)
     p_run.add_argument("--queue-visibility-timeout", type=float, default=15.0)
+    p_run.add_argument("--queue-ack", choices=("explicit", "auto"), default="explicit")
     p_run.add_argument("--drain-timeout", type=float, default=20.0)
     p_run.add_argument("--lock-ttl", type=float, default=0.2)
     p_run.add_argument("--lock-acquire-timeout", type=float, default=1.5)
