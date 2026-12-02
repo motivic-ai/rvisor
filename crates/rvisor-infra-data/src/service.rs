@@ -1509,16 +1509,7 @@ impl DataService {
         svc.sync_from_log_inner(true, (!svc.log.is_replicated()).then_some(&mut unattached))?;
         for id in unattached {
             let entry = svc.lookup_object_unchecked(id)?;
-            // The session may have been opened later in the log than the object.
-            let session = entry.create_params.session_id;
-            let attached = svc
-                .sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .attach_ephemeral(session, id, 0);
-            if attached.is_err() {
-                svc.delete_local_session_object(&entry)?;
-            }
+            svc.delete_local_session_object(&entry)?;
         }
         if linearized_term != 0 && svc.log.leader_term().0 == linearized_term && svc.log.is_leader()
         {
@@ -1774,6 +1765,13 @@ impl DataService {
 
     pub fn has_remote_regions(&self) -> bool {
         !self.remote_regions.is_empty()
+    }
+
+    /// Test rendezvous with a consumer sleeping in a queue long poll.
+    #[doc(hidden)]
+    pub fn queue_has_waiters(&self, object_id: u64) -> bool {
+        self.lookup_object_unchecked(object_id)
+            .is_ok_and(|e| matches!(&e.body, PrimitiveBody::Queue(q) if q.has_waiters()))
     }
 
     /// Snapshot a dictionary's derived `DictScan` ordered-index stats for testing and diagnostics.

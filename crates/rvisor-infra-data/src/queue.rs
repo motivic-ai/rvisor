@@ -797,6 +797,10 @@ impl QueueObject {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).waiters > 0
+    }
+
     pub fn wake_waiters(&self) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.waiters > 0 {

@@ -662,39 +662,91 @@ fn fenced_session_survives_restart_after_delete_sync_failure() {
     restart_before_close_retry(true, true);
 }
 
-/// A log in which the object's creation precedes its session's fenced open: the session exists
-/// once replay is done, so recovery attaches the object and deletes nothing.
 #[test]
-fn recovery_keeps_an_object_whose_session_opens_later_in_the_log() {
-    let dir = super::tests::fresh_dir("late-open");
-    {
+fn reused_session_number_only_owns_the_counter_created_after_its_open() {
+    let dir = super::tests::fresh_dir("reused-session");
+    let (sid, orphan) = {
+        let (_log, service) = group_commit_service(&dir.0);
+        let sid = ordinary_session(&service);
+        (sid, attached_counter(&service, sid))
+    };
+    let owned = {
         let log =
             LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        // Model the second boot of an older service, which replayed CREATE without a sweep.
+        // Append its real OPEN and CREATE payloads to the same on-disk WAL.
+        let producer = DataService::in_memory();
+        for record in log.replay_from(1).unwrap() {
+            producer.apply_wal_command(&record.payload, None).unwrap();
+        }
+        assert_eq!(open_fenced_session(&producer), sid);
+        let owned = attached_counter(&producer, sid);
+        for record in producer.log().replay_from(1).unwrap() {
+            log.append(&record.payload).unwrap();
+        }
+        owned
+    };
+    let after_close = {
+        let (log, service) = group_commit_service(&dir.0);
+        let sessions = service.sessions.lock().unwrap();
+        let attachments = &sessions.get(sid).unwrap().ephemeral_objects;
+        assert_eq!(attachments.iter().copied().collect::<Vec<_>>(), [owned]);
+        drop(sessions);
+        assert!(matches!(
+            service.lookup_object_unchecked(orphan),
+            Err(DataError::NotFound(_))
+        ));
+        assert!(service.lookup_object_unchecked(owned).is_ok());
+        assert_eq!(
+            (delete_count(&log, orphan), delete_count(&log, owned)),
+            (1, 0)
+        );
+        assert_eq!(service.close_session(sid).unwrap(), 1);
+        assert!(matches!(
+            service.lookup_object_unchecked(owned),
+            Err(DataError::NotFound(_))
+        ));
+        assert_eq!(
+            (delete_count(&log, orphan), delete_count(&log, owned)),
+            (1, 1)
+        );
+        log.last_index()
+    };
+    let (log, service) = group_commit_service(&dir.0);
+    assert!(!service.sessions.lock().unwrap().contains(sid));
+    for id in [orphan, owned] {
+        assert!(matches!(
+            service.lookup_object_unchecked(id),
+            Err(DataError::NotFound(_))
+        ));
+        assert_eq!(delete_count(&log, id), 1);
+    }
+    assert_eq!(log.last_index(), after_close);
+}
+
+/// A fenced producer commits OPEN first, so this CREATE represents an ordinary session's object
+/// followed by reuse of its session number.
+#[test]
+fn recovery_deletes_an_object_created_before_the_fenced_open() {
+    let dir = super::tests::fresh_dir("late-open");
+    {
+        let (log, service) = group_commit_service(&dir.0);
         let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "close", 44);
         req.durable_default = true;
         req.home_region = DataServiceConfig::default().region_name;
         let mut create = BinWriter::new();
         encode_wal_create_object(&mut create, 77, &req, 0, 0, None);
         log.append(create.as_slice()).unwrap();
-        let mut open = BinWriter::new();
-        open.write_u8(WAL_CMD_SESSION_OPEN_FENCED);
-        open.write_u64(44);
-        open.write_u64(60_000);
-        open.write_u64(61_000);
-        open.write_u16(1);
-        open.write_u64(1);
-        open.write_u64(1);
-        open.write_u64(1000);
-        log.append(open.as_slice()).unwrap();
-    }
-    for _ in 0..2 {
-        let (log, service) = group_commit_service(&dir.0);
-        assert!(service.lookup_object_unchecked(77).is_ok());
-        assert_eq!(delete_count(&log, 77), 0);
+        service.sessions.lock().unwrap().raise_next_session_id(44);
+        assert_eq!(open_fenced_session(&service), 44);
     }
     let (log, service) = group_commit_service(&dir.0);
-    assert_eq!(service.close_session(44).unwrap(), 1);
+    assert!(matches!(
+        service.lookup_object_unchecked(77),
+        Err(DataError::NotFound(_))
+    ));
     assert_eq!(delete_count(&log, 77), 1);
+    assert_eq!(service.close_session(44).unwrap(), 0);
 }
 
 #[test]

@@ -5233,6 +5233,7 @@ fn consumers_on_several_queues_wake_when_their_timed_out_puts_commit() {
     const QUEUES: usize = 4;
     let (cluster, leader, followers) = cluster_with_short_write_wait("late-puts-many-queues");
     let mut cli = cluster.replicas[&leader].client();
+    bound_client_waits(&cli);
     let queues: Vec<u64> = (0..QUEUES)
         .map(|i| {
             cli.create_or_open(&CreateOrOpenReq::named(
@@ -5249,42 +5250,62 @@ fn consumers_on_several_queues_wake_when_their_timed_out_puts_commit() {
     set_partitioned(&cluster, &followers, true);
     // Together, so that the followers are cut off for one write wait and not four, which is
     // longer than the shortest election timeout.
-    let puts: Vec<_> = queues
-        .iter()
-        .enumerate()
-        .map(|(i, &q)| {
-            let mut writer = cluster.replicas[&leader].client();
-            thread::spawn(move || writer.queue_put_batch(q, &[format!("m{i}")], true))
-        })
-        .collect();
-    for put in puts {
-        assert!(matches!(
-            put.join().expect("writer thread"),
-            Err(DataError::Timeout(_))
-        ));
-    }
-    let waiters: Vec<_> = queues
-        .iter()
-        .map(|&q| {
-            let mut consumer = cluster.replicas[&leader].client();
-            thread::spawn(move || consumer.queue_get(q, "reader", 1, 3_000, 60_000, true))
-        })
-        .collect();
-    thread::sleep(Duration::from_millis(250));
-    assert!(waiters.iter().all(|w| !w.is_finished()));
+    thread::scope(|scope| {
+        let puts: Vec<_> = queues
+            .iter()
+            .enumerate()
+            .map(|(i, &q)| {
+                let mut writer = cluster.replicas[&leader].client();
+                bound_client_waits(&writer);
+                scope.spawn(move || writer.queue_put_batch(q, &[format!("m{i}")], true))
+            })
+            .collect();
+        for put in puts {
+            assert!(matches!(
+                put.join().expect("writer thread"),
+                Err(DataError::Timeout(_))
+            ));
+        }
 
-    reconnect_and_wait(&cluster, &followers, applied, QUEUES as u64);
-    for (i, waiter) in waiters.into_iter().enumerate() {
-        let got = waiter
-            .join()
-            .expect("consumer thread")
-            .expect("long poll across the reconnection");
-        assert_eq!(
-            got.into_iter().map(|d| d.payload).collect::<Vec<_>>(),
-            vec![format!("m{i}").into_bytes()],
-            "queue {i}"
-        );
-    }
+        let waiters: Vec<_> = queues
+            .iter()
+            .map(|&q| {
+                let mut consumer = cluster.replicas[&leader].client();
+                bound_client_waits(&consumer);
+                scope.spawn(move || {
+                    let got = consumer.queue_get(q, "reader", 1, 30_000, 60_000, true);
+                    (Instant::now(), got)
+                })
+            })
+            .collect();
+        let service = cluster.replicas[&leader].server.as_ref().unwrap().service();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !queues.iter().all(|&q| service.queue_has_waiters(q)) {
+            assert!(
+                Instant::now() < deadline,
+                "consumers did not enter their long polls"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let reconnected = Instant::now();
+        set_partitioned(&cluster, &followers, false);
+        for (i, waiter) in waiters.into_iter().enumerate() {
+            let (returned, got) = waiter.join().expect("consumer thread");
+            let elapsed = returned.duration_since(reconnected);
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "queue {i} took {elapsed:?} after reconnect"
+            );
+            let got = got.expect("long poll across the reconnection");
+            assert_eq!(
+                got.into_iter().map(|d| d.payload).collect::<Vec<_>>(),
+                vec![format!("m{i}").into_bytes()],
+                "queue {i}"
+            );
+        }
+    });
+    cluster.wait_all_applied(applied + QUEUES as u64, Duration::from_secs(10));
     assert!(cluster.replicas[&leader].raft.is_leader());
     assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
 }
