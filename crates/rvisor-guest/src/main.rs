@@ -256,12 +256,7 @@ fn cmd_info(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), C
     let extra_meta: Vec<(&String, &String)> = info
         .meta
         .iter()
-        .filter(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "job_id" | "sandbox_id" | "template" | "region" | "tier"
-            )
-        })
+        .filter(|(k, _)| !matches!(k.as_str(), "job_id" | "template" | "region" | "tier"))
         .collect();
     if !extra_meta.is_empty() {
         println!("meta:");

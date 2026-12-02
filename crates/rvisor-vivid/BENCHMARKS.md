@@ -78,3 +78,124 @@ initcall_sum_us[16]: median=5244.5 (5.24 ms, range 4449..7314)
 exit_counters[256]: mmio_exits_median=439.5 queue_notify_exits_median=0.0
 exit_counters[16]: mmio_exits_median=440.0 queue_notify_exits_median=0.0
 ```
+
+## Guest RAM restore: eager copy against a private file mapping (`restore_ram`)
+
+Four ways to restore a paused x86-64 machine with one vCPU and 256 MiB of RAM from a RAM image file that `save_ram` wrote, in one invocation:
+
+- `eager`: `Machine::restore`, which copies the image from a reader into the machine's memory.
+- `mapped`: `Machine::restore_mapped` with the whole image as one `RamPiece`, mapped privately; nothing is copied.
+- `mapped_pop_all`: `mapped`, then `PreparedMachine::populate_ram` over the whole image (`MADV_POPULATE_READ`).
+- `mapped_pop_touch`: `mapped`, then `populate_ram` over only the ranges the guest touches before it replies (the benchmark builds the guest, so it knows them).
+
+The guest is hand-assembled. Before the save it fills 64 MiB with non-zero bytes; after the restore it reads 32 pages, writes 32 pages and emits one byte on the serial port, which is the reply. `restore_us` is from the call of the restore function (and `populate_ram`, where an arm has it) to its return; `reply_us` is from the same start to the reply byte being seen. `rss_kib` is the process's resident set from `/proc/self/statm` right after the reply: it counts a page of a mapped image only once this process has touched it, so for the mapped arms the rest of the image is in the page cache, shared by every machine restored from the file, and is not in this figure. Each trial builds a new machine and drops the previous one; the four arms alternate within the invocation and their order is reversed on every second trial; 30 trials per arm.
+
+- **Command:** `cargo bench -p rvisor-vivid --bench restore_ram`
+- **Commit:** `3ba81538` on the pull request branch; the commit that adds this record changes no code.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+- **Machine:** Intel Xeon 6975P-C, 96 of 192 CPUs online, 743 GiB RAM, a KVM guest with nested VT-x; Ubuntu 24.04.5, Linux `7.0.0-1017-aws`. A shared host with other builds and tests running; the load average before each invocation is in the raw output.
+- **Image:** on `ext4`, in the page cache (read once before the first trial). Evicting it before each trial needs `posix_fadvise`, which `rvisor-vivid` cannot call without `unsafe`, so the cold case is not measured.
+
+Medians of the three back-to-back invocations, lowest to highest:
+
+| arm | `restore_us` | `reply_us` | `rss_kib` |
+|---|---|---|---|
+| `eager` | 60130.4 to 67371.1 | 64980.6 to 72335.4 | 68508 to 68512 |
+| `mapped` | 2516.9 to 2993.5 | 7106.7 to 7457.8 | 3272 to 3276 |
+| `mapped_pop_all` | 6645.6 to 7944.1 | 11449.4 to 13142.8 | 265084 to 265088 |
+| `mapped_pop_touch` | 2238.8 to 2899.6 | 6996.4 to 7647.2 | 3324 to 3328 |
+
+**Decided from it:**
+
+- **The mapped restore is the faster one for a warm local image.** Its median time to the reply is 7.1 to 7.5 ms against 65.0 to 72.3 ms for the eager copy, and no trial of one overlaps any trial of the other (the slowest mapped reply of the 90 is 10.8 ms, the fastest eager one 63.0 ms). In every arm the median reply is 4.3 to 5.2 ms after the median return of the restore (starting the threads and the guest's own work); the restore itself is 2.5 to 3.0 ms against 60.1 to 67.4 ms.
+- **Populating the whole image ahead is not worth it for this guest.** It adds 4.23 to 6.02 ms to the median reply in each invocation, against a 0.35 ms spread of the `mapped` median between invocations, and it brings the whole image into the resident set. It stays a call the embedder makes, never a default.
+- **Populating only the touched ranges: nothing decided.** Its median reply differs from `mapped` by -0.12 to +0.19 ms across these three invocations, the sign changing between them, against a 0.35 ms spread of the `mapped` median between invocations. `restore_mapped` populates nothing.
+
+**Not measured:** an image that is not in the page cache; a partly resident image (the second half of the issue, with the storage swath); RAM above 3.25 GiB (two regions); more than one vCPU; bare metal.
+
+```text
+# Invocation 1, loadavg before: 19.14 13.22 11.64 6/6738 863648
+restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
+arm=eager            | restore_us: median= 60130.4 min= 58700.8 max= 62840.6 | reply_us: median= 64980.6 min= 63024.5 max= 68093.0 | rss_kib: median=  68512 min=  68512 max=  68512
+arm=mapped           | restore_us: median=  2811.9 min=  1654.2 max=  3736.6 | reply_us: median=  7106.7 min=  5933.1 max=  8905.2 | rss_kib: median=   3276 min=   3276 max=   3276
+arm=mapped_pop_all   | restore_us: median=  6645.6 min=  6067.2 max=  7572.8 | reply_us: median= 11449.4 min= 10316.5 max= 13615.0 | rss_kib: median= 265088 min= 265088 max= 265088
+arm=mapped_pop_touch | restore_us: median=  2238.8 min=  1564.6 max=  3244.0 | reply_us: median=  7175.4 min=  5901.1 max=  8954.7 | rss_kib: median=   3328 min=   3328 max=   3328
+
+# Invocation 2, loadavg before: 18.49 13.18 11.64 10/6710 866733
+restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
+arm=eager            | restore_us: median= 60732.6 min= 59397.3 max= 63767.6 | reply_us: median= 65610.8 min= 63830.8 max= 68746.3 | rss_kib: median=  68508 min=  68508 max=  68508
+arm=mapped           | restore_us: median=  2993.5 min=  1799.5 max=  4021.2 | reply_us: median=  7457.8 min=  5689.8 max=  8560.3 | rss_kib: median=   3272 min=   3272 max=   3272
+arm=mapped_pop_all   | restore_us: median=  6972.4 min=  6104.7 max=  8500.4 | reply_us: median= 11690.3 min=  9621.4 max= 14924.6 | rss_kib: median= 265084 min= 265084 max= 265084
+arm=mapped_pop_touch | restore_us: median=  2899.6 min=  1612.9 max=  3636.5 | reply_us: median=  7647.2 min=  6392.7 max=  9010.3 | rss_kib: median=   3324 min=   3324 max=   3324
+
+# Invocation 3, loadavg before: 16.10 12.84 11.54 5/6710 871215
+restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
+arm=eager            | restore_us: median= 67371.1 min= 59633.4 max= 75859.2 | reply_us: median= 72335.4 min= 64402.6 max= 80829.3 | rss_kib: median=  68508 min=  68508 max=  68508
+arm=mapped           | restore_us: median=  2516.9 min=  1736.2 max=  6109.8 | reply_us: median=  7118.7 min=  4894.2 max= 10844.7 | rss_kib: median=   3272 min=   3272 max=   3272
+arm=mapped_pop_all   | restore_us: median=  7944.1 min=  6032.7 max= 12188.3 | reply_us: median= 13142.8 min= 10328.1 max= 18153.6 | rss_kib: median= 265084 min= 265084 max= 265084
+arm=mapped_pop_touch | restore_us: median=  2483.9 min=  1682.6 max=  5174.8 | reply_us: median=  6996.4 min=  5584.5 max= 12682.4 | rss_kib: median=   3324 min=   3324 max=   3324
+```
+
+### Linux guest (`restore_ram` with `RVISOR_VIVID_FIXTURE`)
+
+With `RVISOR_VIVID_FIXTURE` naming a fixture directory (`vmlinux` and `rootfs.ext4`, as `cargo xtask fixtures --vivid --arch x86_64` writes them under `target/fixtures/x86_64-vivid/`), the same invocation goes on to a Linux guest after the rows above. It boots the fixture (1 vCPU, 256 MiB) over a private copy of the root disk to a shell prompt on `hvc0`, pauses, saves state and RAM to a file, stops that machine and reads the image once to bring it into the page cache. Three arms alternate, order reversed every second trial, 30 trials each: `eager`, `mapped` and `mapped_pop_all` as above. There is no `mapped_pop_touch` arm, because the benchmark does not know which pages a Linux guest touches before it replies. With three arms and the order reversed, `mapped` is always the second of a trial. One unmeasured `restore_mapped` before the first trial reads the guest's kernel release. Before each trial's clock starts the root disk as it was at the save is copied to a fresh file; the clock runs from the restore call until the guest has echoed a line typed on `hvc0` whose text is unique to the trial.
+
+- **Command:** `RVISOR_VIVID_FIXTURE=target/fixtures/x86_64-vivid cargo bench -p rvisor-vivid --bench restore_ram`
+- **Commit:** the commit that added this section.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+- **Guest kernel:** Linux `6.1.193`, as the guest's `uname -r` reports.
+- **Machine:** `Intel(R) Xeon(R) 6975P-C`, 96 vCPUs, 743 GiB RAM, a shared cloud VM with nested virtualisation, Linux `7.0.0-1017-aws` `x86_64`. The load average before each invocation is in the raw output. Nothing was pinned.
+- **Image:** on `ext4`, in the page cache.
+
+Medians of the Linux rows in the three back-to-back invocations, lowest to highest:
+
+| arm | `restore_us` | `reply_us` | `rss_kib` |
+|---|---|---|---|
+| `eager` | 46584.2 to 53580.1 | 85775.3 to 93271.0 | 23336 to 23372 |
+| `mapped` | 2910.2 to 3740.4 | 50866.7 to 52980.6 | 11144 to 11228 |
+| `mapped_pop_all` | 7313.6 to 7990.8 | 54144.4 to 57797.7 | 265472 to 265516 |
+
+`rss_kib` is the whole process's resident set while the machine exists, and the three figures are not the same kind of memory. `restore` does not write pages of the image that are all zero, so the eager figure is mostly the image's non-zero pages, each a copy private to this machine. The mapped figures are mostly pages of the image file in the page cache, which every machine restored from that file shares, plus what the guest has written.
+
+**Decided from it:**
+
+- **Mapping is faster than copying for a Linux guest too.** The median reply is 50.87 to 52.98 ms mapped against 85.78 to 93.27 ms eager, 32.94 to 42.40 ms apart in the three invocations, and across all 90 trials per arm the slowest mapped trial (56.46 ms) is faster than the fastest eager one (83.50 ms). `restore_mapped` stays the way to restore an image that is on the host.
+- **Populating the whole image ahead costs 4.17 to 4.72 ms of restore time** (the `restore_us` medians, against between-invocation spreads of 0.83 ms for `mapped` and 0.68 ms for `mapped_pop_all`) and brings the whole image into the resident set. `populate_ram` stays a call the embedder makes.
+- **Whether it changes the time to the reply: nothing decided.** Its median reply is 3.28 to 4.82 ms later than `mapped` in each invocation, but the `mapped_pop_all` median itself moves 3.65 ms between invocations (2.11 ms for `mapped`), which is wider than the smallest of those gaps, and the trial ranges of the two arms overlap in 2 of the 3 invocations.
+
+**Not measured:** as for the rows above (page cache cold, a partly resident image, RAM above 3.25 GiB, bare metal), and more than one vCPU, which `--vcpus` allows and no recorded run used.
+
+```text
+# Invocation 1, loadavg before: 7.49 8.93 8.11 19/6723 3401668
+restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
+arm=eager            | restore_us: median= 61301.4 min= 60669.3 max= 64197.5 | reply_us: median= 65843.2 min= 64910.8 max= 68867.0 | rss_kib: median=  68580 min=  68580 max=  68580
+arm=mapped           | restore_us: median=  3122.7 min=  2706.6 max=  3940.2 | reply_us: median=  7483.8 min=  6007.0 max=  8397.2 | rss_kib: median=   3344 min=   3344 max=   3344
+arm=mapped_pop_all   | restore_us: median=  6854.4 min=  5954.9 max=  7538.6 | reply_us: median= 11450.2 min= 10753.9 max= 12677.0 | rss_kib: median= 265156 min= 265156 max= 265156
+arm=mapped_pop_touch | restore_us: median=  3036.8 min=  2400.7 max=  4061.5 | reply_us: median=  7823.1 min=  6302.1 max=  9466.3 | rss_kib: median=   3396 min=   3396 max=   3396
+restore_ram: guest=linux kernel=6.1.193 trials=30 ram_mib=256 vcpus=1 fs_type=ext4 page_cache=warm (no mapped_pop_touch: pages touched by a Linux guest are not known to the benchmark)
+arm=eager            | restore_us: median= 46703.7 min= 45610.0 max= 50422.8 | reply_us: median= 85932.3 min= 84508.8 max= 89278.3 | rss_kib: median=  23372 min=  23368 max=  23372
+arm=mapped           | restore_us: median=  3740.4 min=  2922.0 max=  4802.0 | reply_us: median= 52980.6 min= 51812.4 max= 55197.1 | rss_kib: median=  11144 min=  11140 max=  11208
+arm=mapped_pop_all   | restore_us: median=  7911.1 min=  7047.7 max=  9935.1 | reply_us: median= 57797.7 min= 56305.0 max= 59692.4 | rss_kib: median= 265516 min= 265512 max= 265516
+
+# Invocation 2, loadavg before: 7.09 8.77 8.07 8/6703 3407130
+restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
+arm=eager            | restore_us: median= 61145.0 min= 60049.5 max= 67055.2 | reply_us: median= 65974.5 min= 64155.3 max= 71766.7 | rss_kib: median=  68540 min=  68540 max=  68540
+arm=mapped           | restore_us: median=  3065.4 min=  2688.9 max=  4580.2 | reply_us: median=  7775.7 min=  6648.1 max=  9355.8 | rss_kib: median=   3304 min=   3304 max=   3304
+arm=mapped_pop_all   | restore_us: median=  7087.7 min=  6665.9 max=  9001.8 | reply_us: median= 11691.6 min= 10847.0 max= 13629.0 | rss_kib: median= 265116 min= 265116 max= 265116
+arm=mapped_pop_touch | restore_us: median=  2912.1 min=  2087.8 max=  4752.3 | reply_us: median=  7930.4 min=  6152.1 max=  9822.5 | rss_kib: median=   3356 min=   3356 max=   3356
+restore_ram: guest=linux kernel=6.1.193 trials=30 ram_mib=256 vcpus=1 fs_type=ext4 page_cache=warm (no mapped_pop_touch: pages touched by a Linux guest are not known to the benchmark)
+arm=eager            | restore_us: median= 53580.1 min= 45448.2 max= 56093.3 | reply_us: median= 93271.0 min= 83501.7 max= 96925.6 | rss_kib: median=  23336 min=  23332 max=  23336
+arm=mapped           | restore_us: median=  3269.4 min=  1784.6 max=  5195.6 | reply_us: median= 50866.7 min= 49407.1 max= 52783.5 | rss_kib: median=  11228 min=  11160 max=  11228
+arm=mapped_pop_all   | restore_us: median=  7990.8 min=  6222.9 max= 12128.3 | reply_us: median= 54144.4 min= 51167.3 max= 58691.3 | rss_kib: median= 265472 min= 265468 max= 265472
+
+# Invocation 3, loadavg before: 6.41 8.54 8.01 6/6725 3413035
+restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
+arm=eager            | restore_us: median= 60106.1 min= 59113.1 max= 62336.8 | reply_us: median= 64921.5 min= 63268.3 max= 68453.8 | rss_kib: median=  68576 min=  68576 max=  68576
+arm=mapped           | restore_us: median=  2196.3 min=  1615.9 max=  3420.6 | reply_us: median=  6941.0 min=  5512.8 max=  8592.3 | rss_kib: median=   3340 min=   3340 max=   3340
+arm=mapped_pop_all   | restore_us: median=  6061.7 min=  5756.5 max=  8151.4 | reply_us: median= 11124.7 min=  9268.7 max= 13545.0 | rss_kib: median= 265152 min= 265152 max= 265152
+arm=mapped_pop_touch | restore_us: median=  2119.4 min=  1651.8 max=  3214.0 | reply_us: median=  7505.2 min=  4307.5 max= 10167.3 | rss_kib: median=   3392 min=   3392 max=   3392
+restore_ram: guest=linux kernel=6.1.193 trials=30 ram_mib=256 vcpus=1 fs_type=ext4 page_cache=warm (no mapped_pop_touch: pages touched by a Linux guest are not known to the benchmark)
+arm=eager            | restore_us: median= 46584.2 min= 45007.9 max= 48355.4 | reply_us: median= 85775.3 min= 83516.4 max= 88427.4 | rss_kib: median=  23368 min=  23364 max=  23368
+arm=mapped           | restore_us: median=  2910.2 min=  1779.2 max=  3786.0 | reply_us: median= 52834.7 min= 49650.4 max= 56455.3 | rss_kib: median=  11200 min=  11196 max=  11264
+arm=mapped_pop_all   | restore_us: median=  7313.6 min=  5636.7 max=  9333.7 | reply_us: median= 57106.0 min= 55392.1 max= 61439.2 | rss_kib: median= 265512 min= 265508 max= 265512
+```

@@ -18,6 +18,8 @@ use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{CgroupController, VfsSnapshot};
 use rvisor_kernel_mm::{MmManager, VmaOrigin};
+use rvisor_kernel_net::addr::JobId as NetJobId;
+use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
@@ -44,9 +46,9 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::fs_mount::{
-    CONSOLE_FDS_KIND, ConsoleFdSnapshot, ConsoleTtyState, PROC_META_KIND, ProcMetaSnapshot,
-    RVFS_FS_KIND, RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile,
-    WeakMmHost,
+    CONSOLE_FDS_KIND, ConsoleFdSnapshot, ConsoleOutputPump, ConsoleTtyState, PROC_META_KIND,
+    ProcMetaSnapshot, RVFS_FS_KIND, RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig,
+    WardenDataFile, WeakMmHost,
 };
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
@@ -292,6 +294,7 @@ pub struct RunningSandbox {
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
     tty: Option<TtyHandle>,
+    console_output: Arc<ConsoleOutputPump>,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     guest_tx: Option<WardenGuestTxHandle>,
     pass_driver: Option<BackgroundPassHandle>,
@@ -821,7 +824,7 @@ impl RunningSandbox {
             Vec::new(),
             vdso_fast_path,
             None,
-            net_config,
+            (net_config.0, net_config.1, None),
         )
     }
 
@@ -1396,7 +1399,7 @@ impl RunningSandbox {
 
         // 3. Build SandboxFs: restore `RVFS0001` if present in `manifest.fs_roots`,
         //    otherwise fall back to a clean empty SandboxFs (legacy manifests).
-        let (fs, extra_tasks) = if let Some(rvfs_ref) = restored
+        let (fs, extra_tasks, prebuilt_net) = if let Some(rvfs_ref) = restored
             .manifest
             .fs_roots
             .iter()
@@ -1410,6 +1413,10 @@ impl RunningSandbox {
                     "invalid RVFS0001 VFS snapshot: {err}"
                 )))
             })?;
+            let net = NetSubsystem::new_default(NetJobId::new(
+                restored.effective_job_id.shard,
+                restored.effective_job_id.sequence,
+            ));
             let (fs, restored_vfs) = match SandboxFs::restore_with_image_root(
                 &setup_thread,
                 &tasks,
@@ -1420,6 +1427,7 @@ impl RunningSandbox {
                 init_resources.fs_context_id.max(1),
                 init_resources.fd_table_id.max(1),
                 console_fds.as_ref(),
+                |vfs| net.register_with_vfs(vfs),
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -1463,7 +1471,7 @@ impl RunningSandbox {
             for (_, ctx_h) in restored_vfs.fs_contexts {
                 fs.vfs().unpin_fs_context(&setup_thread, ctx_h);
             }
-            (fs, extra_tasks)
+            (fs, extra_tasks, Some(net))
         } else {
             if let Some(cfds) = console_fds.as_ref()
                 && !matches!(cfds.console_tty, ConsoleTtyState::None)
@@ -1500,7 +1508,7 @@ impl RunningSandbox {
                     fs_ctx,
                 });
             }
-            (fs, extra_tasks)
+            (fs, extra_tasks, None)
         };
 
         let manifest_hex = format_blob_id_hex(&restored.manifest_id);
@@ -1647,7 +1655,7 @@ impl RunningSandbox {
             restored.backings,
             vdso_fast_path,
             Some(restore_event),
-            (info.effective_job_id, nic),
+            (info.effective_job_id, nic, prebuilt_net),
         )?;
 
         Ok((sandbox, info))
@@ -1678,14 +1686,24 @@ impl RunningSandbox {
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         vdso_fast_path: bool,
         restore_event: Option<RestoreGuestfsEvent>,
-        (job_id, nic): (rvisor_protocol::JobId, Option<NicSource>),
+        (job_id, nic, prebuilt_net): (
+            rvisor_protocol::JobId,
+            Option<NicSource>,
+            Option<Arc<NetSubsystem>>,
+        ),
     ) -> Result<Self, WardenError> {
         let (vdso, net) = match mm
             .platform_space(as_handle)
             .map_err(WardenError::Mm)
             .and_then(|_| {
                 let vdso = GuestVdso::start(mm.as_ref(), Arc::clone(&tasks), vdso_fast_path)?;
-                let net = match NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()) {
+                let net_res = match prebuilt_net {
+                    Some(net) => {
+                        NetServices::attach_registered(net, &fs, &mut setup_thread, nic.as_ref())
+                    }
+                    None => NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()),
+                };
+                let net = match net_res {
                     Ok(net) => net,
                     Err(err) => {
                         if let Some(v) = vdso {
@@ -1722,6 +1740,7 @@ impl RunningSandbox {
         }
         let fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
+        let console_output = fs.console_output();
         let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
         let guestfs = Arc::clone(fs.guestfs());
         let cgroup_controller = fs.cgroup_controller().cloned();
@@ -2052,6 +2071,7 @@ impl RunningSandbox {
             completed: false,
             live_snapshot,
             tty,
+            console_output,
             installed_gpus,
             guest_tx: None,
             pass_driver: None,
@@ -2164,6 +2184,14 @@ impl RunningSandbox {
         self.control.send_sigkill(&ctrl_thread)
     }
 
+    pub fn discard_console_output(&self) {
+        self.console_output.discard();
+    }
+
+    pub(crate) fn console_output(&self) -> Arc<ConsoleOutputPump> {
+        Arc::clone(&self.console_output)
+    }
+
     /// Return a cloneable [`TaskControl`] handle to this running sandbox.
     pub fn task_control(&self) -> TaskControl {
         self.control.clone()
@@ -2269,11 +2297,13 @@ impl RunningSandbox {
         let control = self.control.clone();
         let quiescence = Arc::clone(&self.quiescence);
         let breaches = Arc::clone(&self.lease_breaches);
+        let console_output = Arc::clone(&self.console_output);
         guardian.set_breach_callback(Arc::new(move |ev: &DeadlineBreachEvent| {
             breaches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ev.clone());
+            console_output.discard();
             let ctrl_thread = quiescence.register();
             let _ = control.send_sigkill(&ctrl_thread);
         }));
@@ -2481,7 +2511,9 @@ impl Drop for RunningSandbox {
             tx.signal_stop();
         }
         self.guestfs.set_signal_sink(None);
+        self.guestfs.set_ready_sink(None);
         if !self.completed {
+            self.console_output.discard();
             let _ = self.send_sigkill();
         }
         self.join_runner();

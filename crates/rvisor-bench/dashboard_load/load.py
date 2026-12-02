@@ -627,7 +627,7 @@ def check_list_consistency(
     for entry in sandboxes:
         if not isinstance(entry, Mapping):
             continue
-        jid = entry.get("job_id") or entry.get("sandbox_id")
+        jid = entry.get("job_id")
         if not isinstance(jid, str):
             continue
         total_counts[jid] = total_counts.get(jid, 0) + 1
@@ -663,7 +663,7 @@ def check_paged_consistency(
         for entry in items:
             if not isinstance(entry, Mapping):
                 continue
-            jid = entry.get("job_id") or entry.get("sandbox_id")
+            jid = entry.get("job_id")
             if not isinstance(jid, str):
                 continue
             if is_exited_entry(entry):

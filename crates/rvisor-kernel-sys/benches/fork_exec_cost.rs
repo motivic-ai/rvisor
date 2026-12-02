@@ -70,14 +70,15 @@ mod live {
         })
     }
 
-    /// Zero-overhead `Platform` wrapper counting `map`, `unmap`, `protect`, `destroy_address_space`,
-    /// and `Exit::Fault` exits from `Platform::run`.
+    /// Zero-overhead `Platform` wrapper counting `map`, `unmap`, `protect`,
+    /// `destroy_address_space`, `reset_vcpu`, and `Exit::Fault` exits from `Platform::run`.
     struct CountingPlatform<P: Platform> {
         inner: Arc<P>,
         maps: AtomicU64,
         unmaps: AtomicU64,
         protects: AtomicU64,
         destroy_spaces: AtomicU64,
+        resets: AtomicU64,
         faults: AtomicU64,
     }
 
@@ -89,6 +90,7 @@ mod live {
                 unmaps: AtomicU64::new(0),
                 protects: AtomicU64::new(0),
                 destroy_spaces: AtomicU64::new(0),
+                resets: AtomicU64::new(0),
                 faults: AtomicU64::new(0),
             })
         }
@@ -98,6 +100,7 @@ mod live {
             self.unmaps.store(0, Ordering::Relaxed);
             self.protects.store(0, Ordering::Relaxed);
             self.destroy_spaces.store(0, Ordering::Relaxed);
+            self.resets.store(0, Ordering::Relaxed);
             self.faults.store(0, Ordering::Relaxed);
         }
 
@@ -130,6 +133,10 @@ mod live {
         }
         fn destroy_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
             self.inner.destroy_vcpu(vcpu)
+        }
+        fn reset_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+            self.resets.fetch_add(1, Ordering::Relaxed);
+            self.inner.reset_vcpu(vcpu)
         }
         fn map(
             &self,

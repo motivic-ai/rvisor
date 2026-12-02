@@ -15,10 +15,10 @@ use crate::error::VolumeError;
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 2;
+pub const VOLUME_PROTO_VERSION: u16 = 3;
 
 /// Oldest volume wire protocol version accepted by this build.
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 2;
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 3;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -572,6 +572,7 @@ pub enum VolumeRequest {
         tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     },
     Lookup {
@@ -1897,6 +1898,7 @@ pub(crate) fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(
             tenant_id,
             job_id,
             placement_epoch,
+            client_instance,
             held_leases,
         } => {
             w.put_u16(3);
@@ -1904,6 +1906,7 @@ pub(crate) fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(
             w.put_u64(*tenant_id);
             w.put_job_id(*job_id);
             w.put_u64(placement_epoch.0);
+            w.put_u64(*client_instance);
             w.put_len(held_leases.len())?;
             for l in held_leases {
                 encode_held_lease(w, l);
@@ -2196,6 +2199,7 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
             let tenant_id = r.get_u64()?;
             let job_id = r.get_job_id()?;
             let placement_epoch = PlacementEpoch(r.get_u64()?);
+            let client_instance = r.get_u64()?;
             let n = r.get_len(17)?;
             let mut held_leases = Vec::with_capacity(n);
             for _ in 0..n {
@@ -2206,6 +2210,7 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             })
         }
@@ -2808,12 +2813,13 @@ mod tests {
 
     #[test]
     fn version_negotiation_handles_valid_and_disjoint_ranges() {
-        assert_eq!(negotiate_volume_version(2, 2), Some(VOLUME_PROTO_VERSION));
-        assert_eq!(negotiate_volume_version(1, 2), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(3, 3), Some(VOLUME_PROTO_VERSION));
         assert_eq!(negotiate_volume_version(2, 3), Some(VOLUME_PROTO_VERSION));
-        assert_eq!(negotiate_volume_version(1, 1), None);
-        assert_eq!(negotiate_volume_version(3, 2), None);
-        assert_eq!(negotiate_volume_version(3, 4), None);
+        assert_eq!(negotiate_volume_version(3, 4), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(2, 2), None);
+        assert_eq!(negotiate_volume_version(1, 2), None);
+        assert_eq!(negotiate_volume_version(4, 3), None);
+        assert_eq!(negotiate_volume_version(4, 5), None);
     }
 
     #[test]

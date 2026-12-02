@@ -1669,4 +1669,154 @@ mod tests {
     fn console_receive_delivers_over_16_pages_at_min_queue_size() {
         assert_console_receive_stream(2);
     }
+
+    #[test]
+    fn halted_console_with_pending_tx_saves_and_restores_as_halted() {
+        use crate::mmio::STATUS_FAILED;
+
+        struct NoopIrq;
+        impl Interrupt for NoopIrq {
+            fn signal_used_queue(&self) {}
+            fn signal_config_change(&self) {}
+        }
+
+        const RAM_BASE: u64 = 0x1000_0000;
+        const RX_DESC: u64 = RAM_BASE + 0x1000;
+        const RX_AVAIL: u64 = RAM_BASE + 0x2000;
+        const RX_USED: u64 = RAM_BASE + 0x3000;
+        const TX_DESC: u64 = RAM_BASE + 0x4000;
+        const TX_AVAIL: u64 = RAM_BASE + 0x5000;
+        const TX_USED: u64 = RAM_BASE + 0x6000;
+        const DATA_ADDR: u64 = RAM_BASE + 0x8000;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(64 * 1024).expect("alloc");
+        let ram = GuestRam::map(&registry, region.id).expect("map");
+        host.release_region(region.id).expect("release");
+        let mem = GuestMemory::new([(GuestAddress(RAM_BASE), Arc::new(ram))]).expect("mem");
+        let irq = NoopIrq;
+
+        let write_u32 = |t: &mut MmioTransport, off: u64, v: u32| {
+            t.write(off, &v.to_le_bytes(), &mem, &irq);
+        };
+        let write_desc = |desc_base: u64, idx: u16, addr: u64, len: u32, flags: u16| {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&len.to_le_bytes());
+            raw[12..14].copy_from_slice(&flags.to_le_bytes());
+            mem.write(GuestAddress(desc_base + u64::from(idx) * 16), &raw)
+                .expect("desc");
+        };
+
+        let make_stalled = || -> (MmioTransport, ConsoleHandle) {
+            mem.write(GuestAddress(RX_AVAIL), &[0u8; 64])
+                .expect("clear rx avail");
+            mem.write(GuestAddress(RX_USED), &[0u8; 128])
+                .expect("clear rx used");
+            mem.write(GuestAddress(TX_AVAIL), &[0u8; 64])
+                .expect("clear tx avail");
+            mem.write(GuestAddress(TX_USED), &[0u8; 128])
+                .expect("clear tx used");
+            let (console, handle) = Console::new(8, 8, DEFAULT_INPUT_QUEUE_SIZE).expect("console");
+            let mut t = MmioTransport::new(Box::new(console)).expect("transport");
+            write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE);
+            write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+            write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1);
+            write_u32(&mut t, REG_DRIVER_FEATURES, 1);
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+            );
+            for (q_idx, desc, avail, used) in [
+                (RX_QUEUE as u32, RX_DESC, RX_AVAIL, RX_USED),
+                (TX_QUEUE as u32, TX_DESC, TX_AVAIL, TX_USED),
+            ] {
+                write_u32(&mut t, REG_QUEUE_SEL, q_idx);
+                write_u32(&mut t, REG_QUEUE_NUM, 8);
+                write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32);
+                write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32);
+                write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32);
+                write_u32(&mut t, REG_QUEUE_DRIVER_HIGH, (avail >> 32) as u32);
+                write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32);
+                write_u32(&mut t, REG_QUEUE_DEVICE_HIGH, (used >> 32) as u32);
+                write_u32(&mut t, REG_QUEUE_READY, 1);
+            }
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            );
+            // Stall a 12-byte TX chain into the 8-byte output ring so pending_tx is held.
+            mem.write(GuestAddress(DATA_ADDR), b"0123456789ab")
+                .expect("tx data");
+            write_desc(TX_DESC, 0, DATA_ADDR, 12, 0);
+            mem.store_u16(GuestAddress(TX_AVAIL + 4), 0, Ordering::Relaxed)
+                .expect("tx avail ring");
+            mem.store_u16(GuestAddress(TX_AVAIL + 2), 1, Ordering::Release)
+                .expect("tx avail idx");
+            write_u32(&mut t, REG_QUEUE_NOTIFY, TX_QUEUE as u32);
+            assert_eq!(handle.output_len(), 8);
+            assert!(t.device().has_in_flight());
+            assert_eq!(t.queues()[TX_QUEUE].in_flight(), 1);
+            assert_eq!(
+                t.snapshot(),
+                Err(Error::SnapshotMalformed(
+                    "virtio device has in-flight chain"
+                ))
+            );
+            (t, handle)
+        };
+
+        // Case 1: guest writes STATUS_FAILED while Console holds pending_tx.
+        let (mut t_failed, _h_failed) = make_stalled();
+        write_u32(&mut t_failed, REG_STATUS, STATUS_FAILED);
+        assert!(!t_failed.is_active());
+        assert_ne!(t_failed.status() & STATUS_FAILED, 0);
+        let state_failed = t_failed
+            .snapshot()
+            .expect("FAILED console with pending_tx must save");
+        let (c_restored, _h_restored) =
+            Console::new(8, 8, DEFAULT_INPUT_QUEUE_SIZE).expect("fresh console");
+        let mut restored = MmioTransport::new(Box::new(c_restored)).expect("fresh transport");
+        restored
+            .restore(&state_failed, &mem)
+            .expect("restore FAILED console");
+        assert!(!restored.is_active());
+        assert_eq!(restored.status(), state_failed.status);
+        assert_eq!(restored.queues()[TX_QUEUE].in_flight(), 1);
+        assert!(!restored.device().has_in_flight());
+        assert!(!restored.host_event(&mem, &irq));
+
+        // Case 2: RX queue fault sets STATUS_DEVICE_NEEDS_RESET while Console holds pending_tx.
+        let (mut t_fault, h_fault) = make_stalled();
+        assert_eq!(h_fault.write_input(b"x"), 1);
+        write_desc(RX_DESC, 0, DATA_ADDR, 4, 0);
+        mem.store_u16(GuestAddress(RX_AVAIL + 4), 0, Ordering::Relaxed)
+            .expect("rx avail ring");
+        mem.store_u16(GuestAddress(RX_AVAIL + 2), 1, Ordering::Release)
+            .expect("rx avail idx");
+        assert!(!t_fault.host_event(&mem, &irq));
+        assert!(!t_fault.is_active());
+        assert_ne!(t_fault.status() & STATUS_DEVICE_NEEDS_RESET, 0);
+        assert!(t_fault.queues()[RX_QUEUE].is_faulted());
+        assert!(t_fault.device().has_in_flight());
+        assert_eq!(t_fault.queues()[TX_QUEUE].in_flight(), 1);
+        let state_fault = t_fault
+            .snapshot()
+            .expect("DEVICE_NEEDS_RESET console with pending_tx must save");
+        let (c_restored2, _h_restored2) =
+            Console::new(8, 8, DEFAULT_INPUT_QUEUE_SIZE).expect("fresh console 2");
+        let mut restored2 = MmioTransport::new(Box::new(c_restored2)).expect("fresh transport 2");
+        restored2
+            .restore(&state_fault, &mem)
+            .expect("restore DEVICE_NEEDS_RESET console");
+        assert!(!restored2.is_active());
+        assert_eq!(restored2.status(), state_fault.status);
+        assert!(restored2.queues()[RX_QUEUE].is_faulted());
+        assert_eq!(restored2.queues()[TX_QUEUE].in_flight(), 1);
+        assert!(!restored2.device().has_in_flight());
+        assert!(!restored2.host_event(&mem, &irq));
+    }
 }

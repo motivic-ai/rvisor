@@ -359,23 +359,19 @@ fn hostile_json_unicode_escapes_error_without_panicking() {
 }
 
 #[test]
-fn parses_pr9_active_jobs_and_legacy_sandbox_id_aliases() {
+fn parses_job_id_and_worker_job_count() {
     use rvisor_sdk::{SandboxInfo, WorkerInfo};
 
-    let sb_json = parse_json(r#"{"sandbox_id":"1:99","state":"running"}"#).unwrap();
+    let sb_json = parse_json(r#"{"job_id":"1:99","state":"running"}"#).unwrap();
     let sb = SandboxInfo::from_json_value(&sb_json).unwrap();
     assert_eq!(sb.job_id, JobId::new(1, 99));
 
-    let sb_kv = SandboxInfo::from_kv_text("sandbox_id=2:12\nstate=running\n").unwrap();
+    let sb_kv = SandboxInfo::from_kv_text("job_id=2:12\nstate=running\n").unwrap();
     assert_eq!(sb_kv.job_id, JobId::new(2, 12));
 
     let w_json = parse_json(r#"{"worker_id":5,"state":"ready","active_jobs":7}"#).unwrap();
     let w = WorkerInfo::from_json_value(&w_json).unwrap();
-    assert_eq!(w.active_sandboxes, Some(7));
-
-    let w_legacy = parse_json(r#"{"worker_id":6,"state":"ready","active_sandboxes":3}"#).unwrap();
-    let w2 = WorkerInfo::from_json_value(&w_legacy).unwrap();
-    assert_eq!(w2.active_sandboxes, Some(3));
+    assert_eq!(w.active_jobs, Some(7));
 }
 
 #[test]
@@ -601,7 +597,7 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
             "cpu_millis_available": 48000,
             "memory_mib_total": 262144,
             "memory_mib_available": 200000,
-            "active_sandboxes": 3,
+            "active_jobs": 3,
             "lease_term": 7,
             "identity": "worker-42"
         }"#,

@@ -11,11 +11,11 @@ use std::path::PathBuf;
 
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm,
-    JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord,
+    JobCreateRequest, JobId, JobKind, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord,
     RECORD_VERSION, RequestId, ShardId, TenantId, WireError, WorkerId, is_supported_record_version,
 };
 
-use crate::error::LogError;
+use crate::error::{ExitResultError, LogError};
 use crate::util::{FastBuildHasher, crc32, stable_route_hash};
 use crate::wal::{
     SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC, SyncMode, WalPayload, WalRecord, WalStorage,
@@ -64,6 +64,44 @@ const MIN_JOB_ENTRY_LEN: usize = JobId::WIRE_LEN + 1 + 1 + 6 * 8 + JobCreateRequ
 const MANIFEST_OWNER_LEN: usize = 8 + 32;
 const SNAPSHOT_MANIFEST_BLOB_TAG: BlobTag =
     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+
+fn validate_exit_result_blob(result: Option<BlobId>) -> Result<(), WireError> {
+    if let Some(blob) = result {
+        if blob.is_zero() {
+            return Err(WireError::InvalidField("exit.result must be non-zero"));
+        }
+        blob.tag.algorithm()?;
+        if blob.tag != SNAPSHOT_MANIFEST_BLOB_TAG {
+            return Err(WireError::InvalidField(
+                "exit.result must be a sha256 index blob",
+            ));
+        }
+        if blob.digest == [0u8; 32] {
+            return Err(WireError::InvalidField(
+                "exit.result digest must be non-zero",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check whether [`ShardLog::append_exit_with_result`] accepts `result` for a job of `kind`
+/// exiting with `reason`.
+///
+/// Covers every result-based refusal the log's exit path can make: zero id, reserved bits in the
+/// tag, unknown hash algorithm, a tag that is not a SHA-256 index blob, a zero digest, and a
+/// result attached to a non-`ImageBuild` exit whose reason is not [`ExitReason::Moved`].
+pub fn validate_exit_result_for(
+    kind: JobKind,
+    reason: ExitReason,
+    result: Option<BlobId>,
+) -> Result<(), ExitResultError> {
+    validate_exit_result_blob(result).map_err(ExitResultError::Wire)?;
+    if kind != JobKind::ImageBuild && reason != ExitReason::Moved && result.is_some() {
+        return Err(ExitResultError::Unexpected { kind, reason });
+    }
+    Ok(())
+}
 const JOB_SLAB_SHIFT: usize = 12;
 const JOB_SLAB_CHUNK_LEN: usize = 1 << JOB_SLAB_SHIFT; // 4,096 entries per chunk
 const JOB_SLAB_MASK: usize = JOB_SLAB_CHUNK_LEN - 1;
@@ -725,17 +763,16 @@ impl ShardLog {
         !self.manifest_owners.is_empty()
     }
 
-    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on
-    /// and `job_id`'s `last_snapshot` is updated to `Some(manifest)`.
-    /// The tenant is read from the job's create record, never taken from the caller.
-    /// Returns `false` (and writes nothing) when the pair is already recorded AND `job_id`'s
-    /// `last_snapshot` is already `Some(manifest)`.
-    pub fn record_manifest_owner(
-        &mut self,
+    pub(crate) fn take_wal(&mut self) -> Option<WalStorage> {
+        self.wal.take()
+    }
+
+    pub(crate) fn prepare_record_manifest_owner(
+        &self,
         leader_term: LeaderTerm,
         job_id: JobId,
         manifest: Digest,
-    ) -> Result<bool, LogError> {
+    ) -> Result<Option<WalRecord>, LogError> {
         if self.state_machine_version < SHARD_SM_VERSION_V2 {
             return Err(LogError::UnsupportedCapability {
                 feature: "record_manifest_owner",
@@ -760,46 +797,79 @@ impl ShardLog {
             .get(&job_id.sequence)
             .ok_or(LogError::JobNotFound(job_id))?;
         let tenant_id = entry.create_request.tenant_id;
-        if self.manifest_owners.contains(&(tenant_id, manifest))
-            && entry.last_snapshot == Some(manifest)
-            && entry.last_snapshot_incarnation == entry.incarnation
-        {
-            return Ok(false);
+        let already_owned = self.manifest_owners.contains(&(tenant_id, manifest));
+        let updates_last_snapshot = entry.state != JobState::Exited
+            && !(entry.last_snapshot == Some(manifest)
+                && entry.last_snapshot_incarnation == entry.incarnation);
+        if already_owned && !updates_last_snapshot {
+            return Ok(None);
         }
         let next_index = self
             .log_index
             .checked_add(1)
             .ok_or(LogError::CounterOverflow("log_index"))?;
-        if let Some(wal) = &mut self.wal {
-            wal.append(&WalRecord {
-                log_index: next_index,
-                payload: WalPayload::ManifestOwner {
-                    tenant_id,
-                    manifest,
-                    job_id: Some(job_id),
-                },
-            })?;
-        }
-        self.log_index = next_index;
+        Ok(Some(WalRecord {
+            log_index: next_index,
+            payload: WalPayload::ManifestOwner {
+                tenant_id,
+                manifest,
+                job_id,
+            },
+        }))
+    }
+
+    pub(crate) fn apply_record_manifest_owner_committed(
+        &mut self,
+        log_index: u64,
+        tenant_id: TenantId,
+        manifest: Digest,
+        job_id: JobId,
+    ) {
+        self.log_index = log_index;
         self.manifest_owners.insert((tenant_id, manifest));
-        if let Some(entry) = self.jobs.get_mut(&job_id.sequence) {
+        if let Some(entry) = self.jobs.get_mut(&job_id.sequence)
+            && entry.state != JobState::Exited
+        {
             entry.last_snapshot = Some(manifest);
             entry.last_snapshot_incarnation = entry.incarnation;
+        }
+    }
+
+    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on
+    /// and `job_id`'s `last_snapshot` is updated to `Some(manifest)` unless the job's exit is
+    /// already recorded at its current incarnation.
+    /// The tenant is read from the job's create record, never taken from the caller.
+    /// Returns `false` (and writes nothing) when the pair is already recorded AND `last_snapshot`
+    /// would not change.
+    pub fn record_manifest_owner(
+        &mut self,
+        leader_term: LeaderTerm,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<bool, LogError> {
+        let Some(rec) = self.prepare_record_manifest_owner(leader_term, job_id, manifest)? else {
+            return Ok(false);
+        };
+        if let Some(wal) = &mut self.wal {
+            wal.append(&rec)?;
+        }
+        if let WalPayload::ManifestOwner {
+            tenant_id,
+            manifest,
+            job_id,
+        } = rec.payload
+        {
+            self.apply_record_manifest_owner_committed(rec.log_index, tenant_id, manifest, job_id);
         }
         Ok(true)
     }
 
-    /// Remove `(tenant_id, manifest)` from `manifest_owners` and clear `last_snapshot` on any
-    /// job belonging to `tenant_id` whose `last_snapshot == Some(manifest)`.
-    ///
-    /// Returns `Ok(false)` without writing WAL when neither ownership nor any matching
-    /// `last_snapshot` exists (idempotent).
-    pub fn remove_manifest_owner(
-        &mut self,
+    pub(crate) fn prepare_remove_manifest_owner(
+        &self,
         leader_term: LeaderTerm,
         tenant_id: TenantId,
         manifest: Digest,
-    ) -> Result<bool, LogError> {
+    ) -> Result<Option<WalRecord>, LogError> {
         if self.state_machine_version < SHARD_SM_VERSION_V2 {
             return Err(LogError::UnsupportedCapability {
                 feature: "remove_manifest_owner",
@@ -818,27 +888,49 @@ impl ShardLog {
             entry.create_request.tenant_id == tenant_id && entry.last_snapshot == Some(manifest)
         });
         if !has_owner && !has_job_snap {
-            return Ok(false);
+            return Ok(None);
         }
         let next_index = self
             .log_index
             .checked_add(1)
             .ok_or(LogError::CounterOverflow("log_index"))?;
+        Ok(Some(WalRecord {
+            log_index: next_index,
+            payload: WalPayload::RemoveManifestOwner {
+                tenant_id,
+                manifest,
+            },
+        }))
+    }
+
+    /// Remove `(tenant_id, manifest)` from `manifest_owners` and clear `last_snapshot` on any
+    /// job belonging to `tenant_id` whose `last_snapshot == Some(manifest)`.
+    ///
+    /// Returns `Ok(false)` without writing WAL when neither ownership nor any matching
+    /// `last_snapshot` exists (idempotent).
+    pub fn remove_manifest_owner(
+        &mut self,
+        leader_term: LeaderTerm,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, LogError> {
+        let Some(rec) = self.prepare_remove_manifest_owner(leader_term, tenant_id, manifest)?
+        else {
+            return Ok(false);
+        };
         if let Some(wal) = &mut self.wal {
-            wal.append(&WalRecord {
-                log_index: next_index,
-                payload: WalPayload::RemoveManifestOwner {
-                    tenant_id,
-                    manifest,
-                },
-            })?;
+            wal.append(&rec)?;
         }
-        self.log_index = next_index;
+        self.log_index = rec.log_index;
         self.apply_remove_manifest_owner_committed(tenant_id, manifest);
         Ok(true)
     }
 
-    fn apply_remove_manifest_owner_committed(&mut self, tenant_id: TenantId, manifest: Digest) {
+    pub(crate) fn apply_remove_manifest_owner_committed(
+        &mut self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) {
         self.manifest_owners.remove(&(tenant_id, manifest));
         for entry in self.jobs.values_mut() {
             if entry.create_request.tenant_id == tenant_id && entry.last_snapshot == Some(manifest)
@@ -847,6 +939,23 @@ impl ShardLog {
                 entry.last_snapshot_incarnation = 0;
             }
         }
+    }
+
+    pub(crate) fn prepare_term_advance(&self, new_term: LeaderTerm) -> Result<WalRecord, LogError> {
+        if new_term <= self.leader_term {
+            return Err(LogError::StaleLeaderTerm {
+                current: self.leader_term,
+                got: new_term,
+            });
+        }
+        let next_index = self
+            .log_index
+            .checked_add(1)
+            .ok_or(LogError::CounterOverflow("log_index"))?;
+        Ok(WalRecord {
+            log_index: next_index,
+            payload: WalPayload::TermAdvance(new_term),
+        })
     }
 
     /// Advance the shard's [`LeaderTerm`] to a strictly higher term.
@@ -859,25 +968,11 @@ impl ShardLog {
         &mut self,
         new_term: LeaderTerm,
     ) -> Result<Vec<PlacementRecord>, LogError> {
-        if new_term <= self.leader_term {
-            return Err(LogError::StaleLeaderTerm {
-                current: self.leader_term,
-                got: new_term,
-            });
-        }
-        let next_index = self
-            .log_index
-            .checked_add(1)
-            .ok_or(LogError::CounterOverflow("log_index"))?;
-
+        let rec = self.prepare_term_advance(new_term)?;
         if let Some(wal) = &mut self.wal {
-            wal.append(&WalRecord {
-                log_index: next_index,
-                payload: WalPayload::TermAdvance(new_term),
-            })?;
+            wal.append(&rec)?;
         }
-
-        let aborted = self.apply_term_advance_committed(next_index, new_term);
+        let aborted = self.apply_term_advance_committed(rec.log_index, new_term);
         Ok(aborted)
     }
 
@@ -995,118 +1090,25 @@ impl ShardLog {
         request: JobCreateRequest,
         now_unix_ms: u64,
     ) -> Result<CreateOutcome, LogError> {
-        self.check_leader_term(leader_term)?;
-        validate_create_request(&request)?;
-
-        // Check idempotency map first so retries of an accepted create or resume hit dedup.
-        if let Some(&existing) = self.dedup.get(&request.request_id) {
-            if now_unix_ms > existing.deadline_unix_ms || now_unix_ms > request.deadline_unix_ms {
-                return Err(LogError::RequestExpired {
-                    request_id: request.request_id,
-                    deadline_unix_ms: existing.deadline_unix_ms.min(request.deadline_unix_ms),
-                    now_unix_ms,
-                });
-            }
-            if request.flags.mode() == CreateMode::Resume && existing.job_id != request.job_id {
-                return Err(LogError::RequestIdConflict {
-                    request_id: request.request_id,
-                    existing_job_id: existing.job_id,
-                    requested_job_id: request.job_id,
-                });
-            }
-            return Ok(CreateOutcome {
-                job_id: existing.job_id,
-                deduplicated: true,
-                log_index: self.log_index,
-            });
-        }
-
-        if now_unix_ms > request.deadline_unix_ms {
-            return Err(LogError::RequestExpired {
-                request_id: request.request_id,
-                deadline_unix_ms: request.deadline_unix_ms,
-                now_unix_ms,
-            });
-        }
-
-        let assigned_job_id = match request.flags.mode() {
-            CreateMode::Create => {
-                self.next_sequence
-                    .checked_add(1)
-                    .ok_or(LogError::CounterOverflow("job_sequence"))?;
-                JobId::new(self.shard_id, self.next_sequence)
-            }
-            CreateMode::Resume => {
-                let target = request.job_id;
-                if target.shard != self.shard_id {
-                    return Err(LogError::WrongShard {
-                        expected: self.shard_id,
-                        got: target.shard,
-                    });
-                }
-                if target.sequence == 0 {
-                    return Err(LogError::InvalidJobId(target));
-                }
-                let existing = self
-                    .jobs
-                    .get(&target.sequence)
-                    .ok_or(LogError::JobNotFound(target))?;
-                if (request.expected_incarnation != 0 || request.flags.resume_require_stopped())
-                    && self.state_machine_version < SHARD_SM_VERSION_V2
-                {
-                    return Err(LogError::UnsupportedCapability {
-                        feature: "resume_precondition",
-                        required: SHARD_SM_VERSION_V2,
-                        effective: self.state_machine_version,
-                    });
-                }
-                if existing.state.is_live() {
-                    return Err(LogError::JobAlreadyLive(target));
-                }
-                if existing.create_request.kind != request.kind {
-                    return Err(LogError::JobKindMismatch {
-                        job_id: target,
-                        expected: existing.create_request.kind,
-                        got: request.kind,
-                    });
-                }
-                if existing.create_request.runtime != request.runtime {
-                    return Err(LogError::JobRuntimeMismatch {
-                        job_id: target,
-                        expected: existing.create_request.runtime,
-                        got: request.runtime,
-                    });
-                }
-                if request.expected_incarnation != 0
-                    && existing.incarnation != request.expected_incarnation
-                {
-                    return Err(LogError::ResumePreconditionFailed {
-                        job_id: target,
-                        expected_incarnation: request.expected_incarnation,
-                        actual_incarnation: existing.incarnation,
-                        last_exit_reason: existing.last_exit.map(|e| e.reason),
-                    });
-                }
-                if request.flags.resume_require_stopped()
-                    && !existing
-                        .last_exit
-                        .is_some_and(|e| e.reason == ExitReason::Moved)
-                {
-                    return Err(LogError::ResumePreconditionFailed {
-                        job_id: target,
-                        expected_incarnation: request.expected_incarnation,
-                        actual_incarnation: existing.incarnation,
-                        last_exit_reason: existing.last_exit.map(|e| e.reason),
-                    });
-                }
-                target
-            }
+        let validated = validate_create_against(
+            self.shard_id,
+            self.leader_term,
+            self.state_machine_version,
+            self.next_sequence,
+            self.log_index,
+            |req_id| self.dedup.get(req_id).copied(),
+            |seq| self.jobs.get(&seq),
+            leader_term,
+            request,
+            now_unix_ms,
+        )?;
+        let (assigned_job_id, next_index) = match validated {
+            ValidatedCreate::Deduplicated(outcome) => return Ok(outcome),
+            ValidatedCreate::Commit {
+                assigned_job_id,
+                next_index,
+            } => (assigned_job_id, next_index),
         };
-
-        let next_index = self
-            .log_index
-            .checked_add(1)
-            .ok_or(LogError::CounterOverflow("log_index"))?;
 
         if let Some(wal) = &mut self.wal {
             wal.append(&WalRecord {
@@ -1140,108 +1142,14 @@ impl ShardLog {
         leader_term: LeaderTerm,
         record: PlacementRecord,
     ) -> Result<PlacementOutcome, LogError> {
-        self.check_leader_term(leader_term)?;
-        if !is_supported_record_version(record.record_version) {
-            return Err(LogError::Wire(WireError::UnsupportedVersion(
-                record.record_version,
-            )));
-        }
-        if record.job_id.shard != self.shard_id {
-            return Err(LogError::WrongShard {
-                expected: self.shard_id,
-                got: record.job_id.shard,
-            });
-        }
-
-        let entry = self
-            .jobs
-            .get(&record.job_id.sequence)
-            .ok_or(LogError::JobNotFound(record.job_id))?;
-
-        if !entry.state.is_live() {
-            return Err(LogError::JobNotLive(record.job_id));
-        }
-
-        match record.kind {
-            PlacementKind::Assigned => {
-                if let Some(intent) = entry.open_move_intent {
-                    if record.worker_id != intent.worker_id
-                        || record.attempt != intent.attempt
-                        || record.epoch != intent.epoch
-                    {
-                        return Err(LogError::MoveIntentMismatch {
-                            job_id: record.job_id,
-                            expected_worker: intent.worker_id,
-                            expected_attempt: intent.attempt,
-                            expected_epoch: intent.epoch,
-                            got_worker: record.worker_id,
-                            got_attempt: record.attempt,
-                            got_epoch: record.epoch,
-                        });
-                    }
-                } else {
-                    if record.epoch < entry.next_epoch {
-                        return Err(LogError::StalePlacementEpoch {
-                            job_id: record.job_id,
-                            expected_min: entry.next_epoch,
-                            got: record.epoch,
-                        });
-                    }
-                    record
-                        .epoch
-                        .0
-                        .checked_add(1)
-                        .ok_or(LogError::CounterOverflow("placement_epoch"))?;
-                }
-            }
-            PlacementKind::MoveIntent => {
-                if entry.current_placement.is_none() {
-                    return Err(LogError::JobNotPlaced(record.job_id));
-                }
-                if let Some(open) = entry.open_move_intent {
-                    return Err(LogError::MoveIntentAlreadyOpen {
-                        job_id: record.job_id,
-                        open_epoch: open.epoch,
-                    });
-                }
-                if record.epoch < entry.next_epoch {
-                    return Err(LogError::StalePlacementEpoch {
-                        job_id: record.job_id,
-                        expected_min: entry.next_epoch,
-                        got: record.epoch,
-                    });
-                }
-                record
-                    .epoch
-                    .0
-                    .checked_add(1)
-                    .ok_or(LogError::CounterOverflow("placement_epoch"))?;
-            }
-            PlacementKind::MoveAborted => {
-                let Some(intent) = entry.open_move_intent else {
-                    return Err(LogError::NoOpenMoveIntent(record.job_id));
-                };
-                if record.worker_id != intent.worker_id
-                    || record.attempt != intent.attempt
-                    || record.epoch != intent.epoch
-                {
-                    return Err(LogError::MoveIntentMismatch {
-                        job_id: record.job_id,
-                        expected_worker: intent.worker_id,
-                        expected_attempt: intent.attempt,
-                        expected_epoch: intent.epoch,
-                        got_worker: record.worker_id,
-                        got_attempt: record.attempt,
-                        got_epoch: record.epoch,
-                    });
-                }
-            }
-        }
-
-        let next_index = self
-            .log_index
-            .checked_add(1)
-            .ok_or(LogError::CounterOverflow("log_index"))?;
+        let next_index = validate_placement_against(
+            self.shard_id,
+            self.leader_term,
+            self.log_index,
+            |seq| self.jobs.get(&seq),
+            leader_term,
+            record,
+        )?;
 
         if let Some(wal) = &mut self.wal {
             wal.append(&WalRecord {
@@ -1359,166 +1267,31 @@ impl ShardLog {
 
     /// Append an [`ExitRecord`] together with an optional result blob under strict `leader_term`
     /// fencing and current-placement matching.
+    ///
+    /// For a non-`ImageBuild` job with [`ExitReason::Moved`] and a non-zero `result`, records
+    /// the manifest as owned by the job's tenant and sets `last_snapshot` (for the current
+    /// incarnation) atomically in the same applied exit record. A non-zero `result` on a
+    /// non-`ImageBuild` job with any other exit reason is refused with
+    /// [`LogError::UnexpectedExitResult`].
     pub fn append_exit_with_result(
         &mut self,
         leader_term: LeaderTerm,
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<ExitOutcome, LogError> {
-        self.check_leader_term(leader_term)?;
-        if !is_supported_record_version(record.record_version) {
-            return Err(LogError::Wire(WireError::UnsupportedVersion(
-                record.record_version,
-            )));
-        }
-        if record.job_id.shard != self.shard_id {
-            return Err(LogError::WrongShard {
-                expected: self.shard_id,
-                got: record.job_id.shard,
-            });
-        }
-        if let Some(blob) = result {
-            if blob.is_zero() {
-                return Err(LogError::Wire(WireError::InvalidField(
-                    "exit.result must be non-zero",
-                )));
-            }
-            blob.tag.algorithm()?;
-        }
-
-        let entry = self
-            .jobs
-            .get(&record.job_id.sequence)
-            .ok_or(LogError::JobNotFound(record.job_id))?;
-
-        let got = (record.worker_id, record.attempt, record.epoch);
-
-        if entry.state == JobState::Exited {
-            let prev = entry
-                .last_exit
-                .expect("exited job always carries last_exit");
-            let expected = (prev.worker_id, prev.attempt, prev.epoch);
-            if got != expected {
-                return Err(LogError::StaleExit {
-                    job_id: record.job_id,
-                    expected: Some(expected),
-                    got,
-                });
-            }
-            // A stopped job (last exit `Moved`) is cancelled by a terminal exit for the
-            // same placement; everything else for that placement is a retry.
-            if prev.reason != ExitReason::Moved || record.reason == ExitReason::Moved {
-                return Ok(ExitOutcome::Deduplicated {
-                    record: prev,
-                    exit_count: entry.exit_count,
-                });
-            }
-            return self.commit_exit(record, result);
-        }
-
-        let Some(cur) = entry.current_placement else {
-            return Err(LogError::StaleExit {
-                job_id: record.job_id,
-                expected: None,
-                got,
-            });
+        let next_index = match validate_exit_against(
+            self.shard_id,
+            self.leader_term,
+            self.state_machine_version,
+            self.log_index,
+            |seq| self.jobs.get(&seq),
+            leader_term,
+            record,
+            result,
+        )? {
+            ValidatedExit::Immediate(outcome) => return Ok(outcome),
+            ValidatedExit::Commit { next_index } => next_index,
         };
-        let expected = (cur.worker_id, cur.attempt, cur.epoch);
-        if got != expected {
-            return Err(LogError::StaleExit {
-                job_id: record.job_id,
-                expected: Some(expected),
-                got,
-            });
-        }
-
-        // `Moved` with a move intent open is the source of a live move: the target's
-        // placement follows. Without one it is a stop (requires SM v2): the job is left
-        // stopped, resumable. At SM v1, every `Moved` exit is non-terminal to match
-        // pre-#355 replicas bit-for-bit.
-        if record.reason == ExitReason::Moved
-            && (entry.open_move_intent.is_some()
-                || self.state_machine_version < SHARD_SM_VERSION_V2)
-        {
-            return Ok(ExitOutcome::NonTerminalMoved { record });
-        }
-        self.commit_exit(record, result)
-    }
-
-    /// Read-only validation of an `ExitReason::Moved` exit under v1 (non-terminal) semantics.
-    ///
-    /// Used by `ReplicatedShardLog` when `effective_version < SHARD_SM_VERSION_V2` to return
-    /// the exact v1 outcome (`NonTerminalMoved`, `Deduplicated`, or validation error) without
-    /// proposing a Raft entry.
-    pub(crate) fn validate_non_terminal_moved_exit(
-        &self,
-        record: ExitRecord,
-    ) -> Result<ExitOutcome, LogError> {
-        debug_assert_eq!(record.reason, ExitReason::Moved);
-        if !is_supported_record_version(record.record_version) {
-            return Err(LogError::Wire(WireError::UnsupportedVersion(
-                record.record_version,
-            )));
-        }
-        if record.job_id.shard != self.shard_id {
-            return Err(LogError::WrongShard {
-                expected: self.shard_id,
-                got: record.job_id.shard,
-            });
-        }
-
-        let entry = self
-            .jobs
-            .get(&record.job_id.sequence)
-            .ok_or(LogError::JobNotFound(record.job_id))?;
-
-        let got = (record.worker_id, record.attempt, record.epoch);
-
-        if entry.state == JobState::Exited {
-            let prev = entry
-                .last_exit
-                .expect("exited job always carries last_exit");
-            let expected = (prev.worker_id, prev.attempt, prev.epoch);
-            if got != expected {
-                return Err(LogError::StaleExit {
-                    job_id: record.job_id,
-                    expected: Some(expected),
-                    got,
-                });
-            }
-            return Ok(ExitOutcome::Deduplicated {
-                record: prev,
-                exit_count: entry.exit_count,
-            });
-        }
-
-        let Some(cur) = entry.current_placement else {
-            return Err(LogError::StaleExit {
-                job_id: record.job_id,
-                expected: None,
-                got,
-            });
-        };
-        let expected = (cur.worker_id, cur.attempt, cur.epoch);
-        if got != expected {
-            return Err(LogError::StaleExit {
-                job_id: record.job_id,
-                expected: Some(expected),
-                got,
-            });
-        }
-        Ok(ExitOutcome::NonTerminalMoved { record })
-    }
-
-    fn commit_exit(
-        &mut self,
-        record: ExitRecord,
-        result: Option<BlobId>,
-    ) -> Result<ExitOutcome, LogError> {
-        let next_index = self
-            .log_index
-            .checked_add(1)
-            .ok_or(LogError::CounterOverflow("log_index"))?;
 
         if let Some(wal) = &mut self.wal {
             wal.append(&WalRecord {
@@ -1533,6 +1306,34 @@ impl ShardLog {
             exit_count: 1,
             log_index: next_index,
         })
+    }
+
+    /// Read-only validation of an `ExitReason::Moved` exit under v1 (non-terminal) semantics.
+    ///
+    /// Used by `ReplicatedShardLog` when `effective_version < SHARD_SM_VERSION_V2` to return
+    /// the exact v1 outcome (`NonTerminalMoved`, `Deduplicated`, or validation error) without
+    /// proposing a Raft entry.
+    pub(crate) fn validate_non_terminal_moved_exit(
+        &self,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<ExitOutcome, LogError> {
+        debug_assert_eq!(record.reason, ExitReason::Moved);
+        match validate_exit_against(
+            self.shard_id,
+            self.leader_term,
+            SHARD_SM_VERSION_V1,
+            self.log_index,
+            |seq| self.jobs.get(&seq),
+            self.leader_term,
+            record,
+            result,
+        )? {
+            ValidatedExit::Immediate(outcome) => Ok(outcome),
+            ValidatedExit::Commit { .. } => {
+                unreachable!("Moved exit under SHARD_SM_VERSION_V1 never commits")
+            }
+        }
     }
 
     /// Flush buffered WAL writes to the OS page cache (no-op in in-memory mode).
@@ -1551,30 +1352,41 @@ impl ShardLog {
         Ok(())
     }
 
+    pub(crate) fn prepare_compact_snapshot(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<(Vec<u8>, LeaderTerm), LogError> {
+        let snapshot_bytes = self.encode_snapshot_filtered(Some(now_unix_ms))?;
+        Ok((snapshot_bytes, self.leader_term))
+    }
+
+    pub(crate) fn finish_compact(&mut self, now_unix_ms: u64) -> CompactionStats {
+        let before = self.dedup.len();
+        self.dedup
+            .retain(|_, entry| now_unix_ms <= entry.deadline_unix_ms);
+        let retained = self.dedup.len();
+
+        CompactionStats {
+            pruned_dedup_entries: before - retained,
+            retained_dedup_entries: retained,
+            job_count: self.jobs.len(),
+            snapshot_log_index: self.log_index,
+        }
+    }
+
     /// Compact the shard log at timestamp `now_unix_ms`.
     ///
     /// Retains every `RequestId` dedup entry where `now_unix_ms <= deadline_unix_ms`,
     /// prunes expired entries (`now_unix_ms > deadline_unix_ms`), and — when file-backed —
     /// atomically writes a compacted snapshot and rotates the WAL.
     pub fn compact(&mut self, now_unix_ms: u64) -> Result<CompactionStats, LogError> {
-        let before = self.dedup.len();
         if self.wal.is_some() {
-            let snapshot_bytes = self.encode_snapshot_filtered(Some(now_unix_ms))?;
-            let term = self.leader_term;
+            let (snapshot_bytes, term) = self.prepare_compact_snapshot(now_unix_ms)?;
             if let Some(wal) = &mut self.wal {
                 wal.write_snapshot_and_rotate(&snapshot_bytes, term)?;
             }
         }
-        self.dedup
-            .retain(|_, entry| now_unix_ms <= entry.deadline_unix_ms);
-        let retained = self.dedup.len();
-
-        Ok(CompactionStats {
-            pruned_dedup_entries: before - retained,
-            retained_dedup_entries: retained,
-            job_count: self.jobs.len(),
-            snapshot_log_index: self.log_index,
-        })
+        Ok(self.finish_compact(now_unix_ms))
     }
 
     /// Serialize the full shard state machine into a versioned, checksummed snapshot byte vector.
@@ -1818,14 +1630,7 @@ impl ShardLog {
                 (None, 0)
             };
             let result = if flags & 0x10 != 0 {
-                let id = BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?);
-                if id.is_zero() || id.tag.algorithm().is_err() {
-                    return Err(LogError::Corruption(format!(
-                        "invalid result blob in snapshot for job {:?}",
-                        job_id
-                    )));
-                }
-                Some(id)
+                Some(BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?))
             } else {
                 None
             };
@@ -1857,14 +1662,24 @@ impl ShardLog {
                     }
                 }
                 JobState::Exited => {
-                    if current_placement.is_some()
-                        || open_move_intent.is_some()
-                        || last_exit.is_none()
-                        || exit_count != 1
+                    let Some(exit) = last_exit else {
+                        return Err(LogError::Corruption(
+                            "exited job in snapshot has invalid placement/exit state".into(),
+                        ));
+                    };
+                    if current_placement.is_some() || open_move_intent.is_some() || exit_count != 1
                     {
                         return Err(LogError::Corruption(
                             "exited job in snapshot has invalid placement/exit state".into(),
                         ));
+                    }
+                    if let Err(err) =
+                        validate_exit_result_for(create_request.kind, exit.reason, result)
+                    {
+                        return Err(LogError::Corruption(format!(
+                            "invalid result blob in snapshot for job {:?}: {err}",
+                            job_id
+                        )));
                     }
                 }
             }
@@ -2067,22 +1882,16 @@ impl ShardLog {
             .jobs
             .get_mut(&record.job_id.sequence)
             .expect("validated job exists");
-        entry.state = JobState::Exited;
-        entry.current_placement = None;
         if entry.open_move_intent.take().is_some() {
             self.open_move_sequences
                 .retain(|&s| s != record.job_id.sequence);
         }
-        if entry.exit_count == 0 {
-            entry.total_exits = entry.total_exits.saturating_add(1);
+        if let Some(owner) = apply_exit_to_entry(entry, log_index, record, result) {
+            self.manifest_owners.insert(owner);
         }
-        entry.last_exit = Some(record);
-        entry.result = result;
-        entry.exit_count = 1;
-        entry.updated_log_index = log_index;
     }
 
-    fn apply_term_advance_committed(
+    pub(crate) fn apply_term_advance_committed(
         &mut self,
         log_index: u64,
         new_term: LeaderTerm,
@@ -2104,6 +1913,48 @@ impl ShardLog {
         }
         aborted.sort_by_key(|p| p.job_id);
         aborted
+    }
+
+    /// Apply a pre-validated, already-durable [`WalRecord`] produced by [`StagedBatch`]
+    /// to this in-memory [`ShardLog`].
+    pub(crate) fn apply_wal_record_committed(&mut self, record: &WalRecord) {
+        match &record.payload {
+            WalPayload::Create {
+                assigned_job_id,
+                request,
+            } => self.apply_create_committed(record.log_index, *assigned_job_id, *request),
+            WalPayload::Placement(placement) => {
+                let _ = self.apply_placement_committed(record.log_index, *placement);
+            }
+            WalPayload::Exit {
+                record: exit,
+                result,
+            } => {
+                self.apply_exit_committed(record.log_index, *exit, *result);
+            }
+            WalPayload::TermAdvance(new_term) => {
+                let _ = self.apply_term_advance_committed(record.log_index, *new_term);
+            }
+            WalPayload::ManifestOwner {
+                tenant_id,
+                manifest,
+                job_id,
+            } => {
+                self.apply_record_manifest_owner_committed(
+                    record.log_index,
+                    *tenant_id,
+                    *manifest,
+                    *job_id,
+                );
+            }
+            WalPayload::RemoveManifestOwner {
+                tenant_id,
+                manifest,
+            } => {
+                self.log_index = record.log_index;
+                self.apply_remove_manifest_owner_committed(*tenant_id, *manifest);
+            }
+        }
     }
 
     fn replay_wal_record(&mut self, record: WalRecord) -> Result<(), LogError> {
@@ -2241,13 +2092,6 @@ impl ShardLog {
                 self.apply_placement_committed(idx, p);
             }
             WalPayload::Exit { record: e, result } => {
-                if let Some(blob) = result
-                    && (blob.is_zero() || blob.tag.algorithm().is_err())
-                {
-                    return Err(LogError::Corruption(format!(
-                        "WAL exit has invalid result blob at index {idx}"
-                    )));
-                }
                 if e.job_id.shard != self.shard_id {
                     return Err(LogError::Corruption(format!(
                         "WAL exit for wrong shard {:?} (expected {}) at index {idx}",
@@ -2260,6 +2104,14 @@ impl ShardLog {
                         e.job_id
                     )));
                 };
+                if let Err(err) =
+                    validate_exit_result_for(entry.create_request.kind, e.reason, result)
+                {
+                    return Err(LogError::Corruption(format!(
+                        "WAL exit has invalid result for job {:?} at index {idx}: {err}",
+                        e.job_id
+                    )));
+                }
                 if !entry.state.is_live() {
                     let cancels_stop = entry.last_exit.is_some_and(|prev| {
                         prev.reason == ExitReason::Moved
@@ -2315,28 +2167,18 @@ impl ShardLog {
                         "WAL manifest owner has zero digest at index {idx}"
                     )));
                 }
-                if let Some(jid) = job_id {
-                    if jid.shard != self.shard_id {
-                        return Err(LogError::Corruption(format!(
-                            "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
-                            jid, self.shard_id
-                        )));
-                    }
-                    if !self.jobs.contains_key(&jid.sequence) {
-                        return Err(LogError::Corruption(format!(
-                            "WAL manifest owner for unknown job {:?} at index {idx}",
-                            jid
-                        )));
-                    }
+                if job_id.shard != self.shard_id {
+                    return Err(LogError::Corruption(format!(
+                        "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
+                        job_id, self.shard_id
+                    )));
                 }
-                self.log_index = idx;
-                self.manifest_owners.insert((tenant_id, manifest));
-                if let Some(jid) = job_id
-                    && let Some(entry) = self.jobs.get_mut(&jid.sequence)
-                {
-                    entry.last_snapshot = Some(manifest);
-                    entry.last_snapshot_incarnation = entry.incarnation;
+                if !self.jobs.contains_key(&job_id.sequence) {
+                    return Err(LogError::Corruption(format!(
+                        "WAL manifest owner for unknown job {job_id:?} at index {idx}"
+                    )));
                 }
+                self.apply_record_manifest_owner_committed(idx, tenant_id, manifest, job_id);
             }
             WalPayload::RemoveManifestOwner {
                 tenant_id,
@@ -2501,5 +2343,1162 @@ impl<'a> SnapCursor<'a> {
 
     fn get_u64(&mut self) -> Result<u64, LogError> {
         Ok(u64::from_le_bytes(self.get_array::<8>()?))
+    }
+}
+
+enum ValidatedCreate {
+    Deduplicated(CreateOutcome),
+    Commit {
+        assigned_job_id: JobId,
+        next_index: u64,
+    },
+}
+
+enum ValidatedExit {
+    Immediate(ExitOutcome),
+    Commit { next_index: u64 },
+}
+
+fn check_leader_term_against(current: LeaderTerm, got: LeaderTerm) -> Result<(), LogError> {
+    if got < current {
+        return Err(LogError::StaleLeaderTerm { current, got });
+    }
+    if got > current {
+        return Err(LogError::FutureLeaderTerm { current, got });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_create_against<'a, D, J>(
+    shard_id: ShardId,
+    current_term: LeaderTerm,
+    state_machine_version: ShardStateMachineVersion,
+    next_sequence: u64,
+    log_index: u64,
+    dedup_get: D,
+    job_get: J,
+    leader_term: LeaderTerm,
+    request: JobCreateRequest,
+    now_unix_ms: u64,
+) -> Result<ValidatedCreate, LogError>
+where
+    D: Fn(&RequestId) -> Option<DedupEntry>,
+    J: Fn(u64) -> Option<&'a JobEntry>,
+{
+    check_leader_term_against(current_term, leader_term)?;
+    validate_create_request(&request)?;
+
+    if let Some(existing) = dedup_get(&request.request_id) {
+        if now_unix_ms > existing.deadline_unix_ms || now_unix_ms > request.deadline_unix_ms {
+            return Err(LogError::RequestExpired {
+                request_id: request.request_id,
+                deadline_unix_ms: existing.deadline_unix_ms.min(request.deadline_unix_ms),
+                now_unix_ms,
+            });
+        }
+        if request.flags.mode() == CreateMode::Resume && existing.job_id != request.job_id {
+            return Err(LogError::RequestIdConflict {
+                request_id: request.request_id,
+                existing_job_id: existing.job_id,
+                requested_job_id: request.job_id,
+            });
+        }
+        return Ok(ValidatedCreate::Deduplicated(CreateOutcome {
+            job_id: existing.job_id,
+            deduplicated: true,
+            log_index,
+        }));
+    }
+
+    if now_unix_ms > request.deadline_unix_ms {
+        return Err(LogError::RequestExpired {
+            request_id: request.request_id,
+            deadline_unix_ms: request.deadline_unix_ms,
+            now_unix_ms,
+        });
+    }
+
+    let assigned_job_id = match request.flags.mode() {
+        CreateMode::Create => {
+            next_sequence
+                .checked_add(1)
+                .ok_or(LogError::CounterOverflow("job_sequence"))?;
+            JobId::new(shard_id, next_sequence)
+        }
+        CreateMode::Resume => {
+            let target = request.job_id;
+            if target.shard != shard_id {
+                return Err(LogError::WrongShard {
+                    expected: shard_id,
+                    got: target.shard,
+                });
+            }
+            if target.sequence == 0 {
+                return Err(LogError::InvalidJobId(target));
+            }
+            let existing = job_get(target.sequence).ok_or(LogError::JobNotFound(target))?;
+            if (request.expected_incarnation != 0 || request.flags.resume_require_stopped())
+                && state_machine_version < SHARD_SM_VERSION_V2
+            {
+                return Err(LogError::UnsupportedCapability {
+                    feature: "resume_precondition",
+                    required: SHARD_SM_VERSION_V2,
+                    effective: state_machine_version,
+                });
+            }
+            if existing.state.is_live() {
+                return Err(LogError::JobAlreadyLive(target));
+            }
+            if existing.create_request.kind != request.kind {
+                return Err(LogError::JobKindMismatch {
+                    job_id: target,
+                    expected: existing.create_request.kind,
+                    got: request.kind,
+                });
+            }
+            if existing.create_request.runtime != request.runtime {
+                return Err(LogError::JobRuntimeMismatch {
+                    job_id: target,
+                    expected: existing.create_request.runtime,
+                    got: request.runtime,
+                });
+            }
+            if request.expected_incarnation != 0
+                && existing.incarnation != request.expected_incarnation
+            {
+                return Err(LogError::ResumePreconditionFailed {
+                    job_id: target,
+                    expected_incarnation: request.expected_incarnation,
+                    actual_incarnation: existing.incarnation,
+                    last_exit_reason: existing.last_exit.map(|e| e.reason),
+                });
+            }
+            if request.flags.resume_require_stopped()
+                && !existing
+                    .last_exit
+                    .is_some_and(|e| e.reason == ExitReason::Moved)
+            {
+                return Err(LogError::ResumePreconditionFailed {
+                    job_id: target,
+                    expected_incarnation: request.expected_incarnation,
+                    actual_incarnation: existing.incarnation,
+                    last_exit_reason: existing.last_exit.map(|e| e.reason),
+                });
+            }
+            target
+        }
+    };
+
+    let next_index = log_index
+        .checked_add(1)
+        .ok_or(LogError::CounterOverflow("log_index"))?;
+    Ok(ValidatedCreate::Commit {
+        assigned_job_id,
+        next_index,
+    })
+}
+
+fn validate_placement_against<'a, J>(
+    shard_id: ShardId,
+    current_term: LeaderTerm,
+    log_index: u64,
+    job_get: J,
+    leader_term: LeaderTerm,
+    record: PlacementRecord,
+) -> Result<u64, LogError>
+where
+    J: Fn(u64) -> Option<&'a JobEntry>,
+{
+    check_leader_term_against(current_term, leader_term)?;
+    if !is_supported_record_version(record.record_version) {
+        return Err(LogError::Wire(WireError::UnsupportedVersion(
+            record.record_version,
+        )));
+    }
+    if record.job_id.shard != shard_id {
+        return Err(LogError::WrongShard {
+            expected: shard_id,
+            got: record.job_id.shard,
+        });
+    }
+
+    let entry = job_get(record.job_id.sequence).ok_or(LogError::JobNotFound(record.job_id))?;
+    if !entry.state.is_live() {
+        return Err(LogError::JobNotLive(record.job_id));
+    }
+
+    match record.kind {
+        PlacementKind::Assigned => {
+            if let Some(intent) = entry.open_move_intent {
+                if record.worker_id != intent.worker_id
+                    || record.attempt != intent.attempt
+                    || record.epoch != intent.epoch
+                {
+                    return Err(LogError::MoveIntentMismatch {
+                        job_id: record.job_id,
+                        expected_worker: intent.worker_id,
+                        expected_attempt: intent.attempt,
+                        expected_epoch: intent.epoch,
+                        got_worker: record.worker_id,
+                        got_attempt: record.attempt,
+                        got_epoch: record.epoch,
+                    });
+                }
+            } else {
+                if record.epoch < entry.next_epoch {
+                    return Err(LogError::StalePlacementEpoch {
+                        job_id: record.job_id,
+                        expected_min: entry.next_epoch,
+                        got: record.epoch,
+                    });
+                }
+                record
+                    .epoch
+                    .0
+                    .checked_add(1)
+                    .ok_or(LogError::CounterOverflow("placement_epoch"))?;
+            }
+        }
+        PlacementKind::MoveIntent => {
+            if entry.current_placement.is_none() {
+                return Err(LogError::JobNotPlaced(record.job_id));
+            }
+            if let Some(open) = entry.open_move_intent {
+                return Err(LogError::MoveIntentAlreadyOpen {
+                    job_id: record.job_id,
+                    open_epoch: open.epoch,
+                });
+            }
+            if record.epoch < entry.next_epoch {
+                return Err(LogError::StalePlacementEpoch {
+                    job_id: record.job_id,
+                    expected_min: entry.next_epoch,
+                    got: record.epoch,
+                });
+            }
+            record
+                .epoch
+                .0
+                .checked_add(1)
+                .ok_or(LogError::CounterOverflow("placement_epoch"))?;
+        }
+        PlacementKind::MoveAborted => {
+            let Some(intent) = entry.open_move_intent else {
+                return Err(LogError::NoOpenMoveIntent(record.job_id));
+            };
+            if record.worker_id != intent.worker_id
+                || record.attempt != intent.attempt
+                || record.epoch != intent.epoch
+            {
+                return Err(LogError::MoveIntentMismatch {
+                    job_id: record.job_id,
+                    expected_worker: intent.worker_id,
+                    expected_attempt: intent.attempt,
+                    expected_epoch: intent.epoch,
+                    got_worker: record.worker_id,
+                    got_attempt: record.attempt,
+                    got_epoch: record.epoch,
+                });
+            }
+        }
+    }
+
+    log_index
+        .checked_add(1)
+        .ok_or(LogError::CounterOverflow("log_index"))
+}
+
+fn apply_exit_to_entry(
+    entry: &mut JobEntry,
+    log_index: u64,
+    record: ExitRecord,
+    result: Option<BlobId>,
+) -> Option<(TenantId, Digest)> {
+    entry.state = JobState::Exited;
+    entry.current_placement = None;
+    if entry.exit_count == 0 {
+        entry.total_exits = entry.total_exits.saturating_add(1);
+    }
+    entry.last_exit = Some(record);
+    let mut new_owner = None;
+    if entry.create_request.kind != JobKind::ImageBuild {
+        entry.result = None;
+        if record.reason == ExitReason::Moved
+            && let Some(blob) = result
+        {
+            entry.last_snapshot = Some(blob.digest);
+            entry.last_snapshot_incarnation = entry.incarnation;
+            new_owner = Some((entry.create_request.tenant_id, blob.digest));
+        }
+    } else {
+        entry.result = result;
+    }
+    entry.exit_count = 1;
+    entry.updated_log_index = log_index;
+    new_owner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_exit_against<'a, J>(
+    shard_id: ShardId,
+    current_term: LeaderTerm,
+    state_machine_version: ShardStateMachineVersion,
+    log_index: u64,
+    job_get: J,
+    leader_term: LeaderTerm,
+    record: ExitRecord,
+    result: Option<BlobId>,
+) -> Result<ValidatedExit, LogError>
+where
+    J: Fn(u64) -> Option<&'a JobEntry>,
+{
+    check_leader_term_against(current_term, leader_term)?;
+    if !is_supported_record_version(record.record_version) {
+        return Err(LogError::Wire(WireError::UnsupportedVersion(
+            record.record_version,
+        )));
+    }
+    if record.job_id.shard != shard_id {
+        return Err(LogError::WrongShard {
+            expected: shard_id,
+            got: record.job_id.shard,
+        });
+    }
+
+    let entry = job_get(record.job_id.sequence).ok_or(LogError::JobNotFound(record.job_id))?;
+
+    let got = (record.worker_id, record.attempt, record.epoch);
+
+    if entry.state == JobState::Exited {
+        let prev = entry
+            .last_exit
+            .expect("exited job always carries last_exit");
+        let expected = (prev.worker_id, prev.attempt, prev.epoch);
+        if got != expected {
+            return Err(LogError::StaleExit {
+                job_id: record.job_id,
+                expected: Some(expected),
+                got,
+            });
+        }
+        // A stopped job (last exit `Moved`) is cancelled by a terminal exit for the
+        // same placement; everything else for that placement is a retry, whatever
+        // result it carries, and leaves state unchanged.
+        if prev.reason != ExitReason::Moved || record.reason == ExitReason::Moved {
+            return Ok(ValidatedExit::Immediate(ExitOutcome::Deduplicated {
+                record: prev,
+                exit_count: entry.exit_count,
+            }));
+        }
+        validate_exit_result_for(entry.create_request.kind, record.reason, result)
+            .map_err(|err| err.into_log_error(record.job_id))?;
+        let next_index = log_index
+            .checked_add(1)
+            .ok_or(LogError::CounterOverflow("log_index"))?;
+        return Ok(ValidatedExit::Commit { next_index });
+    }
+
+    let Some(cur) = entry.current_placement else {
+        return Err(LogError::StaleExit {
+            job_id: record.job_id,
+            expected: None,
+            got,
+        });
+    };
+    let expected = (cur.worker_id, cur.attempt, cur.epoch);
+    if got != expected {
+        return Err(LogError::StaleExit {
+            job_id: record.job_id,
+            expected: Some(expected),
+            got,
+        });
+    }
+
+    validate_exit_result_for(entry.create_request.kind, record.reason, result)
+        .map_err(|err| err.into_log_error(record.job_id))?;
+
+    // `Moved` with a move intent open is the source of a live move: the target's
+    // placement follows. Without one it is a stop (requires SM v2): the job is left
+    // stopped, resumable. At SM v1, every `Moved` exit is non-terminal to match
+    // pre-#355 replicas bit-for-bit.
+    if record.reason == ExitReason::Moved
+        && (entry.open_move_intent.is_some() || state_machine_version < SHARD_SM_VERSION_V2)
+    {
+        return Ok(ValidatedExit::Immediate(ExitOutcome::NonTerminalMoved {
+            record,
+        }));
+    }
+
+    let next_index = log_index
+        .checked_add(1)
+        .ok_or(LogError::CounterOverflow("log_index"))?;
+    Ok(ValidatedExit::Commit { next_index })
+}
+
+/// Overlay for staging a group-commit batch of writes against an immutable [`ShardLog`]
+/// without mutating committed state before WAL persistence completes.
+pub(crate) struct StagedBatch<'a> {
+    log: &'a ShardLog,
+    next_sequence: u64,
+    log_index: u64,
+    dedup: HashMap<RequestId, DedupEntry, FastBuildHasher>,
+    jobs: HashMap<u64, JobEntry, FastBuildHasher>,
+    records: Vec<WalRecord>,
+}
+
+impl<'a> StagedBatch<'a> {
+    pub(crate) fn new(log: &'a ShardLog) -> Self {
+        Self {
+            log,
+            next_sequence: log.next_sequence,
+            log_index: log.log_index,
+            dedup: HashMap::with_hasher(FastBuildHasher::new()),
+            jobs: HashMap::with_hasher(FastBuildHasher::new()),
+            records: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_records(self) -> Vec<WalRecord> {
+        self.records
+    }
+
+    /// Stage a create or resume; returns `(outcome, produced_wal_record)`.
+    pub(crate) fn stage_create(
+        &mut self,
+        leader_term: Option<LeaderTerm>,
+        request: JobCreateRequest,
+        now_unix_ms: u64,
+    ) -> Result<(CreateOutcome, bool), LogError> {
+        let term = leader_term.unwrap_or(self.log.leader_term);
+        let validated = validate_create_against(
+            self.log.shard_id,
+            self.log.leader_term,
+            self.log.state_machine_version,
+            self.next_sequence,
+            self.log_index,
+            |req_id| {
+                self.dedup
+                    .get(req_id)
+                    .or_else(|| self.log.dedup.get(req_id))
+                    .copied()
+            },
+            |seq| self.jobs.get(&seq).or_else(|| self.log.jobs.get(&seq)),
+            term,
+            request,
+            now_unix_ms,
+        )?;
+        let (assigned_job_id, next_index) = match validated {
+            ValidatedCreate::Deduplicated(outcome) => return Ok((outcome, false)),
+            ValidatedCreate::Commit {
+                assigned_job_id,
+                next_index,
+            } => (assigned_job_id, next_index),
+        };
+
+        self.log_index = next_index;
+        self.dedup.insert(
+            request.request_id,
+            DedupEntry {
+                job_id: assigned_job_id,
+                deadline_unix_ms: request.deadline_unix_ms,
+            },
+        );
+        match request.flags.mode() {
+            CreateMode::Create => {
+                self.next_sequence = self.next_sequence.max(assigned_job_id.sequence + 1);
+                self.jobs.insert(
+                    assigned_job_id.sequence,
+                    JobEntry {
+                        job_id: assigned_job_id,
+                        create_request: request,
+                        state: JobState::Pending,
+                        current_placement: None,
+                        open_move_intent: None,
+                        next_epoch: PlacementEpoch(1),
+                        last_exit: None,
+                        exit_count: 0,
+                        total_exits: 0,
+                        incarnation: 1,
+                        created_log_index: next_index,
+                        updated_log_index: next_index,
+                        last_snapshot: None,
+                        last_snapshot_incarnation: 0,
+                        result: None,
+                    },
+                );
+            }
+            CreateMode::Resume => {
+                let seq = assigned_job_id.sequence;
+                let entry = self.jobs.entry(seq).or_insert_with(|| {
+                    self.log
+                        .jobs
+                        .get(&seq)
+                        .expect("validated job exists")
+                        .clone()
+                });
+                entry.create_request = request;
+                entry.state = JobState::Pending;
+                entry.current_placement = None;
+                entry.open_move_intent = None;
+                entry.last_exit = None;
+                entry.result = None;
+                entry.exit_count = 0;
+                entry.incarnation = entry.incarnation.saturating_add(1);
+                entry.updated_log_index = next_index;
+            }
+        }
+
+        self.records.push(WalRecord {
+            log_index: next_index,
+            payload: WalPayload::Create {
+                assigned_job_id,
+                request,
+            },
+        });
+        Ok((
+            CreateOutcome {
+                job_id: assigned_job_id,
+                deduplicated: false,
+                log_index: next_index,
+            },
+            true,
+        ))
+    }
+
+    /// Stage a placement; returns `(outcome, true)` when valid.
+    pub(crate) fn stage_placement(
+        &mut self,
+        leader_term: LeaderTerm,
+        record: PlacementRecord,
+    ) -> Result<(PlacementOutcome, bool), LogError> {
+        let next_index = validate_placement_against(
+            self.log.shard_id,
+            self.log.leader_term,
+            self.log_index,
+            |seq| self.jobs.get(&seq).or_else(|| self.log.jobs.get(&seq)),
+            leader_term,
+            record,
+        )?;
+
+        self.log_index = next_index;
+        let seq = record.job_id.sequence;
+        let entry = self.jobs.entry(seq).or_insert_with(|| {
+            self.log
+                .jobs
+                .get(&seq)
+                .expect("validated job exists")
+                .clone()
+        });
+        entry.updated_log_index = next_index;
+        match record.kind {
+            PlacementKind::Assigned => {
+                if entry.open_move_intent.take().is_none() {
+                    entry.next_epoch = PlacementEpoch(record.epoch.0 + 1);
+                }
+                entry.current_placement = Some(record);
+                entry.state = JobState::Placed;
+            }
+            PlacementKind::MoveIntent => {
+                entry.open_move_intent = Some(record);
+                entry.next_epoch = PlacementEpoch(record.epoch.0 + 1);
+            }
+            PlacementKind::MoveAborted => {
+                entry.open_move_intent = None;
+            }
+        }
+        let next_epoch = entry.next_epoch;
+
+        self.records.push(WalRecord {
+            log_index: next_index,
+            payload: WalPayload::Placement(record),
+        });
+        Ok((
+            PlacementOutcome {
+                record,
+                next_epoch,
+                log_index: next_index,
+            },
+            true,
+        ))
+    }
+
+    /// Stage an exit; returns `(outcome, produced_wal_record)`.
+    pub(crate) fn stage_exit_with_result(
+        &mut self,
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<(ExitOutcome, bool), LogError> {
+        let next_index = match validate_exit_against(
+            self.log.shard_id,
+            self.log.leader_term,
+            self.log.state_machine_version,
+            self.log_index,
+            |seq| self.jobs.get(&seq).or_else(|| self.log.jobs.get(&seq)),
+            leader_term,
+            record,
+            result,
+        )? {
+            ValidatedExit::Immediate(outcome) => return Ok((outcome, false)),
+            ValidatedExit::Commit { next_index } => next_index,
+        };
+
+        self.log_index = next_index;
+        let seq = record.job_id.sequence;
+        let entry = self.jobs.entry(seq).or_insert_with(|| {
+            self.log
+                .jobs
+                .get(&seq)
+                .expect("validated job exists")
+                .clone()
+        });
+        entry.open_move_intent = None;
+        let _ = apply_exit_to_entry(entry, next_index, record, result);
+
+        self.records.push(WalRecord {
+            log_index: next_index,
+            payload: WalPayload::Exit { record, result },
+        });
+        Ok((
+            ExitOutcome::Recorded {
+                record,
+                exit_count: 1,
+                log_index: next_index,
+            },
+            true,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type ExitResultCase = (
+        &'static str,
+        JobKind,
+        ExitReason,
+        Option<BlobId>,
+        Result<(), ExitResultError>,
+    );
+
+    fn exit_result_cases() -> Vec<ExitResultCase> {
+        let valid = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [0x11; 32]);
+        let zero_id = BlobId::ZERO;
+        let reserved_high = BlobId::new(BlobTag(0x91), [0x22; 32]);
+        let reserved_low = BlobId::new(BlobTag(0x11), [0x23; 32]);
+        let unknown_alg_zero = BlobId::new(BlobTag(0x80), [0x24; 32]);
+        let unknown_alg_nine = BlobId::new(BlobTag(9), [0x25; 32]);
+        let unknown_alg_index = BlobId::new(BlobTag(0x89), [0x26; 32]);
+        let data_class = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            [0x27; 32],
+        );
+        let zero_digest = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [0u8; 32]);
+
+        vec![
+            (
+                "sandbox moved none",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                None,
+                Ok(()),
+            ),
+            (
+                "sandbox killed none",
+                JobKind::Sandbox,
+                ExitReason::Killed,
+                None,
+                Ok(()),
+            ),
+            (
+                "sandbox exited none",
+                JobKind::Sandbox,
+                ExitReason::Exited,
+                None,
+                Ok(()),
+            ),
+            (
+                "image build exited none",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                None,
+                Ok(()),
+            ),
+            (
+                "sandbox moved valid",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "function moved valid",
+                JobKind::Function,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "workflow moved valid",
+                JobKind::Workflow,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build exited valid",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build killed valid",
+                JobKind::ImageBuild,
+                ExitReason::Killed,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build failed valid",
+                JobKind::ImageBuild,
+                ExitReason::Failed,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build signaled valid",
+                JobKind::ImageBuild,
+                ExitReason::Signaled,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build moved valid",
+                JobKind::ImageBuild,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "sandbox exited valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Exited,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Exited,
+                }),
+            ),
+            (
+                "sandbox killed valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Killed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Killed,
+                }),
+            ),
+            (
+                "sandbox failed valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Failed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Failed,
+                }),
+            ),
+            (
+                "sandbox signaled valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Signaled,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Signaled,
+                }),
+            ),
+            (
+                "function killed valid rejected",
+                JobKind::Function,
+                ExitReason::Killed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Function,
+                    reason: ExitReason::Killed,
+                }),
+            ),
+            (
+                "workflow failed valid rejected",
+                JobKind::Workflow,
+                ExitReason::Failed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Workflow,
+                    reason: ExitReason::Failed,
+                }),
+            ),
+            (
+                "zero id on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(zero_id),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be non-zero",
+                ))),
+            ),
+            (
+                "zero id on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(zero_id),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be non-zero",
+                ))),
+            ),
+            (
+                "reserved bits 0x91 on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(reserved_high),
+                Err(ExitResultError::Wire(WireError::NonZeroReserved(
+                    "blob_tag",
+                ))),
+            ),
+            (
+                "reserved bits 0x11 on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(reserved_low),
+                Err(ExitResultError::Wire(WireError::NonZeroReserved(
+                    "blob_tag",
+                ))),
+            ),
+            (
+                "unknown algorithm 0 on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(unknown_alg_zero),
+                Err(ExitResultError::Wire(WireError::InvalidDiscriminant {
+                    field: "blob_tag.algorithm",
+                    value: 0,
+                })),
+            ),
+            (
+                "unknown algorithm 9 on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(unknown_alg_nine),
+                Err(ExitResultError::Wire(WireError::InvalidDiscriminant {
+                    field: "blob_tag.algorithm",
+                    value: 9,
+                })),
+            ),
+            (
+                "unknown algorithm 9 with index bit on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(unknown_alg_index),
+                Err(ExitResultError::Wire(WireError::InvalidDiscriminant {
+                    field: "blob_tag.algorithm",
+                    value: 9,
+                })),
+            ),
+            (
+                "wrong class (data) on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(data_class),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be a sha256 index blob",
+                ))),
+            ),
+            (
+                "wrong class (data) on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(data_class),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be a sha256 index blob",
+                ))),
+            ),
+            (
+                "zero digest on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(zero_digest),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result digest must be non-zero",
+                ))),
+            ),
+            (
+                "zero digest on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(zero_digest),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result digest must be non-zero",
+                ))),
+            ),
+        ]
+    }
+
+    fn test_create_request(kind: JobKind, seed: u8) -> JobCreateRequest {
+        JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: SNAPSHOT_MANIFEST_BLOB_TAG,
+            kind,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            shape_class: 1,
+            tenant_id: 1,
+            request_id: [seed; 16],
+            manifest_digest: [0u8; 32],
+            spec_digest: [0xaa; 32],
+            cpu_millis: 500,
+            memory_mib: 256,
+            deadline_unix_ms: 60_000,
+            flags: rvisor_protocol::CreateFlags::new(
+                CreateMode::Create,
+                rvisor_protocol::JobTier::OnDemand,
+                rvisor_protocol::PreemptionOutcome::Terminate,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: rvisor_protocol::AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+        }
+    }
+
+    #[test]
+    fn validate_exit_result_for_covers_every_case() {
+        let cases = exit_result_cases();
+
+        for (idx, (name, kind, reason, result, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                validate_exit_result_for(*kind, *reason, *result),
+                *expected,
+                "case {idx} ({name})"
+            );
+
+            // 1. Verify ShardLog::append_exit_with_result agrees on every first exit.
+            let term = LeaderTerm(1);
+            let mut log = ShardLog::in_memory(0, term);
+            let job_id = log
+                .append_create(term, test_create_request(*kind, idx as u8 + 1), 1_000)
+                .unwrap()
+                .job_id;
+            log.append_placement(
+                term,
+                PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+            )
+            .unwrap();
+            let exit = ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                worker_id: 10,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: *reason,
+                exited_at_unix_ms: 1_002,
+            };
+            let log_res = log.append_exit_with_result(term, exit, *result);
+            match expected {
+                Ok(()) => assert!(
+                    log_res.is_ok(),
+                    "first exit case {idx} ({name}): {log_res:?}"
+                ),
+                Err(exp_err) => {
+                    let err =
+                        log_res.expect_err(&format!("first exit case {idx} ({name}) should fail"));
+                    assert_eq!(
+                        err.to_string(),
+                        exp_err.clone().into_log_error(job_id).to_string(),
+                        "first exit case {idx} ({name})"
+                    );
+                }
+            }
+
+            // 2. Verify a terminal exit cancelling a stop (Moved -> non-Moved) agrees with the predicate.
+            if *reason != ExitReason::Moved {
+                let mut stop_log = ShardLog::in_memory(0, term);
+                let stop_job = stop_log
+                    .append_create(term, test_create_request(*kind, idx as u8 + 101), 1_000)
+                    .unwrap()
+                    .job_id;
+                stop_log
+                    .append_placement(
+                        term,
+                        PlacementRecord::assigned(
+                            stop_job,
+                            10,
+                            Attempt(1),
+                            PlacementEpoch(1),
+                            1,
+                            1_001,
+                        ),
+                    )
+                    .unwrap();
+                let stop_exit = ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: stop_job,
+                    worker_id: 10,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    reason: ExitReason::Moved,
+                    exited_at_unix_ms: 1_002,
+                };
+                stop_log
+                    .append_exit_with_result(term, stop_exit, None)
+                    .unwrap();
+                let idx_after_stop = stop_log.log_index();
+
+                let cancel_exit = ExitRecord {
+                    reason: *reason,
+                    exited_at_unix_ms: 1_003,
+                    ..stop_exit
+                };
+                let cancel_res = stop_log.append_exit_with_result(term, cancel_exit, *result);
+                match expected {
+                    Ok(()) => assert!(
+                        matches!(cancel_res, Ok(ExitOutcome::Recorded { .. })),
+                        "stop-cancel case {idx} ({name}): {cancel_res:?}"
+                    ),
+                    Err(exp_err) => {
+                        let err = cancel_res
+                            .expect_err(&format!("stop-cancel case {idx} ({name}) should fail"));
+                        assert_eq!(
+                            err.to_string(),
+                            exp_err.clone().into_log_error(stop_job).to_string(),
+                            "stop-cancel case {idx} ({name})"
+                        );
+                        assert_eq!(stop_log.log_index(), idx_after_stop);
+                        assert_eq!(stop_log.job(stop_job).unwrap().last_exit, Some(stop_exit));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_exit_is_deduplicated_whatever_the_result() {
+        let cases = exit_result_cases();
+        let term = LeaderTerm(1);
+
+        for (idx, (name, kind, reason, result, _expected)) in cases.iter().enumerate() {
+            let mut log = ShardLog::in_memory(0, term);
+            let job_id = log
+                .append_create(term, test_create_request(*kind, idx as u8 + 1), 1_000)
+                .unwrap()
+                .job_id;
+            log.append_placement(
+                term,
+                PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+            )
+            .unwrap();
+            let first = ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                worker_id: 10,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: -9,
+                reason: ExitReason::Killed,
+                exited_at_unix_ms: 1_002,
+            };
+            assert!(matches!(
+                log.append_exit_with_result(term, first, None).unwrap(),
+                ExitOutcome::Recorded { .. }
+            ));
+            let idx_after_first = log.log_index();
+
+            let repeat = ExitRecord {
+                reason: *reason,
+                exit_code: 0,
+                exited_at_unix_ms: 1_003,
+                ..first
+            };
+            assert_eq!(
+                log.append_exit_with_result(term, repeat, *result)
+                    .unwrap_or_else(|e| {
+                        panic!("repeat case {idx} ({name}) must deduplicate, got {e:?}")
+                    }),
+                ExitOutcome::Deduplicated {
+                    record: first,
+                    exit_count: 1,
+                },
+                "repeat case {idx} ({name})"
+            );
+            assert_eq!(log.log_index(), idx_after_first);
+            let entry = log.job(job_id).unwrap();
+            assert_eq!(entry.last_exit, Some(first));
+            assert_eq!(entry.result, None);
+        }
+    }
+
+    #[test]
+    fn validate_non_terminal_moved_exit_deduplicates_repeat_and_validates_live() {
+        let term = LeaderTerm(1);
+        let mut log = ShardLog::in_memory_with_version(0, term, SHARD_SM_VERSION_V1);
+        let job_id = log
+            .append_create(term, test_create_request(JobKind::Sandbox, 77), 1_000)
+            .unwrap()
+            .job_id;
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+        )
+        .unwrap();
+
+        let moved = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 1_002,
+        };
+        let wrong_class = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            [0x77; 32],
+        );
+        let valid = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [0x78; 32]);
+
+        // Live SM v1 Moved still validates result.
+        assert!(matches!(
+            log.validate_non_terminal_moved_exit(moved, Some(wrong_class)),
+            Err(LogError::Wire(WireError::InvalidField(_)))
+        ));
+        assert_eq!(
+            log.validate_non_terminal_moved_exit(moved, Some(valid))
+                .unwrap(),
+            ExitOutcome::NonTerminalMoved { record: moved }
+        );
+
+        // Once exited, a repeat Moved carrying an unusable result deduplicates.
+        let killed = ExitRecord {
+            reason: ExitReason::Killed,
+            exit_code: -9,
+            exited_at_unix_ms: 1_003,
+            ..moved
+        };
+        log.append_exit_with_result(term, killed, None).unwrap();
+        assert_eq!(
+            log.validate_non_terminal_moved_exit(moved, Some(wrong_class))
+                .unwrap(),
+            ExitOutcome::Deduplicated {
+                record: killed,
+                exit_count: 1,
+            }
+        );
     }
 }

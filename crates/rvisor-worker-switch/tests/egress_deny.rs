@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
-    CaptureEgressSink, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_OPT, DedicatedIngressIp,
-    DeniedDestination, DnsMessage, DnsQuestion, DnsRecord, DomainRule, EDNS0_UDP_PAYLOAD_SIZE,
-    EgressBlock, EgressPolicy, EgressSink, InMemoryAliasDirectory, InMemoryLocationDirectory,
-    InMemoryNicPort, IpCidr, ManualClock, MockUpstreamResolver, NicFrame, RCODE_FORMERR,
-    RCODE_NOERROR, RateLimits, SandboxRegistration, Switch, SwitchConfig, TransportMeta,
-    UdpTunnelTransport, WardenNicHandle, build_dns_query, build_ipv4_tcp_packet,
-    build_ipv4_udp_packet, build_ipv6_tcp_packet, encode_dns_name, ipv4_header_checksum,
-    parse_ip_packet, tcp_flags,
+    CaptureEgressSink, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_CNAME, DNS_TYPE_MX, DNS_TYPE_OPT,
+    DNS_TYPE_PTR, DNS_TYPE_SOA, DedicatedIngressIp, DeniedDestination, DnsMessage, DnsQuestion,
+    DnsRecord, DomainRule, EDNS0_UDP_PAYLOAD_SIZE, EgressBlock, EgressPolicy, EgressSink,
+    InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock,
+    MockUpstreamResolver, NicFrame, RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_SERVFAIL,
+    RateLimits, SandboxRegistration, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport,
+    WardenNicHandle, build_dns_query, build_ipv4_tcp_packet, build_ipv4_udp_packet,
+    build_ipv6_tcp_packet, encode_dns_name, ipv4_header_checksum, parse_ip_packet, tcp_flags,
 };
 
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 42);
@@ -404,12 +404,12 @@ fn raw_dns_query_from_labels(id: u16, raw_labels: &[&[u8]], qtype: u16) -> Vec<u
     out
 }
 
-fn udp_dns_roundtrip(
+fn udp_dns_roundtrip_wire(
     world: &World,
     warden: &WardenNicHandle,
     src_port: u16,
     query_wire: &[u8],
-) -> DnsMessage {
+) -> Vec<u8> {
     let addr = world.switch.address_config().clone();
     let pkt = build_ipv4_udp_packet(
         addr.sandbox_local_ipv4,
@@ -433,7 +433,17 @@ fn udp_dns_roundtrip(
     else {
         panic!("expected UDP/53 reply");
     };
-    DnsMessage::parse(&rx[0].payload[payload_offset..payload_offset + payload_len]).unwrap()
+    rx[0].payload[payload_offset..payload_offset + payload_len].to_vec()
+}
+
+fn udp_dns_roundtrip(
+    world: &World,
+    warden: &WardenNicHandle,
+    src_port: u16,
+    query_wire: &[u8],
+) -> DnsMessage {
+    let wire = udp_dns_roundtrip_wire(world, warden, src_port, query_wire);
+    DnsMessage::parse(&wire).unwrap()
 }
 
 struct TcpDnsV4Client {
@@ -489,10 +499,12 @@ impl TcpDnsV4Client {
         }
     }
 
-    fn query(&mut self, world: &World, warden: &WardenNicHandle, query_wire: &[u8]) -> DnsMessage {
-        let mut framed = Vec::with_capacity(2 + query_wire.len());
-        framed.extend_from_slice(&(query_wire.len() as u16).to_be_bytes());
-        framed.extend_from_slice(query_wire);
+    fn send_segment_wires(
+        &mut self,
+        world: &World,
+        warden: &WardenNicHandle,
+        segment: &[u8],
+    ) -> Vec<Vec<u8>> {
         let pkt = build_ipv4_tcp_packet(
             self.client_ip,
             self.dns_ip,
@@ -502,30 +514,64 @@ impl TcpDnsV4Client {
             self.server_seq,
             tcp_flags::ACK | tcp_flags::PSH,
             65535,
-            &framed,
+            segment,
         );
-        self.client_seq = self.client_seq.wrapping_add(framed.len() as u32);
+        self.client_seq = self.client_seq.wrapping_add(segment.len() as u32);
         warden.tx_send(NicFrame::new_ip(pkt)).unwrap();
         world.switch.poll_once();
 
         let mut rx = Vec::new();
-        warden.rx_recv_batch(&mut rx, 8);
-        assert_eq!(rx.len(), 1, "expected 1 TCP/53 reply");
-        let parsed = parse_ip_packet(&rx[0].payload).unwrap();
-        let TransportMeta::Tcp {
-            src_port: 53,
-            payload_offset,
-            payload_len,
-            ..
-        } = parsed.transport
-        else {
-            panic!("expected TCP/53 reply");
-        };
-        let payload = &rx[0].payload[payload_offset..payload_offset + payload_len];
-        self.server_seq = self.server_seq.wrapping_add(payload.len() as u32);
-        let msg_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-        assert_eq!(payload.len(), 2 + msg_len);
-        DnsMessage::parse(&payload[2..2 + msg_len]).unwrap()
+        warden.rx_recv_batch(&mut rx, 16);
+        let mut replies = Vec::with_capacity(rx.len());
+        for frame in &rx {
+            let parsed = parse_ip_packet(&frame.payload).unwrap();
+            let TransportMeta::Tcp {
+                src_port: 53,
+                payload_offset,
+                payload_len,
+                ..
+            } = parsed.transport
+            else {
+                panic!("expected TCP/53 reply");
+            };
+            let payload = &frame.payload[payload_offset..payload_offset + payload_len];
+            self.server_seq = self.server_seq.wrapping_add(payload.len() as u32);
+            let msg_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+            assert_eq!(payload.len(), 2 + msg_len);
+            replies.push(payload[2..2 + msg_len].to_vec());
+        }
+        replies
+    }
+
+    fn send_segment(
+        &mut self,
+        world: &World,
+        warden: &WardenNicHandle,
+        segment: &[u8],
+    ) -> Vec<DnsMessage> {
+        self.send_segment_wires(world, warden, segment)
+            .into_iter()
+            .map(|w| DnsMessage::parse(&w).unwrap())
+            .collect()
+    }
+
+    fn query_wire(
+        &mut self,
+        world: &World,
+        warden: &WardenNicHandle,
+        query_wire: &[u8],
+    ) -> Vec<u8> {
+        let mut framed = Vec::with_capacity(2 + query_wire.len());
+        framed.extend_from_slice(&(query_wire.len() as u16).to_be_bytes());
+        framed.extend_from_slice(query_wire);
+        let mut replies = self.send_segment_wires(world, warden, &framed);
+        assert_eq!(replies.len(), 1, "expected 1 TCP/53 reply");
+        replies.remove(0)
+    }
+
+    fn query(&mut self, world: &World, warden: &WardenNicHandle, query_wire: &[u8]) -> DnsMessage {
+        let wire = self.query_wire(world, warden, query_wire);
+        DnsMessage::parse(&wire).unwrap()
     }
 }
 
@@ -651,12 +697,13 @@ fn dns_policy_name_match_enforced_over_udp_and_tcp() {
             ),
         ];
 
-        // Also test a bloated allowed query carrying sandbox answer/authority/additional + OPT.
+        // Also test a bloated allowed query carrying sandbox answer/authority/additional + OPT
+        // plus extra non-QR/non-Opcode flags (QR == 1 and non-QUERY opcodes are refused).
         let mut ns_rdata = Vec::new();
         encode_dns_name(&mut ns_rdata, "ns1.example.com");
         let bloated_good = DnsMessage {
             id: base_id + 8,
-            flags: 0xFFFF,
+            flags: 0x07FF,
             questions: vec![DnsQuestion {
                 name: "good.example.com".into(),
                 qtype: DNS_TYPE_A,
@@ -773,5 +820,457 @@ fn dns_policy_name_match_enforced_over_udp_and_tcp() {
 
         assert_eq!(world.egress(&warden, syn(evil_ip, 443)), 0);
         assert_eq!(world.egress(&warden, syn(good_ip, 443)), 1);
+    }
+
+    // --- TCP/53 pipelined `[refused][allowed]` in one segment ---
+    {
+        let (world, warden) = make_world();
+        let mut tcp = TcpDnsV4Client::open(&world, &warden, 53_100);
+        let refused_wire =
+            raw_dns_query_from_labels(250, &[b" ", b"evil", b"example", b"com"], DNS_TYPE_A);
+        let allowed_wire = build_dns_query(251, "good.example.com", DNS_TYPE_A);
+        let mut pipelined = Vec::with_capacity(4 + refused_wire.len() + allowed_wire.len());
+        pipelined.extend_from_slice(&(refused_wire.len() as u16).to_be_bytes());
+        pipelined.extend_from_slice(&refused_wire);
+        pipelined.extend_from_slice(&(allowed_wire.len() as u16).to_be_bytes());
+        pipelined.extend_from_slice(&allowed_wire);
+
+        let replies = tcp.send_segment(&world, &warden, &pipelined);
+        assert_eq!(
+            replies.len(),
+            2,
+            "expected 2 ordered replies for pipelined TCP/53 segment"
+        );
+        assert_eq!(replies[0].id, 250);
+        assert_eq!(replies[0].rcode(), RCODE_FORMERR);
+        assert!(replies[0].answers.is_empty());
+        assert_eq!(replies[1].id, 251);
+        assert_eq!(replies[1].rcode(), RCODE_NOERROR);
+        assert_eq!(replies[1].answers[0].rdata, good_ip.octets());
+
+        assert_eq!(
+            world.upstream.observed_queries(),
+            vec![("good.example.com".to_owned(), DNS_TYPE_A)]
+        );
+        let wires = world.upstream.observed_query_wires();
+        assert_eq!(wires.len(), 1);
+        assert_rebuilt_good_wire(&wires[0], 251);
+
+        assert_eq!(world.egress(&warden, syn(evil_ip, 443)), 0);
+        assert_eq!(world.egress(&warden, syn(good_ip, 443)), 1);
+    }
+
+    // --- TCP/53 allowed query split across two segments inside the question name ---
+    {
+        let (world, warden) = make_world();
+        let mut tcp = TcpDnsV4Client::open(&world, &warden, 53_200);
+        let allowed_wire = build_dns_query(260, "good.example.com", DNS_TYPE_A);
+        let mut framed = Vec::with_capacity(2 + allowed_wire.len());
+        framed.extend_from_slice(&(allowed_wire.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&allowed_wire);
+        // Frame layout: 2-byte length + 12-byte DNS header + `[4]good[7]example[3]com[0]`.
+        // Offset 22 splits right in the middle of the `example` label (offsets 14..32).
+        let split_at = 22usize;
+        assert_eq!(&framed[19..27], b"\x07example");
+
+        let early_replies = tcp.send_segment(&world, &warden, &framed[..split_at]);
+        assert!(
+            early_replies.is_empty(),
+            "partial TCP/53 segment must not produce a reply yet"
+        );
+        assert!(world.upstream.observed_queries().is_empty());
+
+        let final_replies = tcp.send_segment(&world, &warden, &framed[split_at..]);
+        assert_eq!(
+            final_replies.len(),
+            1,
+            "completed split TCP/53 query must produce 1 reply"
+        );
+        assert_eq!(final_replies[0].id, 260);
+        assert_eq!(final_replies[0].rcode(), RCODE_NOERROR);
+        assert_eq!(final_replies[0].answers[0].rdata, good_ip.octets());
+
+        assert_eq!(
+            world.upstream.observed_queries(),
+            vec![("good.example.com".to_owned(), DNS_TYPE_A)]
+        );
+        let wires = world.upstream.observed_query_wires();
+        assert_eq!(wires.len(), 1);
+        assert_rebuilt_good_wire(&wires[0], 260);
+
+        assert_eq!(world.egress(&warden, syn(evil_ip, 443)), 0);
+        assert_eq!(world.egress(&warden, syn(good_ip, 443)), 1);
+    }
+}
+
+struct ParsedReplySummary {
+    rcode: u16,
+    answers: Vec<(String, u16, Vec<String>)>,
+    authorities: Vec<(String, u16, Vec<String>)>,
+}
+
+/// Strictly parse an uncompressed DNS reply wire packet, rejecting any compression pointer
+/// (`>= 0xc0`) in any question name, RR owner name, or covered RDATA name.
+fn parse_uncompressed_reply_rdata_names(wire: &[u8]) -> ParsedReplySummary {
+    fn read_uncompressed_name(buf: &[u8], cur: &mut usize, end: usize) -> String {
+        let mut labels = Vec::new();
+        loop {
+            assert!(*cur < end, "truncated uncompressed name");
+            let len = buf[*cur];
+            assert_eq!(
+                len & 0xc0,
+                0,
+                "sandbox reply must not contain a compression pointer or reserved label (0x{len:02x})"
+            );
+            *cur += 1;
+            if len == 0 {
+                break;
+            }
+            let l = len as usize;
+            assert!(*cur + l <= end, "uncompressed label extends past bound");
+            labels.push(
+                std::str::from_utf8(&buf[*cur..*cur + l])
+                    .unwrap()
+                    .to_owned(),
+            );
+            *cur += l;
+        }
+        labels.join(".")
+    }
+
+    assert!(wire.len() >= 12);
+    let flags = u16::from_be_bytes([wire[2], wire[3]]);
+    let qdcount = u16::from_be_bytes([wire[4], wire[5]]) as usize;
+    let ancount = u16::from_be_bytes([wire[6], wire[7]]) as usize;
+    let nscount = u16::from_be_bytes([wire[8], wire[9]]) as usize;
+    let arcount = u16::from_be_bytes([wire[10], wire[11]]) as usize;
+    let mut cur = 12usize;
+    for _ in 0..qdcount {
+        let _ = read_uncompressed_name(wire, &mut cur, wire.len());
+        cur += 4;
+    }
+
+    let parse_sec = |count: usize, cur: &mut usize| -> Vec<(String, u16, Vec<String>)> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let owner = read_uncompressed_name(wire, cur, wire.len());
+            let rtype = u16::from_be_bytes([wire[*cur], wire[*cur + 1]]);
+            let rdlen = u16::from_be_bytes([wire[*cur + 8], wire[*cur + 9]]) as usize;
+            *cur += 10;
+            let rstart = *cur;
+            let rend = rstart + rdlen;
+            let mut names = Vec::new();
+            match rtype {
+                DNS_TYPE_CNAME | DNS_TYPE_PTR => {
+                    let mut rcur = rstart;
+                    names.push(read_uncompressed_name(wire, &mut rcur, rend));
+                    assert_eq!(rcur, rend);
+                }
+                DNS_TYPE_MX => {
+                    let mut rcur = rstart + 2;
+                    names.push(read_uncompressed_name(wire, &mut rcur, rend));
+                    assert_eq!(rcur, rend);
+                }
+                DNS_TYPE_SOA => {
+                    let mut rcur = rstart;
+                    names.push(read_uncompressed_name(wire, &mut rcur, rend));
+                    names.push(read_uncompressed_name(wire, &mut rcur, rend));
+                    assert_eq!(rend - rcur, 20);
+                }
+                _ => {}
+            }
+            *cur = rend;
+            out.push((owner, rtype, names));
+        }
+        out
+    };
+
+    let answers = parse_sec(ancount, &mut cur);
+    let authorities = parse_sec(nscount, &mut cur);
+    let _additional = parse_sec(arcount, &mut cur);
+    assert_eq!(cur, wire.len(), "unexpected trailing bytes in reply");
+    ParsedReplySummary {
+        rcode: flags & 0x000f,
+        answers,
+        authorities,
+    }
+}
+
+#[test]
+fn compressed_rdata_names_relayed_over_udp_and_tcp() {
+    let build_compressed_ptr_reply = |id: u16| -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        wire.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        let qname_off = wire.len();
+        encode_dns_name(&mut wire, "1.2.0.192.in-addr.arpa");
+        wire.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Answer 1: CNAME with compressed owner `0xc0 0x0c`
+        wire.extend_from_slice(&(0xc000u16 | qname_off as u16).to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_CNAME.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        let mut cname_target = Vec::new();
+        encode_dns_name(&mut cname_target, "1.rev.example.com");
+        wire.extend_from_slice(&(cname_target.len() as u16).to_be_bytes());
+        let cname_off = wire.len();
+        let rev_off = cname_off + 2;
+        wire.extend_from_slice(&cname_target);
+        // Answer 2: PTR whose RDATA is a pure compression pointer to `rev.example.com`
+        wire.extend_from_slice(&(0xc000u16 | cname_off as u16).to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        wire.extend_from_slice(&2u16.to_be_bytes());
+        wire.extend_from_slice(&(0xc000u16 | rev_off as u16).to_be_bytes());
+        wire
+    };
+
+    let build_compressed_nxdomain_soa_reply = |id: u16| -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(&(0x8180u16 | RCODE_NXDOMAIN).to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        wire.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+        wire.extend_from_slice(&1u16.to_be_bytes()); // NSCOUNT=1
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        let qname_off = wire.len();
+        encode_dns_name(&mut wire, "missing.example.com");
+        let example_off = qname_off + 8;
+        wire.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Authority 1: SOA with compressed owner, MNAME, and RNAME
+        wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_SOA.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&300u32.to_be_bytes());
+        let rdlen_pos = wire.len();
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        let rstart = wire.len();
+        wire.push(3);
+        wire.extend_from_slice(b"ns1");
+        wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+        wire.push(10);
+        wire.extend_from_slice(b"hostmaster");
+        wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+        wire.extend_from_slice(&[0u8; 20]);
+        let rdlen = (wire.len() - rstart) as u16;
+        wire[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+        wire
+    };
+
+    let malformed_ip = Ipv4Addr::new(203, 0, 113, 88);
+    let build_malformed_ptr_with_valid_a = |id: u16| -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&2u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        encode_dns_name(&mut wire, "badptr.example.com");
+        wire.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Answer 1: valid A record (must NOT be learned)
+        wire.extend_from_slice(&0xc00cu16.to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        wire.extend_from_slice(&4u16.to_be_bytes());
+        wire.extend_from_slice(&malformed_ip.octets());
+        // Answer 2: PTR with self-pointer loop
+        wire.extend_from_slice(&0xc00cu16.to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        wire.extend_from_slice(&2u16.to_be_bytes());
+        let self_off = wire.len();
+        wire.extend_from_slice(&(0xc000u16 | self_off as u16).to_be_bytes());
+        wire
+    };
+
+    let exact_ip = Ipv4Addr::new(203, 0, 113, 71);
+    let decoy_ip = Ipv4Addr::new(203, 0, 113, 72);
+    let build_space_cname_reply = |id: u16| -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&3u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        encode_dns_name(&mut wire, "space.example.com");
+        wire.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Answer 1: CNAME -> `" .target.cdn.net"`
+        wire.extend_from_slice(&0xc00cu16.to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_CNAME.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        let mut target = Vec::new();
+        encode_dns_name(&mut target, " .target.cdn.net");
+        wire.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        let target_off = wire.len();
+        let trimmed_off = target_off + 2;
+        wire.extend_from_slice(&target);
+        // Answer 2: IN A for `" .target.cdn.net"` -> exact_ip (MUST be learned)
+        wire.extend_from_slice(&(0xc000u16 | target_off as u16).to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        wire.extend_from_slice(&4u16.to_be_bytes());
+        wire.extend_from_slice(&exact_ip.octets());
+        // Answer 3: IN A for trimmed `"target.cdn.net"` -> decoy_ip (must NOT be learned)
+        wire.extend_from_slice(&(0xc000u16 | trimmed_off as u16).to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        wire.extend_from_slice(&4u16.to_be_bytes());
+        wire.extend_from_slice(&decoy_ip.octets());
+        wire
+    };
+
+    let make_world = || {
+        let world = World::new(|_| {});
+        let policy = EgressPolicy {
+            domain_rules: vec![
+                DomainRule::allow("*.in-addr.arpa"),
+                DomainRule::allow("*.example.com"),
+            ],
+            ..EgressPolicy::deny_all()
+        };
+        let (_, warden) = world.sandbox(policy);
+        (world, warden)
+    };
+
+    // --- UDP/53 ---
+    {
+        let (world, warden) = make_world();
+        world.upstream.add_raw_response(
+            "1.2.0.192.in-addr.arpa",
+            DNS_TYPE_PTR,
+            build_compressed_ptr_reply(301),
+        );
+        world.upstream.add_raw_response(
+            "missing.example.com",
+            DNS_TYPE_A,
+            build_compressed_nxdomain_soa_reply(302),
+        );
+        world.upstream.add_raw_response(
+            "badptr.example.com",
+            DNS_TYPE_A,
+            build_malformed_ptr_with_valid_a(303),
+        );
+        world.upstream.add_raw_response(
+            "space.example.com",
+            DNS_TYPE_A,
+            build_space_cname_reply(304),
+        );
+
+        let ptr_wire = udp_dns_roundtrip_wire(
+            &world,
+            &warden,
+            54_001,
+            &build_dns_query(301, "1.2.0.192.in-addr.arpa", DNS_TYPE_PTR),
+        );
+        let ptr_reply = parse_uncompressed_reply_rdata_names(&ptr_wire);
+        assert_eq!(ptr_reply.rcode, RCODE_NOERROR);
+        assert_eq!(ptr_reply.answers[0].2, vec!["1.rev.example.com"]);
+        assert_eq!(ptr_reply.answers[1].2, vec!["rev.example.com"]);
+
+        let soa_wire = udp_dns_roundtrip_wire(
+            &world,
+            &warden,
+            54_002,
+            &build_dns_query(302, "missing.example.com", DNS_TYPE_A),
+        );
+        let soa_reply = parse_uncompressed_reply_rdata_names(&soa_wire);
+        assert_eq!(soa_reply.rcode, RCODE_NXDOMAIN);
+        assert!(soa_reply.answers.is_empty());
+        assert_eq!(
+            soa_reply.authorities[0].2,
+            vec!["ns1.example.com", "hostmaster.example.com"]
+        );
+
+        let bad_wire = udp_dns_roundtrip_wire(
+            &world,
+            &warden,
+            54_003,
+            &build_dns_query(303, "badptr.example.com", DNS_TYPE_A),
+        );
+        let bad_msg = DnsMessage::parse(&bad_wire).unwrap();
+        assert_eq!(bad_msg.rcode(), RCODE_SERVFAIL);
+        assert!(bad_msg.answers.is_empty());
+        assert_eq!(world.egress(&warden, syn(malformed_ip, 443)), 0);
+
+        let space_wire = udp_dns_roundtrip_wire(
+            &world,
+            &warden,
+            54_004,
+            &build_dns_query(304, "space.example.com", DNS_TYPE_A),
+        );
+        let space_reply = parse_uncompressed_reply_rdata_names(&space_wire);
+        assert_eq!(space_reply.rcode, RCODE_NOERROR);
+        assert_eq!(space_reply.answers[0].2, vec![" .target.cdn.net"]);
+        assert_eq!(world.egress(&warden, syn(exact_ip, 443)), 1);
+        assert_eq!(world.egress(&warden, syn(decoy_ip, 443)), 0);
+    }
+
+    // --- TCP/53 ---
+    {
+        let (world, warden) = make_world();
+        world.upstream.add_raw_response(
+            "1.2.0.192.in-addr.arpa",
+            DNS_TYPE_PTR,
+            build_compressed_ptr_reply(401),
+        );
+        world.upstream.add_raw_response(
+            "missing.example.com",
+            DNS_TYPE_A,
+            build_compressed_nxdomain_soa_reply(402),
+        );
+        world.upstream.add_raw_response(
+            "badptr.example.com",
+            DNS_TYPE_A,
+            build_malformed_ptr_with_valid_a(403),
+        );
+
+        let mut tcp = TcpDnsV4Client::open(&world, &warden, 54_100);
+        let ptr_wire = tcp.query_wire(
+            &world,
+            &warden,
+            &build_dns_query(401, "1.2.0.192.in-addr.arpa", DNS_TYPE_PTR),
+        );
+        let ptr_reply = parse_uncompressed_reply_rdata_names(&ptr_wire);
+        assert_eq!(ptr_reply.rcode, RCODE_NOERROR);
+        assert_eq!(ptr_reply.answers[1].2, vec!["rev.example.com"]);
+
+        let soa_wire = tcp.query_wire(
+            &world,
+            &warden,
+            &build_dns_query(402, "missing.example.com", DNS_TYPE_A),
+        );
+        let soa_reply = parse_uncompressed_reply_rdata_names(&soa_wire);
+        assert_eq!(soa_reply.rcode, RCODE_NXDOMAIN);
+        assert!(soa_reply.answers.is_empty());
+        assert_eq!(
+            soa_reply.authorities[0].2,
+            vec!["ns1.example.com", "hostmaster.example.com"]
+        );
+
+        let bad_wire = tcp.query_wire(
+            &world,
+            &warden,
+            &build_dns_query(403, "badptr.example.com", DNS_TYPE_A),
+        );
+        let bad_msg = DnsMessage::parse(&bad_wire).unwrap();
+        assert_eq!(bad_msg.rcode(), RCODE_SERVFAIL);
+        assert!(bad_msg.answers.is_empty());
+        assert_eq!(world.egress(&warden, syn(malformed_ip, 443)), 0);
     }
 }

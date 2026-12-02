@@ -695,11 +695,6 @@ class SandboxInfo:
         return self.job_id
 
     @property
-    def sandbox_id(self) -> str:
-        """Legacy alias for `job_id`."""
-        return self.job_id
-
-    @property
     def is_exited(self) -> bool:
         return self.exit is not None or self.state.lower() in (
             "exited",
@@ -726,9 +721,9 @@ class SandboxInfo:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SandboxInfo:
-        raw_id = _opt_str(data, "job_id", "sandbox_id")
+        raw_id = _opt_str(data, "job_id")
         if not raw_id:
-            raise ValueError("sandbox response missing 'job_id' (or 'sandbox_id')")
+            raise ValueError("sandbox response missing 'job_id'")
         job_id = validate_job_id(raw_id)
         state = _opt_str(data, "state") or "unknown"
 
@@ -858,11 +853,6 @@ class WorkerInfo:
     lease_term: int | None = None
     identity: str | None = None
 
-    @property
-    def active_sandboxes(self) -> int | None:
-        """Legacy alias for `active_jobs`."""
-        return self.active_jobs
-
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkerInfo:
         wid = _opt_int(data, "worker_id", "id")
@@ -884,7 +874,7 @@ class WorkerInfo:
             cpu_millis_available=_opt_int(data, "cpu_millis_available"),
             memory_mib_total=_opt_int(data, "memory_mib_total", "memory_mib"),
             memory_mib_available=_opt_int(data, "memory_mib_available"),
-            active_jobs=_opt_int(data, "active_jobs", "active_sandboxes"),
+            active_jobs=_opt_int(data, "active_jobs"),
             capacity=_opt_int(data, "capacity"),
             lease_term=_opt_int(data, "lease_term"),
             identity=_opt_str(data, "identity"),
@@ -909,9 +899,9 @@ class TerminateResponse:
         *,
         fallback_job_id: str | None = None,
     ) -> TerminateResponse:
-        raw_id = _opt_str(data, "job_id", "sandbox_id") or fallback_job_id
+        raw_id = _opt_str(data, "job_id") or fallback_job_id
         if not raw_id:
-            raise ValueError("terminate response missing 'job_id' (or 'sandbox_id')")
+            raise ValueError("terminate response missing 'job_id'")
         status_raw = _opt_str(data, "status") or "delivered"
         return cls(
             job_id=validate_job_id(raw_id),
@@ -928,6 +918,11 @@ class TerminateResponse:
         return cls.from_dict(parse_kv_lines(text), fallback_job_id=fallback_job_id)
 
 
+# Mirrored from `crates/rvisor-protocol/src/exec.rs`.
+DEFAULT_EXEC_TIMEOUT_MS = 60_000
+MAX_EXEC_TIMEOUT_MS = 3_600_000
+
+
 @dataclass(frozen=True)
 class ExecResult:
     """Result of executing a command inside a sandbox (`POST /v1/sandboxes/<id>/exec`)."""
@@ -936,6 +931,7 @@ class ExecResult:
     stdout: str = ""
     stderr: str = ""
     snapshot_id: str | None = None
+    timeout_ms: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -948,11 +944,18 @@ class ExecResult:
             raise ValueError("exec response missing integer 'exit_code'")
         raw_stdout = data.get("stdout")
         raw_stderr = data.get("stderr")
+        raw_timeout = data.get("timeout_ms")
+        timeout_ms = (
+            raw_timeout
+            if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and raw_timeout >= 0
+            else None
+        )
         return cls(
             exit_code=int(raw_code),
             stdout="" if raw_stdout is None else str(raw_stdout),
             stderr="" if raw_stderr is None else str(raw_stderr),
             snapshot_id=_opt_str(data, "snapshot_id"),
+            timeout_ms=timeout_ms,
         )
 
 

@@ -1963,17 +1963,15 @@ impl ExecRunner {
     }
 
     /// Flush live FPSIMD state from this runner back into `target_state` if this runner
-    /// currently owns `target_vcpu` and has not shut down.
+    /// currently owns `target_vcpu` (`target_state`) and has not shut down.
     fn evict_if_owner(&self, target_vcpu: VcpuId, target_state: &PtraceVcpuState) {
         let mut call = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         if call.shut_down {
             return;
         }
-        if !call
-            .owner
-            .as_ref()
-            .is_some_and(|(id, _)| *id == target_vcpu)
-        {
+        if !call.owner.as_ref().is_some_and(|(id, weak)| {
+            *id == target_vcpu && core::ptr::eq(weak.as_ptr(), target_state)
+        }) {
             return;
         }
         if let Ok(pulled) = self.send_pull_fp_locked(&mut call) {
@@ -1981,6 +1979,7 @@ impl ExecRunner {
             if !fp.dirty && fp.live_runner_matches(self.id) {
                 fp.cached = pulled;
                 fp.live_runner = None;
+                target_state.live_runner_id.store(0, Ordering::Release);
             }
         }
         call.owner = None;
@@ -2007,6 +2006,7 @@ impl ExecRunner {
                 if !fp.dirty && fp.live_runner_matches(self.id) {
                     fp.cached = pulled;
                     fp.live_runner = None;
+                    state.live_runner_id.store(0, Ordering::Release);
                 }
             }
             call.shut_down = true;
@@ -2380,15 +2380,36 @@ struct PtraceVcpuState {
     kick: Arc<VcpuKickState>,
     /// Fast atomic mirror of `fp.lock().dirty` so steady-state `run()` avoids locking `fp`.
     fp_dirty: AtomicBool,
+    /// Atomic mirror of `fp.lock().live_runner`'s runner id (0 when `None`), so `run()`
+    /// does not mistake a runner's stale `call.owner` after `reset_vcpu` or `set_fp_state`
+    /// for live ownership of this vCPU's current FP state.
+    live_runner_id: AtomicU64,
     /// Last `ExecRunner::id` this vCPU ran on, used as a checkout hint to avoid FP ping-pong.
     preferred_runner: AtomicU64,
     fp: Mutex<VcpuFpState>,
+}
+
+impl PtraceVcpuState {
+    fn new() -> Self {
+        Self {
+            kick: Arc::new(VcpuKickState::new()),
+            fp_dirty: AtomicBool::new(true),
+            live_runner_id: AtomicU64::new(0),
+            preferred_runner: AtomicU64::new(0),
+            fp: Mutex::new(VcpuFpState {
+                cached: FpState::default(),
+                dirty: true,
+                live_runner: None,
+            }),
+        }
+    }
 }
 
 fn clear_live_runner(vcpu_state: &PtraceVcpuState, runner_id: u64) {
     let mut fp = vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner());
     if !fp.dirty && fp.live_runner_matches(runner_id) {
         fp.live_runner = None;
+        vcpu_state.live_runner_id.store(0, Ordering::Release);
     }
 }
 
@@ -2508,10 +2529,13 @@ impl PtracePlatform {
 
         let mut call = runner.call_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Fast path: same vCPU back on the same runner with no intervening `set_fp_state`.
-        // Skips `vcpu.fp` locking and both `PTRACE_{GET,SET}REGSET(NT_PRFPREG)` syscalls.
+        // Fast path: same vCPU back on the same runner with no intervening `set_fp_state`
+        // or `reset_vcpu`. Skips `vcpu.fp` locking and both `PTRACE_{GET,SET}REGSET(NT_PRFPREG)`.
         if !call.shut_down
-            && call.owner.as_ref().is_some_and(|(id, _)| *id == vcpu)
+            && call.owner.as_ref().is_some_and(|(id, weak)| {
+                *id == vcpu && core::ptr::eq(weak.as_ptr(), Arc::as_ptr(&vcpu_state))
+            })
+            && vcpu_state.live_runner_id.load(Ordering::Acquire) == runner.id
             && !vcpu_state.fp_dirty.load(Ordering::Acquire)
         {
             let res = runner.send_run_locked(&mut call, regs, None, &vcpu_state.kick, workaround);
@@ -2527,20 +2551,27 @@ impl PtracePlatform {
             if call.shut_down {
                 return Err(PlatformError::Backend(Errno::ESRCH.raw()));
             }
-            if let Some((other_id, other_weak)) = call.owner.as_ref()
-                && *other_id != vcpu
-            {
-                let other_weak = Weak::clone(other_weak);
-                if let Some(other_state) = other_weak.upgrade()
-                    && let Ok(pulled) = runner.send_pull_fp_locked(&mut call)
+            if let Some((other_id, other_weak)) = call.owner.as_ref() {
+                if *other_id != vcpu
+                    || !core::ptr::eq(other_weak.as_ptr(), Arc::as_ptr(&vcpu_state))
                 {
-                    let mut fp = other_state.fp.lock().unwrap_or_else(|e| e.into_inner());
-                    if !fp.dirty && fp.live_runner_matches(runner.id) {
-                        fp.cached = pulled;
-                        fp.live_runner = None;
+                    let other_weak = Weak::clone(other_weak);
+                    if let Some(other_state) = other_weak.upgrade()
+                        && let Ok(pulled) = runner.send_pull_fp_locked(&mut call)
+                    {
+                        let mut fp = other_state.fp.lock().unwrap_or_else(|e| e.into_inner());
+                        if !fp.dirty && fp.live_runner_matches(runner.id) {
+                            fp.cached = pulled;
+                            fp.live_runner = None;
+                            other_state.live_runner_id.store(0, Ordering::Release);
+                        }
                     }
+                    call.owner = None;
+                } else if vcpu_state.live_runner_id.load(Ordering::Acquire) != runner.id {
+                    // Stale ownership left on this runner from before `set_fp_state`;
+                    // drop it so `prev_runner` eviction below still runs.
+                    call.owner = None;
                 }
-                call.owner = None;
             }
             if call.owner.is_none() {
                 let prev_runner = {
@@ -2571,6 +2602,9 @@ impl PtracePlatform {
                 fp.dirty = false;
                 vcpu_state.fp_dirty.store(false, Ordering::Release);
                 fp.live_runner = Some(Arc::downgrade(runner));
+                vcpu_state
+                    .live_runner_id
+                    .store(runner.id, Ordering::Release);
                 vcpu_state
                     .preferred_runner
                     .store(runner.id, Ordering::Relaxed);
@@ -2716,19 +2750,7 @@ impl Platform for PtracePlatform {
         if map.contains_key(&cfg.id) {
             return Err(PlatformError::InvalidArgument);
         }
-        map.insert(
-            cfg.id,
-            Arc::new(PtraceVcpuState {
-                kick: Arc::new(VcpuKickState::new()),
-                fp_dirty: AtomicBool::new(true),
-                preferred_runner: AtomicU64::new(0),
-                fp: Mutex::new(VcpuFpState {
-                    cached: FpState::default(),
-                    dirty: true,
-                    live_runner: None,
-                }),
-            }),
-        );
+        map.insert(cfg.id, Arc::new(PtraceVcpuState::new()));
         Ok(cfg.id)
     }
 
@@ -2738,6 +2760,15 @@ impl Platform for PtracePlatform {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&vcpu)
             .ok_or(PlatformError::InvalidArgument)?;
+        Ok(())
+    }
+
+    fn reset_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        let mut map = self.vcpus.write().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = map.get_mut(&vcpu) else {
+            return Err(PlatformError::InvalidArgument);
+        };
+        *slot = Arc::new(PtraceVcpuState::new());
         Ok(())
     }
 
@@ -2824,6 +2855,7 @@ impl Platform for PtracePlatform {
         guard.cached = fp;
         guard.dirty = true;
         guard.live_runner = None;
+        state.live_runner_id.store(0, Ordering::Release);
         state.fp_dirty.store(true, Ordering::Release);
         Ok(())
     }

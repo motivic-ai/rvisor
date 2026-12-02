@@ -154,7 +154,7 @@ class SyntheticDatasetTests(unittest.TestCase):
             "cpu_millis_available",
             "memory_mib_total",
             "memory_mib_available",
-            "active_sandboxes",
+            "active_jobs",
         ):
             self.assertIn(req_key, w0)
 
