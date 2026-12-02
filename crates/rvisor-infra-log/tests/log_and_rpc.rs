@@ -82,6 +82,7 @@ fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -2585,6 +2586,135 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
             .unwrap(),
         ControlMessage::RecordManifestOwnerReply { error: Some(_) }
     ));
+}
+
+#[test]
+fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
+    let tmp = TempDir::new("rvisor-log-claims-manifest");
+    let (shard, term, m1) = (3u16, LeaderTerm(1), [0xB1; 32]);
+    let claim = |request_id: u8, tenant_id| JobCreateRequest {
+        tenant_id,
+        manifest_digest: m1,
+        flags: make_create([0; 16], 10_000)
+            .flags
+            .with_claims_manifest(true),
+        ..make_create([request_id; 16], 10_000)
+    };
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let other = log
+        .append_create(term, make_create([0x60; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    let before = log.log_index();
+    let child = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    // One record, the create. The manifest is the child's tenant's and no job's last snapshot.
+    assert_eq!((child.deduplicated, log.log_index()), (false, before + 1));
+    assert!(log.manifest_owned(99, &m1) && !log.manifest_owned(7, &m1));
+    assert_eq!(log.job(other).unwrap().last_snapshot, None);
+    assert_eq!(log.job(child.job_id).unwrap().last_snapshot, None);
+
+    // The tenant deletes it. A retry of the create is deduplicated and gives it back to nobody.
+    assert!(log.remove_manifest_owner(term, 99, m1).unwrap());
+    let retry = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
+    assert!(!log.manifest_owned(99, &m1));
+
+    // A job's record is replaced by each resume, and the log carries over what the create
+    // settled, whatever the resume says of it: the bit, and the create's request id. A resume
+    // claims nothing, so the deleted manifest stays deleted.
+    let stop = |log: &mut ShardLog, job_id, epoch| {
+        let epoch = PlacementEpoch(epoch);
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 10, Attempt(1), epoch, 1, 1, 1_000),
+        )
+        .unwrap();
+        let stopped = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 10,
+            epoch,
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        log.append_exit(term, stopped).unwrap();
+    };
+    let resume = |request_id: u8, job_id, claims| JobCreateRequest {
+        flags: make_resume([0; 16], job_id, 10_000)
+            .flags
+            .with_claims_manifest(claims),
+        job_id,
+        ..claim(request_id, 99)
+    };
+    // Mode, the bit, the record's own request, and the request of the create that made the job.
+    let made = |log: &ShardLog, job_id| {
+        let r = log.job(job_id).unwrap().create_request;
+        let (own, creating) = (r.request_id[0], r.creating_request_id()[0]);
+        (r.flags.mode(), r.flags.claims_manifest(), own, creating)
+    };
+    assert_eq!(
+        made(&log, child.job_id),
+        (CreateMode::Create, true, 0x61, 0x61)
+    );
+    stop(&mut log, other, 1);
+    stop(&mut log, child.job_id, 1);
+    // Each resume says the opposite of its job, and names the deleted manifest.
+    log.append_create(term, resume(0x65, other, true), 1_000)
+        .unwrap();
+    log.append_create(term, resume(0x66, child.job_id, false), 1_000)
+        .unwrap();
+    assert_eq!(made(&log, other), (CreateMode::Resume, false, 0x65, 0x60));
+    assert_eq!(
+        made(&log, child.job_id),
+        (CreateMode::Resume, true, 0x66, 0x61)
+    );
+    // A second resume carries the create's request again, not the first resume's.
+    stop(&mut log, child.job_id, 2);
+    log.append_create(term, resume(0x67, child.job_id, false), 1_000)
+        .unwrap();
+    let resumed_twice = (CreateMode::Resume, true, 0x67, 0x61);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
+    assert!(!log.manifest_owned(99, &m1));
+    let retry = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
+
+    // Another tenant's create claims the same content. WAL replay, then a compaction snapshot,
+    // keep the deletion and the claim.
+    log.append_create(term, claim(0x62, 7), 1_000).unwrap();
+    let owners = |log: &ShardLog| [log.manifest_owned(99, &m1), log.manifest_owned(7, &m1)];
+    assert_eq!(owners(&log), [false, true]);
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), [false, true]);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
+    log.compact(1_100).unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), [false, true]);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
+
+    // Through the server's batched append, as the API reaches it.
+    let shared = SharedShardLog::new(log);
+    let made = shared.append_create(None, claim(0x63, 5), 1_000).unwrap();
+    assert!(!made.deduplicated && shared.manifest_owned(5, &m1));
+
+    // The owner set is v2 state: a v1 shard refuses the create and writes nothing.
+    let mut v1 = ShardLog::in_memory_with_version(shard, term, SHARD_SM_VERSION_V1);
+    assert!(matches!(
+        v1.append_create(term, claim(0x64, 99), 1_000),
+        Err(LogError::UnsupportedCapability {
+            feature: "create_claims_manifest",
+            required: SHARD_SM_VERSION_V2,
+            effective: SHARD_SM_VERSION_V1,
+        })
+    ));
+    assert_eq!((v1.log_index(), v1.manifest_owned(99, &m1)), (0, false));
 }
 
 #[test]

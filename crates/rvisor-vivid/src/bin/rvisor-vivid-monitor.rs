@@ -24,8 +24,11 @@ mod x86_64_linux {
     use std::path::PathBuf;
     use std::process::ExitCode;
 
+    use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
-    use rvisor_vivid::monitor::{DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, run_monitor};
+    use rvisor_vivid::monitor::{
+        DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, probe_kvm, run_monitor,
+    };
     use rvisor_vivid::x86_64::boot::MAX_VCPUS;
     use rvisor_vivid::x86_64::layout::{MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
     use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
@@ -34,6 +37,7 @@ mod x86_64_linux {
         Help,
         Version,
         WireVersion,
+        Probe,
         Run(MonitorConfig),
     }
 
@@ -53,6 +57,23 @@ mod x86_64_linux {
                 );
                 ExitCode::SUCCESS
             }
+            Ok(Action::Probe) => {
+                let kvm = probe_kvm();
+                let userfaultfd = probe_userfaultfd();
+                if let Err(err) = &kvm {
+                    eprintln!(
+                        "rvisor-vivid-monitor: kvm: could not create machine: {}",
+                        single_line(&err.to_string())
+                    );
+                }
+                if let Err(err) = &userfaultfd {
+                    eprintln!(
+                        "rvisor-vivid-monitor: userfaultfd: could not open kernel-mode userfaultfd: {err}"
+                    );
+                }
+                print!("{}", probe_line(kvm.is_ok(), userfaultfd.is_ok()));
+                ExitCode::SUCCESS
+            }
             Ok(Action::Run(config)) => match run_monitor(&config) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -65,6 +86,14 @@ mod x86_64_linux {
                 ExitCode::from(2)
             }
         }
+    }
+
+    fn probe_line(kvm: bool, userfaultfd: bool) -> String {
+        format!(
+            "kvm={} userfaultfd={} arch=x86_64\n",
+            u8::from(kvm),
+            u8::from(userfaultfd)
+        )
     }
 
     fn usage_text() -> &'static str {
@@ -87,6 +116,7 @@ Optional:
   -h, --help                Print this help and exit
   -V, --version             Print binary version and exit
   --wire-version            Print wire protocol versions and exit
+  --probe                   Probe KVM and kernel-mode userfaultfd and exit
 "
     }
 
@@ -94,6 +124,14 @@ Optional:
     where
         I: IntoIterator<Item = OsString>,
     {
+        let args: Vec<_> = args.into_iter().collect();
+        if args.iter().any(|arg| arg == "--probe") {
+            return if args.len() == 1 {
+                Ok(Action::Probe)
+            } else {
+                Err(String::from("--probe must be used alone"))
+            };
+        }
         let mut iter = args.into_iter();
         let mut job_dir: Option<PathBuf> = None;
         let mut control_socket: Option<PathBuf> = None;
@@ -275,6 +313,25 @@ Optional:
 
         fn args(items: &[&str]) -> Vec<OsString> {
             items.iter().map(OsString::from).collect()
+        }
+
+        #[test]
+        fn probe_must_be_used_alone() {
+            assert!(matches!(parse_args(args(&["--probe"])), Ok(Action::Probe)));
+            assert!(parse_args(args(&["--help", "--probe"])).is_err());
+            assert!(parse_args(args(&["--probe", "--help"])).is_err());
+        }
+
+        #[test]
+        fn probe_formats_each_capability_independently() {
+            for (kvm, userfaultfd, line) in [
+                (false, false, "kvm=0 userfaultfd=0 arch=x86_64\n"),
+                (false, true, "kvm=0 userfaultfd=1 arch=x86_64\n"),
+                (true, false, "kvm=1 userfaultfd=0 arch=x86_64\n"),
+                (true, true, "kvm=1 userfaultfd=1 arch=x86_64\n"),
+            ] {
+                assert_eq!(probe_line(kvm, userfaultfd), line);
+            }
         }
 
         #[test]

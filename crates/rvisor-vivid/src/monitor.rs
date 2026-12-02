@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_kernel_core::PlatformError;
+use rvisor_kernel_platform::kvm::x86_64::X86_64;
 use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult};
 use rvisor_warden_control::{ControlCommand, ControlError, ExitJournal, WardenControlServer};
 
@@ -22,6 +23,7 @@ use crate::console;
 use crate::error::Error;
 use crate::machine::{ConsoleConfig, ExtraDevices, MachineConfig, MachineExit};
 use crate::x86_64::X86_64Machine;
+use crate::x86_64::layout::MIN_RAM_BYTES;
 
 /// Default vCPU count when `--vcpus` is omitted.
 pub const DEFAULT_VCPUS: u8 = 1;
@@ -377,24 +379,37 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
         .transpose()?;
 
     let machine_cfg = MachineConfig {
-        ram_bytes,
-        vcpus: config.vcpus,
         initrd,
         extra_cmdline: config.cmdline.clone(),
+        root_disk,
+        ..machine_config(ram_bytes, config.vcpus)
+    };
+    let prepared =
+        X86_64Machine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
+    prepared.start().map_err(start_failure_from_vivid)
+}
+
+/// Creates and drops a minimum-size monitor machine before loading a kernel.
+pub fn probe_kvm() -> Result<(), Error> {
+    crate::machine::UnbootedMachine::<X86_64>::new(machine_config(MIN_RAM_BYTES, 1)).map(drop)
+}
+
+fn machine_config(ram_bytes: u64, vcpus: u8) -> MachineConfig {
+    MachineConfig {
+        ram_bytes,
+        vcpus,
+        initrd: None,
+        extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: CONSOLE_OUTPUT_RING_BYTES,
             input_capacity: CONSOLE_INPUT_RING_BYTES,
             input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
         },
-        root_disk,
+        root_disk: None,
         output_capacity: CAPTURED_OUTPUT_BYTES,
         agent_channel: None,
         extra: ExtraDevices::default(),
-    };
-
-    let prepared =
-        X86_64Machine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
-    prepared.start().map_err(start_failure_from_vivid)
+    }
 }
 
 /// Reads a regular file of at most `ram_bytes`. A pipe or a device is refused without waiting
