@@ -5576,6 +5576,29 @@ mod x86_64_machine_tests {
         script: &str,
         done: &[u8],
     ) -> String {
+        let then = |_: &X86_64Machine| {};
+        run_guest_script_then(
+            vmlinux_path,
+            rootfs_file,
+            extra,
+            extra_cmdline,
+            script,
+            done,
+            then,
+        )
+    }
+
+    /// As [`run_guest_script_with`], calling `then` on the machine between the script's end
+    /// and the reboot.
+    fn run_guest_script_then(
+        vmlinux_path: &Path,
+        rootfs_file: File,
+        extra: ExtraDevices,
+        extra_cmdline: &str,
+        script: &str,
+        done: &[u8],
+        then: impl FnOnce(&X86_64Machine),
+    ) -> String {
         let block = file_disk(rootfs_file, false);
         let mut kernel = File::open(vmlinux_path).expect("open vmlinux");
 
@@ -5610,6 +5633,7 @@ mod x86_64_machine_tests {
         if !machine.wait_console(done, deadline) {
             guest_failure(machine, "guest script did not finish");
         }
+        then(&machine);
         let reset_deadline = Instant::now() + RESET_DEADLINE;
         write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
         if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
@@ -5991,9 +6015,14 @@ mod x86_64_machine_tests {
     pub(super) fn run_linux_guest_uses_lazily_supplied_mapped_memory() {
         // The same guest work as on a mapped file, on memory that starts empty. The resolver
         // supplies 64 KiB around each first touch from the image, alternately by a copy and by
-        // mapping the file, and notes what it was asked for.
+        // mapping the file, and notes what it was asked for. The image is followed by 2 MiB
+        // the filesystem does not reach, with a line in its first page, which the monitor
+        // reads, and one in its last page, the device's last, which the guest reads: every
+        // part of the device is the resolver's to supply, whoever touches it.
         const UNIT: u64 = 64 * 1024;
         const SCRIPT: &str = "echo \"LZ-SIZE=$(cat /sys/block/pmem0/size)\"; mkdir /tmp/pm; \
+            echo \"LZ-TAIL=$(dd if=/dev/pmem0 bs=4096 \
+            skip=$(($(cat /sys/block/pmem0/size)/8-1)) count=1 2>/dev/null | head -n 1)\"; \
             mount -t ext4 -o dax /dev/pmem0 /tmp/pm; echo \"LZ-MNT=$?\"; \
             echo \"LZ-EXEC=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\"; \
             echo lz-data-$((6*7)) > /tmp/pm/lz-file; \
@@ -6014,10 +6043,17 @@ mod x86_64_machine_tests {
         let len = fs::metadata(&image_path)
             .expect("image")
             .len()
-            .next_multiple_of(PMEM_ALIGN);
-        open_disk(&image_path, true)
-            .set_len(len)
-            .expect("pad the image");
+            .next_multiple_of(PMEM_ALIGN)
+            + PMEM_ALIGN;
+        let (monitor_at, tail_at) = (len - PMEM_ALIGN, len - 4096);
+        let padded = open_disk(&image_path, true);
+        padded.set_len(len).expect("pad the image");
+        padded
+            .write_all_at(b"lz-monitor-0\n", monitor_at)
+            .expect("write the monitor's line");
+        padded
+            .write_all_at(b"lz-tail-0\n", tail_at)
+            .expect("write the last page's line");
         let before = fs::read(&image_path).expect("read the image");
 
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -6046,9 +6082,31 @@ mod x86_64_machine_tests {
             ..Default::default()
         };
 
-        let text = run_guest_script_with(&vmlinux_path, rootfs_file, extra, "", SCRIPT, b"LZ-DONE");
+        // A read by the monitor of a page nobody touched waits for the resolver as a vCPU does.
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        let monitor_reads = |machine: &X86_64Machine| {
+            let asked_for = |offset| asked.lock().expect("asked").contains(&(offset, page));
+            assert!(!asked_for(monitor_at), "the monitor's page was asked for");
+            let mut line = [0u8; 13];
+            let start = device_memory_start(GUEST_RAM_BYTES).expect("device memory start");
+            machine
+                .read_guest_memory(start.checked_add(monitor_at).expect("address"), &mut line)
+                .expect("read the monitor's line");
+            assert_eq!(&line, b"lz-monitor-0\n");
+            assert!(asked_for(monitor_at), "the resolver was not asked");
+        };
+        let text = run_guest_script_then(
+            &vmlinux_path,
+            rootfs_file,
+            extra,
+            "",
+            SCRIPT,
+            b"LZ-DONE",
+            monitor_reads,
+        );
         for needle in [
             format!("LZ-SIZE={}", len / 512),
+            String::from("LZ-TAIL=lz-tail-0"),
             String::from("LZ-MNT=0"),
             String::from("LZ-EXEC=ran-42"),
             String::from("LZ-FSYNC=0"),
@@ -6061,7 +6119,6 @@ mod x86_64_machine_tests {
             );
         }
 
-        let page = rvisor_kernel_platform::dirty_page_bytes();
         let asked = asked.lock().expect("asked");
         assert!(!asked.is_empty(), "the resolver was never called");
         let mut units = std::collections::BTreeSet::new();
