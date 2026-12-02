@@ -539,12 +539,12 @@ pub fn live_interruption_ms(
         .iter()
         .position(|&(_, _, real)| real > ack_real_ns)
         .ok_or("no launch completed on the source after the checkpoint was acknowledged")?;
-    if before > after {
+    if ack_real_ns < request_real_ns || before > after {
         return Err("the wall clock went backwards across the checkpoint".into());
     }
     let mut longest = 0u64;
     for pair in ops[before..=after].windows(2) {
-        if pair[1].0 != pair[0].0 + 1 {
+        if pair[0].0.checked_add(1) != Some(pair[1].0) {
             return Err(format!(
                 "launch sequence jumps from {} to {} across the checkpoint",
                 pair[0].0, pair[1].0
@@ -1704,11 +1704,13 @@ impl ClockWatch {
         Ok(watch)
     }
 
-    fn first_sample(&self) -> Instant {
-        self.first_sample
-    }
-
-    fn check(&self) -> Result<(), String> {
+    /// Fails when the watch had no sample by `source_start`, when no closing sample can be taken
+    /// now, or when the samples allow a step. A first sample read at the same instant as
+    /// `source_start` passes: `start_watched` takes it first.
+    fn check(&self, source_start: Instant) -> Result<(), String> {
+        if self.first_sample > source_start {
+            return Err("the clock watch started after the source".into());
+        }
         if !(0..100).any(|_| sample_clock(self.t0, &self.range).is_some()) {
             return Err("could not take a closing sample of the host's clocks".into());
         }
@@ -1720,6 +1722,20 @@ impl Drop for ClockWatch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Starts the clock watch, when the row has one, and then the source, in that order. The
+/// instant returned is read between the two, for `ClockWatch::check`.
+fn start_watched<T>(
+    watch: bool,
+    source: impl FnOnce() -> Result<T, String>,
+) -> Result<(Option<ClockWatch>, Instant, T), String> {
+    let clock = watch
+        .then(ClockWatch::start)
+        .transpose()
+        .map_err(|e| format!("live snapshot clone: {e}"))?;
+    let source_start = Instant::now();
+    Ok((clock, source_start, source()?))
 }
 
 fn sample_clock(t0: Instant, range: &Mutex<Option<(i128, i128)>>) -> Option<Instant> {
@@ -1996,9 +2012,7 @@ fn verify_restore(
             clock,
             source_start,
         } => {
-            if clock.first_sample() > source_start {
-                return Err("the clock watch started after the source".into());
-            }
+            clock.check(source_start)?;
             row.set("clone_to_ready_ms", ready.ready_ms);
             row.set("clone_to_verified_ms", ms_between(ready.request, verified));
             row.set("clone_helper_resume_ms", ready.helper_ms);
@@ -2032,7 +2046,7 @@ fn verify_restore(
                 "a clone launch after the device memory sample",
                 timeout,
             )?;
-            clock.check()?;
+            clock.check(source_start)?;
             let lines = log.lock().map_err(|_| "probe log lock poisoned")?;
             check_clocks("the clone", &lines)?;
         }
@@ -2251,14 +2265,8 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         })
         .map_err(|e| format!("put cold boot spec: {e}"))?;
 
-    let clock = ctx
-        .config
-        .clone_live
-        .then(ClockWatch::start)
-        .transpose()
-        .map_err(|e| format!("live snapshot clone: {e}"))?;
-    let source_start = Instant::now();
-    let (mut broker1, mut s1) = spawn_warden(ctx, tmp.path(), 1)?;
+    let (clock, source_start, (mut broker1, mut s1)) =
+        start_watched(ctx.config.clone_live, || spawn_warden(ctx, tmp.path(), 1))?;
     s1.send(
         &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
             job_id,
@@ -2316,7 +2324,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
             .map_err(|e| format!("live snapshot clone: {e}"))?;
         } else {
             clock
-                .check()
+                .check(source_start)
                 .map_err(|e| format!("live snapshot clone: {e}"))?;
         }
     }
@@ -2375,7 +2383,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     set_clock_offsets(row, &lines);
     if let Some(clock) = &clock {
         clock
-            .check()
+            .check(source_start)
             .map_err(|e| format!("live snapshot clone: {e}"))?;
     }
     Ok(())
@@ -3121,7 +3129,22 @@ mod tests {
         assert!(spread(100_500_000).is_err());
         assert_eq!(clock_offsets(ns(5), 9, ns(1_000_006)), None);
         assert_eq!(clock_offsets(ns(5), 9, ns(1_000_005)), Some((-999_996, 4)));
-        assert_eq!(ClockWatch::start().and_then(|watch| watch.check()), Ok(()));
+        let watch = ClockWatch::start().unwrap();
+        let sampled = watch.first_sample;
+        assert_eq!(
+            watch.check(sampled - Duration::from_nanos(1)),
+            Err("the clock watch started after the source".into())
+        );
+        assert_eq!(watch.check(sampled), Ok(()));
+        assert_eq!(watch.check(sampled + Duration::from_nanos(1)), Ok(()));
+
+        let (watch, source_start, source) = start_watched(true, || Ok(Instant::now())).unwrap();
+        assert!(source_start <= source);
+        assert_eq!(watch.unwrap().check(source_start), Ok(()));
+        let (watch, _, ()) = start_watched(false, || Ok(())).unwrap();
+        assert!(watch.is_none());
+        let failed = start_watched(true, || Err::<(), _>("no source".to_owned()));
+        assert_eq!(failed.err(), Some("no source".to_owned()));
 
         // The clone's check is stamped 12 s back; its next launch is not.
         let clone = [
@@ -3498,9 +3521,25 @@ mod tests {
     #[test]
     fn live_interruption_rejects_reversed_checkpoint_endpoints() {
         let ops = [(0, 1, 998), (1, 2, 999), (2, 3, 1000), (3, 4, 511)];
+        let backwards = Err("the wall clock went backwards across the checkpoint".into());
+        assert_eq!(live_interruption_ms(&ops, 1000, 500), backwards);
+        // The last launch before the request is recorded after the first one past the reply.
+        assert_eq!(live_interruption_ms(&ops, 600, 600), backwards);
+        // Request and acknowledgment select the same launch.
+        let ops = [(0, 1, 998), (1, 2, 1000), (2, 3, 1001)];
+        assert_eq!(live_interruption_ms(&ops, 1000, 999), backwards);
+        assert_eq!(live_interruption_ms(&ops, 1000, 1000), Ok(0.000001));
+    }
+
+    #[test]
+    fn live_interruption_rejects_a_sequence_that_wraps() {
+        let ops = [(u64::MAX, 1, 10), (0, 2, 30)];
         assert_eq!(
-            live_interruption_ms(&ops, 1000, 500),
-            Err("the wall clock went backwards across the checkpoint".into())
+            live_interruption_ms(&ops, 10, 20),
+            Err(format!(
+                "launch sequence jumps from {} to 0 across the checkpoint",
+                u64::MAX
+            ))
         );
     }
 
