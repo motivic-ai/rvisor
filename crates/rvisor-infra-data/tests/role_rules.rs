@@ -396,6 +396,11 @@ fn mtls_reserved_namespace_role_rules_all_primitives() {
     );
     assert_not_found(
         &worker
+            .dict_scan(dict.object_id, b"", None, 10, 64, false)
+            .expect_err("worker dict scan"),
+    );
+    assert_not_found(
+        &worker
             .dict_tx::<&[u8]>(
                 dict.object_id,
                 &[],
@@ -582,6 +587,13 @@ fn mtls_reserved_namespace_role_rules_all_primitives() {
         .dict_keys(dict.object_id, b"", 0, 10, false)
         .expect("autoscaler dict keys");
     assert_eq!(dk.keys.len(), 1);
+    let ds = autoscaler
+        .dict_scan(dict.object_id, b"", None, 10, 64, false)
+        .expect("autoscaler dict scan");
+    assert!(ds.done);
+    assert_eq!(ds.entries.len(), 1);
+    assert_eq!(ds.entries[0].key, b"fn-a");
+    assert_eq!(ds.entries[0].preview, b"spec-v1");
     assert_eq!(
         autoscaler
             .dict_len(dict.object_id, false)
