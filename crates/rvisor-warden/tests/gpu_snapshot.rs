@@ -2358,6 +2358,7 @@ mod linux_gpu_checkpoint_helper_tests {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_warden_inner(
         sock: &Path,
         blobs: &Path,
@@ -2366,6 +2367,7 @@ mod linux_gpu_checkpoint_helper_tests {
         dev_dir: &Path,
         gpu: &str,
         capture_stderr: bool,
+        stall_ms: Option<u64>,
     ) -> (
         ChildGuard,
         UnixStream,
@@ -2398,6 +2400,9 @@ mod linux_gpu_checkpoint_helper_tests {
         } else {
             Stdio::inherit()
         });
+        if let Some(ms) = stall_ms {
+            cmd.args(["--gpu-resume-stall-ms", &ms.to_string()]);
+        }
         let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn control warden")));
         let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -2436,7 +2441,7 @@ mod linux_gpu_checkpoint_helper_tests {
         gpu: &str,
     ) -> (ChildGuard, UnixStream, mpsc::Receiver<String>) {
         let (guard, conn, rx, _) =
-            spawn_warden_inner(sock, blobs, journal, broker_sock, dev_dir, gpu, false);
+            spawn_warden_inner(sock, blobs, journal, broker_sock, dev_dir, gpu, false, None);
         (guard, conn, rx)
     }
 
@@ -2454,7 +2459,7 @@ mod linux_gpu_checkpoint_helper_tests {
         thread::JoinHandle<Vec<String>>,
     ) {
         let (guard, conn, rx, stderr) =
-            spawn_warden_inner(sock, blobs, journal, broker_sock, dev_dir, gpu, true);
+            spawn_warden_inner(sock, blobs, journal, broker_sock, dev_dir, gpu, true, None);
         (guard, conn, rx, stderr.expect("stderr captured"))
     }
 
@@ -2851,27 +2856,29 @@ mod linux_gpu_checkpoint_helper_tests {
         assert!(broker.wait_exit().success());
     }
 
-    #[test]
-    fn gpu_helper_restore_runs_resume_with_uuid_remap() {
-        let tmp = UniqueTempDir::new("gpu-helper-restore-map");
-        let dev1 = standin_dev(&tmp, "dev1");
+    fn stopped_manifest(
+        tmp: &UniqueTempDir,
+        blobs: &Path,
+        job_id: JobId,
+        init: &str,
+        resume: &str,
+    ) -> BlobId {
+        let dev1 = standin_dev(tmp, "dev1");
         let broker1 = Broker::spawn(tmp.path.join("gpuio1.sock"), &dev1);
-        let blobs = tmp.path.join("blobs");
-        let store = LocalDirStore::open(&blobs).unwrap();
+        let store = LocalDirStore::open(blobs).unwrap();
         let spec = build_stub_spec(
             &store,
-            &tmp,
-            "idle",
+            tmp,
+            init,
             true,
             "0\nok: quiesce 1 processes (pids=1)\n",
-            "0\nok: resume 1 processes (restored=1 unlocked=1)\n",
+            resume,
         );
 
-        let job_id = JobId::new(20, 7);
         let gpu1 = gpu_spec(UUID_A);
         let (mut guard1, mut conn1, lines1) = spawn_warden(
             &tmp.path.join("control1.sock"),
-            &blobs,
+            blobs,
             &tmp.path.join("exit1.journal"),
             &broker1.socket,
             &dev1,
@@ -2907,6 +2914,22 @@ mod linux_gpu_checkpoint_helper_tests {
                 "Stop snapshot must not run resume on source warden: {line}"
             );
         }
+
+        manifest
+    }
+
+    #[test]
+    fn gpu_helper_restore_runs_resume_with_uuid_remap() {
+        let tmp = UniqueTempDir::new("gpu-helper-restore-map");
+        let blobs = tmp.path.join("blobs");
+        let job_id = JobId::new(20, 7);
+        let manifest = stopped_manifest(
+            &tmp,
+            &blobs,
+            job_id,
+            "idle",
+            "0\nok: resume 1 processes (restored=1 unlocked=1)\n",
+        );
 
         // Restore in a fresh warden + broker with a different target GPU UUID (`UUID_B`).
         let dev2 = standin_dev(&tmp, "dev2");
@@ -2962,53 +2985,15 @@ mod linux_gpu_checkpoint_helper_tests {
     #[test]
     fn gpu_helper_restore_resume_failure_fails_start() {
         let tmp = UniqueTempDir::new("gpu-helper-restore-fail");
-        let dev1 = standin_dev(&tmp, "dev1");
-        let broker1 = Broker::spawn(tmp.path.join("gpuio1.sock"), &dev1);
         let blobs = tmp.path.join("blobs");
-        let store = LocalDirStore::open(&blobs).unwrap();
-        let spec = build_stub_spec(
-            &store,
+        let job_id = JobId::new(20, 8);
+        let manifest = stopped_manifest(
             &tmp,
+            &blobs,
+            job_id,
             "idle",
-            true,
-            "0\nok: quiesce 1 processes (pids=1)\n",
             "1\nfailed: restore rejected on target\n",
         );
-
-        let job_id = JobId::new(20, 8);
-        let gpu1 = gpu_spec(UUID_A);
-        let (mut guard1, mut conn1, lines1) = spawn_warden(
-            &tmp.path.join("control1.sock"),
-            &blobs,
-            &tmp.path.join("exit1.journal"),
-            &broker1.socket,
-            &dev1,
-            &gpu1,
-        );
-        start_cold(&mut conn1, job_id, spec);
-        let _ = wait_line(&lines1, |l| l == "READY");
-
-        conn1
-            .write_all(
-                &gpu_snapshot_req(SnapshotMode::Stop)
-                    .encode_frame(2)
-                    .unwrap(),
-            )
-            .unwrap();
-        let manifest = match read_frame(&mut conn1) {
-            WardenControlMessage::SnapshotCommitted(c) => c.manifest,
-            other => panic!("expected SnapshotCommitted for Stop, got {other:?}"),
-        };
-        let kill1 = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-        conn1.write_all(&kill1.encode_frame(3).unwrap()).unwrap();
-        loop {
-            if let WardenControlMessage::Exited(_) = read_frame(&mut conn1) {
-                break;
-            }
-        }
-        drop(conn1);
-        assert!(guard1.wait_timeout(Duration::from_secs(10)).success());
-        assert!(broker1.wait_exit().success());
 
         let dev2 = standin_dev(&tmp, "dev2");
         let broker2 = Broker::spawn(tmp.path.join("gpuio2.sock"), &dev2);
@@ -3070,6 +3055,163 @@ mod linux_gpu_checkpoint_helper_tests {
                 1,
                 "a failed restore reports how long the helper ran and what it read, got: {stderr_lines:?}"
             );
+        }
+    }
+
+    #[test]
+    fn exec_watch_restore_pages_in_past_stall_bound() {
+        watched_restore("page-in", 500, 60_000, false);
+    }
+
+    #[test]
+    fn exec_watch_restore_stall_fails_start() {
+        watched_restore("hang", 500, 60_000, false);
+    }
+
+    #[test]
+    fn exec_watch_restore_terminate_cancels_start() {
+        watched_restore("hang", 30_000, 60_000, true);
+    }
+
+    #[test]
+    fn exec_watch_restore_lease_expiry_cancels_start() {
+        watched_restore("hang", 30_000, 2_000, false);
+    }
+
+    fn descendants(pid: u32) -> Vec<u32> {
+        let mut pids = Vec::new();
+        let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
+            Ok(tasks) => tasks,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return pids,
+            Err(e) => panic!("read tasks for {pid}: {e}"),
+        };
+        for task in tasks.flatten() {
+            if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                for child in children.split_whitespace() {
+                    let child = child.parse().unwrap();
+                    pids.push(child);
+                    pids.extend(descendants(child));
+                }
+            }
+        }
+        pids
+    }
+
+    fn watched_restore(mode: &str, stall_ms: u64, lease_ms: u64, cancel: bool) {
+        let tmp = UniqueTempDir::new("watched-restore");
+        let blobs = tmp.path.join("blobs");
+        let job_id = JobId::new(20, 13);
+        let manifest = stopped_manifest(&tmp, &blobs, job_id, mode, mode);
+        let dev = standin_dev(&tmp, "dev2");
+        let broker = Broker::spawn(tmp.path.join("target.sock"), &dev);
+        let journal = tmp.path.join("exit2.journal");
+        let (mut guard, mut conn, lines, stderr) = spawn_warden_inner(
+            &tmp.path.join("control2.sock"),
+            &blobs,
+            &journal,
+            &broker.socket,
+            &dev,
+            &gpu_spec(UUID_B),
+            true,
+            Some(stall_ms),
+        );
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let restore = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id,
+            worker_id: 2,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+            manifest,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: lease_ms,
+        });
+        conn.write_all(&restore.encode_frame(1).unwrap()).unwrap();
+        let lease = lease_ms < stall_ms;
+        let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+            .encode_frame(2)
+            .unwrap();
+        if mode == "page-in" {
+            assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+            terminate_and_wait(&mut conn, 2, &mut guard, broker);
+        } else {
+            let warden_pid = guard.0.as_ref().unwrap().id();
+            // The lease may run out before the helper is started; the start is cancelled either way.
+            let stubs = if lease {
+                Vec::new()
+            } else {
+                wait_line(&lines, |l| l.starts_with("HELPER_CALL:resume"));
+                let stubs = descendants(warden_pid);
+                assert!(!stubs.is_empty(), "expected live guest stubs during resume");
+                stubs
+            };
+            let start = Instant::now();
+            if cancel {
+                conn.write_all(&term).unwrap();
+            }
+            let WardenControlMessage::Error { message, .. } = read_frame(&mut conn) else {
+                panic!("expected start failure before idle termination");
+            };
+            let expected = if cancel || lease {
+                "GPU resume cancelled ("
+            } else {
+                "GPU resume failed: checkpoint helper timed out ("
+            };
+            assert!(message.contains(expected), "{message}");
+            assert!(start.elapsed() < Duration::from_secs(5));
+            for pid in stubs {
+                assert!(
+                    !Path::new(&format!("/proc/{pid}")).exists(),
+                    "guest stub {pid} survived failure"
+                );
+            }
+            assert!(broker.wait_exit().success());
+            if !cancel {
+                assert!(descendants(warden_pid).is_empty());
+                conn.write_all(&term).unwrap();
+            }
+            assert!(guard.wait_timeout(Duration::from_secs(5)).success());
+            assert_eq!(
+                conn.read(&mut [0]).unwrap(),
+                0,
+                "unexpected frame after start failure"
+            );
+            assert!(!journal.exists());
+        }
+        let stderr = stderr.unwrap().join().unwrap();
+        let timing = stderr
+            .iter()
+            .find(|l| l.starts_with("rvisor-warden: GPU checkpoint resume ") && l.ends_with(" ms"))
+            .unwrap();
+        let elapsed: u64 = timing
+            .split_whitespace()
+            .rev()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let stats = stderr
+            .iter()
+            .find(|l| l.starts_with("rvisor-warden: GPU checkpoint resume read:"))
+            .unwrap();
+        let counter = |name: &str| -> u64 {
+            stats
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix(name))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let gap = counter("longest_gap_ms=");
+        assert!(gap <= elapsed, "{timing}, {stats}");
+        if mode == "page-in" {
+            assert!(elapsed > stall_ms && gap < stall_ms, "{timing}, {stats}");
+            assert!(
+                counter("page_in_calls=") >= 16 && counter("bytes_read=") > 0,
+                "{stats}"
+            );
+        } else if !cancel && !lease {
+            assert!(gap >= stall_ms - 1, "{timing}, {stats}");
         }
     }
 

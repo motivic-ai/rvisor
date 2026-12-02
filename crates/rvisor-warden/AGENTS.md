@@ -65,6 +65,7 @@ cargo xtask linux-test rvisor-warden acceptance_r8
 - **Test BOTH fixtures:** The standard musl `spinloop` sets `SA_RESTORER` and masks a broken trampoline page; `spinloop-raw-sigaction` verifies the Rule H2 trampoline page end to end.
 - **Atomic exit journal:** Write the `ExitRecord` via temp-file + rename so a restarting worker never reads a truncated journal file or loses an exit that happened while the worker was down.
 - **No leaked stub processes or resources:** Ensure every exit path (normal exit, signal exit, control error, or `Terminate`) reaps stub processes and releases host memory regions cleanly.
+- **One `Host` per test binary:** The first `init_host` wins for the whole process, so every unit test installs the host with `runtime::ensure_host_initialized()`. A fixture that installs another `Host` makes a native sandbox launch in the same binary fail with `Mm(Platform(InvalidArgument))`, depending on which test ran first.
 
 ## Shared Volumes (`--volume`)
 
