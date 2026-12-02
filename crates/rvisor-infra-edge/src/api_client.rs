@@ -37,6 +37,7 @@ use crate::proxy_tier::{
     IngressResolveError, ReplicaHealth, ReplicaWakeup, ResolvedService, ScaleFromZeroCoordinator,
     ServicePool, WakeDemand, WakeupError, is_valid_acme_token, normalize_hostname,
 };
+use crate::router::SandboxLocation;
 use crate::service_router::{
     HashedServiceAuth, HashedServiceToken, ServiceAuthConfig, ServiceAuthSnapshot,
 };
@@ -3219,6 +3220,27 @@ fn parse_ingress_lookup(
     })
 }
 
+fn parse_location(job_id: JobId, body: &[u8]) -> Result<SandboxLocation, ApiClientError> {
+    let value = json::parse_bytes(body)?;
+    let obj = value.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("location response must be an object".into())
+    })?;
+    let worker_addr = required_str(obj, "tunnel_addr")?
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| !addr.ip().is_unspecified() && addr.port() != 0)
+        .ok_or_else(|| ApiClientError::InvalidResponse("invalid tunnel_addr".into()))?;
+    Ok(SandboxLocation {
+        job_id,
+        worker_addr,
+        worker_id: required_u64(obj, "worker_id")?,
+        region_id: u16::try_from(required_u64(obj, "region_id")?)
+            .map_err(|_| ApiClientError::InvalidResponse("region_id exceeds u16".into()))?,
+        epoch: rvisor_protocol::PlacementEpoch(required_u64(obj, "epoch")?),
+        network_id: required_u64(obj, "network_id")?,
+    })
+}
+
 fn parse_replica_endpoint(
     r_obj: &BTreeMap<String, json::JsonValue>,
     job_id: JobId,
@@ -3431,6 +3453,27 @@ pub(crate) struct HttpApiClient {
 impl HttpApiClient {
     pub(crate) fn new(config: ApiClientConfig) -> Self {
         Self { config }
+    }
+
+    pub(crate) fn fetch_location(
+        &self,
+        job_id: JobId,
+        register_stream: impl FnOnce(&TcpStream) -> bool,
+    ) -> Result<Option<SandboxLocation>, ApiClientError> {
+        let resp = self.request_abortable(
+            "GET",
+            &format!("/v1/internal/locations/{job_id}"),
+            None,
+            self.config.bearer_token.as_deref(),
+            self.config.io_timeout,
+            register_stream,
+            || (),
+        )?;
+        match resp.status {
+            200 => parse_location(job_id, &resp.body).map(Some),
+            404 => Ok(None),
+            status => Err(api_error(status, "location_lookup".into(), None)),
+        }
     }
 
     fn build_request_head(
@@ -4020,6 +4063,7 @@ pub(crate) mod json {
     pub(crate) enum JsonNumber {
         Uint(u64),
         Int(i64),
+        /// Any other literal, an integer outside both ranges included; infinite beyond `f64`.
         Float(f64),
     }
 
@@ -4307,6 +4351,9 @@ pub(crate) mod json {
                 .bytes
                 .get(self.pos..self.pos + 4)
                 .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
+            if !slice.iter().all(u8::is_ascii_hexdigit) {
+                return Err(self.err("invalid hex in \\uXXXX escape"));
+            }
             let hex =
                 std::str::from_utf8(slice).map_err(|_| self.err("non-ASCII \\uXXXX escape"))?;
             let v = u16::from_str_radix(hex, 16)
@@ -4367,18 +4414,20 @@ pub(crate) mod json {
 
             let raw = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| self.err("invalid UTF-8 in number"))?;
-            if is_float {
-                let f: f64 = raw.parse().map_err(|_| self.err("invalid float"))?;
-                if !f.is_finite() {
-                    return Err(self.err("non-finite JSON float"));
-                }
-                Ok(JsonNumber::Float(f))
+            // Range is the accessor's business, so a number no caller reads cannot fail a body.
+            let exact = if is_float {
+                None
             } else if negative {
-                let i: i64 = raw.parse().map_err(|_| self.err("i64 overflow"))?;
-                Ok(JsonNumber::Int(i))
+                raw.parse().ok().map(JsonNumber::Int)
             } else {
-                let u: u64 = raw.parse().map_err(|_| self.err("u64 overflow"))?;
-                Ok(JsonNumber::Uint(u))
+                raw.parse().ok().map(JsonNumber::Uint)
+            };
+            match exact {
+                Some(number) => Ok(number),
+                None => raw
+                    .parse()
+                    .map(JsonNumber::Float)
+                    .map_err(|_| self.err("invalid float")),
             }
         }
     }
@@ -4447,6 +4496,146 @@ pub(crate) mod json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn location_body(change: &str, replacement: Option<&str>) -> String {
+        let fields = [
+            ("worker_id", "18446744073709551615"),
+            ("tunnel_addr", r#""10.0.0.7:7000""#),
+            ("region_id", "65535"),
+            ("epoch", "18446744073709551615"),
+            ("network_id", "18446744073709551615"),
+        ];
+        let fields = fields
+            .into_iter()
+            .filter_map(|(name, original)| {
+                let value = if name == change {
+                    replacement?
+                } else {
+                    original
+                };
+                Some(format!(r#""{name}":{value}"#))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{{fields}}}")
+    }
+
+    #[test]
+    fn location_requires_each_field_with_its_wire_type_and_range() {
+        let id = JobId::new(3, 4);
+        for key in [
+            "worker_id",
+            "region_id",
+            "epoch",
+            "network_id",
+            "tunnel_addr",
+        ] {
+            for bad in [None, Some("null"), Some("false")] {
+                assert!(
+                    parse_location(id, location_body(key, bad).as_bytes()).is_err(),
+                    "{key}: {bad:?}"
+                );
+            }
+        }
+        for key in ["worker_id", "region_id", "epoch", "network_id"] {
+            for bad in [
+                r#""42""#,
+                "-1",
+                "1.5",
+                "1e1",
+                "18446744073709551616",
+                "1e999",
+            ] {
+                assert!(
+                    parse_location(id, location_body(key, Some(bad)).as_bytes()).is_err(),
+                    "{key}: {bad}"
+                );
+            }
+        }
+        assert!(parse_location(id, location_body("region_id", Some("65536")).as_bytes()).is_err());
+        let loc = parse_location(id, location_body("", None).as_bytes()).unwrap();
+        assert_eq!(loc.worker_id, u64::MAX);
+        assert_eq!(loc.region_id, u16::MAX);
+        assert_eq!(loc.epoch.0, u64::MAX);
+        assert_eq!(loc.network_id, u64::MAX);
+    }
+
+    #[test]
+    fn location_requires_a_concrete_socket_address() {
+        let id = JobId::new(3, 4);
+        for (address, valid) in [
+            ("10.0.0.7:7000", true),
+            ("[2001:db8::7]:65535", true),
+            ("0.0.0.0:1", false),
+            ("[::]:7", false),
+            ("[::1]:0", false),
+            ("10.0.0.1:0", false),
+            ("10.0.0.1:65536", false),
+            ("10.0.0.1", false),
+            ("2001:db8::1:80", false),
+            ("example.org:7000", false),
+        ] {
+            let body = location_body("tunnel_addr", Some(&format!(r#""{address}""#)));
+            assert_eq!(
+                parse_location(id, body.as_bytes()).is_ok(),
+                valid,
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn location_ignores_unused_fields_and_uses_the_requested_id() {
+        let id = JobId::new(3, 4);
+        let base = location_body("", None);
+        let loc = parse_location(id, base.as_bytes()).unwrap();
+        let extra = r#""job_id":18446744073709551616,"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5,-9223372036854775809,1e999,-1e999]"#;
+        let body = format!("{},{extra}}}", base.trim_end_matches('}'));
+        assert_eq!(parse_location(id, body.as_bytes()).unwrap(), loc);
+        assert_eq!(loc.job_id, id);
+    }
+
+    #[test]
+    fn location_rejects_non_objects_and_unreadable_json() {
+        for body in [
+            b"null".as_slice(),
+            b"42",
+            br#""location""#,
+            b"[]",
+            b"true",
+            b"{",
+            &[0xff],
+        ] {
+            assert!(parse_location(JobId::new(3, 4), body).is_err());
+        }
+        let base = location_body("", None);
+        for unread in [r#""\u+041""#, r#""\u00g1""#, "01", "1e", "+1", "nul"] {
+            let body = format!(r#"{},"unread":{unread}}}"#, base.trim_end_matches('}'));
+            assert!(
+                parse_location(JobId::new(3, 4), body.as_bytes()).is_err(),
+                "{unread}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_envelope_is_read_beside_a_number_out_of_range() {
+        let stamped = br#"{"error":"domain_revoked","extra":1e400,"directory_version":7,"directory_epoch":"0123456789abcdef"}"#;
+        assert_eq!(
+            parse_error_envelope(stamped).unwrap(),
+            (
+                "domain_revoked".to_owned(),
+                Some((0x0123_4567_89ab_cdef, 7))
+            )
+        );
+        assert_eq!(
+            parse_error_envelope(br#"{"error":1e400}"#).unwrap(),
+            ("unknown_error".to_owned(), None)
+        );
+        let bad_stamp =
+            br#"{"error":"x","directory_version":1e400,"directory_epoch":"0123456789abcdef"}"#;
+        assert!(parse_error_envelope(bad_stamp).is_err());
+    }
 
     #[test]
     fn base64_rfc4648_vectors_and_strict_rejection() {

@@ -171,7 +171,13 @@ pub enum PreemptionOutcome {
 /// - bit `2`: sensitive (`1` = non-bursting isolated NUMA-pool sandbox)
 /// - bit `3`: resume require stopped (`1` = resume precondition requiring the job's last exit to be
 ///   a clean stop; only valid when mode is [`CreateMode::Resume`])
-/// - bits `4..=7`: reserved (must be `0`)
+/// - bit `4`: claims manifest (`1` on a [`CreateMode::Create`] = `manifest_digest`, which must be
+///   non-zero, becomes the tenant's with this record: the log adds it to the tenant's owned
+///   manifests in the step that applies the create, and touches no other job. On a
+///   [`CreateMode::Resume`] it claims nothing: the log sets it as it applies the resume, from the
+///   record the resume replaces, whatever the request carried, so the job's latest record still
+///   says how the job was made)
+/// - bits `5..=7`: reserved (must be `0`)
 /// - bits `8..=15`: [`JobTier`] (1-byte field)
 /// - bits `16..=19`: [`PreemptionOutcome`] (4-bit field)
 /// - bits `20..=31`: reserved (must be `0`)
@@ -184,6 +190,7 @@ impl CreateFlags {
     const REGION_PIN_BIT: u32 = 1 << 1;
     const SENSITIVE_BIT: u32 = 1 << 2;
     const RESUME_REQUIRE_STOPPED_BIT: u32 = 1 << 3;
+    const CLAIMS_MANIFEST_BIT: u32 = 1 << 4;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
     const OUTCOME_SHIFT: u32 = 16;
@@ -192,6 +199,7 @@ impl CreateFlags {
         | Self::REGION_PIN_BIT
         | Self::SENSITIVE_BIT
         | Self::RESUME_REQUIRE_STOPPED_BIT
+        | Self::CLAIMS_MANIFEST_BIT
         | Self::TIER_MASK
         | Self::OUTCOME_MASK);
 
@@ -261,6 +269,21 @@ impl CreateFlags {
             Self(self.0 | Self::RESUME_REQUIRE_STOPPED_BIT)
         } else {
             Self(self.0 & !Self::RESUME_REQUIRE_STOPPED_BIT)
+        }
+    }
+
+    /// Return whether the job's create made its `manifest_digest` the tenant's. On a resume the
+    /// log carries the bit over and claims nothing.
+    pub const fn claims_manifest(self) -> bool {
+        self.0 & Self::CLAIMS_MANIFEST_BIT != 0
+    }
+
+    /// Return a copy of these flags with the `claims manifest` bit set or cleared.
+    pub const fn with_claims_manifest(self, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | Self::CLAIMS_MANIFEST_BIT)
+        } else {
+            Self(self.0 & !Self::CLAIMS_MANIFEST_BIT)
         }
     }
 
@@ -436,7 +459,9 @@ pub fn validate_mesh_ids(mesh_ids: &[u64; MAX_MESH_MEMBERSHIPS]) -> Result<(), W
 /// - `176..208`: `mesh_ids: [u64; 4]` (canonical: strictly ascending used IDs with bit 63 set,
 ///   followed by zeros in unused slots)
 /// - `208..224`: `attribution_id: [u8; 16]` (usage attribution record; all zero is "none")
-/// - `224..256`: `reserved: [u8; 32]` (must be zero)
+/// - `224..240`: `origin_request_id: [u8; 16]` (zero for Create; on the record a job holds after a
+///   Resume, the `request_id` of the Create that made the job)
+/// - `240..256`: `reserved: [u8; 16]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
@@ -470,6 +495,11 @@ pub struct JobCreateRequest {
     pub mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
     /// Usage attribution record identifier; all zero means "none".
     pub attribution_id: [u8; 16],
+    /// The `request_id` of the create that made the job, on the record a job holds after a
+    /// resume. The log sets it as it applies the resume, from the record the resume replaces,
+    /// whatever the request carried. Zero on a create, whose own `request_id` it is: see
+    /// [`Self::creating_request_id`].
+    pub origin_request_id: RequestId,
 }
 
 const _: () = assert!(JobCreateRequest::WIRE_LEN == 256);
@@ -477,6 +507,15 @@ const _: () = assert!(JobCreateRequest::WIRE_LEN == 256);
 impl JobCreateRequest {
     /// Fixed wire size: 256 bytes (four 64-byte cache lines).
     pub const WIRE_LEN: usize = 256;
+
+    /// The `request_id` of the create that made the job this record belongs to: this record's
+    /// own for a create, and the one the log carried onto it for a resume.
+    pub const fn creating_request_id(&self) -> RequestId {
+        match self.flags.mode() {
+            CreateMode::Create => self.request_id,
+            CreateMode::Resume => self.origin_request_id,
+        }
+    }
 
     /// Validate all record invariants without encoding.
     pub fn validate(&self) -> Result<(), WireError> {
@@ -487,6 +526,13 @@ impl JobCreateRequest {
         self.flags.validate()?;
         validate_batch_start_deadline(self.flags, self.batch_start_deadline_unix_ms)?;
         match self.flags.mode() {
+            CreateMode::Create
+                if self.flags.claims_manifest() && self.manifest_digest == [0u8; 32] =>
+            {
+                return Err(WireError::InvalidField(
+                    "create_flags.claims_manifest on a create requires a non-zero manifest_digest",
+                ));
+            }
             CreateMode::Create if !self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(
                     "job_id must be zero for CreateMode::Create",
@@ -495,6 +541,11 @@ impl JobCreateRequest {
             CreateMode::Create if self.expected_incarnation != 0 => {
                 return Err(WireError::InvalidField(
                     "expected_incarnation must be zero for CreateMode::Create",
+                ));
+            }
+            CreateMode::Create if self.origin_request_id != [0u8; 16] => {
+                return Err(WireError::InvalidField(
+                    "origin_request_id must be zero for CreateMode::Create",
                 ));
             }
             CreateMode::Resume if self.job_id.is_zero() => {
@@ -545,7 +596,8 @@ impl JobCreateRequest {
             buf[start..start + 8].copy_from_slice(&mesh_id.to_le_bytes());
         }
         buf[208..224].copy_from_slice(&self.attribution_id);
-        // buf[224..256] reserved zero
+        buf[224..240].copy_from_slice(&self.origin_request_id);
+        // buf[240..256] reserved zero
         Ok(buf)
     }
 
@@ -570,7 +622,7 @@ impl JobCreateRequest {
         if bytes[147..152]
             .iter()
             .chain(&bytes[172..176])
-            .chain(&bytes[224..256])
+            .chain(&bytes[240..256])
             .any(|&b| b != 0)
         {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
@@ -612,6 +664,7 @@ impl JobCreateRequest {
             environment_id,
             mesh_ids,
             attribution_id,
+            origin_request_id: bytes[224..240].try_into().unwrap(),
         };
         req.validate()?;
         Ok(req)

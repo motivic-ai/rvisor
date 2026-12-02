@@ -10,6 +10,7 @@ pub mod blackout;
 pub mod control_stream;
 pub mod crypto;
 pub mod load_report;
+pub mod location_directory;
 pub mod packet;
 pub mod port_blocks;
 pub mod proxy_tier;

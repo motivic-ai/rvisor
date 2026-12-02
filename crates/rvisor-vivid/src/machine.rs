@@ -1159,7 +1159,7 @@ fn vcpu_loop<A: VividArch>(shared: Arc<SharedState<A>>, vcpu_idx: usize) {
     }
 }
 
-struct UnbootedMachine<A: private::VividArch> {
+pub(crate) struct UnbootedMachine<A: private::VividArch> {
     built_config: BuiltConfig,
     output_cap: usize,
     agent_channel_peer: Option<UnixStream>,
@@ -1170,6 +1170,36 @@ struct UnbootedMachine<A: private::VividArch> {
     mmio_specs: Vec<(u64, u32)>,
     has_root_disk: bool,
     root_read_only: bool,
+}
+
+impl<A: private::VividArch> UnbootedMachine<A> {
+    pub(crate) fn new(config: MachineConfig) -> Result<Self, Error> {
+        if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
+            return Err(Error::InvalidVcpuCount);
+        }
+        let regions = A::ram_regions(config.ram_bytes)?;
+        let (console_dev, console_handle) = Console::new(
+            config.console.output_capacity,
+            config.console.input_capacity,
+            config.console.input_queue_size,
+        )?;
+        let agent_channel = config
+            .agent_channel
+            .map(|ac| AgentChannel::pair(ac.input_queue_size))
+            .transpose()?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let machine = A::build_kvm(&kvm, config.vcpus).map_err(Error::Platform)?;
+        build_unbooted(
+            config,
+            console_dev,
+            console_handle,
+            agent_channel,
+            &regions,
+            machine,
+            None,
+        )
+    }
 }
 
 fn build_unbooted<A: private::VividArch>(
@@ -1877,43 +1907,16 @@ impl<A: private::VividArch> Machine<A> {
     where
         R: Read + Seek,
     {
-        if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
-            return Err(Error::InvalidVcpuCount);
-        }
-        let regions = A::ram_regions(config.ram_bytes)?;
-        let (console_dev, console_handle) = Console::new(
-            config.console.output_capacity,
-            config.console.input_capacity,
-            config.console.input_queue_size,
-        )?;
-        let agent_channel = config
-            .agent_channel
-            .map(|ac| AgentChannel::pair(ac.input_queue_size))
-            .transpose()?;
-        let ram_bytes = config.ram_bytes;
-        let vcpus = config.vcpus;
         let extra_cmdline = core::mem::take(&mut config.extra_cmdline);
-
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let machine = A::build_kvm(&kvm, vcpus).map_err(Error::Platform)?;
-        let unbooted = build_unbooted(
-            config,
-            console_dev,
-            console_handle,
-            agent_channel,
-            &regions,
-            machine,
-            None,
-        )?;
-
+        let unbooted = UnbootedMachine::<A>::new(config)?;
         let kernel = A::load_kernel(&unbooted.mem, kernel_image)?;
         let cmdline = A::boot(
             &unbooted.machine,
             &unbooted.mem,
             kernel,
             &BootParams {
-                ram_bytes,
-                vcpus,
+                ram_bytes: unbooted.built_config.ram_bytes,
+                vcpus: unbooted.built_config.vcpus,
                 has_root_disk: unbooted.has_root_disk,
                 root_read_only: unbooted.root_read_only,
                 mmio_devices: &unbooted.mmio_specs,
