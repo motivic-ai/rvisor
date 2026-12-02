@@ -1435,6 +1435,7 @@ dependencies = [
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-warden-control",
+ "rvisor-worker-pager",
 ]
 
 [[package]]
