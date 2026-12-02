@@ -180,6 +180,11 @@ pub struct PlacedJobSnapshot {
 pub enum LogHandle {
     Embedded(SharedShardLog),
     Remote(RemoteLogHandle),
+    #[cfg(test)]
+    ShortPlacementBatch {
+        inner: SharedShardLog,
+        max_results: usize,
+    },
 }
 
 impl LogHandle {
@@ -188,11 +193,17 @@ impl LogHandle {
         match self {
             Self::Embedded(log) => Some(log),
             Self::Remote(_) => None,
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => Some(inner),
         }
     }
 
     /// Returns `true` when backed by a colocated [`SharedShardLog`].
     pub fn is_embedded(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Self::ShortPlacementBatch { .. }) {
+            return true;
+        }
         matches!(self, Self::Embedded(_))
     }
 
@@ -202,6 +213,8 @@ impl LogHandle {
         match self {
             Self::Embedded(log) => log.signal_shutdown(),
             Self::Remote(remote) => remote.signal_shutdown(),
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => inner.signal_shutdown(),
         }
     }
 
@@ -212,6 +225,8 @@ impl LogHandle {
             Self::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.ping())
                 .map_err(|e| e.to_string()),
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => Ok(inner.ping()),
         }
     }
 
@@ -228,6 +243,10 @@ impl LogHandle {
                     c.poll_pending_creates(after_log_index, wait_ms)
                 })
                 .map_err(|e| e.to_string()),
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => {
+                Ok(inner.poll_pending_creates(after_log_index, wait_ms))
+            }
         }
     }
 
@@ -271,6 +290,10 @@ impl LogHandle {
                     Err(err) => PlacementAppendResult::Error(err.to_string()),
                 }
             }
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => {
+                Self::map_embedded_placement_result(inner.append_placement(leader_term, record))
+            }
         }
     }
 
@@ -292,6 +315,12 @@ impl LogHandle {
             Self::Remote(_) => items
                 .into_iter()
                 .map(|(leader_term, record)| self.append_placement(leader_term, record))
+                .collect(),
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, max_results } => inner
+                .append_placements(items.into_iter().take(*max_results).collect())
+                .into_iter()
+                .map(Self::map_embedded_placement_result)
                 .collect(),
         }
     }
@@ -332,6 +361,10 @@ impl LogHandle {
                 }
                 Err(err) => ExitAppendResult::Error(err.to_string()),
             },
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => {
+                Self::Embedded(inner.clone()).append_exit_with_result(leader_term, record, result)
+            }
             Self::Remote(remote) => {
                 match remote.with_client(&remote.ops_client, |c| {
                     c.append_exit_with_result(leader_term, record, result)
@@ -365,6 +398,11 @@ impl LogHandle {
                 log.report_ready(report);
                 Ok(())
             }
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => {
+                inner.report_ready(report);
+                Ok(())
+            }
             Self::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.report_ready(report.clone()))
                 .map_err(|e| e.to_string()),
@@ -376,6 +414,11 @@ impl LogHandle {
         match self {
             Self::Embedded(log) => {
                 log.register_worker(worker);
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => {
+                inner.register_worker(worker);
                 Ok(())
             }
             Self::Remote(remote) => remote
@@ -391,6 +434,11 @@ impl LogHandle {
                 log.unregister_worker(worker_id);
                 Ok(())
             }
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => {
+                inner.unregister_worker(worker_id);
+                Ok(())
+            }
             Self::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.unregister_worker(worker_id))
                 .map_err(|e| e.to_string()),
@@ -401,6 +449,8 @@ impl LogHandle {
     pub fn placement(&self, job_id: JobId) -> Result<Option<PlacementRecord>, String> {
         match self {
             Self::Embedded(log) => Ok(log.placement(job_id)),
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => Ok(inner.placement(job_id)),
             Self::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.query_job(job_id))
                 .map(|status| status.placement)
@@ -412,6 +462,8 @@ impl LogHandle {
     pub fn list_workers(&self) -> Result<Vec<WorkerSummary>, String> {
         match self {
             Self::Embedded(log) => Ok(log.list_workers()),
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => Ok(inner.list_workers()),
             Self::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.list_workers())
                 .map_err(|e| e.to_string()),
@@ -423,6 +475,8 @@ impl LogHandle {
     pub fn list_placed_jobs(&self) -> Result<Vec<PlacedJobSnapshot>, String> {
         let summaries = match self {
             Self::Embedded(log) => log.list_jobs(),
+            #[cfg(test)]
+            Self::ShortPlacementBatch { inner, .. } => inner.list_jobs(),
             Self::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.list_jobs())
                 .map_err(|e| e.to_string())?,
@@ -434,6 +488,8 @@ impl LogHandle {
             }
             let status = match self {
                 Self::Embedded(log) => log.query_job(summary.job_id),
+                #[cfg(test)]
+                Self::ShortPlacementBatch { inner, .. } => inner.query_job(summary.job_id),
                 Self::Remote(remote) => remote
                     .with_client(&remote.ops_client, |c| c.query_job(summary.job_id))
                     .map_err(|e| e.to_string())?,

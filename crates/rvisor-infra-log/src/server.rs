@@ -168,6 +168,9 @@ struct WriteCoord {
     completed: HashMap<u64, WriteOutput, FastBuildHasher>,
 }
 
+#[cfg(test)]
+type BatchExecHook = Arc<dyn Fn() + Send + Sync>;
+
 struct SharedInner {
     state: Mutex<LogState>,
     wal: Mutex<Option<WalStorage>>,
@@ -176,6 +179,8 @@ struct SharedInner {
     write_cv: Condvar,
     pending_cv: Condvar,
     ready_cv: Condvar,
+    #[cfg(test)]
+    batch_exec_hook: Mutex<Option<BatchExecHook>>,
 }
 
 fn clone_wal_io_error(err: &LogError) -> LogError {
@@ -185,9 +190,17 @@ fn clone_wal_io_error(err: &LogError) -> LogError {
     }
 }
 
+#[derive(Copy, Clone)]
+enum PendingOpKind {
+    Create,
+    Placement,
+    PlacementBatch(usize),
+    Exit,
+}
+
 struct BatchLeaderGuard<'a> {
     inner: &'a SharedInner,
-    pending_ids: Vec<(u64, u8)>,
+    pending_ids: Vec<(u64, PendingOpKind)>,
     disarmed: bool,
 }
 
@@ -197,10 +210,10 @@ impl<'a> BatchLeaderGuard<'a> {
             .iter()
             .map(|(id, op)| {
                 let kind = match op {
-                    WriteOp::Create { .. } => 0,
-                    WriteOp::Placement { .. } => 1,
-                    WriteOp::PlacementBatch { .. } => 2,
-                    WriteOp::Exit { .. } => 3,
+                    WriteOp::Create { .. } => PendingOpKind::Create,
+                    WriteOp::Placement { .. } => PendingOpKind::Placement,
+                    WriteOp::PlacementBatch { items } => PendingOpKind::PlacementBatch(items.len()),
+                    WriteOp::Exit { .. } => PendingOpKind::Exit,
                 };
                 (*id, kind)
             })
@@ -230,10 +243,12 @@ impl Drop for BatchLeaderGuard<'_> {
         for &(id, kind) in &self.pending_ids {
             let err = || LogError::Io(io::Error::other("group-commit leader panicked"));
             let out = match kind {
-                0 => WriteOutput::Create(Err(err())),
-                1 => WriteOutput::Placement(Err(err())),
-                2 => WriteOutput::PlacementBatch(Vec::new()),
-                _ => WriteOutput::Exit(Err(err())),
+                PendingOpKind::Create => WriteOutput::Create(Err(err())),
+                PendingOpKind::Placement => WriteOutput::Placement(Err(err())),
+                PendingOpKind::PlacementBatch(count) => {
+                    WriteOutput::PlacementBatch((0..count).map(|_| Err(err())).collect())
+                }
+                PendingOpKind::Exit => WriteOutput::Exit(Err(err())),
             };
             coord.completed.insert(id, out);
         }
@@ -296,6 +311,8 @@ impl SharedShardLog {
                 write_cv: Condvar::new(),
                 pending_cv: Condvar::new(),
                 ready_cv: Condvar::new(),
+                #[cfg(test)]
+                batch_exec_hook: Mutex::new(None),
             }),
         }
     }
@@ -315,6 +332,16 @@ impl SharedShardLog {
         if let Some(w) = wal.as_mut() {
             w.set_sync_hook(hook);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_batch_exec_hook(&self, hook: Option<BatchExecHook>) {
+        let _solo = self.acquire_solo_write();
+        *self
+            .inner
+            .batch_exec_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
     }
 
     #[cfg(test)]
@@ -434,6 +461,18 @@ impl SharedShardLog {
 
     fn execute_write_batch(&self, batch: Vec<(u64, WriteOp)>) -> Vec<(u64, WriteOutput)> {
         let mut wal_guard = self.lock_wal();
+        #[cfg(test)]
+        {
+            let hook = self
+                .inner
+                .batch_exec_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
 
         // Phase 1: Stage and validate all queued writes under a short `state` lock without
         // mutating committed in-memory state.
@@ -2458,5 +2497,124 @@ mod group_commit_tests {
         drop(shared);
         let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
         assert_eq!(reopened.list_jobs().len(), 2);
+    }
+
+    #[test]
+    fn leader_panic_answers_follower_placement_batch_with_per_item_errors_and_recovers() {
+        let dir = TempWalDir::new("leader-panic");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let mut group_a = Vec::new();
+        let mut group_b = Vec::new();
+        for i in 1u8..=3 {
+            group_a.push(
+                shared
+                    .append_create(Some(LeaderTerm(1)), make_create(i), 100)
+                    .expect("seed group_a")
+                    .job_id,
+            );
+            group_b.push(
+                shared
+                    .append_create(Some(LeaderTerm(1)), make_create(i + 10), 100)
+                    .expect("seed group_b")
+                    .job_id,
+            );
+        }
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let exec_calls_hook = Arc::clone(&exec_calls);
+        shared.set_batch_exec_hook(Some(Arc::new(move || {
+            if exec_calls_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                panic!("injected batch leader panic");
+            }
+        })));
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(50), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let make_batch = |jobs: &[JobId], worker_id: u64| {
+            jobs.iter()
+                .map(|&job_id| {
+                    (
+                        LeaderTerm(1),
+                        PlacementRecord::assigned(
+                            job_id,
+                            worker_id,
+                            Attempt(1),
+                            PlacementEpoch(1),
+                            1,
+                            1,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let log_a = shared.clone();
+        let items_a = make_batch(&group_a, 1);
+        let handle_a = std::thread::spawn(move || log_a.append_placements(items_a));
+
+        let log_b = shared.clone();
+        let items_b = make_batch(&group_b, 2);
+        let handle_b = std::thread::spawn(move || log_b.append_placements(items_b));
+
+        shared.wait_for_queued_writes(2);
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let res_a = handle_a.join();
+        let res_b = handle_b.join();
+
+        let follower_results = match (res_a, res_b) {
+            (Err(_), Ok(follower)) | (Ok(follower), Err(_)) => follower,
+            (Ok(_), Ok(_)) => panic!("expected one batch leader thread to panic"),
+            (Err(_), Err(_)) => panic!("expected follower thread not to panic"),
+        };
+
+        assert_eq!(follower_results.len(), 3);
+        for res in &follower_results {
+            assert!(
+                matches!(res, Err(LogError::Io(_))),
+                "expected Io error per item on leader panic, got {res:?}"
+            );
+        }
+
+        for &job_id in group_a.iter().chain(group_b.iter()) {
+            assert!(shared.query_job(job_id).placement.is_none());
+        }
+
+        // Next batch works cleanly after the panic.
+        let mut retry_items = make_batch(&group_a, 1);
+        retry_items.extend(make_batch(&group_b, 2));
+        let retry_res = shared.append_placements(retry_items);
+        assert_eq!(retry_res.len(), 6);
+        assert!(retry_res.iter().all(|r| r.is_ok()));
+
+        drop(shared);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert_eq!(reopened.list_jobs().len(), 7);
+        for &job_id in group_a.iter().chain(group_b.iter()) {
+            assert!(reopened.query_job(job_id).placement.is_some());
+        }
     }
 }
