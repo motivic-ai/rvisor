@@ -1379,6 +1379,7 @@ def run_m3_tier(
 
     def case_stop_snapshot_and_resume() -> str:
         sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+        job_id = sb.id
         terminated = False
         try:
             snap = sb.pause()
@@ -1399,8 +1400,8 @@ def run_m3_tier(
             with rvisor.Client(os.environ.get("RVISOR_RPC_URL") or None) as client:
                 resumed = rvisor.Sandbox.resume(sb.id, client=client, wait_ready=True)
                 try:
-                    if resumed.id != sb.id:
-                        raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
+                    if resumed.id != job_id:
+                        raise AssertionError(f"resume changed job_id: {resumed.id} != {job_id}")
                     if resumed.state != "running":
                         raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
                     return (
@@ -1409,7 +1410,7 @@ def run_m3_tier(
                     )
                 finally:
                     resumed.terminate()
-                    terminated = True
+                    terminated = resumed.id == job_id
         finally:
             if not terminated:
                 sb.terminate()

@@ -261,7 +261,7 @@ impl ApiRpcHandler {
         }
         let effective_tenant_id = job_req.tenant_id;
         let memory_mib = job_req.memory_mib;
-        let (tier, _) = served_job_policy(&self.state, job_req.flags)
+        let (tier, preemption) = served_job_policy(&self.state, job_req.flags)
             .map_err(|msg| RpcError::new(StatusCode::Unimplemented, msg))?;
 
         let quota_mode = self.state.tenants.quota_mode_for(effective_tenant_id);
@@ -411,11 +411,33 @@ impl ApiRpcHandler {
         };
 
         if ctx.method_id == METHOD_RESTORE_SANDBOX {
-            let sandbox = self.get_record(
+            let sandbox = match self.get_record(
                 auth,
                 outcome.job_id,
                 verified_dedup_status.filter(|_| ready.is_none()),
-            )?;
+            ) {
+                Ok(record) => record,
+                Err(e) if e.code == StatusCode::Unavailable && !outcome.deduplicated => {
+                    SandboxRecord {
+                        job_shard: outcome.job_id.shard,
+                        job_seq: outcome.job_id.sequence,
+                        state: SandboxState::Pending,
+                        tier: to_rpc_tier(tier),
+                        preemption: to_rpc_preemption(preemption),
+                        cpu_millis: job_req.cpu_millis,
+                        memory_mib,
+                        name: normalized_name.unwrap_or_default(),
+                        worker_id: 0,
+                        attempt: 0,
+                        epoch: 0,
+                        exit_code: 0,
+                        exit_count: 0,
+                        exit_reason: edge::SandboxExitReason::None,
+                        last_snapshot: [0; 32],
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             return Ok(edge::RestoreSandboxResponse {
                 deduplicated: outcome.deduplicated,
                 sandbox,
