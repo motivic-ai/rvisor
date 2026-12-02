@@ -82,6 +82,16 @@ impl FakeLocationFetch {
         })
     }
 
+    fn new_all_blocked() -> Arc<Self> {
+        let fake = Self::new();
+        fake.state.lock().unwrap().default_blocked = true;
+        fake
+    }
+
+    fn call_log(&self) -> Vec<JobId> {
+        self.state.lock().unwrap().call_log.clone()
+    }
+
     fn release_on_drop(self: &Arc<Self>) -> ReleaseOnDrop {
         ReleaseOnDrop(Arc::clone(self))
     }
@@ -2598,4 +2608,126 @@ fn local_registration_while_held_delivers_via_local_path_with_checks_and_rx_limi
     let mut rx_cross = Vec::new();
     assert_eq!(w_cross.rx_recv_batch(&mut rx_cross, 8), 0);
     assert_accounting_identity(&sw);
+}
+
+#[test]
+fn a_scanning_sandbox_does_not_take_the_resolver_queue_from_another_sandbox() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let fake = FakeLocationFetch::new_all_blocked();
+    let dir = Arc::new(ResolvingLocationDirectory::with_clock(
+        Arc::clone(&fake) as Arc<dyn LocationFetch>,
+        LocationResolverConfig::default(),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    let _guard = fake.release_on_drop();
+
+    let aliases = Arc::new(InMemoryAliasDirectory::new());
+    let sw1 = make_switch(
+        switch_cfg(1),
+        Arc::clone(&dir) as Arc<dyn LocationLookup>,
+        Arc::clone(&aliases),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let sw2 = make_switch(
+        switch_cfg(2),
+        Arc::clone(&dir) as Arc<dyn LocationLookup>,
+        aliases,
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let _settled_rx = wire_settle_hook(&dir, &sw1);
+
+    let scanner = JobId::new(1, 3_001);
+    let victim = JobId::new(1, 3_002);
+    let remote = JobId::new(1, 3_003);
+    let named = JobId::new(1, 3_004);
+    let (ip_scanner, w_scanner) =
+        register_sandbox(&sw1, scanner, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    let (ip_victim, w_victim) =
+        register_sandbox(&sw1, victim, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    let (ip_remote, w_remote) =
+        register_sandbox(&sw2, remote, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+
+    // The scan: one frame to each of 100 unknown job IDs, every fetch unanswered.
+    for i in 0..100u64 {
+        let dst = sw1.address_config().sandbox_ipv6(JobId::new(1, 80_000 + i));
+        w_scanner
+            .tx_send(udp_frame(ip_scanner, dst, b"scan"))
+            .expect("send scan frame");
+    }
+    wait_until("scan frames processed", || {
+        sw1.poll_once();
+        let st = sw1.stats();
+        st.location_held_frames + st.location_miss_drops == 100
+    });
+    let st = sw1.stats();
+    assert_eq!(st.location_held_frames, 32);
+    assert_eq!(st.location_miss_drops, 68);
+    let rs = dir.stats();
+    assert_eq!(rs.misses_enqueued, 32);
+    assert_eq!(rs.misses_dropped_requester, 68);
+    assert_eq!(rs.misses_dropped_full, 0);
+
+    // Another sandbox's first frame to a remote job, and its DNS query for a remote job's name,
+    // still get a fetch each.
+    w_victim
+        .tx_send(udp_frame(ip_victim, ip_remote, b"hello"))
+        .expect("send victim frame");
+    let name = format_sandbox_internal_name(named);
+    send_udp_dns_query(&sw1, &w_victim, ip_victim, 53_100, 7, &name);
+    wait_until("victim frame and query held", || {
+        sw1.poll_once();
+        sw1.held_location_frame_count() == 34
+    });
+    let rs = dir.stats();
+    assert_eq!(rs.misses_enqueued, 34);
+    assert_eq!(rs.pending, 34);
+    assert_eq!(rs.misses_dropped_requester, 68);
+    assert_eq!(sw1.stats().location_miss_drops, 68);
+
+    // The directory answers: nothing for the scanned IDs, a placement for the other two.
+    fake.open(
+        remote,
+        Ok(Some(loc_entry(remote, &sw2, 1, 0, NETWORK, MeshSet::EMPTY))),
+    );
+    fake.open(
+        named,
+        Ok(Some(loc_entry(named, &sw2, 1, 0, NETWORK, MeshSet::EMPTY))),
+    );
+    fake.release_all();
+    wait_until("fetches settle and held items leave", || {
+        sw1.poll_once();
+        dir.stats().pending == 0 && sw1.held_location_frame_count() == 0
+    });
+
+    let mut rx = Vec::new();
+    wait_until("victim frame delivered over the tunnel", || {
+        sw2.poll_once();
+        w_remote.rx_recv_batch(&mut rx, 8) > 0
+    });
+    assert_eq!(rx.len(), 1);
+    assert_eq!(udp_payload(&rx[0]), b"hello");
+
+    let (_, reply) = try_recv_udp_dns_reply(&sw1, &w_victim).expect("dns reply for the victim");
+    assert_eq!(reply.id, 7);
+    assert_eq!(reply.rcode(), RCODE_NOERROR);
+    assert_eq!(
+        parse_single_aaaa_answer(&reply),
+        sw1.address_config().sandbox_ipv6(named)
+    );
+
+    let log = fake.call_log();
+    assert_eq!(log.len(), 34);
+    let scanned = log
+        .iter()
+        .filter(|id| (80_000..80_100).contains(&id.sequence))
+        .count();
+    assert_eq!(scanned, 32);
+    assert_eq!(log.iter().filter(|id| **id == remote).count(), 1);
+    assert_eq!(log.iter().filter(|id| **id == named).count(), 1);
+    assert_eq!(dir.stats().requesters_charged, 0);
+    // 68 scan frames were never held; the 32 held ones were dropped when their fetch said absent.
+    let st = sw1.stats();
+    assert_eq!(st.location_held_frames, 34);
+    assert_eq!(st.location_hold_released, 2);
+    assert_eq!(st.location_miss_drops, 100);
 }

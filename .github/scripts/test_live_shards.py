@@ -135,9 +135,22 @@ class LiveShards(unittest.TestCase):
                     self.assertIn('##[error]legacy command\n::error::new command',disabled[0])
                 self.assertEqual(done.returncode,expected_status)
                 self.assertEqual(out.read_text().strip(),expected_output)
-        for item in s.split("      - name: Configure low-memory")[1].split("      - name: "):
-            pred=next(line for line in item.splitlines() if line.startswith("        if:"))
-            self.assertTrue("inputs.main_steps" in pred or "steps.shards.outputs.covered != 'true'" in pred,pred)
+        vivid = "matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'"
+        native_boot_steps = {
+            "Restore the Vivid guest fixture cache",
+            "Build the x86_64 Vivid guest fixture",
+            "Vivid tests that boot Linux must have booted it, not skipped",
+        }
+        steps = s[s.index("      - name: Configure low-memory"):].split("      - name: ")[1:]
+        conditions = {step.splitlines()[0]: next(line.strip() for line in step.splitlines()
+                      if line.startswith("        if:")) for step in steps}
+        for name in native_boot_steps:
+            self.assertEqual(conditions[name], "if: " + vivid)
+        for name in ("Install cargo-nextest", "Configure low-memory host linker (ld.lld)"):
+            self.assertIn(" || (" + vivid + ")", conditions[name])
+        for name, pred in conditions.items():
+            if name not in native_boot_steps:
+                self.assertTrue("inputs.main_steps" in pred or "steps.shards.outputs.covered != 'true'" in pred, pred)
 
     def test_measured_guests_only_receive_local_workflow_and_public_revision(self):
         bench=Mock()

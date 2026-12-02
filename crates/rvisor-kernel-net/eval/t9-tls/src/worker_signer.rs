@@ -43,7 +43,7 @@ pub const TLS13_SERVER_VERIFY_PREFIX: [u8; 98] = {
 
 /// Opaque sandbox identifier (matches rvisor's per-sandbox accounting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SandboxId(pub u64);
+pub struct JobId(pub u64);
 
 /// Opaque certificate key handle registered inside `WorkerRemoteSigner`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -201,7 +201,7 @@ fn sign_with_key(
 }
 
 struct SignJob {
-    sandbox_id: SandboxId,
+    job_id: JobId,
     cert_id: CertId,
     scheme: TlsSignatureScheme,
     payload: Vec<u8>,
@@ -211,8 +211,8 @@ struct SignJob {
 /// Worker-side cache of certificate private keys, per-sandbox rate limiter, and dedicated
 /// signing queue (isolated from worker lease renewals).
 pub struct WorkerRemoteSigner {
-    keys: Arc<Mutex<HashMap<(SandboxId, CertId), WorkerPrivateKey>>>,
-    buckets: Arc<Mutex<HashMap<SandboxId, TokenBucket>>>,
+    keys: Arc<Mutex<HashMap<(JobId, CertId), WorkerPrivateKey>>>,
+    buckets: Arc<Mutex<HashMap<JobId, TokenBucket>>>,
     rate_limit: PerSandboxRateLimit,
     tx: Mutex<Option<mpsc::SyncSender<SignJob>>>,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
@@ -228,7 +228,7 @@ pub struct WorkerRemoteSigner {
 
 impl WorkerRemoteSigner {
     pub fn new(rate_limit: PerSandboxRateLimit) -> Arc<Self> {
-        let keys: Arc<Mutex<HashMap<(SandboxId, CertId), WorkerPrivateKey>>> =
+        let keys: Arc<Mutex<HashMap<(JobId, CertId), WorkerPrivateKey>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let signed_count = Arc::new(AtomicU64::new(0));
         let rejected_context_count = Arc::new(AtomicU64::new(0));
@@ -252,7 +252,7 @@ impl WorkerRemoteSigner {
                     }
                     let key_opt = {
                         let map = keys_bg.lock().unwrap();
-                        map.get(&(job.sandbox_id, job.cert_id)).cloned()
+                        map.get(&(job.job_id, job.cert_id)).cloned()
                     };
                     let res = match key_opt {
                         None => Err(RemoteSignError::UnknownCert),
@@ -289,18 +289,15 @@ impl WorkerRemoteSigner {
         })
     }
 
-    /// Installs a private key into the worker cache scoped to `(sandbox_id, cert_id)`.
-    pub fn register_key(&self, sandbox_id: SandboxId, cert_id: CertId, key: WorkerPrivateKey) {
-        self.keys.lock().unwrap().insert((sandbox_id, cert_id), key);
+    /// Installs a private key into the worker cache scoped to `(job_id, cert_id)`.
+    pub fn register_key(&self, job_id: JobId, cert_id: CertId, key: WorkerPrivateKey) {
+        self.keys.lock().unwrap().insert((job_id, cert_id), key);
     }
 
     /// Evicts a sandbox's cached keys (e.g., on sandbox exit/eviction).
-    pub fn evict_sandbox(&self, sandbox_id: SandboxId) {
-        self.keys
-            .lock()
-            .unwrap()
-            .retain(|(sb, _), _| *sb != sandbox_id);
-        self.buckets.lock().unwrap().remove(&sandbox_id);
+    pub fn evict_sandbox(&self, job_id: JobId) {
+        self.keys.lock().unwrap().retain(|(sb, _), _| *sb != job_id);
+        self.buckets.lock().unwrap().remove(&job_id);
     }
 
     /// Sets an optional artificial signing delay (for stress tests proving isolation).
@@ -329,7 +326,7 @@ impl WorkerRemoteSigner {
     /// Submits a signing request through the per-sandbox token bucket and dedicated queue.
     pub fn sign_for_sandbox(
         &self,
-        sandbox_id: SandboxId,
+        job_id: JobId,
         cert_id: CertId,
         scheme: TlsSignatureScheme,
         payload: &[u8],
@@ -341,7 +338,7 @@ impl WorkerRemoteSigner {
             let now = Instant::now();
             let mut buckets = self.buckets.lock().unwrap();
             let bucket = buckets
-                .entry(sandbox_id)
+                .entry(job_id)
                 .or_insert_with(|| TokenBucket::new(self.rate_limit.burst, now));
             if !bucket.try_consume(&self.rate_limit, now) {
                 self.rate_limited_count.fetch_add(1, Ordering::Relaxed);
@@ -351,7 +348,7 @@ impl WorkerRemoteSigner {
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let job = SignJob {
-            sandbox_id,
+            job_id,
             cert_id,
             scheme,
             payload: payload.to_vec(),
@@ -380,13 +377,13 @@ impl WorkerRemoteSigner {
     /// Creates a warden-side client handle over the in-process channel boundary.
     pub fn channel_client(
         self: &Arc<Self>,
-        sandbox_id: SandboxId,
+        job_id: JobId,
         cert_id: CertId,
         scheme: TlsSignatureScheme,
     ) -> ChannelRemoteSignerClient {
         ChannelRemoteSignerClient {
             worker: Arc::clone(self),
-            sandbox_id,
+            job_id,
             cert_id,
             scheme,
         }
@@ -411,7 +408,7 @@ pub trait RemoteSignerClient: core::fmt::Debug + Send + Sync {
 /// Warden-side remote signer backed by the worker's dedicated in-process queue.
 pub struct ChannelRemoteSignerClient {
     worker: Arc<WorkerRemoteSigner>,
-    sandbox_id: SandboxId,
+    job_id: JobId,
     cert_id: CertId,
     scheme: TlsSignatureScheme,
 }
@@ -419,7 +416,7 @@ pub struct ChannelRemoteSignerClient {
 impl core::fmt::Debug for ChannelRemoteSignerClient {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ChannelRemoteSignerClient")
-            .field("sandbox_id", &self.sandbox_id)
+            .field("job_id", &self.job_id)
             .field("cert_id", &self.cert_id)
             .field("scheme", &self.scheme)
             .finish()
@@ -433,7 +430,7 @@ impl RemoteSignerClient for ChannelRemoteSignerClient {
 
     fn sign_certificate_verify(&self, verify_message: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         self.worker
-            .sign_for_sandbox(self.sandbox_id, self.cert_id, self.scheme, verify_message)
+            .sign_for_sandbox(self.job_id, self.cert_id, self.scheme, verify_message)
     }
 }
 
@@ -442,7 +439,7 @@ impl RemoteSignerClient for ChannelRemoteSignerClient {
 // ---------------------------------------------------------------------------
 //
 // Wire framing (request):
-//   [sandbox_id: u64 LE][cert_id: u64 LE][scheme: u16 LE][payload_len: u16 LE][payload]
+//   [job_id: u64 LE][cert_id: u64 LE][scheme: u16 LE][payload_len: u16 LE][payload]
 // Wire framing (response):
 //   [status: u8][len: u16 LE][sig_bytes]
 //   status: 0 = Ok, 1 = RateLimited, 2 = QueueFull, 3 = UnknownCert,
@@ -518,14 +515,14 @@ impl UnixSocketRemoteSignerServer {
 
     pub fn connect_client(
         &self,
-        sandbox_id: SandboxId,
+        job_id: JobId,
         cert_id: CertId,
         scheme: TlsSignatureScheme,
     ) -> std::io::Result<UnixSocketRemoteSignerClient> {
         let stream = UnixStream::connect(&self.socket_path)?;
         Ok(UnixSocketRemoteSignerClient {
             stream: Mutex::new(stream),
-            sandbox_id,
+            job_id,
             cert_id,
             scheme,
         })
@@ -557,7 +554,7 @@ fn handle_uds_client(
         if stream.read_exact(&mut hdr).is_err() {
             break;
         }
-        let sandbox_id = SandboxId(u64::from_le_bytes(hdr[0..8].try_into().unwrap()));
+        let job_id = JobId(u64::from_le_bytes(hdr[0..8].try_into().unwrap()));
         let cert_id = CertId(u64::from_le_bytes(hdr[8..16].try_into().unwrap()));
         let scheme_raw = u16::from_le_bytes(hdr[16..18].try_into().unwrap());
         let payload_len = u16::from_le_bytes(hdr[18..20].try_into().unwrap()) as usize;
@@ -571,7 +568,7 @@ fn handle_uds_client(
             break;
         }
         let res = match TlsSignatureScheme::from_wire_id(scheme_raw) {
-            Some(scheme) => worker.sign_for_sandbox(sandbox_id, cert_id, scheme, &payload),
+            Some(scheme) => worker.sign_for_sandbox(job_id, cert_id, scheme, &payload),
             None => Err(RemoteSignError::SchemeMismatch),
         };
         if write_uds_response(&mut stream, res).is_err() {
@@ -609,7 +606,7 @@ fn write_uds_response(
 /// Warden-side remote signer communicating with `WorkerRemoteSigner` over a real Unix socket.
 pub struct UnixSocketRemoteSignerClient {
     stream: Mutex<UnixStream>,
-    sandbox_id: SandboxId,
+    job_id: JobId,
     cert_id: CertId,
     scheme: TlsSignatureScheme,
 }
@@ -617,7 +614,7 @@ pub struct UnixSocketRemoteSignerClient {
 impl core::fmt::Debug for UnixSocketRemoteSignerClient {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("UnixSocketRemoteSignerClient")
-            .field("sandbox_id", &self.sandbox_id)
+            .field("job_id", &self.job_id)
             .field("cert_id", &self.cert_id)
             .field("scheme", &self.scheme)
             .finish()
@@ -631,7 +628,7 @@ impl RemoteSignerClient for UnixSocketRemoteSignerClient {
 
     fn sign_certificate_verify(&self, verify_message: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         let mut req = Vec::with_capacity(20 + verify_message.len());
-        req.extend_from_slice(&self.sandbox_id.0.to_le_bytes());
+        req.extend_from_slice(&self.job_id.0.to_le_bytes());
         req.extend_from_slice(&self.cert_id.0.to_le_bytes());
         req.extend_from_slice(&self.scheme.wire_id().to_le_bytes());
         req.extend_from_slice(&(verify_message.len() as u16).to_le_bytes());
