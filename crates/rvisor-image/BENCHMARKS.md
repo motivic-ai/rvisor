@@ -3437,7 +3437,7 @@ Every layout uses the same `missing` and `put_files`. A HEAD of each distinct up
 | B-prefix | As B-dir, grouping by the first byte of the file content digest (256 possible groups). An edit may affect both the old and new groups. Cap-sized packing within a group can produce multiple packs. Its content memory bound is the same as B-dir’s. |
 | H-dir | Stores uploads, B-dir packs and the index. Above the pack threshold the image references each upload directly. On a miss it reads small files only, one group at a time, and holds one pack plus one small input. |
 
-Both B layouts and H keep the last 64 distinct successful manifest mappings in receiver memory. The key covers sorted paths, kinds, modes, whole-second mtimes, lengths, digests and link targets. Each mapping holds a digest, an image id and ingest statistics. A hit checks the uploaded blobs, fetches the verified index and checks the existence of derived data blobs. A missing index or pack is rebuilt. The hit reads index bytes and zero file bytes. Restarting the receiver discards the memo.
+Both B layouts and H keep up to 64 distinct manifest mappings in receiver memory, each from a successful commit. They leave in the order they were inserted; a hit does not move its entry, so a manifest committed often is dropped as early as one committed once. The key covers sorted paths, kinds, modes, whole-second mtimes, lengths, digests and link targets. Each mapping holds a digest, an image id and ingest statistics. A hit checks the uploaded blobs, fetches the verified index and checks the existence of derived data blobs. A missing index or pack is rebuilt. The hit reads index bytes and zero file bytes. Restarting the receiver discards the memo.
 
 ### Method
 
@@ -3535,15 +3535,17 @@ Each read includes its own index GET. Listing walks all directories. A dash mean
 
 ### What the rows show
 
-A one-file edit in full small wrote 10.21 MiB with P, 2.84 MiB with A, 2.44 MiB with directory packing (B-dir and H-dir), and 2.79 MiB with B-prefix. A wrote the uploaded change and a larger index containing one reference per distinct nonempty file. Both grouping schemes reduced the new pack bytes for this edit.
+A one-file edit in full small wrote 10.21 MiB with P, 2.84 MiB with A, 2.44 MiB with directory packing (B-dir and H-dir), and 2.79 MiB with B-prefix. A wrote the uploaded change and a larger index containing one reference per distinct nonempty file. Both grouping schemes reduced the new pack bytes for this edit. B-dir and H-dir wrote one pack and the index. With B-prefix the edited file left one digest group and joined another, so that commit wrote two packs and the index. The edit is a memo miss: both B layouts and H read all 81,845,233 B of small files again to rebuild their groups, as P did, and A read none.
 
 Cold storage on full mixed was 2.15 GiB with P and both B layouts, 1.08 GiB with A, and 1.09 GiB with H-dir. The middle edit wrote 18.63–18.64 MiB with P and B, 10.69 MiB with A, and 10.63 MiB with H-dir. A and H referenced the new upload directly.
 
 At 20 ms on scaled small, every whole read made 41 requests (one index GET and 40 ranges). On scaled mixed, P and both B layouts used seven requests. A and H used six because the selected binary fit in one direct extent. Listing fetched one index for every layout. Its byte size depended on the number of distinct references.
 
-Every unchanged upload wrote zero bytes. P read 1,145,420,170 file bytes on full mixed. A read zero store payload bytes. Both B layouts and H fetched only their index on the memo hit. Their serial HEADs to validate inputs and derived blobs still contributed to elapsed time at positive latency.
+Every unchanged upload wrote zero bytes. P read 1,145,420,170 of the 1,158,564,673 file bytes on full mixed. The other 13,144,503 B are two binaries between the pack threshold and the 8 MiB cap: P and both B layouts reference those uploads as they are, on the cold commit as well, so their cold storage is that much short of twice the tree. A read zero store payload bytes. Both B layouts and H fetched only their index on the memo hit. Their serial HEADs to validate inputs and derived blobs still contributed to elapsed time at positive latency.
 
 An mtime-only change updates inode records in the RVIM payload. Its new hash addresses a new complete index. All layouts issued exactly one PUT for that scenario and reused all data blobs. The “Mtimes B” column gives the exact index size for each layout. On full small it ranged from 2,312,579 B (P) to 2,972,249 B (A). On full mixed it ranged from 238,822 B (H-dir) to 303,535 B (A). The context needs the source times under the approved COPY/ADD semantics. A cache miss copies the incoming timestamps and a hit reuses the timestamps of the cached layer. The lookup key ignores source mtimes in both cases. [Build key implementation](src/build.rs) · [#1661](https://github.com/motivic-ai/rvisor/issues/1661) · [#1755](https://github.com/motivic-ai/rvisor/pull/1755)
+
+No layout is chosen from this record. The choice is open on [#1804](https://github.com/motivic-ai/rvisor/issues/1804). It still needs the cost of the reads a guest makes through the worker pager for each layout, and which uploads a collection keeps when the image does not reference them.
 
 <details>
 <summary>Complete summary table, all 320 combinations</summary>
