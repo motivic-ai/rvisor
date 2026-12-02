@@ -319,9 +319,9 @@ fn raft_stop_snapshot_and_heartbeat_flag() {
     .unwrap();
     wait("snapshot did not end the stop", || {
         follower.applied_index() == 4
+            && follower.stopped_at().is_none()
+            && follower.snapshot_index() == 4
     });
-    assert_eq!(follower.stopped_at(), None);
-    assert_eq!(follower.snapshot_index(), 4);
     assert_eq!(*probe.calls.lock().unwrap(), [1]);
     write_raft_frame(&mut input, &append(4, vec![entry(5, 5)], 4)).unwrap();
     assert!(matches!(
@@ -358,6 +358,14 @@ fn raft_stop_reply_codec() {
         let payload = &frame[RAFT_FRAME_HEADER_LEN..];
         assert_eq!(payload.len(), 50);
         assert_eq!(payload[49], u8::from(stopped));
+        for offset in [16, 49] {
+            let mut invalid = payload.to_vec();
+            invalid[offset] = 2;
+            assert!(
+                RaftRpc::decode_payload(header.msg_type, &invalid).is_err(),
+                "accepted 2 at offset {offset}"
+            );
+        }
         assert_eq!(read_raft_frame(&mut frame.as_slice()).unwrap(), rpc);
         assert!(RaftRpc::decode_payload(header.msg_type, &payload[..49]).is_err());
     }

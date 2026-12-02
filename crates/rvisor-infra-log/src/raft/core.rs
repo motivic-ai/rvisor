@@ -82,7 +82,8 @@ pub enum RaftError {
     Io(String),
     Wire(String),
     StateMachine(String),
-    /// This member cannot apply the entry at this index. A waiting proposal may have committed.
+    /// This member cannot apply the entry at this index. A proposal answered with this error
+    /// may have committed, and part of its batch may already have applied. Do not resend blindly.
     StateMachineStopped(u64),
 }
 
@@ -193,7 +194,8 @@ pub enum RaftEffect {
         up_to_index: u64,
         entries: Vec<LogEntry>,
     },
-    /// Restore the snapshot, then acknowledge its index with [`RaftCore::on_applied`].
+    /// Restore the snapshot, then acknowledge it with the actor's stop-aware
+    /// `RaftCore::on_snapshot_restored`, or [`RaftCore::on_applied`] for a healthy simulator.
     InstallLocalSnapshot(Snapshot),
     /// Resolve a pending linearizable `ReadIndex` request.
     CompleteReadIndex {
@@ -268,6 +270,7 @@ struct PeerProgress {
     next_index: u64,
     match_index: u64,
     stopped: bool,
+    stopped_read_ctx: u64,
     probe_mode: bool,
     inflight_rpcs: usize,
     snapshot_in_flight: bool,
@@ -854,7 +857,7 @@ impl RaftCore {
         }
 
         if let ConfChange::PromoteLearner { node_id } = change
-            && self.peers.get(&node_id).is_some_and(|p| p.stopped)
+            && self.peer_stopped(node_id)
         {
             return Err(RaftError::InvalidConfig(format!(
                 "learner {node_id} state machine has stopped"
@@ -1004,10 +1007,16 @@ impl RaftCore {
         index: u64,
         stopped_at: Option<u64>,
         effects: &mut Vec<RaftEffect>,
-    ) {
+    ) -> Result<(), RaftError> {
+        if stopped_at == Some(0) {
+            return Err(RaftError::StateMachine(
+                "stopped_at reported zero at snapshot restore".into(),
+            ));
+        }
         self.stopped_at = stopped_at;
         self.on_applied(index, effects);
         self.emit_committed_applies(effects);
+        Ok(())
     }
 
     /// Compute the exact `(term, committed_config)` at `index` if `index` is currently
@@ -1260,7 +1269,7 @@ impl RaftCore {
                         "leadership transfer target {id} is not a voter"
                     )));
                 }
-                if self.peers.get(&id).is_some_and(|p| p.stopped) {
+                if self.peer_stopped(id) {
                     return Err(RaftError::InvalidConfig(format!(
                         "transfer target {id} state machine has stopped"
                     )));
@@ -1270,7 +1279,7 @@ impl RaftCore {
             None => {
                 let mut best: Option<(u64, NodeId)> = None;
                 for &v in &self.config.voters {
-                    if v == self.cfg.id || self.peers.get(&v).is_some_and(|p| p.stopped) {
+                    if v == self.cfg.id || self.peer_stopped(v) {
                         continue;
                     }
                     let matched = self.peers.get(&v).map_or(0, |p| p.match_index);
@@ -1303,6 +1312,10 @@ impl RaftCore {
     /// (reads fall back to `ReadIndex` for the remainder of the term).
     pub fn abort_transfer_leadership(&mut self) {
         self.lead_transferee = None;
+    }
+
+    pub(super) fn peer_stopped(&self, target: NodeId) -> bool {
+        self.peers.get(&target).is_some_and(|p| p.stopped)
     }
 
     fn maybe_send_timeout_now(&mut self, target: NodeId, effects: &mut Vec<RaftEffect>) -> bool {
@@ -1784,7 +1797,12 @@ impl RaftCore {
             .map(|i| self.read_ctx_sent[i].1);
 
         if let Some(p) = self.peers.get_mut(&from) {
-            p.stopped = stopped;
+            if stopped {
+                p.stopped = true;
+                p.stopped_read_ctx = self.read_ctx_seq;
+            } else if read_ctx > p.stopped_read_ctx {
+                p.stopped = false;
+            }
             p.last_ack_ms = now_ms;
             if read_ctx > p.acked_read_ctx {
                 p.acked_read_ctx = read_ctx;
@@ -2346,6 +2364,7 @@ impl RaftCore {
                     next_index: next_idx,
                     match_index: 0,
                     stopped: false,
+                    stopped_read_ctx: 0,
                     probe_mode: true,
                     inflight_rpcs: 0,
                     snapshot_in_flight: false,
@@ -2865,6 +2884,7 @@ impl RaftCore {
                     next_index: 1,
                     match_index: 0,
                     stopped: false,
+                    stopped_read_ctx: 0,
                     probe_mode: true,
                     inflight_rpcs: 0,
                     snapshot_in_flight: false,
@@ -3139,7 +3159,8 @@ mod tests {
                 }
                 RaftEffect::InstallLocalSnapshot(snap) => {
                     let mut more = Vec::new();
-                    node.on_snapshot_restored(snap.last_included_index, None, &mut more);
+                    node.on_snapshot_restored(snap.last_included_index, None, &mut more)
+                        .unwrap();
                     queue.extend(more);
                 }
                 RaftEffect::CompleteReadIndex { .. }
@@ -3201,6 +3222,74 @@ mod tests {
             leader.start_transfer_leadership(None, now, &mut Vec::new()),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn raft_stop_late_healthy_reply() {
+        let (_, mut leader, _, now) = elect_node2_with_node1_dropped(25, 100, 200, false);
+        let term = leader.current_term();
+        let mut effects = Vec::new();
+        let (index, _) = leader
+            .propose_conf_change(
+                ConfChange::AddLearner {
+                    node_id: 4,
+                    addr: dummy_addr(4),
+                },
+                now,
+                &mut effects,
+            )
+            .unwrap();
+        drain_local_effects(&mut leader, effects, now);
+        let ack = |from, read_ctx, stopped| RaftRpc::AppendEntriesResp {
+            term,
+            from,
+            read_ctx,
+            stopped,
+            success: true,
+            match_index: index,
+            conflict_term: LeaderTerm(0),
+            conflict_index: 0,
+        };
+        let mut effects = Vec::new();
+        leader.send_heartbeats_or_retries(now, &mut effects);
+        let older = leader.read_ctx_seq;
+        leader.send_heartbeats_or_retries(now, &mut effects);
+        let current = leader.read_ctx_seq;
+        assert!(current > older);
+        for peer in [3, 4] {
+            leader.handle_rpc(ack(peer, older, true), now, &mut effects);
+        }
+        assert_eq!(leader.commit_index(), index);
+        let promote = ConfChange::PromoteLearner { node_id: 4 };
+        for ctx in [older, current] {
+            for peer in [3, 4] {
+                leader.handle_rpc(ack(peer, ctx, false), now, &mut effects);
+            }
+            assert_eq!(
+                leader.start_transfer_leadership(None, now, &mut effects),
+                Ok(1),
+                "healthy context {ctx}"
+            );
+            leader.abort_transfer_leadership();
+            assert!(
+                matches!(leader.propose_conf_change(promote.clone(), now, &mut effects),
+                Err(RaftError::InvalidConfig(s)) if s.contains("stopped"))
+            );
+        }
+        leader.send_heartbeats_or_retries(now, &mut effects);
+        let fresh = leader.read_ctx_seq;
+        assert!(fresh > current);
+        for peer in [3, 4] {
+            leader.handle_rpc(ack(peer, fresh, false), now, &mut effects);
+        }
+        assert_eq!(
+            leader.start_transfer_leadership(None, now, &mut effects),
+            Ok(3)
+        );
+        leader.abort_transfer_leadership();
+        leader
+            .propose_conf_change(promote, now, &mut effects)
+            .unwrap();
     }
 
     /// Elect node 2 as leader in a 3-node cluster with node 3's vote, dropping all RPCs

@@ -42,7 +42,8 @@ pub trait StateMachine: Send + 'static {
     fn apply(&mut self, index: u64, term: LeaderTerm, payload: &[u8]) -> Vec<u8>;
 
     /// The first entry this machine could not apply. It applies nothing from that index
-    /// onward until a covering snapshot restores a usable state.
+    /// onward until a covering snapshot restores a usable state. The index must be nonzero.
+    /// The first `Some(n)` after `apply` or `on_leader_noop` must name the entry just handed over.
     fn stopped_at(&self) -> Option<u64> {
         None
     }
@@ -453,7 +454,7 @@ impl<S: StateMachine> RaftNode<S> {
             core.snapshot_index(),
             state_machine.stopped_at(),
             &mut Vec::new(),
-        );
+        )?;
 
         for &(pid, paddr) in &core.config().addrs {
             if pid != config.node_id {
@@ -480,6 +481,7 @@ impl<S: StateMachine> RaftNode<S> {
         };
 
         let actor = RaftActor {
+            transport_commit_index: core.commit_index(),
             core,
             sm: state_machine,
             transport,
@@ -976,6 +978,7 @@ struct PendingTransfer {
 
 struct RaftActor<S: StateMachine> {
     core: RaftCore,
+    transport_commit_index: u64,
     sm: S,
     transport: TcpTransport,
     wal_writer: Option<WalWriter>,
@@ -1663,6 +1666,24 @@ impl<S: StateMachine> RaftActor<S> {
     }
 
     fn send_rpc_or_halt(&mut self, to: NodeId, mut rpc: RaftRpc) -> bool {
+        if let RaftRpc::TimeoutNow { term, .. } = rpc {
+            if term != self.core.current_term()
+                || !self.core.is_leader()
+                || self.core.lead_transferee() != Some(to)
+            {
+                return true;
+            }
+            if self.core.peer_stopped(to) {
+                self.core.abort_transfer_leadership();
+                self.publish_status();
+                if let Some(pending) = self.pending_transfer.take() {
+                    let _ = pending.reply.send(Err(RaftError::InvalidConfig(format!(
+                        "transfer target {to} state machine has stopped"
+                    ))));
+                }
+                return true;
+            }
+        }
         // A WAL acknowledgement can release a reply built before the local stop or restore.
         if let RaftRpc::AppendEntriesResp { stopped, .. } = &mut rpc {
             *stopped = self.core.stopped_at.is_some();
@@ -1785,16 +1806,20 @@ impl<S: StateMachine> RaftActor<S> {
                             effects.clear();
                             return;
                         }
-                        self.core.on_snapshot_restored(
+                        if let Err(err) = self.core.on_snapshot_restored(
                             snap.last_included_index,
                             self.sm.stopped_at(),
                             &mut next_round,
-                        );
+                        ) {
+                            self.fatal_error = Some(err);
+                            effects.clear();
+                            return;
+                        }
                         self.unregister_removed_peers(&snap.config);
                         self.fail_waiters_up_to(snap.last_included_index);
                     }
                     RaftEffect::ApplyCommitted {
-                        up_to_index,
+                        mut up_to_index,
                         entries,
                     } => {
                         if self.core.stopped_at.is_some() {
@@ -1804,58 +1829,13 @@ impl<S: StateMachine> RaftActor<S> {
                         let mut ready_conf_replies = Vec::new();
 
                         for entry in entries {
-                            match entry.kind {
+                            let response = match entry.kind {
                                 EntryKind::Normal => {
-                                    let response =
-                                        self.sm.apply(entry.index, entry.term, &entry.payload);
-                                    if let Some(index) = self.sm.stopped_at() {
-                                        self.core.stopped_at = Some(index);
-                                        break;
-                                    }
-                                    if let Some(waiter) = self.batch_waiters.remove(&entry.index) {
-                                        let mut guard =
-                                            waiter.shared.lock().unwrap_or_else(|e| e.into_inner());
-                                        if guard.term == entry.term {
-                                            guard.receipts[waiter.slot] = Some(CommitReceipt {
-                                                index: entry.index,
-                                                term: entry.term,
-                                                response,
-                                            });
-                                            guard.remaining = guard.remaining.saturating_sub(1);
-                                            if guard.remaining == 0
-                                                && let Some(tx) = guard.reply.take()
-                                            {
-                                                let out: Vec<CommitReceipt> = guard
-                                                    .receipts
-                                                    .iter_mut()
-                                                    .filter_map(Option::take)
-                                                    .collect();
-                                                ready_batch_replies.push((tx, Ok(out)));
-                                            }
-                                        } else if let Some(tx) = guard.reply.take() {
-                                            let leader_hint = self.core.leader_id();
-                                            let current_term = self.core.current_term();
-                                            let err = if guard.remaining < guard.receipts.len() {
-                                                RaftError::OutcomeUnknown {
-                                                    leader_hint,
-                                                    current_term,
-                                                }
-                                            } else {
-                                                RaftError::NotLeader {
-                                                    leader_hint,
-                                                    current_term,
-                                                }
-                                            };
-                                            ready_batch_replies.push((tx, Err(err)));
-                                        }
-                                    }
+                                    Some(self.sm.apply(entry.index, entry.term, &entry.payload))
                                 }
                                 EntryKind::Noop => {
                                     self.sm.on_leader_noop(entry.term);
-                                    if let Some(index) = self.sm.stopped_at() {
-                                        self.core.stopped_at = Some(index);
-                                        break;
-                                    }
+                                    None
                                 }
                                 EntryKind::ConfChange => {
                                     if let Ok(committed_cfg) = ClusterConfig::decode(&entry.payload)
@@ -1875,6 +1855,58 @@ impl<S: StateMachine> RaftActor<S> {
                                             ));
                                         }
                                     }
+                                    continue;
+                                }
+                            };
+                            if let Some(index) = self.sm.stopped_at() {
+                                if index != entry.index {
+                                    self.fatal_error = Some(RaftError::StateMachine(format!(
+                                        "stopped_at reported {index} after entry {}",
+                                        entry.index
+                                    )));
+                                    up_to_index = entry.index - 1;
+                                } else {
+                                    self.core.stopped_at = Some(index);
+                                }
+                                break;
+                            }
+                            if let Some(response) = response
+                                && let Some(waiter) = self.batch_waiters.remove(&entry.index)
+                            {
+                                let mut guard =
+                                    waiter.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.term == entry.term {
+                                    guard.receipts[waiter.slot] = Some(CommitReceipt {
+                                        index: entry.index,
+                                        term: entry.term,
+                                        response,
+                                    });
+                                    guard.remaining = guard.remaining.saturating_sub(1);
+                                    if guard.remaining == 0
+                                        && let Some(tx) = guard.reply.take()
+                                    {
+                                        let out: Vec<CommitReceipt> = guard
+                                            .receipts
+                                            .iter_mut()
+                                            .filter_map(Option::take)
+                                            .collect();
+                                        ready_batch_replies.push((tx, Ok(out)));
+                                    }
+                                } else if let Some(tx) = guard.reply.take() {
+                                    let leader_hint = self.core.leader_id();
+                                    let current_term = self.core.current_term();
+                                    let err = if guard.remaining < guard.receipts.len() {
+                                        RaftError::OutcomeUnknown {
+                                            leader_hint,
+                                            current_term,
+                                        }
+                                    } else {
+                                        RaftError::NotLeader {
+                                            leader_hint,
+                                            current_term,
+                                        }
+                                    };
+                                    ready_batch_replies.push((tx, Err(err)));
                                 }
                             }
                         }
@@ -1891,6 +1923,9 @@ impl<S: StateMachine> RaftActor<S> {
                         }
                         for (tx, res) in ready_conf_replies {
                             let _ = tx.send(res);
+                        }
+                        if self.fatal_error.is_some() {
+                            return;
                         }
                     }
                     RaftEffect::CompleteReadIndex { req_id, result } => {
@@ -1925,6 +1960,21 @@ impl<S: StateMachine> RaftActor<S> {
             }
             std::mem::swap(effects, &mut next_round);
         }
+        if self.core.stopped_at.is_some() {
+            let through = self
+                .transport_commit_index
+                .max(self.core.applied_index())
+                .max(self.core.snapshot_index());
+            for previous in through..self.core.commit_index() {
+                if let Some(entry) = self.core.entry_at(previous + 1)
+                    && entry.kind == EntryKind::ConfChange
+                    && let Ok(cfg) = ClusterConfig::decode(&entry.payload)
+                {
+                    self.unregister_removed_peers(&cfg);
+                }
+            }
+        }
+        self.transport_commit_index = self.core.commit_index();
     }
 
     fn resolve_compact_waiters(&mut self, persist_id: u64, res: Result<(), RaftError>) {
@@ -2121,3 +2171,6 @@ mod tests {
         assert_eq!(node.snapshot_index(), index);
     }
 }
+
+#[cfg(test)]
+mod raft_stop_tests;
