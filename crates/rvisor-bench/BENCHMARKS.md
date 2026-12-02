@@ -7903,7 +7903,7 @@ session backlog. No run here ran `res-100k` with that scheduler line, and none i
     `inbound_wait_ms` and `inbound_backlog` to the null worker's `self_fence` and `renewal` lines.
   - Run C: the head of #2394, `11f358ec` (`main` at `216caaaf` plus a fifth scheduler line, below), merged with
     that commit and the next of #2413 (`3ab7c5dd`), which adds `sent_frames`. The two sides touch different
-    crates. #2394 was not on `main` when this was written.
+    crates. #2394 was not on `main` when run C ran; it merged afterwards as `3c56cb86`.
 - **Command:** at each tree, `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p
   rvisor-infra-scheduler -p rvisor-infra-data -p rvisor-worker`, then for each grid `bash
   crates/rvisor-bench/dashboard_load/grid.sh --calibrate target/release <out> 3 res-100k` with an `<out>` that
@@ -7991,7 +7991,7 @@ to make the full backlog the first thing to remove, and not enough to say it is 
 
 - Runs A and B ran `res-100k` and fenced, with no fifth line to print; nothing here says what their readers
   waited. Run C had the line and ran no `res-100k` step, on a busy host (load 19.7, 38.1 and 47.1 at its
-  calibrations' starts), at a scheduler head that is not on `main`.
+  calibrations' starts), at a scheduler head that was not yet on `main`.
 - The 57 zero samples of runs B and C are consistent with the worker handling frames promptly and do not prove
   it: each is the last frame handled before a timer fired.
 - The order of events across processes. By the watcher's stamps the first line of each worker appeared 8 to 22 s
