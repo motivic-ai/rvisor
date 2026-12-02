@@ -2007,18 +2007,27 @@ impl TaskTables {
             .tg_atomics
             .get_guarded(&self.thread_groups, tg)
             .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
-        let mut stranded = pending & newly_blocked;
+        let stranded = pending & newly_blocked;
         if stranded == 0 {
             return;
         }
-        let Some(tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
-            return;
-        };
+        if let Some(tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
+            self.offer_group_pending(&tg_guard, task, stranded);
+        }
+    }
+
+    /// Wake the group's other sleepers that take `stranded`, group signals `task` declines.
+    pub(crate) fn offer_group_pending(
+        &self,
+        tg_guard: &RowWriteGuard<'_, ThreadGroup>,
+        task: Handle<Task>,
+        mut stranded: u64,
+    ) {
         let mut cur = tg_guard.read(&self.tg_tasks).head;
         while cur.is_valid() && stranded != 0 {
             let next = self
                 .task_tg_links
-                .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
                 .map_or(Handle::INVALID, |l| l.next);
             let takes = self
                 .task_atomics

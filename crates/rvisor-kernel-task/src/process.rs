@@ -710,11 +710,7 @@ impl TaskTables {
         let tid = meta.tid;
         let tgid = meta.tgid;
 
-        // Linux `exit_signals`: a group signal this thread was offered and has not taken goes
-        // to another sleeper, unless the group is ending or this is its last thread.
-        if !self.is_group_exiting(tg) && self.thread_group_live_tasks(tg).is_some_and(|n| n > 1) {
-            self.set_blocked_mask(&mut owner, SigSet(!0));
-        }
+        let unblocked = !self.blocked_mask(&owner).0;
 
         if let Some(a) = self.task_atomics.get_guarded(&self.tasks, task) {
             let code_val = match status {
@@ -793,6 +789,10 @@ impl TaskTables {
                     let group_st = if sig_st.exiting != 0 {
                         Some(sig_st.exit_status)
                     } else {
+                        // Linux `exit_signals`: a group signal this thread was offered and has
+                        // not taken goes to another sleeper. A sender holds the same lock.
+                        let stranded = sig_st.pending.pending_mask().0 & unblocked;
+                        self.offer_group_pending(&tg_guard, task, stranded);
                         None
                     };
                     (remaining, group_st)
