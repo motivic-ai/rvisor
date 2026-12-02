@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_edge::control_stream::{DEFAULT_CONTROL_PREFIX_48, derive_control_ipv6};
+use rvisor_infra_edge::crypto::derive_relay_subkey;
 use rvisor_infra_edge::packet::{
     ICMP_CODE_FRAG_NEEDED, ICMP_DEST_UNREACHABLE, build_ipv4_icmp_error,
     build_ipv4_tcp_packet as edge_build_ipv4_tcp, build_ipv4_udp_packet as edge_build_ipv4_udp,
@@ -27,10 +28,10 @@ use rvisor_infra_edge::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
 };
 use rvisor_infra_edge::tunnel::{
-    AeadEnvelopePrefix as EdgeAeadPrefix, MovedPayload as EdgeMovedPayload,
-    TunnelFlags as EdgeTunnelFlags, TunnelHeader as EdgeTunnelHeader,
-    TunnelMessageType as EdgeTunnelMessageType, decode_intra_region_frame,
-    encode_intra_region_frame_into, open_hairpin_frame, seal_hairpin_frame,
+    MovedPayload as EdgeMovedPayload, RelayEnvelopePrefix, TunnelFlags as EdgeTunnelFlags,
+    TunnelHeader as EdgeTunnelHeader, TunnelMessageType as EdgeTunnelMessageType,
+    decode_intra_region_frame, encode_intra_region_frame_into, open_hairpin_frame,
+    seal_hairpin_frame,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
@@ -810,7 +811,7 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     assert!(dec_sw_hdr.flags.contains(SwitchTunnelFlags::EGRESS_RETURN));
     assert_eq!(dec_sw_body, payload);
 
-    // 5. Inter-region ChaCha20-Poly1305 AEAD interoperability (Edge HairpinEncap <-> Switch AEAD)
+    // 5. The edge relay and switch inter-region envelopes reject each other.
     let hairpin_hdr = EdgeTunnelHeader::data(
         job_id,
         network_id,
@@ -820,22 +821,16 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
         EdgeTunnelFlags::HAIRPIN_RETURN.union(EdgeTunnelFlags::DEDICATED_INGRESS),
         0,
     );
-    let edge_prefix = EdgeAeadPrefix {
+    let edge_prefix = RelayEnvelopePrefix {
         key_id: 7,
-        nonce_salt: 0xA1B2_C3D4,
+        sender: [0xa1; 16],
         seq: 12345,
     };
-    let edge_aead_wire = seal_hairpin_frame(&hairpin_hdr, &aead_key, edge_prefix, payload).unwrap();
-    assert_eq!(&edge_aead_wire[48..64], &edge_prefix.encode());
-    let (sw_aead_hdr, sw_aead_pt) = decode_tunnel_datagram(&edge_aead_wire, 2, &crypto).unwrap();
-    assert_eq!(sw_aead_hdr.msg_type, SwitchTunnelMessageType::HairpinEncap);
-    assert!(sw_aead_hdr.flags.contains(SwitchTunnelFlags::ENCRYPTED));
-    assert!(
-        sw_aead_hdr
-            .flags
-            .contains(SwitchTunnelFlags::HAIRPIN_RETURN)
-    );
-    assert_eq!(sw_aead_pt, payload);
+    let subkey = derive_relay_subkey(&aead_key, 1, 2, 7, &edge_prefix.sender);
+    let edge_aead_wire = seal_hairpin_frame(&hairpin_hdr, &subkey, edge_prefix, payload).unwrap();
+    assert_eq!(&edge_aead_wire[48..74], &edge_prefix.encode());
+    assert!(open_hairpin_frame(&edge_aead_wire, &subkey).is_ok());
+    assert!(decode_tunnel_datagram(&edge_aead_wire, 2, &crypto).is_err());
 
     let mut sw_hairpin_hdr = SwitchTunnelHeader::data(
         job_id,
@@ -849,9 +844,6 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     sw_hairpin_hdr.msg_type = SwitchTunnelMessageType::HairpinEncap;
     let sw_aead_wire =
         encode_tunnel_datagram(sw_hairpin_hdr, payload, &crypto, &nonce_gen).unwrap();
-    let (edge_meta, edge_aead_pt) = open_hairpin_frame(&sw_aead_wire, &aead_key).unwrap();
-    assert_eq!(edge_meta.header.job_id, job_id);
-    assert_eq!(edge_meta.key_id, 7);
-    assert_eq!(edge_meta.prefix().encode(), sw_aead_wire[48..64]);
-    assert_eq!(edge_aead_pt, payload);
+    assert!(decode_tunnel_datagram(&sw_aead_wire, 2, &crypto).is_ok());
+    assert!(open_hairpin_frame(&sw_aead_wire, &subkey).is_err());
 }

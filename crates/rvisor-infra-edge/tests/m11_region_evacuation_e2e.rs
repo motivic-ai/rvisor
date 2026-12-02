@@ -1520,7 +1520,7 @@ fn m11_inter_region_relay_edge_restart_preserves_monotonic_nonces_and_live_tcp()
     assert!(e2_rx_before_restart > 0 && e2_tx_before_restart > 0);
 
     // Shut down Edge 1 and spawn a brand-new Edge 1 instance with the SAME inter-region keys
-    // (fresh random nonce salt + wall-clock starting seq per Trap 11).
+    // (fresh sender identity and subkey, wall-clock starting seq per Trap 11).
     edge1.shutdown();
     drop(edge1);
 
@@ -1593,7 +1593,7 @@ fn m11_inter_region_relay_edge_restart_preserves_monotonic_nonces_and_live_tcp()
     );
     assert_eq!(
         e2_after.hairpin_replay_rejects, 0,
-        "Edge 2 must have zero replay rejects after Edge 1 restart (Trap 11 salt isolation)"
+        "Edge 2 must have zero replay rejects after Edge 1 restart (Trap 11 sender isolation)"
     );
     assert_eq!(e1_after.hairpin_auth_failures, 0);
     assert_eq!(e1_after.hairpin_replay_rejects, 0);
