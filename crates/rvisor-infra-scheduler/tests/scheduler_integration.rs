@@ -3446,6 +3446,7 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
     let valid_blob = BlobId::new(idx_tag, [0x9E; 32]);
     let wrong_class_blob = BlobId::new(data_tag, [0x9F; 32]);
     let bad_alg_blob = BlobId::new(BlobTag(9), [0xA0; 32]);
+    let reserved_bits_blob = BlobId::new(BlobTag(0x91), [0xA1; 32]);
 
     for remote in [false, true] {
         let tmp = TempDir::new("rvisor-sched-bad-exit-result");
@@ -3482,10 +3483,12 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
         // 1. Sandbox Killed exit carrying a non-zero valid result -> recorded without result and acked.
         // 2. Sandbox Moved exit carrying wrong-class result -> recorded without result and acked.
         // 3. Sandbox Moved exit carrying unknown-algorithm result -> recorded without result and acked.
+        // 4. Sandbox Moved exit carrying reserved bits in tag (0x91) -> recorded without result and acked.
         let cases = [
             ([0xB2; 16], ExitReason::Killed, valid_blob, 70u64),
             ([0xB3; 16], ExitReason::Moved, wrong_class_blob, 71u64),
             ([0xB4; 16], ExitReason::Moved, bad_alg_blob, 72u64),
+            ([0xB8; 16], ExitReason::Moved, reserved_bits_blob, 73u64),
         ];
         for (req_id, reason, result, corr) in cases {
             let req = make_create(req_id, JobTier::OnDemand, now + 60_000);
@@ -3559,7 +3562,7 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
                 lease_term: join.lease_term,
                 result: wrong_class_blob,
             }),
-            73,
+            74,
         );
         assert_eq!(
             try_read_frame(&mut w, Duration::from_millis(200)),

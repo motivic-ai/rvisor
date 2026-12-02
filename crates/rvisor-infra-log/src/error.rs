@@ -7,6 +7,52 @@ use rvisor_protocol::{
     ShardId, WireError, WorkerId,
 };
 
+/// Reason an exit's result blob is rejected by [`crate::ShardLog::append_exit_with_result`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExitResultError {
+    /// Result blob failed wire, tag, or digest validation.
+    Wire(WireError),
+    /// Non-`ImageBuild` job carried a result on an exit whose reason is not
+    /// [`ExitReason::Moved`].
+    Unexpected { kind: JobKind, reason: ExitReason },
+}
+
+impl ExitResultError {
+    pub(crate) fn into_log_error(self, job_id: JobId) -> LogError {
+        match self {
+            Self::Wire(e) => LogError::Wire(e),
+            Self::Unexpected { kind, reason } => LogError::UnexpectedExitResult {
+                job_id,
+                kind,
+                reason,
+            },
+        }
+    }
+}
+
+impl fmt::Display for ExitResultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wire(e) => write!(f, "wire error: {e}"),
+            Self::Unexpected { kind, reason } => {
+                write!(
+                    f,
+                    "unexpected exit result for {kind:?} job with reason {reason:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExitResultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wire(e) => Some(e),
+            Self::Unexpected { .. } => None,
+        }
+    }
+}
+
 /// Errors returned by [`crate::ShardLog`] mutations, recovery, and compaction.
 #[derive(Debug)]
 pub enum LogError {

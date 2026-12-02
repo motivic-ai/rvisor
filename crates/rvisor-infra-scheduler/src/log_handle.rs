@@ -17,7 +17,7 @@ use rvisor_infra_log::{
 };
 use rvisor_protocol::{
     BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
-    ShardId, WireError, WorkerId,
+    ShardId, WorkerId,
 };
 
 const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,9 +41,6 @@ pub enum ExitAppendResult {
     StalePlacement,
     /// Log rejected the write because the scheduler's `LeaderTerm` is stale/mismatched.
     StaleLeaderTerm,
-    /// Log rejected the exit because of its attached `result` blob (unexpected on a
-    /// non-`Moved` sandbox exit, or failed result blob tag/digest validation).
-    InvalidResult(String),
     /// Unexpected log rejection or I/O failure; do not ack so the worker retries.
     Error(String),
 }
@@ -303,28 +300,9 @@ impl LogHandle {
                 Err(LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. }) => {
                     ExitAppendResult::StaleLeaderTerm
                 }
-                Err(err @ LogError::UnexpectedExitResult { .. }) => {
-                    ExitAppendResult::InvalidResult(err.to_string())
-                }
-                Err(err @ LogError::Wire(WireError::InvalidField(field)))
-                    if field.starts_with("exit.result") =>
-                {
-                    ExitAppendResult::InvalidResult(err.to_string())
-                }
-                Err(
-                    err @ LogError::Wire(WireError::InvalidDiscriminant {
-                        field: "blob_tag.algorithm",
-                        ..
-                    }),
-                ) => ExitAppendResult::InvalidResult(err.to_string()),
                 Err(err) => ExitAppendResult::Error(err.to_string()),
             },
             Self::Remote(remote) => {
-                if let Some(blob) = result
-                    && let Err(err) = blob.tag.algorithm()
-                {
-                    return ExitAppendResult::InvalidResult(LogError::Wire(err).to_string());
-                }
                 match remote.with_client(&remote.ops_client, |c| {
                     c.append_exit_with_result(leader_term, record, result)
                 }) {
@@ -476,11 +454,6 @@ fn classify_remote_exit_error(msg: String) -> ExitAppendResult {
         ExitAppendResult::StalePlacement
     } else if msg.starts_with("stale leader term") || msg.starts_with("future leader term") {
         ExitAppendResult::StaleLeaderTerm
-    } else if msg.starts_with("unexpected exit result for ")
-        || msg.starts_with("wire error: invalid wire field: exit.result")
-        || msg.starts_with("wire error: invalid discriminant for blob_tag.algorithm:")
-    {
-        ExitAppendResult::InvalidResult(msg)
     } else {
         ExitAppendResult::Error(msg)
     }
@@ -513,28 +486,6 @@ mod tests {
                 expected_min: Some(PlacementEpoch(7)),
                 ..
             }
-        ));
-        assert!(matches!(
-            classify_remote_exit_error(
-                "unexpected exit result for Sandbox job 0:1 with reason Killed".into()
-            ),
-            ExitAppendResult::InvalidResult(_)
-        ));
-        assert!(matches!(
-            classify_remote_exit_error(
-                "wire error: invalid wire field: exit.result must be a sha256 index blob".into()
-            ),
-            ExitAppendResult::InvalidResult(_)
-        ));
-        assert!(matches!(
-            classify_remote_exit_error(
-                "wire error: invalid discriminant for blob_tag.algorithm: 9".into()
-            ),
-            ExitAppendResult::InvalidResult(_)
-        ));
-        assert!(matches!(
-            classify_remote_exit_error("io error: unexpected exit result".into()),
-            ExitAppendResult::Error(_)
         ));
     }
 }

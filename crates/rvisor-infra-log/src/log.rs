@@ -15,7 +15,7 @@ use rvisor_protocol::{
     RECORD_VERSION, RequestId, ShardId, TenantId, WireError, WorkerId, is_supported_record_version,
 };
 
-use crate::error::LogError;
+use crate::error::{ExitResultError, LogError};
 use crate::util::{FastBuildHasher, crc32, stable_route_hash};
 use crate::wal::{
     SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC, SyncMode, WalPayload, WalRecord, WalStorage,
@@ -65,24 +65,44 @@ const MANIFEST_OWNER_LEN: usize = 8 + 32;
 const SNAPSHOT_MANIFEST_BLOB_TAG: BlobTag =
     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
 
-pub(crate) fn validate_exit_result(result: Option<BlobId>) -> Result<(), LogError> {
+fn validate_exit_result_blob(result: Option<BlobId>) -> Result<(), WireError> {
     if let Some(blob) = result {
         if blob.is_zero() {
-            return Err(LogError::Wire(WireError::InvalidField(
-                "exit.result must be non-zero",
-            )));
+            return Err(WireError::InvalidField("exit.result must be non-zero"));
         }
         blob.tag.algorithm()?;
         if blob.tag != SNAPSHOT_MANIFEST_BLOB_TAG {
-            return Err(LogError::Wire(WireError::InvalidField(
+            return Err(WireError::InvalidField(
                 "exit.result must be a sha256 index blob",
-            )));
+            ));
         }
         if blob.digest == [0u8; 32] {
-            return Err(LogError::Wire(WireError::InvalidField(
+            return Err(WireError::InvalidField(
                 "exit.result digest must be non-zero",
-            )));
+            ));
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_exit_result(result: Option<BlobId>) -> Result<(), LogError> {
+    validate_exit_result_blob(result).map_err(LogError::Wire)
+}
+
+/// Check whether [`ShardLog::append_exit_with_result`] accepts `result` for a job of `kind`
+/// exiting with `reason`.
+///
+/// Covers every result-based refusal the log's exit path can make: zero id, reserved bits in the
+/// tag, unknown hash algorithm, a tag that is not a SHA-256 index blob, a zero digest, and a
+/// result attached to a non-`ImageBuild` exit whose reason is not [`ExitReason::Moved`].
+pub fn validate_exit_result_for(
+    kind: JobKind,
+    reason: ExitReason,
+    result: Option<BlobId>,
+) -> Result<(), ExitResultError> {
+    validate_exit_result_blob(result).map_err(ExitResultError::Wire)?;
+    if kind != JobKind::ImageBuild && reason != ExitReason::Moved && result.is_some() {
+        return Err(ExitResultError::Unexpected { kind, reason });
     }
     Ok(())
 }
@@ -1420,21 +1440,13 @@ impl ShardLog {
                 got: record.job_id.shard,
             });
         }
-        validate_exit_result(result)?;
-
         let entry = self
             .jobs
             .get(&record.job_id.sequence)
             .ok_or(LogError::JobNotFound(record.job_id))?;
 
-        let is_sandbox = entry.create_request.kind != JobKind::ImageBuild;
-        if is_sandbox && record.reason != ExitReason::Moved && result.is_some() {
-            return Err(LogError::UnexpectedExitResult {
-                job_id: record.job_id,
-                kind: entry.create_request.kind,
-                reason: record.reason,
-            });
-        }
+        validate_exit_result_for(entry.create_request.kind, record.reason, result)
+            .map_err(|err| err.into_log_error(record.job_id))?;
 
         let got = (record.worker_id, record.attempt, record.epoch);
 
@@ -2299,11 +2311,6 @@ impl ShardLog {
                 self.apply_placement_committed(idx, p);
             }
             WalPayload::Exit { record: e, result } => {
-                if validate_exit_result(result).is_err() {
-                    return Err(LogError::Corruption(format!(
-                        "WAL exit has invalid result blob at index {idx}"
-                    )));
-                }
                 if e.job_id.shard != self.shard_id {
                     return Err(LogError::Corruption(format!(
                         "WAL exit for wrong shard {:?} (expected {}) at index {idx}",
@@ -2316,13 +2323,12 @@ impl ShardLog {
                         e.job_id
                     )));
                 };
-                if entry.create_request.kind != JobKind::ImageBuild
-                    && e.reason != ExitReason::Moved
-                    && result.is_some()
+                if let Err(err) =
+                    validate_exit_result_for(entry.create_request.kind, e.reason, result)
                 {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit has unexpected result blob for {:?} job {:?} with reason {:?} at index {idx}",
-                        entry.create_request.kind, e.job_id, e.reason
+                        "WAL exit has invalid result for job {:?} at index {idx}: {err}",
+                        e.job_id
                     )));
                 }
                 if !entry.state.is_live() {
@@ -2559,5 +2565,347 @@ impl<'a> SnapCursor<'a> {
 
     fn get_u64(&mut self) -> Result<u64, LogError> {
         Ok(u64::from_le_bytes(self.get_array::<8>()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_exit_result_for_covers_every_case() {
+        let valid = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [0x11; 32]);
+        let zero_id = BlobId::ZERO;
+        let reserved_high = BlobId::new(BlobTag(0x91), [0x22; 32]);
+        let reserved_low = BlobId::new(BlobTag(0x11), [0x23; 32]);
+        let unknown_alg_zero = BlobId::new(BlobTag(0x80), [0x24; 32]);
+        let unknown_alg_nine = BlobId::new(BlobTag(9), [0x25; 32]);
+        let unknown_alg_index = BlobId::new(BlobTag(0x89), [0x26; 32]);
+        let data_class = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            [0x27; 32],
+        );
+        let zero_digest = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [0u8; 32]);
+
+        type Case = (
+            &'static str,
+            JobKind,
+            ExitReason,
+            Option<BlobId>,
+            Result<(), ExitResultError>,
+        );
+        let cases: &[Case] = &[
+            (
+                "sandbox moved none",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                None,
+                Ok(()),
+            ),
+            (
+                "sandbox killed none",
+                JobKind::Sandbox,
+                ExitReason::Killed,
+                None,
+                Ok(()),
+            ),
+            (
+                "sandbox exited none",
+                JobKind::Sandbox,
+                ExitReason::Exited,
+                None,
+                Ok(()),
+            ),
+            (
+                "image build exited none",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                None,
+                Ok(()),
+            ),
+            (
+                "sandbox moved valid",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "function moved valid",
+                JobKind::Function,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "workflow moved valid",
+                JobKind::Workflow,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build exited valid",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build killed valid",
+                JobKind::ImageBuild,
+                ExitReason::Killed,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build failed valid",
+                JobKind::ImageBuild,
+                ExitReason::Failed,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build signaled valid",
+                JobKind::ImageBuild,
+                ExitReason::Signaled,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "image build moved valid",
+                JobKind::ImageBuild,
+                ExitReason::Moved,
+                Some(valid),
+                Ok(()),
+            ),
+            (
+                "sandbox exited valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Exited,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Exited,
+                }),
+            ),
+            (
+                "sandbox killed valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Killed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Killed,
+                }),
+            ),
+            (
+                "sandbox failed valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Failed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Failed,
+                }),
+            ),
+            (
+                "sandbox signaled valid rejected",
+                JobKind::Sandbox,
+                ExitReason::Signaled,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Signaled,
+                }),
+            ),
+            (
+                "function killed valid rejected",
+                JobKind::Function,
+                ExitReason::Killed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Function,
+                    reason: ExitReason::Killed,
+                }),
+            ),
+            (
+                "workflow failed valid rejected",
+                JobKind::Workflow,
+                ExitReason::Failed,
+                Some(valid),
+                Err(ExitResultError::Unexpected {
+                    kind: JobKind::Workflow,
+                    reason: ExitReason::Failed,
+                }),
+            ),
+            (
+                "zero id on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(zero_id),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be non-zero",
+                ))),
+            ),
+            (
+                "zero id on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(zero_id),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be non-zero",
+                ))),
+            ),
+            (
+                "reserved bits 0x91 on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(reserved_high),
+                Err(ExitResultError::Wire(WireError::NonZeroReserved(
+                    "blob_tag",
+                ))),
+            ),
+            (
+                "reserved bits 0x11 on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(reserved_low),
+                Err(ExitResultError::Wire(WireError::NonZeroReserved(
+                    "blob_tag",
+                ))),
+            ),
+            (
+                "unknown algorithm 0 on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(unknown_alg_zero),
+                Err(ExitResultError::Wire(WireError::InvalidDiscriminant {
+                    field: "blob_tag.algorithm",
+                    value: 0,
+                })),
+            ),
+            (
+                "unknown algorithm 9 on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(unknown_alg_nine),
+                Err(ExitResultError::Wire(WireError::InvalidDiscriminant {
+                    field: "blob_tag.algorithm",
+                    value: 9,
+                })),
+            ),
+            (
+                "unknown algorithm 9 with index bit on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(unknown_alg_index),
+                Err(ExitResultError::Wire(WireError::InvalidDiscriminant {
+                    field: "blob_tag.algorithm",
+                    value: 9,
+                })),
+            ),
+            (
+                "wrong class (data) on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(data_class),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be a sha256 index blob",
+                ))),
+            ),
+            (
+                "wrong class (data) on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(data_class),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result must be a sha256 index blob",
+                ))),
+            ),
+            (
+                "zero digest on sandbox moved",
+                JobKind::Sandbox,
+                ExitReason::Moved,
+                Some(zero_digest),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result digest must be non-zero",
+                ))),
+            ),
+            (
+                "zero digest on image build",
+                JobKind::ImageBuild,
+                ExitReason::Exited,
+                Some(zero_digest),
+                Err(ExitResultError::Wire(WireError::InvalidField(
+                    "exit.result digest must be non-zero",
+                ))),
+            ),
+        ];
+
+        for (idx, (name, kind, reason, result, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                validate_exit_result_for(*kind, *reason, *result),
+                *expected,
+                "case {idx} ({name})"
+            );
+
+            // Verify ShardLog::append_exit_with_result agrees on every row.
+            let term = LeaderTerm(1);
+            let mut log = ShardLog::in_memory(0, term);
+            let req = JobCreateRequest {
+                record_version: RECORD_VERSION,
+                blob_tag: SNAPSHOT_MANIFEST_BLOB_TAG,
+                kind: *kind,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
+                shape_class: 1,
+                tenant_id: 1,
+                request_id: [idx as u8 + 1; 16],
+                manifest_digest: [0u8; 32],
+                spec_digest: [0xaa; 32],
+                cpu_millis: 500,
+                memory_mib: 256,
+                deadline_unix_ms: 60_000,
+                flags: rvisor_protocol::CreateFlags::new(
+                    CreateMode::Create,
+                    rvisor_protocol::JobTier::OnDemand,
+                    rvisor_protocol::PreemptionOutcome::Terminate,
+                    false,
+                ),
+                policy_id: 0,
+                affinity_hint: rvisor_protocol::AffinityHint::default(),
+                job_id: JobId::ZERO,
+                batch_start_deadline_unix_ms: 0,
+                expected_incarnation: 0,
+            };
+            let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
+            log.append_placement(
+                term,
+                PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+            )
+            .unwrap();
+            let exit = ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                worker_id: 10,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: *reason,
+                exited_at_unix_ms: 1_002,
+            };
+            let log_res = log.append_exit_with_result(term, exit, *result);
+            match expected {
+                Ok(()) => assert!(log_res.is_ok(), "case {idx} ({name}): {log_res:?}"),
+                Err(exp_err) => {
+                    let err = log_res.expect_err(&format!("case {idx} ({name}) should fail"));
+                    assert_eq!(
+                        err.to_string(),
+                        exp_err.clone().into_log_error(job_id).to_string(),
+                        "case {idx} ({name})"
+                    );
+                }
+            }
+        }
     }
 }
