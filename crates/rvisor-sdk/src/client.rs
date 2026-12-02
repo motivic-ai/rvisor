@@ -48,12 +48,11 @@ use crate::workflows::{
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
-// Covers API overhead around exec: locate_worker wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s,
-// `crates/rvisor-infra-api/src/routes.rs:58`) + worker connect/write (`DEFAULT_WORKER_RPC_TIMEOUT`
-// = 5 s each, `crates/rvisor-infra-api/src/lib.rs:129`) + `worker_read_timeout` margin
-// (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s,
-// `crates/rvisor-infra-api/src/exec.rs:20-26`) = 35 s; plus `SNAPSHOT_RPC_TIMEOUT` (45 s,
-// `crates/rvisor-infra-api/src/routes.rs:2092`) = 80 s when `snapshot` is set.
+// Covers API overhead around exec, by the names in `crates/rvisor-infra-api/src`: locate_worker
+// wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s, `routes.rs`) + worker connect/write
+// (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s each, `lib.rs`) + `worker_read_timeout` margin
+// (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s, `exec.rs`) = 35 s;
+// plus `SNAPSHOT_RPC_TIMEOUT` (45 s, `routes.rs`) = 80 s when `snapshot` is set.
 const EXEC_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(40);
 const EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(60);
 

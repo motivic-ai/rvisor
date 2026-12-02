@@ -144,6 +144,7 @@ impl Error {
             | Self::ExecFailed { code, .. }
             | Self::ExecBusy { code, .. }
             | Self::HttpStatus { error: code, .. } => code.as_deref(),
+            Self::RevisionConflict { .. } => Some("revision_conflict"),
             _ => None,
         }
     }

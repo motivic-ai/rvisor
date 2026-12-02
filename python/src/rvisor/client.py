@@ -103,12 +103,11 @@ from .types import (
 from .workflows import WorkflowsMixin
 
 _UNSET: Any = object()
-# Covers API overhead around exec: locate_worker wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s,
-# `crates/rvisor-infra-api/src/routes.rs:58`) + worker connect/write (`DEFAULT_WORKER_RPC_TIMEOUT`
-# = 5 s each, `crates/rvisor-infra-api/src/lib.rs:129`) + `worker_read_timeout` margin
-# (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s,
-# `crates/rvisor-infra-api/src/exec.rs:20-26`) = 35 s; plus `SNAPSHOT_RPC_TIMEOUT` (45 s,
-# `crates/rvisor-infra-api/src/routes.rs:2092`) = 80 s when `snapshot` is set.
+# Covers API overhead around exec, by the names in `crates/rvisor-infra-api/src`: locate_worker
+# wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s, `routes.rs`) + worker connect/write
+# (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s each, `lib.rs`) + `worker_read_timeout` margin
+# (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s, `exec.rs`) = 35 s;
+# plus `SNAPSHOT_RPC_TIMEOUT` (45 s, `routes.rs`) = 80 s when `snapshot` is set.
 _EXEC_READ_TIMEOUT_MARGIN_S = 40.0
 _EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN_S = 60.0
 _SANDBOX_NOT_RUNNING_CODES = frozenset(
