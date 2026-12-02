@@ -25,8 +25,8 @@ pub(crate) fn handle_internal_location(
         Ok(id) => id,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
     };
-    let status = match state.backend.query_job_fresh(job_id) {
-        Ok(status) => status,
+    let (status, workers) = match state.backend.job_and_workers(job_id) {
+        Ok(read) => read,
         Err(err) => return backend_unavailable_response(&err, true),
     };
     // The log holds a placement only while the job is on a worker: an exit and a resume clear it.
@@ -54,10 +54,6 @@ pub(crate) fn handle_internal_location(
     }
     // The placement's worker id was assigned by the job's shard; another shard's scheduler may
     // have given the same number to another worker, so only that shard's registrations count.
-    let workers = match state.backend.list_workers_for_shard(job_id.shard) {
-        Ok(workers) => workers,
-        Err(err) => return backend_unavailable_response(&err, true),
-    };
     let Some(worker) = workers
         .into_iter()
         .find(|w| w.worker_id == placement.worker_id)

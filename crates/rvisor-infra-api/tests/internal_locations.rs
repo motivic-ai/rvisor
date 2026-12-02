@@ -61,7 +61,7 @@ impl Fixture {
     }
 
     fn worker(&self, worker_id: WorkerId, tunnel_addr: &str) {
-        register(&self.log, worker_id, tunnel_addr);
+        register(&self.log, worker_id, "", tunnel_addr);
     }
 
     fn place(&self, job: JobId, worker_id: WorkerId, epoch: u64, network_id: u64) {
@@ -111,12 +111,11 @@ fn create(log: &SharedShardLog, request: u8, environment_id: u32, mesh_ids: [u64
         .job_id
 }
 
-// No `listen_addr`: the route answers the tunnel and needs no control address.
-fn register(log: &SharedShardLog, worker_id: WorkerId, tunnel_addr: &str) {
+fn register(log: &SharedShardLog, worker_id: WorkerId, listen_addr: &str, tunnel_addr: &str) {
     log.register_worker(WorkerSummary {
         worker_id,
         identity: format!("worker-{worker_id}"),
-        listen_addr: String::new(),
+        listen_addr: listen_addr.into(),
         tunnel_addr: tunnel_addr.into(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(1),
@@ -189,7 +188,9 @@ fn a_placed_job_answers_its_worker_tunnel_epoch_and_networks() {
     let mut f = Fixture::new();
     let (mesh_a, mesh_b) = (MESH_ID_BIT | 11, MESH_ID_BIT | 12);
     let job = f.job(7, [mesh_a, mesh_b, 0, 0]);
+    f.worker(1, "10.0.0.1:7000");
     f.worker(77, "10.0.0.7:7000");
+    f.worker(99, "10.0.0.99:7000");
     f.place(job, 77, 42, home(job));
 
     let (status, body) = f.location(job);
@@ -308,8 +309,8 @@ fn a_worker_id_is_looked_up_only_in_the_jobs_shard() {
     ]));
 
     // Each shard's scheduler numbers its own workers, so both have a worker 1.
-    register(&far_log, 1, "10.0.63.1:7000");
-    register(&near_log, 1, "10.0.3.1:7000");
+    register(&far_log, 1, "10.0.63.1:9000", "10.0.63.1:7000");
+    register(&near_log, 1, "10.0.3.1:9000", "10.0.3.1:7000");
     let job = create(&far_log, 1, 0, [0; 4]);
     place(&far_log, job, 1, 1, home(job));
 
@@ -344,10 +345,11 @@ fn a_shard_with_several_log_endpoints_is_unavailable_since_either_may_lag() {
     let shard = pack_shard_id(REGION, 0).unwrap();
     let ahead = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
     let behind = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
-    register(&ahead, 77, "10.0.0.7:7000");
+    register(&ahead, 77, "", "10.0.0.7:7000");
     let job = create(&ahead, 1, 0, [0; 4]);
     place(&ahead, job, 77, 7, home(job));
     let ahead = LogServer::bind("127.0.0.1:0", ahead).unwrap();
+    let third = LogServer::bind("127.0.0.1:0", behind.clone()).unwrap();
     let behind = LogServer::bind("127.0.0.1:0", behind).unwrap();
     let backend = |addrs| {
         ApiBackend::MultiShard(MultiShardConfig::new(vec![ShardEndpoint::replicated(
@@ -358,6 +360,7 @@ fn a_shard_with_several_log_endpoints_is_unavailable_since_either_may_lag() {
     for addrs in [
         vec![ahead.local_addr(), behind.local_addr()],
         vec![behind.local_addr(), ahead.local_addr()],
+        vec![ahead.local_addr(), behind.local_addr(), third.local_addr()],
     ] {
         let (status, body) = locate(&admin_api(backend(addrs)), job);
         assert_eq!(status, 503, "{body}");
@@ -367,4 +370,30 @@ fn a_shard_with_several_log_endpoints_is_unavailable_since_either_may_lag() {
     let (status, body) = locate(&admin_api(backend(vec![ahead.local_addr()])), job);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(r#""epoch":7,"#), "{body}");
+}
+
+#[test]
+fn one_log_does_not_answer_for_another_shards_job() {
+    let own = pack_shard_id(REGION, 2).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(own, TERM));
+    register(&log, 77, "", "10.0.0.7:7000");
+    let job = create(&log, 1, 0, [0; 4]);
+    place(&log, job, 77, 1, home(job));
+    // The same sequence in another shard: this log has no such job, and cannot say it is absent.
+    let foreign = JobId::new(pack_shard_id(REGION, 3).unwrap(), job.sequence);
+
+    let server = LogServer::bind("127.0.0.1:0", log.clone()).unwrap();
+    for backend in [
+        ApiBackend::EmbeddedLog(log),
+        ApiBackend::RemoteLog(server.local_addr()),
+    ] {
+        let api = admin_api(backend);
+        let (status, body) = locate(&api, job);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""tunnel_addr":"10.0.0.7:7000""#), "{body}");
+
+        let (status, body) = locate(&api, foreign);
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+    }
 }
