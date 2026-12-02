@@ -407,6 +407,83 @@ fn session_backlog() {
 }
 
 #[test]
+fn backlog_waits_under_a_second_each_are_reported_once_they_add_up_to_one() {
+    let short = SLOW_RENEWAL_PATH * 6 / 10;
+    let mut sum = BacklogWait::default();
+    sum.add(short);
+    assert_eq!(sum.take(), None);
+    // The renewal above started the sum again.
+    sum.add(short);
+    assert_eq!(sum.take(), None);
+    sum.add(short);
+    sum.add(short);
+    assert_eq!(sum.take(), Some((2, short * 2)));
+    assert_eq!(sum.take(), None);
+}
+
+#[test]
+fn session_backlog_waits_add_up_ahead_of_a_renewal() {
+    let (shared, lines, starts) = fixture(|_| {});
+    with_worker(&shared, |peer, join| {
+        starts.recv_timeout(LIMIT).unwrap();
+        // The session blocks delivering to a pinned waiter: at frame 1, and again at frame 3.
+        let waiters = [1, 3].map(|corr| {
+            let slot = ReplySlot::new();
+            shared
+                .lock_state()
+                .pending_terminates
+                .insert((join.worker_id, join.lease_term, corr), slot.clone());
+            slot
+        });
+        let pins = waiters.each_ref().map(|slot| slot.state.lock().unwrap());
+        let response = TerminateResponse {
+            job_id: JobId::ZERO,
+            status: TerminateStatus::Delivered,
+        };
+        write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), 1).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while Arc::strong_count(&waiters[0]) != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "session did not reach first waiter"
+            );
+            thread::yield_now();
+        }
+        // Frames 2.. fill the backlog; the reader blocks on the first that finds it full, and
+        // again two frames after the session has moved on to frame 3.
+        for corr in 2..=SESSION_BACKLOG_FRAMES as u64 + 8 {
+            write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), corr).unwrap();
+        }
+        renew(peer, &join);
+        // Two waits of the reader, a second and more together.
+        for pin in pins {
+            starts.recv_timeout(LIMIT).expect("reader blocked");
+            thread::sleep(SLOW_RENEWAL_PATH * 6 / 10);
+            drop(pin);
+        }
+        accepted(peer);
+        let prefix = format!(
+            "rvisor-infra-scheduler: worker {}: a lease renewal was read after ",
+            join.worker_id
+        );
+        let line = loop {
+            let line = lines.recv_timeout(LIMIT).unwrap().unwrap();
+            if line.starts_with(&prefix) {
+                break line;
+            }
+        };
+        let (frames, rest) = line[prefix.len()..]
+            .split_once(" frames ahead of it waited ")
+            .unwrap();
+        assert!(frames.parse::<u64>().unwrap() >= 2, "{line}");
+        duration_field(
+            rest.strip_suffix(" in all for room in its full session backlog of 4096 frames")
+                .unwrap(),
+        );
+    });
+}
+
+#[test]
 fn slow_empty_placement_pass_waits_and_records_the_return_before_reporting() {
     let (reported, records) = mpsc::channel();
     let (shared, lines, _) = fixture(move |shared| {
