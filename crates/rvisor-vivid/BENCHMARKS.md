@@ -7060,7 +7060,8 @@ The training restore is one cold restore before the trials, stopped at its first
 ### Command
 
 ```sh
-export RVISOR_VIVID_FIXTURE=<fixture directory> RVISOR_VIVID_TRIALS=10 RVISOR_VIVID_WORKDIR=<directory>
+# the two paths are placeholders: the fixture directory and a work directory
+export RVISOR_VIVID_FIXTURE=/path/to/fixture RVISOR_VIVID_TRIALS=10 RVISOR_VIVID_WORKDIR=/path/to/workdir
 cargo bench -j 8 -p rvisor-vivid --bench restore_partial
 RVISOR_VIVID_HELD_MIB=96 cargo bench -j 8 -p rvisor-vivid --bench restore_partial
 ```
@@ -7215,10 +7216,10 @@ Ranges below are of the six invocations' medians unless a sentence says otherwis
 
 - **The two halves fit.** 240 measured restores, 180 of them through the pager: every first reply was `42` and every checksum of the held memory equalled the one taken before the save.
 - **With the cache full, a partial restore is the local restore plus about 4 ms.** `partial-resident` returns in 5.82 to 7.36 ms against 2.19 to 2.68 ms for `mapped`, 3.45 to 4.68 ms more in each invocation, and its first reply comes 3.4 to 4.2 ms later (40.6 to 42.2 ms against 36.6 to 38.8 ms). The extra is the plan (132 to 146 pieces asked of the pager, 1.86 to 2.51 ms after the first trial) and `prepare` mapping them (1.16 to 1.78 ms). It read nothing from the origin: no payload, HEAD or manifest in any of its 60 trials. The checksum over 96 MiB took 1017.1 to 1028.2 ms against 1013.2 to 1030.1 ms; the invocations disagree on the sign (-13.1 to +13.2 ms), so no difference is shown.
-- **On an empty cache this guest's `restore_partial` does not return before one payload has arrived.** In all 60 `partial-cold` trials the resolver had served exactly one fault and the origin exactly one payload when the restore returned. That is the 70.35 to 73.06 ms of "the rest of the restore", where the other two pager arms spend 2.38 to 2.93 ms; a payload costs 66.6 to 69.0 ms of blocked time here (the resolver's whole blocked time over the payloads fetched, in both pager arms, at first reply and at end: it holds the pager's round trips, verification and placement as well as the three delayed reads). The series does not say which page that fault is for. The review of this record traced it with probes that are not committed and not part of the series: the page the guest registered with `MSR_KVM_WALL_CLOCK_NEW`, which KVM writes inside `KVM_SET_MSRS` when the saved MSRs are put back, before any device is restored; and a guest booted with `no-kvmclock` returned from a cold restore with no fault and no payload (one run). So this is what a guest with the paravirtual clock costs, not a floor under `restore_partial`.
+- **On an empty cache this guest's `restore_partial` does not return before one payload has arrived.** In all 60 `partial-cold` trials the resolver had served exactly one fault and the origin exactly one payload when the restore returned. That is the 70.35 to 73.06 ms of "the rest of the restore", where the other two pager arms spend 2.38 to 2.93 ms; a payload costs 66.6 to 69.0 ms of blocked time here (the resolver's whole blocked time over the payloads fetched, in both pager arms, at first reply and at end: it holds the pager's round trips, verification and placement as well as the three delayed reads). The series does not say which page that fault is for. The review of this record traced it with probes that are not committed and not part of the series: the page the guest registered with `MSR_KVM_WALL_CLOCK_NEW`, which KVM writes inside `KVM_SET_MSRS` when the saved MSRs are put back, before Vivid restores the serial device and the virtio transports; and a guest booted with `no-kvmclock` returned from a cold restore with no fault and no payload (one run). So this is what this guest costs in this set-up, not a floor under `restore_partial`.
 - **With the 8 MiB unit, what a cold first reply waits for is the blobs its pages lie in, not the pages.** Up to its first reply a cold restore took 62 to 69 demand faults (every trial, the restore's own one included); the training restores counted what those ask for as 258,048 to 282,624 bytes. With 4 MiB held those lie in all 3 blobs: 23.2 MB fetched, first reply at 245.5 to 246.5 ms against 36.6 to 36.9 ms for `mapped` (208.9 to 209.6 ms more), of which 203.2 to 205.4 ms is blocked in the resolver. With 96 MiB held they lie in 5 of the 15: 36.0 MB fetched, first reply at 379.1 to 381.2 ms (341.2 to 342.8 ms more than `mapped`), 334.4 to 337.2 ms of it blocked.
 - **After the first reply only the checksum shows a wait.** The median of `ls -lR /bin` was 28.0 to 30.4 ms in every arm of every invocation. The checksum over 4 MiB is within 1.4 ms of `mapped` in every pager arm. Over 96 MiB the other ten blobs are fetched between the first reply and the end of the checksum, and the checksum takes 670.2 to 695.1 ms longer in `partial-cold` and 670.7 to 684.4 ms longer in `partial-replay`; the counters are not read between the walk and the checksum, so the series itself does not say that all ten fall in the checksum.
-- **Replay moves the wait into the restore and has not been shown to shorten it.** Its first reply was earlier than `partial-cold`'s in all six invocations' medians, by 3.9 to 8.2 ms, and in 55 of the 60 rounds, but the ranges of the ten trials overlap in five of the six invocations, so the direction is reported and no choice is made on it. It fetched the same payloads in the same number (3, or 5 before the first reply), one after another as the cold arm does. What it does change: once the restore has returned, the first reply takes what it takes after a local restore (33.7 to 36.0 ms from the return, against 34.3 to 36.2 ms for `mapped`; each the median of a trial's own difference), with no demand fault before it at 4 MiB and none or one at 96 MiB.
+- **Replay moves the wait into the restore and has not been shown to shorten it.** Its first reply was earlier than `partial-cold`'s in all six invocations' medians, by 3.9 to 8.2 ms, and in 55 of the 60 rounds, but the ranges of the ten trials overlap in five of the six invocations, so the direction is reported and no choice is made on it. It read as many payloads and as many bytes as the cold arm (3, or 5 before the first reply; the counters do not name the blobs), one after another as the cold arm does. What it does change: once the restore has returned, the first reply takes what it takes after a local restore (33.7 to 36.0 ms from the return, against 34.3 to 36.2 ms for `mapped`; each the median of a trial's own difference), with no demand fault before it at 4 MiB and none or one at 96 MiB.
 
 ### Decision
 
@@ -8058,18 +8059,19 @@ Storage asked on #1788 for the fetch unit its own tests use, 256 KiB, beside the
 #### Command
 
 ```sh
-export RVISOR_VIVID_FIXTURE=<fixture directory> RVISOR_VIVID_TRIALS=10 RVISOR_VIVID_WORKDIR=<directory on a tmpfs>
+# the two paths are placeholders: the fixture directory and a work directory on a tmpfs
+export RVISOR_VIVID_FIXTURE=/path/to/fixture RVISOR_VIVID_TRIALS=10 RVISOR_VIVID_WORKDIR=/path/to/tmpfs/workdir
 cargo bench -j 8 -p rvisor-vivid --bench restore_partial
 RVISOR_VIVID_FETCH_UNIT_KIB=256 cargo bench -j 8 -p rvisor-vivid --bench restore_partial
 RVISOR_VIVID_HELD_MIB=96 cargo bench -j 8 -p rvisor-vivid --bench restore_partial
 RVISOR_VIVID_HELD_MIB=96 RVISOR_VIVID_FETCH_UNIT_KIB=256 cargo bench -j 8 -p rvisor-vivid --bench restore_partial
 ```
 
-Those four, then the same four again, back to back from one script with one binary: eight invocations, ten trials an arm in each. All eight exited 0.
+Those four, then the same four again, back to back from one script with one binary: eight invocations, ten trials an arm in each, the blob unit first in each pair. All eight exited 0.
 
 #### Result
 
-Each cell lists the two invocations' medians of ten trials. The last two columns are the lowest and highest over all twenty trials where those differ; a new snapshot is made for each invocation, so the layouts differ a little.
+Each cell lists the two invocations' medians of ten trials. The last two columns are the lowest and highest over all twenty trials where those differ. A new snapshot is made for each invocation: the four arms of an invocation restore one image, and the two units never restore the same one.
 
 | held | fetch unit | arm | restore returns (ms) | first reply (ms) | `ls -lR /bin` (ms) | checksum of `/tmp/held` (ms) | payload reads at first reply; at end | MB read from the origin at first reply; at end |
 |---|---|---|---|---|---|---|---|---|
@@ -8090,7 +8092,7 @@ Each cell lists the two invocations' medians of ten trials. The last two columns
 | 96 MiB | 256 KiB | `partial-replay` | 1132.78, 1136.02 | 1167.5, 1169.6 | 51.8, 52.4 | 9461.0, 9541.0 | 45; 432 | 11.6; 113.1 |
 | 96 MiB | 256 KiB | `partial-resident` | 6.06, 6.10 | 41.9, 40.5 | 28.2, 28.3 | 1030.5, 1033.0 | 0; 0 | 0.0; 0.0 |
 
-In all 320 trials the first reply was `42` and the checksum the saved one; no request was retried and no byte was placed by copying. `partial-resident` read nothing from the origin at either unit. HEADs and manifest reads stay one a blob at both units (3 with 4 MiB held; 5 by the first reply and 15 by the end with 96 MiB held), so at 256 KiB the three counts are no longer equal.
+In all 320 trials the first reply was `42` and the checksum the saved one; in the 240 of the pager arms no request was retried and no byte was placed by copying. `partial-resident` read nothing from the origin at either unit. HEADs and manifest reads stay one a blob at both units (3 with 4 MiB held; 5 by the first reply and 15 by the end with 96 MiB held), so at 256 KiB the three counts are no longer equal.
 
 ##### Each invocation
 
@@ -8114,7 +8116,7 @@ As in the first record: median of ten trials, lowest and highest in brackets whe
 | partial-resident | first reply | 0 | 0 | 23187456 | 0 | 23187456 | 0 | 136 | 0.0 |
 | partial-resident | end | 0 | 0 | 23187456 | 0 | 23187456 | 0 | 136 | 0.0 |
 
-**Invocation 2: held=4 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:29:40Z to 2026-12-02T20:30:20Z, load 19.69 25.16 25.64 then 16.26 23.60 25.09; file system tmpfs; image 256 MiB, data 23195648 bytes in 3 blobs, fetch unit 0 MiB; first-touch profile 100 ranges, 409600 bytes asked, 9842688 installed; 40 runs
+**Invocation 2: held=4 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:29:40Z to 2026-12-02T20:30:20Z, load 19.69 25.16 25.64 then 16.26 23.60 25.09; file system tmpfs; image 256 MiB, data 23195648 bytes in 3 blobs, fetch unit 256 KiB; first-touch profile 100 ranges, 409600 bytes asked, 9842688 installed; 40 runs
 
 | arm | restore returns (ms) | of it: plan | of it: prepare | of it: the rest | first reply (ms) | `ls -lR /bin` (ms) | checksum of held memory (ms) |
 |---|---|---|---|---|---|---|---|
@@ -8150,7 +8152,7 @@ As in the first record: median of ten trials, lowest and highest in brackets whe
 | partial-resident | first reply | 0 | 0 | 119881728 | 0 | 119881728 | 0 | 142 | 0.0 |
 | partial-resident | end | 0 | 0 | 119881728 | 0 | 119881728 | 0 | 142 | 0.0 |
 
-**Invocation 4: held=96 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:31:32Z to 2026-12-02T20:35:46Z, load 17.49 22.50 24.61 then 24.46 21.24 23.33; file system tmpfs; image 256 MiB, data 119885824 bytes in 15 blobs, fetch unit 0 MiB; first-touch profile 93 ranges, 380928 bytes asked, 10289152 installed; 40 runs
+**Invocation 4: held=96 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:31:32Z to 2026-12-02T20:35:46Z, load 17.49 22.50 24.61 then 24.46 21.24 23.33; file system tmpfs; image 256 MiB, data 119885824 bytes in 15 blobs, fetch unit 256 KiB; first-touch profile 93 ranges, 380928 bytes asked, 10289152 installed; 40 runs
 
 | arm | restore returns (ms) | of it: plan | of it: prepare | of it: the rest | first reply (ms) | `ls -lR /bin` (ms) | checksum of held memory (ms) |
 |---|---|---|---|---|---|---|---|
@@ -8186,7 +8188,7 @@ As in the first record: median of ten trials, lowest and highest in brackets whe
 | partial-resident | first reply | 0 | 0 | 23179264 | 0 | 23179264 | 0 | 134 | 0.0 |
 | partial-resident | end | 0 | 0 | 23179264 | 0 | 23179264 | 0 | 134 | 0.0 |
 
-**Invocation 6: held=4 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:36:00Z to 2026-12-02T20:36:40Z, load 22.36 20.94 23.20 then 19.72 20.33 22.89; file system tmpfs; image 256 MiB, data 23191552 bytes in 3 blobs, fetch unit 0 MiB; first-touch profile 104 ranges, 425984 bytes asked, 10100736 installed; 40 runs
+**Invocation 6: held=4 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:36:00Z to 2026-12-02T20:36:40Z, load 22.36 20.94 23.20 then 19.72 20.33 22.89; file system tmpfs; image 256 MiB, data 23191552 bytes in 3 blobs, fetch unit 256 KiB; first-touch profile 104 ranges, 425984 bytes asked, 10100736 installed; 40 runs
 
 | arm | restore returns (ms) | of it: plan | of it: prepare | of it: the rest | first reply (ms) | `ls -lR /bin` (ms) | checksum of held memory (ms) |
 |---|---|---|---|---|---|---|---|
@@ -8222,7 +8224,7 @@ As in the first record: median of ten trials, lowest and highest in brackets whe
 | partial-resident | first reply | 0 | 0 | 119873536 | 0 | 119873536 | 0 | 144 | 0.0 |
 | partial-resident | end | 0 | 0 | 119873536 | 0 | 119873536 | 0 | 144 | 0.0 |
 
-**Invocation 8: held=96 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:37:52Z to 2026-12-02T20:42:08Z, load 16.76 19.30 22.35 then 15.16 19.00 21.75; file system tmpfs; image 256 MiB, data 119898112 bytes in 15 blobs, fetch unit 0 MiB; first-touch profile 96 ranges, 393216 bytes asked, 10313728 installed; 40 runs
+**Invocation 8: held=96 unit=256KiB tmpfs** — exit 0, 2026-12-02T20:37:52Z to 2026-12-02T20:42:08Z, load 16.76 19.30 22.35 then 15.16 19.00 21.75; file system tmpfs; image 256 MiB, data 119898112 bytes in 15 blobs, fetch unit 256 KiB; first-touch profile 96 ranges, 393216 bytes asked, 10313728 installed; 40 runs
 
 | arm | restore returns (ms) | of it: plan | of it: prepare | of it: the rest | first reply (ms) | `ls -lR /bin` (ms) | checksum of held memory (ms) |
 |---|---|---|---|---|---|---|---|
@@ -8242,21 +8244,21 @@ As in the first record: median of ten trials, lowest and highest in brackets whe
 
 #### What the numbers say
 
-- **At 20 ms a read and nothing a byte, the smaller unit reads fewer bytes and takes longer.** By the first reply a cold restore at 256 KiB had read 11.4 to 11.7 MB in 44 to 45 payload reads where the blob unit read 23.2 MB in 3 (4 MiB held), and 11.6 MB in 45 where the blob unit read 36.0 MB in 5 (96 MiB held). Its first reply came at 1122.1 and 1135.9 ms against 249.3 and 246.6 ms (4.50 and 4.61 times as long), and at 1216.4 and 1217.3 ms against 383.1 and 384.4 ms (3.18 and 3.17 times). A payload read at 256 KiB costs 22.0 to 25.2 ms of blocked time, the delay and little else; at the blob unit 66.5 to 69.4 ms, which holds the HEAD and the manifest too.
-- **Reading all of it is where the small unit costs most.** The checksum over 96 MiB took 9504.3 and 9574.8 ms at 256 KiB in `partial-cold` against 1714.5 and 1709.3 ms at the blob unit (5.54 and 5.60 times), for 113.1 MB in 432 reads against 119.9 MB in 15. With 4 MiB held the end totals are 15.6 MB in 60 reads against 23.2 MB in 3, and the checksum 346.4 and 366.8 ms against 50.3 and 52.3 ms.
-- **With the small unit the walk can wait too.** `ls -lR /bin` in the two cold arms took 50.9 to 52.4 ms in both 96 MiB invocations at 256 KiB, and with 4 MiB held 73.0 and 75.2 ms in one invocation and 27.1 and 29.1 ms in the other; at the blob unit it was 24.7 to 30.4 ms in every pager arm, beside 28.1 to 29.3 ms for `mapped`.
-- **The restore's own fault is the same, and a little cheaper.** One demand fault and one payload read when the restore returned, in all 80 `partial-cold` trials at both units; the restore returned in 64.23 to 64.51 ms at 256 KiB against 70.88 to 73.83 ms at the blob unit.
-- **At 256 KiB replay is earlier, with the ranges apart.** Its first reply was 46.9 to 48.9 ms earlier than `partial-cold`'s in the four invocations' medians, the ten trials' ranges apart in all four, and earlier in 40 rounds of 40. It read the same payloads; what it saves is the round trip of each first touch, 93 to 104 demand faults that it does not take (it took none before the first reply). At the blob unit this series repeats the first record: 5.8 to 13.6 ms earlier in the four medians, ranges overlapping in all four, earlier in 36 rounds of 40.
-- **`partial-resident` does not depend on the unit:** the restore returned in 5.81 to 7.13 ms in all eight invocations.
+- **At 20 ms a read and nothing a byte, the smaller unit reads fewer bytes and takes longer.** By the first reply a cold restore at 256 KiB had read 11.4 to 11.7 MB in 44 to 45 payload reads where the blob unit read 23.2 MB in 3 (4 MiB held), and 11.6 MB in 45 where the blob unit read 36.0 MB in 5 (96 MiB held). Its first reply came at 1122.1 and 1135.9 ms against 249.3 and 246.6 ms (4.50 and 4.61 times as long), and at 1216.4 and 1217.3 ms against 383.1 and 384.4 ms (3.18 and 3.17 times). The resolver's blocked time over its payload reads is 22.0 to 25.2 ms a read at 256 KiB and 66.5 to 69.4 ms at the blob unit; both hold the HEAD and the manifest of each blob, the pager's round trips, verification and placement, which the small unit spreads over many reads.
+- **Reading all of it is where the small unit costs most.** The checksum over 96 MiB took 9504.3 and 9574.8 ms at 256 KiB in `partial-cold` against 1714.5 and 1709.3 ms at the blob unit (5.54 and 5.60 times); the totals by its end, from the start of the restore, are 113.1 MB in 432 reads against 119.9 MB in 15. With 4 MiB held those totals are 15.6 MB in 60 reads against 23.2 MB in 3, and the checksum 346.4 and 366.8 ms against 50.3 and 52.3 ms.
+- **With the small unit the walk can wait too.** `ls -lR /bin` in the two cold arms took 50.9 to 52.4 ms in both 96 MiB invocations at 256 KiB, and with 4 MiB held 73.0 and 75.2 ms in one invocation and 27.1 and 29.1 ms in the other; at the blob unit it was 24.7 to 30.4 ms in every pager arm, beside 28.1 to 29.3 ms for `mapped` over all eight invocations. With two snapshots at one unit differing this much, the series cannot say what in a snapshot decides it.
+- **The restore's own fault shows the same counts, and is a little cheaper.** One demand fault and one payload read when the restore returned, in all 80 `partial-cold` trials at both units (the series has no fault address); the restore returned in 64.23 to 64.51 ms at 256 KiB against 70.88 to 73.83 ms at the blob unit.
+- **At 256 KiB replay is earlier, with the ranges apart.** Its first reply was 46.9 to 48.9 ms earlier than `partial-cold`'s in the four invocations' medians, the ten trials' ranges apart in all four, and earlier in 40 rounds of 40. The two arms read as many payloads and bytes, and replay took none of the 93 to 104 demand faults the cold arm takes before its first reply; how much of the gain is the dispatch of those faults the counters do not say, since the replay still asks the resolver for every range of its training restore. At the blob unit this series repeats the first record: 5.8 to 13.6 ms earlier in the four medians, ranges overlapping in all four, earlier in 36 rounds of 40.
+- **`partial-resident` shows no dependence on the unit:** the median restore returned in 5.81 to 7.13 ms in the eight invocations, and it read nothing from the origin at either.
 
 #### Decision
 
 - **Nothing here chooses the pager's fetch unit.** The origin of this benchmark charges for a read and nothing for a byte, which is the case that most favours a large unit, and it fetches one thing at a time. What the record gives storage for #1980 is the two ends at that origin: the blob unit answers a cold guest 3.2 to 4.6 times sooner and reads 2.0 to 3.1 times the bytes by then.
-- **Replay inside `prepare` is worth its training restore only where first touches are many against the fetches they cause.** At 256 KiB it is a measured 47 to 49 ms on a first reply of 1.1 to 1.2 s; at the blob unit it is not separated from the spread. No default is chosen from either.
+- **Replay: reported, not chosen.** For these snapshots and their own training restores, the median first reply at 256 KiB is 47 to 49 ms earlier with replay, on 1.1 to 1.2 s; at the blob unit it is not separated from the spread. What a training restore costs and how often one could be reused are not measured, so whether replay pays is open.
 
 #### Not measured
 
-A cost per byte fetched, or a real object store. Fetches in parallel. Units between 256 KiB and the blob, and above it. The ext4 work directory, residency (as in the first record: tmpfs only here, nothing sampled). Any guest but the idle fixture, any cache that starts partly full. A host that is not shared.
+The same saved image restored at both units, and the units in the other order. What a training restore costs. A cost per byte fetched, or a real object store. Fetches in parallel. Units between 256 KiB and the blob, and above it. The ext4 work directory, residency (as in the first record: tmpfs only here, nothing sampled). Any guest but the idle fixture, any cache that starts partly full. A host that is not shared.
 
 #### Raw output
 
