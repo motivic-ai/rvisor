@@ -122,6 +122,11 @@ fn hash_mountpoint(parent_mount: Handle<Mount>, mountpoint_dentry: Handle<Dentry
 
 type FsMirrorShard = CachePadded<RwLock<Vec<Option<Arc<Filesystem>>>>>;
 
+pub(crate) enum MountAttempt {
+    Mounted(Handle<Mount>),
+    PendingDir(Arc<Filesystem>),
+}
+
 /// Sandbox mount table backed by `Table<Mount>`, `LockLevel::MountTable`, and `mount_seq`.
 pub struct MountTable {
     pub(crate) mounts: Table<Mount>,
@@ -269,6 +274,30 @@ impl MountTable {
         child_fs: Arc<Filesystem>,
         flags: MountFlags,
     ) -> Result<Handle<Mount>, Errno> {
+        loop {
+            match self.try_mount_if_not_pending(
+                thread,
+                parent_mount,
+                mountpoint_dentry,
+                Arc::clone(&child_fs),
+                flags,
+            )? {
+                MountAttempt::Mounted(m) => return Ok(m),
+                MountAttempt::PendingDir(parent_fs) => {
+                    parent_fs.wait_dir_self_pending(mountpoint_dentry);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn try_mount_if_not_pending(
+        &self,
+        thread: &RegisteredThread,
+        parent_mount: Handle<Mount>,
+        mountpoint_dentry: Handle<Dentry>,
+        child_fs: Arc<Filesystem>,
+        flags: MountFlags,
+    ) -> Result<MountAttempt, Errno> {
         let parent_fs = self
             .get_fs_for_thread(thread, parent_mount)
             .ok_or(Errno::ENOENT)?;
@@ -278,6 +307,10 @@ impl MountTable {
             .dentry_lock
             .write(&parent_fs.dentries, mountpoint_dentry)
             .ok_or(Errno::ENOENT)?;
+        if parent_fs.is_dir_self_pending(&mp_guard) {
+            drop(mp_guard);
+            return Ok(MountAttempt::PendingDir(parent_fs));
+        }
 
         // Level 30: lock MountTable exclusively.
         let _mt_guard = self.lock.write();
@@ -346,7 +379,7 @@ impl MountTable {
                 .insert(&self.mounts, &self.hash_next, key_hash, child_mount);
         }
 
-        Ok(child_mount)
+        Ok(MountAttempt::Mounted(child_mount))
     }
 
     /// Unmount `mount`, rejecting with `EBUSY` if `mount` is the root mount, has
