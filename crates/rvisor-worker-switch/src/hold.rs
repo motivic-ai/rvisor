@@ -63,14 +63,19 @@ struct ListEnds {
 
 #[derive(Copy, Clone, Debug, Default)]
 struct SrcBucket {
+    /// Intrusive list of currently queued (non-checked-out) items for this source.
     list: ListEnds,
+    /// Total frames charged to this source (queued plus checked-out).
     frames: usize,
+    /// Total payload bytes charged to this source (queued plus checked-out).
     bytes: usize,
 }
 
 struct HoldNode {
     /// `None` only while checked out for off-lock re-processing; remains linked in `fifo`.
     item: Option<HeldItem>,
+    src_id: JobId,
+    bytes: usize,
     deadline_ms: u64,
     fifo_prev: Option<usize>,
     fifo_next: Option<usize>,
@@ -91,8 +96,11 @@ pub(crate) struct HoldQueue {
     queued_frames: usize,
     /// Payload bytes of frames currently linked in `by_dst` / `by_src`.
     queued_bytes: usize,
-    /// Frames transiently checked out for off-lock re-processing (still linked in `fifo`).
-    in_flight: usize,
+    /// Frames transiently checked out for off-lock re-processing (still linked in `fifo` and
+    /// still charged against both per-source and total budgets until finished).
+    in_flight_frames: usize,
+    /// Payload bytes of frames transiently checked out for off-lock re-processing.
+    in_flight_bytes: usize,
 }
 
 impl HoldQueue {
@@ -106,14 +114,20 @@ impl HoldQueue {
             by_src: HashMap::new(),
             queued_frames: 0,
             queued_bytes: 0,
-            in_flight: 0,
+            in_flight_frames: 0,
+            in_flight_bytes: 0,
         }
     }
 
     /// Total items currently held (queued plus transiently checked out for re-processing).
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.queued_frames + self.in_flight
+        self.queued_frames + self.in_flight_frames
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        self.queued_bytes + self.in_flight_bytes
     }
 
     #[inline]
@@ -133,15 +147,22 @@ impl HoldQueue {
         )
     }
 
-    /// Try to enqueue a newly held frame, enforcing per-source and total frame/byte budgets.
+    /// Return every destination `JobId` that currently has at least one queued item.
+    /// Bounded by `limits.max_frames_total`.
+    pub(crate) fn waiting_destinations(&self) -> Vec<JobId> {
+        self.by_dst.keys().copied().collect()
+    }
+
+    /// Try to enqueue a newly held frame, enforcing per-source and total frame/byte budgets
+    /// across both queued and checked-out items.
     /// Returns `true` if admitted, or `false` if holding is disabled or a budget would be exceeded.
-    pub(crate) fn push_new(&mut self, item: HeldItem) -> bool {
+    pub(crate) fn push_new(&mut self, mut item: HeldItem) -> bool {
         if self.limits.hold_ms == 0 {
             return false;
         }
         let bytes = item.frame.payload.len();
-        if self.queued_frames.saturating_add(1) > self.limits.max_frames_total
-            || self.queued_bytes.saturating_add(bytes) > self.limits.max_bytes_total
+        if self.len().saturating_add(1) > self.limits.max_frames_total
+            || self.total_bytes().saturating_add(bytes) > self.limits.max_bytes_total
         {
             return false;
         }
@@ -157,10 +178,13 @@ impl HoldQueue {
 
         let src_id = item.src_id;
         let waiting_on = item.waiting_on;
-        let deadline_ms = item.deadline_ms;
+        let deadline_ms = item.deadline_ms.min(u64::MAX - 1);
+        item.deadline_ms = deadline_ms;
 
         let node = HoldNode {
             item: Some(item),
+            src_id,
+            bytes,
             deadline_ms,
             fifo_prev: None,
             fifo_next: None,
@@ -180,15 +204,15 @@ impl HoldQueue {
 
         self.link_fifo_tail(idx);
         self.link_dst_tail(idx, waiting_on);
-        self.link_src_tail(idx, src_id, bytes);
+        self.link_src_tail(idx, src_id, true, bytes);
         self.queued_frames += 1;
         self.queued_bytes += bytes;
         true
     }
 
     /// Check out the oldest arrival-ordered item waiting on `dst_id`. The node stays linked in
-    /// `fifo` at its original deadline position until either [`Self::rehold_checked_out`] or
-    /// [`Self::finish_checked_out`] is called.
+    /// `fifo` at its original deadline position and remains charged against per-source and total
+    /// budgets until [`Self::finish_checked_out`] is called.
     pub(crate) fn checkout_next_for_dst(&mut self, dst_id: JobId) -> Option<(usize, HeldItem)> {
         let idx = self.by_dst.get(&dst_id)?.head?;
         self.unlink_dst(idx, dst_id);
@@ -197,18 +221,21 @@ impl HoldQueue {
                 .as_mut()
                 .expect("checked-out slot must be occupied");
             let item = node.item.take().expect("queued node must hold an item");
-            let bytes = item.frame.payload.len();
+            let bytes = node.bytes;
+            debug_assert_eq!(bytes, item.frame.payload.len());
             (item, bytes)
         };
-        self.unlink_src(idx, item.src_id, bytes);
+        self.unlink_src(idx, item.src_id, false, bytes);
         self.queued_frames -= 1;
         self.queued_bytes -= bytes;
-        self.in_flight += 1;
+        self.in_flight_frames += 1;
+        self.in_flight_bytes += bytes;
         Some((idx, item))
     }
 
     /// Return a checked-out item to the hold queue under its original `fifo` position and
-    /// `deadline_ms`.
+    /// `deadline_ms`. Because budgets continue counting checked-out items until finished,
+    /// re-holding cannot exceed any per-source or total cap.
     ///
     /// Pass `prepend_dst = true` when re-holding on the same `dst_id` it was checked out from so
     /// it returns to the head of `by_dst[waiting_on]` ahead of later arrivals; pass `false` when
@@ -222,6 +249,8 @@ impl HoldQueue {
                 .as_mut()
                 .expect("reheld slot must be occupied");
             debug_assert!(node.item.is_none());
+            debug_assert_eq!(node.src_id, src_id);
+            debug_assert_eq!(node.bytes, bytes);
             debug_assert_eq!(node.deadline_ms, item.deadline_ms);
             node.item = Some(item);
         }
@@ -230,21 +259,25 @@ impl HoldQueue {
         } else {
             self.link_dst_tail(idx, waiting_on);
         }
-        self.link_src_tail(idx, src_id, bytes);
+        self.link_src_tail(idx, src_id, false, bytes);
         self.queued_frames += 1;
         self.queued_bytes += bytes;
-        self.in_flight -= 1;
+        self.in_flight_frames -= 1;
+        self.in_flight_bytes -= bytes;
     }
 
-    /// Finalize and free a checked-out item that reached a terminal outcome.
+    /// Finalize and free a checked-out item that reached a terminal outcome, releasing its
+    /// per-source and total budget charges.
     pub(crate) fn finish_checked_out(&mut self, idx: usize) {
         self.unlink_fifo(idx);
         let node = self.slots[idx]
             .take()
             .expect("finished slot must be occupied");
         debug_assert!(node.item.is_none());
+        self.release_src_budget(node.src_id, 1, node.bytes);
+        self.in_flight_frames -= 1;
+        self.in_flight_bytes -= node.bytes;
         self.free_list.push(idx);
-        self.in_flight -= 1;
     }
 
     /// Pop the oldest held item whose deadline has been reached (`deadline_ms <= now_ms`), in O(1).
@@ -267,7 +300,7 @@ impl HoldQueue {
             .expect("expired node must hold an item");
         let bytes = item.frame.payload.len();
         self.unlink_dst(idx, item.waiting_on);
-        self.unlink_src(idx, item.src_id, bytes);
+        self.unlink_src(idx, item.src_id, true, bytes);
         self.queued_frames -= 1;
         self.queued_bytes -= bytes;
         self.slots[idx] = None;
@@ -276,13 +309,19 @@ impl HoldQueue {
     }
 
     /// Remove and drop every queued item belonging to `src_id` in O(k) where `k` is the number
-    /// of items held for `src_id`. Returns the number of items dropped.
+    /// of queued items held for `src_id`. Returns the number of items dropped. Any transiently
+    /// checked-out items for `src_id` stay charged until their release path finishes them.
     pub(crate) fn remove_all_for_source(&mut self, src_id: JobId) -> usize {
-        let Some(bucket) = self.by_src.remove(&src_id) else {
-            return 0;
+        let head = match self.by_src.get_mut(&src_id) {
+            Some(bucket) => {
+                bucket.list.tail = None;
+                bucket.list.head.take()
+            }
+            None => return 0,
         };
-        let mut cursor = bucket.list.head;
+        let mut cursor = head;
         let mut removed = 0usize;
+        let mut removed_bytes = 0usize;
         while let Some(idx) = cursor {
             let (next, waiting_on, bytes) = {
                 let node = self.slots[idx]
@@ -291,7 +330,8 @@ impl HoldQueue {
                 let next = node.src_next.take();
                 node.src_prev = None;
                 let item = node.item.take().expect("src-linked node must hold an item");
-                let bytes = item.frame.payload.len();
+                let bytes = node.bytes;
+                debug_assert_eq!(bytes, item.frame.payload.len());
                 (next, item.waiting_on, bytes)
             };
             self.unlink_fifo(idx);
@@ -301,9 +341,10 @@ impl HoldQueue {
             self.slots[idx] = None;
             self.free_list.push(idx);
             removed += 1;
+            removed_bytes += bytes;
             cursor = next;
         }
-        debug_assert_eq!(removed, bucket.frames);
+        self.release_src_budget(src_id, removed, removed_bytes);
         removed
     }
 
@@ -445,38 +486,28 @@ impl HoldQueue {
         }
     }
 
-    fn link_src_tail(&mut self, idx: usize, src_id: JobId, bytes: usize) {
+    fn link_src_tail(&mut self, idx: usize, src_id: JobId, charge_budget: bool, bytes: usize) {
         let old_tail = self.by_src.get(&src_id).and_then(|b| b.list.tail);
         {
             let node = self.slots[idx].as_mut().expect("src node occupied");
             node.src_prev = old_tail;
             node.src_next = None;
         }
-        match old_tail {
-            Some(t) => {
-                self.slots[t].as_mut().expect("src tail occupied").src_next = Some(idx);
-                let bucket = self.by_src.get_mut(&src_id).expect("src bucket must exist");
-                bucket.list.tail = Some(idx);
-                bucket.frames += 1;
-                bucket.bytes += bytes;
-            }
-            None => {
-                self.by_src.insert(
-                    src_id,
-                    SrcBucket {
-                        list: ListEnds {
-                            head: Some(idx),
-                            tail: Some(idx),
-                        },
-                        frames: 1,
-                        bytes,
-                    },
-                );
-            }
+        if let Some(t) = old_tail {
+            self.slots[t].as_mut().expect("src tail occupied").src_next = Some(idx);
+        }
+        let bucket = self.by_src.entry(src_id).or_default();
+        if old_tail.is_none() {
+            bucket.list.head = Some(idx);
+        }
+        bucket.list.tail = Some(idx);
+        if charge_budget {
+            bucket.frames += 1;
+            bucket.bytes += bytes;
         }
     }
 
-    fn unlink_src(&mut self, idx: usize, src_id: JobId, bytes: usize) {
+    fn unlink_src(&mut self, idx: usize, src_id: JobId, release_budget: bool, bytes: usize) {
         let (prev, next) = {
             let node = self.slots[idx].as_mut().expect("src node occupied");
             (node.src_prev.take(), node.src_next.take())
@@ -501,14 +532,24 @@ impl HoldQueue {
                 }
             }
         }
+        if release_budget {
+            self.release_src_budget(src_id, 1, bytes);
+        }
+    }
+
+    fn release_src_budget(&mut self, src_id: JobId, frames: usize, bytes: usize) {
+        if frames == 0 {
+            return;
+        }
         let remove = if let Some(bucket) = self.by_src.get_mut(&src_id) {
-            bucket.frames -= 1;
+            bucket.frames -= frames;
             bucket.bytes -= bytes;
             bucket.frames == 0
         } else {
             false
         };
         if remove {
+            debug_assert!(self.by_src[&src_id].list.head.is_none());
             self.by_src.remove(&src_id);
         }
     }
@@ -534,6 +575,8 @@ mod tests {
 
     fn assert_invariants(q: &HoldQueue) {
         assert_eq!(q.len() + q.free_list.len(), q.slots.len());
+        assert!(q.len() <= q.limits.max_frames_total);
+        assert!(q.total_bytes() <= q.limits.max_bytes_total);
 
         let mut free_set = HashSet::new();
         for &idx in &q.free_list {
@@ -551,20 +594,29 @@ mod tests {
         let mut count_queued = 0usize;
         let mut count_in_flight = 0usize;
         let mut bytes_queued = 0usize;
+        let mut bytes_in_flight = 0usize;
+        let mut per_src_total: HashMap<JobId, (usize, usize)> = HashMap::new();
         while let Some(idx) = cur {
             assert!(fifo_seen.insert(idx), "cycle in fifo at {idx}");
             let node = q.slots[idx].as_ref().expect("fifo slot occupied");
             assert_eq!(node.fifo_prev, prev);
+            assert!(node.deadline_ms < u64::MAX, "sentinel collision");
             assert!(
                 node.deadline_ms >= prev_deadline,
                 "fifo deadline out of order"
             );
             prev_deadline = node.deadline_ms;
+            let entry = per_src_total.entry(node.src_id).or_default();
+            entry.0 += 1;
+            entry.1 += node.bytes;
             if let Some(item) = &node.item {
+                assert_eq!(item.src_id, node.src_id);
+                assert_eq!(item.frame.payload.len(), node.bytes);
                 count_queued += 1;
-                bytes_queued += item.frame.payload.len();
+                bytes_queued += node.bytes;
             } else {
                 count_in_flight += 1;
+                bytes_in_flight += node.bytes;
             }
             prev = Some(idx);
             cur = node.fifo_next;
@@ -573,7 +625,8 @@ mod tests {
         assert_eq!(fifo_seen.len(), q.len());
         assert_eq!(count_queued, q.queued_frames);
         assert_eq!(bytes_queued, q.queued_bytes);
-        assert_eq!(count_in_flight, q.in_flight);
+        assert_eq!(count_in_flight, q.in_flight_frames);
+        assert_eq!(bytes_in_flight, q.in_flight_bytes);
 
         // Verify by_dst lists cover all queued nodes exactly once.
         let mut dst_seen = HashSet::new();
@@ -594,29 +647,30 @@ mod tests {
         }
         assert_eq!(dst_seen.len(), q.queued_frames);
 
-        // Verify by_src lists cover all queued nodes exactly once and match budgets.
+        // Verify by_src lists cover all queued nodes exactly once and budgets cover queued +
+        // checked-out items.
+        assert_eq!(q.by_src.len(), per_src_total.len());
         let mut src_seen = HashSet::new();
         for (&src_id, bucket) in &q.by_src {
             assert!(bucket.frames > 0);
-            assert!(bucket.list.head.is_some() && bucket.list.tail.is_some());
+            assert!(bucket.frames <= q.limits.max_frames_per_sandbox);
+            assert!(bucket.bytes <= q.limits.max_bytes_per_sandbox);
+            assert_eq!(bucket.list.head.is_some(), bucket.list.tail.is_some());
             let mut prev = None;
             let mut cur = bucket.list.head;
-            let mut frames = 0usize;
-            let mut bytes = 0usize;
             while let Some(idx) = cur {
                 assert!(src_seen.insert(idx), "duplicate in by_src at {idx}");
                 let node = q.slots[idx].as_ref().expect("src slot occupied");
                 let item = node.item.as_ref().expect("src slot must have item");
                 assert_eq!(item.src_id, src_id);
                 assert_eq!(node.src_prev, prev);
-                frames += 1;
-                bytes += item.frame.payload.len();
                 prev = Some(idx);
                 cur = node.src_next;
             }
             assert_eq!(prev, bucket.list.tail);
-            assert_eq!(frames, bucket.frames);
-            assert_eq!(bytes, bucket.bytes);
+            let &(total_frames, total_bytes) = per_src_total.get(&src_id).unwrap();
+            assert_eq!(bucket.frames, total_frames);
+            assert_eq!(bucket.bytes, total_bytes);
         }
         assert_eq!(src_seen.len(), q.queued_frames);
     }
@@ -694,8 +748,34 @@ mod tests {
         assert!(!q.push_new(make_item(3, 10, 1000, &[0u8; 0]))); // over total frames (4 > 3)
         assert_invariants(&q);
 
-        // Removing sandbox 1 frees its budget immediately.
-        assert_eq!(q.remove_all_for_source(JobId::new(1, 1)), 2);
+        // Checking out an item keeps its per-sandbox and total frame/byte budget charged until
+        // finish_checked_out, so pushing at either cap is still refused and reholding stays within
+        // budget by construction.
+        let (idx_co, item_co) = q.checkout_next_for_dst(JobId::new(1, 10)).unwrap();
+        assert_eq!(item_co.src_id, JobId::new(1, 1));
+        assert_invariants(&q);
+        assert!(!q.push_new(make_item(1, 10, 1000, &[0u8; 0]))); // still at sb1 frame cap (2/2)
+        assert!(!q.push_new(make_item(3, 10, 1000, &[0u8; 0]))); // still at total frame cap (3/3)
+        q.rehold_checked_out(idx_co, item_co, true);
+        assert_invariants(&q);
+
+        // Checking out an item for sandbox 1 while removing all queued items for sandbox 1 drops
+        // only the queued item, keeps the checked-out item's 6 bytes charged until finished, and
+        // releases that budget on finish.
+        let (idx_co, _item_co) = q.checkout_next_for_dst(JobId::new(1, 10)).unwrap();
+        assert_eq!(q.remove_all_for_source(JobId::new(1, 1)), 1);
+        assert_invariants(&q);
+        // Sandbox 1 still has 1 checked-out frame (6 bytes), so a 5-byte push exceeds sb1's 10B cap,
+        // while a 4-byte push fits (6 + 4 = 10B; total = 3 frames, 16B).
+        assert!(!q.push_new(make_item(1, 20, 1000, &[0u8; 5])));
+        assert!(q.push_new(make_item(1, 20, 1000, &[0u8; 4])));
+        assert!(!q.push_new(make_item(3, 20, 1000, &[0u8; 0]))); // total frame cap (3/3)
+        assert_invariants(&q);
+
+        // Finishing the checked-out item frees its budget immediately.
+        q.finish_checked_out(idx_co);
+        assert_invariants(&q);
+        assert_eq!(q.remove_all_for_source(JobId::new(1, 1)), 1);
         assert!(q.push_new(make_item(3, 10, 1000, &[0u8; 10])));
         assert_invariants(&q);
     }

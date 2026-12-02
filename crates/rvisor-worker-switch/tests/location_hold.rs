@@ -1846,14 +1846,37 @@ fn stress_concurrent_on_location_settled_with_running_dataplane() {
     let run2 = RunningSwitch::start(&sw2);
 
     // 4 threads hammering on_location_settled with random IDs while dataplane runs.
+    struct SpammerGuard {
+        stop: Arc<AtomicBool>,
+        handles: Vec<JoinHandle<u64>>,
+    }
+
+    impl SpammerGuard {
+        fn join_and_assert(mut self) {
+            self.stop.store(true, Ordering::Release);
+            for h in self.handles.drain(..) {
+                assert!(h.join().unwrap() > 0);
+            }
+        }
+    }
+
+    impl Drop for SpammerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
     let start_barrier = Arc::new(Barrier::new(5));
     let stop_spammers = Arc::new(AtomicBool::new(false));
-    let mut spammers = Vec::new();
+    let mut handles = Vec::new();
     for t in 0..4u64 {
         let sw = Arc::clone(&sw1);
         let barrier = Arc::clone(&start_barrier);
         let stop = Arc::clone(&stop_spammers);
-        spammers.push(thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             let mut rng = Lcg(0x1234_5678_9ABC_DEF0u64 ^ (t << 32));
             let mut calls = 0u64;
             barrier.wait();
@@ -1871,6 +1894,10 @@ fn stress_concurrent_on_location_settled_with_running_dataplane() {
             calls
         }));
     }
+    let spammers = SpammerGuard {
+        stop: Arc::clone(&stop_spammers),
+        handles,
+    };
     start_barrier.wait();
 
     // Send 3 frames to each of the 12 destinations while they are blocked.
@@ -1904,10 +1931,7 @@ fn stress_concurrent_on_location_settled_with_running_dataplane() {
         sw1.held_location_frame_count() == 0
     });
 
-    stop_spammers.store(true, Ordering::Release);
-    for h in spammers {
-        assert!(h.join().unwrap() > 0);
-    }
+    spammers.join_and_assert();
 
     // Verify all 18 released frames arrive on sw2's first 6 destinations.
     for (idx, w) in dst_wardens.iter_mut().take(6).enumerate() {
@@ -1927,4 +1951,651 @@ fn stress_concurrent_on_location_settled_with_running_dataplane() {
     assert_eq!(sw1.stats().location_hold_released, 18);
     assert_eq!(sw1.stats().location_miss_drops, 18);
     assert_accounting_identity(&sw1);
+}
+
+// ============================================================================
+// Test 13: settled_locations bound, overflow fallback, stopped & retired switches
+// ============================================================================
+
+struct ScriptedLocationLookup {
+    answers: Mutex<HashMap<JobId, LocationAnswer>>,
+}
+
+impl ScriptedLocationLookup {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn set(&self, id: JobId, answer: LocationAnswer) {
+        self.answers.lock().unwrap().insert(id, answer);
+    }
+}
+
+impl LocationLookup for ScriptedLocationLookup {
+    fn lookup(&self, job_id: JobId) -> Option<LocationEntry> {
+        match self.lookup_or_pending(job_id) {
+            LocationAnswer::Found(e) => Some(e),
+            LocationAnswer::Pending | LocationAnswer::Absent => None,
+        }
+    }
+
+    fn lookup_or_pending(&self, job_id: JobId) -> LocationAnswer {
+        self.answers
+            .lock()
+            .unwrap()
+            .get(&job_id)
+            .copied()
+            .unwrap_or(LocationAnswer::Absent)
+    }
+}
+
+#[test]
+fn settled_locations_is_bounded_overflow_releases_held_and_ignores_stopped_or_retired() {
+    // Part A: 10,000 distinct settles with nothing held and dataplane not polled stay capped at
+    // max(location_hold_frames_total, 1024); an overflowed ID held later is released in one
+    // poll_once. Verify both the 1024 floor (frames_total = 16 -> cap = 1024) and larger cap
+    // (default frames_total = 4096 -> cap = 4096).
+    for (frames_total, expected_cap) in [(16usize, 1024usize), (4096usize, 4096usize)] {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let locs = ScriptedLocationLookup::new();
+        let mut cfg1 = switch_cfg(1);
+        cfg1.location_hold_frames_total = frames_total;
+        let sw1 = make_switch(
+            cfg1,
+            Arc::clone(&locs) as Arc<dyn LocationLookup>,
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        );
+        let sw2 = make_switch(
+            switch_cfg(2),
+            Arc::clone(&locs) as Arc<dyn LocationLookup>,
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        );
+
+        let src_id = JobId::new(9, 1);
+        let dropped_dst_id = JobId::new(9, 9_999);
+        let (ip_src, w_src) =
+            register_sandbox(&sw1, src_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+        let (ip_dst, w_dst) = register_sandbox(
+            &sw2,
+            dropped_dst_id,
+            1,
+            NETWORK,
+            u64::MAX,
+            RateLimits::UNLIMITED,
+        );
+        // Drain the settle recorded by register_sandbox so we start with an empty set.
+        assert_eq!(sw1.poll_once(), 0);
+        assert_eq!(sw1.settled_location_count(), 0);
+
+        // 10,000 distinct settles with nothing held and dataplane not polled.
+        for seq in 10..10_010u64 {
+            sw1.on_location_settled(JobId::new(9, seq));
+        }
+        assert_eq!(sw1.settled_location_count(), expected_cap);
+
+        // Hold one frame for `dropped_dst_id` (seq 9_999, well past `expected_cap` so its settle
+        // was dropped by overflow) via poll_sandbox_tx (simulating the settle-before-hold window).
+        locs.set(dropped_dst_id, LocationAnswer::Pending);
+        w_src
+            .tx_send(udp_frame(ip_src, ip_dst, b"overflow-released"))
+            .unwrap();
+        assert_eq!(sw1.poll_sandbox_tx(), 1);
+        assert_eq!(sw1.held_location_frame_count(), 1);
+        assert_eq!(sw1.settled_location_count(), expected_cap);
+
+        // Lookup now resolves Found; ONE poll_once drains the overflow flag and releases it.
+        locs.set(
+            dropped_dst_id,
+            LocationAnswer::Found(loc_entry(
+                dropped_dst_id,
+                &sw2,
+                1,
+                0,
+                NETWORK,
+                MeshSet::EMPTY,
+            )),
+        );
+        assert_eq!(sw1.poll_once(), 1);
+        assert_eq!(sw1.held_location_frame_count(), 0);
+        assert_eq!(sw1.settled_location_count(), 0);
+        assert_eq!(sw1.stats().location_hold_released, 1);
+
+        let mut rx = Vec::new();
+        wait_until("overflow-released frame delivered", || {
+            sw2.poll_once();
+            w_dst.rx_recv_batch(&mut rx, 4);
+            !rx.is_empty()
+        });
+        assert_eq!(udp_payload(&rx[0]), b"overflow-released");
+        assert_accounting_identity(&sw1);
+
+        // Part B: settles on a stopped switch are not recorded.
+        sw1.stop();
+        sw1.on_location_settled(JobId::new(9, 50_001));
+        assert_eq!(sw1.settled_location_count(), 0);
+    }
+
+    // Part C: after retire_for_upgrade_commit the set is empty and further settles are ignored.
+    let clock = Arc::new(ManualClock::new(2_000));
+    let locs = ScriptedLocationLookup::new();
+    let sw_old = make_switch(
+        switch_cfg(1),
+        Arc::clone(&locs) as Arc<dyn LocationLookup>,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let _ = register_shm(&sw_old, JobId::new(9, 70_000));
+    sw_old.on_location_settled(JobId::new(9, 70_001));
+    assert!(sw_old.settled_location_count() >= 1);
+
+    let (sock_a, sock_b) = UnixStream::pair().expect("unix pair");
+    let sw_old_bg = Arc::clone(&sw_old);
+    let sender = thread::spawn(move || {
+        sw_old_bg
+            .send_upgrade_prepare(&sock_a)
+            .expect("send_upgrade_prepare");
+        sw_old_bg
+            .commit_upgrade_handover(&sock_a)
+            .expect("commit_upgrade_handover");
+    });
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        switch_cfg(1),
+        Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap()),
+        Arc::clone(&locs) as Arc<dyn LocationLookup>,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        None,
+        &sock_b,
+        0,
+    )
+    .expect("recv_upgrade_prepare");
+    let _sw_new = standby.commit_from_peer(&sock_b).expect("commit_from_peer");
+    sender.join().unwrap();
+
+    assert_eq!(sw_old.settled_location_count(), 0);
+    sw_old.on_location_settled(JobId::new(9, 70_002));
+    assert_eq!(sw_old.settled_location_count(), 0);
+}
+
+// ============================================================================
+// Test 14: Unregister + re-register same JobId while release lookup is paused
+// ============================================================================
+
+struct GatedReleaseState {
+    calls: usize,
+    entered_release: bool,
+    released: bool,
+    entry: LocationEntry,
+}
+
+struct GatedReleaseLookup {
+    target: JobId,
+    state: Mutex<GatedReleaseState>,
+    cvar: Condvar,
+}
+
+struct UnblockGatedOnDrop(Arc<GatedReleaseLookup>);
+
+impl Drop for UnblockGatedOnDrop {
+    fn drop(&mut self) {
+        self.0.unblock_release();
+    }
+}
+
+impl GatedReleaseLookup {
+    fn new(target: JobId, entry: LocationEntry) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            state: Mutex::new(GatedReleaseState {
+                calls: 0,
+                entered_release: false,
+                released: false,
+                entry,
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn unblock_on_drop(self: &Arc<Self>) -> UnblockGatedOnDrop {
+        UnblockGatedOnDrop(Arc::clone(self))
+    }
+
+    fn wait_entered_release(&self) {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let mut st = self.state.lock().unwrap();
+        while !st.entered_release {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for release lookup gate");
+            let (guard, _) = self.cvar.wait_timeout(st, rem).unwrap();
+            st = guard;
+        }
+    }
+
+    fn unblock_release(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.released = true;
+        self.cvar.notify_all();
+    }
+}
+
+impl LocationLookup for GatedReleaseLookup {
+    fn lookup(&self, job_id: JobId) -> Option<LocationEntry> {
+        if job_id == self.target {
+            Some(self.state.lock().unwrap().entry)
+        } else {
+            None
+        }
+    }
+
+    fn lookup_or_pending(&self, job_id: JobId) -> LocationAnswer {
+        if job_id != self.target {
+            return LocationAnswer::Absent;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.calls += 1;
+        if st.calls == 1 {
+            return LocationAnswer::Pending;
+        }
+        if st.calls == 2 {
+            st.entered_release = true;
+            self.cvar.notify_all();
+            while !st.released {
+                st = self.cvar.wait(st).unwrap();
+            }
+        }
+        LocationAnswer::Found(st.entry)
+    }
+}
+
+#[test]
+fn unregister_reregister_during_release_lookup_drops_checked_out_data_frame() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let sw2 = make_switch(
+        switch_cfg(2),
+        Arc::new(rvisor_worker_switch::InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let src_id = JobId::new(10, 1);
+    let dst_id = JobId::new(10, 2);
+    let (ip_dst, w_dst) =
+        register_sandbox(&sw2, dst_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+
+    let gated = GatedReleaseLookup::new(
+        dst_id,
+        loc_entry(dst_id, &sw2, 1, 0, NETWORK, MeshSet::EMPTY),
+    );
+    let _unblock = gated.unblock_on_drop();
+    let sw1 = make_switch(
+        switch_cfg(1),
+        Arc::clone(&gated) as Arc<dyn LocationLookup>,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+
+    let (ip_src, w_src_old) =
+        register_sandbox(&sw1, src_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    w_src_old
+        .tx_send(udp_frame(ip_src, ip_dst, b"stale-gen-data"))
+        .unwrap();
+    assert_eq!(sw1.poll_once(), 1);
+    assert_eq!(sw1.held_location_frame_count(), 1);
+
+    sw1.on_location_settled(dst_id);
+    let sw1_bg = Arc::clone(&sw1);
+    let poller = thread::spawn(move || sw1_bg.poll_once());
+
+    // Pause inside release-time lookup_or_pending; unregister and re-register SAME src_id.
+    gated.wait_entered_release();
+    assert!(sw1.unregister_sandbox(src_id).is_some());
+    let (ip_src_new, w_src_new) =
+        register_sandbox(&sw1, src_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    assert_eq!(ip_src_new, ip_src);
+    gated.unblock_release();
+    assert_eq!(poller.join().unwrap(), 1);
+
+    assert_eq!(sw1.held_location_frame_count(), 0);
+    assert_eq!(sw1.stats().location_hold_unregister_drops, 1);
+    assert_eq!(sw1.stats().location_hold_released, 0);
+    assert_eq!(sw1.stats().tunnel_tx_datagrams, 0);
+    let mut rx = Vec::new();
+    sw2.poll_once();
+    assert_eq!(w_dst.rx_recv_batch(&mut rx, 8), 0);
+
+    // A fresh frame from the new registration is delivered cleanly.
+    w_src_new
+        .tx_send(udp_frame(ip_src_new, ip_dst, b"fresh-gen-data"))
+        .unwrap();
+    assert_eq!(sw1.poll_once(), 1);
+    wait_until("fresh frame delivered to dst", || {
+        sw2.poll_once();
+        w_dst.rx_recv_batch(&mut rx, 8);
+        !rx.is_empty()
+    });
+    assert_eq!(rx.len(), 1);
+    assert_eq!(udp_payload(&rx[0]), b"fresh-gen-data");
+    assert_accounting_identity(&sw1);
+}
+
+#[test]
+fn unregister_reregister_during_release_lookup_drops_checked_out_udp_dns() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let sw2 = make_switch(
+        switch_cfg(2),
+        Arc::new(rvisor_worker_switch::InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let src_id = JobId::new(10, 11);
+    let dst_id = JobId::new(10, 12);
+    let (ip_dst, _w_dst) =
+        register_sandbox(&sw2, dst_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+
+    let gated = GatedReleaseLookup::new(
+        dst_id,
+        loc_entry(dst_id, &sw2, 1, 0, NETWORK, MeshSet::EMPTY),
+    );
+    let _unblock = gated.unblock_on_drop();
+    let sw1 = make_switch(
+        switch_cfg(1),
+        Arc::clone(&gated) as Arc<dyn LocationLookup>,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+
+    let (ip_src, w_src_old) =
+        register_sandbox(&sw1, src_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    let dst_name = format_sandbox_internal_name(dst_id);
+    send_udp_dns_query(&sw1, &w_src_old, ip_src, 53_101, 101, &dst_name);
+    assert_eq!(sw1.poll_once(), 1);
+    assert_eq!(sw1.held_location_frame_count(), 1);
+    assert!(try_recv_udp_dns_reply(&sw1, &w_src_old).is_none());
+
+    sw1.on_location_settled(dst_id);
+    let sw1_bg = Arc::clone(&sw1);
+    let poller = thread::spawn(move || sw1_bg.poll_once());
+
+    gated.wait_entered_release();
+    assert!(sw1.unregister_sandbox(src_id).is_some());
+    let (ip_src_new, w_src_new) =
+        register_sandbox(&sw1, src_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    assert_eq!(ip_src_new, ip_src);
+    gated.unblock_release();
+    assert_eq!(poller.join().unwrap(), 1);
+
+    assert_eq!(sw1.held_location_frame_count(), 0);
+    assert_eq!(sw1.stats().location_hold_unregister_drops, 1);
+    assert_eq!(sw1.stats().location_hold_released, 0);
+    assert!(
+        try_recv_udp_dns_reply(&sw1, &w_src_new).is_none(),
+        "stale registration DNS reply must not reach new registration NIC"
+    );
+    assert!(try_recv_udp_dns_reply(&sw1, &w_src_old).is_none());
+
+    // A fresh UDP DNS query from the new registration gets its positive AAAA answer.
+    send_udp_dns_query(&sw1, &w_src_new, ip_src_new, 53_202, 202, &dst_name);
+    assert_eq!(sw1.poll_once(), 1);
+    let (_, msg) = try_recv_udp_dns_reply(&sw1, &w_src_new).expect("fresh registration DNS reply");
+    assert_eq!(msg.id, 202);
+    assert_eq!(msg.rcode(), RCODE_NOERROR);
+    assert_eq!(parse_single_aaaa_answer(&msg), ip_dst);
+    assert_accounting_identity(&sw1);
+}
+
+// ============================================================================
+// Test 15: TCP DNS with location_hold_ms == 0 treats Pending as Absent
+// ============================================================================
+
+#[test]
+fn tcp_dns_with_location_hold_disabled_treats_pending_as_absent() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let fake = FakeLocationFetch::new();
+    let dir = Arc::new(ResolvingLocationDirectory::with_clock(
+        Arc::clone(&fake) as Arc<dyn LocationFetch>,
+        LocationResolverConfig::default(),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    let _guard = fake.release_on_drop();
+
+    let mut cfg = switch_cfg(1);
+    cfg.location_hold_ms = 0;
+    let aliases = Arc::new(InMemoryAliasDirectory::new());
+    let sw1 = make_switch(
+        cfg,
+        Arc::clone(&dir) as Arc<dyn LocationLookup>,
+        Arc::clone(&aliases),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let sw2 = make_switch(
+        switch_cfg(2),
+        Arc::clone(&dir) as Arc<dyn LocationLookup>,
+        aliases,
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let settled_rx = wire_settle_hook(&dir, &sw1);
+
+    let sb_asker = JobId::new(11, 1);
+    let job_tcp = JobId::new(11, 2);
+    let (ip_asker, w_asker) =
+        register_sandbox(&sw1, sb_asker, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    let ip_tcp = sw1.address_config().sandbox_ipv6(job_tcp);
+    let name_tcp = format_sandbox_internal_name(job_tcp);
+    fake.block(job_tcp);
+
+    let mut tcp = TcpDnsClient::open(&sw1, &w_asker, ip_asker, 54_100);
+    let unknown_name = "does-not-exist.rvisor.internal";
+    let (unk_wire, unk_msg) = tcp.query_aaaa_wire(&sw1, &w_asker, 1, unknown_name);
+    assert_eq!(unk_msg.rcode(), RCODE_NXDOMAIN);
+
+    // With location_hold_ms == 0, Pending is treated as Absent (NXDOMAIN, not SERVFAIL).
+    let (pend_wire, pend_msg) = tcp.query_aaaa_wire(&sw1, &w_asker, 2, &name_tcp);
+    assert_same_negative_dns_reply(
+        &name_tcp,
+        &pend_wire,
+        &pend_msg,
+        unknown_name,
+        &unk_wire,
+        &unk_msg,
+    );
+    assert_eq!(sw1.stats().dns_pending_servfail, 0);
+    assert_eq!(sw1.held_location_frame_count(), 0);
+
+    // Once the background fetch completes, a retry on the same TCP session returns AAAA.
+    fake.wait_for_entered(job_tcp, 1);
+    fake.release_once(
+        job_tcp,
+        Ok(Some(loc_entry(
+            job_tcp,
+            &sw2,
+            1,
+            0,
+            NETWORK,
+            MeshSet::EMPTY,
+        ))),
+    );
+    assert_eq!(settled_rx.recv_timeout(WAIT_TIMEOUT), Ok(job_tcp));
+
+    let (_, ok_msg) = tcp.query_aaaa_wire(&sw1, &w_asker, 3, &name_tcp);
+    assert_eq!(ok_msg.rcode(), RCODE_NOERROR);
+    assert_eq!(parse_single_aaaa_answer(&ok_msg), ip_tcp);
+    assert_eq!(sw1.stats().dns_pending_servfail, 0);
+    tcp.close(&sw1, &w_asker);
+}
+
+// ============================================================================
+// Test 16: Hold deadline clamped to u64::MAX - 1 near u64::MAX
+// ============================================================================
+
+#[test]
+fn hold_deadline_clamped_near_u64_max_does_not_collide_with_sentinel() {
+    let clock = Arc::new(ManualClock::new(u64::MAX - 10));
+    let locs = ScriptedLocationLookup::new();
+    let mut cfg1 = switch_cfg(1);
+    cfg1.location_hold_ms = 1_000;
+    let sw1 = make_switch(
+        cfg1,
+        Arc::clone(&locs) as Arc<dyn LocationLookup>,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let sw2 = make_switch(
+        switch_cfg(2),
+        Arc::clone(&locs) as Arc<dyn LocationLookup>,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+
+    let src_id = JobId::new(12, 1);
+    let dst_settle = JobId::new(12, 2);
+    let dst_expire = JobId::new(12, 3);
+    let dst_dns = JobId::new(12, 4);
+    let (ip_src, w_src) =
+        register_sandbox(&sw1, src_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    let (ip_settle, w_settle) = register_sandbox(
+        &sw2,
+        dst_settle,
+        1,
+        NETWORK,
+        u64::MAX,
+        RateLimits::UNLIMITED,
+    );
+    let ip_expire = sw1.address_config().sandbox_ipv6(dst_expire);
+    let ip_dns = sw1.address_config().sandbox_ipv6(dst_dns);
+
+    locs.set(dst_settle, LocationAnswer::Pending);
+    locs.set(dst_expire, LocationAnswer::Pending);
+    locs.set(dst_dns, LocationAnswer::Pending);
+
+    // At now = u64::MAX - 10 with hold_ms = 1_000, unclamped saturating_add would be u64::MAX
+    // (the empty sentinel); clamped deadline is u64::MAX - 1.
+    w_src
+        .tx_send(udp_frame(ip_src, ip_settle, b"near-max-data"))
+        .unwrap();
+    w_src
+        .tx_send(udp_frame(ip_src, ip_expire, b"near-max-expire"))
+        .unwrap();
+    send_udp_dns_query(
+        &sw1,
+        &w_src,
+        ip_src,
+        53_900,
+        900,
+        &format_sandbox_internal_name(dst_dns),
+    );
+    assert_eq!(sw1.poll_once(), 3);
+    assert_eq!(sw1.held_location_frame_count(), 3);
+
+    // Settling dst_settle and dst_dns while clock is still u64::MAX - 10 releases both!
+    locs.set(
+        dst_settle,
+        LocationAnswer::Found(loc_entry(dst_settle, &sw2, 1, 0, NETWORK, MeshSet::EMPTY)),
+    );
+    locs.set(
+        dst_dns,
+        LocationAnswer::Found(loc_entry(dst_dns, &sw2, 1, 0, NETWORK, MeshSet::EMPTY)),
+    );
+    sw1.on_location_settled(dst_settle);
+    sw1.on_location_settled(dst_dns);
+    assert_eq!(sw1.poll_once(), 2);
+    assert_eq!(sw1.held_location_frame_count(), 1);
+    assert_eq!(sw1.stats().location_hold_released, 2);
+
+    let mut rx = Vec::new();
+    wait_until("near-max-data delivered", || {
+        sw2.poll_once();
+        w_settle.rx_recv_batch(&mut rx, 4);
+        !rx.is_empty()
+    });
+    assert_eq!(udp_payload(&rx[0]), b"near-max-data");
+
+    let (_, dns_msg) = try_recv_udp_dns_reply(&sw1, &w_src).expect("near-max DNS reply");
+    assert_eq!(dns_msg.id, 900);
+    assert_eq!(dns_msg.rcode(), RCODE_NOERROR);
+    assert_eq!(parse_single_aaaa_answer(&dns_msg), ip_dns);
+
+    // Advancing clock to u64::MAX - 1 expires dst_expire cleanly.
+    clock.set_ms(u64::MAX - 1);
+    assert_eq!(sw1.poll_once(), 1);
+    assert_eq!(sw1.held_location_frame_count(), 0);
+    assert_eq!(sw1.stats().location_hold_expired_drops, 1);
+    assert_accounting_identity(&sw1);
+}
+
+// ============================================================================
+// Test 17: Local registration while held delivers via local path with checks & RX limiter
+// ============================================================================
+
+#[test]
+fn local_registration_while_held_delivers_via_local_path_with_checks_and_rx_limiter() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let fake = FakeLocationFetch::new();
+    let dir = Arc::new(ResolvingLocationDirectory::with_clock(
+        Arc::clone(&fake) as Arc<dyn LocationFetch>,
+        LocationResolverConfig::default(),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    let _guard = fake.release_on_drop();
+
+    let sw = make_switch(
+        switch_cfg(1),
+        Arc::clone(&dir) as Arc<dyn LocationLookup>,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let _settled_rx = wire_settle_hook(&dir, &sw);
+
+    let src_id = JobId::new(13, 1);
+    let dst_ok = JobId::new(13, 2);
+    let dst_cross = JobId::new(13, 3);
+    fake.block(dst_ok);
+    fake.block(dst_cross);
+
+    let (ip_src, w_src) =
+        register_sandbox(&sw, src_id, 1, NETWORK, u64::MAX, RateLimits::UNLIMITED);
+    let ip_ok = sw.address_config().sandbox_ipv6(dst_ok);
+    let ip_cross = sw.address_config().sandbox_ipv6(dst_cross);
+
+    // Hold 2 frames for dst_ok and 1 frame for dst_cross while remote fetches stay blocked.
+    w_src.tx_send(udp_frame(ip_src, ip_ok, b"local-0")).unwrap();
+    w_src.tx_send(udp_frame(ip_src, ip_ok, b"local-1")).unwrap();
+    w_src
+        .tx_send(udp_frame(ip_src, ip_cross, b"cross-denied"))
+        .unwrap();
+    assert_eq!(sw.poll_once(), 3);
+    assert_eq!(sw.held_location_frame_count(), 3);
+
+    // Register dst_ok locally with a 1-packet RX burst and dst_cross in a different tenant/network;
+    // directory fetches remain blocked and never settle!
+    let rx_one_pkt = RateLimits {
+        bytes_per_sec: 1_000_000,
+        burst_bytes: 1_000_000,
+        packets_per_sec: 1,
+        burst_packets: 1,
+    };
+    let (ip_ok_reg, w_ok) = register_sandbox(&sw, dst_ok, 1, NETWORK, u64::MAX, rx_one_pkt);
+    assert_eq!(ip_ok_reg, ip_ok);
+    let (ip_cross_reg, w_cross) =
+        register_sandbox(&sw, dst_cross, 99, 999, u64::MAX, RateLimits::UNLIMITED);
+    assert_eq!(ip_cross_reg, ip_cross);
+
+    // One poll_once releases all 3 held frames through the local path without any directory settle.
+    assert_eq!(sw.poll_once(), 3);
+    assert_eq!(sw.held_location_frame_count(), 0);
+    assert_eq!(sw.stats().local_forwarded_frames, 1);
+    assert_eq!(sw.stats().location_hold_released, 1);
+    assert_eq!(sw.stats().rate_limited_drops, 1);
+    assert_eq!(sw.stats().cross_tenant_drops, 1);
+    assert_eq!(sw.stats().tunnel_tx_datagrams, 0);
+
+    let mut rx_ok = Vec::new();
+    assert_eq!(w_ok.rx_recv_batch(&mut rx_ok, 8), 1);
+    assert_eq!(udp_payload(&rx_ok[0]), b"local-0");
+    let mut rx_cross = Vec::new();
+    assert_eq!(w_cross.rx_recv_batch(&mut rx_cross, 8), 0);
+    assert_accounting_identity(&sw);
 }
