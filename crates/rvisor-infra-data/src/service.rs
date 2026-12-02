@@ -3433,8 +3433,7 @@ impl DataService {
                 && placement_epoch < current_epoch
             {
                 return Err(DataError::FencingTokenStale(format!(
-                    "job ({}, {}) placement_epoch {placement_epoch} < active epoch {current_epoch}",
-                    job_id.shard, job_id.sequence
+                    "{job_id} placement_epoch {placement_epoch} < active epoch {current_epoch}"
                 )));
             }
             sessions.reserve(ttl_ms, now_ms)
