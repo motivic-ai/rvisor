@@ -2026,6 +2026,78 @@ fn sealed_memfds_reject_ftruncate_and_hostile_shm_revoked_clear_cannot_revive_ri
 }
 
 #[test]
+fn an_ioctl_of_an_earlier_epoch_does_not_write_into_the_new_actives_lease() {
+    use rvisor_warden_gpuio::FnExecutor;
+
+    let dir = TempDir::new("epoch-lease");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.workers = 1;
+    let timeout = Duration::from_secs(5);
+    let (entered, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let exec = FnExecutor(move |_: RawFd, _: u64, block: &mut [u8]| {
+        entered.send(()).unwrap();
+        gate.lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .map_err(|_| libc::ETIMEDOUT)?;
+        block.fill(0xa5);
+        Ok(0)
+    });
+    let server = BrokerServer::bind_with_executor(cfg, Arc::new(exec)).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+    let old = BrokerClient::connect(&sock).unwrap();
+    let fd = old.open_device("/dev/null", libc::O_RDONLY).unwrap();
+
+    let (new, bytes) = thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            let lease = old.arena().alloc(64).unwrap();
+            assert_eq!(lease.offset(), 0);
+            old.ioctl_with_lease(fd, 1, &lease).unwrap()
+        });
+        started.recv_timeout(timeout).unwrap();
+        let standby = BrokerClient::attach_standby(&sock).unwrap();
+        let committing = scope.spawn(move || {
+            assert_eq!(standby.commit_active().unwrap(), 2);
+            standby
+        });
+        let deadline = Instant::now() + timeout;
+        let has_active = loop {
+            let state = old.get_state().unwrap();
+            if state.your_role == WardenRole::Demoted {
+                break state.has_active;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        };
+        // If promotion is waiting for this ioctl, let it finish. If promotion
+        // already happened, stage the new request before allowing the copy-back.
+        if !has_active {
+            release.send(()).unwrap();
+        }
+        let new = committing.join().unwrap();
+        let mut lease = new.arena().alloc(64).unwrap();
+        assert_eq!(lease.offset(), 0);
+        lease.write(0, &[0x5a; 64]).unwrap();
+        if has_active {
+            release.send(()).unwrap();
+        }
+        assert_eq!(running.join().unwrap().ret, 0);
+        let mut bytes = [0; 64];
+        lease.read(0, &mut bytes).unwrap();
+        drop(lease);
+        (new, bytes)
+    });
+    old.detach().unwrap();
+    new.detach().unwrap();
+    server_thread.join().unwrap();
+    assert_eq!(bytes, [0x5a; 64]);
+}
+
+#[test]
 fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let dir = TempDir::new("stale-uds-ioctl");
     let sock = dir.join("broker.sock");
