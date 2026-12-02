@@ -463,15 +463,16 @@ class ModalPilot(unittest.TestCase):
                 runners.serve(args, None)
         self.assertEqual(sorted(call.args[4]["id"] for call in pool.submit.call_args_list), [81, 82])
         asked = [call.args[0] for call in api.call_args_list]
-        # One scan with nothing to do is four listings; this run adds the routing variable and its jobs, once.
-        self.assertEqual(sum(path.startswith(prefix) for path in asked), 8)
-        self.assertEqual(asked.count(prefix + "per_page=100&page=1"), 2)
-        self.assertNotIn(prefix + "per_page=100&page=2", asked)
+        # Two scans: each asks the four listings once and, with a run to look at, the routing variable;
+        # the run's jobs are read in the first and kept.
+        self.assertEqual(sorted(path for path in asked if path.startswith(prefix)),
+                         sorted([prefix + f"status={status}&per_page=100&page=1" for status in runners.ACTIVE]*2
+                                + [prefix + "per_page=100&page=1"]*2))
         self.assertEqual([path for path in asked if "/attempts/" in path],
                          ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
         self.assertEqual(len(asked), 1 + 8 + 2 + 1)
 
-    def test_the_plain_listing_does_not_replace_what_a_listing_by_status_said(self):
+    def test_an_older_or_completed_attempt_on_the_plain_listing_leaves_the_listed_one_and_a_newer_active_one_replaces_it(self):
         self.pr["labels"] = [{"name":"ci:modal"}]
         prefix = "repos/org/repo/actions/workflows/9/runs?"
         for status, runs in (("pending",[]),("queued",[self.run]),("in_progress",[])):
@@ -483,6 +484,14 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual([j["id"] for j, _, _ in jobs],[81])
         self.assertEqual([c.args[0] for c in api.call_args_list if "/attempts/" in c.args[0]],
                          ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
+        self.routes[prefix + "per_page=100&page=1"] = {"workflow_runs":[dict(self.run, status="in_progress", run_attempt=3)]}
+        rerun = dict(self.jobs[0], id=91, labels=["rvisor-modal-11-3-arm64"])
+        self.routes["repos/org/repo/actions/runs/11/attempts/3/jobs?per_page=100"] = {"jobs":[rerun], "total_count":1}
+        with patch.object(runners,"gh",side_effect=lambda path, **kw:self.routes[path]) as api:
+            jobs,_=runners.queued("org/repo",None,9)
+        self.assertEqual([j["id"] for j, _, _ in jobs],[91])
+        self.assertEqual([c.args[0] for c in api.call_args_list if "/attempts/" in c.args[0]],
+                         ["repos/org/repo/actions/runs/11/attempts/3/jobs?per_page=100"])
 
     def serve(self, scan, future=None, heartbeat=None, api=None):
         args = Mock(repo="org/repo", run=None, heartbeat=heartbeat is not None, restore="filesystem", max_runners=2, shards=False)
