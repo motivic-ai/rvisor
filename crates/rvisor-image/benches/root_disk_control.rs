@@ -229,11 +229,12 @@ mod linux {
         let tools = root_disk_tools().map_err(|e| e.to_string())?;
         let text = |e: &dyn std::fmt::Display| e.to_string();
 
-        let dir = RunDir {
-            path: work.join(format!("rdc-{}-{name}", std::process::id())),
-            keep,
-        };
-        fs::create_dir_all(dir.path.join("jobs")).map_err(|e| text(&e))?;
+        fs::create_dir_all(&work).map_err(|e| text(&e))?;
+        let path = work.join(format!("rdc-{}-{name}", std::process::id()));
+        // Never a directory that was already there: the guard removes what it is given.
+        fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let dir = RunDir { path, keep };
+        fs::create_dir(dir.path.join("jobs")).map_err(|e| text(&e))?;
         let store_dir = dir.path.join("store");
         let store = LocalDirStore::open(&store_dir).map_err(|e| text(&e))?;
         println!(
@@ -393,8 +394,7 @@ mod linux {
                 .ensure(tree.root_blob(), tree, &mut StoreSource(&store))
                 .map_err(|e| text(&e))
         };
-        // The store is a local directory and the host's page cache is warm: this is the copy,
-        // not a fetch over a network.
+        // The store is a local directory: this is the copy, not a fetch over a network.
         phase(
             "base_on_empty_cache",
             || ensure(&tree),
