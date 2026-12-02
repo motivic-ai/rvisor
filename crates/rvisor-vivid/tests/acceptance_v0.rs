@@ -5106,9 +5106,10 @@ mod x86_64_machine_tests {
         isr.mov_rdx_imm64(LAST_USED_ADDR);
         isr.mov_ax_bx();
         isr.mov_m16_rdx_ax();
-        isr.emit_serial_byte(b'\n');
+        // The count is in memory before the newline the host waits for.
         isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
         isr.inc_m64_rdx();
+        isr.emit_serial_byte(b'\n');
         let jmp_eoi_ok = isr.jmp_placeholder();
 
         let bad_before = isr.pos();
