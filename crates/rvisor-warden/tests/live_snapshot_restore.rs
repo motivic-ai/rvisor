@@ -2196,6 +2196,12 @@ fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
             "{backend:?} expected at least {CLEAN_SHARED_PAGES} clean pages reused in snap2, got {:?}",
             snap2.stats
         );
+        // Private pages alone satisfy the count above; the untouched shared pages are not read.
+        assert!(
+            snap2.stats.dirty_pages_scanned < CLEAN_SHARED_PAGES,
+            "{backend:?} snap2 scanned the untouched shared pages: {:?}",
+            snap2.stats
+        );
 
         let _ = orig.send_sigkill();
         let orig_comp = orig
