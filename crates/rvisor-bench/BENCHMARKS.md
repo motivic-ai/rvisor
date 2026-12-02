@@ -4196,7 +4196,8 @@ viewer, 2 s interval).
 
 Intended churn is the average over the minute with the burst. A backlog is events the harness had due and had not
 yet sent; in the burst cells it falls again after the burst, though the summary does not say when it is empty and
-one run ended short (`view-100` run 3 completed 52,086 of 52,191 intended calls, none failed); `rate-1000` is asked
+six of the 21 runs ended short, by up to 105 calls (`view-100` run 3 completed 52,086 of 52,191 intended, none
+failed); `rate-1000` is asked
 for more than the stack holds and has up to 25,572 queued.
 
 ### Correctness in the same runs
@@ -4225,7 +4226,8 @@ for more than the stack holds and has up to 25,572 queued.
   calibration and 1,540 to 1,584 completed in `rate-1000`, asked for 1,965; the first grid completed 170 to 202.
   One API process and one log on one loaded machine with null workers; it says nothing about a deployed region.
 - **Not recurred: a run slow from its first second.** Two of the first grid's 27 runs were; none of these is, as
-  far as a first-half median shows (the largest is 1.43 ms; a stall of a second would not move it).
+  far as a first-half median shows (the largest, for the read of one sandbox, is 1.43 ms; a first-half median can
+  hide a one-second stall).
 - **Still decided, and the larger read cost in this grid: the dashboard does not poll the full list, and exited
   sandboxes have to leave it or be paged.** At these write rates one minute takes the `base` list from 32 to 33 ms
   to 73 to 75 ms and a viewer polling every 2 s reads 145 to 146 MB a minute. The harness reads the unpaged route
