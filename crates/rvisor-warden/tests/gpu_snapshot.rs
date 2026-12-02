@@ -648,11 +648,11 @@ fn hardware_mismatch_and_manifest_anti_tamper_rejection() {
     .unwrap();
     let valid_manifest = build_manifest(SnapshotParts::ALL, Some(captured.meta.clone()));
 
-    // 1. Hardware mismatch: wrong card model, wrong PCI device ID, wrong driver version.
+    // 1. Hardware mismatch: wrong PCI vendor ID, wrong PCI device ID, wrong driver version.
     let mismatch_cases: Vec<(&str, HostGpuConfig)> = vec![
-        ("wrong model", {
+        ("wrong PCI vendor ID", {
             let mut g = h100_gpu(1, 0x200, 0x66);
-            g.model_name = "NVIDIA B200 180GB".into();
+            g.pci_vendor_id = 0x1002;
             g
         }),
         ("wrong PCI device ID", {
@@ -1211,7 +1211,7 @@ fn validate_gpu_manifest_for_restore_enforces_pairing_tamper_and_hardware() {
 
     // 5. GPU sandbox + hardware-mismatched target -> refused.
     let mut wrong_gpu = h100_gpu(1, 0x200, 0x99);
-    wrong_gpu.model_name = "NVIDIA B200".into();
+    wrong_gpu.pci_device_id = 0x2900;
     let mismatched_target = SandboxGpus {
         broker: PathBuf::from("/tmp/unused.sock"),
         devices: SandboxDevices::Nvidia {
@@ -1224,7 +1224,26 @@ fn validate_gpu_manifest_for_restore_enforces_pairing_tamper_and_hardware() {
     let err = validate_gpu_manifest_for_restore(&gpu_manifest, Some(&mismatched_target), &store)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("model mismatch"), "unexpected error: {err}");
+    assert!(err.contains("PCI ID mismatch"), "unexpected error: {err}");
+
+    // 5b. Display-only model_name spelling difference with matching PCI IDs/driver -> accepted.
+    let mut alt_model_gpu = h100_gpu(1, 0x200, 0x99);
+    alt_model_gpu.model_name = "H100 80GB HBM3 (alt)".into();
+    let alt_model_target = SandboxGpus {
+        broker: PathBuf::from("/tmp/unused.sock"),
+        devices: SandboxDevices::Nvidia {
+            driver: alt_model_gpu.driver_version.clone(),
+            dev_dir: "/dev".into(),
+            driver_layer: None,
+            gpus: vec![alt_model_gpu],
+        },
+    };
+    assert_eq!(
+        validate_gpu_manifest_for_restore(&gpu_manifest, Some(&alt_model_target), &store)
+            .unwrap()
+            .expect("expected decoded GPU image"),
+        captured.image
+    );
 
     // 6. GPU sandbox + matching target -> Ok(Some(image)).
     let img = validate_gpu_manifest_for_restore(&gpu_manifest, Some(&matching_target), &store)
@@ -1428,12 +1447,14 @@ mod linux_fs_guard_tests {
             )
             .unwrap();
 
-        // Non-GPU snapshot MUST still refuse open GPU device FDs.
+        // Non-GPU and GPU snapshots MUST refuse open GPU device FDs (a checkpointed
+        // CUDA process holds none after `rvisor-gpu-checkpoint quiesce`).
         assert!(guard.check().is_err());
         assert!(guard.check_for_parts(SnapshotParts::MEMORY).is_err());
-
-        // GPU snapshot MUST allow open registered GPU device FDs.
-        guard.check_for_parts(gpu_and_mem).unwrap();
+        assert!(
+            guard.check_for_parts(gpu_and_mem).is_err(),
+            "open GPU device FDs must be refused even under SnapshotParts::GPU"
+        );
 
         // Opening a regular file in /tmp MUST STILL be refused even with SnapshotParts::GPU!
         let fd_tmp = sandbox_fs
@@ -1481,8 +1502,8 @@ mod linux_fs_guard_tests {
             .close(&thread, sandbox_fs.fd_table(), fd_null)
             .unwrap();
 
-        // Once only registered GPU device FDs remain open, GPU snapshot passes again.
-        guard.check_for_parts(gpu_and_mem).unwrap();
+        // Still refused while GPU device FDs remain open.
+        assert!(guard.check_for_parts(gpu_and_mem).is_err());
 
         sandbox_fs
             .vfs()
@@ -1492,6 +1513,9 @@ mod linux_fs_guard_tests {
             .vfs()
             .close(&thread, sandbox_fs.fd_table(), fd_ctl)
             .unwrap();
+
+        // Once all GPU device FDs are closed, GPU snapshot passes again.
+        guard.check_for_parts(gpu_and_mem).unwrap();
 
         // Also verify a non-GPU SandboxFs (gpu_file_kind == None) fails closed on
         // /dev/null even when SnapshotParts::GPU is set.
@@ -1991,11 +2015,11 @@ mod linux_x86_64_control_socket_tests {
             assert!(guard.wait_timeout(Duration::from_secs(10)).success());
         }
 
-        // Case B: GPU warden (mismatched model B200) -> tests non-GPU manifest, tampered manifest, and hardware mismatch.
+        // Case B: GPU warden (mismatched PCI device ID) -> tests non-GPU manifest, tampered manifest, and hardware mismatch.
         {
             let broker_path = tmp.path.join("unused.sock");
-            let wrong_model_spec = format!(
-                "minor=3,id=0x300,uuid={UUID},pci=0000:2b:00.0,pci-id=10de:2330,vram=85899345920,model=NVIDIA B200"
+            let wrong_pci_spec = format!(
+                "minor=3,id=0x300,uuid={UUID},pci=0000:2b:00.0,pci-id=10de:2900,vram=85899345920,model=NVIDIA B200"
             );
             let flags = [
                 "--gpu-broker",
@@ -2003,7 +2027,7 @@ mod linux_x86_64_control_socket_tests {
                 "--nvidia-driver",
                 DRIVER,
                 "--nvidia-gpu",
-                &wrong_model_spec,
+                &wrong_pci_spec,
             ];
             let (mut guard, mut conn, _lines) = control_warden(&tmp, &flags);
 
@@ -2017,14 +2041,17 @@ mod linux_x86_64_control_socket_tests {
             assert!(msg2.contains("card_model mismatch"), "{msg2}");
 
             let msg3 = send_manifest(&mut conn, 3, valid_gpu_id);
-            assert!(msg3.contains("model mismatch"), "{msg3}");
+            assert!(msg3.contains("PCI ID mismatch"), "{msg3}");
 
             let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
             conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
             assert!(guard.wait_timeout(Duration::from_secs(10)).success());
         }
 
-        // Case C: GPU warden (matching H100 580.65.06) + valid GPU manifest -> passes validation and reports driver unavailable.
+        // Case C: GPU warden (matching H100 580.196.11) + valid GPU manifest -> passes GPU
+        // manifest validation (no longer fails with the old "driver unavailable" refusal)
+        // and proceeds into restore (which fails here because the synthetic manifest has no
+        // real memory/task blobs and `unused.sock` is not listening).
         {
             let broker_path = tmp.path.join("unused.sock");
             let matching_spec = format!(
@@ -2042,13 +2069,944 @@ mod linux_x86_64_control_socket_tests {
 
             let msg = send_manifest(&mut conn, 1, valid_gpu_id);
             assert!(
-                msg.contains("live GPU restore driver unavailable on this host"),
-                "{msg}"
+                !msg.contains("driver unavailable") && !msg.contains("mismatch"),
+                "Case C must pass GPU manifest validation and proceed to restore: {msg}"
             );
 
             let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
             conn.write_all(&kill.encode_frame(2).unwrap()).unwrap();
             assert!(guard.wait_timeout(Duration::from_secs(10)).success());
         }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux_gpu_checkpoint_helper_tests {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+    use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
+    use rvisor_protocol::{
+        Attempt, BlobId, ExitReason, FrameHeader, JobId, PlacementEpoch, SnapshotMode,
+        SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
+        WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    };
+    use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args};
+
+    use super::UniqueTempDir;
+
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    const BROKER_ENV: &str = "RVISOR_WARDEN_GPU_CKPT_HELPER_BROKER";
+    const ARG_SEP: char = '\x1f';
+    const DRIVER: &str = "580.196.11";
+    const UUID_A: &str = "GPU-0a0b0c0d-0e0f-1011-1213-141516171819";
+    const UUID_B: &str = "GPU-1a1b1c1d-1e1f-2021-2223-242526272829";
+    const CARD_INFO_SIZE: usize = 72;
+    const ENOTTY: i32 = 25;
+
+    #[cfg(target_arch = "x86_64")]
+    const GUEST_TARGET: &str = "x86_64-unknown-linux-musl";
+    #[cfg(target_arch = "aarch64")]
+    const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
+
+    struct ChildGuard(Option<Child>);
+
+    impl ChildGuard {
+        fn wait_timeout(&mut self, timeout: Duration) -> ExitStatus {
+            let deadline = Instant::now() + timeout;
+            let child = self.0.as_mut().expect("child running");
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    self.0 = None;
+                    return status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "child timed out after {timeout:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn subproc_gpu_ckpt_helper_broker() {
+        let Ok(_kind) = std::env::var(BROKER_ENV) else {
+            return;
+        };
+        let args = std::env::var(format!("{BROKER_ENV}_ARGS")).unwrap();
+        let args: Vec<&str> = args.split(ARG_SEP).collect();
+        let opts = parse_cli_args(args).unwrap().unwrap();
+        let server =
+            BrokerServer::bind_with_executor(opts.config, Arc::new(FnExecutor(standin_driver)))
+                .expect("bind stand-in broker");
+        println!("READY stand-in");
+        server.run().expect("stand-in broker run");
+        std::process::exit(0);
+    }
+
+    fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
+        let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
+        let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
+        if !node.ends_with("nvidiactl")
+            || request != card_info
+            || block.len() != 32 * CARD_INFO_SIZE
+        {
+            return Err(ENOTTY);
+        }
+        block.fill(0);
+        let e = &mut block[0..CARD_INFO_SIZE];
+        e[0] = 1;
+        e[8] = 3;
+        e[12..14].copy_from_slice(&0x10DEu16.to_le_bytes());
+        e[14..16].copy_from_slice(&0x2330u16.to_le_bytes());
+        e[16..20].copy_from_slice(&0x300u32.to_le_bytes());
+        e[20..22].copy_from_slice(&43u16.to_le_bytes());
+        e[48..56].copy_from_slice(&(80u64 << 30).to_le_bytes());
+        e[56..60].copy_from_slice(&3u32.to_le_bytes());
+        e[60..65].copy_from_slice(b"nvhst");
+        Ok(0)
+    }
+
+    struct Broker {
+        child: ChildGuard,
+        socket: PathBuf,
+    }
+
+    impl Broker {
+        fn spawn(socket: PathBuf, allow: &Path) -> Self {
+            let args = [
+                "--socket",
+                socket.to_str().unwrap(),
+                "--arena-size",
+                "4194304",
+                "--workers",
+                "2",
+                "--allow-prefix",
+                allow.to_str().unwrap(),
+            ]
+            .join(&ARG_SEP.to_string());
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "linux_gpu_checkpoint_helper_tests::subproc_gpu_ckpt_helper_broker",
+                    "--nocapture",
+                    "--quiet",
+                ])
+                .env(BROKER_ENV, "standin")
+                .env(format!("{BROKER_ENV}_ARGS"), args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn broker");
+            let mut child = ChildGuard(Some(child));
+            let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.starts_with("READY") {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            rx.recv_timeout(TIMEOUT)
+                .expect("broker never printed READY");
+            Self { child, socket }
+        }
+
+        fn wait_exit(mut self) -> ExitStatus {
+            self.child.wait_timeout(Duration::from_secs(10))
+        }
+    }
+
+    fn stub_guest_elf() -> &'static Path {
+        static ELF: OnceLock<PathBuf> = OnceLock::new();
+        ELF.get_or_init(|| {
+            static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let out = dir.join("gpu_ckpt_stub");
+            let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let build_dir = UniqueTempDir {
+                path: dir.join(format!("gpu_ckpt_stub_build.{}.{seq}", std::process::id())),
+            };
+            fs::create_dir_all(&build_dir.path).expect("create stub build dir");
+            let partial = build_dir.path.join("gpu_ckpt_stub");
+            let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/gpu_ckpt_stub.rs");
+            let child = Command::new("rustc")
+                .args(["--edition=2024", "--target", GUEST_TARGET])
+                .args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"])
+                .args(["-C", "relocation-model=static", "-O", "-o"])
+                .arg(&partial)
+                .arg(&src)
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn rustc for gpu_ckpt_stub");
+            let status = ChildGuard(Some(child)).wait_timeout(Duration::from_secs(120));
+            assert!(
+                status.success(),
+                "rustc failed building gpu_ckpt_stub: {status}"
+            );
+            if let Err(err) = fs::rename(&partial, &out)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                panic!("install gpu_ckpt_stub: {err}");
+            }
+            out
+        })
+    }
+
+    fn standin_dev(tmp: &UniqueTempDir, name: &str) -> PathBuf {
+        let dev = tmp.path.join(name);
+        fs::create_dir_all(&dev).unwrap();
+        for node in ["nvidiactl", "nvidia-uvm", "nvidia3"] {
+            let status = Command::new("mkfifo").arg(dev.join(node)).status().unwrap();
+            assert!(status.success(), "mkfifo {node}");
+        }
+        dev
+    }
+
+    fn build_stub_spec(
+        store: &LocalDirStore,
+        tmp: &UniqueTempDir,
+        init_mode: &str,
+        install_helper: bool,
+        quiesce_cfg: &str,
+        resume_cfg: &str,
+    ) -> BlobId {
+        let root = tmp.path.join("rootfs");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        let elf = stub_guest_elf();
+        let init_dst = root.join("bin/init");
+        fs::copy(elf, &init_dst).unwrap();
+        fs::set_permissions(&init_dst, fs::Permissions::from_mode(0o755)).unwrap();
+        if install_helper {
+            let helper_dst = root.join("usr/bin/rvisor-gpu-checkpoint");
+            fs::copy(elf, &helper_dst).unwrap();
+            fs::set_permissions(&helper_dst, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("etc/ckpt-quiesce"), quiesce_cfg).unwrap();
+        fs::write(root.join("etc/ckpt-resume"), resume_cfg).unwrap();
+
+        let image = ingest_dir(
+            store,
+            &root,
+            ImageConfig::default(),
+            &IngestOptions::default(),
+        )
+        .expect("ingest stub rootfs")
+        .image_id;
+        store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image,
+                argv: vec!["/bin/init".into(), init_mode.into()],
+                env: vec!["PATH=/usr/bin:/bin".into()],
+                tty: false,
+                options: Default::default(),
+            })
+            .unwrap()
+            .0
+    }
+
+    fn gpu_spec(uuid: &str) -> String {
+        format!(
+            "minor=3,id=0x300,uuid={uuid},pci=0000:03:00.0,pci-id=10de:2330,vram=85899345920,model=NVIDIA H100 80GB HBM3"
+        )
+    }
+
+    fn spawn_warden(
+        sock: &Path,
+        blobs: &Path,
+        journal: &Path,
+        broker_sock: &Path,
+        dev_dir: &Path,
+        gpu: &str,
+    ) -> (ChildGuard, UnixStream, mpsc::Receiver<String>) {
+        fs::create_dir_all(blobs).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+        cmd.args([
+            "--control-socket",
+            sock.to_str().unwrap(),
+            "--blob-dir",
+            blobs.to_str().unwrap(),
+            "--exit-journal",
+            journal.to_str().unwrap(),
+            "--gpu-broker",
+            broker_sock.to_str().unwrap(),
+            "--nvidia-driver",
+            DRIVER,
+            "--nvidia-dev-dir",
+            dev_dir.to_str().unwrap(),
+            "--nvidia-gpu",
+            gpu,
+        ])
+        .env_remove("RVISOR_PLATFORM")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+        let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn control warden")));
+        let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = loop {
+            match UnixStream::connect(sock) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Err(err) => panic!("connect to warden control socket: {err}"),
+            }
+        };
+        conn.set_read_timeout(Some(TIMEOUT)).unwrap();
+        (guard, conn, rx)
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr).expect("read frame header");
+        let len = FrameHeader::decode(&hdr)
+            .expect("decode frame header")
+            .payload_len as usize;
+        let mut full = hdr.to_vec();
+        full.resize(FrameHeader::WIRE_LEN + len, 0);
+        stream
+            .read_exact(&mut full[FrameHeader::WIRE_LEN..])
+            .expect("read frame payload");
+        WardenControlMessage::decode_frame(&full)
+            .expect("decode control message")
+            .1
+    }
+
+    fn wait_line<F: Fn(&str) -> bool>(
+        rx: &mpsc::Receiver<String>,
+        pred: F,
+    ) -> (String, Vec<String>) {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + TIMEOUT;
+        while let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            if pred(&line) {
+                return (line, seen);
+            }
+            seen.push(line);
+        }
+        panic!("timed out waiting for stdout line; saw {seen:?}");
+    }
+
+    fn start_cold(conn: &mut UnixStream, job_id: JobId, spec_blob: BlobId) {
+        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: 60_000,
+        });
+        conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+        assert_eq!(read_frame(conn), WardenControlMessage::Ready);
+    }
+
+    fn gpu_snapshot_req(mode: SnapshotMode) -> WardenControlMessage {
+        WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode,
+            parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
+        })
+    }
+
+    fn terminate_and_wait(conn: &mut UnixStream, seq: u64, guard: &mut ChildGuard, broker: Broker) {
+        let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        conn.write_all(&kill.encode_frame(seq).unwrap()).unwrap();
+        let exit = loop {
+            if let WardenControlMessage::Exited(rec) = read_frame(conn) {
+                break rec.reason;
+            }
+        };
+        assert_eq!(exit, ExitReason::Killed);
+        assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+        assert!(broker.wait_exit().success());
+    }
+
+    #[test]
+    fn gpu_helper_quiesce_ok_commits_and_resumes_live() {
+        let tmp = UniqueTempDir::new("gpu-helper-live-ok");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "idle",
+            true,
+            "0\nok: quiesce 1 processes (pids=1)\n",
+            "0\nok: resume 1 processes (restored=1 unlocked=1)\n",
+        );
+
+        let gpu = gpu_spec(UUID_A);
+        let (mut guard, mut conn, lines) = spawn_warden(
+            &tmp.path.join("control.sock"),
+            &blobs,
+            &tmp.path.join("exit.journal"),
+            &broker.socket,
+            &dev,
+            &gpu,
+        );
+        start_cold(&mut conn, JobId::new(20, 1), spec);
+        let _ = wait_line(&lines, |l| l == "READY");
+
+        conn.write_all(
+            &gpu_snapshot_req(SnapshotMode::Fork)
+                .encode_frame(2)
+                .unwrap(),
+        )
+        .unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::SnapshotCommitted(c) => {
+                assert!(c.captured_parts.contains(ProtoParts::GPU));
+                assert!(c.captured_parts.contains(ProtoParts::MEMORY));
+            }
+            other => panic!("expected SnapshotCommitted, got {other:?}"),
+        }
+
+        let (q_line, _) = wait_line(&lines, |l| l.starts_with("HELPER_CALL:quiesce "));
+        assert!(q_line.contains("--timeout-ms"), "{q_line}");
+        let (r_line, _) = wait_line(&lines, |l| l.starts_with("HELPER_CALL:resume"));
+        assert_eq!(r_line, "HELPER_CALL:resume");
+
+        terminate_and_wait(&mut conn, 3, &mut guard, broker);
+    }
+
+    #[test]
+    fn gpu_helper_quiesce_exit4_refuses_without_resume() {
+        let tmp = UniqueTempDir::new("gpu-helper-exit4");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "idle",
+            true,
+            "4\nnot_supported: managed memory active\n",
+            "0\nok: resume\n",
+        );
+
+        let gpu = gpu_spec(UUID_A);
+        let (mut guard, mut conn, lines) = spawn_warden(
+            &tmp.path.join("control.sock"),
+            &blobs,
+            &tmp.path.join("exit.journal"),
+            &broker.socket,
+            &dev,
+            &gpu,
+        );
+        start_cold(&mut conn, JobId::new(20, 2), spec);
+        let _ = wait_line(&lines, |l| l == "READY");
+
+        conn.write_all(
+            &gpu_snapshot_req(SnapshotMode::Fork)
+                .encode_frame(2)
+                .unwrap(),
+        )
+        .unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::Error { message, .. } => {
+                assert!(message.contains("quiesce"), "{message}");
+                assert!(message.contains("not checkpointable"), "{message}");
+                assert!(message.contains("exit 4"), "{message}");
+                assert!(
+                    message.contains("not_supported: managed memory active"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // Issue a second snapshot; seeing a second quiesce call with no resume in between
+        // proves deterministically that exit 4 did not run resume.
+        conn.write_all(
+            &gpu_snapshot_req(SnapshotMode::Fork)
+                .encode_frame(3)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut conn),
+            WardenControlMessage::Error { .. }
+        ));
+
+        let (q1, before1) = wait_line(&lines, |l| l.starts_with("HELPER_CALL:"));
+        assert!(q1.starts_with("HELPER_CALL:quiesce "), "{q1} ({before1:?})");
+        let (q2, before2) = wait_line(&lines, |l| l.starts_with("HELPER_CALL:"));
+        assert!(
+            q2.starts_with("HELPER_CALL:quiesce "),
+            "resume must not run after exit 4; saw {q2} ({before2:?})"
+        );
+
+        terminate_and_wait(&mut conn, 4, &mut guard, broker);
+    }
+
+    #[test]
+    fn gpu_helper_quiesce_exit3_refuses_lock_timeout() {
+        let tmp = UniqueTempDir::new("gpu-helper-exit3");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "idle",
+            true,
+            "3\nlock_timeout: pid 1 lock timed out; undo ok\n",
+            "0\nok: resume\n",
+        );
+
+        let gpu = gpu_spec(UUID_A);
+        let (mut guard, mut conn, lines) = spawn_warden(
+            &tmp.path.join("control.sock"),
+            &blobs,
+            &tmp.path.join("exit.journal"),
+            &broker.socket,
+            &dev,
+            &gpu,
+        );
+        start_cold(&mut conn, JobId::new(20, 3), spec);
+        let _ = wait_line(&lines, |l| l == "READY");
+
+        conn.write_all(
+            &gpu_snapshot_req(SnapshotMode::Fork)
+                .encode_frame(2)
+                .unwrap(),
+        )
+        .unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::Error { message, .. } => {
+                assert!(message.contains("quiesce"), "{message}");
+                assert!(message.contains("lock timeout"), "{message}");
+                assert!(message.contains("exit 3"), "{message}");
+                assert!(
+                    message.contains("lock_timeout: pid 1 lock timed out; undo ok"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        terminate_and_wait(&mut conn, 3, &mut guard, broker);
+    }
+
+    #[test]
+    fn gpu_helper_missing_refuses_snapshot() {
+        let tmp = UniqueTempDir::new("gpu-helper-missing");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(&store, &tmp, "idle", false, "", "");
+
+        let gpu = gpu_spec(UUID_A);
+        let (mut guard, mut conn, lines) = spawn_warden(
+            &tmp.path.join("control.sock"),
+            &blobs,
+            &tmp.path.join("exit.journal"),
+            &broker.socket,
+            &dev,
+            &gpu,
+        );
+        start_cold(&mut conn, JobId::new(20, 4), spec);
+        let _ = wait_line(&lines, |l| l == "READY");
+
+        for seq in [2u64, 3] {
+            conn.write_all(
+                &gpu_snapshot_req(SnapshotMode::Fork)
+                    .encode_frame(seq)
+                    .unwrap(),
+            )
+            .unwrap();
+            match read_frame(&mut conn) {
+                WardenControlMessage::Error { message, .. } => {
+                    assert!(message.contains("quiesce"), "{message}");
+                    assert!(
+                        message.contains(rvisor_warden_gpu::driver_layer::CHECKPOINT_HELPER_BIN)
+                            && message.contains("missing"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected Error, got {other:?}"),
+            }
+        }
+
+        terminate_and_wait(&mut conn, 4, &mut guard, broker);
+    }
+
+    #[test]
+    fn gpu_helper_snapshot_failure_after_quiesce_runs_rollback_resume() {
+        let tmp = UniqueTempDir::new("gpu-helper-snap-fail");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        // Guest holds `/dev/nvidiactl` open; stand-in quiesce returns 0 without closing it,
+        // so `FsSnapshotGuard` (with `allow_gpu_dev_fds = false`) refuses the snapshot and
+        // `take_snapshot` must run rollback `resume`.
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "hold-gpu-fd",
+            true,
+            "0\nok: quiesce 1 processes (pids=1)\n",
+            "0\nok: resume 1 processes (restored=1 unlocked=1)\n",
+        );
+
+        let gpu = gpu_spec(UUID_A);
+        let (mut guard, mut conn, lines) = spawn_warden(
+            &tmp.path.join("control.sock"),
+            &blobs,
+            &tmp.path.join("exit.journal"),
+            &broker.socket,
+            &dev,
+            &gpu,
+        );
+        start_cold(&mut conn, JobId::new(20, 5), spec);
+        let _ = wait_line(&lines, |l| l == "READY");
+
+        conn.write_all(
+            &gpu_snapshot_req(SnapshotMode::Fork)
+                .encode_frame(2)
+                .unwrap(),
+        )
+        .unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::Error { message, .. } => {
+                assert!(
+                    message.contains("unsupported") || message.contains("refused"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error from FsSnapshotGuard/VfsSnapshot, got {other:?}"),
+        }
+
+        let (q_line, _) = wait_line(&lines, |l| l.starts_with("HELPER_CALL:quiesce "));
+        assert!(q_line.contains("--timeout-ms"), "{q_line}");
+        let (r_line, _) = wait_line(&lines, |l| l.starts_with("HELPER_CALL:resume"));
+        assert_eq!(r_line, "HELPER_CALL:resume");
+
+        terminate_and_wait(&mut conn, 3, &mut guard, broker);
+    }
+
+    #[test]
+    fn gpu_helper_resume_failure_after_live_snapshot_ends_sandbox() {
+        let tmp = UniqueTempDir::new("gpu-helper-resume-fail");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "idle",
+            true,
+            "0\nok: quiesce 1 processes (pids=1)\n",
+            "1\nfailed: pid 1 restore: CUDA_ERROR_UNKNOWN\n",
+        );
+
+        let gpu = gpu_spec(UUID_A);
+        let (mut guard, mut conn, lines) = spawn_warden(
+            &tmp.path.join("control.sock"),
+            &blobs,
+            &tmp.path.join("exit.journal"),
+            &broker.socket,
+            &dev,
+            &gpu,
+        );
+        start_cold(&mut conn, JobId::new(20, 6), spec);
+        let _ = wait_line(&lines, |l| l == "READY");
+
+        conn.write_all(
+            &gpu_snapshot_req(SnapshotMode::Fork)
+                .encode_frame(2)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mut saw_error: Option<String> = None;
+        let mut saw_exit: Option<ExitReason> = None;
+        while saw_error.is_none() || saw_exit.is_none() {
+            match read_frame(&mut conn) {
+                WardenControlMessage::Error { message, .. } => saw_error = Some(message),
+                WardenControlMessage::Exited(rec) => saw_exit = Some(rec.reason),
+                other => panic!("unexpected frame after resume failure: {other:?}"),
+            }
+        }
+        let msg = saw_error.unwrap();
+        assert!(msg.contains("resume"), "{msg}");
+        assert!(msg.contains("exit 1"), "{msg}");
+        assert!(
+            msg.contains("failed: pid 1 restore: CUDA_ERROR_UNKNOWN"),
+            "{msg}"
+        );
+        assert_eq!(saw_exit.unwrap(), ExitReason::Killed);
+
+        drop(conn);
+        assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+        assert!(broker.wait_exit().success());
+    }
+
+    #[test]
+    fn gpu_helper_restore_runs_resume_with_uuid_remap() {
+        let tmp = UniqueTempDir::new("gpu-helper-restore-map");
+        let dev1 = standin_dev(&tmp, "dev1");
+        let broker1 = Broker::spawn(tmp.path.join("gpuio1.sock"), &dev1);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "idle",
+            true,
+            "0\nok: quiesce 1 processes (pids=1)\n",
+            "0\nok: resume 1 processes (restored=1 unlocked=1)\n",
+        );
+
+        let job_id = JobId::new(20, 7);
+        let gpu1 = gpu_spec(UUID_A);
+        let (mut guard1, mut conn1, lines1) = spawn_warden(
+            &tmp.path.join("control1.sock"),
+            &blobs,
+            &tmp.path.join("exit1.journal"),
+            &broker1.socket,
+            &dev1,
+            &gpu1,
+        );
+        start_cold(&mut conn1, job_id, spec);
+        let _ = wait_line(&lines1, |l| l == "READY");
+
+        conn1
+            .write_all(
+                &gpu_snapshot_req(SnapshotMode::Stop)
+                    .encode_frame(2)
+                    .unwrap(),
+            )
+            .unwrap();
+        let manifest = match read_frame(&mut conn1) {
+            WardenControlMessage::SnapshotCommitted(c) => c.manifest,
+            other => panic!("expected SnapshotCommitted for Stop, got {other:?}"),
+        };
+        let kill1 = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        conn1.write_all(&kill1.encode_frame(3).unwrap()).unwrap();
+        loop {
+            if let WardenControlMessage::Exited(_) = read_frame(&mut conn1) {
+                break;
+            }
+        }
+        drop(conn1);
+        assert!(guard1.wait_timeout(Duration::from_secs(10)).success());
+        assert!(broker1.wait_exit().success());
+        for line in lines1.try_iter() {
+            assert!(
+                !line.starts_with("HELPER_CALL:resume"),
+                "Stop snapshot must not run resume on source warden: {line}"
+            );
+        }
+
+        // Restore in a fresh warden + broker with a different target GPU UUID (`UUID_B`).
+        let dev2 = standin_dev(&tmp, "dev2");
+        let broker2 = Broker::spawn(tmp.path.join("gpuio2.sock"), &dev2);
+        let gpu2 = gpu_spec(UUID_B);
+        let (mut guard2, mut conn2, lines2) = spawn_warden(
+            &tmp.path.join("control2.sock"),
+            &blobs,
+            &tmp.path.join("exit2.journal"),
+            &broker2.socket,
+            &dev2,
+            &gpu2,
+        );
+        let restore = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id,
+            worker_id: 2,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+            manifest,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: 60_000,
+        });
+        conn2.write_all(&restore.encode_frame(1).unwrap()).unwrap();
+        assert_eq!(read_frame(&mut conn2), WardenControlMessage::Ready);
+
+        let expected = format!("HELPER_CALL:resume --map {UUID_A}={UUID_B}");
+        let (r_line, _) = wait_line(&lines2, |l| l.starts_with("HELPER_CALL:resume"));
+        assert_eq!(r_line, expected);
+
+        terminate_and_wait(&mut conn2, 2, &mut guard2, broker2);
+    }
+
+    #[test]
+    fn gpu_helper_restore_resume_failure_fails_start() {
+        let tmp = UniqueTempDir::new("gpu-helper-restore-fail");
+        let dev1 = standin_dev(&tmp, "dev1");
+        let broker1 = Broker::spawn(tmp.path.join("gpuio1.sock"), &dev1);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "idle",
+            true,
+            "0\nok: quiesce 1 processes (pids=1)\n",
+            "1\nfailed: restore rejected on target\n",
+        );
+
+        let job_id = JobId::new(20, 8);
+        let gpu1 = gpu_spec(UUID_A);
+        let (mut guard1, mut conn1, lines1) = spawn_warden(
+            &tmp.path.join("control1.sock"),
+            &blobs,
+            &tmp.path.join("exit1.journal"),
+            &broker1.socket,
+            &dev1,
+            &gpu1,
+        );
+        start_cold(&mut conn1, job_id, spec);
+        let _ = wait_line(&lines1, |l| l == "READY");
+
+        conn1
+            .write_all(
+                &gpu_snapshot_req(SnapshotMode::Stop)
+                    .encode_frame(2)
+                    .unwrap(),
+            )
+            .unwrap();
+        let manifest = match read_frame(&mut conn1) {
+            WardenControlMessage::SnapshotCommitted(c) => c.manifest,
+            other => panic!("expected SnapshotCommitted for Stop, got {other:?}"),
+        };
+        let kill1 = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        conn1.write_all(&kill1.encode_frame(3).unwrap()).unwrap();
+        loop {
+            if let WardenControlMessage::Exited(_) = read_frame(&mut conn1) {
+                break;
+            }
+        }
+        drop(conn1);
+        assert!(guard1.wait_timeout(Duration::from_secs(10)).success());
+        assert!(broker1.wait_exit().success());
+
+        let dev2 = standin_dev(&tmp, "dev2");
+        let broker2 = Broker::spawn(tmp.path.join("gpuio2.sock"), &dev2);
+        let gpu2 = gpu_spec(UUID_B);
+        let (mut guard2, mut conn2, _lines2) = spawn_warden(
+            &tmp.path.join("control2.sock"),
+            &blobs,
+            &tmp.path.join("exit2.journal"),
+            &broker2.socket,
+            &dev2,
+            &gpu2,
+        );
+        let restore = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id,
+            worker_id: 2,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+            manifest,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: 60_000,
+        });
+        conn2.write_all(&restore.encode_frame(1).unwrap()).unwrap();
+        match read_frame(&mut conn2) {
+            WardenControlMessage::Error { message, .. } => {
+                assert!(message.contains("resume"), "{message}");
+                assert!(message.contains("exit 1"), "{message}");
+                assert!(
+                    message.contains("failed: restore rejected on target"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error on restore resume failure, got {other:?}"),
+        }
+
+        // Warden returned to Idle (no sandbox running) and exits cleanly on Terminate
+        // without emitting `Exited`.
+        let kill2 = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        conn2.write_all(&kill2.encode_frame(2).unwrap()).unwrap();
+        drop(conn2);
+        assert!(guard2.wait_timeout(Duration::from_secs(10)).success());
+        assert!(broker2.wait_exit().success());
+    }
+
+    #[test]
+    fn gpu_snapshot_does_not_arm_gate_or_deadlock_concurrent_gpu_open() {
+        let tmp = UniqueTempDir::new("gpu-snapshot-no-gate-deadlock");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let blobs = tmp.path.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let spec = build_stub_spec(
+            &store,
+            &tmp,
+            "churn-gpu-fd",
+            true,
+            "0\nok: quiesce 1 processes (pids=1)\n",
+            "0\nok: resume 1 processes (pids=1)\n",
+        );
+
+        let gpu = gpu_spec(UUID_A);
+        let (mut guard, mut conn, lines) = spawn_warden(
+            &tmp.path.join("control.sock"),
+            &blobs,
+            &tmp.path.join("exit.journal"),
+            &broker.socket,
+            &dev,
+            &gpu,
+        );
+        conn.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        start_cold(&mut conn, JobId::new(20, 9), spec);
+        let _ = wait_line(&lines, |l| l == "READY");
+
+        conn.write_all(
+            &gpu_snapshot_req(SnapshotMode::Fork)
+                .encode_frame(2)
+                .unwrap(),
+        )
+        .unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::SnapshotCommitted(_) | WardenControlMessage::Error { .. } => {}
+            other => panic!("expected SnapshotCommitted or Error without STW hang, got {other:?}"),
+        }
+
+        let _ = wait_line(&lines, |l| l.starts_with("HELPER_CALL:quiesce "));
+        let _ = wait_line(&lines, |l| l == "HELPER_CALL:resume");
+
+        terminate_and_wait(&mut conn, 3, &mut guard, broker);
     }
 }

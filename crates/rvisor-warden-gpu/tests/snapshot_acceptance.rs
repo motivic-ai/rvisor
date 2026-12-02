@@ -309,24 +309,24 @@ fn restore_enforces_exact_card_model_pci_id_and_driver_version_match() {
         )
         .unwrap();
 
-    // 1. Different model name -> rejected.
-    let mut wrong_model = h100_gpu(0, 0x100, 0x22);
-    wrong_model.model_name = "NVIDIA A100 80GB SXM4".into();
+    // 1. Different display model_name with matching PCI IDs / driver / MIG profile -> accepted.
+    let mut alt_model = h100_gpu(0, 0x100, 0x22);
+    alt_model.model_name = "H100 80GB (alternate spelling)".into();
     let p1 = NvidiaProxy::new(
-        MockNvidiaBroker::new(vec![wrong_model.clone()]),
-        vec![wrong_model],
+        MockNvidiaBroker::new(vec![alt_model.clone()]),
+        vec![alt_model],
         CapabilityMask::DEFAULT_COMPUTE,
     );
-    assert!(matches!(
+    assert!(
         orch.restore_from_snapshot(
             &image,
             &p1,
             &mut MockSandboxProcessControl::new(1024 * 1024, 0),
             &mut MockCudaCheckpointDriver::new(true),
             None,
-        ),
-        Err(SnapshotError::HardwareMismatch { .. })
-    ));
+        )
+        .is_ok()
+    );
 
     // 2. Different PCI device ID -> rejected.
     let mut wrong_pci = h100_gpu(0, 0x100, 0x33);

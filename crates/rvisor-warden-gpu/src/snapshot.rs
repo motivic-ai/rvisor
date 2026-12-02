@@ -163,14 +163,6 @@ impl DeviceRemapping {
 
         let mut uuid_map = BTreeMap::new();
         for (idx, (&old_uuid, target)) in source.gpu_uuids.iter().zip(target_gpus).enumerate() {
-            if target.model_name != source.model_name {
-                return Err(SnapshotError::HardwareMismatch {
-                    reason: format!(
-                        "GPU {idx} model mismatch: snapshot `{}`, target `{}`",
-                        source.model_name, target.model_name
-                    ),
-                });
-            }
             if target.pci_vendor_id != source.pci_vendor_id
                 || target.pci_device_id != source.pci_device_id
             {

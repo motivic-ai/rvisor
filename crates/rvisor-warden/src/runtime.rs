@@ -1025,6 +1025,7 @@ impl RunningSandbox {
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
             guest_cgroup_dir: fs_override.guest_cgroup_dir,
             export_root_at_exit: fs_override.export_root_at_exit,
+            gpus: fs_override.gpus,
             ..SandboxFsConfig::default()
         };
 
@@ -1985,7 +1986,6 @@ impl RunningSandbox {
     pub fn has_tty(&self) -> bool {
         self.tty.is_some()
     }
-
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
     /// foreground process group gets `SIGWINCH`. Does nothing without a terminal.
     pub fn resize_tty(&self, size: TtySize) {
