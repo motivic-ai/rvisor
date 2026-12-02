@@ -14,7 +14,7 @@ use rvisor_infra_log::raft::{
     RaftPeerMtlsConfig, RaftRpc, ReplicatedLog, ReplicatedShardLog, StateMachine, TcpTransport,
     WalDurability,
 };
-use rvisor_infra_log::{LogMtlsConfig, LogPeerRole, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2};
+use rvisor_infra_log::{LogMtlsConfig, LogPeerRole, SHARD_SM_VERSION_V2};
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_ROOT_TTL_SECS, MtlsTcpAcceptor, MtlsTcpConnector,
     PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TwoLoopAuthority,
@@ -654,9 +654,8 @@ fn mtls_replicated_shard_log_capability_probe_succeeds_over_tls_and_fails_closed
     let mut shards = Vec::new();
     for ((id, b), mtls) in bound.into_iter().zip(mtls_cfgs) {
         let cfg = fast_raft_config(id, cluster.clone(), dir.child(&format!("s{id}")), mtls);
-        let shard =
-            ReplicatedShardLog::spawn_with_version(shard_id, cfg, Some(b), SHARD_SM_VERSION_V2)
-                .expect("spawn mTLS ReplicatedShardLog");
+        let shard = ReplicatedShardLog::spawn(shard_id, cfg, Some(b))
+            .expect("spawn mTLS ReplicatedShardLog");
         shards.push(shard);
     }
 
@@ -677,24 +676,31 @@ fn mtls_replicated_shard_log_capability_probe_succeeds_over_tls_and_fails_closed
         found.expect("shard leader elected")
     };
 
-    // Multi-voter shards start applied at V1 and discover peer V2 capability via mTLS "RVCP" probe.
+    // The group runs at V2, so the leader admits a learner only once the "RVCP" probe has told
+    // it the learner supports V2. Both ends of that probe speak mTLS here.
     assert_eq!(
         shards[leader_idx]
             .applied_state_machine_version()
             .expect("applied version"),
-        SHARD_SM_VERSION_V1
-    );
-    assert_eq!(
-        shards[leader_idx].effective_version(),
-        SHARD_SM_VERSION_V2,
-        "mTLS ReplicatedShardLog must discover peer V2 capability over TLS 1.3 RVCP probe"
-    );
-    assert_eq!(
-        shards[leader_idx]
-            .ensure_effective_version_activated()
-            .expect("activate V2"),
         SHARD_SM_VERSION_V2
     );
+    let (_svid, _res, mtls4) = make_log_raft_mtls(&auth, SHARD_0, "shard-node-4", now);
+    let bound4 =
+        ReplicatedShardLog::bind_ephemeral_with_mtls(mtls4.clone()).expect("bind mTLS learner");
+    let addr4 = bound4.addr;
+    let mut cluster4 = cluster;
+    cluster4.learners.push(4);
+    cluster4.addrs.push((4, addr4));
+    let learner = ReplicatedShardLog::spawn(
+        shard_id,
+        fast_raft_config(4, cluster4, dir.child("s4"), mtls4),
+        Some(bound4),
+    )
+    .expect("spawn mTLS learner");
+    shards[leader_idx]
+        .add_learner(4, addr4)
+        .expect("the leader must learn the learner's version over the TLS 1.3 RVCP probe");
+    shards.push(learner);
 
     // Fail-closed check: a plaintext "RVCP" probe against an mTLS shard listener must NOT receive
     // a capability reply.
