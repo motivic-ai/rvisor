@@ -2078,6 +2078,7 @@ fn reserve_and_spawn_slots<F>(
     loaded: &LoadedEntry,
     live_replicas: Vec<TrackedReplica>,
     new_desired: u32,
+    restore_desired_on_error: bool,
     needed: usize,
     spec_digest: Digest,
     skipped_slots: &mut u32,
@@ -2089,6 +2090,7 @@ where
     let Some(stored_rev) = loaded.entry.revisions.get(&revision) else {
         return Err(not_found("function revision not found"));
     };
+    let orig_desired = stored_rev.desired_replicas;
     let start_slot = stored_rev.next_replica_slot;
     let Some(end_slot) = start_slot.checked_add(needed as u64) else {
         return Err(bad_request("replica slot counter overflow"));
@@ -2129,6 +2131,12 @@ where
         apply_spawn_batch_to_revision(rev_mut, &batch);
     }
     if let Some(err_resp) = batch.error {
+        if restore_desired_on_error
+            && let Some(rev_mut) = done_entry.revisions.get_mut(&revision)
+            && rev_mut.pending_slots.is_empty()
+        {
+            rev_mut.desired_replicas = orig_desired;
+        }
         if done_entry != intent_entry
             && let Err(CasEntryError::CasMismatch { current: fresh }) =
                 state
@@ -2309,6 +2317,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     &loaded,
                     live.iter().map(|(r, _)| *r).collect(),
                     clamped_desired,
+                    false,
                     needed,
                     spec_digest,
                     &mut skipped_slots,
@@ -3066,6 +3075,7 @@ fn handle_rollback_function(
                         &loaded,
                         live.iter().map(|(r, _)| *r).collect(),
                         target_desired,
+                        true,
                         needed,
                         spec_digest,
                         &mut skipped_slots,
