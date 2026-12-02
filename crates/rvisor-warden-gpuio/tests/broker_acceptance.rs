@@ -120,21 +120,33 @@ impl BrokerChild {
 
         let mut child = cmd.spawn().expect("spawn rvisor-warden-gpuio binary");
         let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
-        reader
-            .read_line(&mut ready_line)
-            .expect("read broker readiness line");
-        assert!(
-            ready_line.starts_with("READY "),
-            "expected READY line from broker, got: `{ready_line}`"
-        );
-
-        Self {
+        let mut broker = Self {
             child: Some(child),
             socket_path,
-            ready_line,
-        }
+            ready_line: String::new(),
+        };
+        BufReader::new(stdout)
+            .read_line(&mut broker.ready_line)
+            .expect("read broker readiness line");
+        assert!(
+            broker.ready_line.starts_with("READY "),
+            "expected READY line from broker, got: `{}`",
+            broker.ready_line
+        );
+        broker
+    }
+
+    /// The broker's connection threads: one for each connection whose handler has not returned.
+    fn conn_threads(&self) -> usize {
+        let pid = self.child.as_ref().expect("child still tracked").id();
+        fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("list broker threads")
+            .filter_map(Result::ok)
+            .filter(|task| {
+                fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|comm| comm.starts_with("gpuio-conn-"))
+            })
+            .count()
     }
 
     fn socket_path(&self) -> &Path {
@@ -1227,14 +1239,24 @@ fn abandon_by_a_demoted_warden_leaves_the_new_actives_descriptors() {
     let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
     warden_b.commit_active().unwrap();
     assert_eq!(warden_a.get_state().unwrap().your_role, WardenRole::Demoted);
+    assert_eq!(broker.conn_threads(), 2);
 
     warden_a.abandon();
     assert_eq!(warden_a.close_fd(pipe_bfd), Err(BrokerError::Closed));
     assert_eq!(
         notified_within(&notifier_a, 2000),
         Some(0),
-        "EOF once the broker has ended the abandoned connection"
+        "EOF once the broker has seen the abandoned connection end"
     );
+    // The handler drops its notifier before it detaches the connection, so wait for it to return.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while broker.conn_threads() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned connection's handler did not return"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 
     let st = warden_b.get_state().unwrap();
     assert!(st.has_active);
