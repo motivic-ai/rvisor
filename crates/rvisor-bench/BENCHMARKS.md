@@ -6259,10 +6259,12 @@ T 14:20:54 MemFree:181619 Cached:38082 Dirty:22 Writeback:0 Shmem:314 AnonHugePa
 
 </details>
 
-## GPU restore under a fault on one card: `Terminate` mid-restore, a stopped broker, and the helper's bound (`cargo xtask bench gpu-parity --restore-fault`, issue 2138)
+## GPU restore under a fault on one card: `Terminate` before the start is answered, a stopped broker, and the helper's bound (`cargo xtask bench gpu-parity --restore-fault`, issue 2138)
 
-The parity scoreboard of the record above with one fault injected into the restore from the stop snapshot while it
-still reads from storage, and the same restores without a fault. The first chain (commands 1 to 11) is on three
+The parity scoreboard of the record above with one fault sent a set time after the start of the restore from the
+stop snapshot (10 s; 30 s in command 8) to a warden that had not yet answered the start, and the same
+restores without a fault. The driver observes that order and the kind of the answer; it does not observe which
+phase the restore was in when the fault reached it ("What the checks do not establish" below). The first chain (commands 1 to 11) is on three
 wardens: the warden built at `ccd92d24` ("base"), and two commits that were then on pull request 2174 (kernel
 swath) passed with `--warden`; a second chain (commands 12 to 17), a third (commands 18 to 21) and a fourth (commands 22 to 25) follow further down. `--restore-fault` exists only in
 the Warden column, and every invocation here selected the Warden column only.
@@ -6344,15 +6346,24 @@ Two checks were added after the second chain, in answer to reviews of the mode's
 the destination's warden is not seen running, by its pidfd, just before the fault's timestamp: a start answered
 early by a warden that then ended could otherwise pass a `stall-broker` row if the harness read the answer late.
 And a warden or a broker that the harness has to kill is waited for at most 10 s; one that is not reaped by then,
-or whose wait fails, fails the row and is left behind. Commands 20 and 21 below ran a first form of both, at
+or whose wait fails, fails the row with its pid in the error and stays with its guard, which waits for it once
+more, for the same time, when it is dropped. Commands 20 and 21 below ran a first form of both, at
 `8737470c`: there the warden was looked at before the harness read the tree's storage counters, not after, and a
-wait that failed counted as a reap. The form described here is `7cb83b6b`; commands 22 to 25 ran it.
+wait that failed counted as a reap. Commands 22 to 25 ran the form of `7cb83b6b`, in which a process that was not
+reaped was given up at once and the error did not name it. No command ran the form described here, which is the
+head's; the two differ only where a reap fails, and a row with a failed reap does not pass.
 
 What the checks do not establish:
 
-- **The kind of the answer, not its cause.** Any `Error` with the start's correlation id passes, whatever its
-  text, and in `terminate` mode so does an `Exited` for the job, whatever its reason. The text of each answer is in
-  the tables.
+- **The kind of the answer, not its cause, and not the phase of the restore at the fault.** Any `Error` with the
+  start's correlation id passes, whatever its text, and in `terminate` mode so does an `Exited` for the job,
+  whatever its reason. Before the fault the driver sleeps, records the destination's process tree, reads the
+  tree's storage counters and sees the warden running; `fault_read_bytes` is what the tree had read from storage by
+  then, and a passing row may have none. A recording that fails, or a warden not seen running, fails the row, and
+  the fault is sent all the same. An error that the warden had already produced for another reason, and that the
+  harness reads after its fault stamp, would pass. The text of each answer is in the tables: in the passing
+  `terminate` rows here it is `GPU resume cancelled`, in the passing `stall-broker` rows
+  `checkpoint helper timed out`. That text is evidence for these runs and not something a passing row requires.
 - **The times are the harness's observations.** `fault_to_reply_ms` runs from just before the harness's injection
   call to its read of the answer returning. `fault_to_exit_ms` runs to the harness's poll seeing the exit; that poll
   starts once the read has returned, the injecting thread has been joined and, in `stall-broker` mode, the cleanup
@@ -6599,8 +6610,10 @@ the same day on the same machine and card:
   checks' first form (`8737470c`). In both the warden exited by itself within its 30 s, so the harness did not
   kill it; the broker's reap raised no error. In command 21 the helper's failure line is
   215,756 ms into the resume, against
-  10,044 ms from the start to the fault, so that warden was running at the fault
-  whatever the check says; command 20 has only the check for that. The rows show that the
+  10,044 ms from before the start was sent to the fault's stamp, and in command
+  20 it is 10,052 ms against
+  10,044 ms, so both wardens were running at that stamp whatever the check
+  says. Neither comparison shows when the fault was delivered. The rows show that the
   checks do not fail a passing row, and nothing about the cases they are for. Those have one unit test
   (`a_warden_that_exited_before_the_fault_fails_the_recording`: a child that has exited fails the recording, and a
   killed child is reaped). A process that stays after the kill has no test.
@@ -6681,17 +6694,19 @@ of the sandbox's file system abandons the broker connection after its descriptor
   802 ms at 16 GiB). After that result the kernel lead kept the bound and its
   180 s default (issue 2138). One invocation each: a completion against a refusal, not a difference of times, and
   not the least time such a restore takes on this host.
-- **Checked likewise: `Terminate` cancels a restore that is reading.** Commands 1 and 8 were answered with an
-  `Error` 699 ms and 1,500 ms after
-  the `Terminate`; the base (command 2) answered `Ready` after 24,417 ms. On
+- **Checked likewise: a `Terminate` sent 10 s (command 8: 30 s) after the start, before any answer, was answered
+  with a cancellation.** Commands 1 and 8 were answered with an
+  `Error` (`GPU resume cancelled`) 699 ms and 1,500 ms after
+  the `Terminate`, with 978 MiB and 3,587 MiB read from storage by the destination before it; the base (command 2) answered `Ready` after 24,417 ms. On
   "answer first" the two invocations took 693 ms and
   690 ms. Three passing observations at 4 GiB in the first chain (commands 1, 9 and 11); whether the two wardens
   differ here is not established by them. The kernel lead states that on this path the answer follows the teardown
   on "answer first" too.
 - **Checked on a card, at 4 GiB, twice: with the abandon call a stopped broker did not hold the warden** (the
   second chain: the row passes in both invocations on `6da54c28`, and fails on the base of the same scoreboard).
-  On "answer first" alone the start is answered and the process ends with status 1. The row also passes twice on
-  the successor `fad319c8` (the third and fourth chains) and once on its successor `206c3414` (the fourth chain).
+  On "answer first" alone the start is answered and the process ends with status 1. The row also passes three times on
+  the successor `fad319c8` (commands 18 and 21 in the third chain, command 23 in the fourth) and once on its
+  successor `206c3414` (command 24).
   The client-side call is pull request 2206, merged to `main` between the third and the fourth chain; the call
   site is pull request 2291, not on `main` when this was written and with a further head expected.
 - **Open: 180 s as the value of the bound.** Nothing here varies it.
@@ -6708,8 +6723,9 @@ of the sandbox's file system abandons the broker connection after its descriptor
   whose diagnostic cannot be written; a second guest process inside a broker call at the kill; and the head
   that follows `206c3414` on pull request 2291.
 - The fault mode's two added checks in the cases they are for: a destination warden that has exited before the
-  fault, and a warden or broker that does not die on `SIGKILL`. Commands 22 to 25 ran their final form and none
-  reached either case.
+  fault, and a warden or broker that does not die on `SIGKILL`. No command reached either case. The second has a
+  unit test only for a wait that is too short for a child that does die
+  (`a_child_not_reaped_in_time_stays_with_its_guard`).
 - Repeats: every condition ran once, except three that ran twice on one scoreboard: `terminate` at 4 GiB on
   "answer first" (commands 9 and 11), and `stall-broker` and `terminate` at 4 GiB on "abandon" (commands 12 and 14,
   13 and 15). On `fad319c8` each ran once on each of three scoreboards (commands 18, 21 and 23; 19, 20 and 22), and
@@ -6717,6 +6733,21 @@ of the sandbox's file system abandons the broker connection after its descriptor
 - The native and `runsc` columns: the fault mode has none, and the four invocations without a fault did not select
   them. Another machine, a second card, MIG, arm64, bare metal.
 - Runs of an earlier, unpushed version of the fault mode are on issue 2138 as claims and are not part of this record.
+
+8 whole-number values of passing rows in this section come from a value that the scoreboard's text output
+prints as `.5`, so the rounding cannot be redone from the raw output below (a failed row has its values there).
+Their values in the `--json` file of the command, by the author's account (the files are not in this record):
+
+| command | metric | value in the `--json` file | as written here |
+|---|---|---|---|
+| 1 | `fault_after_ms` | 10043.546761 | 10,044 |
+| 1 | `fault_to_exit_ms` | 709.540123 | 710 |
+| 5 | `live_restore_to_ready_ms` | 311276.466034 | 311,276 |
+| 6 | `live_interruption_ms` | 100083.477149 | 100,083 |
+| 7 | `live_restore_to_ready_ms` | 127337.48087799999 | 127,337 |
+| 14 | `fault_to_reply_ms` | 206809.52351199999 | 206,810 |
+| 20 | `backing_read_bytes` | 1024966656 | 977 MiB |
+| 24 | `fault_to_reply_ms` | 207738.512298 | 207,739 |
 
 <details>
 <summary>Raw output of the eleven invocations in the order they ran, verbatim except that build-progress lines are left out and absolute paths are replaced by `<checkout>`, `<out>`, `<bound>` and `<answer>`; after each failed invocation, the values of its row in the `--json` file (click to expand)</summary>

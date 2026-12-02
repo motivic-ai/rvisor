@@ -2426,6 +2426,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_child_not_reaped_in_time_stays_with_its_guard() {
+        let mut child = ChildGuard::new(
+            Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        let pid = child.inner_mut().id();
+        // The kill can win against a zero wait; then there is nothing to keep.
+        if let Err(error) = child.kill_and_wait_for(Duration::ZERO) {
+            assert!(
+                error.contains(&format!("pid {pid} still running")),
+                "{error}"
+            );
+            assert_eq!(child.inner_mut().id(), pid);
+        }
+        assert_eq!(child.kill_and_wait_for(Duration::from_secs(5)), Ok(()));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_warden_that_exited_before_the_fault_fails_the_recording() {
