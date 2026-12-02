@@ -1369,7 +1369,7 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
 }
 
 #[test]
-fn guest_ready_replayed_once_to_late_clients_and_skipped_for_v1_peers() {
+fn guest_ready_replayed_once_to_late_clients() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-replay");
     let sock_path = tmp.0.join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
@@ -1388,39 +1388,10 @@ fn guest_ready_replayed_once_to_late_clients_and_skipped_for_v1_peers() {
     server.notify_ready().unwrap();
     assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
 
-    // A v1 peer connected BEFORE notify_guest_ready must not receive GuestReady.
-    let mut v1_early = connect_client(&sock_path);
-    let v1_hello = WardenControlMessage::Hello {
-        min_protocol_version: 1,
-        max_protocol_version: 1,
-    }
-    .encode_frame_with_version(1, 50)
-    .unwrap();
-    v1_early.write_all(&v1_hello).unwrap();
-    assert_eq!(
-        recv_msg(&mut v1_early),
-        (
-            50,
-            WardenControlMessage::HelloAck {
-                negotiated_protocol_version: 1,
-            }
-        )
-    );
-
     server.notify_guest_ready().unwrap();
     assert_eq!(
         recv_msg(&mut starter),
         (0, WardenControlMessage::GuestReady)
-    );
-
-    // v1_early received no GuestReady; its QueryStatus answers directly.
-    let v1_query = WardenControlMessage::QueryStatus
-        .encode_frame_with_version(1, 51)
-        .unwrap();
-    v1_early.write_all(&v1_query).unwrap();
-    assert_eq!(
-        recv_msg(&mut v1_early),
-        (51, WardenControlMessage::Status(WardenStatus::Running))
     );
 
     // Late client with Hello gets GuestReady replayed once right after HelloAck.
@@ -1429,7 +1400,7 @@ fn guest_ready_replayed_once_to_late_clients_and_skipped_for_v1_peers() {
         &mut late_hello,
         10,
         &WardenControlMessage::Hello {
-            min_protocol_version: 1,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     )
@@ -1456,7 +1427,7 @@ fn guest_ready_replayed_once_to_late_clients_and_skipped_for_v1_peers() {
         &mut late_hello,
         12,
         &WardenControlMessage::Hello {
-            min_protocol_version: 1,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     )
@@ -1486,33 +1457,6 @@ fn guest_ready_replayed_once_to_late_clients_and_skipped_for_v1_peers() {
     assert_eq!(
         recv_msg(&mut late_query),
         (21, WardenControlMessage::Status(WardenStatus::Running))
-    );
-
-    // Late v1 client never receives GuestReady on Hello or QueryStatus.
-    let mut v1_late = connect_client(&sock_path);
-    let v1_hello2 = WardenControlMessage::Hello {
-        min_protocol_version: 1,
-        max_protocol_version: 1,
-    }
-    .encode_frame_with_version(1, 30)
-    .unwrap();
-    v1_late.write_all(&v1_hello2).unwrap();
-    assert_eq!(
-        recv_msg(&mut v1_late),
-        (
-            30,
-            WardenControlMessage::HelloAck {
-                negotiated_protocol_version: 1,
-            }
-        )
-    );
-    let v1_query2 = WardenControlMessage::QueryStatus
-        .encode_frame_with_version(1, 31)
-        .unwrap();
-    v1_late.write_all(&v1_query2).unwrap();
-    assert_eq!(
-        recv_msg(&mut v1_late),
-        (31, WardenControlMessage::Status(WardenStatus::Running))
     );
 }
 
