@@ -9,18 +9,18 @@
 //! disk by this crate's own writer and then by `mke2fs` and `debugfs`, each with `e2fsck` and
 //! three files read back, the tool-built disk as an extent tree in the store, the base file on a
 //! worker with an empty cache, a private copy per job, and a capture after a few pages are
-//! written. With `--mkfs-erofs <path>`, ingest is followed by the upstream tar-to-lower build
-//! (`--quiet --preserve-mtime -Enoinline_data --tar`) and a check with `fsck.erofs` where
-//! installed. Compare its time with the sum of `ingest` and `image_to_erofs`.
-//! Then the other shape of root: the image as one read-only EROFS lower (`fsck.erofs`
-//! over it where erofs-utils is installed), the lower as an extent tree in the store, its file
-//! on a worker with an empty cache, and an empty ext4 upper per job in place of a copy. Each
-//! line has the wall and CPU time, this process's peak memory and the bytes read from and
-//! written to a block device (the tools are child processes: their CPU time and device bytes are
-//! included). `tool_peak_rss_kib` is the peak of `mkfs.erofs` from
-//! GNU time, or `unavailable` without it. Immediately after `image_to_erofs`, the benchmark
-//! repeats the build against the same store in a fresh process. The `image_to_erofs_alone`
-//! line reports that child's time, peak resident memory and device bytes.
+//! written. With `--mkfs-erofs <path>`, upstream `mkfs.erofs` builds a lower from the same tar
+//! right after ingest (`--quiet --preserve-mtime -Enoinline_data --tar`; `tool_peak_rss_kib` is
+//! its peak memory from `/usr/bin/time`, or `unavailable` without it) and `fsck.erofs` checks
+//! it: the time to set beside `ingest` plus `image_to_erofs`.
+//! Then the other shape of root: the image as one read-only EROFS lower, the same build once
+//! more in a fresh process of this benchmark (`image_to_erofs_alone`: the writer's own peak
+//! memory, which the line before it cannot show while what ingest left resident is counted),
+//! `fsck.erofs` over the lower where erofs-utils is installed, the lower as an extent tree in
+//! the store, its file on a worker with an empty cache, and an empty ext4 upper per job in place
+//! of a copy. Each line has the wall and CPU time, this process's peak memory and the bytes read
+//! from and written to a block device (the tools are child processes: their CPU time and device
+//! bytes are counted, their memory is not).
 //! Everything is under a new directory in `--work`, removed at the end unless `--keep` is given.
 //! Nothing here boots a guest.
 

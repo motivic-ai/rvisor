@@ -1953,7 +1953,7 @@ Nothing is switched: no caller uses `build_root_lower` or `build_root_upper` out
 ### Not measured
 
 - `files-2000000` on the volume (see "Not run").
-- A lower built by a tool to set beside this writer's: `mkfs.erofs --tar` of erofs-utils 1.7.1 refuses the corpus tar, which GNU tar reads.
+- A lower built by a tool to set beside this writer's: `mkfs.erofs --tar` of erofs-utils 1.7.1 refuses the corpus tar, which GNU tar reads. The next section has that row, with erofs-utils 1.9.4.
 - Anything in a guest, capture and restore of an upper that a job has written to, arm64, macOS.
 
 ### Raw Output (lower, `files-1000`, memory fs run 1)
@@ -2396,4 +2396,431 @@ phase=lower_to_tree seconds=8.204 cpu_seconds=8.20 peak_rss_kib=6782476 device_r
 phase=lower_on_empty_cache seconds=3.572 cpu_seconds=3.56 peak_rss_kib=6782476 device_read_bytes=0 device_write_bytes=0 allocated_bytes=11586859008
 phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=6782476 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=17112760320 allocated_bytes=1220608
 phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=6782476 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=17112760320 allocated_bytes=1220608
+```
+
+## Upstream `mkfs.erofs` beside Ingest and This Crate's EROFS Writer, and Whose the Memory Is (`root_disk_control --mkfs-erofs`, #1971)
+
+Two things #1971 asked of the lower's build: the time from an image's tar to an EROFS lower by the upstream tool beside this crate's path, and this path's peak memory split between ingest and the writer. With `--mkfs-erofs <path>` the benchmark of the control row adds, in the same invocation and from the same tar:
+
+1. `tar_to_lower_mkfs`, straight after ingest: `<path> --quiet --preserve-mtime -Enoinline_data --tar <lower> <tar>`, run under `/usr/bin/time -f %M` for the tool's peak resident memory, then `fsck.erofs` on what it wrote (`check_lower_mkfs`);
+2. `image_to_erofs_alone`, with or without the option, straight after `image_to_erofs`: `build_root_lower` once more against the same store in a fresh process of the benchmark, for the writer's own peak. The line of the same process cannot show it: the benchmark resets the peak before each phase, which sets it to what is resident at that moment, and more is still resident from ingest than the writer uses.
+
+This crate's path from a tar to a lower is `ingest` and then `image_to_erofs`; the tables add the two lines. The two paths do not leave the same things behind. Ingest leaves the image in the content-addressed store (the tree's index, and the files' bytes hashed and stored as blobs), which is what a lower, an ext4 disk and a warden's file system are built from and what a worker fetches. The tool leaves the lower.
+
+### Command
+
+```sh
+cargo bench -q -p rvisor-image --bench root_disk_control -- <corpus> --work <dir> --jobs 2 --mkfs-erofs <path to mkfs.erofs>
+```
+
+### Environment
+
+- **Commit:** `65d1259c` (`storage/erofs-compare`), every run. The runs were made on that commit's tree before it was committed; the benchmark's file is the same by SHA-256. Between it and the commit that adds this section the benchmark changes in its header comment only, and `src/` in one doc comment and in one counter of the shared validation, which saturates where it could overflow.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Tools:** `mkfs.erofs` of erofs-utils 1.9.4, built from the upstream tag `v1.9.4` (`f36cadb5`) with `./configure --prefix=<dir> --without-fuse`, which on this host enabled multi-threading, LZ4, zlib and zstd; `fsck.erofs` of erofs-utils 1.7.1 (the distribution's) for both checks; e2fsprogs 1.47.0; GNU time.
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04.5 (`Linux 7.0.0-1017-aws x86_64`)
+- **Storage of the work directory (#2097):** a memory file system only (`tmpfs`, `--work` under `/dev/shm`), which holds the tar, the store and both lowers. No phase of any run read more than 954,368 bytes from a block device, and none wrote any.
+- **Order and load:** one script, one run after another: three of `files-1000`, three of `files-50000`, two of `payload`, two of `files-2000000`. The host was shared; the 1-minute load average at the start of each run was between 10.08 and 19.36.
+
+### Summary (seconds unless a unit is given, every run)
+
+**`files-1000`**
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| ingest, wall | 0.010 | 0.010 | 0.009 |
+| image to EROFS lower, wall | 0.003 | 0.003 | 0.003 |
+| **tar to lower, this crate: the two above** | 0.013 | 0.013 | 0.012 |
+| **tar to lower, `mkfs.erofs`, wall** | 0.015 | 0.015 | 0.015 |
+| ingest, CPU | 0.01 | 0.01 | 0.01 |
+| image to EROFS lower, CPU | 0.00 | 0.01 | 0.00 |
+| `mkfs.erofs`, CPU | 0.01 | 0.01 | 0.01 |
+| image to EROFS lower in a fresh process, wall | 0.005 | 0.005 | 0.004 |
+| **peak memory, ingest (KiB)** | 10,868 | 10,876 | 10,816 |
+| peak memory printed by the lower's phase in the same process (KiB) | 12,272 | 12,228 | 12,260 |
+| **peak memory, the writer in a fresh process (KiB)** | 7,828 | 7,792 | 7,760 |
+| **peak memory, `mkfs.erofs` (KiB)** | 10,912 | 10,904 | 10,812 |
+| `fsck.erofs` on this crate's lower | 0.002 | 0.002 | 0.002 |
+| `fsck.erofs` on the tool's lower | 0.002 | 0.002 | 0.002 |
+
+This crate's lower is 6,291,456 bytes long with 5,931,008 allocated; the tool's is 5,914,624 with 5,914,624 allocated. 1,055 inodes.
+
+**`files-50000`**
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| ingest, wall | 0.442 | 0.443 | 0.447 |
+| image to EROFS lower, wall | 0.142 | 0.142 | 0.148 |
+| **tar to lower, this crate: the two above** | 0.584 | 0.585 | 0.595 |
+| **tar to lower, `mkfs.erofs`, wall** | 0.503 | 0.511 | 0.511 |
+| ingest, CPU | 0.45 | 0.45 | 0.44 |
+| image to EROFS lower, CPU | 0.14 | 0.14 | 0.15 |
+| `mkfs.erofs`, CPU | 0.58 | 0.59 | 0.59 |
+| image to EROFS lower in a fresh process, wall | 0.151 | 0.154 | 0.170 |
+| **peak memory, ingest (KiB)** | 202,220 | 201,836 | 200,656 |
+| peak memory printed by the lower's phase in the same process (KiB) | 173,860 | 173,476 | 173,888 |
+| **peak memory, the writer in a fresh process (KiB)** | 26,300 | 26,348 | 26,404 |
+| **peak memory, `mkfs.erofs` (KiB)** | 35,452 | 35,416 | 35,468 |
+| `fsck.erofs` on this crate's lower | 0.047 | 0.046 | 0.047 |
+| `fsck.erofs` on the tool's lower | 0.047 | 0.047 | 0.047 |
+
+This crate's lower is 289,406,976 bytes long with 288,657,408 allocated; the tool's is 288,210,944 with 288,210,944 allocated. 50,674 inodes.
+
+**`payload`**
+
+| | run 1 | run 2 |
+|---|---|---|
+| ingest, wall | 21.541 | 22.177 |
+| image to EROFS lower, wall | 3.066 | 2.824 |
+| **tar to lower, this crate: the two above** | 24.607 | 25.001 |
+| **tar to lower, `mkfs.erofs`, wall** | 5.816 | 6.129 |
+| ingest, CPU | 21.53 | 22.18 |
+| image to EROFS lower, CPU | 3.07 | 2.82 |
+| `mkfs.erofs`, CPU | 5.83 | 6.13 |
+| image to EROFS lower in a fresh process, wall | 2.934 | 2.765 |
+| **peak memory, ingest (KiB)** | 4,109,820 | 4,108,912 |
+| peak memory printed by the lower's phase in the same process (KiB) | 1,988,584 | 1,988,776 |
+| **peak memory, the writer in a fresh process (KiB)** | 6,244 | 7,852 |
+| **peak memory, `mkfs.erofs` (KiB)** | 10,880 | 10,880 |
+| `fsck.erofs` on this crate's lower | 0.005 | 0.005 |
+| `fsck.erofs` on the tool's lower | 0.004 | 0.007 |
+
+This crate's lower is 7,964,983,296 bytes long with 6,084,833,280 allocated; the tool's is 7,963,852,800 with 7,963,852,800 allocated. 2,070 inodes.
+
+**`files-2000000`**
+
+| | run 1 | run 2 |
+|---|---|---|
+| ingest, wall | 22.214 | 24.543 |
+| image to EROFS lower, wall | 6.219 | 6.054 |
+| **tar to lower, this crate: the two above** | 28.433 | 30.597 |
+| **tar to lower, `mkfs.erofs`, wall** | 22.448 | 21.626 |
+| ingest, CPU | 22.17 | 24.53 |
+| image to EROFS lower, CPU | 6.22 | 6.05 |
+| `mkfs.erofs`, CPU | 26.09 | 25.03 |
+| image to EROFS lower in a fresh process, wall | 5.868 | 6.721 |
+| **peak memory, ingest (KiB)** | 8,068,824 | 8,062,656 |
+| peak memory printed by the lower's phase in the same process (KiB) | 6,782,572 | 6,782,468 |
+| **peak memory, the writer in a fresh process (KiB)** | 737,860 | 739,292 |
+| **peak memory, `mkfs.erofs` (KiB)** | 1,086,068 | 1,070,748 |
+| `fsck.erofs` on this crate's lower | 1.835 | 1.858 |
+| `fsck.erofs` on the tool's lower | 1.839 | 1.829 |
+
+This crate's lower is 11,588,861,952 bytes long with 11,586,859,008 allocated; the tool's is 11,568,992,256 with 11,568,992,256 allocated. 2,025,337 inodes.
+
+### Reading
+
+All ten runs exited 0, and `fsck.erofs` reported both lowers clean in each.
+
+- **From a tar, the tool is the quicker for the three larger corpora, and ingest is where this crate's time goes.** `files-50000`: 0.584 to 0.595 s against 0.503 to 0.511 s, 1.14 to 1.16 times the tool's in the same run. `files-2000000`: 28.43 and 30.60 s against 22.45 and 21.63 s, 1.27 and 1.41 times. `payload`: 24.61 and 25.00 s against 5.82 and 6.13 s, 4.2 and 4.1 times. `files-1000`: 0.012 to 0.013 s against 0.015 s. Of this crate's time ingest is 0.44 s, 22.2 and 24.5 s, and 21.5 and 22.2 s: for `payload` one thread reads 7.96 GB, hashes it and writes it to the store as 2,731 blobs, where the tool copies it once. For each of the three corpora the gap is wider than the spread between the runs of either side (this crate's: 0.011 s, 2.2 s, 0.4 s; the tool's: 0.008 s, 0.8 s, 0.3 s).
+- **From an image already in the store, the writer takes less than the tool takes from the tar**: 0.142 to 0.148 s against 0.503 to 0.511 s, 3.07 and 2.82 s against 5.82 and 6.13 s, 6.22 and 6.05 s against 22.45 and 21.63 s. The two do not start from the same input, so this is where the time is and not a race. The tool used more than one core for the two file corpora (0.58 to 0.59 s of CPU in 0.50 to 0.51 s; 26.1 and 25.0 s in 22.4 and 21.6 s); ingest and the writer are one thread each.
+- **The memory is ingest's.** Ingest peaked at 196 to 197 MiB, 4,013 MiB and 7,874 and 7,880 MiB (`files-50000`, `payload`, `files-2000000`). The writer in a process of its own peaked at 25.7 to 25.8 MiB, 6.1 and 7.7 MiB, and 721 and 722 MiB, which is 373 and 374 bytes an inode for `files-2000000`. The tool peaked at 34.6 MiB, 10.6 MiB, and 1,061 and 1,046 MiB (549 and 541 bytes an inode). The writer's own peak is below the tool's in all ten runs; what this crate's path holds beyond the tool's is ingest's, which keeps every small file's bytes until the layer ends (#2078).
+- **What the same process prints for the lower's phase** (6,624 MiB for `files-2000000`, 1,942 MiB for `payload`, 170 MiB for `files-50000`) is what was still resident from ingest when the phase began, as the fresh process shows. The same holds for the later phases' `peak_rss_kib` in this benchmark's earlier records, as the native ext4 writer's section says of its own.
+- **The writer's time in a fresh process is close to its time after ingest**: 0.151 to 0.170 s, 2.93 and 2.77 s, 5.87 and 6.72 s against 0.142 to 0.148 s, 3.07 and 2.82 s, 6.22 and 6.05 s. For `files-50000` the fresh process took 0.009 to 0.022 s more; for the two large corpora the spread is wider than the gap.
+- **Sizes.** This crate's lower is the longer file by 0.41% (`files-50000`), 0.17% (`files-2000000`) and 0.01% (`payload`); its length is padded to 2 MiB, which for `files-1000` is most of a 6.4% difference. For `payload` the tool's file is allocated in full (7.96 GB) and this crate's leaves the files' zero blocks as holes (6.08 GB allocated).
+
+### The two lowers hold the same tree (checked once by hand, not by the benchmark)
+
+A claim from commands that are not committed: for one `files-50000` run with `--keep`, both lowers were extracted with `fsck.erofs --extract` of erofs-utils 1.9.4 as an unprivileged user, without owners. `diff -r --no-dereference` of the two trees found no difference. A listing of path, type, mode, size and link target, 50,772 entries each, differed in one field: the root directory's mode, 0755 from this crate's lower and 0777 from the tool's. Extended attributes, times, owners and hard-link identity were not compared.
+
+### What was decided
+
+Nothing is switched. The tool stays a comparator; no code of the crate runs it outside this benchmark. The writer is not what to change for the time or the memory of building a lower: alone it is below the tool on both in every run here. What these runs point at is ingest, its memory first (#2078), and they are the before-numbers for that change: 7,874 and 7,880 MiB for `files-2000000`, 4,013 MiB for `payload`.
+
+### Not measured
+
+- Any storage but a memory file system: nothing here is a claim about reading a tar or a store from a volume.
+- The branches for a host without `/usr/bin/time` (`tool_peak_rss_kib=unavailable`) and without `fsck.erofs` in this option's phases.
+- The tool with other options (its default inlines file tails; compression), and a guest mounting the tool's lower.
+- arm64, macOS.
+
+### Raw Output (`--mkfs-erofs`, `files-1000`, memory fs run 1)
+
+```text
+corpus=files-1000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=0.008 cpu_seconds=0.00 peak_rss_kib=3440 device_read_bytes=0 device_write_bytes=0 files=1000 directories=46 symlinks=8 hard_link_names=2 file_bytes=3110500 tar_bytes=3912704 tar_sha256=b7178fbed03a8a11bdab0628a86944c8a883931d99ec835516343493e7432b19
+phase=ingest seconds=0.010 cpu_seconds=0.01 peak_rss_kib=10868 device_read_bytes=0 device_write_bytes=0 inodes=1055 files=1000 logical_bytes=3110500 unique_blob_bytes=3110500 data_blobs=1 store_bytes=3227473 store_files=4
+phase=tar_to_lower_mkfs seconds=0.015 cpu_seconds=0.01 peak_rss_kib=8128 device_read_bytes=0 device_write_bytes=0 size_bytes=5914624 allocated_bytes=5914624 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=10912
+phase=check_lower_mkfs seconds=0.002 cpu_seconds=0.00 peak_rss_kib=8128 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=0.004 cpu_seconds=0.01 peak_rss_kib=12104 device_read_bytes=0 device_write_bytes=0 size_bytes=67108864 allocated_bytes=6324224 inodes=1055 xattrs=1
+phase=check_native_disk seconds=0.009 cpu_seconds=0.02 peak_rss_kib=12104 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=0.100 cpu_seconds=0.07 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 stage_seconds=0.009 mke2fs_seconds=0.031 debugfs_seconds=0.056 min_size_bytes=13455360 size_bytes=67108864 allocated_bytes=6356992 inodes=1055 staged_bytes=3110500 xattrs=1
+phase=check_disk seconds=0.008 cpu_seconds=0.02 peak_rss_kib=12256 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=0.007 cpu_seconds=0.01 peak_rss_kib=17260 device_read_bytes=0 device_write_bytes=0 data_bytes_read=6356992 hole_bytes_skipped=60751872 zero_bytes_skipped=28672 data_bytes_written=6328320 index_bytes_written=2193 data_blobs=1 index_nodes=16 store_bytes_added=6330513
+phase=base_on_empty_cache seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12264 device_read_bytes=0 device_write_bytes=0 allocated_bytes=6328320
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=12264 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12264 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=6328320
+phase=job_copy seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12264 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=6328320
+phase=same_bytes seconds=0.113 cpu_seconds=0.12 peak_rss_kib=12264 device_read_bytes=0 device_write_bytes=0 disk_sha256=627b4be3aa10fe93ba265b7f656d6dd0012b151ff4a36de1894bfa1f1f2e3fa5
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12264 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.005 cpu_seconds=0.00 peak_rss_kib=12268 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=47008 subtrees_reused=0 store_bytes_added=4241312
+phase=image_to_erofs seconds=0.003 cpu_seconds=0.00 peak_rss_kib=12272 device_read_bytes=0 device_write_bytes=0 size_bytes=6291456 allocated_bytes=5931008 meta_bytes=110592 inodes=1055 xattrs=1
+phase=image_to_erofs_alone seconds=0.005 cpu_seconds=0.00 peak_rss_kib=7828 device_read_bytes=0 device_write_bytes=0 size_bytes=6291456
+phase=check_lower seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12272 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=0.006 cpu_seconds=0.02 peak_rss_kib=18056 device_read_bytes=0 device_write_bytes=0 data_bytes_read=5931008 hole_bytes_skipped=360448 zero_bytes_skipped=0 data_bytes_written=5931008 index_bytes_written=1744 data_blobs=1 index_nodes=13 store_bytes_added=5932752
+phase=lower_on_empty_cache seconds=0.002 cpu_seconds=0.00 peak_rss_kib=18056 device_read_bytes=0 device_write_bytes=0 allocated_bytes=5931008
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=18056 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=67108864 allocated_bytes=53248
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=18056 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=67108864 allocated_bytes=53248
+```
+
+### Raw Output (`--mkfs-erofs`, `files-1000`, memory fs run 2)
+
+```text
+corpus=files-1000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=0.008 cpu_seconds=0.00 peak_rss_kib=3332 device_read_bytes=0 device_write_bytes=0 files=1000 directories=46 symlinks=8 hard_link_names=2 file_bytes=3110500 tar_bytes=3912704 tar_sha256=b7178fbed03a8a11bdab0628a86944c8a883931d99ec835516343493e7432b19
+phase=ingest seconds=0.010 cpu_seconds=0.01 peak_rss_kib=10876 device_read_bytes=0 device_write_bytes=0 inodes=1055 files=1000 logical_bytes=3110500 unique_blob_bytes=3110500 data_blobs=1 store_bytes=3227473 store_files=4
+phase=tar_to_lower_mkfs seconds=0.015 cpu_seconds=0.01 peak_rss_kib=8040 device_read_bytes=0 device_write_bytes=0 size_bytes=5914624 allocated_bytes=5914624 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=10904
+phase=check_lower_mkfs seconds=0.002 cpu_seconds=0.00 peak_rss_kib=8040 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=0.004 cpu_seconds=0.00 peak_rss_kib=12068 device_read_bytes=0 device_write_bytes=0 size_bytes=67108864 allocated_bytes=6324224 inodes=1055 xattrs=1
+phase=check_native_disk seconds=0.007 cpu_seconds=0.01 peak_rss_kib=12068 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=0.100 cpu_seconds=0.08 peak_rss_kib=12216 device_read_bytes=0 device_write_bytes=0 stage_seconds=0.009 mke2fs_seconds=0.031 debugfs_seconds=0.056 min_size_bytes=13455360 size_bytes=67108864 allocated_bytes=6356992 inodes=1055 staged_bytes=3110500 xattrs=1
+phase=check_disk seconds=0.007 cpu_seconds=0.01 peak_rss_kib=12220 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=0.007 cpu_seconds=0.01 peak_rss_kib=17128 device_read_bytes=0 device_write_bytes=0 data_bytes_read=6356992 hole_bytes_skipped=60751872 zero_bytes_skipped=28672 data_bytes_written=6328320 index_bytes_written=2193 data_blobs=1 index_nodes=16 store_bytes_added=6330513
+phase=base_on_empty_cache seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12220 device_read_bytes=0 device_write_bytes=0 allocated_bytes=6328320
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=12220 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12220 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=6328320
+phase=job_copy seconds=0.002 cpu_seconds=0.01 peak_rss_kib=12220 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=6328320
+phase=same_bytes seconds=0.113 cpu_seconds=0.10 peak_rss_kib=12220 device_read_bytes=0 device_write_bytes=0 disk_sha256=627b4be3aa10fe93ba265b7f656d6dd0012b151ff4a36de1894bfa1f1f2e3fa5
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12220 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.005 cpu_seconds=0.01 peak_rss_kib=12224 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=47008 subtrees_reused=0 store_bytes_added=4241312
+phase=image_to_erofs seconds=0.003 cpu_seconds=0.01 peak_rss_kib=12228 device_read_bytes=0 device_write_bytes=0 size_bytes=6291456 allocated_bytes=5931008 meta_bytes=110592 inodes=1055 xattrs=1
+phase=image_to_erofs_alone seconds=0.005 cpu_seconds=0.00 peak_rss_kib=7792 device_read_bytes=0 device_write_bytes=0 size_bytes=6291456
+phase=check_lower seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12228 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=0.006 cpu_seconds=0.01 peak_rss_kib=18012 device_read_bytes=0 device_write_bytes=0 data_bytes_read=5931008 hole_bytes_skipped=360448 zero_bytes_skipped=0 data_bytes_written=5931008 index_bytes_written=1744 data_blobs=1 index_nodes=13 store_bytes_added=5932752
+phase=lower_on_empty_cache seconds=0.002 cpu_seconds=0.00 peak_rss_kib=18012 device_read_bytes=0 device_write_bytes=0 allocated_bytes=5931008
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=18012 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=67108864 allocated_bytes=53248
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=18012 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=67108864 allocated_bytes=53248
+```
+
+### Raw Output (`--mkfs-erofs`, `files-1000`, memory fs run 3)
+
+```text
+corpus=files-1000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=0.008 cpu_seconds=0.00 peak_rss_kib=3404 device_read_bytes=0 device_write_bytes=0 files=1000 directories=46 symlinks=8 hard_link_names=2 file_bytes=3110500 tar_bytes=3912704 tar_sha256=b7178fbed03a8a11bdab0628a86944c8a883931d99ec835516343493e7432b19
+phase=ingest seconds=0.009 cpu_seconds=0.01 peak_rss_kib=10816 device_read_bytes=0 device_write_bytes=0 inodes=1055 files=1000 logical_bytes=3110500 unique_blob_bytes=3110500 data_blobs=1 store_bytes=3227473 store_files=4
+phase=tar_to_lower_mkfs seconds=0.015 cpu_seconds=0.01 peak_rss_kib=8060 device_read_bytes=0 device_write_bytes=0 size_bytes=5914624 allocated_bytes=5914624 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=10812
+phase=check_lower_mkfs seconds=0.002 cpu_seconds=0.00 peak_rss_kib=8060 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=0.004 cpu_seconds=0.01 peak_rss_kib=12100 device_read_bytes=0 device_write_bytes=0 size_bytes=67108864 allocated_bytes=6324224 inodes=1055 xattrs=1
+phase=check_native_disk seconds=0.007 cpu_seconds=0.00 peak_rss_kib=12100 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=0.099 cpu_seconds=0.09 peak_rss_kib=12248 device_read_bytes=0 device_write_bytes=0 stage_seconds=0.009 mke2fs_seconds=0.031 debugfs_seconds=0.056 min_size_bytes=13455360 size_bytes=67108864 allocated_bytes=6356992 inodes=1055 staged_bytes=3110500 xattrs=1
+phase=check_disk seconds=0.007 cpu_seconds=0.01 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=0.008 cpu_seconds=0.00 peak_rss_kib=17068 device_read_bytes=0 device_write_bytes=0 data_bytes_read=6356992 hole_bytes_skipped=60751872 zero_bytes_skipped=28672 data_bytes_written=6328320 index_bytes_written=2193 data_blobs=1 index_nodes=16 store_bytes_added=6330513
+phase=base_on_empty_cache seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 allocated_bytes=6328320
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=0.002 cpu_seconds=0.01 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=6328320
+phase=job_copy seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=6328320
+phase=same_bytes seconds=0.113 cpu_seconds=0.11 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 disk_sha256=627b4be3aa10fe93ba265b7f656d6dd0012b151ff4a36de1894bfa1f1f2e3fa5
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=12252 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.005 cpu_seconds=0.02 peak_rss_kib=12256 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=47008 subtrees_reused=0 store_bytes_added=4241312
+phase=image_to_erofs seconds=0.003 cpu_seconds=0.00 peak_rss_kib=12260 device_read_bytes=0 device_write_bytes=0 size_bytes=6291456 allocated_bytes=5931008 meta_bytes=110592 inodes=1055 xattrs=1
+phase=image_to_erofs_alone seconds=0.004 cpu_seconds=0.00 peak_rss_kib=7760 device_read_bytes=0 device_write_bytes=0 size_bytes=6291456
+phase=check_lower seconds=0.002 cpu_seconds=0.01 peak_rss_kib=12260 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=0.006 cpu_seconds=0.00 peak_rss_kib=18044 device_read_bytes=0 device_write_bytes=0 data_bytes_read=5931008 hole_bytes_skipped=360448 zero_bytes_skipped=0 data_bytes_written=5931008 index_bytes_written=1744 data_blobs=1 index_nodes=13 store_bytes_added=5932752
+phase=lower_on_empty_cache seconds=0.002 cpu_seconds=0.01 peak_rss_kib=18044 device_read_bytes=0 device_write_bytes=0 allocated_bytes=5931008
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=18044 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=67108864 allocated_bytes=53248
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=18044 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=67108864 allocated_bytes=53248
+```
+
+### Raw Output (`--mkfs-erofs`, `files-50000`, memory fs run 1)
+
+```text
+corpus=files-50000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=0.343 cpu_seconds=0.33 peak_rss_kib=3596 device_read_bytes=0 device_write_bytes=0 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest seconds=0.442 cpu_seconds=0.45 peak_rss_kib=202220 device_read_bytes=0 device_write_bytes=0 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 store_bytes=155419715 store_files=37
+phase=tar_to_lower_mkfs seconds=0.503 cpu_seconds=0.58 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 size_bytes=288210944 allocated_bytes=288210944 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=35452
+phase=check_lower_mkfs seconds=0.047 cpu_seconds=0.05 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=0.151 cpu_seconds=0.15 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 size_bytes=469762048 allocated_bytes=298602496 inodes=50674 xattrs=49
+phase=check_native_disk seconds=0.037 cpu_seconds=0.04 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=11.373 cpu_seconds=11.35 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 stage_seconds=0.487 mke2fs_seconds=3.122 debugfs_seconds=7.540 min_size_bytes=356417536 size_bytes=469762048 allocated_bytes=298831872 inodes=50674 staged_bytes=149762908 xattrs=49
+phase=check_disk seconds=0.038 cpu_seconds=0.04 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=0.267 cpu_seconds=0.27 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 data_bytes_read=298831872 hole_bytes_skipped=170930176 zero_bytes_skipped=0 data_bytes_written=298831872 index_bytes_written=84541 data_blobs=36 index_nodes=586 store_bytes_added=298916413
+phase=base_on_empty_cache seconds=0.111 cpu_seconds=0.11 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 allocated_bytes=298831872
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=0.110 cpu_seconds=0.11 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=298831872
+phase=job_copy seconds=0.105 cpu_seconds=0.11 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=298831872
+phase=same_bytes seconds=0.895 cpu_seconds=0.89 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 disk_sha256=0383047aaf6a2c25249a60af4ebe11cddc9aee4d9a21cfa6a91481dff8a99692
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.018 cpu_seconds=0.02 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=167027 subtrees_reused=97 store_bytes_added=4361331
+phase=image_to_erofs seconds=0.142 cpu_seconds=0.14 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 size_bytes=289406976 allocated_bytes=288657408 meta_bytes=4747264 inodes=50674 xattrs=49
+phase=image_to_erofs_alone seconds=0.151 cpu_seconds=0.14 peak_rss_kib=26300 device_read_bytes=0 device_write_bytes=0 size_bytes=289406976
+phase=check_lower seconds=0.047 cpu_seconds=0.05 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=0.209 cpu_seconds=0.20 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 data_bytes_read=288657408 hole_bytes_skipped=749568 zero_bytes_skipped=0 data_bytes_written=288657408 index_bytes_written=79011 data_blobs=35 index_nodes=561 store_bytes_added=288736419
+phase=lower_on_empty_cache seconds=0.103 cpu_seconds=0.10 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 allocated_bytes=288657408
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=469762048 allocated_bytes=94208
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173860 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=469762048 allocated_bytes=94208
+```
+
+### Raw Output (`--mkfs-erofs`, `files-50000`, memory fs run 2)
+
+```text
+corpus=files-50000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=0.341 cpu_seconds=0.33 peak_rss_kib=3592 device_read_bytes=0 device_write_bytes=0 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest seconds=0.443 cpu_seconds=0.45 peak_rss_kib=201836 device_read_bytes=0 device_write_bytes=0 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 store_bytes=155419715 store_files=37
+phase=tar_to_lower_mkfs seconds=0.511 cpu_seconds=0.59 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 size_bytes=288210944 allocated_bytes=288210944 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=35416
+phase=check_lower_mkfs seconds=0.047 cpu_seconds=0.05 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=0.150 cpu_seconds=0.15 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 size_bytes=469762048 allocated_bytes=298602496 inodes=50674 xattrs=49
+phase=check_native_disk seconds=0.037 cpu_seconds=0.04 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=11.345 cpu_seconds=11.31 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 stage_seconds=0.489 mke2fs_seconds=3.120 debugfs_seconds=7.515 min_size_bytes=356417536 size_bytes=469762048 allocated_bytes=298831872 inodes=50674 staged_bytes=149762908 xattrs=49
+phase=check_disk seconds=0.039 cpu_seconds=0.04 peak_rss_kib=173476 device_read_bytes=28672 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=0.235 cpu_seconds=0.24 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 data_bytes_read=298831872 hole_bytes_skipped=170930176 zero_bytes_skipped=0 data_bytes_written=298831872 index_bytes_written=84541 data_blobs=36 index_nodes=586 store_bytes_added=298916413
+phase=base_on_empty_cache seconds=0.111 cpu_seconds=0.11 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 allocated_bytes=298831872
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=0.115 cpu_seconds=0.11 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=298831872
+phase=job_copy seconds=0.111 cpu_seconds=0.12 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=298831872
+phase=same_bytes seconds=0.908 cpu_seconds=0.90 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 disk_sha256=0383047aaf6a2c25249a60af4ebe11cddc9aee4d9a21cfa6a91481dff8a99692
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.018 cpu_seconds=0.02 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=167027 subtrees_reused=97 store_bytes_added=4361331
+phase=image_to_erofs seconds=0.142 cpu_seconds=0.14 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 size_bytes=289406976 allocated_bytes=288657408 meta_bytes=4747264 inodes=50674 xattrs=49
+phase=image_to_erofs_alone seconds=0.154 cpu_seconds=0.15 peak_rss_kib=26348 device_read_bytes=0 device_write_bytes=0 size_bytes=289406976
+phase=check_lower seconds=0.046 cpu_seconds=0.04 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=0.215 cpu_seconds=0.22 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 data_bytes_read=288657408 hole_bytes_skipped=749568 zero_bytes_skipped=0 data_bytes_written=288657408 index_bytes_written=79011 data_blobs=35 index_nodes=561 store_bytes_added=288736419
+phase=lower_on_empty_cache seconds=0.102 cpu_seconds=0.10 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 allocated_bytes=288657408
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=469762048 allocated_bytes=94208
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173476 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=469762048 allocated_bytes=94208
+```
+
+### Raw Output (`--mkfs-erofs`, `files-50000`, memory fs run 3)
+
+```text
+corpus=files-50000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=0.341 cpu_seconds=0.34 peak_rss_kib=3572 device_read_bytes=0 device_write_bytes=0 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest seconds=0.447 cpu_seconds=0.44 peak_rss_kib=200656 device_read_bytes=0 device_write_bytes=0 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 store_bytes=155419715 store_files=37
+phase=tar_to_lower_mkfs seconds=0.511 cpu_seconds=0.59 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 size_bytes=288210944 allocated_bytes=288210944 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=35468
+phase=check_lower_mkfs seconds=0.047 cpu_seconds=0.05 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=0.155 cpu_seconds=0.15 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 size_bytes=469762048 allocated_bytes=298602496 inodes=50674 xattrs=49
+phase=check_native_disk seconds=0.037 cpu_seconds=0.03 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=11.340 cpu_seconds=11.32 peak_rss_kib=173888 device_read_bytes=323584 device_write_bytes=0 stage_seconds=0.487 mke2fs_seconds=3.119 debugfs_seconds=7.513 min_size_bytes=356417536 size_bytes=469762048 allocated_bytes=298831872 inodes=50674 staged_bytes=149762908 xattrs=49
+phase=check_disk seconds=0.038 cpu_seconds=0.05 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=0.234 cpu_seconds=0.24 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 data_bytes_read=298831872 hole_bytes_skipped=170930176 zero_bytes_skipped=0 data_bytes_written=298831872 index_bytes_written=84541 data_blobs=36 index_nodes=586 store_bytes_added=298916413
+phase=base_on_empty_cache seconds=0.109 cpu_seconds=0.11 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 allocated_bytes=298831872
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=0.105 cpu_seconds=0.10 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=298831872
+phase=job_copy seconds=0.105 cpu_seconds=0.11 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=298831872
+phase=same_bytes seconds=0.892 cpu_seconds=0.89 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 disk_sha256=0383047aaf6a2c25249a60af4ebe11cddc9aee4d9a21cfa6a91481dff8a99692
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.018 cpu_seconds=0.02 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=167027 subtrees_reused=97 store_bytes_added=4361331
+phase=image_to_erofs seconds=0.148 cpu_seconds=0.15 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 size_bytes=289406976 allocated_bytes=288657408 meta_bytes=4747264 inodes=50674 xattrs=49
+phase=image_to_erofs_alone seconds=0.170 cpu_seconds=0.16 peak_rss_kib=26404 device_read_bytes=0 device_write_bytes=0 size_bytes=289406976
+phase=check_lower seconds=0.047 cpu_seconds=0.05 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=0.249 cpu_seconds=0.24 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 data_bytes_read=288657408 hole_bytes_skipped=749568 zero_bytes_skipped=0 data_bytes_written=288657408 index_bytes_written=79011 data_blobs=35 index_nodes=561 store_bytes_added=288736419
+phase=lower_on_empty_cache seconds=0.120 cpu_seconds=0.12 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 allocated_bytes=288657408
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=469762048 allocated_bytes=94208
+phase=job_upper seconds=0.000 cpu_seconds=0.00 peak_rss_kib=173888 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=469762048 allocated_bytes=94208
+```
+
+### Raw Output (`--mkfs-erofs`, `payload`, memory fs run 1)
+
+```text
+corpus=payload seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=16.526 cpu_seconds=16.52 peak_rss_kib=3384 device_read_bytes=0 device_write_bytes=0 files=2000 directories=53 symlinks=16 hard_link_names=4 file_bytes=7963672576 tar_bytes=7964748288 tar_sha256=ca3a08073c684b01ac60a7f1fb73d341623f79bc0317326b3028536513a5e789
+phase=ingest seconds=21.541 cpu_seconds=21.53 peak_rss_kib=4109820 device_read_bytes=0 device_write_bytes=0 inodes=2070 files=2000 logical_bytes=7963672576 unique_blob_bytes=7963672576 data_blobs=2731 store_bytes=7964010489 store_files=2988
+phase=tar_to_lower_mkfs seconds=5.816 cpu_seconds=5.83 peak_rss_kib=1983564 device_read_bytes=16384 device_write_bytes=0 size_bytes=7963852800 allocated_bytes=7963852800 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=10880
+phase=check_lower_mkfs seconds=0.004 cpu_seconds=0.00 peak_rss_kib=1983564 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=2.667 cpu_seconds=2.67 peak_rss_kib=1984988 device_read_bytes=0 device_write_bytes=0 size_bytes=11341398016 allocated_bytes=6086373376 inodes=2070 xattrs=2
+phase=check_native_disk seconds=2.590 cpu_seconds=4.57 peak_rss_kib=1984988 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=34.478 cpu_seconds=34.47 peak_rss_kib=1985136 device_read_bytes=233472 device_write_bytes=0 stage_seconds=2.700 mke2fs_seconds=31.260 debugfs_seconds=0.107 min_size_bytes=9072574464 size_bytes=11341398016 allocated_bytes=6090088448 inodes=2070 staged_bytes=7963672576 xattrs=2
+phase=check_disk seconds=2.680 cpu_seconds=4.78 peak_rss_kib=1985140 device_read_bytes=131072 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=5.199 cpu_seconds=5.20 peak_rss_kib=1987868 device_read_bytes=0 device_write_bytes=0 data_bytes_read=6090088448 hole_bytes_skipped=5251309568 zero_bytes_skipped=0 data_bytes_written=6090088448 index_bytes_written=1712529 data_blobs=726 index_nodes=11834 store_bytes_added=6091800977
+phase=base_on_empty_cache seconds=2.100 cpu_seconds=2.10 peak_rss_kib=1987868 device_read_bytes=0 device_write_bytes=0 allocated_bytes=6090088448
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=1987868 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=2.052 cpu_seconds=2.05 peak_rss_kib=1987616 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=6090088448
+phase=job_copy seconds=2.006 cpu_seconds=2.00 peak_rss_kib=1987412 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=6090088448
+phase=same_bytes seconds=20.989 cpu_seconds=20.97 peak_rss_kib=1987412 device_read_bytes=0 device_write_bytes=0 disk_sha256=a47e0cd24d905ed549c38fbec239154a3291a541492956d8d11434cc3bedbb87
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=1987420 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.057 cpu_seconds=0.06 peak_rss_kib=1988412 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=678423 subtrees_reused=11090 store_bytes_added=4872727
+phase=image_to_erofs seconds=3.066 cpu_seconds=3.07 peak_rss_kib=1988584 device_read_bytes=204800 device_write_bytes=0 size_bytes=7964983296 allocated_bytes=6084833280 meta_bytes=208896 inodes=2070 xattrs=2
+phase=image_to_erofs_alone seconds=2.934 cpu_seconds=2.92 peak_rss_kib=6244 device_read_bytes=8192 device_write_bytes=0 size_bytes=7964983296
+phase=check_lower seconds=0.005 cpu_seconds=0.01 peak_rss_kib=1988632 device_read_bytes=36864 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=4.565 cpu_seconds=4.56 peak_rss_kib=1990612 device_read_bytes=0 device_write_bytes=0 data_bytes_read=6084833280 hole_bytes_skipped=1880150016 zero_bytes_skipped=0 data_bytes_written=6084833280 index_bytes_written=1922158 data_blobs=726 index_nodes=13641 store_bytes_added=6086755438
+phase=lower_on_empty_cache seconds=2.005 cpu_seconds=2.00 peak_rss_kib=1990612 device_read_bytes=0 device_write_bytes=0 allocated_bytes=6084833280
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=1990644 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=11341398016 allocated_bytes=856064
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=1990644 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=11341398016 allocated_bytes=856064
+```
+
+### Raw Output (`--mkfs-erofs`, `payload`, memory fs run 2)
+
+```text
+corpus=payload seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=16.533 cpu_seconds=16.52 peak_rss_kib=3356 device_read_bytes=102400 device_write_bytes=0 files=2000 directories=53 symlinks=16 hard_link_names=4 file_bytes=7963672576 tar_bytes=7964748288 tar_sha256=ca3a08073c684b01ac60a7f1fb73d341623f79bc0317326b3028536513a5e789
+phase=ingest seconds=22.177 cpu_seconds=22.18 peak_rss_kib=4108912 device_read_bytes=0 device_write_bytes=0 inodes=2070 files=2000 logical_bytes=7963672576 unique_blob_bytes=7963672576 data_blobs=2731 store_bytes=7964010489 store_files=2988
+phase=tar_to_lower_mkfs seconds=6.129 cpu_seconds=6.13 peak_rss_kib=1983472 device_read_bytes=114688 device_write_bytes=0 size_bytes=7963852800 allocated_bytes=7963852800 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=10880
+phase=check_lower_mkfs seconds=0.007 cpu_seconds=0.00 peak_rss_kib=1983472 device_read_bytes=147456 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=2.989 cpu_seconds=2.99 peak_rss_kib=1984900 device_read_bytes=0 device_write_bytes=0 size_bytes=11341398016 allocated_bytes=6086373376 inodes=2070 xattrs=2
+phase=check_native_disk seconds=2.562 cpu_seconds=4.53 peak_rss_kib=1984900 device_read_bytes=786432 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=34.488 cpu_seconds=34.51 peak_rss_kib=1985048 device_read_bytes=135168 device_write_bytes=0 stage_seconds=2.863 mke2fs_seconds=31.151 debugfs_seconds=0.106 min_size_bytes=9072574464 size_bytes=11341398016 allocated_bytes=6090088448 inodes=2070 staged_bytes=7963672576 xattrs=2
+phase=check_disk seconds=3.685 cpu_seconds=4.94 peak_rss_kib=1985052 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=4.666 cpu_seconds=4.66 peak_rss_kib=1987780 device_read_bytes=0 device_write_bytes=0 data_bytes_read=6090088448 hole_bytes_skipped=5251309568 zero_bytes_skipped=0 data_bytes_written=6090088448 index_bytes_written=1712529 data_blobs=726 index_nodes=11834 store_bytes_added=6091800977
+phase=base_on_empty_cache seconds=2.016 cpu_seconds=2.02 peak_rss_kib=1987780 device_read_bytes=0 device_write_bytes=0 allocated_bytes=6090088448
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=1987780 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=1.949 cpu_seconds=1.95 peak_rss_kib=1987780 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=6090088448
+phase=job_copy seconds=1.937 cpu_seconds=1.94 peak_rss_kib=1987780 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=6090088448
+phase=same_bytes seconds=20.546 cpu_seconds=20.54 peak_rss_kib=1987780 device_read_bytes=0 device_write_bytes=0 disk_sha256=a47e0cd24d905ed549c38fbec239154a3291a541492956d8d11434cc3bedbb87
+phase=job_writes seconds=0.002 cpu_seconds=0.01 peak_rss_kib=1987780 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.058 cpu_seconds=0.05 peak_rss_kib=1988772 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=678423 subtrees_reused=11090 store_bytes_added=4872727
+phase=image_to_erofs seconds=2.824 cpu_seconds=2.82 peak_rss_kib=1988776 device_read_bytes=0 device_write_bytes=0 size_bytes=7964983296 allocated_bytes=6084833280 meta_bytes=208896 inodes=2070 xattrs=2
+phase=image_to_erofs_alone seconds=2.765 cpu_seconds=2.76 peak_rss_kib=7852 device_read_bytes=0 device_write_bytes=0 size_bytes=7964983296
+phase=check_lower seconds=0.005 cpu_seconds=0.00 peak_rss_kib=1988776 device_read_bytes=32768 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=4.513 cpu_seconds=4.51 peak_rss_kib=1990756 device_read_bytes=0 device_write_bytes=0 data_bytes_read=6084833280 hole_bytes_skipped=1880150016 zero_bytes_skipped=0 data_bytes_written=6084833280 index_bytes_written=1922158 data_blobs=726 index_nodes=13641 store_bytes_added=6086755438
+phase=lower_on_empty_cache seconds=1.957 cpu_seconds=1.96 peak_rss_kib=1990756 device_read_bytes=0 device_write_bytes=0 allocated_bytes=6084833280
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=1990756 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=11341398016 allocated_bytes=856064
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=1990756 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=11341398016 allocated_bytes=856064
+```
+
+### Raw Output (`--mkfs-erofs`, `files-2000000`, memory fs run 1)
+
+```text
+corpus=files-2000000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=14.192 cpu_seconds=14.17 peak_rss_kib=4736 device_read_bytes=0 device_write_bytes=0 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_sha256=2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708
+phase=ingest seconds=22.214 cpu_seconds=22.17 peak_rss_kib=8068824 device_read_bytes=0 device_write_bytes=0 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 store_bytes=6264419305 store_files=964
+phase=tar_to_lower_mkfs seconds=22.448 cpu_seconds=26.09 peak_rss_kib=6781848 device_read_bytes=45056 device_write_bytes=0 size_bytes=11568992256 allocated_bytes=11568992256 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=1086068
+phase=check_lower_mkfs seconds=1.839 cpu_seconds=1.84 peak_rss_kib=6781848 device_read_bytes=32768 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=6.275 cpu_seconds=6.26 peak_rss_kib=6782468 device_read_bytes=0 device_write_bytes=0 size_bytes=17112760320 allocated_bytes=11976069120 inodes=2025337 xattrs=1954
+phase=check_native_disk seconds=1.275 cpu_seconds=1.29 peak_rss_kib=6782468 device_read_bytes=16384 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=487.977 cpu_seconds=488.30 peak_rss_kib=6782528 device_read_bytes=20480 device_write_bytes=0 stage_seconds=20.574 mke2fs_seconds=136.513 debugfs_seconds=321.392 min_size_bytes=13673607168 size_bytes=17112760320 allocated_bytes=11979878400 inodes=2025337 staged_bytes=6038363176 xattrs=1954
+phase=check_disk seconds=1.314 cpu_seconds=1.30 peak_rss_kib=6782544 device_read_bytes=352256 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=9.196 cpu_seconds=9.20 peak_rss_kib=6782600 device_read_bytes=49152 device_write_bytes=0 data_bytes_read=11979878400 hole_bytes_skipped=5132881920 zero_bytes_skipped=0 data_bytes_written=11979878400 index_bytes_written=3316419 data_blobs=1429 index_nodes=23236 store_bytes_added=11983194819
+phase=base_on_empty_cache seconds=4.067 cpu_seconds=4.07 peak_rss_kib=6782604 device_read_bytes=0 device_write_bytes=0 allocated_bytes=11979878400
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=6782604 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=3.822 cpu_seconds=3.81 peak_rss_kib=6782604 device_read_bytes=0 device_write_bytes=0 job=0 reflinked=false allocated_bytes=11979878400
+phase=job_copy seconds=3.818 cpu_seconds=3.82 peak_rss_kib=6782604 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=11979878400
+phase=same_bytes seconds=32.638 cpu_seconds=32.64 peak_rss_kib=6782604 device_read_bytes=0 device_write_bytes=0 disk_sha256=7982564f23eaaec97e3ad87cf459f74b1ca2bdc48de90a2c2a0106227106624e
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=6782604 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.081 cpu_seconds=0.08 peak_rss_kib=6782604 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=1160003 subtrees_reused=22147 store_bytes_added=5354307
+phase=image_to_erofs seconds=6.219 cpu_seconds=6.22 peak_rss_kib=6782572 device_read_bytes=0 device_write_bytes=0 size_bytes=11588861952 allocated_bytes=11586859008 meta_bytes=189530112 inodes=2025337 xattrs=1954
+phase=image_to_erofs_alone seconds=5.868 cpu_seconds=5.86 peak_rss_kib=737860 device_read_bytes=0 device_write_bytes=0 size_bytes=11588861952
+phase=check_lower seconds=1.835 cpu_seconds=1.83 peak_rss_kib=6782572 device_read_bytes=114688 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=8.294 cpu_seconds=8.28 peak_rss_kib=6782584 device_read_bytes=0 device_write_bytes=0 data_bytes_read=11586859008 hole_bytes_skipped=2002944 zero_bytes_skipped=0 data_bytes_written=11586859008 index_bytes_written=3166894 data_blobs=1382 index_nodes=22454 store_bytes_added=11590025902
+phase=lower_on_empty_cache seconds=3.592 cpu_seconds=3.60 peak_rss_kib=6782584 device_read_bytes=0 device_write_bytes=0 allocated_bytes=11586859008
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=6782584 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=17112760320 allocated_bytes=1220608
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=6782584 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=17112760320 allocated_bytes=1220608
+```
+
+### Raw Output (`--mkfs-erofs`, `files-2000000`, memory fs run 2)
+
+```text
+corpus=files-2000000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=15.174 cpu_seconds=15.17 peak_rss_kib=4724 device_read_bytes=8192 device_write_bytes=0 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_sha256=2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708
+phase=ingest seconds=24.543 cpu_seconds=24.53 peak_rss_kib=8062656 device_read_bytes=0 device_write_bytes=0 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 store_bytes=6264419305 store_files=964
+phase=tar_to_lower_mkfs seconds=21.626 cpu_seconds=25.03 peak_rss_kib=6781840 device_read_bytes=69632 device_write_bytes=0 size_bytes=11568992256 allocated_bytes=11568992256 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=1070748
+phase=check_lower_mkfs seconds=1.829 cpu_seconds=1.83 peak_rss_kib=6781848 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=6.334 cpu_seconds=6.33 peak_rss_kib=6782456 device_read_bytes=8192 device_write_bytes=0 size_bytes=17112760320 allocated_bytes=11976069120 inodes=2025337 xattrs=1954
+phase=check_native_disk seconds=1.273 cpu_seconds=1.27 peak_rss_kib=6782448 device_read_bytes=954368 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=484.603 cpu_seconds=484.94 peak_rss_kib=6782416 device_read_bytes=266240 device_write_bytes=0 stage_seconds=20.051 mke2fs_seconds=136.195 debugfs_seconds=318.596 min_size_bytes=13673607168 size_bytes=17112760320 allocated_bytes=11979878400 inodes=2025337 staged_bytes=6038363176 xattrs=1954
+phase=check_disk seconds=1.354 cpu_seconds=1.35 peak_rss_kib=6782420 device_read_bytes=303104 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=9.661 cpu_seconds=9.65 peak_rss_kib=6782496 device_read_bytes=49152 device_write_bytes=0 data_bytes_read=11979878400 hole_bytes_skipped=5132881920 zero_bytes_skipped=0 data_bytes_written=11979878400 index_bytes_written=3316419 data_blobs=1429 index_nodes=23236 store_bytes_added=11983194819
+phase=base_on_empty_cache seconds=4.045 cpu_seconds=4.05 peak_rss_kib=6782496 device_read_bytes=0 device_write_bytes=0 allocated_bytes=11979878400
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=6782496 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=4.094 cpu_seconds=4.09 peak_rss_kib=6782500 device_read_bytes=4096 device_write_bytes=0 job=0 reflinked=false allocated_bytes=11979878400
+phase=job_copy seconds=3.707 cpu_seconds=3.71 peak_rss_kib=6782500 device_read_bytes=0 device_write_bytes=0 job=1 reflinked=false allocated_bytes=11979878400
+phase=same_bytes seconds=33.169 cpu_seconds=33.15 peak_rss_kib=6782448 device_read_bytes=0 device_write_bytes=0 disk_sha256=7982564f23eaaec97e3ad87cf459f74b1ca2bdc48de90a2c2a0106227106624e
+phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=6782460 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
+phase=job_capture seconds=0.081 cpu_seconds=0.08 peak_rss_kib=6782460 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=1160003 subtrees_reused=22147 store_bytes_added=5354307
+phase=image_to_erofs seconds=6.054 cpu_seconds=6.05 peak_rss_kib=6782468 device_read_bytes=8192 device_write_bytes=0 size_bytes=11588861952 allocated_bytes=11586859008 meta_bytes=189530112 inodes=2025337 xattrs=1954
+phase=image_to_erofs_alone seconds=6.721 cpu_seconds=6.71 peak_rss_kib=739292 device_read_bytes=0 device_write_bytes=0 size_bytes=11588861952
+phase=check_lower seconds=1.858 cpu_seconds=1.84 peak_rss_kib=6782468 device_read_bytes=147456 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=9.108 cpu_seconds=9.11 peak_rss_kib=6782468 device_read_bytes=0 device_write_bytes=0 data_bytes_read=11586859008 hole_bytes_skipped=2002944 zero_bytes_skipped=0 data_bytes_written=11586859008 index_bytes_written=3166894 data_blobs=1382 index_nodes=22454 store_bytes_added=11590025902
+phase=lower_on_empty_cache seconds=3.968 cpu_seconds=3.97 peak_rss_kib=6782468 device_read_bytes=0 device_write_bytes=0 allocated_bytes=11586859008
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=6782468 device_read_bytes=0 device_write_bytes=0 job=0 size_bytes=17112760320 allocated_bytes=1220608
+phase=job_upper seconds=0.001 cpu_seconds=0.00 peak_rss_kib=6782468 device_read_bytes=0 device_write_bytes=0 job=1 size_bytes=17112760320 allocated_bytes=1220608
 ```
