@@ -234,7 +234,7 @@ fn has_explicit_port(authority: &str) -> bool {
 struct AttemptOutcome {
     req_idx: usize,
     is_retry: bool,
-    sandbox_id: Option<String>,
+    job_id: Option<String>,
 }
 
 struct WorkerResult {
@@ -355,10 +355,10 @@ pub fn run_loadgen(config: &LoadgenConfig) -> Result<LoadgenReport, String> {
                     );
 
                     let t0 = Instant::now();
-                    let sandbox_id = match client.send_request(&req_buf) {
+                    let job_id = match client.send_request(&req_buf) {
                         Ok((status, body_bytes)) if (200..300).contains(&status) => {
                             let body = std::str::from_utf8(body_bytes).ok();
-                            body.and_then(parse_sandbox_id)
+                            body.and_then(parse_job_id)
                         }
                         _ => None,
                     };
@@ -367,7 +367,7 @@ pub fn run_loadgen(config: &LoadgenConfig) -> Result<LoadgenReport, String> {
 
                     if config.terminate {
                         if let Some((remaining, sids)) = term_coord_ref {
-                            if let Some(ref sid) = sandbox_id {
+                            if let Some(ref sid) = job_id {
                                 let _ = sids[req_idx].set(sid.clone());
                             }
                             if remaining[req_idx].fetch_sub(1, Ordering::AcqRel) == 1
@@ -380,7 +380,7 @@ pub fn run_loadgen(config: &LoadgenConfig) -> Result<LoadgenReport, String> {
                                     terminate_errors += 1;
                                 }
                             }
-                        } else if let Some(ref sid) = sandbox_id {
+                        } else if let Some(ref sid) = job_id {
                             terminates_sent += 1;
                             if send_terminate(&mut client, target_ref, sid, &mut term_buf) {
                                 terminates_ok += 1;
@@ -393,7 +393,7 @@ pub fn run_loadgen(config: &LoadgenConfig) -> Result<LoadgenReport, String> {
                     outcomes.push(AttemptOutcome {
                         req_idx,
                         is_retry,
-                        sandbox_id,
+                        job_id,
                     });
                 }
 
@@ -470,13 +470,13 @@ fn build_create_template(target: &ParsedTarget, tier: LoadgenTier) -> (Vec<u8>, 
 fn send_terminate(
     client: &mut HttpClient,
     target: &ParsedTarget,
-    sandbox_id: &str,
+    job_id: &str,
     buf: &mut Vec<u8>,
 ) -> bool {
     buf.clear();
     let _ = write!(
         buf,
-        "POST {}/v1/sandboxes/{sandbox_id}/terminate HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+        "POST {}/v1/sandboxes/{job_id}/terminate HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
         target.path_prefix, target.host_header
     );
     matches!(client.send_request(buf), Ok((status, _)) if (200..300).contains(&status))
@@ -503,26 +503,26 @@ fn aggregate_results(
         terminate_errors += wr.terminate_errors;
         for outcome in wr.outcomes {
             if outcome.is_retry {
-                retries.push((outcome.req_idx, outcome.sandbox_id));
+                retries.push((outcome.req_idx, outcome.job_id));
             } else {
-                orig_sids[outcome.req_idx] = outcome.sandbox_id;
+                orig_sids[outcome.req_idx] = outcome.job_id;
             }
         }
     }
 
     let mut canonical_sids: Vec<Option<String>> = vec![None; n];
     let mut duplicates = 0u64;
-    let mut seen_sandbox_ids: HashMap<String, usize> = HashMap::with_capacity(n);
+    let mut seen_job_ids: HashMap<String, usize> = HashMap::with_capacity(n);
 
     // Pass 1: record original attempts and check cross-request job_id collisions.
     for (req_idx, sid_opt) in orig_sids.into_iter().enumerate() {
         if let Some(sid) = sid_opt {
-            if let Some(&first_owner) = seen_sandbox_ids.get(&sid) {
+            if let Some(&first_owner) = seen_job_ids.get(&sid) {
                 if first_owner != req_idx {
                     duplicates += 1;
                 }
             } else {
-                seen_sandbox_ids.insert(sid.clone(), req_idx);
+                seen_job_ids.insert(sid.clone(), req_idx);
             }
             canonical_sids[req_idx] = Some(sid);
         }
@@ -544,15 +544,15 @@ fn aggregate_results(
             } else {
                 // Retry of the same request_id returned a DIFFERENT job_id!
                 duplicates += 1;
-                seen_sandbox_ids.entry(retry_sid).or_insert(req_idx);
+                seen_job_ids.entry(retry_sid).or_insert(req_idx);
             }
         } else {
-            if let Some(&first_owner) = seen_sandbox_ids.get(&retry_sid) {
+            if let Some(&first_owner) = seen_job_ids.get(&retry_sid) {
                 if first_owner != req_idx {
                     duplicates += 1;
                 }
             } else {
-                seen_sandbox_ids.insert(retry_sid.clone(), req_idx);
+                seen_job_ids.insert(retry_sid.clone(), req_idx);
             }
             canonical_sids[req_idx] = Some(retry_sid);
         }
@@ -632,35 +632,22 @@ fn write_request_id_hex(dst: &mut [u8], hi: u64, lo: u64) {
     }
 }
 
-/// Extract `job_id` (or legacy `sandbox_id`) from a `key=value` or JSON HTTP response body.
-pub fn parse_sandbox_id(body: &str) -> Option<String> {
+/// Extract the job ID from a key-value or JSON create response.
+pub fn parse_job_id(body: &str) -> Option<String> {
     for line in body.lines() {
-        let trimmed = line.trim();
-        for prefix in ["job_id=", "sandbox_id="] {
-            if let Some(val) = trimmed.strip_prefix(prefix) {
-                let val = val.trim();
-                if !val.is_empty() {
-                    return Some(val.to_owned());
-                }
+        if let Some(value) = line.trim().strip_prefix("job_id=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
             }
         }
     }
-    // Fallback for JSON responses like {"job_id":"0:1"} or {"sandbox_id":"0:1"}.
-    for key in ["\"job_id\"", "\"sandbox_id\""] {
-        if let Some(pos) = body.find(key) {
-            let after_key = &body[pos + key.len()..];
-            if let Some(after_colon) = after_key.trim_start().strip_prefix(':')
-                && let Some(after_quote) = after_colon.trim_start().strip_prefix('"')
-                && let Some(end_quote) = after_quote.find('"')
-            {
-                let val = after_quote[..end_quote].trim();
-                if !val.is_empty() {
-                    return Some(val.to_owned());
-                }
-            }
-        }
-    }
-    None
+    let (_, after_key) = body.split_once("\"job_id\"")?;
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let after_quote = after_colon.trim_start().strip_prefix('"')?;
+    let (value, _) = after_quote.split_once('"')?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// Reusable single-thread HTTP/1.1 client supporting persistent keep-alive and
@@ -1093,25 +1080,22 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn parse_sandbox_id_handles_kv_and_json() {
+    fn parse_job_id_handles_kv_and_json() {
+        assert_eq!(parse_job_id("job_id=0:42\n"), Some("0:42".to_owned()));
         assert_eq!(
-            parse_sandbox_id("sandbox_id=0:42\n"),
-            Some("0:42".to_owned())
-        );
-        assert_eq!(
-            parse_sandbox_id("status=ready\nsandbox_id=3:99\n"),
+            parse_job_id("status=ready\njob_id=3:99\n"),
             Some("3:99".to_owned())
         );
         assert_eq!(
-            parse_sandbox_id("{\"sandbox_id\": \"1:7\"}"),
+            parse_job_id("{\"job_id\": \"1:7\"}"),
             Some("1:7".to_owned())
         );
-        assert_eq!(parse_sandbox_id("status=ok\n"), None);
+        assert_eq!(parse_job_id("status=ok\n"), None);
     }
 
     #[test]
     fn loadgen_detects_duplicates_and_verifies_idempotency() {
-        // 1. Broken server: assigns a brand-new sandbox_id on every request, ignoring request_id.
+        // 1. Broken server: assigns a brand-new job_id on every request, ignoring request_id.
         let broken_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let broken_addr = broken_listener.local_addr().unwrap();
         let broken_srv = thread::spawn(move || {
@@ -1121,7 +1105,7 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf);
                 seq += 1;
-                let body = format!("sandbox_id=0:{seq}\n");
+                let body = format!("job_id=0:{seq}\n");
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1191,7 +1175,7 @@ mod tests {
                                             sid
                                         }
                                     };
-                                    let body = format!("sandbox_id={sid}\n");
+                                    let body = format!("job_id={sid}\n");
                                     let resp = format!(
                                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                                         body.len()
@@ -1260,39 +1244,39 @@ mod tests {
                 AttemptOutcome {
                     req_idx: 0,
                     is_retry: false,
-                    sandbox_id: None,
+                    job_id: None,
                 },
                 AttemptOutcome {
                     req_idx: 0,
                     is_retry: true,
-                    sandbox_id: Some("0:10".to_owned()),
+                    job_id: Some("0:10".to_owned()),
                 },
                 // req 1: original fails, retry 1 succeeds, retry 2 matches -> NOT lost, 1 matched.
                 AttemptOutcome {
                     req_idx: 1,
                     is_retry: false,
-                    sandbox_id: None,
+                    job_id: None,
                 },
                 AttemptOutcome {
                     req_idx: 1,
                     is_retry: true,
-                    sandbox_id: Some("0:11".to_owned()),
+                    job_id: Some("0:11".to_owned()),
                 },
                 AttemptOutcome {
                     req_idx: 1,
                     is_retry: true,
-                    sandbox_id: Some("0:11".to_owned()),
+                    job_id: Some("0:11".to_owned()),
                 },
                 // req 2: original succeeds, retry fails -> still NOT lost.
                 AttemptOutcome {
                     req_idx: 2,
                     is_retry: false,
-                    sandbox_id: Some("0:12".to_owned()),
+                    job_id: Some("0:12".to_owned()),
                 },
                 AttemptOutcome {
                     req_idx: 2,
                     is_retry: true,
-                    sandbox_id: None,
+                    job_id: None,
                 },
             ],
             terminates_sent: 0,
@@ -1317,22 +1301,22 @@ mod tests {
                 AttemptOutcome {
                     req_idx: 0,
                     is_retry: false,
-                    sandbox_id: None,
+                    job_id: None,
                 },
                 AttemptOutcome {
                     req_idx: 0,
                     is_retry: true,
-                    sandbox_id: Some("0:20".to_owned()),
+                    job_id: Some("0:20".to_owned()),
                 },
                 AttemptOutcome {
                     req_idx: 1,
                     is_retry: false,
-                    sandbox_id: None,
+                    job_id: None,
                 },
                 AttemptOutcome {
                     req_idx: 1,
                     is_retry: true,
-                    sandbox_id: None,
+                    job_id: None,
                 },
             ],
             terminates_sent: 0,

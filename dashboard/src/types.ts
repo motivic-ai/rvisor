@@ -67,7 +67,7 @@ export interface WorkerInfo {
   cpu_millis_available?: number;
   memory_mib_total?: number;
   memory_mib_available?: number;
-  active_sandboxes?: number;
+  active_jobs?: number;
   identity?: string;
 }
 
