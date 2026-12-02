@@ -390,7 +390,12 @@ pub struct ExitReport {
     pub lease_term: LeaseTerm,
     pub record: ExitRecord,
     /// The job's result blob, [`BlobId::ZERO`] when the job has none; for an image build it is
-    /// the build result index, whose references are the final image and then the build index.
+    /// the build's receipt (the build result index, whose references are the final image and then
+    /// the build index). For a sandbox, a non-zero result (a sha256 index blob with a non-zero
+    /// digest) is set only on an [`ExitReason::Moved`] exit and is the manifest of the snapshot
+    /// the stop or move committed, which the log records as the job's last snapshot in the same
+    /// record as the exit; on any other sandbox exit it must be [`BlobId::ZERO`], and the log
+    /// refuses a first exit that carries one.
     pub result: BlobId,
 }
 
