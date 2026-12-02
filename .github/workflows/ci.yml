@@ -162,7 +162,7 @@ jobs:
           exit 1
 
       - name: Configure low-memory host linker (ld.lld)
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
         run: |
           set -euo pipefail
           source .github/scripts/ci-linker.sh
@@ -177,7 +177,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -231,7 +231,7 @@ jobs:
 
       - name: Restore the Vivid guest fixture cache
         id: vivid-cache
-        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/x86_64-vivid
@@ -239,7 +239,7 @@ jobs:
           restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-
 
       - name: Build the x86_64 Vivid guest fixture
-        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -315,7 +315,7 @@ jobs:
         run: cargo xtask bench join
 
       - name: Vivid tests that boot Linux must have booted it, not skipped
-        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -325,7 +325,7 @@ jobs:
           fi
           # The step above hides a passing test's output, and a Vivid test that finds no KVM or
           # no fixture passes. Rerun the boot tests with output so a skipped guest is visible.
-          cargo nextest run --workspace --no-capture --no-tests=fail \
+          cargo nextest run -p rvisor-vivid --no-capture --no-tests=fail \
             -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
           if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
             echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
