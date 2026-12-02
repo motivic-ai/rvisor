@@ -2267,7 +2267,8 @@ impl TaskTables {
     ///   private queue (returns `Ok(false)` when coalesced or ignored).
     /// - Real-time signals (`32..=64`) are appended FIFO preserving `info`,
     ///   returning `Err(Errno::EAGAIN)` if the RT queue limit is reached.
-    /// - Wakes `task` if the signal is currently unblocked (or `SIGKILL`/`SIGSTOP`).
+    /// - Wakes `task` from an interruptible wait; the waiter goes back to sleep if it
+    ///   blocks the signal.
     pub fn queue_task_signal(
         &self,
         task: Handle<Task>,
@@ -2460,9 +2461,9 @@ impl TaskTables {
                 .store(pending.pending_mask().0, Ordering::Release);
         }
 
-        if is_uncatchable(signo) || !blocked.contains(signo) {
-            let _ = self.waiters.wake_signal(task);
-        }
+        // Not gated on `blocked`: it was read before the store above, and a waiter that
+        // unblocked `signo` since then may already have seen nothing pending.
+        let _ = self.waiters.wake_signal(task);
 
         drop(tg_guard);
         self.notify_signalfd(tg, Some(task), signo, thread);
