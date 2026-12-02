@@ -603,14 +603,37 @@ fn start_sandbox_from_manifest(
         options,
         fs,
     )?;
-    if let Some(ref remapping) = gpu_remapping
-        && let Err(msg) =
-            crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping))
-    {
-        fence_gpu_proxy(&sandbox.installed_gpus_weak());
-        let _ = sandbox.send_sigkill();
-        drop(sandbox);
-        return Err(WardenError::Gpu(msg));
+    if let Some(ref remapping) = gpu_remapping {
+        let before = sandbox.backing_stats();
+        let resume_start = Instant::now();
+        let resumed =
+            crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping));
+        eprintln!(
+            "rvisor-warden: GPU checkpoint resume {} {} ms",
+            if resumed.is_ok() {
+                "took"
+            } else {
+                "failed after"
+            },
+            resume_start.elapsed().as_millis()
+        );
+        let after = sandbox.backing_stats();
+        eprintln!(
+            "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={}",
+            args.platform,
+            after.page_in_calls - before.page_in_calls,
+            after.pages_faulted - before.pages_faulted,
+            after.blob_reads - before.blob_reads,
+            after.bytes_read - before.bytes_read,
+            after.zero_faults - before.zero_faults,
+            after.warm_cache_hits - before.warm_cache_hits,
+        );
+        if let Err(msg) = resumed {
+            fence_gpu_proxy(&sandbox.installed_gpus_weak());
+            let _ = sandbox.send_sigkill();
+            drop(sandbox);
+            return Err(WardenError::Gpu(msg));
+        }
     }
     Ok(sandbox)
 }
