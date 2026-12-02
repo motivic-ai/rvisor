@@ -87,11 +87,16 @@ class RvisorAdapter:
         timeout: float = 10.0,
         open_timeout: float = 30.0,
         queue_visibility_timeout: float = 15.0,
+        queue_ack: str = "explicit",
         ring_capacity: int = 65536,
         sdk: Any = None,
     ) -> None:
         if sdk is None:
             import rvisor as sdk  # type: ignore[import-not-found]
+
+        norm_queue_ack = str(queue_ack).strip().lower()
+        if norm_queue_ack not in ("explicit", "auto"):
+            raise ValueError(f"queue_ack must be 'explicit' or 'auto', got {queue_ack!r}")
 
         self._rvisor = sdk
         self.name = name
@@ -101,6 +106,7 @@ class RvisorAdapter:
         self._stale_ok = bool(stale_ok)
         self._open_timeout = float(open_timeout)
         self._queue_visibility_timeout = float(queue_visibility_timeout)
+        self._queue_ack = norm_queue_ack
         self._ring_capacity = int(ring_capacity)
 
         parts = urls.split(",") if isinstance(urls, str) else urls
@@ -136,6 +142,7 @@ class RvisorAdapter:
             "consistency": "stale_ok" if self._stale_ok else "linearizable",
             "durability": self._durability_label,
             "rvisor_consistency": self._consistency,
+            "queue_removal": "one_call" if self._queue_ack == "auto" else "claim_ack",
         }
 
     def close(self) -> None:
@@ -403,6 +410,8 @@ class _RvisorQueue(_RvisorPort):
 
     @property
     def visibility_timeout_s(self) -> float:
+        if self._adapter._queue_ack == "auto":
+            return 0.0
         return self._adapter._queue_visibility_timeout
 
     def put(self, item: bytes) -> None:
@@ -422,6 +431,19 @@ class _RvisorQueue(_RvisorPort):
         if n <= 0:
             return []
         idx, obj = self._sdk()
+        if self._adapter._queue_ack == "auto":
+            # One-call removal (`auto_ack=True`): server pops and commits removal before
+            # replying. A post-send timeout or disconnect may have removed up to `n` unknown
+            # items, so map to `Ambiguous(..., items=None)`.
+            msgs = self._adapter._call_translated(
+                idx,
+                lambda: obj.get_many(
+                    int(n), timeout=max(0.0, float(timeout)), auto_ack=True, consumer=self._consumer_id
+                ),
+                idempotent=False,
+                ambig_items=None,
+            )
+            return [bytes(m.raw) for m in msgs]
         # Claim (`auto_ack=False`) stays in leader memory; failure before ack removes nothing,
         # though a still-alive leader may hold the claim until `visibility_timeout_s` expires.
         msgs = self._adapter._call_translated(

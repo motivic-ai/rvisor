@@ -50,6 +50,7 @@ from data_workloads.workloads import (
     ALL_WORKLOADS,
     COMPARABLE_WORKLOADS,
     CounterClient,
+    DictHotClient,
     DictRwClient,
     LockFencingClient,
     QueueConsumerClient,
@@ -59,6 +60,7 @@ from data_workloads.workloads import (
     RingAppenderClient,
     RingReaderClient,
     WORKLOAD_COUNTER_CONTEND,
+    WORKLOAD_DICT_HOT,
     WORKLOAD_DICT_RW,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_QUEUE_MPMC,
@@ -232,6 +234,14 @@ class ReferenceAdapterTests(unittest.TestCase):
             d1.step(rec, intended_ns=time.monotonic_ns() - lag_ns)
         d0.final_read(rec)
         d1.final_read(rec)
+
+        dh0 = DictHotClient(adapter, cfg, "dh0", 0)
+        dh1 = DictHotClient(adapter, cfg, "dh1", 1)
+        for _ in range(8):
+            dh0.step(rec, intended_ns=time.monotonic_ns() - lag_ns)
+            dh1.step(rec, intended_ns=time.monotonic_ns() - lag_ns)
+        dh0.final_read(rec)
+        dh1.final_read(rec)
 
         qp = QueueProducerClient(adapter, cfg, "qp0", 0)
         qc = QueueConsumerClient(adapter, cfg, "qc0", 0)
@@ -893,12 +903,12 @@ class CliExitCodeTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             result_lines = [ln for ln in stdout.splitlines() if ln.startswith("RESULT ")]
-            self.assertEqual(len(result_lines), 3)
+            self.assertEqual(len(result_lines), len(COMPARABLE_WORKLOADS))
             parsed_rows = {}
             for ln in result_lines:
                 kv = dict(tok.split("=", 1) for tok in ln.split()[1:])
                 parsed_rows[kv["workload"]] = kv
-            for wl in (WORKLOAD_DICT_RW, WORKLOAD_QUEUE_MPMC, WORKLOAD_QUEUE_REVISIONS):
+            for wl in (WORKLOAD_DICT_RW, WORKLOAD_DICT_HOT, WORKLOAD_QUEUE_MPMC, WORKLOAD_QUEUE_REVISIONS):
                 self.assertIn(wl, parsed_rows)
                 self.assertEqual(parsed_rows[wl]["runtime"], "memory")
                 self.assertEqual(parsed_rows[wl]["violations"], "0")

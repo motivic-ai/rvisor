@@ -32,12 +32,14 @@ for _p in (_PARITY_DIR, _WORKLOADS_DIR):
 from data_workloads.checker import is_linearizable_reads
 from data_workloads.ports import Adapter, Ambiguous, CAP_DICT, CAP_QUEUE, DictPort, QueuePort, Rejected
 from data_workloads.workloads import (
+    DictHotClient,
     DictRwClient,
     QueueConsumerClient,
     QueueProducerClient,
     QueueRevisionsConsumerClient,
     QueueRevisionsProducerClient,
     WORKLOAD_COUNTER_CONTEND,
+    WORKLOAD_DICT_HOT,
     WORKLOAD_DICT_RW,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_QUEUE_MPMC,
@@ -605,7 +607,7 @@ class ModalAdapterTests(unittest.TestCase):
             self.assertEqual(labels["durability"], "provider")
             self.assertFalse(is_linearizable_reads(labels))
 
-            for wl in (WORKLOAD_DICT_RW, WORKLOAD_QUEUE_MPMC, WORKLOAD_QUEUE_REVISIONS):
+            for wl in (WORKLOAD_DICT_RW, WORKLOAD_DICT_HOT, WORKLOAD_QUEUE_MPMC, WORKLOAD_QUEUE_REVISIONS):
                 validate_capabilities(adapter, wl)
             for wl in (WORKLOAD_COUNTER_CONTEND, WORKLOAD_LOCK_FENCING, WORKLOAD_RING_FANOUT):
                 with self.assertRaises(ValueError):
@@ -889,6 +891,10 @@ class ModalAdapterTests(unittest.TestCase):
         rec_dict = _RecordingAdapter()
         DictRwClient(rec_dict, cfg, "dict-c0", 0)
         self.assertEqual(rec_dict.opened, set(workload_objects(WORKLOAD_DICT_RW, "parity")))
+
+        rec_hot = _RecordingAdapter()
+        DictHotClient(rec_hot, cfg, "hot-c0", 0)
+        self.assertEqual(rec_hot.opened, set(workload_objects(WORKLOAD_DICT_HOT, "parity")))
 
         rec_qmpmc = _RecordingAdapter()
         QueueProducerClient(rec_qmpmc, cfg, "q-p0", 0)
@@ -1178,6 +1184,32 @@ class DriverModalLifecycleTests(unittest.TestCase):
         self.assertEqual(self.state["list_calls"], 0)
         self.assertEqual(self.state["queues"], {})
 
+    def test_modal_dict_hot_preopen_and_cleanup(self) -> None:
+        ns = "ns-dict-hot"
+        d_hot = map_object_name(ns, "parity:dict_hot")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with (
+            contextlib.redirect_stdout(buf_out),
+            contextlib.redirect_stderr(buf_err),
+            mock.patch.object(driver.subprocess, "Popen", side_effect=OSError("stop")),
+        ):
+            rc = driver.main(
+                [
+                    "--adapter", "modal",
+                    "--workload", "dict_hot",
+                    "--hot-keys", "4",
+                    "--namespace", ns,
+                    "--clients", "2",
+                    "--duration", "0.2",
+                ]
+            )
+        self.assertEqual(rc, 3)
+        lines = buf_out.getvalue().splitlines()
+        self.assertIn(f"CREATED {d_hot}", lines)
+        self.assertIn(f"DELETED {d_hot}", lines)
+        self.assertEqual(self.state["dicts"], {})
+
     def test_setup_failures_exit_2_or_3_never_1(self) -> None:
         # Finding 4: pre-run failures (missing dependency, auth, object creation, socket error)
         # must exit 2 or 3 (never 1) with one clear line on stderr.
@@ -1341,6 +1373,55 @@ class DriverEndToEndTests(unittest.TestCase):
         self.assertEqual(rc_k, 0, f"stderr:\n{stderr_k}")
         row_k = self._parse_result_line(stdout_k)
         self.assertEqual(row_k["violations"], "0")
+
+    def test_dict_hot_clean_sigkill_and_stale_fault(self) -> None:
+        rc, stdout, stderr = self._run_driver_cli(
+            [
+                "--adapter", "memory-shared",
+                "--workload", "dict_hot",
+                "--hot-keys", "2",
+                "--clients", "4",
+                "--rate", "40",
+                "--duration", "1.5",
+                "--seed", "19",
+            ]
+        )
+        self.assertEqual(rc, 0, f"stderr:\n{stderr}")
+        row = self._parse_result_line(stdout)
+        self.assertEqual(row["workload"], "dict_hot")
+        self.assertEqual(row["violations"], "0")
+        self.assertGreater(int(row["ok"]), 0)
+
+        rc_k, stdout_k, stderr_k = self._run_driver_cli(
+            [
+                "--adapter", "memory-shared",
+                "--workload", "dict_hot",
+                "--hot-keys", "1",
+                "--clients", "4",
+                "--rate", "40",
+                "--duration", "1.5",
+                "--seed", "20",
+                "--kill-client", "1",
+                "--kill-after", "0.5",
+            ]
+        )
+        self.assertEqual(rc_k, 0, f"stderr:\n{stderr_k}")
+        self.assertEqual(self._parse_result_line(stdout_k)["violations"], "0")
+
+        rc_f, stdout_f, stderr_f = self._run_driver_cli(
+            [
+                "--adapter", "memory-shared",
+                "--workload", "dict_hot",
+                "--hot-keys", "1",
+                "--clients", "4",
+                "--rate", "40",
+                "--duration", "1.0",
+                "--seed", "23",
+                "--shared-fault", FAULT_STALE_DICT_VALUE,
+            ]
+        )
+        self.assertEqual(rc_f, 1, f"stdout:\n{stdout_f}\nstderr:\n{stderr_f}")
+        self.assertGreater(int(self._parse_result_line(stdout_f)["violations"]), 0)
 
     def test_queue_mpmc_clean_and_mid_run_sigkill(self) -> None:
         rc, stdout, stderr = self._run_driver_cli(
