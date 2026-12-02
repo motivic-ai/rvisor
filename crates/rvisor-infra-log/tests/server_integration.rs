@@ -787,7 +787,7 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
     client
         .append_placement(
             term,
-            PlacementRecord::assigned(job3, 3, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(job3, 3, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )
         .unwrap()
         .unwrap();
@@ -809,6 +809,8 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
                 exit_code: 0,
                 reason: ExitReason::Moved,
                 exited_at_unix_ms: 2_800,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()

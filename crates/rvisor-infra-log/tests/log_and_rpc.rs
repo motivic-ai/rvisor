@@ -4152,7 +4152,7 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
     let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
     log.append_placement(
         term,
-        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
     )
     .unwrap();
     // Earlier live snapshot M1.
@@ -4167,6 +4167,8 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
 
     // Refusals: non-sha256-index tag, invalid algorithm, zero digest, zero BlobId.
@@ -4231,7 +4233,7 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
     move_log
         .append_placement(
             term,
-            PlacementRecord::assigned(move_job, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+            PlacementRecord::assigned(move_job, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
         )
         .unwrap();
     move_log
@@ -4239,7 +4241,15 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
             term,
             PlacementRecord {
                 kind: PlacementKind::MoveIntent,
-                ..PlacementRecord::assigned(move_job, 20, Attempt(2), PlacementEpoch(2), 2, 200)
+                ..PlacementRecord::assigned(
+                    move_job,
+                    20,
+                    Attempt(2),
+                    PlacementEpoch(2),
+                    2,
+                    200,
+                    1_000,
+                )
             },
         )
         .unwrap();
@@ -4378,6 +4388,8 @@ fn from_snapshot_and_open_reject_stored_result_with_wrong_tag() {
         exit_code: 0,
         reason: ExitReason::Exited,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
 
     let build_exited_snap = |result: BlobId| -> Vec<u8> {
@@ -4472,12 +4484,12 @@ fn stale_sandbox_moved_exit_with_manifest_rejected_without_recording_manifest() 
     let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
     log.append_placement(
         term,
-        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
     )
     .unwrap();
     log.append_placement(
         term,
-        PlacementRecord::assigned(job_id, 10, Attempt(2), PlacementEpoch(2), 1, 100),
+        PlacementRecord::assigned(job_id, 10, Attempt(2), PlacementEpoch(2), 1, 100, 1_000),
     )
     .unwrap();
 
@@ -4491,6 +4503,8 @@ fn stale_sandbox_moved_exit_with_manifest_rejected_without_recording_manifest() 
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit_with_result(term, stale_epoch_exit, Some(m_stale_epoch)),
@@ -4548,7 +4562,7 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
     let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
     log.append_placement(
         term,
-        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
     )
     .unwrap();
 
@@ -4562,6 +4576,8 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit_with_result(term, stop_exit, Some(m2))
@@ -4621,7 +4637,7 @@ fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
         .job_id;
     log.append_placement(
         term,
-        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
     )
     .unwrap();
 
@@ -4634,6 +4650,8 @@ fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
         exit_code: -9,
         reason: ExitReason::Killed,
         exited_at_unix_ms: 1_500,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit_with_result(term, killed, None).unwrap(),
@@ -4715,7 +4733,7 @@ fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
         .job_id;
     log.append_placement(
         term,
-        PlacementRecord::assigned(sb, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        PlacementRecord::assigned(sb, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
     )
     .unwrap();
     let sb_stop = ExitRecord {
@@ -4727,6 +4745,8 @@ fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 1_500,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     log.append_exit_with_result(term, sb_stop, Some(m2))
         .unwrap();
@@ -4769,7 +4789,7 @@ fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
         .job_id;
     log.append_placement(
         term,
-        PlacementRecord::assigned(ib, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        PlacementRecord::assigned(ib, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
     )
     .unwrap();
     let ib_stop = ExitRecord {
@@ -4827,6 +4847,8 @@ fn from_snapshot_rejects_unexpected_result_on_exited_sandbox() {
             exit_code: if reason == ExitReason::Killed { -9 } else { 0 },
             reason,
             exited_at_unix_ms: 2_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let mut p = Vec::new();
         p.extend_from_slice(&shard.to_le_bytes());

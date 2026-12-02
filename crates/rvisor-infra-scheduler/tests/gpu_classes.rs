@@ -1161,6 +1161,7 @@ fn table_and_filter_exact_class_matching_rejects_mismatched_short_and_legacy() {
         tunnel_key: [0x10; 32],
         telemetry_interval_ms: 5_000,
         status: WorkerStatus::Active,
+        tunnel_addr: String::new(),
     };
     bridge.apply_snapshot(
         &[

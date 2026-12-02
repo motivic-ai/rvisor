@@ -5330,6 +5330,7 @@ mod tests {
                 warden_build_digest: [0x11; 32],
                 gpu_classes: Vec::new(),
             },
+            tunnel_addr: String::new(),
         };
         worker
             .write_all(
@@ -5381,6 +5382,8 @@ mod tests {
                         exit_code: 0,
                         reason: ExitReason::Exited,
                         exited_at_unix_ms: now + 100,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                     lease_term: join.lease_term,
                     result: receipt,

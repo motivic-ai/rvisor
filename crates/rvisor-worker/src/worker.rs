@@ -6852,6 +6852,8 @@ mod tests {
             exit_code: -9,
             reason: ExitReason::Killed,
             exited_at_unix_ms: 200,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         assert_eq!(control.finalize_exit(&mut exit_rec), None);
         assert_eq!(exit_rec.reason, ExitReason::Killed);

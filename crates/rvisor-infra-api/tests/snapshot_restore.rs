@@ -1857,6 +1857,8 @@ fn stop_snapshot_lost_api_answer_after_live_snapshot_recovers_stop_manifest_from
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -1938,6 +1940,8 @@ fn stop_snapshot_lost_api_answer_with_no_earlier_snapshot_recovers_stop_manifest
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -2009,6 +2013,8 @@ fn stop_snapshot_worker_first_and_api_first_orders_converge_to_identical_log_sta
                             attempt: Attempt(1),
                             exit_code: 0,
                             exited_at_unix_ms: 2,
+                            cpu_usec_total: 0,
+                            mem_byte_ms_total: 0,
                         },
                         Some(m2_blob),
                     )
@@ -2052,6 +2058,8 @@ fn stop_snapshot_worker_first_and_api_first_orders_converge_to_identical_log_sta
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -2122,6 +2130,8 @@ fn late_live_snapshot_owner_record_after_stop_exit_does_not_overwrite_last_snaps
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 2,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 Some(m2_blob),
             )
@@ -2231,6 +2241,8 @@ fn late_live_snapshot_owner_between_stop_owner_and_api_exit_keeps_stop_manifest(
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -2347,11 +2359,14 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         let job = log.append_create(None, req, 1_000).expect("create").job_id;
         log.append_placement(
             TERM,
-            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 1_001),
+            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 1_001, 1_000),
         )
         .expect("placement");
         log.report_ready(ReadyReport {
@@ -2373,6 +2388,8 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 1_010,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let worker_exit = ExitRecord {
             exited_at_unix_ms: 1_011,

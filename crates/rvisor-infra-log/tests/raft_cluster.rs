@@ -2075,6 +2075,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
             PlacementEpoch(1),
             1,
             100,
+            1_000,
         ))
         .expect("place epoch 1");
     leader
@@ -2085,6 +2086,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
             PlacementEpoch(2),
             1,
             100,
+            1_000,
         ))
         .expect("place epoch 2");
 
@@ -2103,6 +2105,8 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: now_ms + 4,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(
         leader
@@ -2120,6 +2124,8 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
         attempt: Attempt(2),
         exit_code: 0,
         exited_at_unix_ms: now_ms + 5,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(leader.append_exit_with_result(bad_exit, Some(m2)).is_err());
 
@@ -2457,6 +2463,7 @@ fn cluster_repeat_exit_with_unusable_result_deduplicates_without_state_change() 
             PlacementEpoch(1),
             1,
             100,
+            1_000,
         ))
         .expect("place");
 
@@ -2469,6 +2476,8 @@ fn cluster_repeat_exit_with_unusable_result_deduplicates_without_state_change() 
         attempt: Attempt(1),
         exit_code: -9,
         exited_at_unix_ms: now_ms + 10,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         leader
