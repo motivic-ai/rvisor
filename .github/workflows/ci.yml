@@ -349,6 +349,27 @@ jobs:
             fi
           done
 
+      - name: arm64 KVM and Vivid tests in an emulated-EL2 guest
+        # The arm64 runners have no /dev/kvm, so there these tests compile and skip (#2082). Not
+        # on pushes to main to begin with.
+        if: matrix.arch == 'x86_64' && github.ref != 'refs/heads/main' && steps.plan.outputs.vivid != 'false'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            qemu-system-arm cpio gcc-aarch64-linux-gnu gcc make flex bison bc xz-utils libelf-dev
+          cargo xtask fixtures --arch arm64
+          cargo xtask fixtures --vivid --arch arm64
+          EL2_DENY='skipping ' bash crates/rvisor-kernel-platform/tests/arm64_el2.sh
+          # The guest has no tune2fs, so the quota half of the writable-root test skips and the
+          # narrower string lets that through.
+          EL2_PACKAGE=rvisor-vivid EL2_FILES=target/fixtures/arm64-vivid \
+            EL2_GUEST_ENV=RVISOR_VIVID_FIXTURE=/files EL2_TIMEOUT=600 \
+            EL2_DENY='skipping arm64 Vivid' \
+            EL2_REQUIRE='every_configured_vcpu_comes_online_in_the_guest linux_boots_to_user_space_with_its_root_on_virtio_block linux_console_input_runs_shell_commands_poweroff_and_reboot linux_guest_has_overlayfs_and_erofs linux_root_is_writable_on_plain_and_quota_images' \
+            bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test acceptance_v0_arm64
+
       - name: Build local stack binaries once (debug profile)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')
         run: |
