@@ -152,7 +152,7 @@ impl PendingProposal {
     }
 
     /// The outcome if the node has reported one, without waiting. It is handed out once: after
-    /// `Some`, the handle is spent.
+    /// `Some`, the handle is spent, and polled again it answers `Some(Err(NodeStopped))`.
     pub fn poll(&mut self) -> Option<Result<Vec<CommitReceipt>, RaftError>> {
         let res = match &self.inner {
             PendingProposalInner::Ready(_) => None,
