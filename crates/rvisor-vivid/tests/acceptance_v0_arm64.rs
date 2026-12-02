@@ -3148,7 +3148,9 @@ fn parse_uptime_cs(s: &str, line: &str) -> u64 {
     let cs: u64 = frac
         .parse()
         .unwrap_or_else(|e| panic!("bad uptime centiseconds {s:?} in line {line:?}: {e}"));
-    secs * 100 + cs
+    secs.checked_mul(100)
+        .and_then(|v| v.checked_add(cs))
+        .unwrap_or_else(|| panic!("uptime out of range {s:?} in line {line:?}"))
 }
 
 fn dur_ceil_cs(d: Duration) -> u64 {
@@ -3161,6 +3163,8 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     const RESTORE_CLOCK_MARGIN_CS: u64 = 50;
     const SLEEP_CLOCK_MARGIN_CS: u64 = 50;
     const SLEEP_MIN_CS: u64 = 80;
+    const SLEEP_MIN_WALL: Duration = Duration::from_millis(800);
+    const SLEEP_MAX_WALL: Duration = Duration::from_secs(5);
     const _: () = assert!(RESTORE_CLOCK_MARGIN_CS * 4 < DOWNTIME.as_secs() * 100);
 
     if !kvm_available() {
@@ -3188,12 +3192,14 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     let save_and_restore_paused = |mut m: Arm64Machine,
                                    tag: &str,
                                    extra_cmdline: &str,
-                                   output_capacity: usize|
-     -> (Arm64Machine, Duration) {
-        let off_start = Instant::now();
+                                   output_capacity: usize,
+                                   pre_start: Instant|
+     -> (Arm64Machine, Duration, Duration, Instant) {
         let state = m
             .save_state()
             .unwrap_or_else(|e| panic!("save_state ({tag}): {e:?}"));
+        let pre_run = pre_start.elapsed();
+        let off_start = Instant::now();
         {
             let ram_file =
                 File::create(&ram_path).unwrap_or_else(|e| panic!("create ram.bin ({tag}): {e}"));
@@ -3219,7 +3225,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         let mut ram_reader = BufReader::new(
             File::open(&ram_path).unwrap_or_else(|e| panic!("open ram.bin ({tag}): {e}")),
         );
-        let restored = Arm64Machine::restore(
+        let prepared = Arm64Machine::restore(
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 2,
@@ -3235,10 +3241,13 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
             &state,
             &mut ram_reader,
         )
-        .unwrap_or_else(|e| panic!("Arm64Machine::restore ({tag}): {e:?}"))
-        .start()
-        .unwrap_or_else(|e| panic!("start restored Linux guest ({tag}): {e:?}"));
-        (restored, off_start.elapsed())
+        .unwrap_or_else(|e| panic!("Arm64Machine::restore ({tag}): {e:?}"));
+        let off_wall = off_start.elapsed();
+        let post_start = Instant::now();
+        let restored = prepared
+            .start()
+            .unwrap_or_else(|e| panic!("start restored Linux guest ({tag}): {e:?}"));
+        (restored, pre_run, off_wall, post_start)
     };
 
     let t0 = Instant::now();
@@ -3329,25 +3338,24 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     );
     wait_prompt_after(&mut machine, u0_line.as_bytes(), pre1_deadline, "U0R");
     machine.pause().expect("pause Linux guest (cycle 1)");
-    let pre1_run = pre1_start.elapsed();
     let up0_cs = parse_uptime_cs(extract_field(&u0_line, "UP="), &u0_line);
     assert!(
         up0_cs > 0,
         "expected positive uptime before save 1 in {u0_line:?}"
     );
 
-    let (mut machine, off1_wall) = save_and_restore_paused(
+    let (mut machine, pre1_run, off1_wall, post1_start) = save_and_restore_paused(
         machine,
         "cycle-1",
         "host-only=ignored-on-restore-1",
         128 * 1024,
+        pre1_start,
     );
     assert!(
         off1_wall >= DOWNTIME,
         "cycle 1 off wall time {off1_wall:?} was shorter than DOWNTIME {DOWNTIME:?}"
     );
 
-    let post1_start = Instant::now();
     let r1_deadline = post1_start + LINUX_CMD_DEADLINE;
     write_all_console_input(
         &machine,
@@ -3367,6 +3375,11 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     let run1_wall = pre1_run + post1_run;
     let run1_bound_cs = dur_ceil_cs(run1_wall) + RESTORE_CLOCK_MARGIN_CS;
     assert!(
+        run1_bound_cs < dur_ceil_cs(off1_wall),
+        "cycle 1 is inconclusive: the guest ran for {run1_wall:?} around an absence of \
+         {off1_wall:?}, so bound={run1_bound_cs} cs could hide a jump by the absence"
+    );
+    assert!(
         u1i_cs >= up0_cs,
         "uptime went backwards across restore 1: u1i={u1i_cs} < up0={up0_cs} \
          (pre={u0_line:?}, post={u1i_line:?})"
@@ -3383,14 +3396,14 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         &machine,
         b"P2=$(dd bs=1 count=12 <&3 2>/dev/null)\n\
           echo disk-check-1 > /persist_snap1.txt && sync\n\
-          echo 3 > /proc/sys/vm/drop_caches\n\
+          echo 3 > /proc/sys/vm/drop_caches && DC1=ok || DC1=fail\n\
           D1=$(cat /persist_snap1.txt)\n\
           dd if=/dev/vda bs=512 count=1 >/dev/null 2>&1 && BLK1=ok || BLK1=fail\n\
           dmesg > /tmp/dmesg1.log\n\
           DMOK1=$(grep -c 'Linux version' /tmp/dmesg1.log)\n\
           W1=$(grep -ciE 'marking .*unstable|soft lockup|hard lockup|rcu_.*stall|(^|[^a-z])BUG:|Call Trace:' /tmp/dmesg1.log)\n\
           MEM_VAL2=second-round-8426\n\
-          echo \"CH\"\"K1:PID=$$:V=$MEM_VAL:F=$P2:D1=$D1:BLK=$BLK1:DMOK=$DMOK1:W=$W1:END\"\n",
+          echo \"CH\"\"K1:PID=$$:V=$MEM_VAL:F=$P2:D1=$D1:DC=$DC1:BLK=$BLK1:DMOK=$DMOK1:W=$W1:END\"\n",
         r1_deadline,
     );
     let chk1 = wait_console_line_containing(
@@ -3420,6 +3433,11 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         extract_field(&chk1, "D1="),
         "disk-check-1",
         "disk write 1 mismatch after restore 1 in {chk1:?}"
+    );
+    assert_eq!(
+        extract_field(&chk1, "DC="),
+        "ok",
+        "dropping the page cache failed after restore 1 in {chk1:?}"
     );
     assert_eq!(
         extract_field(&chk1, "BLK="),
@@ -3458,6 +3476,12 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     let u1b_cs = parse_uptime_cs(extract_field(&s1_line, "B="), &s1_line);
     let s1_bound_cs = dur_ceil_cs(s1_wall) + SLEEP_CLOCK_MARGIN_CS;
     assert!(
+        s1_wall >= SLEEP_MIN_WALL && s1_wall <= SLEEP_MAX_WALL,
+        "sleep 1 after restore 1 took {s1_wall:?} on the host, outside \
+         [{SLEEP_MIN_WALL:?}, {SLEEP_MAX_WALL:?}]: the guest's clock runs fast or slow \
+         (line={s1_line:?})"
+    );
+    assert!(
         u1a_cs >= u1i_cs,
         "uptime went backwards after restore 1: u1a={u1a_cs} < u1i={u1i_cs} \
          (post={u1i_line:?}, sleep={s1_line:?})"
@@ -3485,7 +3509,6 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     );
     wait_prompt_after(&mut machine, u1r_line.as_bytes(), pre2_deadline, "U1R");
     machine.pause().expect("pause Linux guest (cycle 2)");
-    let pre2_run = pre2_start.elapsed();
     let up1_cs = parse_uptime_cs(extract_field(&u1r_line, "UP="), &u1r_line);
     assert!(
         up1_cs >= u1b_cs,
@@ -3493,18 +3516,18 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
          (sleep={s1_line:?}, pre2={u1r_line:?})"
     );
 
-    let (mut machine, off2_wall) = save_and_restore_paused(
+    let (mut machine, pre2_run, off2_wall, post2_start) = save_and_restore_paused(
         machine,
         "cycle-2",
         "host-only=ignored-on-restore-2",
         64 * 1024,
+        pre2_start,
     );
     assert!(
         off2_wall >= DOWNTIME,
         "cycle 2 off wall time {off2_wall:?} was shorter than DOWNTIME {DOWNTIME:?}"
     );
 
-    let post2_start = Instant::now();
     let r2_deadline = post2_start + LINUX_CMD_DEADLINE;
     write_all_console_input(
         &machine,
@@ -3524,6 +3547,11 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     let run2_wall = pre2_run + post2_run;
     let run2_bound_cs = dur_ceil_cs(run2_wall) + RESTORE_CLOCK_MARGIN_CS;
     assert!(
+        run2_bound_cs < dur_ceil_cs(off2_wall),
+        "cycle 2 is inconclusive: the guest ran for {run2_wall:?} around an absence of \
+         {off2_wall:?}, so bound={run2_bound_cs} cs could hide a jump by the absence"
+    );
+    assert!(
         u2i_cs >= up1_cs,
         "uptime went backwards across restore 2: u2i={u2i_cs} < up1={up1_cs} \
          (pre={u1r_line:?}, post={u2i_line:?})"
@@ -3541,7 +3569,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         b"P3=$(dd bs=1 count=12 <&3 2>/dev/null)\n\
           exec 3<&-\n\
           echo disk-check-2 > /persist_snap2.txt && sync\n\
-          echo 3 > /proc/sys/vm/drop_caches\n\
+          echo 3 > /proc/sys/vm/drop_caches && DC2=ok || DC2=fail\n\
           D1=$(cat /persist_snap1.txt)\n\
           D2=$(cat /persist_snap2.txt)\n\
           dd if=/dev/vda bs=512 count=1 >/dev/null 2>&1 && BLK2=ok || BLK2=fail\n\
@@ -3549,7 +3577,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
           dmesg > /tmp/dmesg2.log\n\
           DMOK2=$(grep -c 'Linux version' /tmp/dmesg2.log)\n\
           W2=$(grep -ciE 'marking .*unstable|soft lockup|hard lockup|rcu_.*stall|(^|[^a-z])BUG:|Call Trace:' /tmp/dmesg2.log)\n\
-          echo \"CH\"\"K2:PID=$$:V=$MEM_VAL:V2=$MEM_VAL2:F=$P3:D1=$D1:D2=$D2:BLK=$BLK2:CS2=$CS2:DMOK=$DMOK2:W=$W2:END\"\n",
+          echo \"CH\"\"K2:PID=$$:V=$MEM_VAL:V2=$MEM_VAL2:F=$P3:D1=$D1:D2=$D2:DC=$DC2:BLK=$BLK2:CS2=$CS2:DMOK=$DMOK2:W=$W2:END\"\n",
         r2_deadline,
     );
     let chk2 = wait_console_line_containing(
@@ -3589,6 +3617,11 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         extract_field(&chk2, "D2="),
         "disk-check-2",
         "disk write 2 mismatch after restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "DC="),
+        "ok",
+        "dropping the page cache failed after restore 2 in {chk2:?}"
     );
     assert_eq!(
         extract_field(&chk2, "BLK="),
@@ -3631,6 +3664,12 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     let u2a_cs = parse_uptime_cs(extract_field(&s2_line, "A="), &s2_line);
     let u2b_cs = parse_uptime_cs(extract_field(&s2_line, "B="), &s2_line);
     let s2_bound_cs = dur_ceil_cs(s2_wall) + SLEEP_CLOCK_MARGIN_CS;
+    assert!(
+        s2_wall >= SLEEP_MIN_WALL && s2_wall <= SLEEP_MAX_WALL,
+        "sleep 1 after restore 2 took {s2_wall:?} on the host, outside \
+         [{SLEEP_MIN_WALL:?}, {SLEEP_MAX_WALL:?}]: the guest's clock runs fast or slow \
+         (line={s2_line:?})"
+    );
     assert!(
         u2a_cs >= u2i_cs,
         "uptime went backwards after restore 2: u2a={u2a_cs} < u2i={u2i_cs} \
