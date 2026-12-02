@@ -113,8 +113,26 @@ pub trait DataLog: Send + Sync {
     /// Append a single serialized state-machine command and return its 1-based index.
     fn append(&self, payload: &[u8]) -> Result<u64, DataError>;
 
+    /// Number of proposals refused before append by the replicated log.
+    fn refusal_generation(&self) -> u64 {
+        0
+    }
+
+    /// Append in the admitted term. Queue-backed replicated logs fence at the actor.
+    fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+        if term != self.leader_term() {
+            return Err(DataError::NotLeader {
+                leader_addr: String::new(),
+                msg: "admitted term has ended".into(),
+            });
+        }
+        self.append(payload)
+    }
+
     /// Enqueue a single serialized state-machine command into the WAL without blocking on disk
     /// sync yet, returning `(log_index, sync_token)` for [`Self::wait_synced`].
+    /// A replicated enqueue returns zero for an index assigned later. Its opaque token
+    /// yields the committed index through [`Self::wait_synced_index`].
     ///
     /// Allows callers to coalesce concurrent durable writers onto a single group-commit `fdatasync`
     /// while preserving strict WAL ordering.
@@ -123,11 +141,13 @@ pub trait DataLog: Send + Sync {
         Ok((idx, 0))
     }
 
-    /// Like [`Self::append_enqueue`], optionally fencing replicated submission to `expected_term`.
+    /// Like [`Self::append_enqueue`], optionally fencing the term and refusal generation
+    /// before the replicated log appends the proposal.
     fn append_enqueue_for_term(
         &self,
         payload: &[u8],
         _expected_term: Option<LeaderTerm>,
+        _unless_refused_since: Option<u64>,
     ) -> Result<(u64, u64), DataError> {
         self.append_enqueue(payload)
     }
@@ -145,19 +165,21 @@ pub trait DataLog: Send + Sync {
         self.append_enqueue(&combined)
     }
 
-    /// Like [`Self::append_enqueue_prefixed`], optionally fencing replicated submission to
-    /// `expected_term`.
+    /// Like [`Self::append_enqueue_prefixed`], with the same optional term and refusal
+    /// generation fences as [`Self::append_enqueue_for_term`].
     fn append_enqueue_prefixed_for_term(
         &self,
         prefix: &[u8],
         payload: &[u8],
         _expected_term: Option<LeaderTerm>,
+        _unless_refused_since: Option<u64>,
     ) -> Result<(u64, u64), DataError> {
         self.append_enqueue_prefixed(prefix, payload)
     }
 
     /// Enqueue a batch of serialized state-machine commands into the WAL without blocking on disk
-    /// sync yet, returning `(log_indices, sync_token)` for [`Self::wait_synced`].
+    /// sync yet, returning `(log_indices, sync_token)` for [`Self::wait_synced`]. Replicated
+    /// enqueues return zero for each index until the batch commits.
     fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
         let mut indices = Vec::with_capacity(payloads.len());
         let mut max_tok = 0u64;
@@ -169,12 +191,13 @@ pub trait DataLog: Send + Sync {
         Ok((indices, max_tok))
     }
 
-    /// Like [`Self::append_batch_enqueue`], optionally fencing replicated submission to
-    /// `expected_term`.
+    /// Like [`Self::append_batch_enqueue`], with the same optional term and refusal
+    /// generation fences as [`Self::append_enqueue_for_term`].
     fn append_batch_enqueue_for_term(
         &self,
         payloads: &[Vec<u8>],
         _expected_term: Option<LeaderTerm>,
+        _unless_refused_since: Option<u64>,
     ) -> Result<(Vec<u64>, u64), DataError> {
         self.append_batch_enqueue(payloads)
     }

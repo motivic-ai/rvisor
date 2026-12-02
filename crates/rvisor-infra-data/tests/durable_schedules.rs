@@ -1,0 +1,704 @@
+#![forbid(unsafe_code)]
+
+//! Controlled service schedules. Publishing a committed entry and delivering its receipt
+//! are separate events, just as they are on the Raft actor and request threads.
+use rvisor_blob::MemoryStore;
+use rvisor_infra_data::{
+    BinReader, BinWriter, CreateOrOpenReq, DataClient, DataError, DataLog, DataLogEntry,
+    DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
+    FLAG_STALE_OK, ListenEndpoint, ManualClock, ObjectKind, Opcode,
+};
+use rvisor_protocol::LeaderTerm;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn client(server: &DataServerHandle) -> DataClient {
+    let c = DataClient::connect_str(&server.bound_addr().to_string()).unwrap();
+    let timeout = Some(Duration::from_secs(8));
+    c.set_timeouts(timeout, timeout).unwrap();
+    c
+}
+
+fn release_soon(log: &Arc<ScheduledLog>) -> thread::JoinHandle<()> {
+    let log = log.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        log.release.store(true, Ordering::Release);
+    })
+}
+#[derive(Copy, Clone, Default, PartialEq)]
+enum Action {
+    #[default]
+    Commit,
+    HoldReceipt,
+    HoldCommit,
+    RefuseAndHoldReceipt,
+    HoldAfterCommit,
+    HoldIndexUpdate,
+    HoldBeforeAppend,
+}
+
+#[derive(Default)]
+struct ScheduledLog {
+    snapshot: AtomicBool,
+    hold_snapshot: AtomicBool,
+    snapshot_taken: AtomicBool,
+    release_snapshot: AtomicBool,
+    hold_serial: AtomicBool,
+    follower_path: AtomicBool,
+    resume_follower: AtomicBool,
+    records: Mutex<Vec<DataLogEntry>>,
+    term: AtomicU64,
+    next_action: Mutex<Action>,
+    generation: AtomicU64,
+    hold_token: AtomicU64,
+    uncommitted: Mutex<Option<Vec<u8>>>,
+    index_token: AtomicU64,
+    entered: AtomicBool,
+    release: AtomicBool,
+    subsequent_submit: AtomicBool,
+    hold_dependent: AtomicBool,
+    dependent_entered: AtomicBool,
+    release_dependent: AtomicBool,
+}
+
+fn join<T>(handle: thread::JoinHandle<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !handle.is_finished() {
+        assert!(Instant::now() < until, "scheduled thread did not finish");
+        thread::sleep(Duration::from_millis(1));
+    }
+    handle.join().unwrap()
+}
+
+fn wait_for(flag: &AtomicBool) {
+    let until = Instant::now() + Duration::from_secs(8);
+    while !flag.load(Ordering::Acquire) {
+        assert!(Instant::now() < until, "schedule rendezvous timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Parks a call into the log. It gives up quietly: a panic in a request's thread would
+/// strand its apply slot, and the test would hang instead of failing its own assertion.
+fn hold(flag: &AtomicBool) {
+    let until = Instant::now() + Duration::from_secs(8);
+    while !flag.load(Ordering::Acquire) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// A receipt belongs to its writer. Park that thread when it goes to publish the index.
+thread_local! {
+    static HOLD_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl rvisor_infra_data::Clock for ScheduledLog {
+    fn now_ms(&self) -> u64 {
+        if matches!(
+            thread::current().name(),
+            Some("prepared-dict-put" | "prepared-create")
+        ) {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+        }
+        1000
+    }
+}
+
+impl ScheduledLog {
+    fn park_serial(&self) {
+        if self.hold_serial.swap(false, Ordering::AcqRel) {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+        }
+    }
+}
+
+impl DataLog for ScheduledLog {
+    fn append(&self, p: &[u8]) -> Result<u64, DataError> {
+        self.park_serial();
+        let mut v = self.records.lock().unwrap();
+        let index = v.len() as u64 + 1;
+        v.push(DataLogEntry {
+            index,
+            term: self.leader_term(),
+            payload: p.to_vec(),
+        });
+        Ok(index)
+    }
+    fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+        self.park_serial();
+        if term != self.leader_term() {
+            return Err(DataError::NotLeader {
+                leader_addr: String::new(),
+                msg: "stale term".into(),
+            });
+        }
+        self.append(payload)
+    }
+    fn append_batch(&self, p: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+        p.iter().map(|b| self.append(b)).collect()
+    }
+    fn refusal_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    fn append_enqueue_for_term(
+        &self,
+        p: &[u8],
+        term: Option<LeaderTerm>,
+        dependency: Option<u64>,
+    ) -> Result<(u64, u64), DataError> {
+        let mode = std::mem::take(&mut *self.next_action.lock().unwrap());
+        if mode == Action::HoldBeforeAppend {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+        }
+        let refused = mode == Action::RefuseAndHoldReceipt
+            || dependency.is_some_and(|g| g != self.refusal_generation())
+            || term.is_some_and(|t| t != self.leader_term());
+        let token = if mode == Action::HoldCommit {
+            assert!(!refused);
+            *self.uncommitted.lock().unwrap() = Some(p.to_vec());
+            i64::MAX as u64
+        } else if refused {
+            u64::MAX - self.generation.fetch_add(1, Ordering::AcqRel)
+        } else {
+            self.append(p)?
+        };
+        if mode == Action::HoldReceipt || mode == Action::RefuseAndHoldReceipt {
+            self.hold_token.store(token, Ordering::Release);
+        }
+        if mode == Action::HoldIndexUpdate {
+            self.index_token.store(token, Ordering::Release);
+        }
+        if mode == Action::HoldAfterCommit {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+        }
+        if mode == Action::Commit && self.entered.load(Ordering::Acquire) {
+            self.subsequent_submit.store(true, Ordering::Release);
+        }
+        Ok((0, token))
+    }
+    fn wait_synced_index(&self, token: u64) -> Result<u64, DataError> {
+        if token == i64::MAX as u64 {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+            let payload = self.uncommitted.lock().unwrap().take().unwrap();
+            return self.append(&payload);
+        }
+        if token == self.hold_token.load(Ordering::Acquire) {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+        }
+        if token > i64::MAX as u64 {
+            if token != self.hold_token.load(Ordering::Acquire)
+                && self.hold_dependent.swap(false, Ordering::AcqRel)
+            {
+                self.dependent_entered.store(true, Ordering::Release);
+                hold(&self.release_dependent);
+            }
+            return Err(DataError::NotLeader {
+                leader_addr: String::new(),
+                msg: "refused before append".into(),
+            });
+        }
+        HOLD_INDEX.set(self.index_token.load(Ordering::Acquire) == token);
+        Ok(token)
+    }
+    fn replay_from(&self, i: u64) -> Result<Vec<DataLogEntry>, DataError> {
+        Ok(self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.index >= i)
+            .cloned()
+            .collect())
+    }
+    fn last_index(&self) -> u64 {
+        self.records.lock().unwrap().len() as u64
+    }
+    fn leader_term(&self) -> LeaderTerm {
+        LeaderTerm(self.term.load(Ordering::Acquire))
+    }
+    fn advance_leader_term(&self, t: LeaderTerm) -> Result<LeaderTerm, DataError> {
+        self.term.fetch_max(t.0, Ordering::AcqRel);
+        Ok(self.leader_term())
+    }
+    fn is_replicated(&self) -> bool {
+        if HOLD_INDEX.replace(false) {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+        }
+        true
+    }
+    fn is_leader(&self) -> bool {
+        if thread::current().name() == Some("delayed-follower")
+            && !self.follower_path.load(Ordering::Acquire)
+        {
+            self.follower_path.store(true, Ordering::Release);
+            hold(&self.resume_follower);
+            return false;
+        }
+        true
+    }
+    fn has_state_snapshot(&self) -> bool {
+        self.snapshot.load(Ordering::Acquire)
+    }
+    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
+        if !self.has_state_snapshot() {
+            return Ok(None);
+        }
+        use rvisor_infra_log::raft::StateMachine;
+        let mut sm = DataRaftStateMachine::default();
+        for e in self.replay_from(0)? {
+            assert!(sm.apply(e.index, e.term, &e.payload).is_empty());
+        }
+        if self.hold_snapshot.swap(false, Ordering::AcqRel) {
+            self.snapshot_taken.store(true, Ordering::Release);
+            hold(&self.release_snapshot);
+        }
+        Ok(Some((
+            sm.last_applied_index(),
+            sm.encode_snapshot().unwrap(),
+        )))
+    }
+    fn compact_up_to(&self, _: u64) -> Result<(), DataError> {
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), DataError> {
+        Ok(())
+    }
+}
+
+fn setup(kind: ObjectKind) -> (Arc<ScheduledLog>, DataServerHandle, DataClient, u64) {
+    setup_catalog(kind, false)
+}
+
+fn setup_catalog(
+    kind: ObjectKind,
+    snapshots: bool,
+) -> (Arc<ScheduledLog>, DataServerHandle, DataClient, u64) {
+    let log = Arc::new(ScheduledLog::default());
+    log.term.store(1, Ordering::Release);
+    log.snapshot.store(snapshots, Ordering::Release);
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log.clone(),
+            Arc::new(MemoryStore::new()),
+            log.clone(),
+        )
+        .unwrap(),
+    );
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .spawn();
+    let mut c = client(&server);
+    let oid = c
+        .create_or_open(&CreateOrOpenReq::named(kind, "test", "obj"))
+        .unwrap()
+        .object_id;
+    (log, server, c, oid)
+}
+
+#[test]
+fn refused_get_preserves_fifo() {
+    let (log, server, mut first, q) = setup(ObjectKind::Queue);
+    first
+        .queue_put_batch(q, &["first", "second"], true)
+        .unwrap();
+    let mut later = client(&server);
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let a = thread::spawn(move || first.queue_get(q, "a", 1, 0, 60000, true));
+    wait_for(&log.entered);
+    let b = thread::spawn(move || later.queue_get(q, "b", 1, 0, 60000, true));
+    wait_for(&log.subsequent_submit);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(a), Err(DataError::NotLeader { .. })));
+    let second = join(b);
+    assert!(
+        matches!(second, Err(DataError::NotLeader { .. })),
+        "dependent get: {second:?}"
+    );
+    let mut c = client(&server);
+    let item = c.queue_get(q, "c", 1, 0, 60000, true).unwrap().remove(0);
+    let next = c.queue_get(q, "c", 1, 0, 60000, true).unwrap().remove(0);
+    server.shutdown();
+    assert_eq!(
+        (item.seq, next.seq),
+        (0, 1),
+        "FIFO after a definite refusal"
+    );
+}
+
+#[test]
+fn a_refusal_stops_at_the_writes_in_flight() {
+    let (log, server, mut first, q) = setup(ObjectKind::Queue);
+    first
+        .queue_put_batch(q, &["first", "second"], true)
+        .unwrap();
+    let mut second = client(&server);
+    let mut third = client(&server);
+    log.hold_dependent.store(true, Ordering::Release);
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let a = thread::spawn(move || first.queue_get(q, "a", 1, 0, 60000, true));
+    wait_for(&log.entered);
+    let b = thread::spawn(move || second.queue_get(q, "b", 1, 0, 60000, true));
+    wait_for(&log.dependent_entered);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(a), Err(DataError::NotLeader { .. })));
+    // The dependent get is still in the queue when this one arrives.
+    let c = thread::spawn(move || third.queue_get(q, "c", 1, 0, 60000, true));
+    thread::sleep(Duration::from_millis(200));
+    log.release_dependent.store(true, Ordering::Release);
+    assert!(matches!(join(b), Err(DataError::NotLeader { .. })));
+    let item = join(c).expect("a get that arrived after the refusal");
+    server.shutdown();
+    assert_eq!(item[0].seq, 0, "FIFO after the refused gets drained");
+}
+
+#[test]
+fn takeover_applies_committed_add_once() {
+    let (log, server, mut writer, oid) = setup(ObjectKind::Counter);
+    let mut reader = client(&server);
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let a = thread::spawn(move || writer.counter_add(oid, 1, true));
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    // A stale-allowed read on a leader still synchronizes its term.
+    let timer = release_soon(&log);
+    assert_eq!(reader.counter_get(oid, true).unwrap(), 1);
+    join(timer);
+    let reply = join(a).unwrap();
+    let value = reader.counter_get(oid, false).unwrap();
+    server.shutdown();
+    assert_eq!((reply, value), (1, 1), "one committed add across takeover");
+}
+
+#[test]
+fn scan_counts_committed_put() {
+    let (log, server, mut writer, q) = setup(ObjectKind::Queue);
+    let mut reader = client(&server);
+    let before = log.last_index();
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let a = thread::spawn(move || writer.queue_put_batch(q, &["first"], true));
+    wait_for(&log.entered);
+    assert_eq!(log.replay_from(before + 1).unwrap().len(), 1);
+    let timer = release_soon(&log);
+    let count = reader
+        .object_scan("test", None, "", None, 10)
+        .unwrap()
+        .entries[0]
+        .count;
+    join(timer);
+    join(a).unwrap();
+    server.shutdown();
+    assert_eq!(count, 1, "count after a ReadIndex covering the put");
+}
+
+#[test]
+fn read_sees_commit_before_submit_returns() {
+    let (log, server, mut writer, oid) = setup(ObjectKind::Counter);
+    let mut reader = client(&server);
+    let before = log.last_index();
+    *log.next_action.lock().unwrap() = Action::HoldAfterCommit;
+    let a = thread::spawn(move || writer.counter_add(oid, 1, true));
+    wait_for(&log.entered);
+    assert_eq!(log.replay_from(before + 1).unwrap().len(), 1);
+    let timer = release_soon(&log);
+    let value = reader.counter_get(oid, false).unwrap();
+    join(timer);
+    join(a).unwrap();
+    server.shutdown();
+    assert_eq!(
+        value, 1,
+        "leader read after commit but before submit returned"
+    );
+}
+
+#[test]
+fn delayed_follower_read_preserves_leader_catalog() {
+    let log = Arc::new(ScheduledLog::default());
+    log.term.store(1, Ordering::Release);
+    log.snapshot.store(true, Ordering::Release);
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log.clone(),
+            Arc::new(MemoryStore::new()),
+            Arc::new(ManualClock::new(1000)),
+        )
+        .unwrap(),
+    );
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "test", "c"))
+        .unwrap()
+        .object_id;
+    fn get(svc: &DataService, oid: u64, flags: u16) -> i64 {
+        let mut out = BinWriter::new();
+        svc.dispatch_frame(
+            Opcode::CounterGet,
+            flags,
+            1,
+            oid.to_le_bytes().to_vec(),
+            &mut out,
+        )
+        .0
+        .unwrap();
+        BinReader::new(out.as_slice()).read_i64().unwrap()
+    }
+    log.term.store(2, Ordering::Release);
+    let replica = svc.clone();
+    let follower = thread::Builder::new()
+        .name("delayed-follower".into())
+        .spawn(move || get(&replica, oid, FLAG_STALE_OK))
+        .unwrap();
+    wait_for(&log.follower_path);
+    log.term.store(3, Ordering::Release);
+    assert_eq!(get(&svc, oid, 0), 0);
+    *log.next_action.lock().unwrap() = Action::HoldBeforeAppend;
+    let replica = svc.clone();
+    let writer = thread::spawn(move || {
+        let mut payload = BinWriter::new();
+        payload.write_u64(oid);
+        payload.write_i64(1);
+        let mut out = BinWriter::new();
+        replica
+            .dispatch_frame(Opcode::CounterAdd, 0, 2, payload.into_vec(), &mut out)
+            .0
+            .unwrap();
+        BinReader::new(out.as_slice()).read_i64().unwrap()
+    });
+    wait_for(&log.entered);
+    log.resume_follower.store(true, Ordering::Release);
+    let timer = release_soon(&log);
+    assert_eq!(join(follower), 0);
+    assert_eq!(get(&svc, oid, FLAG_STALE_OK), 0);
+    log.release.store(true, Ordering::Release);
+    let ack = join(writer);
+    join(timer);
+    let seen = get(&svc, oid, 0);
+    assert_eq!(
+        (ack, seen),
+        (1, 1),
+        "later linearizable read on the same term-3 leader"
+    );
+}
+
+#[test]
+fn refused_ack_preserves_entire_dependent_batch() {
+    let (log, server, mut first, q) = setup(ObjectKind::Queue);
+    first
+        .queue_put_batch(q, &["first", "second"], true)
+        .unwrap();
+    let items = first.queue_get(q, "consumer", 2, 0, 60000, false).unwrap();
+    let ids = [items[0].delivery_id, items[1].delivery_id];
+    let mut later = client(&server);
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let a = thread::spawn(move || first.queue_ack(q, &ids[..1], true));
+    wait_for(&log.entered);
+    let b = thread::spawn(move || later.queue_ack(q, &ids, true));
+    wait_for(&log.subsequent_submit);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(a), Err(DataError::NotLeader { .. })));
+    let second = join(b);
+    assert!(
+        matches!(second, Err(DataError::NotLeader { .. })),
+        "dependent ack: {second:?}"
+    );
+    assert_eq!(client(&server).queue_ack(q, &ids, true).unwrap(), 2);
+    server.shutdown();
+}
+
+#[test]
+fn prepared_queue_put_cannot_enter_a_new_term() {
+    let (log, server, mut writer, q) = setup(ObjectKind::Queue);
+    let before = log.last_index();
+    *log.next_action.lock().unwrap() = Action::HoldBeforeAppend;
+    let put = thread::spawn(move || writer.queue_put_batch(q, &["old"], true));
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put), Err(DataError::NotLeader { .. })));
+    assert_eq!(log.last_index(), before);
+    client(&server).queue_put_batch(q, &["new"], true).unwrap();
+}
+
+#[test]
+fn counter_delta_follows_pending_add() {
+    let (log, server, mut writer, oid) = setup(ObjectKind::Counter);
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let add = thread::spawn(move || writer.counter_add(oid, 1, true));
+    wait_for(&log.entered);
+    let before = log.last_index();
+    let timer = release_soon(&log);
+    let merged = client(&server)
+        .sync_counter_delta(
+            "test",
+            "obj",
+            2,
+            &[rvisor_infra_data::CounterDeltaSlot {
+                region_id: 2,
+                pos: 7,
+                neg: 0,
+            }],
+        )
+        .unwrap();
+    assert_eq!(merged, 8);
+    assert_eq!(join(add).unwrap(), 1);
+    assert_eq!(log.last_index(), before + 1);
+    join(timer);
+}
+
+#[test]
+fn dict_delta_follows_pending_put() {
+    let (log, server, mut writer, oid) = setup(ObjectKind::Dict);
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let put = thread::spawn(move || writer.dict_put(oid, &[("key", "local")], true));
+    wait_for(&log.entered);
+    let timer = release_soon(&log);
+    // The remote version predates the put, so it must lose the merge.
+    let merged = client(&server)
+        .sync_dict_delta(
+            "test",
+            "obj",
+            2,
+            &[rvisor_infra_data::DictDeltaEntry {
+                key: b"key".to_vec(),
+                deleted: false,
+                hlc_ms: 1,
+                logical: 0,
+                region_id: 2,
+                value: b"remote".to_vec(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(merged, 0);
+    join(put).unwrap();
+    join(timer);
+}
+
+#[test]
+fn takeover_sees_index_when_apply_slot_disappears() {
+    let (log, server, mut writer, oid) = setup(ObjectKind::Counter);
+    *log.next_action.lock().unwrap() = Action::HoldIndexUpdate;
+    let add = thread::spawn(move || writer.counter_add(oid, 1, true));
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    let timer = release_soon(&log);
+    let value = client(&server).counter_get(oid, true).unwrap();
+    assert_eq!(join(add).unwrap(), 1);
+    join(timer);
+    assert_eq!(
+        value, 1,
+        "takeover replayed a record already owned by a waiter"
+    );
+}
+
+fn recover(server: &DataServerHandle) -> u64 {
+    let svc = server.service().clone();
+    join(thread::spawn(move || svc.recover_leadership())).unwrap()
+}
+
+fn prepared_dict_put(
+    server: &DataServerHandle,
+    oid: u64,
+) -> thread::JoinHandle<Result<(), DataError>> {
+    let svc = server.service().clone();
+    thread::Builder::new()
+        .name("prepared-dict-put".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(oid);
+            req.write_u32(1);
+            req.write_bytes(b"k");
+            req.write_bytes(b"v");
+            svc.dispatch_frame(Opcode::DictPut, 0, 1, req.into_vec(), &mut BinWriter::new())
+                .0
+        })
+        .unwrap()
+}
+
+#[test]
+fn deleted_entry_refuses_a_prepared_write() {
+    let (log, server, mut c, oid) = setup(ObjectKind::Dict);
+    let put = prepared_dict_put(&server, oid);
+    wait_for(&log.entered);
+    assert!(c.delete_object(oid).unwrap());
+    let end = log.last_index();
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put), Err(DataError::NotFound(_))));
+    assert_eq!(log.last_index(), end);
+}
+
+#[test]
+fn same_term_resync_refuses_a_prepared_write() {
+    let (log, server, _, oid) = setup_catalog(ObjectKind::Dict, true);
+    let put = prepared_dict_put(&server, oid);
+    wait_for(&log.entered);
+    let end = recover(&server);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put),Err(DataError::NotLeader{msg,..}) if msg.contains("resync")));
+    assert_eq!(log.last_index(), end);
+}
+
+#[test]
+fn recovering_catalog_fences_creation_after_its_walk() {
+    let (log, server, _, _) = setup_catalog(ObjectKind::Dict, true);
+    let svc = server.service().clone();
+    let create = thread::Builder::new()
+        .name("prepared-create".into())
+        .spawn(move || {
+            svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"))
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.hold_snapshot.store(true, Ordering::Release);
+    let svc = server.service().clone();
+    let recovery = thread::spawn(move || svc.recover_leadership());
+    wait_for(&log.snapshot_taken);
+    log.release.store(true, Ordering::Release);
+    let timer_log = log.clone();
+    let timer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        timer_log.release_snapshot.store(true, Ordering::Release);
+    });
+    assert!(matches!(join(create), Err(DataError::NotLeader { .. })));
+    join(timer);
+    join(recovery).unwrap();
+}
+
+#[test]
+fn serial_set_cannot_enter_a_new_term() {
+    let (log, server, mut writer, oid) = setup(ObjectKind::Counter);
+    log.hold_serial.store(true, Ordering::Release);
+    let before = log.last_index();
+    let set = thread::spawn(move || writer.counter_set(oid, 7, true));
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(set), Err(DataError::NotLeader { .. })));
+    assert_eq!(log.last_index(), before);
+    assert_eq!(client(&server).counter_get(oid, false).unwrap(), 0);
+}
+
+#[test]
+fn forced_snapshot_includes_pending_same_term_commit() {
+    let (log, server, mut writer, oid) = setup_catalog(ObjectKind::Counter, true);
+    let before = log.last_index();
+    *log.next_action.lock().unwrap() = Action::HoldCommit;
+    let add = thread::spawn(move || writer.counter_add(oid, 1, true));
+    wait_for(&log.entered);
+    assert_eq!(log.last_index(), before);
+    let timer = release_soon(&log);
+    let restored = recover(&server);
+    assert_eq!(join(add).unwrap(), 1);
+    join(timer);
+    assert_eq!(client(&server).counter_get(oid, false).unwrap(), 1);
+    assert_eq!(restored, before + 1);
+}

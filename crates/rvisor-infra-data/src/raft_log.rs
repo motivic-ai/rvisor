@@ -240,6 +240,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         &self,
         payloads: Vec<Vec<u8>>,
         expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
     ) -> Result<u64, DataError> {
         self.check_leader()?;
         payloads
@@ -250,7 +251,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         let term = expected_term.unwrap_or_else(|| self.log.leader_term());
         let pending = self
             .log
-            .submit_batch(payloads, term)
+            .submit_batch_unless_refused_since(payloads, term, unless_refused_since)
             .map_err(|e| self.map_propose_error(e))?;
         let tok = self.next_pending_token.fetch_add(1, Ordering::Relaxed);
         self.pending_proposals
@@ -500,17 +501,37 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         Ok(receipt.index)
     }
 
+    fn refusal_generation(&self) -> u64 {
+        self.log.refusal_generation()
+    }
+
+    fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+        self.check_leader()?;
+        Self::check_entry_len(payload.len())?;
+        let receipts = self
+            .log
+            .submit_batch(vec![payload.to_vec()], term)
+            .and_then(|pending| pending.wait())
+            .map_err(|err| self.map_propose_error(err))?;
+        receipts
+            .first()
+            .map(|receipt| receipt.index)
+            .ok_or_else(|| DataError::Timeout("missing Raft commit receipt".into()))
+    }
+
     fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
-        self.append_enqueue_for_term(payload, None)
+        self.append_enqueue_for_term(payload, None, None)
     }
 
     fn append_enqueue_for_term(
         &self,
         payload: &[u8],
         expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
     ) -> Result<(u64, u64), DataError> {
-        let tok = self.submit_pending(vec![payload.to_vec()], expected_term)?;
-        Ok((tok, tok))
+        let tok =
+            self.submit_pending(vec![payload.to_vec()], expected_term, unless_refused_since)?;
+        Ok((0, tok))
     }
 
     fn append_enqueue_prefixed(
@@ -518,7 +539,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         prefix: &[u8],
         payload: &[u8],
     ) -> Result<(u64, u64), DataError> {
-        self.append_enqueue_prefixed_for_term(prefix, payload, None)
+        self.append_enqueue_prefixed_for_term(prefix, payload, None, None)
     }
 
     fn append_enqueue_prefixed_for_term(
@@ -526,28 +547,30 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         prefix: &[u8],
         payload: &[u8],
         expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
     ) -> Result<(u64, u64), DataError> {
         let mut combined = Vec::with_capacity(prefix.len() + payload.len());
         combined.extend_from_slice(prefix);
         combined.extend_from_slice(payload);
-        let tok = self.submit_pending(vec![combined], expected_term)?;
-        Ok((tok, tok))
+        let tok = self.submit_pending(vec![combined], expected_term, unless_refused_since)?;
+        Ok((0, tok))
     }
 
     fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
-        self.append_batch_enqueue_for_term(payloads, None)
+        self.append_batch_enqueue_for_term(payloads, None, None)
     }
 
     fn append_batch_enqueue_for_term(
         &self,
         payloads: &[Vec<u8>],
         expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
     ) -> Result<(Vec<u64>, u64), DataError> {
         if payloads.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let tok = self.submit_pending(payloads.to_vec(), expected_term)?;
-        Ok((vec![tok; payloads.len()], tok))
+        let tok = self.submit_pending(payloads.to_vec(), expected_term, unless_refused_since)?;
+        Ok((vec![0; payloads.len()], tok))
     }
 
     fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
@@ -750,6 +773,37 @@ mod tests {
 
         let at_limit = vec![0u8; MAX_PROPOSAL_BYTES];
         log.append(&at_limit).expect("an entry at the limit");
+        node.shutdown();
+    }
+
+    #[test]
+    fn enqueue_reports_indices_only_on_commit() {
+        use rvisor_infra_log::raft::NoopStateMachine;
+        let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:0".parse().unwrap())]);
+        let node = Arc::new(
+            RaftNode::spawn(
+                RaftConfig::new(1, cfg, WalDurability::InMemory, None),
+                NoopStateMachine,
+                None,
+            )
+            .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !node.is_leader() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let log = RaftDataLog::new(node.clone());
+        let (single, a) = log.append_enqueue(b"a").unwrap();
+        let (prefixed, b) = log.append_enqueue_prefixed(b"b", b"c").unwrap();
+        let (batch, c) = log
+            .append_batch_enqueue(&[b"d".to_vec(), b"e".to_vec()])
+            .unwrap();
+        assert_eq!((single, prefixed, batch), (0, 0, vec![0, 0]));
+        let first = log.wait_synced_index(a).unwrap();
+        assert!(first > 0);
+        assert_eq!(log.wait_synced_index(b).unwrap(), first + 1);
+        assert_eq!(log.wait_synced_index(c).unwrap(), first + 3);
         node.shutdown();
     }
 

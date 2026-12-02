@@ -211,7 +211,7 @@ pub trait ReplicatedLog: Send + Sync {
     /// A submission refused as `NotLeader` while a leadership transfer is in progress, or for
     /// its size (`Wire`), says nothing about later ones: when the transfer is abandoned the node
     /// leads on in the same term and accepts them. A caller whose writes build on one another
-    /// has to cope with a refused write followed by an accepted one.
+    /// can declare that dependency with [`Self::submit_batch_unless_refused_since`].
     ///
     /// The default is for a log with no queue of its own: it compares the term, then proposes
     /// and waits, and nothing fences between the two. It is not a way to wrap a real node.
@@ -228,6 +228,26 @@ pub trait ReplicatedLog: Send + Sync {
             })));
         }
         Ok(PendingProposal::ready(self.propose_batch(payloads)))
+    }
+    /// Number of proposals this actor has refused before append.
+    fn refusal_generation(&self) -> u64 {
+        0
+    }
+    /// Queue a term-pinned batch whose preparation may depend on earlier proposals.
+    /// The Raft actor checks the generation in FIFO order before assigning indices.
+    fn submit_batch_unless_refused_since(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        expected_term: LeaderTerm,
+        unless_refused_since: Option<u64>,
+    ) -> Result<PendingProposal, RaftError> {
+        if unless_refused_since.is_some_and(|g| g != self.refusal_generation()) {
+            return Ok(PendingProposal::ready(Err(RaftError::NotLeader {
+                leader_hint: self.leader_id(),
+                current_term: self.leader_term(),
+            })));
+        }
+        self.submit_batch(payloads, expected_term)
     }
     fn read_index(&self) -> Result<u64, RaftError>;
     fn replay_from(&self, from_index: u64) -> Result<Vec<CommittedEntry>, RaftError>;
@@ -352,6 +372,7 @@ enum NodeCmd<S: StateMachine> {
     ProposeBatch {
         payloads: Vec<Vec<u8>>,
         expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
         reply: mpsc::SyncSender<Result<Vec<CommitReceipt>, RaftError>>,
     },
     ReadIndex {
@@ -466,6 +487,7 @@ pub struct RaftNode<S: StateMachine> {
     role_bits: Arc<AtomicU64>,
     leader_id: Arc<AtomicU64>,
     current_term: Arc<AtomicU64>,
+    refusal_generation: Arc<AtomicU64>,
     commit_index: Arc<AtomicU64>,
     applied_index: Arc<AtomicU64>,
     snapshot_index: Arc<AtomicU64>,
@@ -584,6 +606,7 @@ impl<S: StateMachine> RaftNode<S> {
         let role_bits = Arc::new(AtomicU64::new(role_to_u64(core.role())));
         let leader_id = Arc::new(AtomicU64::new(core.leader_id().unwrap_or(0)));
         let current_term = Arc::new(AtomicU64::new(core.current_term().0));
+        let refusal_generation = Arc::new(AtomicU64::new(0));
         let commit_index = Arc::new(AtomicU64::new(core.commit_index()));
         let applied_index = Arc::new(AtomicU64::new(core.applied_index()));
         let snapshot_index = Arc::new(AtomicU64::new(core.persisted_snapshot_index()));
@@ -621,6 +644,7 @@ impl<S: StateMachine> RaftNode<S> {
             role_bits: Arc::clone(&role_bits),
             leader_id: Arc::clone(&leader_id),
             current_term: Arc::clone(&current_term),
+            refusal_generation: Arc::clone(&refusal_generation),
             commit_index: Arc::clone(&commit_index),
             applied_index: Arc::clone(&applied_index),
             snapshot_index: Arc::clone(&snapshot_index),
@@ -638,6 +662,7 @@ impl<S: StateMachine> RaftNode<S> {
             role_bits,
             leader_id,
             current_term,
+            refusal_generation,
             commit_index,
             applied_index,
             snapshot_index,
@@ -718,13 +743,19 @@ impl<S: StateMachine> RaftNode<S> {
         payloads: Vec<Vec<u8>>,
         expected_term: LeaderTerm,
     ) -> Result<PendingProposal, RaftError> {
-        self.submit(payloads, Some(expected_term))
+        self.submit(payloads, Some(expected_term), None)
+    }
+
+    /// Number of proposals refused before append by this node.
+    pub fn refusal_generation(&self) -> u64 {
+        self.refusal_generation.load(Ordering::Acquire)
     }
 
     fn submit(
         &self,
         payloads: Vec<Vec<u8>>,
         expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
     ) -> Result<PendingProposal, RaftError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(RaftError::NodeStopped);
@@ -737,6 +768,7 @@ impl<S: StateMachine> RaftNode<S> {
             .send(ActorEvent::Cmd(NodeCmd::ProposeBatch {
                 payloads,
                 expected_term,
+                unless_refused_since,
                 reply: reply_tx,
             }))
             .map_err(|_| RaftError::NodeStopped)?;
@@ -755,7 +787,8 @@ impl<S: StateMachine> RaftNode<S> {
         expected_term: Option<LeaderTerm>,
         timeout: Duration,
     ) -> Result<Vec<CommitReceipt>, RaftError> {
-        self.submit(payloads, expected_term)?.wait_timeout(timeout)
+        self.submit(payloads, expected_term, None)?
+            .wait_timeout(timeout)
     }
 
     fn outcome_unknown(&self) -> RaftError {
@@ -945,6 +978,19 @@ impl<S: StateMachine> ReplicatedLog for RaftNode<S> {
         RaftNode::submit_batch(self, payloads, expected_term)
     }
 
+    fn refusal_generation(&self) -> u64 {
+        RaftNode::refusal_generation(self)
+    }
+
+    fn submit_batch_unless_refused_since(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        expected_term: LeaderTerm,
+        unless_refused_since: Option<u64>,
+    ) -> Result<PendingProposal, RaftError> {
+        self.submit(payloads, Some(expected_term), unless_refused_since)
+    }
+
     fn read_index(&self) -> Result<u64, RaftError> {
         self.read_index_with_timeout(self.default_timeout)
     }
@@ -1100,6 +1146,7 @@ struct DeferredCompact {
 struct QueuedPropose {
     payloads: Vec<Vec<u8>>,
     expected_term: Option<LeaderTerm>,
+    unless_refused_since: Option<u64>,
     reply: mpsc::SyncSender<Result<Vec<CommitReceipt>, RaftError>>,
 }
 
@@ -1139,6 +1186,7 @@ struct RaftActor<S: StateMachine> {
     role_bits: Arc<AtomicU64>,
     leader_id: Arc<AtomicU64>,
     current_term: Arc<AtomicU64>,
+    refusal_generation: Arc<AtomicU64>,
     commit_index: Arc<AtomicU64>,
     applied_index: Arc<AtomicU64>,
     snapshot_index: Arc<AtomicU64>,
@@ -1234,10 +1282,12 @@ impl<S: StateMachine> RaftActor<S> {
                         NodeCmd::ProposeBatch {
                             payloads,
                             expected_term,
+                            unless_refused_since,
                             reply,
                         } => queued_proposes.push(QueuedPropose {
                             payloads,
                             expected_term,
+                            unless_refused_since,
                             reply,
                         }),
                         other => other_cmds.push(other),
@@ -1379,6 +1429,8 @@ impl<S: StateMachine> RaftActor<S> {
                     .or_else(|| self.core.leader_id()),
                 current_term: self.core.current_term(),
             };
+            self.refusal_generation
+                .fetch_add(proposals.len() as u64, Ordering::Release);
             for p in proposals {
                 let _ = p.reply.send(Err(err.clone()));
             }
@@ -1394,9 +1446,20 @@ impl<S: StateMachine> RaftActor<S> {
             if let Some(exp) = p.expected_term
                 && exp != cur_term
             {
+                self.refusal_generation.fetch_add(1, Ordering::Release);
                 let _ = p.reply.send(Err(RaftError::StaleLeaderTerm {
                     expected: exp,
                     actual: cur_term,
+                }));
+                continue;
+            }
+            if p.unless_refused_since
+                .is_some_and(|g| g != self.refusal_generation.load(Ordering::Relaxed))
+            {
+                self.refusal_generation.fetch_add(1, Ordering::Release);
+                let _ = p.reply.send(Err(RaftError::NotLeader {
+                    leader_hint: self.core.leader_id(),
+                    current_term: cur_term,
                 }));
                 continue;
             }
@@ -1406,6 +1469,7 @@ impl<S: StateMachine> RaftActor<S> {
                 continue;
             }
             if let Some(bad) = p.payloads.iter().find(|pl| pl.len() > MAX_PROPOSAL_BYTES) {
+                self.refusal_generation.fetch_add(1, Ordering::Release);
                 let _ = p.reply.send(Err(RaftError::Wire(format!(
                     "proposal payload {} bytes exceeds MAX_PROPOSAL_BYTES ({MAX_PROPOSAL_BYTES})",
                     bad.len()
@@ -1476,6 +1540,8 @@ impl<S: StateMachine> RaftActor<S> {
                 }
             }
             Err(err) => {
+                self.refusal_generation
+                    .fetch_add(accepted.len() as u64, Ordering::Release);
                 for (_, reply) in accepted {
                     let _ = reply.send(Err(err.clone()));
                 }
@@ -2230,12 +2296,14 @@ mod tests {
             if let ActorEvent::Cmd(NodeCmd::ProposeBatch {
                 payloads,
                 expected_term,
+                unless_refused_since,
                 reply,
             }) = ev
             {
                 proposes.push(QueuedPropose {
                     payloads,
                     expected_term,
+                    unless_refused_since,
                     reply,
                 });
             }
@@ -2443,6 +2511,7 @@ mod tests {
             .start_transfer_leadership(Some(2), now_ms, &mut effects)
             .unwrap();
         actor.drain_effects(now_ms, &mut effects);
+        let before_transfer = node.refusal_generation();
         let during_transfer = node
             .submit_batch(vec![b"transfer".to_vec()], elect_term)
             .unwrap();
@@ -2456,8 +2525,23 @@ mod tests {
         //     next submission pinned to it, although the one before was refused.
         actor.core.abort_transfer_leadership();
         let log_end_before = actor.core.last_log_index();
+        assert_eq!(node.refusal_generation(), before_transfer + 1);
+        let dependent = node
+            .submit_batch_unless_refused_since(
+                vec![b"dependent".to_vec()],
+                elect_term,
+                Some(before_transfer),
+            )
+            .unwrap();
+        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+        assert!(matches!(dependent.wait(), Err(RaftError::NotLeader { .. })));
+        assert_eq!(actor.core.last_log_index(), log_end_before);
         let after_abort = node
-            .submit_batch(vec![b"after-abort".to_vec()], elect_term)
+            .submit_batch_unless_refused_since(
+                vec![b"after-abort".to_vec()],
+                elect_term,
+                Some(node.refusal_generation()),
+            )
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
         assert!(matches!(
