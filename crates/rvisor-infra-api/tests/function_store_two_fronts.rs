@@ -616,6 +616,7 @@ impl AutoMockWorker {
             worker_id: WORKER_ID,
             identity: "two-fronts-worker".into(),
             listen_addr: addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(1),
             total_cpu_millis: 64_000,
@@ -668,6 +669,8 @@ impl AutoMockWorker {
                                 attempt: Attempt(1),
                                 exit_code: 0,
                                 exited_at_unix_ms: 1_700_000_001_000,
+                                cpu_usec_total: 0,
+                                mem_byte_ms_total: 0,
                             },
                         );
                         let reply = WorkerMessage::TerminateResponse(TerminateResponse {
@@ -702,6 +705,7 @@ impl AutoMockWorker {
                                     PlacementEpoch(1),
                                     0,
                                     0,
+                                    1_000,
                                 ),
                             )
                             .is_ok()
@@ -754,7 +758,7 @@ struct DecodedRevState {
     pending_slots: Vec<u64>,
 }
 
-/// Minimal independent reader for the documented version-1 `RVFN` binary layout to verify
+/// Minimal independent reader for the documented version-2 `RVFN` binary layout to verify
 /// tracked replicas, desired count, and slot counter directly against the log.
 fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     let mut pos = 0usize;
@@ -784,7 +788,7 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     };
 
     assert_eq!(take(&mut pos, 4), b"RVFN");
-    assert_eq!(read_u16(&mut pos), 1);
+    assert_eq!(read_u16(&mut pos), 2);
     let _gen = read_u64(&mut pos);
     let _seed = take(&mut pos, 16);
     let _highest_rev = read_u64(&mut pos);
@@ -813,6 +817,9 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     if read_u8(&mut pos) == 1 {
         let _qat = read_u64(&mut pos);
     }
+    if read_u8(&mut pos) == 1 {
+        let _mq = read_u64(&mut pos);
+    }
     let _created = read_u64(&mut pos);
     let _updated = read_u64(&mut pos);
 
@@ -826,6 +833,7 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
         let _c = read_u64(&mut pos);
         let desired_replicas = read_u32(&mut pos);
         let next_replica_slot = read_u64(&mut pos);
+        let _hold_until = read_u64(&mut pos);
         let rep_count = read_u32(&mut pos) as usize;
         let mut replicas = Vec::with_capacity(rep_count);
         for _ in 0..rep_count {

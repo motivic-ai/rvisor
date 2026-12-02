@@ -178,6 +178,7 @@ impl Stack {
                     epoch: PlacementEpoch(epoch),
                     network_id: 0,
                     egress_block: 0,
+                    placed_at_unix_ms: 0,
                 },
             )
             .unwrap();
@@ -194,6 +195,8 @@ impl Stack {
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: 2_000 + epoch,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .unwrap();
@@ -249,8 +252,7 @@ fn job_id_of(body: &str) -> JobId {
     let needle = r#""job_id":""#;
     let start = body.find(needle).expect("job_id in response") + needle.len();
     let end = body[start..].find('"').unwrap() + start;
-    let (shard, seq) = body[start..end].split_once(':').unwrap();
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+    body[start..end].parse::<JobId>().expect("job id text")
 }
 
 #[test]
@@ -286,15 +288,16 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
                         exit_code: 0,
                         reason: ExitReason::Killed,
                         exited_at_unix_ms: 3_000,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                 )
                 .unwrap();
         });
 
     let resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}:{}","manifest_digest":"{}","request_id":"00000000000000000000000000000402"}}"#,
-        job_id.shard,
-        job_id.sequence,
+        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000402"}}"#,
+        job_id,
         hex(&m1),
     );
     let (status, body) = stack.post("/v1/sandboxes", &resume_body);
@@ -302,10 +305,7 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
 
     // The cancelled sandbox must remain exited with reason=killed.
-    let (status, view) = stack.get(&format!(
-        "/v1/sandboxes/{}:{}",
-        job_id.shard, job_id.sequence
-    ));
+    let (status, view) = stack.get(&format!("/v1/sandboxes/{}", job_id));
     assert_eq!(status, 200, "{view}");
     assert!(view.contains(r#""state":"exited""#), "{view}");
     assert!(view.contains(r#""reason":"killed""#), "{view}");
@@ -364,6 +364,7 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                         epoch: PlacementEpoch(2),
                         network_id: 0,
                         egress_block: 0,
+                        placed_at_unix_ms: 0,
                     },
                 )
                 .unwrap();
@@ -380,15 +381,16 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                         exit_code: 0,
                         reason: ExitReason::Moved,
                         exited_at_unix_ms: 3_200,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                 )
                 .unwrap();
         });
 
     let stale_resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}:{}","manifest_digest":"{}","request_id":"00000000000000000000000000000412"}}"#,
-        job_id.shard,
-        job_id.sequence,
+        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000412"}}"#,
+        job_id,
         hex(&m1),
     );
     let (status, body) = stack.post("/v1/sandboxes", &stale_resume_body);

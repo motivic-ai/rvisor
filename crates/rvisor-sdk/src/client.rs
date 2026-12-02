@@ -35,7 +35,7 @@ use crate::types::{
     IngressRouteRecord, IssuedApiKey, IssuedServiceToken, RevokedServiceToken, SandboxInfo,
     ServiceTokenList, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
     TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
-    attach_ticket_request_to_json, attach_ticket_response_from_json, encode_hex, format_job_id,
+    attach_ticket_request_to_json, attach_ticket_response_from_json, encode_hex,
     generate_request_id, parse_kv_lines, validate_path_segment, validate_snapshot_manifest_digest,
 };
 use crate::workflows::{
@@ -427,7 +427,7 @@ impl Client {
         id: JobId,
         req: &AttachTicketRequest,
     ) -> Result<AttachTicketResponse> {
-        let path = format!("/v1/sandboxes/{}/attach-ticket", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/attach-ticket", id);
         let payload = attach_ticket_request_to_json(req).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -540,7 +540,7 @@ impl Client {
         self.resume_sandbox(id, None)
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>`
+    /// `GET /v1/sandboxes/<job_id>`
     pub fn get_sandbox(&self, id: JobId) -> Result<SandboxInfo> {
         if let Some(rpc) = &self.rpc {
             let body = GetSandboxRequest {
@@ -552,7 +552,7 @@ impl Client {
             let rec = SandboxRecord::decode(&raw).map_err(proto_error)?;
             return Ok(info_from_record(&rec));
         }
-        let path = format!("/v1/sandboxes/{}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         parse_sandbox_response(&resp)
@@ -622,7 +622,7 @@ impl Client {
         items.iter().map(WorkerInfo::from_json_value).collect()
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/terminate`
+    /// `POST /v1/sandboxes/<job_id>/terminate`
     pub fn terminate_sandbox(&self, id: JobId, grace_ms: Option<u64>) -> Result<TerminateResponse> {
         if let Some(rpc) = &self.rpc {
             let body = TerminateSandboxRequest {
@@ -640,7 +640,7 @@ impl Client {
                 status: terminate_outcome(resp.status),
             });
         }
-        let path = format!("/v1/sandboxes/{}/terminate", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/terminate", id);
         let payload = match grace_ms {
             Some(ms) => {
                 let mut obj = JsonObject::new();
@@ -720,14 +720,14 @@ impl Client {
         }
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>/attach`, upgraded to `rvisor-console/1`.
+    /// `GET /v1/sandboxes/<job_id>/attach`, upgraded to `rvisor-console/1`.
     ///
     /// The session owns its own connection. A sandbox without a console or not yet placed
     /// answers `409`; a server without the route answers `404` or `501`.
     pub fn attach_console(&self, id: JobId, options: &AttachOptions) -> Result<ConsoleSession> {
         let path = format!(
             "/v1/sandboxes/{}/attach?offset={}&kill_on_close={}",
-            format_job_id(id),
+            id,
             options.offset,
             u8::from(options.kill_on_close)
         );
@@ -743,10 +743,10 @@ impl Client {
         }
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>/output?offset=<n>`: what the sandbox wrote, from
+    /// `GET /v1/sandboxes/<job_id>/output?offset=<n>`: what the sandbox wrote, from
     /// `offset`, while it runs and after it exits for as long as the worker remembers it.
     pub fn sandbox_output(&self, id: JobId, offset: u64) -> Result<SandboxOutput> {
-        let path = format!("/v1/sandboxes/{}/output?offset={offset}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/output?offset={offset}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let header_u64 = |name: &str| resp.header(name).and_then(|v| v.trim().parse::<u64>().ok());
@@ -780,7 +780,7 @@ impl Client {
                 if now >= dl {
                     return Err(Error::Timeout(format!(
                         "sandbox {} did not exit within {:?}",
-                        format_job_id(id),
+                        id,
                         options.timeout.unwrap_or_default()
                     )));
                 }
@@ -792,7 +792,7 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/exec` (M2+; non-idempotent, never retried).
+    /// `POST /v1/sandboxes/<job_id>/exec` (M2+; non-idempotent, never retried).
     ///
     /// Validates `req.timeout_ms` (`1..=MAX_EXEC_TIMEOUT_MS` when set) before sending and waits
     /// at least `resolved_timeout_ms + 40 s` (`+ 60 s` more when `req.snapshot` is true), never
@@ -802,7 +802,7 @@ impl Client {
     /// [`Error::ExecFailed`], `503 exec_busy` to [`Error::ExecBusy`] (exposing `retry_after_s`),
     /// and `501` to [`Error::NotImplemented`].
     pub fn exec_sandbox(&self, id: JobId, req: &ExecRequest) -> Result<ExecResponse> {
-        let path = format!("/v1/sandboxes/{}/exec", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/exec", id);
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let http = self.http()?;
@@ -819,7 +819,7 @@ impl Client {
         ExecResponse::from_json_value(&val)
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/snapshot` (or `RVRP` `SnapshotSandbox` for `fork`/`stop`).
+    /// `POST /v1/sandboxes/<job_id>/snapshot` (or `RVRP` `SnapshotSandbox` for `fork`/`stop`).
     pub fn snapshot_sandbox(&self, id: JobId, req: &SnapshotRequest) -> Result<SnapshotResponse> {
         if let Some(rpc) = &self.rpc {
             if let Some(rpc_mode) = to_rpc_snapshot_mode(req.mode) {
@@ -849,7 +849,7 @@ impl Client {
                 });
             }
         }
-        let path = format!("/v1/sandboxes/{}/snapshot", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/snapshot", id);
         let payload = req.to_json_value().to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -905,9 +905,9 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
+    /// `POST /v1/sandboxes/<job_id>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
     pub fn fork_sandbox(&self, id: JobId, req: &ForkRequest) -> Result<SandboxInfo> {
-        let path = format!("/v1/sandboxes/{}/fork", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/fork", id);
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
         let idempotency_key = encode_hex(&request_id);
         let payload = req.to_json_value(request_id).to_json_string();
@@ -931,9 +931,9 @@ impl Client {
         FrontendSandboxesResponse::from_json_value(&val)
     }
 
-    /// `GET /v1/frontend/sandboxes/<shard>:<sequence>` — read-only JSON display view of one sandbox.
+    /// `GET /v1/frontend/sandboxes/<job_id>` — read-only JSON display view of one sandbox.
     pub fn frontend_sandbox(&self, id: JobId) -> Result<FrontendSandboxResponse> {
-        let path = format!("/v1/frontend/sandboxes/{}", format_job_id(id));
+        let path = format!("/v1/frontend/sandboxes/{}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -994,7 +994,7 @@ impl Client {
         let seg = validate_path_segment(alias, "alias")?;
         let path = format!("/v1/aliases/{seg}");
         let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         if let Some(nid) = network_id {
             obj.insert("network_id".into(), JsonValue::from(nid));
         }

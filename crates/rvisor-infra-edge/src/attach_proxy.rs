@@ -35,7 +35,7 @@ use crate::router::{LocationLookup, LookupResult};
 pub const RESUME_OFFSET_HEADER: &str = "X-Rvisor-Resume-Offset";
 /// HTTP header carrying the client's next outbound byte offset (`client_send_offset`).
 pub const SEND_OFFSET_HEADER: &str = "X-Rvisor-Send-Offset";
-/// Optional HTTP header asserting the expected target `JobId` (`<shard>:<seq>`).
+/// Optional HTTP header asserting the expected target `JobId`, in its text form.
 pub const EXPECTED_JOB_ID_HEADER: &str = "X-Rvisor-Job-Id";
 /// Optional HTTP header asserting the expected `session_id` (`u128`).
 pub const EXPECTED_SESSION_ID_HEADER: &str = "X-Rvisor-Session-Id";
@@ -725,20 +725,10 @@ fn find_http_header_end(buf: &[u8]) -> Option<usize> {
         .map(|idx| idx + 4)
 }
 
-/// Parse `<shard>:<seq>` into a [`JobId`].
+/// Parse the text form of a [`JobId`], with the codec's refusal as a message.
 pub fn parse_job_id_str(s: &str) -> Result<JobId, String> {
-    let (shard_s, seq_s) = s
-        .split_once(':')
-        .ok_or_else(|| format!("invalid job_id `{s}` (expected <shard>:<seq>)"))?;
-    let shard: u16 = shard_s
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid job_id shard `{shard_s}`: {e}"))?;
-    let sequence: u64 = seq_s
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid job_id sequence `{seq_s}`: {e}"))?;
-    Ok(JobId::new(shard, sequence))
+    s.parse::<JobId>()
+        .map_err(|err| format!("invalid job_id: {err}"))
 }
 
 fn parse_u128_str(s: &str) -> Result<u128, String> {
@@ -1383,10 +1373,7 @@ impl DirectAttachClient {
             self.ticket
         );
         if let Some(job_id) = self.expected_job_id {
-            req.push_str(&format!(
-                "{EXPECTED_JOB_ID_HEADER}: {}:{}\r\n",
-                job_id.shard, job_id.sequence
-            ));
+            req.push_str(&format!("{EXPECTED_JOB_ID_HEADER}: {}\r\n", job_id));
         }
         if let Some(sid) = self.expected_session_id {
             req.push_str(&format!("{EXPECTED_SESSION_ID_HEADER}: {sid}\r\n"));
@@ -1658,7 +1645,11 @@ mod tests {
 
     #[test]
     fn parse_job_id_and_session_tracker_bounded() {
-        assert_eq!(parse_job_id_str("7:42").unwrap(), JobId::new(7, 42));
+        assert_eq!(
+            parse_job_id_str(&JobId::new(7, 42).to_string()).unwrap(),
+            JobId::new(7, 42)
+        );
+        assert!(parse_job_id_str("7:42").is_err());
         assert!(parse_job_id_str("bad").is_err());
 
         let mut tr = SessionEpochTracker::new(2);

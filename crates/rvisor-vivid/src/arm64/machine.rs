@@ -20,7 +20,8 @@ use crate::output::lock_unpoison;
 use crate::serial::Serial8250;
 
 pub use crate::machine::{
-    AgentChannelConfig, ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit,
+    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, MachineConfig,
+    MachineExit,
 };
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 
@@ -171,6 +172,10 @@ impl VividArch for Arm64 {
 
     fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {
         virtio_mmio_addr(index)
+    }
+
+    fn device_memory_start(_ram_bytes: u64) -> Option<GuestAddress> {
+        None
     }
 
     fn virtio_irq_line(irqchip: &Self::IrqChip, index: u32) -> Option<u32> {
@@ -375,6 +380,7 @@ mod tests {
                 root_disk: None,
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );
@@ -393,6 +399,7 @@ mod tests {
                 root_disk: None,
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );

@@ -153,6 +153,9 @@ fn make_create_request(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -175,6 +178,7 @@ fn join_mock_worker(
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::Arm64,
             cpu_feature_fingerprint: [0x11; 32],
@@ -228,6 +232,7 @@ fn n3_one_round_trip_join_and_worker_table_registration() {
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: "mock-worker-1".into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::Arm64,
             cpu_feature_fingerprint: [0x11; 32],
@@ -463,6 +468,8 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
                 attempt: on_demand_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -590,6 +597,8 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
             attempt: second_attempt.attempt,
             exit_code: 0,
             exited_at_unix_ms: now + 250,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
         result: BlobId::ZERO,
     });

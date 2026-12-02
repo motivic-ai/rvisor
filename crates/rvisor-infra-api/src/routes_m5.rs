@@ -21,9 +21,9 @@ use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::router::TenantQuotaMode;
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::{
-    ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, format_job_id,
-    get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
-    now_unix_ms, parse_job_id, parse_json_u32, worker_summary_to_json,
+    ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, get_non_null,
+    job_summary_to_json, membership_unavailable_response, membership_worker_to_json, now_unix_ms,
+    parse_job_id, parse_json_u32, worker_summary_to_json,
 };
 use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::{
@@ -267,7 +267,7 @@ fn handle_frontend_get_sandbox(id_str: &str, auth: AuthIdentity, state: &ApiStat
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
     if let AuthIdentity::Tenant(tid) = auth
@@ -278,7 +278,7 @@ fn handle_frontend_get_sandbox(id_str: &str, auth: AuthIdentity, state: &ApiStat
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
 
@@ -949,7 +949,7 @@ fn handle_put_alias(
                     404,
                     "Not Found",
                     "not_found",
-                    &format!("sandbox {} not found", format_job_id(job_id)),
+                    &format!("sandbox {} not found", job_id),
                 );
             }
             let allowed_network_id = status
@@ -1020,10 +1020,7 @@ fn handle_delete_alias(
     obj.insert("deleted".into(), JsonValue::from(true));
     obj.insert("alias".into(), JsonValue::from(removed.alias));
     obj.insert("tenant_id".into(), JsonValue::from(removed.tenant_id));
-    obj.insert(
-        "job_id".into(),
-        JsonValue::from(format_job_id(removed.job_id)),
-    );
+    obj.insert("job_id".into(), JsonValue::from(removed.job_id.to_string()));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
@@ -1692,7 +1689,7 @@ fn verify_tenant_job_and_network_inner(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         ));
     }
     let allowed_network_id = status
@@ -2434,7 +2431,7 @@ fn alias_binding_to_json(b: &crate::directory::AliasBinding) -> JsonValue {
     obj.insert("alias".into(), JsonValue::from(b.alias.as_str()));
     obj.insert("tenant_id".into(), JsonValue::from(b.tenant_id));
     obj.insert("network_id".into(), JsonValue::from(b.network_id));
-    obj.insert("job_id".into(), JsonValue::from(format_job_id(b.job_id)));
+    obj.insert("job_id".into(), JsonValue::from(b.job_id.to_string()));
     obj.insert(
         "updated_at_unix_ms".into(),
         JsonValue::from(b.updated_at_unix_ms),
@@ -2485,7 +2482,7 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
         } => {
             obj.insert("kind".into(), JsonValue::from("single_job"));
             obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
-            obj.insert("job_id".into(), JsonValue::from(format_job_id(*job_id)));
+            obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
             obj.insert("network_id".into(), JsonValue::from(*network_id));
             obj.insert("port".into(), JsonValue::from(u64::from(*port)));
             obj.insert("tls_mode".into(), JsonValue::from(tls_mode.as_str()));
@@ -2529,7 +2526,7 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
                 .iter()
                 .map(|r| {
                     let mut ro = JsonObject::new();
-                    ro.insert("job_id".into(), JsonValue::from(format_job_id(r.job_id)));
+                    ro.insert("job_id".into(), JsonValue::from(r.job_id.to_string()));
                     ro.insert("endpoint".into(), JsonValue::from(r.endpoint.as_str()));
                     ro.insert("state".into(), JsonValue::from(r.state.as_str()));
                     ro.insert(
@@ -2780,6 +2777,9 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         log.append_create(Some(LeaderTerm(1)), req, now_unix_ms())
             .unwrap()
