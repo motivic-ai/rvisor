@@ -106,6 +106,16 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "restore request to first completed launch",
     ),
     (
+        "source_full_check_ms",
+        false,
+        "the probe's first full check on the source: the end of the launch before it to its own end",
+    ),
+    (
+        "restore_full_check_ms",
+        false,
+        "the same on the destination, inside restore_to_verified_ms",
+    ),
+    (
         "live_restore_to_ready_ms",
         false,
         "restore of the live checkpoint: request to the runtime's own ready",
@@ -758,6 +768,33 @@ fn set_clock_offsets(row: &mut RunRow, lines: &[(u64, String)]) {
     }
 }
 
+/// How long the probe's first full check took: from the end of the launch it follows to its own
+/// end.
+fn first_full_check_ms(lines: &[(u64, String)]) -> Option<f64> {
+    let mut last_op = None;
+    for (_, l) in lines {
+        match parse_probe_line(l) {
+            ProbeLine::Op {
+                seq, real_done_ns, ..
+            } => last_op = Some((seq, real_done_ns)),
+            ProbeLine::Full {
+                seq, real_done_ns, ..
+            } => {
+                let (op_seq, op_done) = last_op?;
+                return (op_seq == seq).then(|| ms_between(op_done, real_done_ns));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn set_first_full_check(row: &mut RunRow, key: &'static str, lines: &[(u64, String)]) {
+    if let Some(ms) = first_full_check_ms(lines) {
+        row.set(key, ms);
+    }
+}
+
 fn ms_between(from_real_ns: u64, to_real_ns: u64) -> f64 {
     (to_real_ns as f64 - from_real_ns as f64) / 1e6
 }
@@ -1006,6 +1043,7 @@ fn run_native(
         live_interruption_ms(&ops_of(&lines), request, ack)?,
     );
     set_clock_offsets(row, &lines);
+    set_first_full_check(row, "source_full_check_ms", &lines);
     if let Some(b) = tree_peak_rss_bytes(child.inner_mut().id()) {
         row.set("source_peak_rss_bytes", b);
     }
@@ -1300,6 +1338,7 @@ fn restore_warden(
 
 fn set_restore_scores(row: &mut RunRow, stop: &Restored, live: &Restored) {
     row.set("restore_to_ready_ms", stop.ready_ms);
+    set_first_full_check(row, "restore_full_check_ms", &stop.lines);
     row.set(
         "restore_to_first_op_ms",
         ms_between(stop.request, stop.first_op),
@@ -1414,6 +1453,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     lines.extend(from_stop.lines);
     lines.extend(from_live.lines);
     set_clock_offsets(row, &lines);
+    set_first_full_check(row, "source_full_check_ms", &lines);
     Ok(())
 }
 
@@ -1693,6 +1733,7 @@ fn run_runsc(
     lines.extend(from_stop.lines);
     lines.extend(from_live.lines);
     set_clock_offsets(row, &lines);
+    set_first_full_check(row, "source_full_check_ms", &lines);
     Ok(())
 }
 
@@ -2045,6 +2086,33 @@ mod tests {
         let json = report.to_json();
         assert!(json.contains("\"error\":\"restore \\\"timed out\\\"\""));
         assert!(json.contains("\"column_unavailable\":{\"runsc\":\"not installed\"}"));
+    }
+
+    #[test]
+    fn the_first_full_check_is_timed_from_the_launch_it_follows() {
+        let full = |seq: u64, real_ms: u64| {
+            format!(
+                "FULL seq={seq} launches=1 mismatches=0 mono_done_ns=1 real_done_ns={} ok",
+                real_ms * 1_000_000
+            )
+        };
+        let lines =
+            |l: Vec<String>| -> Vec<(u64, String)> { l.into_iter().map(|l| (0, l)).collect() };
+        let log = lines(vec![
+            "READY pid=1 mib=64 dev_bytes=67108864 cuda_driver=13040".to_owned(),
+            op(7, 100, 1_000),
+            full(7, 1_250),
+            op(8, 110, 1_260),
+            op(9, 120, 1_270),
+            full(9, 9_000),
+        ]);
+        assert_eq!(first_full_check_ms(&log), Some(250.0));
+        assert_eq!(first_full_check_ms(&lines(vec![op(0, 1, 1)])), None);
+        assert_eq!(first_full_check_ms(&lines(vec![full(0, 5)])), None);
+        assert_eq!(
+            first_full_check_ms(&lines(vec![op(0, 1, 1), full(1, 5)])),
+            None
+        );
     }
 
     #[test]
