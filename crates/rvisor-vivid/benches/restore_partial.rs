@@ -538,9 +538,11 @@ mod bench {
         let baseline = s.store.counts();
         let mut live = None;
         let mut replay_calls = 0;
+        let (mut plan_ms, mut prepare_ms) = (None, None);
         let start = Instant::now();
         let prepared = if let Some(mut client) = client {
             let mut plan = RamRestorePlan::build(&s.tree, ram_bytes, &mut client).unwrap();
+            plan_ms = Some(ms(start.elapsed()));
             let resident = arm == "partial-resident";
             assert_eq!(
                 plan.resident_bytes(),
@@ -552,6 +554,7 @@ mod bench {
             );
             let missing = watch_ranges(&plan.missing_ranges(), &replay.placed);
             X86_64Machine::restore_partial(cfg, &s.state, &missing, |image| {
+                let t = Instant::now();
                 let record = trial == 0 || arm == "partial-replay";
                 let region = Region {
                     image,
@@ -577,6 +580,7 @@ mod bench {
                 }
                 let r = Arc::new(Mutex::new(r));
                 live = Some(r.clone());
+                prepare_ms = Some(ms(t.elapsed()));
                 Ok(move |off, len| {
                     r.lock()
                         .unwrap()
@@ -609,8 +613,18 @@ mod bench {
             return (Metrics::new(), trained);
         }
         let first = counters(live.as_ref(), &s.store, baseline, replay_calls);
+        let times: Metrics = [
+            ("restore_ms", Some(restore)),
+            ("plan_ms", plan_ms),
+            ("prepare_ms", prepare_ms),
+            ("first_reply_ms", Some(reply)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect();
         println!(
-            "run arm={arm} trial={trial} restore_ms={restore} first_reply_ms={reply} reply=42 {}",
+            "run arm={arm} trial={trial} {} reply=42 {}",
+            fields(&times),
             fields(&first)
         );
         let t = Instant::now();
@@ -645,15 +659,9 @@ mod bench {
                 "empty cold cache must read a payload"
             );
         }
-        let mut metrics: Metrics = [
-            ("restore_ms", restore),
-            ("first_reply_ms", reply),
-            ("walk_ms", walk),
-            ("hash_ms", hash_ms),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.into(), Some(v)))
-        .collect();
+        let mut metrics = times;
+        metrics.insert("walk_ms".into(), Some(walk));
+        metrics.insert("hash_ms".into(), Some(hash_ms));
         for (phase, counts) in [("first", first), ("end", end)] {
             metrics.extend(counts.into_iter().map(|(k, v)| (format!("{phase}_{k}"), v)));
         }
