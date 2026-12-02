@@ -427,6 +427,23 @@ pub enum MachineMismatch {
         saved: u32,
         host: Result<u32, PlatformError>,
     },
+    /// Word 0 is the target, words 1 to 7 the feature words.
+    VcpuInit {
+        word: u32,
+        saved: u32,
+        host: u32,
+    },
+    RegisterList,
+    Register {
+        id: u64,
+        saved: u64,
+        host: u64,
+    },
+    Gic {
+        register: &'static str,
+        saved: u32,
+        host: u32,
+    },
 }
 
 impl core::fmt::Display for MachineMismatch {
@@ -462,6 +479,18 @@ impl core::fmt::Display for MachineMismatch {
                     "TSC frequency: saved {saved} kHz, host frequency unavailable ({err})"
                 )
             }
+            Self::VcpuInit { word, saved, host } => {
+                write!(f, "vCPU init word {word}: saved {saved:#x}, host {host:#x}")
+            }
+            Self::RegisterList => write!(f, "saved register list differs from host"),
+            Self::Register { id, saved, host } => {
+                write!(f, "register {id:#x}: saved {saved:#x}, host {host:#x}")
+            }
+            Self::Gic {
+                register,
+                saved,
+                host,
+            } => write!(f, "{register}: saved {saved:#x}, host {host:#x}"),
         }
     }
 }

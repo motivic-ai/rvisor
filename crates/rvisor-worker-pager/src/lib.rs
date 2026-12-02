@@ -16,10 +16,12 @@ pub mod peer;
 pub mod presence;
 pub mod profile;
 pub mod proto;
+pub mod ram_capture;
 pub mod ram_restore;
 pub mod relay;
 pub mod store_adapter;
 pub mod upload;
+pub mod vivid_snapshot;
 pub mod workingset;
 
 pub use build_fetch::{

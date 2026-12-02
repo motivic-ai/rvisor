@@ -235,8 +235,8 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/x86_64-vivid
-          key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles('crates/xtask/src/main.rs') }}
-          restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-
+          key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'fixtures/vivid/root_attributes.rs', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles('crates/xtask/src/main.rs') }}
+          restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'fixtures/vivid/root_attributes.rs', 'crates/xtask/src/vivid_fixture.rs') }}-
 
       - name: Build the x86_64 Vivid guest fixture
         if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
@@ -394,11 +394,9 @@ jobs:
           EL2_PACKAGE=rvisor-vivid EL2_FILES=target/fixtures/arm64-vivid \
             EL2_GUEST_ENV=RVISOR_VIVID_FIXTURE=/files EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
             bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test acceptance_v0_arm64 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
-          # Three skips are expected in this guest: it has no tune2fs or debugfs (#2257), and the
-          # loader's test wants the x86-64 kernel. Any other is a test that did not run.
+          # One skip is expected in this guest: the loader's test wants the x86-64 kernel. Any
+          # other is a test that did not run.
           if grep -F 'skipping' "$RUNNER_TEMP/el2-vivid.log" | grep -v -F \
-              -e 'test linux_root_is_writable_on_plain_and_quota_images ... skipping the quota half of the writable-root test: no tune2fs found' \
-              -e 'test linux_guest_honours_file_capabilities_and_acls_on_ext4 ... skipping the ext4 attribute test: no debugfs found' \
               -e 'test loader::tests::loads_fixture_vmlinux_if_present ... skipping fixture vmlinux test: no x86-64'; then
             echo "::error::An arm64 Vivid test skipped in the emulated guest."
             exit 1
