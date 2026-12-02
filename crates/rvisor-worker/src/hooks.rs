@@ -21,13 +21,18 @@
 //!   `uid`) and strictly before `StartColdBoot` / `StartFromManifest`, plus an
 //!   idempotent `on_exit_committed` teardown on every job-ending path.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{
     BlobError, BlobStore, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION, IndexKind,
@@ -743,6 +748,10 @@ pub trait GpuScrubAdapter: fmt::Debug + Send + Sync {
     /// Record assignment of GPU device minors to `job_id`.
     fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String>;
 
+    fn clean_slot_count(&self) -> usize {
+        0
+    }
+
     /// Atomically acquire `count` `Clean` GPU slots for `job_id`, transitioning them
     /// to `Assigned` (and durably invalidating persisted clean marks before leasing).
     fn acquire_clean_slots(&self, job_id: JobId, count: u16) -> Result<Vec<GpuSlotKey>, String> {
@@ -900,6 +909,16 @@ impl DefaultGpuCleanupAdapter {
 }
 
 impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
+    fn clean_slot_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slots
+            .values()
+            .filter(|state| matches!(state, GpuSlotState::Clean))
+            .count()
+    }
+
     fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for &minor in device_minors {
@@ -1077,10 +1096,172 @@ impl GpuHealthChecker for DefaultHostGpuHealthChecker {
     }
 }
 
-struct PersistedGpuScrubState {
-    manager: GpuScrubManager<FileCleanMarkStore>,
+#[derive(Clone)]
+pub(crate) struct CommandGpuScrubber {
+    pub command: PathBuf,
+    pub timeout: Duration,
+    pub stop: Arc<AtomicBool>,
+}
+
+struct ScrubChild(Child);
+
+impl Drop for ScrubChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[derive(Default)]
+struct LastOutputLine {
+    line: VecDeque<u8>,
+    last: String,
+}
+
+impl LastOutputLine {
+    fn append(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.end_line();
+            } else {
+                if self.line.len() == 4096 {
+                    self.line.pop_front();
+                }
+                self.line.push_back(b);
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        let text = String::from_utf8_lossy(self.line.make_contiguous());
+        if !text.trim().is_empty() {
+            self.last = text.trim().to_owned();
+        }
+        self.line.clear();
+    }
+}
+
+impl CommandGpuScrubber {
+    fn run(
+        &self,
+        slot: &GpuSlotKey,
+        line: &mut LastOutputLine,
+        status: &mut Option<ExitStatus>,
+    ) -> io::Result<()> {
+        if slot.mig_gi_id.is_some() {
+            return Err(io::Error::other(
+                "the GPU scrub command cannot scrub a MIG slice",
+            ));
+        }
+        let (mut reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let writer = OwnedFd::from(writer);
+        let start = Instant::now();
+        let mut child = ScrubChild(
+            Command::new(&self.command)
+                .arg(slot.uuid.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(writer.try_clone()?))
+                .stderr(Stdio::from(writer))
+                .spawn()?,
+        );
+        let mut failure = None;
+        let mut buf = [0; 8192];
+        loop {
+            if status.is_none() {
+                failure = if self.stop.load(Ordering::Acquire) {
+                    Some("worker shutting down")
+                } else if start.elapsed() >= self.timeout {
+                    Some("scrub command timed out")
+                } else {
+                    None
+                };
+                if failure.is_some() {
+                    child.0.kill()?;
+                    *status = Some(child.0.wait()?);
+                } else {
+                    *status = child.0.try_wait()?;
+                }
+            }
+            // Snapshot queued output after exit: descendants may still hold the writer.
+            if status.is_some() {
+                reader.shutdown(std::net::Shutdown::Read)?;
+            }
+            match reader.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    line.append(&buf[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() != ErrorKind::WouldBlock => return Err(e),
+                _ => {}
+            }
+            if let Some(status) = status {
+                return match failure {
+                    Some(reason) => Err(io::Error::other(reason)),
+                    None if status.success() => Ok(()),
+                    None => Err(io::Error::other("scrub command failed")),
+                };
+            }
+            thread::sleep(
+                Duration::from_millis(10).min(self.timeout.saturating_sub(start.elapsed())),
+            );
+        }
+    }
+}
+
+impl GpuScrubber for CommandGpuScrubber {
+    fn scrub(&mut self, slot: &GpuSlotKey) -> Result<ScrubReport, ScrubError> {
+        let mut output = LastOutputLine::default();
+        let mut status = None;
+        let result = self.run(slot, &mut output, &mut status);
+        output.end_line();
+        let status = status.map_or_else(|| "unavailable".into(), |s| s.to_string());
+        let outcome = result
+            .as_ref()
+            .map_or_else(|e| e.to_string(), |_| "success".into());
+        let message = format!("{outcome}; {status}; {}", output.last);
+        eprintln!("rvisor-worker: GPU scrub {slot:?}: {message}");
+        result
+            .map(|()| ScrubReport::default())
+            .map_err(|_| ScrubError::Transient(message))
+    }
+}
+
+impl GpuHealthChecker for CommandGpuScrubber {
+    fn check_health(&mut self, _: &GpuSlotKey) -> Result<HealthReport, HealthError> {
+        Ok(HealthReport {
+            canary_passed: true,
+            uncorrectable_ecc_errors: 0,
+        })
+    }
+}
+
+struct ScrubChecks {
     scrubber: Box<dyn GpuScrubber + Send>,
     health_checker: Box<dyn GpuHealthChecker + Send>,
+}
+
+pub(crate) struct ScrubThread {
+    stop: Arc<AtomicBool>,
+    wake: mpsc::SyncSender<()>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ScrubThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct PersistedGpuScrubState {
+    manager: GpuScrubManager<FileCleanMarkStore>,
+    scrub_wake: Option<mpsc::SyncSender<()>>,
+    recovered_brokers: HashSet<JobId>,
     minor_to_slots: BTreeMap<u32, Vec<GpuSlotKey>>,
     /// Slots actively leased to handed-over jobs whose clean mark was already
     /// removed by the outgoing (blue) worker before live-upgrade cutover.
@@ -1099,6 +1280,7 @@ struct PersistedGpuScrubState {
 /// durably removed **before** leasing a slot to a tenant.
 pub struct PersistedGpuScrubAdapter {
     inner: Mutex<PersistedGpuScrubState>,
+    checks: Mutex<ScrubChecks>,
 }
 
 impl fmt::Debug for PersistedGpuScrubAdapter {
@@ -1142,8 +1324,8 @@ impl PersistedGpuScrubAdapter {
         Ok(Self {
             inner: Mutex::new(PersistedGpuScrubState {
                 manager,
-                scrubber,
-                health_checker,
+                scrub_wake: None,
+                recovered_brokers: HashSet::new(),
                 minor_to_slots,
                 adopted_leases: HashMap::new(),
                 job_slots: HashMap::new(),
@@ -1151,6 +1333,56 @@ impl PersistedGpuScrubAdapter {
                 cleanups_completed: 0,
                 drains_notified: 0,
             }),
+            checks: Mutex::new(ScrubChecks {
+                scrubber,
+                health_checker,
+            }),
+        })
+    }
+
+    pub(crate) fn start_scrubbing(
+        self: &Arc<Self>,
+        stop: Arc<AtomicBool>,
+        recovered_brokers: HashSet<JobId>,
+    ) -> io::Result<ScrubThread> {
+        let (wake, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.scrub_wake = Some(wake.clone());
+            guard.recovered_brokers = recovered_brokers;
+        }
+        let adapter = Arc::clone(self);
+        let stopping = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("gpu-scrub".into())
+            .spawn(move || {
+                // A failed scrub may mean a failing card: no second attempt until the next start.
+                let mut failed = BTreeSet::new();
+                while !stopping.load(Ordering::Acquire) {
+                    for slot in adapter.dirty_slots() {
+                        if stopping.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if failed.contains(&slot) {
+                            continue;
+                        }
+                        match adapter.scrub_slot(&slot) {
+                            Ok(state) if !state.is_dirty() => {}
+                            result => {
+                                if let Err(err) = result {
+                                    eprintln!("rvisor-worker: GPU slot {slot:?}: {err}");
+                                }
+                                failed.insert(slot);
+                            }
+                        }
+                    }
+                    let _ = rx.recv();
+                }
+            })?;
+        Ok(ScrubThread {
+            stop,
+            wake,
+            thread: Some(thread),
         })
     }
 
@@ -1200,6 +1432,9 @@ impl PersistedGpuScrubAdapter {
     /// actively leased by handed-over jobs).
     pub fn dirty_slots(&self) -> Vec<GpuSlotKey> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.recovered_brokers.is_empty() {
+            return Vec::new();
+        }
         let mut dirty = Vec::new();
         for slots in guard.minor_to_slots.values() {
             for slot in slots {
@@ -1319,13 +1554,22 @@ impl PersistedGpuScrubAdapter {
                 attempted: "begin_scrub",
             });
         }
-        let PersistedGpuScrubState {
-            manager,
-            scrubber,
-            health_checker,
-            ..
-        } = &mut *guard;
-        manager.scrub_and_health_check(slot, scrubber.as_mut(), health_checker.as_mut())
+        guard.manager.begin_scrub(slot)?;
+        drop(guard);
+        let mut checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+        let result = checks.scrubber.scrub(slot);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.manager.finish_scrub(slot, result)?;
+        if state != GpuLeaseState::HealthChecking {
+            return Ok(state);
+        }
+        drop(guard);
+        let health = checks.health_checker.check_health(slot);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .manager
+            .finish_health_check(slot, health)
     }
 
     /// Scrub and health-check every currently `Dirty` slot.
@@ -1340,11 +1584,12 @@ impl PersistedGpuScrubAdapter {
 
     /// Release a quarantined `Faulted` slot back to `Dirty` so it can be re-scrubbed.
     pub fn reclaim_faulted_for_rescrub(&self, slot: &GpuSlotKey) -> Result<(), ScrubManagerError> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .manager
-            .reclaim_faulted_for_rescrub(slot)
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.manager.reclaim_faulted_for_rescrub(slot)?;
+        if let Some(wake) = &guard.scrub_wake {
+            let _ = wake.try_send(());
+        }
+        Ok(())
     }
 
     /// Number of sandbox cleanup callbacks executed.
@@ -1365,6 +1610,10 @@ impl PersistedGpuScrubAdapter {
 }
 
 impl GpuScrubAdapter for PersistedGpuScrubAdapter {
+    fn clean_slot_count(&self) -> usize {
+        self.assignable_slots().len()
+    }
+
     fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut chosen: Vec<GpuSlotKey> = Vec::with_capacity(device_minors.len());
@@ -1456,6 +1705,12 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
                 slots_marked_dirty += 1;
             }
         }
+        let recovered = guard.recovered_brokers.remove(&job_id);
+        if (slots_marked_dirty > 0 || recovered)
+            && let Some(wake) = &guard.scrub_wake
+        {
+            let _ = wake.try_send(());
+        }
         let brokers_detached = usize::from(guard.job_brokers.remove(&job_id).is_some());
         guard.cleanups_completed = guard.cleanups_completed.saturating_add(1);
         GpuCleanupReport {
@@ -1546,6 +1801,10 @@ impl GpuCleanupHook {
         self.adapter.on_job_assign(job_id, device_minors)
     }
 
+    pub(crate) fn clean_slot_count(&self) -> usize {
+        self.adapter.clean_slot_count()
+    }
+
     pub fn acquire_clean_slots(
         &self,
         job_id: JobId,
@@ -1574,6 +1833,11 @@ impl GpuCleanupHook {
                     eprintln!(
                         "rvisor-worker: confined gpuio broker cleanup failed for {job_id:?}: {err}"
                     );
+                    return GpuCleanupReport {
+                        job_id,
+                        slots_marked_dirty: 0,
+                        brokers_detached: 0,
+                    };
                 }
             }
         }
@@ -2153,3 +2417,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod gpu_scrub_tests;

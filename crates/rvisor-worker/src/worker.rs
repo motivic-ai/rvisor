@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
@@ -46,9 +46,9 @@ use crate::exposure::{
 };
 use crate::gpu_broker::{GpuBrokerConfig, GpuBrokerManager};
 use crate::hooks::{
-    DefaultGpuCleanupAdapter, DefaultHostGpuHealthChecker, DefaultHostGpuScrubber,
-    GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, JobLifecycleHook, JobSpawnContext,
-    PersistedGpuScrubAdapter, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent,
+    CommandGpuScrubber, DefaultGpuCleanupAdapter, DefaultHostGpuHealthChecker,
+    DefaultHostGpuScrubber, GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, JobLifecycleHook,
+    JobSpawnContext, PersistedGpuScrubAdapter, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent,
     SnapshotCommittedHook, SpecValidatorHook, TlsSignerHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
@@ -803,6 +803,7 @@ pub struct WorkerShared {
     cgroup_hook: Option<Arc<CgroupV2Hook>>,
     job_series: JobSeriesStore,
     job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
+    gpu_every_job: bool,
     gpu_broker: Option<Arc<GpuBrokerManager>>,
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
@@ -1175,6 +1176,7 @@ impl WorkerShared {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
+            gpu_every_job: false,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
@@ -1544,17 +1546,17 @@ impl WorkerShared {
     ///   parallel, and revoke TLS signing keys.
     /// - Phase 2 (off-critical-path background cleanup): send best-effort
     ///   short-timeout `Terminate(0)` frames (for re-attached wardens), drain
-    ///   pre-started idle wardens, and trigger GPU cleanup hooks.
+    ///   pre-started idle wardens, and notify the GPU adapter of the drain.
     pub(crate) fn trigger_self_fence(self: &Arc<Self>, reason: &str) {
-        let live_controls: Vec<(JobId, Arc<SandboxControl>)> = {
+        let live_controls: Vec<Arc<SandboxControl>> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let already_fenced = state.self_fenced;
             state.self_fenced = true;
             state.pending_lease_renews.clear();
-            let controls: Vec<(JobId, Arc<SandboxControl>)> = state
+            let controls: Vec<_> = state
                 .sandboxes
-                .iter()
-                .map(|(&jid, entry)| (jid, Arc::clone(&entry.control)))
+                .values()
+                .map(|entry| Arc::clone(&entry.control))
                 .collect();
             if already_fenced && controls.is_empty() {
                 return;
@@ -1568,7 +1570,7 @@ impl WorkerShared {
         );
 
         // Phase 1: zero blocking I/O across all active sandboxes.
-        for (_, control) in &live_controls {
+        for control in &live_controls {
             control.mark_force_fence_killed();
         }
         self.hooks.tls_signer.revoke_all();
@@ -1955,6 +1957,9 @@ fn raise_nofile_soft_limit_to_hard() {}
 
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
 pub fn run(mut config: WorkerConfig) -> io::Result<()> {
+    config
+        .validate_gpu_broker()
+        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
     let total_start = Instant::now();
     let data_config = WardenDataConfig::from_options(
         config.data_socket.clone(),
@@ -2439,10 +2444,26 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         None
     };
 
+    let mut unresolved_brokers = HashSet::new();
     if let Some(ref broker_mgr) = gpu_broker {
         let reattached_job_ids: HashSet<JobId> =
             reattached_wardens.iter().map(|r| r.record.job_id).collect();
         let orphan_outcomes = broker_mgr.reconcile_orphaned_brokers(&reattached_job_ids);
+        if config.gpu_scrub_command.is_some() && config.gpu_scrub_adapter.is_none() {
+            // Restart records have job IDs but no slot keys. A missing clean mark
+            // may belong to a surviving broker until its job has been cleaned up.
+            for id in reattached_job_ids {
+                if broker_mgr.load_record(id)?.is_some() {
+                    unresolved_brokers.insert(id);
+                }
+            }
+            unresolved_brokers.extend(
+                orphan_outcomes
+                    .iter()
+                    .filter(|o| o.error.is_some())
+                    .map(|o| o.job_id),
+            );
+        }
         if !orphan_outcomes.is_empty() {
             eprintln!(
                 "rvisor-worker: reconciled {} orphaned gpuio broker(s) on startup",
@@ -2455,6 +2476,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         .as_ref()
         .map(|mgr| Arc::clone(mgr) as Arc<dyn GpuBrokerCleaner>);
 
+    let mut scrub_thread = None;
     let gpu_cleanup = if let Some(adapter) = config.gpu_scrub_adapter.take() {
         let hook = GpuCleanupHook::new(adapter);
         if let Some(cleaner) = broker_cleaner {
@@ -2473,16 +2495,48 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
             .unwrap_or_default();
         if !slots.is_empty() {
             let mark_dir = journal.dir().join("gpu-clean-marks");
-            let boot_id = PersistedGpuScrubAdapter::host_boot_id();
-            match GpuCleanupHook::persisted(
-                slots,
-                boot_id,
-                mark_dir,
-                Box::new(DefaultHostGpuScrubber),
-                Box::new(DefaultHostGpuHealthChecker),
-                broker_cleaner.clone(),
-            ) {
-                Ok((hook, _adapter)) => hook,
+            let mut boot_id = PersistedGpuScrubAdapter::host_boot_id();
+            if config.gpu_scrub_command.is_some() {
+                // The worker cannot know who used a card while it was not running, so a
+                // mark written by an earlier worker process matches nothing.
+                let started = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                boot_id = format!("{boot_id} worker {} {started}", std::process::id());
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let persisted = |scrubber, health| {
+                GpuCleanupHook::persisted(
+                    slots,
+                    boot_id,
+                    mark_dir,
+                    scrubber,
+                    health,
+                    broker_cleaner.clone(),
+                )
+            };
+            let configured = config.gpu_scrub_command.is_some();
+            let adapter = match config.gpu_scrub_command {
+                Some(command) => {
+                    let cmd = CommandGpuScrubber {
+                        command,
+                        timeout: Duration::from_millis(config.gpu_scrub_timeout_ms),
+                        stop: stop.clone(),
+                    };
+                    persisted(Box::new(cmd.clone()), Box::new(cmd))
+                }
+                None => persisted(
+                    Box::new(DefaultHostGpuScrubber),
+                    Box::new(DefaultHostGpuHealthChecker),
+                ),
+            };
+            match adapter {
+                Ok((hook, adapter)) => {
+                    if configured {
+                        scrub_thread = Some(adapter.start_scrubbing(stop, unresolved_brokers)?);
+                    }
+                    hook
+                }
                 Err(err) => {
                     eprintln!(
                         "rvisor-worker: failed to open persisted GPU clean-mark store ({err}); \
@@ -2499,7 +2553,12 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                 }
             }
         } else {
-            let hook = GpuCleanupHook::default_for_gpu_count(probe.gpu_count);
+            let count = if config.gpu_scrub_command.is_some() {
+                0
+            } else {
+                probe.gpu_count
+            };
+            let hook = GpuCleanupHook::default_for_gpu_count(count);
             if let Some(cleaner) = broker_cleaner {
                 hook.with_broker_cleaner(cleaner)
             } else {
@@ -2533,6 +2592,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         job_series: JobSeriesStore::new(cgroup_hook.is_some()),
         cgroup_hook,
         job_lifecycle_hooks,
+        gpu_every_job: config.gpu_every_job,
         gpu_broker,
         hooks,
         state: Mutex::new(worker_state),
@@ -2608,7 +2668,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     {
         Ok(h) => bg_threads.push(h),
         Err(err) => {
-            signal_shutdown(&shared, &cp_writer);
+            signal_shutdown(&shared, &cp_writer, scrub_thread);
             shared.pool.shutdown();
             for h in bg_threads {
                 let _ = h.join();
@@ -2636,7 +2696,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         {
             Ok(h) => bg_threads.push(h),
             Err(err) => {
-                signal_shutdown(&shared, &cp_writer);
+                signal_shutdown(&shared, &cp_writer, scrub_thread);
                 shared.pool.shutdown();
                 for h in bg_threads {
                     let _ = h.join();
@@ -2656,7 +2716,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         {
             Ok(h) => bg_threads.push(h),
             Err(err) => {
-                signal_shutdown(&shared, &cp_writer);
+                signal_shutdown(&shared, &cp_writer, scrub_thread);
                 shared.pool.shutdown();
                 for h in bg_threads {
                     let _ = h.join();
@@ -2699,7 +2759,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     // Clean shutdown without killing live active wardens (active wardens survive
     // worker process restart for re-attach), while cleanly reaping all idle
     // pre-started wardens in `WardenPool` and joining every background thread.
-    signal_shutdown(&shared, &cp_writer);
+    signal_shutdown(&shared, &cp_writer, scrub_thread);
     shared.pool.shutdown();
     for handle in bg_threads {
         let _ = handle.join();
@@ -2708,7 +2768,12 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     loop_result
 }
 
-fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
+fn signal_shutdown(
+    shared: &WorkerShared,
+    cp_writer: &FrameWriter,
+    scrub_thread: Option<crate::hooks::ScrubThread>,
+) {
+    drop(scrub_thread);
     if let Some(net) = &shared.net {
         net.stop();
     }
@@ -3403,6 +3468,8 @@ fn admit_fresh_item(
     let bare = matches!(item.source, SpawnSource::Bare { .. });
     let is_image_build = matches!(item.source, SpawnSource::ImageBuild { .. });
     let self_supervised = bare || is_image_build;
+    let gpu_count =
+        u16::from(!self_supervised && shared.gpu_every_job && shared.gpu_broker.is_some());
     let self_bin = if self_supervised && bare::SUPPORTED {
         env::current_exe().ok()
     } else {
@@ -3441,7 +3508,9 @@ fn admit_fresh_item(
             .is_some_and(|&exited| exited >= item.epoch)
     {
         Some(RefusalReason::Tombstoned)
-    } else if !state.can_fit(item.limits)
+    } else if (gpu_count > 0
+        && shared.hooks.gpu_cleanup.clean_slot_count() < usize::from(gpu_count))
+        || !state.can_fit(item.limits)
         || !state.exposure.can_admit(initial_exposure_bytes, outcome)
     {
         Some(RefusalReason::NoCapacity)
@@ -3463,11 +3532,6 @@ fn admit_fresh_item(
     // GPU jobs, self-supervised jobs (bare and image-build), and data-scoped
     // jobs must never consume an idle pre-started warden (data-scoped jobs
     // carry a per-tenant `--data-namespace` at warden spawn time).
-    let gpu_count: u16 = if !self_supervised && shared.gpu_broker.is_some() {
-        1
-    } else {
-        0
-    };
     let prestarted = if self_supervised || gpu_count > 0 || shared.has_data_endpoint() {
         None
     } else {
@@ -3959,14 +4023,11 @@ fn handle_drain_request(
     }
 }
 
-fn run_self_fence_cleanup(shared: &WorkerShared, live_controls: Vec<(JobId, Arc<SandboxControl>)>) {
+fn run_self_fence_cleanup(shared: &WorkerShared, live_controls: Vec<Arc<SandboxControl>>) {
     shared.pool.drain_and_pause();
-    for (job_id, control) in live_controls {
+    for control in live_controls {
         control.notify_fence_terminate();
-        let _ = shared
-            .hooks
-            .gpu_cleanup
-            .on_job_cleanup(job_id, GpuCleanupReason::SelfFenced);
+        // The supervisor releases GPU slots after it reaps the warden.
     }
     let _ = shared.hooks.gpu_cleanup.on_worker_drain();
 }
@@ -5317,6 +5378,7 @@ mod tests {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
+            gpu_every_job: false,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
@@ -7758,6 +7820,9 @@ mod tests {
             slot: GpuSlotKey,
         }
         impl GpuScrubAdapter for SingleSlotAdapter {
+            fn clean_slot_count(&self) -> usize {
+                1
+            }
             fn on_job_assign(&self, _job_id: JobId, _device_minors: &[u32]) -> Result<(), String> {
                 Ok(())
             }
@@ -7966,6 +8031,7 @@ mod tests {
             Arc::clone(&cg_hook) as Arc<dyn JobLifecycleHook>,
             Arc::clone(&probe_hook) as Arc<dyn JobLifecycleHook>,
         ];
+        shared_inner.gpu_every_job = true;
         shared_inner.gpu_broker = Some(Arc::clone(&broker_mgr));
         shared_inner.hooks.gpu_cleanup = GpuCleanupHook::new(Arc::new(SingleSlotAdapter { slot }));
         let shared = Arc::new(shared_inner);

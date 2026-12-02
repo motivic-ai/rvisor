@@ -884,6 +884,9 @@ impl Worker {
             job_lifecycle_hooks: Vec::new(),
             gpu_broker_manager: None,
             gpu_scrub_adapter: None,
+            gpu_scrub_command: None,
+            gpu_scrub_timeout_ms: 60_000,
+            gpu_every_job: false,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);
