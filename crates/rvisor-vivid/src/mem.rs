@@ -354,6 +354,45 @@ mod tests {
     }
 
     #[test]
+    fn populate_image_range_checks_alignment_and_bounds_and_spans_regions() {
+        const PAGE: u64 = 4096;
+        let len = REGION_SIZE as u64;
+        let mem = GuestMemory::new([
+            (GuestAddress(0), alloc_ram(REGION_SIZE)),
+            (GuestAddress(0x1_0000_0000), alloc_ram(REGION_SIZE)),
+        ])
+        .expect("two regions");
+
+        assert_eq!(mem.populate_image_range(0, 2 * len, PAGE), Ok(()));
+        assert_eq!(mem.populate_image_range(len - PAGE, 2 * PAGE, PAGE), Ok(()));
+        assert_eq!(mem.populate_image_range(2 * len, 0, PAGE), Ok(()));
+        assert_eq!(
+            mem.populate_image_range(1, PAGE, PAGE),
+            Err(Error::RamPieceNotAligned {
+                field: "image_offset",
+                value: 1,
+                align: PAGE,
+            })
+        );
+        assert_eq!(
+            mem.populate_image_range(0, PAGE + 1, PAGE),
+            Err(Error::RamPieceNotAligned {
+                field: "len",
+                value: PAGE + 1,
+                align: PAGE,
+            })
+        );
+        assert_eq!(
+            mem.populate_image_range(2 * len - PAGE, 2 * PAGE, PAGE),
+            Err(Error::RamPieceOutOfBounds {
+                image_offset: 2 * len - PAGE,
+                len: 2 * PAGE,
+                ram_bytes: 2 * len,
+            })
+        );
+    }
+
+    #[test]
     fn guest_address_helpers() {
         let a = GuestAddress(0x1000);
         assert_eq!(a.raw(), 0x1000);

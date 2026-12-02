@@ -9,9 +9,8 @@ use rvisor_kernel_core::{PlatformError, RegionId};
 use crate::host::BackingRegistry;
 
 use super::sys::{
-    EEXIST, MADV_POPULATE_READ, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_FIXED_NOREPLACE,
-    MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, alloc_anon_ram, errno_to_platform_error,
-    last_errno, mmap, unmap_ram,
+    MADV_POPULATE_READ, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, alloc_anon_ram,
+    errno_to_platform_error, last_errno, mmap, unmap_ram,
 };
 
 pub(super) struct RamMapping {
@@ -55,13 +54,13 @@ impl Drop for RamMapping {
 }
 
 // SAFETY: `base` points to a readable and writable mapping (`MAP_SHARED` memfd
-// or `MAP_PRIVATE` reservation with optional `MAP_PRIVATE | MAP_FIXED` file
+// or `MAP_PRIVATE` reservation with optional `MAP_PRIVATE` file
 // pieces) of `len` bytes that stays mapped for the lifetime of
 // `Arc<RamMapping>`; it has no thread-local state. See `GuestRam` for the
 // concurrent-access invariant.
 unsafe impl Send for RamMapping {}
 // SAFETY: `base` points to a readable and writable mapping (`MAP_SHARED` memfd
-// or `MAP_PRIVATE` reservation with optional `MAP_PRIVATE | MAP_FIXED` file
+// or `MAP_PRIVATE` reservation with optional `MAP_PRIVATE` file
 // pieces) of `len` bytes that stays mapped for the lifetime of
 // `Arc<RamMapping>`, and every accessor checks bounds and alignment and forms
 // only atomic references into guest memory, never `&u8` or `&mut`. See
@@ -73,7 +72,7 @@ unsafe impl Sync for RamMapping {}
 /// Backed either by a shared memfd ([`GuestRam::map`], `MAP_SHARED`) or by a
 /// private anonymous reservation ([`GuestRam::reserve`], `MAP_PRIVATE |
 /// MAP_ANONYMOUS`) into which page-aligned file ranges may be mapped privately
-/// via [`GuestRam::map_piece`] (`MAP_PRIVATE | MAP_FIXED`).
+/// via [`GuestRam::map_piece`].
 ///
 /// [`read`](Self::read)/[`write`](Self::write) (which copy aligned 8-byte words
 /// with 1-byte head and tail accesses, all relaxed) and the aligned 2-, 4-, and
@@ -213,15 +212,15 @@ impl GuestRam {
     }
 
     /// Replaces `[offset, offset + len)` of a reserved region with a private
-    /// (`MAP_PRIVATE | MAP_FIXED`) readable and writable mapping of
+    /// (`MAP_PRIVATE`) readable and writable mapping of
     /// `[file_offset, file_offset + len)` in `file`.
     ///
     /// Refuses, without mapping anything: a region not built by
     /// [`Self::reserve`]; a zero `len`; an `offset`, `file_offset`, or `len`
     /// that is not a multiple of the host page size; a range outside the
-    /// region; a non-regular file; or a file shorter
-    /// than `file_offset + len`. Calling this again for the same range leaves
-    /// the same file contents mapped.
+    /// region; a non-regular file; a file shorter than `file_offset + len`; or
+    /// a file the kernel will not map for reading. Calling this again for the
+    /// same range leaves the same file contents mapped.
     ///
     /// This function is safe for callers without `unsafe`, including
     /// concurrently with accessors or running vCPUs (the kernel serialises VMA
@@ -238,10 +237,12 @@ impl GuestRam {
     ///   access to an uncopied page past EOF delivers `SIGBUS` (ending the
     ///   process) and a KVM guest access fails with `EFAULT`, neither of which
     ///   is undefined behaviour.
-    /// - If `mmap(MAP_FIXED)` fails after removing the prior VMA on a kernel
-    ///   that does not roll back VMA teardown, the gap is refilled with private
-    ///   anonymous memory via `MAP_FIXED_NOREPLACE` (or the process aborts) so
-    ///   no unrelated allocation can claim addresses inside this region.
+    /// - The file range is first mapped at an address the kernel chooses, so
+    ///   every refusal of the file leaves the region untouched, and is then
+    ///   moved over the range with `mremap`. A failed move may have unmapped the
+    ///   range already, where another thread's mapping could land; the process
+    ///   aborts then, which only memory exhaustion or the process's limit on
+    ///   mappings (`vm.max_map_count`) can cause.
     ///
     /// For the guest to observe a stable image, the caller must ensure `file`
     /// is neither modified nor truncated while this region or any KVM VM
@@ -289,43 +290,32 @@ impl GuestRam {
             return Err(PlatformError::InvalidArgument);
         }
 
-        // SAFETY: `self.mapping.reserved` is true and `off_usize + len_usize <= self.mapping.len`,
-        // so `[addr, addr + len_usize)` lies wholly within our owned reservation; all addresses,
-        // offsets, and lengths are page-aligned, `file` is a readable regular file of at least
-        // `file_offset + len` bytes, and `MAP_PRIVATE | MAP_FIXED` replaces only that subrange.
-        let addr = unsafe { self.mapping.base.add(off_usize) }.cast::<core::ffi::c_void>();
-        let ptr = unsafe {
+        // SAFETY: a new mapping at an address the kernel chooses disturbs no existing one;
+        // `file` is open for this call and the range is page-aligned and within the file.
+        let staged = unsafe {
             mmap(
-                addr,
+                core::ptr::null_mut(),
                 len_usize,
                 PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_FIXED,
+                MAP_PRIVATE,
                 file.as_raw_fd(),
                 file_off,
             )
         };
-        if ptr == MAP_FAILED {
-            let err = last_errno();
-            // Refill any gap left if the kernel tore down the old VMA before failing;
-            // `MAP_FIXED_NOREPLACE` fails with `EEXIST` without disturbing a surviving VMA.
-            // SAFETY: `[addr, addr + len_usize)` is within our owned reservation and
-            // `MAP_FIXED_NOREPLACE` never overwrites an existing mapping.
-            let refill = unsafe {
-                mmap(
-                    addr,
-                    len_usize,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-                    -1,
-                    0,
-                )
-            };
-            if refill == MAP_FAILED && last_errno() != EEXIST {
-                std::process::abort();
-            }
-            return Err(errno_to_platform_error(err));
+        if staged == MAP_FAILED {
+            return Err(errno_to_platform_error(last_errno()));
         }
-        debug_assert_eq!(ptr, addr);
+        let addr = self.mapping.base as usize + off_usize;
+        // SAFETY: `staged` is the `len_usize`-byte mapping made above and nothing else refers
+        // to it. `reserved` is set and `off_usize + len_usize <= self.mapping.len`, so the
+        // page-aligned destination lies within the reservation this region owns, and the
+        // accessors form only atomic references into it.
+        let moved = unsafe { crate::sys::mremap_fixed(staged as usize, len_usize, addr) };
+        if moved != Ok(addr) {
+            // The kernel unmaps the destination before the move can fail, and another thread's
+            // `mmap` may then take the hole, so the region no longer owns its whole range.
+            std::process::abort();
+        }
         Ok(())
     }
 

@@ -26,7 +26,6 @@ pub(super) const EAGAIN: i32 = 11;
 pub(super) const ENOMEM: i32 = 12;
 pub(super) const EACCES: i32 = 13;
 pub(super) const EFAULT: i32 = 14;
-pub(super) const EEXIST: i32 = 17;
 pub(super) const ENODEV: i32 = 19;
 pub(super) const EINVAL: i32 = 22;
 pub(super) const ENOSYS: i32 = 38;
@@ -35,9 +34,7 @@ pub(super) const PROT_READ: c_int = 0x1;
 pub(super) const PROT_WRITE: c_int = 0x2;
 pub(super) const MAP_SHARED: c_int = 0x01;
 pub(super) const MAP_PRIVATE: c_int = 0x02;
-pub(super) const MAP_FIXED: c_int = 0x10;
 pub(super) const MAP_ANONYMOUS: c_int = 0x20;
-pub(super) const MAP_FIXED_NOREPLACE: c_int = 0x10_0000;
 pub(super) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 pub(super) const MADV_POPULATE_READ: usize = 22;
 
