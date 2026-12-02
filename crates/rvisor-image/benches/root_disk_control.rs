@@ -1,0 +1,464 @@
+#![forbid(unsafe_code)]
+
+//! The host half of the control row of the root-disk comparison: one corpus from its tar to a
+//! private disk per job, by the path a Vivid job takes today.
+//!
+//! `cargo bench -p rvisor-image --bench root_disk_control -- <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--keep]`
+//!
+//! Phases, one line each: the corpus as a tar, ingest into a local store, the image as an ext4
+//! disk (`mke2fs` and `debugfs`), `e2fsck` and three files read back, the disk as an extent tree
+//! in the store, the base file on a worker with an empty cache, a private copy per job, and a
+//! capture after a few pages are written. Everything is under a new directory in `--work`,
+//! removed at the end unless `--keep` is given. Nothing here boots a guest.
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("root_disk_control needs Linux (e2fsprogs, sparse files)");
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    match linux::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs::{self, File};
+    use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write as _};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use rvisor_blob::{BlobId, ExtentTree, LocalDirStore};
+    use rvisor_image::{
+        CorpusDigest, CorpusSpec, DEFAULT_CORPUS_SEED, ImageConfig, ImageReader, IngestOptions,
+        RootDiskOptions, build_root_disk, ingest_rootfs_tar, min_root_disk_size, root_disk_tools,
+    };
+    use rvisor_worker_pager::{
+        BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, PagerError, ResolvedRange,
+        write_disk_tree,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    const USAGE: &str = "usage: root_disk_control <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--keep]";
+    const MIB: u64 = 1 << 20;
+    const PAGE: u64 = 4096;
+    const WRITTEN_PAGES: u64 = 1024;
+    /// Clock ticks per second in `/proc/<pid>/stat`, fixed by the Linux ABI.
+    const USER_HZ: f64 = 100.0;
+
+    struct StoreSource<'a>(&'a LocalDirStore);
+
+    impl StoreSource<'_> {
+        fn whole(&self, blob_id: BlobId) -> io::Result<ResolvedRange> {
+            let path = self.0.blob_path(&blob_id).map_err(io::Error::other)?;
+            let file = File::open(path)?;
+            let total_len = file.metadata()?.len();
+            Ok(ResolvedRange {
+                file,
+                present_offset: 0,
+                present_len: total_len,
+                total_len,
+            })
+        }
+    }
+
+    impl BlobRangeSource for StoreSource<'_> {
+        fn query_present(
+            &mut self,
+            blob_id: BlobId,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<Option<ResolvedRange>, PagerError> {
+            match self.whole(blob_id) {
+                Ok(range) => Ok(Some(range)),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(PagerError::Io(err)),
+            }
+        }
+
+        fn resolve_range(
+            &mut self,
+            blob_id: BlobId,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<ResolvedRange, PagerError> {
+            Ok(self.whole(blob_id)?)
+        }
+    }
+
+    /// Removes the run's directory unless told to keep it.
+    struct RunDir {
+        path: PathBuf,
+        keep: bool,
+    }
+
+    impl Drop for RunDir {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    /// CPU seconds of this process and of the children it has waited for.
+    fn cpu_seconds() -> f64 {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let fields: Vec<&str> = stat
+            .rsplit_once(')')
+            .map_or("", |(_, rest)| rest)
+            .split_whitespace()
+            .collect();
+        // After the command name: state is field 0, utime 11, stime 12, cutime 13, cstime 14.
+        (11..=14)
+            .filter_map(|i| fields.get(i)?.parse::<f64>().ok())
+            .sum::<f64>()
+            / USER_HZ
+    }
+
+    /// Times one phase and prints its line; `detail` comes from the phase's result.
+    fn phase<T>(
+        name: &str,
+        f: impl FnOnce() -> Result<T, String>,
+        detail: impl FnOnce(&T) -> String,
+    ) -> Result<T, String> {
+        let (started, cpu) = (Instant::now(), cpu_seconds());
+        let value = f().map_err(|e| format!("{name}: {e}"))?;
+        println!(
+            "phase={name} seconds={:.3} cpu_seconds={:.2} {}",
+            started.elapsed().as_secs_f64(),
+            cpu_seconds() - cpu,
+            detail(&value)
+        );
+        Ok(value)
+    }
+
+    /// `(apparent bytes, allocated bytes, files)` under `path`.
+    fn tree_bytes(path: &Path) -> io::Result<(u64, u64, u64)> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() {
+            return Ok((meta.len(), meta.blocks() * 512, 1));
+        }
+        let mut total = (0, 0, 0);
+        for entry in fs::read_dir(path)? {
+            let (len, allocated, files) = tree_bytes(&entry?.path())?;
+            total = (total.0 + len, total.1 + allocated, total.2 + files);
+        }
+        Ok(total)
+    }
+
+    fn allocated(path: &Path) -> io::Result<u64> {
+        Ok(fs::metadata(path)?.blocks() * 512)
+    }
+
+    fn sha256_of(mut reader: impl Read) -> io::Result<String> {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; MIB as usize];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+
+    /// The SHA-256 of one file of the disk, read with `debugfs`.
+    fn disk_file_sha256(debugfs: &Path, disk: &Path, path: &str) -> Result<String, String> {
+        let mut child = Command::new(debugfs)
+            .arg("-R")
+            .arg(format!("cat \"/{path}\""))
+            .arg(disk)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let digest = sha256_of(child.stdout.take().expect("piped")).map_err(|e| e.to_string());
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("debugfs cat /{path}: {status}"));
+        }
+        digest
+    }
+
+    pub fn run() -> Result<(), String> {
+        let mut args = std::env::args().skip(1);
+        let (mut name, mut work, mut seed, mut jobs, mut keep) =
+            (None, None, DEFAULT_CORPUS_SEED, 4u32, false);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--work" => work = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+                "--seed" => seed = args.next().and_then(|s| s.parse().ok()).ok_or(USAGE)?,
+                "--jobs" => jobs = args.next().and_then(|s| s.parse().ok()).ok_or(USAGE)?,
+                "--keep" => keep = true,
+                // Cargo passes this to every bench target.
+                "--bench" => {}
+                _ if name.is_none() && !arg.starts_with('-') => name = Some(arg),
+                _ => return Err(USAGE.to_owned()),
+            }
+        }
+        let (name, work) = (name.ok_or(USAGE)?, work.ok_or(USAGE)?);
+        let spec = CorpusSpec::parse(&name, seed).ok_or(USAGE)?;
+        let tools = root_disk_tools().map_err(|e| e.to_string())?;
+        let text = |e: &dyn std::fmt::Display| e.to_string();
+
+        let dir = RunDir {
+            path: work.join(format!("rdc-{}-{name}", std::process::id())),
+            keep,
+        };
+        fs::create_dir_all(dir.path.join("jobs")).map_err(|e| text(&e))?;
+        let store_dir = dir.path.join("store");
+        let store = LocalDirStore::open(&store_dir).map_err(|e| text(&e))?;
+        println!(
+            "corpus={name} seed={seed} jobs={jobs} mke2fs={} debugfs={}",
+            tools.mke2fs.display(),
+            tools.debugfs.display()
+        );
+
+        let tar_path = dir.path.join("corpus.tar");
+        let manifest = phase(
+            "corpus_tar",
+            || {
+                let file = File::create(&tar_path).map_err(|e| text(&e))?;
+                let mut tar = BufWriter::with_capacity(MIB as usize, file);
+                let manifest = spec.write_tar(&mut tar).map_err(|e| text(&e))?;
+                tar.flush().map_err(|e| text(&e))?;
+                Ok(manifest)
+            },
+            |m| {
+                format!(
+                    "files={} directories={} symlinks={} hard_link_names={} file_bytes={} tar_bytes={} tar_sha256={}",
+                    m.regular_files,
+                    m.directories,
+                    m.symlinks,
+                    m.hard_link_names,
+                    m.total_file_bytes,
+                    m.tar_bytes,
+                    m.tar_sha256
+                )
+            },
+        )?;
+        let entries = manifest.regular_files
+            + manifest.directories
+            + manifest.symlinks
+            + manifest.hard_link_names;
+        let inode_budget = u32::try_from(2 * entries).map_err(|e| text(&e))?;
+
+        let ingested = phase(
+            "ingest",
+            || {
+                let opts = IngestOptions {
+                    max_archive_bytes: manifest.tar_bytes,
+                    max_layer_uncompressed_bytes: manifest.tar_bytes,
+                    max_total_uncompressed_bytes: manifest.tar_bytes,
+                    max_layer_entries: 2 * entries,
+                    max_total_inodes: inode_budget,
+                    ..IngestOptions::default()
+                };
+                let tar = BufReader::with_capacity(
+                    MIB as usize,
+                    File::open(&tar_path).map_err(|e| text(&e))?,
+                );
+                let result = ingest_rootfs_tar(&store, tar, ImageConfig::default(), &opts)
+                    .map_err(|e| text(&e))?;
+                Ok((result, tree_bytes(&store_dir).map_err(|e| text(&e))?))
+            },
+            |(r, store)| {
+                format!(
+                    "inodes={} files={} logical_bytes={} unique_blob_bytes={} data_blobs={} store_bytes={} store_files={}",
+                    r.stats.inode_count,
+                    r.stats.file_count,
+                    r.stats.logical_bytes,
+                    r.stats.unique_blob_bytes,
+                    r.stats.blob_count,
+                    store.0,
+                    store.2
+                )
+            },
+        )?;
+        let (image_id, store_after_ingest) = (ingested.0.image_id, ingested.1.0);
+        fs::remove_file(&tar_path).map_err(|e| text(&e))?;
+
+        // A quarter more than the builder's minimum, to the next 64 MiB: room for a job to write.
+        let min_size = {
+            let reader = ImageReader::load(&store, &image_id).map_err(|e| text(&e))?;
+            min_root_disk_size(reader.index(), &[]).map_err(|e| text(&e))?
+        };
+        let size_bytes = (min_size + min_size / 4).div_ceil(64 * MIB) * 64 * MIB;
+        let disk_path = dir.path.join("root.ext4");
+        phase(
+            "image_to_ext4",
+            || {
+                let mut opts = RootDiskOptions::new(size_bytes, dir.path.clone());
+                opts.tool_timeout = Duration::from_secs(6 * 3600);
+                opts.max_inodes = inode_budget;
+                opts.max_staged_bytes = manifest.tar_bytes;
+                build_root_disk(&store, &image_id, &opts, &disk_path).map_err(|e| text(&e))
+            },
+            |s| {
+                format!(
+                    "min_size_bytes={min_size} size_bytes={} allocated_bytes={} inodes={} staged_bytes={} xattrs={}",
+                    s.size_bytes, s.allocated_bytes, s.inode_count, s.staged_bytes, s.xattr_count
+                )
+            },
+        )?;
+
+        phase(
+            "check_disk",
+            || {
+                let fsck = tools.mke2fs.with_file_name("e2fsck");
+                let fsck_status = Command::new(&fsck)
+                    .args(["-f", "-n"])
+                    .arg(&disk_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| format!("{}: {e}", fsck.display()))?;
+                if !fsck_status.success() {
+                    return Err(format!("e2fsck -fn: {fsck_status}"));
+                }
+                let described: [&CorpusDigest; 3] =
+                    [&manifest.first, &manifest.middle, &manifest.last];
+                for digest in described {
+                    let got = disk_file_sha256(&tools.debugfs, &disk_path, &digest.file.path)?;
+                    if got != digest.sha256 {
+                        return Err(format!("/{} differs from the manifest", digest.file.path));
+                    }
+                }
+                Ok(())
+            },
+            |()| "e2fsck=clean first_middle_last=match".to_owned(),
+        )?;
+
+        let disk_file = File::open(&disk_path).map_err(|e| text(&e))?;
+        let (tree, store_after_publish) = phase(
+            "disk_to_tree",
+            || {
+                let (tree, stats) =
+                    write_disk_tree(&store, &disk_file, DiskTreeWriteOptions::default())
+                        .map_err(|e| text(&e))?;
+                Ok((tree, stats, tree_bytes(&store_dir).map_err(|e| text(&e))?))
+            },
+            |(_, s, store)| {
+                format!(
+                    "data_bytes_read={} hole_bytes_skipped={} zero_bytes_skipped={} data_bytes_written={} index_bytes_written={} data_blobs={} index_nodes={} store_bytes_added={}",
+                    s.data_bytes_read, s.hole_bytes_skipped, s.zero_data_bytes_skipped,
+                    s.extent.data_bytes_written, s.extent.index_bytes_written,
+                    s.extent.data_blobs_written, s.extent.index_nodes_written,
+                    store.0 - store_after_ingest
+                )
+            },
+        )
+        .map(|(tree, _, store)| (tree, store.0))?;
+
+        let cache = BaseDiskCache::new(dir.path.join("base"));
+        let base_path = cache.path_for(tree.root_blob()).map_err(|e| text(&e))?;
+        let ensure = |tree: &ExtentTree| {
+            cache
+                .ensure(tree.root_blob(), tree, &mut StoreSource(&store))
+                .map_err(|e| text(&e))
+        };
+        // The store is a local directory and the host's page cache is warm: this is the copy,
+        // not a fetch over a network.
+        phase(
+            "base_on_empty_cache",
+            || ensure(&tree),
+            |_| format!("allocated_bytes={}", allocated(&base_path).unwrap_or(0)),
+        )?;
+        let base = phase("base_cached", || ensure(&tree), |_| String::new())?;
+
+        let mut job_disks = Vec::new();
+        for job in 0..jobs {
+            let path = dir.path.join("jobs").join(format!("job-{job}.img"));
+            let disk = phase(
+                "job_copy",
+                || JobDisk::create(&base, tree.clone(), &path).map_err(|e| text(&e)),
+                |d| {
+                    format!(
+                        "job={job} reflinked={} allocated_bytes={}",
+                        d.was_reflinked(),
+                        allocated(&path).unwrap_or(0)
+                    )
+                },
+            )?;
+            job_disks.push((disk, path));
+        }
+
+        if let Some((job, job_path)) = job_disks.first() {
+            phase(
+                "same_bytes",
+                || {
+                    let built = sha256_of(File::open(&disk_path).map_err(|e| text(&e))?);
+                    let based = sha256_of(File::open(&base_path).map_err(|e| text(&e))?);
+                    let copied = sha256_of(File::open(job_path).map_err(|e| text(&e))?);
+                    let built = built.map_err(|e| text(&e))?;
+                    if based.map_err(|e| text(&e))? != built
+                        || copied.map_err(|e| text(&e))? != built
+                    {
+                        return Err("the base file or the job's copy differs from the disk".into());
+                    }
+                    Ok(built)
+                },
+                |digest| format!("disk_sha256={digest}"),
+            )?;
+
+            // Pages spread over the disk, each written once with bytes that are not there.
+            let pages = job.len() / PAGE;
+            phase(
+                "job_writes",
+                || {
+                    let mut buf = [0u8; PAGE as usize];
+                    for i in 0..WRITTEN_PAGES.min(pages) {
+                        let page = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 1) % pages;
+                        job.read_at(page * PAGE, &mut buf).map_err(|e| text(&e))?;
+                        for b in &mut buf {
+                            *b = !*b;
+                        }
+                        buf[0] |= 1;
+                        job.write_at(page * PAGE, &buf).map_err(|e| text(&e))?;
+                    }
+                    job.flush().map_err(|e| text(&e))
+                },
+                |()| format!("dirty_pages={}", job.dirty_page_count()),
+            )?;
+            phase(
+                "job_capture",
+                || {
+                    let (_, stats) = job.capture(&store).map_err(|e| text(&e))?;
+                    Ok((stats, tree_bytes(&store_dir).map_err(|e| text(&e))?))
+                },
+                |(s, store)| {
+                    format!(
+                        "data_bytes_written={} index_bytes_written={} subtrees_reused={} store_bytes_added={}",
+                        s.data_bytes_written,
+                        s.index_bytes_written,
+                        s.subtrees_reused,
+                        store.0 - store_after_publish
+                    )
+                },
+            )?;
+        }
+
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let peak = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .map_or("unknown", str::trim);
+        println!("peak_rss_of_this_process={peak} (the tools are separate processes)");
+        Ok(())
+    }
+}
