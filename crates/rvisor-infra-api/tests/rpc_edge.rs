@@ -1066,12 +1066,53 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         http_job_id
     );
 
+    for (key, opts, request_id) in [
+        (t10_key.as_str(), &opts_10, [0x51; 16]),
+        ("admin-root-key", &opts_admin, [0x52; 16]),
+    ] {
+        let payload = format!(
+            r#"{{"runtime":"vivid","request_id":"{}"}}"#,
+            hex_16(&request_id)
+        );
+        let http = http_post_json(http_addr, "/v1/sandboxes", Some(key), &payload);
+        assert_eq!(http.status, 201, "{}", http.body);
+        let job: JobId = extract_json_str(&http.body, "job_id")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let log = servers[usize::from(job.shard)].shared_log();
+        let before = log.query_job(job);
+        assert_eq!(
+            before.create_request.unwrap().runtime,
+            rvisor_protocol::JobRuntime::Vivid
+        );
+        let retry = CreateSandboxRequest {
+            spec_digest: [0; 32],
+            image_digest: [0; 32],
+            preemption: PreemptionOutcome::Terminate,
+            ..base_create_req(request_id, "")
+        };
+        let err = client.create_sandbox(&retry, opts).unwrap_err();
+        assert_eq!(err.code, StatusCode::AlreadyExists);
+        assert_eq!(err.message, "request_id conflicts with an existing sandbox");
+        assert_eq!(log.query_job(job), before);
+    }
+
     // RVRP -> HTTP same-tenant idempotent deduplication across 4 shards!
     let req_rvrp_first = [0x66; 16];
     let rvrp_first = client
         .create_sandbox(&base_create_req(req_rvrp_first, ""), &opts_10)
         .expect("RVRP first create");
     assert!(!rvrp_first.deduplicated);
+
+    let retry = client
+        .create_sandbox(&base_create_req(req_rvrp_first, ""), &opts_10)
+        .unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(
+        (retry.job_shard, retry.job_seq),
+        (rvrp_first.job_shard, rvrp_first.job_seq)
+    );
 
     let http_retry_body = format!(
         r#"{{"request_id":"{}","tier":"on-demand","memory_mib":512}}"#,

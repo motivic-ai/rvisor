@@ -348,6 +348,26 @@ fn vivid_tenant_create_retry_read_and_authentication() {
     assert!(body.contains("request_id_conflict"), "{body}");
     assert_eq!(log.query_job(other_id).create_request, Some(other));
     assert_eq!(log.list_jobs().len(), 2);
+    for (first, second, id_byte) in [("bare", "rvisor", "b1"), ("rvisor", "bare", "b2")] {
+        let create = |runtime| {
+            post_json(
+                addr,
+                Some("fleet-admin"),
+                &format!(
+                    r#"{{"runtime":"{runtime}","request_id":"{}","spec_digest":"{SPEC}"}}"#,
+                    id_byte.repeat(16)
+                ),
+            )
+        };
+        let (status, body) = create(first);
+        assert_eq!(status, 201, "{first}: {body}");
+        let id = job_id_of(&body);
+        let before = log.query_job(id);
+        let (status, body) = create(second);
+        assert_eq!(status, 409, "{first} then {second}: {body}");
+        assert!(body.contains("request_id_conflict"), "{body}");
+        assert_eq!(log.query_job(id), before);
+    }
     for runtime in ["rvisor", "vivid"] {
         let (status, body) = post_json(addr, None, &format!(r#"{{"runtime":"{runtime}"}}"#));
         assert_eq!(status, 401, "{body}");
@@ -511,6 +531,40 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
             "{body}"
         );
     }
+    for (ct, payload, message) in [
+        (
+            "application/json",
+            r#"{"runtime":"vivid","spec_digest":"unavailable","spec_digest":null}"#,
+            "duplicate key `spec_digest` in JSON object at byte 47",
+        ),
+        (
+            "text/plain",
+            "runtime=vivid\nvcpus={\"requested\":2,\"limit\":4}\nvcpus=1",
+            "duplicate key `vcpus` in key=value payload",
+        ),
+        (
+            "application/json",
+            r#"{"runtime":"vivid","vcpus":{"requested":2,"requested":1}}"#,
+            "duplicate key `requested` in JSON object at byte 42",
+        ),
+        (
+            "application/json",
+            r#"{"runtime":"rvisor","memory_mib":64,"memory_mib":128}"#,
+            "duplicate key `memory_mib` in JSON object at byte 36",
+        ),
+        (
+            "text/plain",
+            "runtime=rvisor\nmemory_mib=64\nmemory_mib=128",
+            "duplicate key `memory_mib` in key=value payload",
+        ),
+    ] {
+        let (status, body) = post(addr, key.as_deref(), ct, payload);
+        assert_eq!(status, 400, "{payload}: {body}");
+        assert!(
+            body.contains("invalid_request") && body.contains(message),
+            "{payload}: {body}"
+        );
+    }
     assert!(log.list_jobs().is_empty());
     null_fields.push('}');
     let (status, body) = post_json(addr, key.as_deref(), &null_fields);
@@ -561,7 +615,46 @@ fn vivid_create_modes_outcomes_and_tiers() {
             "{body}"
         );
     }
+    let query_create = |query, runtime| {
+        send(
+            api.local_addr(),
+            "POST",
+            &format!("/v1/sandboxes?{query}"),
+            key.as_deref(),
+            "application/json",
+            &format!(r#"{{"runtime":"{runtime}"}}"#),
+        )
+    };
+    for (query, message) in [
+        (
+            "arch=aarch64",
+            "runtime `vivid` does not take the query parameter `arch`",
+        ),
+        (
+            "stream_shell=1&stream_shell=0",
+            "runtime `vivid` takes the query parameter `stream_shell` once",
+        ),
+        (
+            "wait=1&wait=1",
+            "runtime `vivid` takes the query parameter `wait` once",
+        ),
+        (
+            "wait_timeout_ms=5&wait_timeout_ms=5",
+            "runtime `vivid` takes the query parameter `wait_timeout_ms` once",
+        ),
+    ] {
+        let (status, body) = query_create(query, "vivid");
+        assert_eq!(status, 400, "{query}: {body}");
+        assert!(
+            body.contains("invalid_request") && body.contains(message),
+            "{query}: {body}"
+        );
+    }
     assert!(log.list_jobs().is_empty());
+    for (query, runtime) in [("stream_shell=0", "vivid"), ("arch=aarch64", "rvisor")] {
+        let (status, body) = query_create(query, runtime);
+        assert_eq!(status, 201, "{query}: {body}");
+    }
     for fields in [
         format!(r#""manifest_digest":"{SPEC}""#),
         format!(r#""mode":"clone","manifest_digest":"{SPEC}""#),
@@ -590,9 +683,20 @@ fn vivid_create_modes_outcomes_and_tiers() {
             "127.0.0.1:0".parse().unwrap(),
             ApiBackend::EmbeddedLog(log.clone()),
         )
+        .with_default_wait_timeout(Duration::from_secs(30))
         .with_batch_tier(true),
     )
     .unwrap();
+    // The client read timeout is shorter than the default wait. This job has no worker.
+    let (status, body) = send(
+        api.local_addr(),
+        "POST",
+        "/v1/sandboxes?wait=1&wait_timeout_ms=1",
+        None,
+        "application/json",
+        r#"{"runtime":"vivid"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
     let now = || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -311,28 +311,25 @@ impl ApiRpcHandler {
                 .append_create_to_shard(target_shard, job_req, now_ms)
             {
                 Ok(Ok(out)) => {
-                    // Defense-in-depth: on deduplicated creates for a Tenant principal,
-                    // verify fail-closed that the existing job belongs to `auth_tid` BEFORE
-                    // committing quota accounting or returning the job_id.
-                    let dedup_status = if out.deduplicated
-                        && let AuthIdentity::Tenant(auth_tid) = auth
-                    {
+                    let dedup_status = if out.deduplicated {
                         let queried = self
                             .state
                             .backend
                             .query_job(out.job_id)
                             .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?;
+                        let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
                         if !queried.found
-                            || queried
-                                .create_request
-                                .is_none_or(|r| r.tenant_id != auth_tid)
-                        {
+                            || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
+                        let other_runtime = queried
+                            .create_request
+                            .is_some_and(|r| r.runtime != job_req.runtime);
+                        if other_tenant || other_runtime {
                             return Err(RpcError::new(
                                 StatusCode::AlreadyExists,
                                 "request_id conflicts with an existing sandbox",
                             ));
                         }
-                        Some(queried)
+                        queried.found.then_some(queried)
                     } else {
                         None
                     };
@@ -424,28 +421,18 @@ impl ApiRpcHandler {
             .encode());
         }
 
-        if outcome.deduplicated {
-            let status_opt = match verified_dedup_status {
-                Some(q) => Some(q),
-                None => match self.state.backend.query_job(outcome.job_id) {
-                    Ok(q) if q.found => Some(q),
-                    Ok(_) => None,
-                    Err(e) => return Err(RpcError::new(StatusCode::Unavailable, e.message)),
-                },
-            };
-            if let Some(q) = status_opt {
-                let (worker_id, attempt, epoch) = extract_placement_ids(q.placement, q.exit);
-                return Ok(CreateSandboxResponse {
-                    job_shard: outcome.job_id.shard,
-                    job_seq: outcome.job_id.sequence,
-                    state: to_rpc_state(q.state, q.exit.map(|e| e.reason)),
-                    deduplicated: true,
-                    worker_id: worker_id.unwrap_or(0),
-                    attempt: attempt.map_or(0, |a| a.0),
-                    epoch: epoch.map_or(0, |e| e.0),
-                }
-                .encode());
+        if let Some(q) = verified_dedup_status {
+            let (worker_id, attempt, epoch) = extract_placement_ids(q.placement, q.exit);
+            return Ok(CreateSandboxResponse {
+                job_shard: outcome.job_id.shard,
+                job_seq: outcome.job_id.sequence,
+                state: to_rpc_state(q.state, q.exit.map(|e| e.reason)),
+                deduplicated: true,
+                worker_id: worker_id.unwrap_or(0),
+                attempt: attempt.map_or(0, |a| a.0),
+                epoch: epoch.map_or(0, |e| e.0),
             }
+            .encode());
         }
 
         Ok(CreateSandboxResponse {

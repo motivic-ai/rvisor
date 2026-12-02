@@ -4,8 +4,8 @@
 //! while maintaining full compatibility with `acceptance_n2.rs`, `acceptance_i1.rs`,
 //! and `rvisor-bench loadgen`.
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -642,6 +642,19 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
     }
 
     if out.runtime == JobRuntime::Vivid {
+        let mut seen = BTreeSet::new();
+        for (key, _) in req.query_pairs() {
+            if !matches!(key, "wait" | "wait_timeout_ms" | "stream_shell") {
+                return Err(
+                    format!("runtime `vivid` does not take the query parameter `{key}`").into(),
+                );
+            }
+            if !seen.insert(key) {
+                return Err(
+                    format!("runtime `vivid` takes the query parameter `{key}` once").into(),
+                );
+            }
+        }
         let policy =
             (out.policy_id != 0 || out.egress_kbps != 0).then_some(("network_policy", None));
         validate_sandbox_create(
@@ -4275,7 +4288,9 @@ fn parse_kv_lines(text: &str) -> Result<BTreeMap<String, String>, String> {
         if key.is_empty() {
             return Err("empty key in key=value payload".to_owned());
         }
-        map.insert(key.to_owned(), v.trim().to_owned());
+        if map.insert(key.to_owned(), v.trim().to_owned()).is_some() {
+            return Err(format!("duplicate key `{key}` in key=value payload"));
+        }
     }
     Ok(map)
 }
