@@ -28,5 +28,9 @@ rvisor-infra-registry = { workspace = true }
 workspace = true
 
 [[bench]]
+name = "dict_scan"
+harness = false
+
+[[bench]]
 name = "queue_peek"
 harness = false

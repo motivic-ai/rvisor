@@ -17,7 +17,7 @@ use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{CgroupController, VfsSnapshot};
-use rvisor_kernel_mm::MmManager;
+use rvisor_kernel_mm::{MmManager, VmaOrigin};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
@@ -279,6 +279,7 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 /// and guaranteed leak-free kernel + platform stub teardown on normal exit, signal
 /// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
+    pub(crate) executor: crate::exec::GuestExecutor,
     quiescence: Arc<QuiescenceDomain>,
     guestfs: Arc<GuestFs>,
     cgroup_controller: Option<Arc<CgroupController>>,
@@ -740,6 +741,11 @@ impl RunningSandbox {
             let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
             let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
             elf_spec.execfn = Some(&boot.execfn);
+            if exe.is_none() {
+                elf_spec.exe_origin = vfs
+                    .vma_origin_for_path(&setup_thread, fs.fs_ctx(), &boot.execfn)
+                    .map(Arc::new);
+            }
             elf_spec.vdso_base = mm.vdso_base();
             (elf_spec.hwcap, elf_spec.hwcap2) = (hwcap, hwcap2);
             if let Some(h) = try_host() {
@@ -800,6 +806,7 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             recorded_guest_cpu,
+            boot.envp,
             setup_thread,
             as_handle,
             1,
@@ -1303,7 +1310,30 @@ impl RunningSandbox {
             )
         };
 
+        let exec_env = if let Some(root) = restored
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == crate::exec::EXEC_ENV_KIND)
+        {
+            let bytes = store
+                .get_verified(&root.root_blob)
+                .map_err(SnapshotError::from)?;
+            bytes.split(|c| *c == 0).map(<[u8]>::to_vec).collect()
+        } else {
+            Vec::new()
+        };
         // 2. Load optional `/proc` metadata and `console_fds_v2` blobs from `manifest.fs_roots`.
+        if restored
+            .manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "proc_meta_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported proc_meta_v1 blob (expected proc_meta_v2)".into(),
+            )));
+        }
         let proc_meta = match restored
             .manifest
             .fs_roots
@@ -1497,6 +1527,69 @@ impl RunningSandbox {
             preload_report: restored.preload_report,
         };
         fs.register_restored_processes(tgid, &live_tgs, proc_meta.as_ref());
+        if let Some(ref meta) = proc_meta {
+            let vfs = fs.vfs();
+            for entry in &meta.entries {
+                if entry.vmas.is_empty() {
+                    continue;
+                }
+                let Some(&(_, tg_h)) = live_tgs.iter().find(|&&(id, _)| id == entry.tgid) else {
+                    continue;
+                };
+                let space = tasks
+                    .thread_group_meta(&setup_thread, tg_h)
+                    .and_then(|m| tasks.task_handles(&setup_thread, m.leader))
+                    .map(|h| h.address_space)
+                    .filter(|s| s.is_valid())
+                    .or_else(|| {
+                        tasks.thread_group_tasks(tg_h).and_then(|list| {
+                            list.into_iter().find_map(|th| {
+                                tasks
+                                    .task_handles(&setup_thread, th)
+                                    .map(|h| h.address_space)
+                                    .filter(|s| s.is_valid())
+                            })
+                        })
+                    });
+                let Some(space) = space else {
+                    continue;
+                };
+                let origins: Vec<(u64, u64, Arc<VmaOrigin>)> = entry
+                    .vmas
+                    .iter()
+                    .map(|v| {
+                        let orig = if v.dev == 0 && v.ino == 0 && v.path == "[stack]" {
+                            VmaOrigin::stack()
+                        } else if v.dev == 0 && v.ino == 0 && v.path == "[heap]" {
+                            VmaOrigin::heap()
+                        } else if !v.deleted
+                            && v.path.starts_with('/')
+                            && !v.path.starts_with("/memfd:")
+                            && let Some(live) = vfs.vma_origin_for_path(
+                                &setup_thread,
+                                fs.fs_ctx(),
+                                v.path.as_bytes(),
+                            )
+                            && live.dev == v.dev
+                            && live.ino == v.ino
+                        {
+                            Arc::new(live)
+                        } else {
+                            Arc::new(VmaOrigin::new(
+                                v.path.clone(),
+                                v.dev,
+                                v.ino,
+                                Handle::INVALID,
+                                Handle::INVALID,
+                                v.deleted,
+                            ))
+                        };
+                        (v.start, v.end, orig)
+                    })
+                    .collect();
+                let _ = mm.restore_vma_origins(space, &origins);
+            }
+        }
         let extra_tgs: Vec<Handle<ThreadGroup>> = live_tgs
             .iter()
             .filter_map(|&(id, tg)| (id != tgid).then_some(tg))
@@ -1511,6 +1604,7 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             sandbox_guest_cpu,
+            exec_env,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -1541,6 +1635,7 @@ impl RunningSandbox {
         fs: SandboxFs,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
         recorded_guest_cpu: Option<GuestCpuFeatures>,
+        exec_env: Vec<Vec<u8>>,
         mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
@@ -1594,6 +1689,9 @@ impl RunningSandbox {
         let runner_vdso = VdsoOwner(vdso.clone());
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
+        if let Some(ctx) = init_fs_ctx {
+            let _ = tasks.swap_fs_context(owner.handle(), ctx);
+        }
         let fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
         let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
@@ -1881,6 +1979,14 @@ impl RunningSandbox {
         };
 
         drop(platform);
+        let saved_exec_env = exec_env.join(&0u8);
+        let executor = crate::exec::GuestExecutor::new(
+            runner_kernel_weak.clone(),
+            Arc::clone(&quiescence),
+            Arc::clone(&teardown_gate),
+            exec_env,
+            Arc::clone(&exited),
+        );
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
             tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
@@ -1897,6 +2003,7 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            exec_env: saved_exec_env,
             guest_cpu: recorded_guest_cpu,
             #[cfg(test)]
             test_on_task_capture: None,
@@ -1904,6 +2011,7 @@ impl RunningSandbox {
             test_after_vfs_capture: None,
         });
         let mut sandbox = Self {
+            executor,
             quiescence,
             guestfs,
             cgroup_controller,
@@ -1927,6 +2035,11 @@ impl RunningSandbox {
             sandbox.attach_lease_guardian(guardian)?;
         }
         Ok(sandbox)
+    }
+
+    /// Execute a separate guest process in this sandbox and collect both output streams.
+    pub fn exec(&self, request: rvisor_protocol::WardenExec) -> rvisor_protocol::WardenExecResult {
+        self.executor.exec(request)
     }
 
     /// Whether this sandbox has a warden-managed console terminal (`--tty`).

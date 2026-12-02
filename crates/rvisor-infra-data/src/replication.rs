@@ -72,6 +72,7 @@ pub const fn is_retryable_opcode(opcode: Opcode) -> bool {
             | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys
+            | Opcode::DictScan
             | Opcode::DictLen
             | Opcode::CounterGet
             | Opcode::LockCheck

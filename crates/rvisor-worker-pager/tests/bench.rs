@@ -7,6 +7,8 @@
 //! 3. `PutMemfd` private-copy upload vs freshness-window `F` dedupe-hit latency.
 //! 5. Warm cache-hit resolves from 2, 8 and 32 concurrent jobs on one blob or one blob each,
 //!    over `RingPair` sessions and as direct `PagerCache::resolve` calls.
+//! 6. Cached page-read round trip through `PagerClient` + `PagerDaemon` across client ring
+//!    spin policies (`0`, `128`, `4096` iterations and `20 us` time budget).
 //!
 //! Run in release mode for settlement measurements:
 //! ```sh
@@ -25,7 +27,8 @@ use rvisor_blob::{
     S3Store,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::{MemfdRegion, RingPair};
+use rvisor_ring::ring::SpinPolicy;
+use rvisor_ring::{DEFAULT_SPIN_ITERS, MemfdRegion, RingPair};
 use rvisor_worker_pager::{
     PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PrefetchRange, SandboxRegistration,
     VerifyMode, WorkingSetList, apply_working_set_prefetch, default_pager_ring_config,
@@ -443,5 +446,166 @@ fn bench_concurrent_warm_resolve() {
                 );
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench bench_warm_resolve_spin_policy -- --ignored --nocapture --test-threads=1"]
+fn bench_warm_resolve_spin_policy() {
+    const UNIT_BYTES: usize = 256 * 1024;
+    const NUM_UNITS: usize = 16;
+    #[cfg(debug_assertions)]
+    let (reps, warmup, samples) = (3usize, 10usize, 50usize);
+    #[cfg(not(debug_assertions))]
+    let (reps, warmup, samples) = (3usize, 100usize, 2_000usize);
+
+    let mode = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+
+    let total_blob_len = UNIT_BYTES * NUM_UNITS;
+    let store = Arc::new(MemoryStore::new());
+    let data = fill_pattern(total_blob_len, 0x5E);
+    let blob_id = seed_blob(store.as_ref(), &data);
+
+    let policies: &[(&str, SpinPolicy)] = &[
+        ("iter=0", SpinPolicy::Iters(0)),
+        ("iter=128", SpinPolicy::Iters(DEFAULT_SPIN_ITERS)),
+        ("iter=4096", SpinPolicy::Iters(4096)),
+        ("time=20us", SpinPolicy::Duration(Duration::from_micros(20))),
+    ];
+
+    println!(
+        "\n=== 6. WARM CACHE-HIT PAGE RESOLVE VS CLIENT RING SPIN POLICY ({mode}, {reps} reps, n={samples}/policy) ==="
+    );
+
+    let mut all_p50: Vec<Vec<f64>> = vec![Vec::with_capacity(reps); policies.len()];
+    let mut all_p95: Vec<Vec<f64>> = vec![Vec::with_capacity(reps); policies.len()];
+    let mut all_p99: Vec<Vec<f64>> = vec![Vec::with_capacity(reps); policies.len()];
+    let mut all_wake: Vec<Vec<f64>> = vec![Vec::with_capacity(reps); policies.len()];
+    let mut all_srv_wake: Vec<Vec<f64>> = vec![Vec::with_capacity(reps); policies.len()];
+
+    for rep in 0..reps {
+        println!("\n--- Repetition {}/{reps} ---", rep + 1);
+        println!(
+            "  {:10} | {:>5} | {:>8} | {:>8} | {:>8} | {:>9} | {:>9}",
+            "policy", "n", "p50_us", "p95_us", "p99_us", "wake_frac", "srv_wake"
+        );
+
+        for (p_idx, &(label, policy)) in policies.iter().enumerate() {
+            let tmp = BenchTempDir::new("warm-spin");
+            let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+            cfg.fetch_unit_bytes = UNIT_BYTES;
+            cfg.verify_mode = VerifyMode::Eager;
+            cfg.max_cache_bytes = (total_blob_len as u64) * 2;
+
+            let daemon =
+                PagerDaemon::new(cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+            let job = JobId::new(6, (rep * policies.len() + p_idx) as u64 + 1);
+            daemon
+                .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+                .unwrap();
+
+            let (mut c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+            c_ep.rx_mut().set_spin_policy(policy);
+            c_ep.tx_mut().set_spin_policy(policy);
+            let client_wakes = c_ep.rx().wake_counter();
+            let server_wakes = s_ep.rx().wake_counter();
+
+            daemon.attach_session(job, s_ep).unwrap();
+            let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+
+            // Pre-warm all fetch units in the daemon's host cache.
+            for u in 0..NUM_UNITS {
+                let off = (u * UNIT_BYTES) as u64;
+                let _ = client.resolve_blob(blob_id, off, 4096).unwrap();
+            }
+
+            let total = warmup + samples;
+            let mut latencies_ns = Vec::with_capacity(samples);
+            let mut woke_rts = 0usize;
+            let mut srv_woke_rts = 0usize;
+
+            for i in 0..total {
+                let off = ((i % NUM_UNITS) * UNIT_BYTES) as u64;
+                let cw0 = client_wakes.load(Ordering::Relaxed);
+                let sw0 = server_wakes.load(Ordering::Relaxed);
+                let t0 = Instant::now();
+                let resolved = client.resolve_blob(blob_id, off, 4096).unwrap();
+                let dt = t0.elapsed().as_nanos() as u64;
+                let cw1 = client_wakes.load(Ordering::Relaxed);
+                let sw1 = server_wakes.load(Ordering::Relaxed);
+                drop(resolved);
+                if i >= warmup {
+                    latencies_ns.push(dt);
+                    if cw1 > cw0 {
+                        woke_rts += 1;
+                    }
+                    if sw1 > sw0 {
+                        srv_woke_rts += 1;
+                    }
+                }
+            }
+
+            let (_mean, p50_us, p95_us, p99_us) = summarize_ns(latencies_ns);
+            let wake_frac = woke_rts as f64 / samples as f64;
+            let srv_wake_frac = srv_woke_rts as f64 / samples as f64;
+            println!(
+                "  {label:10} | {samples:5} | {p50_us:8.2} | {p95_us:8.2} | {p99_us:8.2} | {wake_frac:9.4} | {srv_wake_frac:9.4}"
+            );
+
+            all_p50[p_idx].push(p50_us);
+            all_p95[p_idx].push(p95_us);
+            all_p99[p_idx].push(p99_us);
+            all_wake[p_idx].push(wake_frac);
+            all_srv_wake[p_idx].push(srv_wake_frac);
+
+            client.close();
+            daemon.shutdown();
+        }
+    }
+
+    println!("\n--- 3-Repetition Summary (median [min..max]) ---");
+    println!(
+        "  {:10} | {:>23} | {:>23} | {:>23} | {:>23} | {:>23}",
+        "policy",
+        "p50_us med [min..max]",
+        "p95_us med [min..max]",
+        "p99_us med [min..max]",
+        "wake med [min..max]",
+        "srv_wake med [min..max]"
+    );
+    for (p_idx, &(label, _)) in policies.iter().enumerate() {
+        let mut p50s = all_p50[p_idx].clone();
+        let mut p95s = all_p95[p_idx].clone();
+        let mut p99s = all_p99[p_idx].clone();
+        let mut wakes = all_wake[p_idx].clone();
+        let mut srv_wakes = all_srv_wake[p_idx].clone();
+        p50s.sort_by(|a, b| a.total_cmp(b));
+        p95s.sort_by(|a, b| a.total_cmp(b));
+        p99s.sort_by(|a, b| a.total_cmp(b));
+        wakes.sort_by(|a, b| a.total_cmp(b));
+        srv_wakes.sort_by(|a, b| a.total_cmp(b));
+        let mid = p50s.len() / 2;
+        println!(
+            "  {label:10} | {:6.2} [{:6.2}..{:6.2}] | {:6.2} [{:6.2}..{:6.2}] | {:6.2} [{:6.2}..{:6.2}] | {:.4} [{:.4}..{:.4}] | {:.4} [{:.4}..{:.4}]",
+            p50s[mid],
+            p50s[0],
+            p50s[p50s.len() - 1],
+            p95s[mid],
+            p95s[0],
+            p95s[p95s.len() - 1],
+            p99s[mid],
+            p99s[0],
+            p99s[p99s.len() - 1],
+            wakes[mid],
+            wakes[0],
+            wakes[wakes.len() - 1],
+            srv_wakes[mid],
+            srv_wakes[0],
+            srv_wakes[srv_wakes.len() - 1],
+        );
     }
 }

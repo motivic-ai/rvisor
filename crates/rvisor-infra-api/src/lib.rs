@@ -21,6 +21,8 @@ pub mod constraints;
 pub mod cron;
 mod cursor;
 pub mod directory;
+mod exec;
+mod function_store;
 pub mod functions;
 mod http;
 pub mod internal_ingress;
@@ -59,6 +61,10 @@ pub use directory::{
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
     MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
     PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
+};
+pub use function_store::{
+    FUNCTION_CACHE_AGE_HEADER, FUNCTION_STORE_DICT, FUNCTION_STORE_NAMESPACE,
+    FUNCTION_STORE_POLL_INTERVAL,
 };
 pub use functions::{
     FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
@@ -218,6 +224,9 @@ pub struct ApiConfig {
     /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
     /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
     pub attach_ticket_edge_addr: Option<String>,
+    /// Optional `rvisor-infra-data` endpoints for durable, shared function pool persistence.
+    /// When empty, function pools use the default in-memory backing.
+    pub data_addrs: Vec<String>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -272,6 +281,7 @@ impl fmt::Debug for ApiConfig {
             .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
+            .field("data_addrs", &self.data_addrs)
             .finish()
     }
 }
@@ -311,7 +321,14 @@ impl ApiConfig {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            data_addrs: Vec::new(),
         }
+    }
+
+    /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence.
+    pub fn with_data_addrs(mut self, addrs: Vec<String>) -> Self {
+        self.data_addrs = addrs;
+        self
     }
 
     /// Set the key shared with workers that signs console requests.
@@ -584,6 +601,14 @@ impl ApiServer {
             }
         };
 
+        let start_function_poll = !config.data_addrs.is_empty();
+        let functions = if config.data_addrs.is_empty() {
+            Arc::new(FunctionPoolStore::default())
+        } else {
+            let backing = Arc::new(function_store::DataFunctionBacking::new(config.data_addrs));
+            Arc::new(FunctionPoolStore::with_backing(backing, None))
+        };
+
         let state = Arc::new(ApiState {
             backend,
             admin_key,
@@ -594,7 +619,7 @@ impl ApiServer {
             certs: config.certs,
             service_tokens: config.service_tokens,
             router_tokens: config.router_tokens,
-            functions: Arc::new(FunctionPoolStore::default()),
+            functions,
             workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             wake_demand: WakeDemandTracker::new(),
@@ -613,6 +638,7 @@ impl ApiServer {
             enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
             attaches: console::AttachSlots::new((max_connections / 2).max(1)),
+            execs: exec::ExecSlots::new((max_connections / 2).max(1)),
             peer_key: config
                 .peer_key
                 .as_deref()
@@ -622,12 +648,19 @@ impl ApiServer {
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
         });
 
+        if start_function_poll {
+            state
+                .functions
+                .start_poll_loop(Some(Arc::downgrade(&state)), FUNCTION_STORE_POLL_INTERVAL);
+        }
+
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
             let tls = match config.rpc_tls_pem {
                 Some((cert_pem, key_pem)) => {
                     match rvisor_rpc::build_server_tls_config(&cert_pem, &key_pem) {
                         Ok(cfg) => Some(cfg),
                         Err(err) => {
+                            state.functions.shutdown();
                             state.backend.shutdown();
                             return Err(io::Error::new(
                                 ErrorKind::InvalidInput,
@@ -647,6 +680,7 @@ impl ApiServer {
             match rvisor_rpc::RvrpServer::start(rpc_cfg, handler) {
                 Ok(srv) => Some(srv),
                 Err(msg) => {
+                    state.functions.shutdown();
                     state.backend.shutdown();
                     return Err(io::Error::other(msg));
                 }
@@ -842,6 +876,7 @@ impl ApiServer {
                 break;
             }
         }
+        self.state.functions.shutdown();
         self.state.backend.shutdown();
     }
 }
