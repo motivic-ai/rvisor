@@ -163,6 +163,7 @@ fn replica_pool_lookup_json(
         r#"{{
             "routable": true,
             "hostname": "{hostname}",
+            "directory_epoch": "0123456789abcdef",
             "directory_version": {directory_version},
             "tenant_id": {tenant_id},
             "domain_kind": "platform_wildcard",
