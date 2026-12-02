@@ -249,12 +249,12 @@ def _classify_transport_error(exc: BaseException) -> str:
 
 
 class _ErrorTracker:
-    """Thread-safe error breakdown per side (viewer/churn) and per route with bounded samples."""
+    """Thread-safe error breakdown per side (viewer/churn/cleanup) and per route with bounded samples."""
 
     def __init__(self, api_key: str | None = None) -> None:
         self._lock = threading.Lock()
         self._api_key = api_key or None
-        self._sides: dict[str, dict[str, dict[str, Any]]] = {"viewer": {}, "churn": {}}
+        self._sides: dict[str, dict[str, dict[str, Any]]] = {"viewer": {}, "churn": {}, "cleanup": {}}
 
     def _route_bucket_locked(self, side: str, route: str) -> dict[str, Any]:
         side_map = self._sides.setdefault(side, {})
@@ -2303,6 +2303,18 @@ def run_load(
                     for sec_rec in series:
                         writer.write(sec_rec)
 
+                def _record_cleanup_error(exc: BaseException) -> None:
+                    # The last failure of a sandbox's terminate; `second` is when cleanup saw it.
+                    sec = _run_second(time.monotonic())
+                    if isinstance(exc, ApiError):
+                        error_tracker.record_http_error(
+                            "cleanup", "terminate", exc.status, getattr(exc, "body", None), sec
+                        )
+                    else:
+                        error_tracker.record_transport_error(
+                            "cleanup", "terminate", _classify_transport_error(exc), type(exc).__name__, str(exc), sec
+                        )
+
                 remaining = tracker.unterminated_ids()
                 cleanup_errors = 0
                 if remaining:
@@ -2312,7 +2324,8 @@ def run_load(
                             _terminate_with_retry(client, ApiError, jid, attempts=3)
                             tracker.record_terminated_ok(jid)
                             return True
-                        except Exception:
+                        except Exception as exc:
+                            _record_cleanup_error(exc)
                             return False
 
                     with ThreadPoolExecutor(
@@ -2381,7 +2394,8 @@ def run_load(
                             _terminate_with_retry(client, ApiError, jid, attempts=3)
                             tracker.record_terminated_ok(jid)
                             return True
-                        except Exception:
+                        except Exception as exc:
+                            _record_cleanup_error(exc)
                             return False
 
                     with ThreadPoolExecutor(

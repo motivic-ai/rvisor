@@ -1682,6 +1682,34 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertGreater(comp4["cleanup_errors"], 0)
                 self.assertEqual(_dashboard_threads(), [])
 
+    def test_cleanup_failures_are_broken_down_by_status_and_code(self) -> None:
+        # Three refusals in a row use up one sandbox's terminate attempts; the other one terminates.
+        state = _FakeApiState(api_key="k", terminate_failures=["503", "503", "503"])
+        with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+            cfg = load_mod.LoadConfig(
+                out=str(Path(tmp) / "cleanup.jsonl"),
+                resources=2,
+                viewers=0,
+                duration=0.1,
+                interval=0.02,
+                detail_per_poll=0,
+                seed_concurrency=1,
+            )
+            comp = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+            self.assertEqual(
+                (comp["cleanup_errors"], comp["cleanup_remaining"], comp["cleanup_all_terminated"]),
+                (1, 1, False),
+            )
+            cleanup = comp["error_breakdown"]["cleanup"]["terminate"]
+            self.assertEqual(cleanup["by_status"], {"503": 1})
+            self.assertEqual(sum(cleanup["by_status_code"].values()), 1)
+            (samples,) = cleanup["samples"].values()
+            self.assertEqual((len(samples), samples[0]["status"]), (1, 503))
+            self.assertEqual(comp["error_breakdown"]["churn"], {})
+            rendered = report_mod.format_report(report_mod.summarize_file(Path(cfg.out)))
+            self.assertIn("cleanup", rendered)
+            self.assertEqual(_dashboard_threads(), [])
+
     def test_churn_401_counts_in_auth_errors(self) -> None:
         for op_kind in ("create", "terminate"):
             with self.subTest(op=op_kind):
