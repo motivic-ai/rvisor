@@ -1087,7 +1087,6 @@ fn t7b_sni_proxy_split_pq_hello_proxy_v2_splice_and_bounded_drain() {
         SniTarget {
             job_id: JobId::new(1, 443),
             backend_addr,
-            network_id: 1,
         },
     );
 

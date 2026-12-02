@@ -305,7 +305,6 @@ fn lookup_pool_json(
                 "kind": "replica_pool",
                 "service_id": "{service_id}",
                 "tenant_id": {tenant_id},
-                "network_id": 1,
                 "balancing_policy": "least_in_flight",
                 "scale_from_zero": true,
                 "drain_timeout_ms": 5000{hold_field},
@@ -415,7 +414,6 @@ fn warm_service_in_flight_reports_at_period_and_stops_when_idle() {
     )));
     let pool = Arc::new(ServicePool::new(
         "svc-warm".into(),
-        1,
         1,
         BalancingPolicy::LeastInFlight,
         true,
@@ -582,7 +580,6 @@ fn cold_service_held_reports_then_in_flight_then_stops() {
     let pool = Arc::new(ServicePool::new(
         "svc-cold".into(),
         2,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -795,7 +792,6 @@ fn hold_outlasts_short_demand_ttl_with_periodic_reports() {
     let pool = Arc::new(ServicePool::new(
         "svc-long".into(),
         3,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -953,7 +949,6 @@ fn two_services_only_busy_service_is_reported() {
     let busy_pool = Arc::new(ServicePool::new(
         "svc-busy".into(),
         4,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -964,7 +959,6 @@ fn two_services_only_busy_service_is_reported() {
     let idle_pool = Arc::new(ServicePool::new(
         "svc-idle".into(),
         4,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -1142,7 +1136,6 @@ fn api_failures_do_not_affect_requests_rate_limit_logs_and_resume_on_recovery() 
     let warm_pool = Arc::new(ServicePool::new(
         "svc-warm-fail".into(),
         5,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -1153,7 +1146,6 @@ fn api_failures_do_not_affect_requests_rate_limit_logs_and_resume_on_recovery() 
     let cold_pool = Arc::new(ServicePool::new(
         "svc-cold-fail".into(),
         5,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -1163,7 +1155,6 @@ fn api_failures_do_not_affect_requests_rate_limit_logs_and_resume_on_recovery() 
     let gone_pool = Arc::new(ServicePool::new(
         "svc-gone".into(),
         5,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -1400,7 +1391,6 @@ fn slow_api_round_robins_without_starvation_or_delaying_requests() {
         let pool = Arc::new(ServicePool::new(
             (*svc_id).to_owned(),
             6,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -1532,7 +1522,6 @@ fn dropping_router_stops_reporter_aborts_in_flight_post_and_leaves_no_cycle() {
     let pool = Arc::new(ServicePool::new(
         "svc-shutdown".into(),
         7,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -1626,7 +1615,6 @@ fn dropping_router_stops_reporter_aborts_in_flight_post_and_leaves_no_cycle() {
     let pool2 = Arc::new(ServicePool::new(
         "svc-standalone-drop".into(),
         7,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -1690,7 +1678,6 @@ fn wakeup_service_includes_live_in_flight_count() {
     let pool = Arc::new(ServicePool::new(
         "svc-wake-inflight".into(),
         8,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
