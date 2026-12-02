@@ -594,7 +594,6 @@ pub struct NetSubsystem {
     vfs: RwLock<Option<Weak<Vfs>>>,
     /// Optional explicit [`TaskTables`] handle (when attached independently of [`Vfs`]).
     tasks: RwLock<Option<Weak<TaskTables>>>,
-    unix_files: Mutex<HashMap<EndpointId, Handle<FileDescription>>>,
     /// Per-UDP-socket `(shut_rd, shut_wr)` flags tracked across `shutdown(2)` and `close(2)`.
     udp_shutdown: RwLock<HashMap<UdpSocketId, (bool, bool)>>,
     next_waiter_id: AtomicU64,
@@ -648,7 +647,6 @@ impl NetSubsystem {
             clock: RwLock::new(None),
             vfs: RwLock::new(None),
             tasks: RwLock::new(None),
-            unix_files: Mutex::new(HashMap::new()),
             udp_shutdown: RwLock::new(HashMap::new()),
             next_waiter_id: AtomicU64::new(1),
         })
@@ -1242,13 +1240,11 @@ impl NetSubsystem {
                 return Err(e);
             }
         };
-        let file_h = file.handle();
-        self.unix_files.lock().unwrap().insert(ep, file_h);
-        match fd_table.alloc_fd(file_h, cloexec) {
+        match fd_table.alloc_fd(file.handle(), cloexec) {
             Ok(fd) => Ok(fd),
             Err(e) => {
-                // `unpin_file` invokes `UnixSocketFileOps::release`, which removes `ep`
-                // from `unix_files` and closes it in `UnixTable`.
+                // `unpin_file` invokes `UnixSocketFileOps::release`, which closes `ep` in
+                // `UnixTable`.
                 vfs.unpin_file(thread, file);
                 Err(e)
             }
@@ -1512,12 +1508,6 @@ impl NetSubsystem {
                 return Err(e);
             }
         };
-
-        {
-            let mut map = self.unix_files.lock().unwrap();
-            map.insert(ep_a, file_a.handle());
-            map.insert(ep_b, file_b.handle());
-        }
 
         let fd_a = match fd_table.alloc_fd(file_a.handle(), decoded.cloexec) {
             Ok(fd) => fd,
@@ -3583,7 +3573,6 @@ impl FileOps for UnixSocketFileOps {
 
     fn release(&self, ctx: &FileOpContext<'_>) {
         let ep = decode_unix_endpoint(ctx.backend_id);
-        self.net.unix_files.lock().unwrap().remove(&ep);
         let mut deferred = DeferredActions::new();
         let _ = self.net.unix.close(ep, &mut deferred);
         self.net.execute_deferred(deferred, None, Some(ctx.thread));

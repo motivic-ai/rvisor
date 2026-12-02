@@ -20881,3 +20881,128 @@ concurrent build still running at the end of run 3: no
     Finished `release` profile [optimized] target(s) in 2m 01s
 busy build rc=0
 ```
+
+## x86-64 `KvmPlatform` Ring-3 Segment Readback: Mechanism A (`KVM_SYNC_X86_SREGS`) vs Mechanism B (`LSTAR` `swapgs`+`rdmsr` scratch) (issue #1693)
+
+### Environment
+
+- **Hardware**: Intel(R) Xeon(R) 6975P-C (family 6, model 173, stepping 1), 1 socket, 96 online vCPUs (of 192 logical CPUs), VT-x enabled under an L0 KVM hypervisor (**nested virtualization** on a cloud VM).
+- **OS / Kernel**: Linux 7.0.0-1017-aws x86_64 (Ubuntu 24.04), `/dev/kvm` available.
+- **Toolchain & Profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` (`release` optimized) profile.
+- **Commits**:
+  - `main`: `44220b61` (baseline; does not read back Ring-3 `fs`/`gs`/`ds`/`es` changes on syscall exits).
+  - **Mechanism A**: `44220b61` + `KVM_SYNC_X86_SREGS` enabled in `kvm_valid_regs` on every exit.
+  - **Mechanism B**: the change this section was committed with, measured on `44220b61` before it was rebased: Ring-0 `LSTAR` stub saves `ds`/`es`/`fs`/`gs` selectors and `MSR_FS_BASE`/`MSR_KERNEL_GS_BASE` (via `swapgs` + pass-through `rdmsr`) into the per-vCPU Slot-0 scratch page before `out 0x80, al`, keeping `kvm_valid_regs = KVM_SYNC_X86_REGS` only; slow paths (exceptions and async exits) read back via `KVM_GET_SREGS` (uncommitted working tree on branch `platform-x86/kvm-segment-readback`).
+- **Load average**: `14.41 11.56 11.26` at start, `14.22 11.67 11.30` at end (shared 96-vCPU build host; no other jobs of ours running).
+
+### Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench trap_cost
+```
+
+Each of the three variants (`main`, Mechanism A, Mechanism B) was compiled once with `cargo bench -p rvisor-kernel-platform --bench trap_cost --no-run` and the resulting optimized binaries were executed back-to-back in three alternating rounds (`main` -> `mech-A` -> `mech-B`, repeated 3 times).
+
+### Three-Round Alternating Summary (`KvmPlatform` rows, median (min–max) in µs)
+
+| Variant | Syscall Trap (`SYS_getpid`) p50 µs | Syscall Trap mean µs | Page-Fault Round Trip p50 µs |
+|---|---|---|---|
+| `main` (`44220b61`, stale cache) | 19.50 (17.52–19.53) | 19.77 (17.88–19.90) | 88.23 (88.19–88.25) |
+| Mechanism A (`KVM_SYNC_X86_SREGS`) | 51.90 (49.86–51.92) | 52.67 (50.82–52.71) | 87.86 (87.76–87.87) |
+| Mechanism B (`LSTAR` scratch readback) | 19.59 (19.58–19.60) | 19.92 (19.91–20.00) | 88.29 (88.21–88.34) |
+
+### Raw Output (All 3 Alternating Rounds, `KvmPlatform` Rows)
+
+```text
+=== ROUND 1: main (loadavg start: 14.41 11.56 11.26 9/6868) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   19.77 us | p50=   19.50 us | p95=   20.05 us | p99=   27.45 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   89.69 us | p50=   88.25 us | p95=   95.48 us | p99=   98.36 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.13) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.15 us (mean    0.15)
+=== ROUND 1: main end (loadavg: 14.41 11.56 11.26 20/6941) ===
+
+=== ROUND 1: mech-A (KVM_SYNC_X86_SREGS) (loadavg start: 14.41 11.56 11.26 20/6940) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   52.67 us | p50=   51.92 us | p95=   58.26 us | p99=   61.41 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   90.58 us | p50=   87.76 us | p95=  102.19 us | p99=  107.28 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.14) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.15 us (mean    0.15)
+=== ROUND 1: mech-A end (loadavg: 14.41 11.56 11.26 7/6889) ===
+
+=== ROUND 1: mech-B (LSTAR swapgs+rdmsr scratch) (loadavg start: 14.41 11.56 11.26 5/6889) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   19.91 us | p50=   19.59 us | p95=   20.18 us | p99=   27.12 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   89.71 us | p50=   88.29 us | p95=   96.07 us | p99=  100.69 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.12) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.14 us (mean    0.14)
+=== ROUND 1: mech-B end (loadavg: 15.02 11.73 11.32 11/6899) ===
+
+=== ROUND 2: main (loadavg start: 15.02 11.73 11.32 10/6898) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   17.88 us | p50=   17.52 us | p95=   18.02 us | p99=   26.19 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   89.61 us | p50=   88.23 us | p95=   95.88 us | p99=  100.45 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.12) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.14 us (mean    0.15)
+=== ROUND 2: main end (loadavg: 15.02 11.73 11.32 13/6911) ===
+
+=== ROUND 2: mech-A (KVM_SYNC_X86_SREGS) (loadavg start: 15.02 11.73 11.32 13/6911) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   50.82 us | p50=   49.86 us | p95=   56.35 us | p99=   59.94 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   91.55 us | p50=   87.87 us | p95=  102.12 us | p99=  108.97 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.12) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.14 us (mean    0.15)
+=== ROUND 2: mech-A end (loadavg: 15.02 11.73 11.32 19/7101) ===
+
+=== ROUND 2: mech-B (LSTAR swapgs+rdmsr scratch) (loadavg start: 15.02 11.73 11.32 18/7100) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   19.92 us | p50=   19.58 us | p95=   20.16 us | p99=   27.59 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   89.87 us | p50=   88.34 us | p95=   96.43 us | p99=  103.09 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.13) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.15 us (mean    0.15)
+=== ROUND 2: mech-B end (loadavg: 14.94 11.77 11.33 6/6886) ===
+
+=== ROUND 3: main (loadavg start: 14.94 11.77 11.33 9/6886) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   19.90 us | p50=   19.53 us | p95=   20.13 us | p99=   27.57 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   89.49 us | p50=   88.19 us | p95=   95.74 us | p99=  100.07 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.13) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.15 us (mean    0.15)
+=== ROUND 3: main end (loadavg: 14.94 11.77 11.33 11/6900) ===
+
+=== ROUND 3: mech-A (KVM_SYNC_X86_SREGS) (loadavg start: 14.94 11.77 11.33 11/6899) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   52.71 us | p50=   51.90 us | p95=   58.16 us | p99=   63.09 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   90.80 us | p50=   87.86 us | p95=  102.84 us | p99=  109.41 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.12) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.14 us (mean    0.15)
+=== ROUND 3: mech-A end (loadavg: 14.94 11.77 11.33 7/6976) ===
+
+=== ROUND 3: mech-B (LSTAR swapgs+rdmsr scratch) (loadavg start: 14.94 11.77 11.33 7/6976) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=   20.00 us | p50=   19.60 us | p95=   20.18 us | p99=   29.55 us
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+KvmPlatform (nested virt)            | mean=   89.56 us | p50=   88.21 us | p95=   95.60 us | p99=   99.81 us
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+KvmPlatform                          | map p50=   0.12 us (mean    0.12) | protect p50=   0.08 us (mean    0.08) | unmap p50=   0.14 us (mean    0.14)
+=== ROUND 3: mech-B end (loadavg: 14.22 11.67 11.30 7/6921) ===
+```
+
+### Decision
+
+**Picked Mechanism B (`LSTAR` `swapgs` + pass-through `rdmsr` scratch readback; `KVM_GET_SREGS` only on exception and async slow paths).**
+
+- **Nested virtualization only:** This comparison was made under nested virtualization only (L1 KVM on an L0 KVM cloud host).
+- **Mechanism A (`KVM_SYNC_X86_SREGS`) is 2.65× slower on syscalls (+32.31 µs p50, 51.90 µs vs 19.59 µs; gap 32.31 µs >> 2.06 µs max spread).** Under nested VMX, filling `kvm_sregs` in L1 KVM's `__get_sregs` reads all segment/table/control VMCS fields via `VMREAD`s that trap to L0 on every VM exit.
+- **Mechanism B's syscall-stub cost on bare metal was not measured:** In this nested run, Mechanism B sits within `main`'s run-to-run spread (19.59 µs vs 19.50 µs median p50; +0.09 µs against `main`'s 17.52–19.53 µs spread) because the nested VM exit dominates (~19.5 µs). The new stub adds two `swapgs`, two `rdmsr`, and sixteen `mov` instructions (twenty instructions total) to every syscall, plus three host `u64` loads from the per-vCPU Slot-0 scratch page; the cost of those added instructions on bare metal was not measured and is not shown by a nested run in which the exit dominates.
+- **Async-exit path cost was not measured:** `handle_async_exit` now pays one `KVM_GET_SREGS` ioctl on every async exit, plus two MSR ioctls (`KVM_GET_MSRS` and `KVM_SET_MSRS` for `MSR_KERNEL_GS_BASE`) when an async exit lands inside the `swapgs`-active window of the `LSTAR` stub. Neither cost was measured.
+- Page-fault round trips are unchanged across `main` (88.23 µs) and Mechanism B (88.29 µs) because `#PF` already called `KVM_GET_SREGS` for `cr2`, which now also refreshes all segment state in a single ioctl.
+- **Interim by the repository's benchmark rule:** the Mechanism A variant is not committed (it is the baseline with `KVM_SYNC_X86_SREGS` added to `kvm_valid_regs`, as described under Commits), and the three variants were three binaries built from three trees, so one command from a checkout does not repeat the comparison. The choice of Mechanism B is an interim one until a comparison that can be repeated that way is recorded.

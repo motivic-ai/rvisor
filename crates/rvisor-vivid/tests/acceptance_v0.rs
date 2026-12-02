@@ -1916,7 +1916,8 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
     // Part 1: Flood console output while the host never reads.
     const OUT_CAP: usize = 256;
     const IN_CAP: usize = 128;
-    let (console, handle) = Console::new(OUT_CAP, IN_CAP).expect("Console::new");
+    let (console, handle) =
+        Console::new(OUT_CAP, IN_CAP, console::DEFAULT_INPUT_QUEUE_SIZE).expect("Console::new");
     let mut ct = MmioTransport::new(Box::new(console)).expect("MmioTransport::new");
     let mut rx_q = DriverQueue::new(QueueLayout {
         size: 16,
@@ -2003,8 +2004,12 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
     assert_eq!(received_tx, expected_tx);
 
     // Part 2: Largest chains allowed by the console (MAX_CHAIN_BYTES = 1 MiB) and SCRATCH_SIZE.
-    let (console_big, handle_big) =
-        Console::new(console::SCRATCH_SIZE, console::SCRATCH_SIZE * 2).expect("Console::new");
+    let (console_big, handle_big) = Console::new(
+        console::SCRATCH_SIZE,
+        console::SCRATCH_SIZE * 2,
+        console::DEFAULT_INPUT_QUEUE_SIZE,
+    )
+    .expect("Console::new");
     let mut ct_big = MmioTransport::new(Box::new(console_big)).expect("MmioTransport::new");
     rx_q.reset(&mem);
     tx_q.reset(&mem);
@@ -2342,13 +2347,17 @@ fn console_carries_bytes_both_ways_on_two_independent_devices() {
     let irq_a = TestIrq::new();
     let irq_b = TestIrq::new();
 
-    let (dev_a, handle_a) = Console::new(512, 512).expect("console A");
-    let (dev_b, handle_b) = Console::new(512, 512).expect("console B");
+    let (dev_a, handle_a) =
+        Console::new(512, 512, console::DEFAULT_INPUT_QUEUE_SIZE).expect("console A");
+    let (dev_b, handle_b) = Console::new(512, 512, console::QUEUE_MAX_SIZE).expect("console B");
     let mut ta = MmioTransport::new(Box::new(dev_a)).expect("transport A");
     let mut tb = MmioTransport::new(Box::new(dev_b)).expect("transport B");
 
     // Verify device ID, feature bits (only VIRTIO_F_VERSION_1), max queue sizes, and zero config.
-    for t in [&mut ta, &mut tb] {
+    for (t, expected_rx_max) in [
+        (&mut ta, console::DEFAULT_INPUT_QUEUE_SIZE),
+        (&mut tb, console::QUEUE_MAX_SIZE),
+    ] {
         assert_eq!(mmio_read_u32(t, REG_DEVICE_ID), VIRTIO_ID_CONSOLE);
         mmio_write_u32(t, REG_DEVICE_FEATURES_SEL, 0, &mem, &irq_a);
         assert_eq!(mmio_read_u32(t, REG_DEVICE_FEATURES), 0);
@@ -2357,12 +2366,12 @@ fn console_carries_bytes_both_ways_on_two_independent_devices() {
             mmio_read_u32(t, REG_DEVICE_FEATURES),
             (VIRTIO_F_VERSION_1 >> 32) as u32
         );
-        for q_idx in [RX_QUEUE as u32, TX_QUEUE as u32] {
+        for (q_idx, expected_max) in [
+            (RX_QUEUE as u32, expected_rx_max),
+            (TX_QUEUE as u32, console::QUEUE_MAX_SIZE),
+        ] {
             mmio_write_u32(t, REG_QUEUE_SEL, q_idx, &mem, &irq_a);
-            assert_eq!(
-                mmio_read_u32(t, REG_QUEUE_NUM_MAX),
-                u32::from(console::QUEUE_MAX_SIZE)
-            );
+            assert_eq!(mmio_read_u32(t, REG_QUEUE_NUM_MAX), u32::from(expected_max));
         }
         t.write(REG_CONFIG, &[0xaa; 16], &mem, &irq_a);
         let mut cfg = [0xeeu8; 16];
@@ -3106,6 +3115,7 @@ mod x86_64_machine_tests {
         Block, BlockBackend, FileBlockBackend, MAX_REQUESTS_PER_NOTIFY, VIRTIO_BLK_S_OK,
         VIRTIO_BLK_T_IN,
     };
+    use rvisor_vivid::console;
     use rvisor_vivid::mmio::{
         INTERRUPT_VRING, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_INTERRUPT_ACK,
         REG_INTERRUPT_STATUS, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW, REG_QUEUE_DEVICE_HIGH,
@@ -3915,6 +3925,7 @@ mod x86_64_machine_tests {
                 console: ConsoleConfig {
                     output_capacity: 4096,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -3997,6 +4008,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 64 * 1024,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
@@ -4047,6 +4059,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 64 * 1024,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
@@ -4105,6 +4118,7 @@ mod x86_64_machine_tests {
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -4169,6 +4183,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 4096,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: None,
                     output_capacity: 0,
@@ -4208,6 +4223,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 4096,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: None,
                     output_capacity: 0,
@@ -4253,6 +4269,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 4096,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: None,
                     output_capacity: 0,
@@ -4284,6 +4301,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 4096,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: None,
                     output_capacity: 0,
@@ -4321,6 +4339,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 4096,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: None,
                     output_capacity: 0,
@@ -4683,6 +4702,7 @@ mod x86_64_machine_tests {
                 console: ConsoleConfig {
                     output_capacity: 4096,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -4921,6 +4941,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 4096,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: None,
                     output_capacity: 0,
@@ -4955,6 +4976,7 @@ mod x86_64_machine_tests {
                     console: ConsoleConfig {
                         output_capacity: 4096,
                         input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                     },
                     root_disk: None,
                     output_capacity: 0,
@@ -5223,6 +5245,7 @@ mod x86_64_machine_tests {
                 console: ConsoleConfig {
                     output_capacity: 4096,
                     input_capacity: 64,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: None,
                 output_capacity: 0,
@@ -5296,6 +5319,7 @@ mod x86_64_machine_tests {
                 console: ConsoleConfig {
                     output_capacity: 4096,
                     input_capacity: IN_CAP,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: None,
                 output_capacity: 0,
@@ -5454,6 +5478,7 @@ mod x86_64_machine_tests {
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
