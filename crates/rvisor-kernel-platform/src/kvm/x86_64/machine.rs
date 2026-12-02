@@ -458,7 +458,11 @@ mod tests {
         )
         .expect("set_vcpu_boot_state");
 
-        assert_eq!(vcpu.run().expect("run"), VmExit::Halt);
+        // A signal pending for the process (another test's child exiting) can end a run early.
+        let exit = (0..100)
+            .map(|_| vcpu.run().expect("run"))
+            .find(|exit| *exit != VmExit::Interrupted);
+        assert_eq!(exit, Some(VmExit::Halt));
 
         drop(vcpu);
         drop(vm);

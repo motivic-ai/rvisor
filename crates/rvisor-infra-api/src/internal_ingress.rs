@@ -1103,7 +1103,8 @@ pub(crate) fn is_internal_signer_path(path: &str) -> bool {
     )
 }
 
-/// Dispatch internal admin-only endpoints (`/v1/internal/aliases`, `/v1/internal/ingress/wakeup`).
+/// Dispatch internal admin-only endpoints (`/v1/internal/aliases`, `/v1/internal/locations/<job_id>`,
+/// `/v1/internal/ingress/wakeup`).
 pub(crate) fn dispatch_internal_admin(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1129,6 +1130,10 @@ pub(crate) fn dispatch_internal_admin(
             .with_header("Allow", "GET, HEAD");
         }
         return handle_internal_alias_lookup(req, state);
+    }
+
+    if let Some(job_id) = req.path.strip_prefix("/v1/internal/locations/") {
+        return crate::locations::handle_internal_location(req, job_id, state);
     }
 
     if req.path == "/v1/internal/triggers/cron" {

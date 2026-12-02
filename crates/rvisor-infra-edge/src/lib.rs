@@ -200,7 +200,6 @@ pub fn benchmark_sni_proxy_overhead(
         SniTarget {
             job_id: JobId::new(1, 99),
             backend_addr,
-            network_id: 1,
         },
     );
 
@@ -751,7 +750,6 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let pool = Arc::new(ServicePool::new(
         service_id.clone(),
         tenant_id,
-        0,
         policy,
         scale_from_zero,
     ));

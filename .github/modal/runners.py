@@ -27,6 +27,14 @@ ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
 # An ordinary job that has waited this long is ordered with the merge queue entries.
 ORDINARY_WAIT_LIMIT = 30 * 60
 ACTIVE = ("pending", "queued", "in_progress")
+# Reads of assigned jobs share this many GitHub calls an hour, however many jobs run at once:
+# every 20 seconds for up to eight jobs, less often for each beyond that.
+ASSIGNED_READS_PER_HOUR = 1440
+serving = 0  # the jobs serve() holds a runner for
+
+
+def assigned_read_interval():
+    return max(20, 3600 * serving / ASSIGNED_READS_PER_HOUR)
 
 
 class GitHubUnavailable(RuntimeError):
@@ -248,7 +256,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                 # The shard handoff below needs a short loop; GitHub's view of an assigned job does not.
                 if not assigned or vm_exited or time.monotonic() >= recheck:
                     current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
-                    recheck = time.monotonic() + 20
+                    recheck = time.monotonic() + assigned_read_interval()
             except transient as error:
                 print(f"Observing job {job['id']}: {error}", flush=True)
                 time.sleep(10)
@@ -501,6 +509,7 @@ def refresh_images(path, version, images):
 
 
 def serve(args, app):
+    global serving
     version, images = load_images(args.images)
     heartbeat = None
     if args.heartbeat:
@@ -527,6 +536,7 @@ def serve(args, app):
                     for stem, result in list(seen.items()):
                         if any(j["id"] == job_id for j in result["jobs"]):
                             del seen[stem]
+            serving = len(active)
             if len(active) >= args.max_runners and not heartbeat:
                 time.sleep(10)
                 continue
