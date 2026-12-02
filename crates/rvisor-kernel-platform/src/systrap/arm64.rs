@@ -172,7 +172,8 @@ const STUB_BASE_SLOT_MASK: u64 = STUB_BASE_SLOTS - 1;
 /// Probe every 256 MiB slot before giving up.
 const STUB_BASE_PROBES: u64 = STUB_BASE_SLOTS;
 
-/// Maximum vCPU threads (slots) per stub; a slot is bound to one vCPU until `destroy_vcpu`.
+/// Maximum vCPU threads (slots) per stub; a slot is bound to one vCPU until `destroy_vcpu` or
+/// `reset_vcpu`.
 const MAX_VCPU_SLOTS: u64 = 1024;
 
 /// Sealed read+exec PIC stub code mapping (`+0x00000..+0x04000`, 16 KiB).
@@ -7764,34 +7765,20 @@ impl Platform for SeccompTrapPlatform {
         let Some(state) = self.vcpus.remove(vcpu, vcpu.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
+        self.release_vcpu(vcpu, &state);
+        Ok(())
+    }
+
+    fn reset_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        let state = self.get_vcpu(vcpu)?;
+        self.release_vcpu(vcpu, &state);
         {
-            let mut vi = state
-                .inner
+            let mut ks = state
+                .kick_mu
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            vi.live = None;
-            state.live_space.store(0, Ordering::Release);
-        }
-        let spaces = core::mem::take(
-            &mut *state
-                .binding
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .spaces;
-        for space in spaces {
-            let Ok(stub) = self.get_space(space) else {
-                continue;
-            };
-            if let Some(slot) = stub.unbind_slot(vcpu) {
-                let mut run = slot
-                    .run
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if run.fp_owner == Some(vcpu) {
-                    run.fp_owner = None;
-                }
-            }
+            ks.pending = false;
+            state.kick_pending.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -8039,6 +8026,43 @@ impl Platform for SeccompTrapPlatform {
 }
 
 impl SeccompTrapPlatform {
+    /// Drop `vcpu`'s FP state and return every slot it holds across spaces to its free list.
+    /// Shared by `destroy_vcpu` and `reset_vcpu`.
+    fn release_vcpu(&self, vcpu: VcpuId, state: &VcpuState) {
+        {
+            let mut vi = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            vi.fp = FpState::default();
+            vi.fp_dirty_to_stub = false;
+            vi.live = None;
+            state.fp_dirty.store(false, Ordering::Release);
+            state.live_space.store(0, Ordering::Release);
+        }
+        let spaces = core::mem::take(
+            &mut *state
+                .binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .spaces;
+        for space in spaces {
+            let Ok(stub) = self.get_space(space) else {
+                continue;
+            };
+            if let Some(slot) = stub.unbind_slot(vcpu) {
+                let mut run = slot
+                    .run
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if run.fp_owner == Some(vcpu) {
+                    run.fp_owner = None;
+                }
+            }
+        }
+    }
+
     /// Return `vcpu`'s slot in `space`, hitting the per-vCPU cache on the hot path.
     fn slot_for(
         &self,
@@ -8388,8 +8412,8 @@ impl SeccompTrapPlatform {
             return Ok(());
         }
 
-        // A slot is rebound only after its previous vCPU was destroyed, so a foreign owner's
-        // state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
+        // A slot is rebound only after its previous vCPU had `destroy_vcpu` or `reset_vcpu`, so a
+        // foreign owner's state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
         stub.rpc_set_fp_locked(index, run, &fp_to_load)?;
         run.fp_owner = Some(vcpu);
         let mut vi = vcpu_state
@@ -11110,5 +11134,124 @@ mod tests {
                 host.release_region(code_reg.id).expect("release");
             },
         );
+    }
+
+    #[test]
+    fn reset_vcpu_releases_slot_and_does_not_accumulate_past_max_slots() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const CODE_VA: u64 = 0x0040_0000;
+        const SYS_GETPID: u64 = 172;
+        const ITERS: u64 = MAX_VCPU_SLOTS + 16;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default(),
+        )
+        .expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+        plat.map(
+            space,
+            GuestRange::new(CODE_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        let vcpu2 = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu 2");
+        let stub = plat.get_space(space).expect("get_space");
+
+        // Run once, reset, confirm the slot is back on the free list and handed to `vcpu2`.
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        let slot1 = plat
+            .debug_vcpu_slot(space, vcpu)
+            .expect("vcpu bound before reset");
+        plat.reset_vcpu(vcpu).expect("reset_vcpu");
+        assert!(plat.debug_vcpu_slot(space, vcpu).is_none());
+        {
+            let table = stub
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(table.by_vcpu.is_empty());
+            assert_eq!(table.slots.len(), 1);
+            assert_eq!(table.free, vec![slot1.index]);
+        }
+
+        let mut regs2 = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu2, space, &mut regs2), Ok(Exit::Syscall));
+        let slot2 = plat
+            .debug_vcpu_slot(space, vcpu2)
+            .expect("vcpu2 bound after reset");
+        assert_eq!(slot2.index, slot1.index);
+        assert_eq!(slot2.tid, slot1.tid);
+        plat.reset_vcpu(vcpu2).expect("reset_vcpu 2");
+
+        // One vCPU id, one long-lived space: run + reset > MAX_VCPU_SLOTS times.
+        for iter in 0..ITERS {
+            let mut r = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+            r.pt.x[0] = iter;
+            assert_eq!(
+                plat.run(vcpu, space, &mut r),
+                Ok(Exit::Syscall),
+                "run failed at iter {iter}"
+            );
+            assert!(
+                plat.debug_vcpu_slot(space, vcpu).is_some(),
+                "vcpu must be bound in space after run at iter {iter}"
+            );
+            assert_eq!(r.pt.x[8], SYS_GETPID);
+            assert_eq!(r.pt.x[0], iter);
+            assert_eq!(r.pt.pc, CODE_VA + 8);
+            plat.reset_vcpu(vcpu).expect("reset_vcpu in loop");
+            let table = stub
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                table.by_vcpu.is_empty(),
+                "bound map must be empty after reset at iter {iter}"
+            );
+            assert_eq!(
+                table.slots.len(),
+                1,
+                "slot count must not grow at iter {iter}"
+            );
+            assert_eq!(
+                table.free,
+                vec![slot1.index],
+                "slot must return to free list at iter {iter}"
+            );
+        }
+
+        drop(stub);
+        plat.destroy_vcpu(vcpu2).expect("destroy_vcpu 2");
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+        host.release_region(code_reg.id).expect("release");
     }
 }
