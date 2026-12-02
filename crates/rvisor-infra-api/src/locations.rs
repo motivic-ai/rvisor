@@ -1,10 +1,12 @@
 //! `GET /v1/internal/locations/<job_id>`: where a placed job runs, for the switches and the
 //! edge that send traffic to it. Answered from the job's create and placement records and the
-//! worker's registration.
+//! worker's registration. Read with the ingress signer token or the admin key.
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::{ApiState, backend_unavailable_response, parse_job_id};
+
+pub(crate) const LOCATIONS_PREFIX: &str = "/v1/internal/locations/";
 
 pub(crate) fn handle_internal_location(
     req: &HttpRequest,
