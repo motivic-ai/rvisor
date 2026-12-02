@@ -25,7 +25,7 @@ use crate::proto::{
 pub const TREE_SHARD_FANOUT: u64 = 64;
 
 /// Binary payload format version for `VolumeTreeNode` payloads.
-pub const VOLUME_TREE_PAYLOAD_VERSION: u16 = 1;
+pub const VOLUME_TREE_PAYLOAD_VERSION: u16 = 2;
 
 const NODE_KIND_ROOT: u8 = 1;
 const NODE_KIND_SHARD: u8 = 2;
@@ -245,7 +245,7 @@ fn encode_shard_envelope(
     w.put_len(inodes.len())?;
 
     for inode in inodes {
-        encode_inode_attr(&mut w, &inode.attr);
+        encode_inode_attr(&mut w, &inode.attr)?;
 
         w.put_len(inode.entries.len())?;
         for (name, &child_ino) in &inode.entries {
@@ -479,6 +479,7 @@ mod tests {
             ROOT_INODE,
             TreeInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: ROOT_INODE,
                     parent: ROOT_INODE,
                     kind: FileKind::Directory,
@@ -498,6 +499,7 @@ mod tests {
             2,
             TreeInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: 2,
                     parent: ROOT_INODE,
                     kind: FileKind::Regular,
@@ -529,6 +531,7 @@ mod tests {
             70,
             TreeInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: 70,
                     parent: ROOT_INODE,
                     kind: FileKind::Regular,
