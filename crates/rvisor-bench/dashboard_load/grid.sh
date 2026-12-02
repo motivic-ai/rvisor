@@ -125,14 +125,15 @@ stack_cmd() {
   )
 }
 
-# A run that is repeated keeps the earlier attempt's logs as <dir>.prevN.
+# A run that is repeated keeps the earlier attempt's logs as <dir>.prevN. Fails, creating nothing,
+# when the earlier directory cannot be set aside: the caller must not start a stack then.
 fresh_log_dir() {
   local dir=$1 n=1
-  if [ -e "$dir" ]; then
-    while [ -e "$dir.prev$n" ]; do n=$((n + 1)); done
-    mv -- "$dir" "$dir.prev$n"
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    while [ -e "$dir.prev$n" ] || [ -L "$dir.prev$n" ]; do n=$((n + 1)); done
+    mv -- "$dir" "$dir.prev$n" || return 1
   fi
-  (umask 077 && mkdir -p -- "$dir")
+  (umask 077 && mkdir -- "$dir")
 }
 
 read_cal_rate() {
@@ -167,7 +168,10 @@ if [ "$do_calibrate" -eq 1 ]; then
     echo "### calibrate dry_run rate=$cal_rate/s"
   else
     if ! is_finished "$cal_file" calibrate; then
-      fresh_log_dir "$cal_logs"
+      if ! fresh_log_dir "$cal_logs"; then
+        echo "### calibrate log directory failed"
+        exit 1
+      fi
       state=$(mktemp -d "$out/state.XXXXXX")
       stack_cmd "$state" "$cal_logs"
       setsid "${stack_argv[@]}" >"$cal_logs/stack.log" 2>&1 </dev/null &
@@ -236,7 +240,10 @@ for rep in $(seq "$reps"); do
       echo "DRY_RUN $name.$rep: python3 $here/load.py --resources $resources --viewers $viewers --event-rate $cell_rate --history $history --duration 60 --interval 2 --detail-per-poll 2 ${burst_args[*]} --check-viewers 2 --seed-concurrency 64 --churn-concurrency 64 --seed $rep --out $file"
       continue
     fi
-    fresh_log_dir "$log_dir"
+    if ! fresh_log_dir "$log_dir"; then
+      echo "### $name.$rep log directory failed"
+      continue
+    fi
     state=$(mktemp -d "$out/state.XXXXXX")
     stack_cmd "$state" "$log_dir"
     setsid "${stack_argv[@]}" >"$log_dir/stack.log" 2>&1 </dev/null &

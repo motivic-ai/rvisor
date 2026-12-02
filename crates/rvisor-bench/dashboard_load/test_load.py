@@ -4000,7 +4000,7 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertIn(f"--log-dir {base_logs} ", p_cal.stdout)
             self.assertIn(f">{base_logs}/stack.log 2>&1", p_cal.stdout)
 
-        # 2. Finished runs keep their logs; rerun cells clear only their own log dir and keep stack.log.
+        # 2. Finished runs keep their logs; rerun cells set their earlier log dir aside and keep stack.log.
         finished_cell = json.dumps(
             {
                 "type": "complete",
@@ -4074,6 +4074,7 @@ class DashboardLoadTests(unittest.TestCase):
                 text=True,
                 env=env,
                 start_new_session=True,
+                umask=0o022,
                 check=False,
             )
             self.assertEqual(p_cells.returncode, 0, p_cells.stderr)
@@ -4119,23 +4120,52 @@ class DashboardLoadTests(unittest.TestCase):
             (out3 / "calibrate.logs" / "stale.txt").write_text("old-cal", encoding="utf-8")
             (out3 / "calibrate.logs.prev1").mkdir()
             (out3 / "calibrate.logs.prev1" / "older.txt").write_text("older-cal", encoding="utf-8")
+            # A name taken by a link that points nowhere is taken all the same.
+            (out3 / "calibrate.logs.prev2").symlink_to(out3 / "nowhere")
             p_cal_fresh = subprocess.run(
                 ["bash", grid_sh, "--calibrate", str(fake_bin), str(out3), "1", "base"],
                 capture_output=True,
                 text=True,
                 env=env,
                 start_new_session=True,
+                umask=0o022,
                 check=False,
             )
             self.assertNotEqual(p_cal_fresh.returncode, 0)
             self.assertFalse((out3 / "calibrate.logs" / "stale.txt").exists())
-            self.assertEqual((out3 / "calibrate.logs.prev2" / "stale.txt").read_text(encoding="utf-8"), "old-cal")
+            self.assertEqual((out3 / "calibrate.logs.prev3" / "stale.txt").read_text(encoding="utf-8"), "old-cal")
+            self.assertTrue((out3 / "calibrate.logs.prev2").is_symlink())
             self.assertEqual((out3 / "calibrate.logs.prev1" / "older.txt").read_text(encoding="utf-8"), "older-cal")
+            self.assertEqual((out3 / "calibrate.logs").stat().st_mode & 0o777, 0o700)
             self.assertIn("stub-stack-out", (out3 / "calibrate.logs" / "stack.log").read_text(encoding="utf-8"))
             self.assertEqual(list(out3.glob("state.*")), [])
             invoked3 = args_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(invoked3), 1)
             self.assertIn(f"--log-dir {out3 / 'calibrate.logs'}", invoked3[0])
+
+            # An earlier log directory that cannot be set aside: no stack is started over it.
+            if os.geteuid() != 0:
+                args_log.write_text("", encoding="utf-8")
+                out4 = tmp_path / "run_locked"
+                (out4 / "res-1k.1.logs").mkdir(parents=True)
+                (out4 / "res-1k.1.logs" / "stack.log").write_text("earlier-attempt", encoding="utf-8")
+                os.chmod(out4, 0o555)
+                try:
+                    p_locked = subprocess.run(
+                        ["bash", grid_sh, str(fake_bin), str(out4), "1", "res-1k"],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        start_new_session=True,
+                        check=False,
+                    )
+                finally:
+                    os.chmod(out4, 0o755)
+                self.assertIn("### res-1k.1 log directory failed", p_locked.stdout)
+                self.assertEqual(args_log.read_text(encoding="utf-8"), "")
+                self.assertEqual(
+                    (out4 / "res-1k.1.logs" / "stack.log").read_text(encoding="utf-8"), "earlier-attempt"
+                )
 
     def test_timed_path_on_errors_and_surviving_mutations(self) -> None:
         # 1. TimeoutError / socket.timeout classification without "timeout" text in message.
