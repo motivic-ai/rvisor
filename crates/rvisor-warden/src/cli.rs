@@ -62,6 +62,9 @@ pub struct ControlSocketArgs {
     pub gpus: Option<SandboxGpus>,
     /// `--export-root <file>`: export the `RVIM` root on exit 0 and write its 66-hex `BlobId`.
     pub export_root: Option<PathBuf>,
+    /// True when `export_root` is the `--job-dir` default (`<job-dir>/root-export.id`) rather
+    /// than an explicit `--export-root` flag, so startup may create its parent job directory.
+    pub export_root_from_job_dir: bool,
     /// `--export-blob-dir <dir>`: layer `<dir>` over the base store (no promotion; export writes here).
     pub export_blob_dir: Option<PathBuf>,
     /// Repeatable `--volume <volume-id>,<guest-path>[,ro]` shared volume mounts (requires `--pager-socket`).
@@ -626,6 +629,7 @@ where
         );
     }
 
+    let mut export_root_from_job_dir = false;
     if let Some(dir) = job_dir {
         let layout = WardenJobDir::new(dir);
         if control_socket.is_none() {
@@ -636,6 +640,7 @@ where
         }
         if export_root.is_none() {
             export_root = Some(layout.root_export_path());
+            export_root_from_job_dir = true;
         }
     }
 
@@ -680,6 +685,7 @@ where
         guest_cgroup,
         gpus,
         export_root,
+        export_root_from_job_dir,
         export_blob_dir,
         volumes,
     }))
@@ -865,17 +871,17 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path> [--volume <volume-id>,<guest-path>[,ro]]...] [--nic-socket <unix-socket-path>] [--export-root <file> [--export-blob-dir <dir>]]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path> [--volume <volume-id>,<guest-path>[,ro]]...] [--nic-socket <unix-socket-path>] [--export-root <file>] [--export-blob-dir <dir>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq> [--volume <volume-id>,<guest-path>[,ro]]... [--volume-epoch <n>]) [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
-     --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
+     --job-dir <dir> defaults --control-socket to <dir>/warden.sock, --exit-journal to <dir>/exit.journal, and --export-root to <dir>/root-export.id\n\
      --guest-cgroup <path> mirrors host nested cgroup v2 limits, PSI, and memory.events into /sys/fs/cgroup\n\
      --env <KEY=VALUE> (repeatable, --image only) sets or overrides a guest environment variable\n\
      --cwd <path> (--image only) sets the init working directory (must be absolute and exist in the root)\n\
      --export-root <file> exports the RVIM root overlay on exit status 0 and writes its 66-hex BlobId to <file>\n\
-     --export-blob-dir <dir> (with --export-root) reads <dir> before the base store (no promotion) and writes exported blobs only to <dir>\n\
+     --export-blob-dir <dir> (with --export-root or --job-dir) reads <dir> before the base store (no promotion) and writes exported blobs only to <dir>\n\
      --volume <volume-id>,<guest-path>[,ro] mounts a shared volume over --pager-socket (repeatable;\n\
      <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
      --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
@@ -931,6 +937,7 @@ mod tests {
                 guest_cgroup: None,
                 gpus: None,
                 export_root: None,
+                export_root_from_job_dir: false,
                 export_blob_dir: None,
                 volumes: vec![],
             })
@@ -1483,6 +1490,7 @@ mod tests {
                 export_root: Some(PathBuf::from(
                     "/run/rvisor/jobs/0001-000000000000002a/root-export.id"
                 )),
+                export_root_from_job_dir: true,
                 export_blob_dir: None,
                 volumes: vec![],
             })
@@ -1875,7 +1883,26 @@ mod tests {
             panic!("expected ControlSocket");
         };
         assert_eq!(ctrl.export_root, Some(PathBuf::from("/tmp/out.id")));
+        assert!(!ctrl.export_root_from_job_dir);
         assert_eq!(ctrl.export_blob_dir, Some(PathBuf::from("/tmp/exp")));
+
+        let WardenCommand::ControlSocket(ctrl_default) = parse_args([
+            "--job-dir=/j",
+            "--blob-dir=/b",
+            "--export-blob-dir=/tmp/exp",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            ctrl_default.export_root,
+            Some(PathBuf::from("/j/root-export.id"))
+        );
+        assert!(ctrl_default.export_root_from_job_dir);
+        assert_eq!(
+            ctrl_default.export_blob_dir,
+            Some(PathBuf::from("/tmp/exp"))
+        );
 
         // --env rejections: missing value, missing '=', empty key, NUL, wrong mode.
         for bad in [
@@ -2045,6 +2072,33 @@ mod tests {
         assert!(!ctrl.volumes[0].read_only);
         assert_eq!(ctrl.volumes[1].volume_id, 11);
         assert!(ctrl.volumes[1].read_only);
+
+        let WardenCommand::ControlSocket(ctrl_explicit) =
+            parse_args(["--job-dir=/j", "--blob-dir=/b", "--export-root=/x/out.id"]).unwrap()
+        else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(ctrl_explicit.export_root, Some(PathBuf::from("/x/out.id")));
+        assert!(!ctrl_explicit.export_root_from_job_dir);
+
+        // `--job-dir` with `--pager-socket` and `--volume` parses: the export-with-volume check
+        // runs before the `--job-dir` default `root-export.id` path is filled in.
+        let WardenCommand::ControlSocket(ctrl_job) = parse_args([
+            "--job-dir=/j",
+            "--blob-dir=/b",
+            "--pager-socket=/p.sock",
+            "--volume=10,/var/shared",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            ctrl_job.export_root,
+            Some(PathBuf::from("/j/root-export.id"))
+        );
+        assert!(ctrl_job.export_root_from_job_dir);
+        assert_eq!(ctrl_job.volumes.len(), 1);
+        assert_eq!(ctrl_job.volumes[0].volume_id, 10);
 
         // Paths that merely share a prefix with reserved dirs are allowed.
         assert!(
