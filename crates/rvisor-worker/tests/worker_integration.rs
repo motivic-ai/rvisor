@@ -1126,32 +1126,6 @@ fn restart_reattaches_and_terminates(runtime: JobRuntime) {
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let cp_addr = cp.local_addr().unwrap();
 
-    // 1. Worker 1 spawns sandbox 1 -> Ready.
-    let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
-    let (mut conn1, _) = accept_and_join(&cp, 31, 1);
-
-    let req_id = [0x61; 16];
-    let item = make_spawn_item(req_id, 1, 1, 200, 64);
-    write_worker_msg(
-        &mut conn1,
-        &WorkerMessage::SpawnBatch(SpawnBatch {
-            leader_term: LeaderTerm(2),
-            lease_term: LeaseTerm(1),
-            items: vec![item],
-        }),
-        400,
-    );
-    let (_, _) = read_worker_frame(&mut conn1);
-    let (_, ready) = read_worker_frame(&mut conn1);
-    assert!(matches!(
-        ready,
-        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
-    ));
-
-    // 2. Kill worker 1 while the fake warden stays alive.
-    drop(conn1);
-    worker1.kill_and_reap();
-
     /// The fake warden outlives the worker that started it. If the test unwinds before a
     /// later worker has ended it, end it through its own socket.
     struct EndFakeWarden(PathBuf);
@@ -1170,12 +1144,43 @@ fn restart_reattaches_and_terminates(runtime: JobRuntime) {
             }
         }
     }
+    // Declared before the workers, so it drops after them.
+    let mut _end_fake_warden = None;
+
+    // 1. Worker 1 spawns sandbox 1 -> Ready.
+    let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn1, _) = accept_and_join(&cp, 31, 1);
+
+    let req_id = [0x61; 16];
+    let item = make_spawn_item(req_id, 1, 1, 200, 64);
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        }),
+        400,
+    );
+    let (_, _) = read_worker_frame(&mut conn1);
+    let (_, ready) = read_worker_frame(&mut conn1);
+    let WorkerMessage::SpawnReadyEvent(ev) = ready else {
+        panic!("expected a ready event, got {ready:?}")
+    };
+    let ReadyOutcome::Ready { control_endpoint } = ev.outcome else {
+        panic!("expected Ready, got {:?}", ev.outcome)
+    };
+    _end_fake_warden = Some(EndFakeWarden(control_endpoint.into()));
+
+    // 2. Kill worker 1 while the fake warden stays alive.
+    drop(conn1);
+    worker1.kill_and_reap();
+
     let store = rvisor_worker::journal::JournalStore::open(journal_dir.clone()).unwrap();
     let mut data = store.load().unwrap();
     let [active] = data.active_jobs.as_mut_slice() else {
         panic!("expected one active job")
     };
-    let _end_fake_warden = EndFakeWarden(active.control_socket_path.clone());
     let vivid_paths = if runtime == JobRuntime::Vivid {
         active.runtime = JobRuntime::Vivid;
         let socket = active.control_socket_path.clone();
