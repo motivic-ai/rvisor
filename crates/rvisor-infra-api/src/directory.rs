@@ -1406,8 +1406,8 @@ impl IngressDirectory {
                     && is_route_routable(r, &guard)
                     && matches!(
                         &r.target,
-                        IngressTarget::ReplicaPool { service_id: sid, replicas, .. }
-                            if sid == service_id && replicas.iter().any(|rep| rep.job_id == job_id)
+                        IngressTarget::ReplicaPool { replicas, .. }
+                            if replicas.iter().any(|rep| rep.job_id == job_id)
                     )
             })
         })

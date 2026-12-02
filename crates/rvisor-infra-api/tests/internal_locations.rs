@@ -36,19 +36,20 @@ impl Fixture {
     fn new() -> Self {
         let shard: ShardId = pack_shard_id(REGION, 0).unwrap();
         let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+        Self::over(log.clone(), ApiBackend::EmbeddedLog(log))
+    }
+
+    fn over(log: SharedShardLog, backend: ApiBackend) -> Self {
         let tenants = TenantRegistry::new();
         tenants
             .create_tenant(TenantRecord::new(100, "tenant", TenantQuotaMode::HomeShard))
             .unwrap();
         let tenant_key = tenants.issue_api_key(100, "key").unwrap().plaintext_key;
         let api = ApiServer::start(
-            ApiConfig::new(
-                "127.0.0.1:0".parse().unwrap(),
-                ApiBackend::EmbeddedLog(log.clone()),
-            )
-            .with_api_key(Some(ADMIN.into()))
-            .with_ingress_signer_token(Some(SIGNER.into()))
-            .with_tenants(tenants),
+            ApiConfig::new("127.0.0.1:0".parse().unwrap(), backend)
+                .with_api_key(Some(ADMIN.into()))
+                .with_ingress_signer_token(Some(SIGNER.into()))
+                .with_tenants(tenants),
         )
         .unwrap();
         Self {
@@ -128,9 +129,20 @@ fn create_for(
 }
 
 fn register(log: &SharedShardLog, worker_id: WorkerId, listen_addr: &str, tunnel_addr: &str) {
+    let identity = format!("worker-{worker_id}");
+    register_as(log, worker_id, identity, listen_addr, tunnel_addr);
+}
+
+fn register_as(
+    log: &SharedShardLog,
+    worker_id: WorkerId,
+    identity: String,
+    listen_addr: &str,
+    tunnel_addr: &str,
+) {
     log.register_worker(WorkerSummary {
         worker_id,
-        identity: format!("worker-{worker_id}"),
+        identity,
         listen_addr: listen_addr.into(),
         tunnel_addr: tunnel_addr.into(),
         arch: HostArch::X86_64,
@@ -340,10 +352,14 @@ fn a_signer_token_alone_reads_a_location() {
 }
 
 fn pool(service_id: &str, jobs: &[JobId]) -> IngressTarget {
+    pool_of(100, service_id, jobs)
+}
+
+fn pool_of(tenant_id: u64, service_id: &str, jobs: &[JobId]) -> IngressTarget {
     IngressTarget::ReplicaPool {
         service_id: service_id.into(),
-        tenant_id: 100,
-        network_id: 100,
+        tenant_id,
+        network_id: tenant_id,
         balancing_policy: BalancingPolicy::RoundRobin,
         scale_from_zero: false,
         drain_timeout_ms: 1_000,
@@ -369,13 +385,15 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
     let other_service = f.job(0, [0; 4]);
     let unlisted = f.job(0, [0; 4]);
     let foreign = create_for(&f.log, 200, 99, 0, [0; 4]);
+    let listed_absent = JobId::new(member.shard, 1 << 40);
+    let absent = JobId::new(member.shard, (1 << 40) + 1);
     f.worker(77, "10.0.0.7:7000");
     for job in [member, other_service, unlisted, foreign] {
         f.place(job, 77, 1, home(job));
     }
-    // Nothing ties a listed replica to the pool's tenant, so the pool can list a foreign job.
+    // Nothing ties a listed replica to the pool's tenant or to a job that exists.
     for (label, service_id, jobs) in [
-        ("web-a", "svc-a", vec![member, foreign]),
+        ("web-a", "svc-a", vec![member, foreign, listed_absent]),
         ("web-b", "svc-b", vec![other_service]),
     ] {
         f.api
@@ -410,17 +428,55 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
 
     let refused = get(other_service.to_string());
     assert_eq!(refused.0, 403, "{}", refused.1);
-    let absent = JobId::new(member.shard, 1 << 40);
     for job in [
         unlisted.to_string(),
         foreign.to_string(),
+        listed_absent.to_string(),
         absent.to_string(),
         "not-a-job".to_owned(),
     ] {
         assert_eq!(get(job.clone()), refused, "{job}");
     }
-    let path = format!("/v1/internal/locations/{other_service}");
-    assert_eq!(f.request("POST", &path, Some(&issued.token)), refused);
+    for job in [member, foreign, listed_absent, other_service] {
+        let path = format!("/v1/internal/locations/{job}");
+        assert_eq!(
+            f.request("POST", &path, Some(&issued.token)),
+            refused,
+            "{job}"
+        );
+    }
+
+    // A pool on another tenant's route, and one on a host that is not routable (a custom
+    // domain nobody verified), give their service's token nothing, though each lists a job of
+    // the token's tenant.
+    for (tenant_id, host, service_id) in [
+        (200, format!("web-c.{DEFAULT_APPS_DOMAIN}"), "svc-c"),
+        (100, "locations.example.com".to_owned(), "svc-d"),
+    ] {
+        f.api
+            .ingress()
+            .upsert_route(
+                tenant_id,
+                true,
+                &host,
+                ExposureMode::SharedProxy,
+                pool_of(tenant_id, service_id, &[unlisted]),
+                None,
+            )
+            .unwrap();
+        let token = f
+            .api
+            .router_tokens()
+            .issue(100, service_id, "router", 1)
+            .unwrap()
+            .token;
+        let path = format!("/v1/internal/locations/{unlisted}");
+        assert_eq!(
+            f.request("GET", &path, Some(&token)),
+            refused,
+            "{service_id}"
+        );
+    }
 
     assert!(
         f.api
@@ -428,6 +484,53 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
             .revoke("svc-a", &issued.metadata.token_id)
     );
     assert_eq!(get(member.to_string()).0, 401);
+}
+
+#[test]
+fn a_scoped_router_token_is_refused_a_foreign_job_before_its_shards_workers_are_read() {
+    let shard = pack_shard_id(REGION, 0).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    let server = LogServer::bind("127.0.0.1:0", log.clone()).unwrap();
+    let f = Fixture::over(log, ApiBackend::RemoteLog(server.local_addr()));
+    let foreign = create_for(&f.log, 200, 99, 0, [0; 4]);
+    let absent = JobId::new(foreign.shard, 1 << 40);
+    f.worker(77, "10.0.0.7:7000");
+    f.place(foreign, 77, 1, home(foreign));
+    f.api
+        .ingress()
+        .upsert_route(
+            100,
+            true,
+            &format!("web-a.{DEFAULT_APPS_DOMAIN}"),
+            ExposureMode::SharedProxy,
+            pool("svc-a", &[foreign, absent]),
+            None,
+        )
+        .unwrap();
+    let issued = f
+        .api
+        .router_tokens()
+        .issue(100, "svc-a", "router", 1)
+        .unwrap();
+    let get = |job: JobId| {
+        f.request(
+            "GET",
+            &format!("/v1/internal/locations/{job}"),
+            Some(&issued.token),
+        )
+    };
+
+    // More workers than one reply holds, so listing them fails, and only a placed job's read
+    // lists them: an answer that depends on the list tells a placed job from an absent one.
+    for worker_id in 1_000..1_300 {
+        register_as(&f.log, worker_id, "w".repeat(60_000), "", "");
+    }
+    let by_admin = f.location(foreign);
+    assert_eq!(by_admin.0, 503, "{}", by_admin.1);
+
+    let refused = get(absent);
+    assert_eq!(refused.0, 403, "{}", refused.1);
+    assert_eq!(get(foreign), refused);
 }
 
 #[test]
