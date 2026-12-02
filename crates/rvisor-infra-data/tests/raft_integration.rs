@@ -4179,3 +4179,184 @@ fn raft_3node_queue_peek_leader_follower_stale_and_failover() {
         assert_eq!(e.preview, payloads[i]);
     }
 }
+
+/// Many clients write to one queue and one counter while leadership is transferred and the new
+/// leader is then killed. Every acknowledged write is in the final state exactly once, a write
+/// whose outcome was unknown at most once, a refused write only through its retry, and each
+/// client's messages come out in the order it put them.
+#[test]
+fn raft_3node_concurrent_writes_to_one_object_keep_order_and_acks_across_transfer_and_kill() {
+    const WRITERS: usize = 8;
+
+    #[derive(Default)]
+    struct Outcome {
+        acked: HashSet<u64>,
+        unknown: HashSet<u64>,
+        adds_acked: i64,
+        adds_unknown: i64,
+    }
+
+    let mut cluster =
+        RaftDataCluster::start_3node("one-object-order", WalDurability::InMemory, 1_000);
+    let first = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+    let addrs: Vec<String> = cluster
+        .replicas
+        .values()
+        .map(|r| r.client_addr.clone())
+        .collect();
+    let (queue, counter) = {
+        let mut cli = cluster.replicas[&first].client();
+        let queue = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "order", "q"))
+            .expect("create queue")
+            .object_id;
+        let counter = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "order", "c"))
+            .expect("create counter")
+            .object_id;
+        (queue, counter)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let addrs = addrs.clone();
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut out = Outcome::default();
+                let mut at = w % addrs.len();
+                let mut cli: Option<DataClient> = None;
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(c) = cli.as_mut() else {
+                        cli = DataClient::connect_str(&addrs[at]).ok();
+                        if cli.is_none() {
+                            at = (at + 1) % addrs.len();
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        continue;
+                    };
+                    match c.queue_put_batch(queue, &[format!("{w}:{i}")], true) {
+                        Ok(_) => {
+                            out.acked.insert(i);
+                            i += 1;
+                        }
+                        Err(DataError::NotLeader { leader_addr, .. }) => {
+                            // Refused before it entered the log: the same message goes again.
+                            at = addrs
+                                .iter()
+                                .position(|a| *a == leader_addr)
+                                .unwrap_or((at + 1) % addrs.len());
+                            cli = None;
+                            thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(_) => {
+                            out.unknown.insert(i);
+                            i += 1;
+                            at = (at + 1) % addrs.len();
+                            cli = None;
+                            continue;
+                        }
+                    }
+                    match c.counter_add(counter, 1, true) {
+                        Ok(_) => out.adds_acked += 1,
+                        Err(DataError::NotLeader { .. }) => {}
+                        Err(_) => {
+                            out.adds_unknown += 1;
+                            cli = None;
+                        }
+                    }
+                }
+                out
+            })
+        })
+        .collect();
+
+    thread::sleep(Duration::from_millis(400));
+    let target = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != first)
+        .expect("transfer target");
+    cluster.replicas[&first]
+        .raft_log
+        .transfer_leadership(Some(target), Duration::from_secs(5))
+        .expect("transfer leadership under load");
+    thread::sleep(Duration::from_millis(400));
+    let second = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("leader after the transfer");
+    cluster.kill_node(second);
+    let last = cluster
+        .wait_for_leader(Duration::from_secs(10), Some(second))
+        .expect("leader after the kill");
+    thread::sleep(Duration::from_millis(400));
+    stop.store(true, Ordering::Relaxed);
+    let outcomes: Vec<Outcome> = writers
+        .into_iter()
+        .map(|h| h.join().expect("writer thread"))
+        .collect();
+
+    let mut cli = cluster.replicas[&last].client();
+    let mut delivered: Vec<(usize, u64)> = Vec::new();
+    loop {
+        let batch = cli
+            .queue_get(queue, "check", 256, 0, 600_000, false)
+            .expect("drain the queue on the last leader");
+        if batch.is_empty() {
+            break;
+        }
+        for d in batch {
+            let body = String::from_utf8(d.payload).expect("utf8 payload");
+            let (w, i) = body.split_once(':').expect("writer:index");
+            delivered.push((w.parse().expect("writer"), i.parse().expect("index")));
+        }
+    }
+
+    let unique: HashSet<(usize, u64)> = delivered.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        delivered.len(),
+        "a message is in the queue twice"
+    );
+    for (w, out) in outcomes.iter().enumerate() {
+        let got: Vec<u64> = delivered
+            .iter()
+            .filter(|(dw, _)| *dw == w)
+            .map(|&(_, i)| i)
+            .collect();
+        assert!(
+            got.windows(2).all(|p| p[0] < p[1]),
+            "writer {w}: messages out of the order they were put: {got:?}"
+        );
+        let got_set: HashSet<u64> = got.iter().copied().collect();
+        let missing: Vec<&u64> = out.acked.difference(&got_set).collect();
+        assert!(
+            missing.is_empty(),
+            "writer {w}: acknowledged messages missing: {missing:?}"
+        );
+        let stray: Vec<&u64> = got_set
+            .iter()
+            .filter(|i| !out.acked.contains(i) && !out.unknown.contains(i))
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "writer {w}: messages never sent to completion: {stray:?}"
+        );
+        assert!(
+            out.acked.len() >= 3,
+            "writer {w} made no progress: {} acknowledged",
+            out.acked.len()
+        );
+    }
+
+    let adds_acked: i64 = outcomes.iter().map(|o| o.adds_acked).sum();
+    let adds_unknown: i64 = outcomes.iter().map(|o| o.adds_unknown).sum();
+    let value = cli.counter_get(counter, false).expect("counter_get");
+    assert!(
+        (adds_acked..=adds_acked + adds_unknown).contains(&value),
+        "counter is {value}; {adds_acked} adds acknowledged, {adds_unknown} unknown"
+    );
+}
