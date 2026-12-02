@@ -32,7 +32,6 @@ fn full_options() -> ColdBootOptions {
         cwd: Some("/workspace/app".into()),
         user: Some("1000:1000".into()),
         export_root: true,
-        ready_from_guest: true,
         net_policy: Some(vec![0x01, 0x00, 0xff, 0xfe, 0x42]),
         volume_mounts: vec![
             VolumeMountSpec {
@@ -141,13 +140,6 @@ fn round_trip_each_option_alone_and_all_together() {
             },
         ),
         (
-            "ready_from_guest",
-            ColdBootOptions {
-                ready_from_guest: true,
-                ..Default::default()
-            },
-        ),
-        (
             "net_policy",
             ColdBootOptions {
                 net_policy: Some(vec![0x00, 0xde, 0xad, 0xbe, 0xef]),
@@ -194,49 +186,8 @@ fn round_trip_each_option_alone_and_all_together() {
     }
     assert_eq!(
         full_options().set_names(),
-        vec![
-            "cwd",
-            "user",
-            "export_root",
-            "ready_from_guest",
-            "net_policy",
-            "volume_mounts"
-        ]
+        vec!["cwd", "user", "export_root", "net_policy", "volume_mounts"]
     );
-}
-
-#[test]
-fn flag_bits_have_one_canonical_encoding() {
-    let mut seen = std::collections::BTreeSet::new();
-    for tty in [false, true] {
-        for export_root in [false, true] {
-            for ready_from_guest in [false, true] {
-                let flags = u32::from(tty)
-                    | (u32::from(export_root) << 1)
-                    | (u32::from(ready_from_guest) << 2);
-                let spec = ColdBootSpec {
-                    image: hash_data(b"image"),
-                    argv: vec!["/bin/sh".into()],
-                    env: vec![],
-                    tty,
-                    options: ColdBootOptions {
-                        export_root,
-                        ready_from_guest,
-                        ..Default::default()
-                    },
-                };
-                let expected = raw_envelope(flags, &[]).encode().unwrap();
-                let encoded = spec.encode().unwrap();
-                assert_eq!(encoded, expected, "flags={flags:#x}");
-                assert_eq!(ColdBootSpec::decode(&encoded).unwrap(), spec);
-                assert!(
-                    seen.insert(encoded),
-                    "duplicate encoding for flags={flags:#x}"
-                );
-            }
-        }
-    }
-    assert_eq!(seen.len(), 8);
 }
 
 #[test]
@@ -445,8 +396,8 @@ fn decode_rejects_malformed_wire_payloads() {
         Err(BlobError::InvalidFormat(_))
     ));
 
-    // Unknown spec flag bits (bit 3 and above).
-    for bad_flags in [1u32 << 3, 0x8000_0000, (1 << 3) | (1 << 2) | (1 << 1)] {
+    // Unknown spec flag bits.
+    for bad_flags in [1u32 << 2, 0x8000_0000, (1 << 2) | (1 << 1)] {
         let env = raw_envelope(bad_flags, &[(1, b"/app")]);
         assert!(
             matches!(
@@ -481,12 +432,8 @@ fn decode_rejects_malformed_wire_payloads() {
         ));
     }
 
-    // Trailing bytes after last section and after flag-only payloads.
-    for mut env in [
-        raw_envelope(0, &[(1, b"/app")]),
-        raw_envelope(1 << 1, &[]),
-        raw_envelope(1 << 2, &[]),
-    ] {
+    // Trailing bytes after last section and after export_root-only payload.
+    for mut env in [raw_envelope(0, &[(1, b"/app")]), raw_envelope(1 << 1, &[])] {
         env.payload.push(0);
         assert!(matches!(
             ColdBootSpec::from_envelope(&env),
@@ -645,7 +592,6 @@ fn exact_bounds_are_accepted() {
         cwd: Some(exact_path),
         user: Some(exact_user),
         export_root: true,
-        ready_from_guest: true,
         net_policy: Some(exact_policy),
         volume_mounts: exact_mounts,
     };

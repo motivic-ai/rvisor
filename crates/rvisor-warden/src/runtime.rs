@@ -2340,7 +2340,6 @@ impl Drop for RunningSandbox {
             tx.signal_stop();
         }
         self.guestfs.set_signal_sink(None);
-        self.guestfs.set_ready_sink(None);
         if !self.completed {
             let _ = self.send_sigkill();
         }

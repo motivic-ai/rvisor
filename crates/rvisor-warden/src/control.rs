@@ -26,7 +26,6 @@ use rvisor_warden_control::{
     WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
 use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
-use rvisor_warden_guestfs::GuestReadySink;
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
@@ -186,7 +185,7 @@ where
 
     // Phase 1: Wait in `Idle` until a valid `StartColdBoot` or `StartFromManifest`
     // starts a sandbox, or a `Terminate` / host stop signal ends the idle warden cleanly.
-    let (start_req, mut sandbox, hold_ready) = loop {
+    let (start_req, mut sandbox) = loop {
         if host_signals.is_triggered() {
             cleanup.shutdown_and_join();
             return Ok(ControlRunOutcome {
@@ -199,9 +198,7 @@ where
             Ok(None) => continue,
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
                 match start_sandbox_from_blob_dir(args, &req, &nic, &mut launcher) {
-                    Ok((sandbox, hold_ready)) => {
-                        break (StartIdentity::from(&req), sandbox, hold_ready);
-                    }
+                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
                         notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
@@ -210,9 +207,7 @@ where
             }
             Ok(Some(ControlCommand::StartFromManifest(req))) => {
                 match start_sandbox_from_manifest(args, &req, &nic, server.lease_fence()) {
-                    Ok((sandbox, hold_ready)) => {
-                        break (StartIdentity::from(&req), sandbox, hold_ready);
-                    }
+                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: start from manifest failed: {err}");
                         notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
@@ -283,7 +278,6 @@ where
     }
 
     let cmd_server = Arc::clone(&server);
-    let ready_tx = event_tx.clone();
     let cmd_tx = event_tx;
     match thread::Builder::new()
         .name("warden-cmd-watch".into())
@@ -309,20 +303,9 @@ where
     }
 
     // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
-    // polling guest completion so `Ready` can never be overtaken by `Exited`,
-    // unless `hold_ready` defers `Ready` until the guest writes `/run/rvisor/ready`.
-    let mut ready_sent = if hold_ready {
-        let sink = Arc::new(ControlReadySink(ready_tx));
-        let already = sandbox.guestfs().set_ready_sink(Some(sink));
-        if already {
-            sandbox.guestfs().set_ready_sink(None);
-        }
-        already
-    } else {
-        drop(ready_tx);
-        true
-    };
-    if ready_sent && let Err(err) = server.notify_ready() {
+    // polling guest completion so `Ready` can never be overtaken by `Exited` even
+    // for an instantaneous guest binary.
+    if let Err(err) = server.notify_ready() {
         let _ = sandbox.send_sigkill();
         drop(sandbox);
         cleanup.shutdown_and_join();
@@ -330,8 +313,8 @@ where
     }
 
     // Phase 3: Supervise the running guest on a unified event channel driven by
-    // guest completion, guest readiness, incoming control commands, `Terminate`
-    // grace deadlines, dynamic `LeaseFence` monitoring, and host termination signals.
+    // guest completion, incoming control commands, `Terminate` grace deadlines,
+    // dynamic `LeaseFence` monitoring, and host termination signals.
     let mut term_state = TerminationState::default();
     let mut snapshots = SnapshotRunner {
         server: server.handle(),
@@ -357,17 +340,6 @@ where
                 MonitorEvent::GuestDone(comp) => {
                     drained_done = Some(comp);
                     break;
-                }
-                MonitorEvent::GuestReady => {
-                    if let Err(err) =
-                        notify_guest_ready(&server, &sandbox, &term_state, &mut ready_sent)
-                    {
-                        snapshots.join();
-                        let _ = sandbox.send_sigkill();
-                        drop(sandbox);
-                        cleanup.shutdown_and_join();
-                        return Err(err);
-                    }
                 }
                 MonitorEvent::Command(cmd) => {
                     on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
@@ -409,17 +381,6 @@ where
         let wait = compute_next_wait(&term_state, active_fence);
         match event_rx.recv_timeout(wait) {
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
-            Ok(MonitorEvent::GuestReady) => {
-                if let Err(err) =
-                    notify_guest_ready(&server, &sandbox, &term_state, &mut ready_sent)
-                {
-                    snapshots.join();
-                    let _ = sandbox.send_sigkill();
-                    drop(sandbox);
-                    cleanup.shutdown_and_join();
-                    return Err(err);
-                }
-            }
             Ok(MonitorEvent::Command(cmd)) => {
                 on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
             }
@@ -540,7 +501,7 @@ fn start_sandbox_from_manifest(
     req: &WardenStartFromManifest,
     nic: &Option<NicSource>,
     fence: Option<LeaseFence>,
-) -> Result<(RunningSandbox, bool), WardenError> {
+) -> Result<RunningSandbox, WardenError> {
     if fence.is_some_and(|f| f.is_expired()) {
         return Err(WardenError::Internal(
             "lease fence expired before restore".into(),
@@ -553,14 +514,6 @@ fn start_sandbox_from_manifest(
     }
     let base_store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
-    let hold_ready = if req.spec_blob.is_zero() {
-        false
-    } else {
-        store
-            .get_cold_boot_spec(&req.spec_blob)?
-            .options
-            .ready_from_guest
-    };
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
     check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
     let gpu_manifest_validated = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
@@ -600,7 +553,7 @@ fn start_sandbox_from_manifest(
         options,
         fs,
     )?;
-    Ok((sandbox, hold_ready))
+    Ok(sandbox)
 }
 
 fn start_sandbox_from_blob_dir<F>(
@@ -608,7 +561,7 @@ fn start_sandbox_from_blob_dir<F>(
     req: &WardenStartColdBoot,
     nic: &Option<NicSource>,
     launcher: &mut F,
-) -> Result<(RunningSandbox, bool), WardenError>
+) -> Result<RunningSandbox, WardenError>
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
@@ -648,8 +601,7 @@ where
         volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
-    let sandbox = launcher(boot, fs)?;
-    Ok((sandbox, options.ready_from_guest))
+    launcher(boot, fs)
 }
 
 /// Identity of the started sandbox, stamped on its [`ExitRecord`].
@@ -925,39 +877,10 @@ impl SandboxEnding {
     fn moved(&self) -> bool {
         self.lock().moved
     }
-
-    fn is_requested(&self) -> bool {
-        self.lock().requested
-    }
-}
-
-struct ControlReadySink(mpsc::Sender<MonitorEvent>);
-
-impl GuestReadySink for ControlReadySink {
-    fn on_ready(&self) {
-        let _ = self.0.send(MonitorEvent::GuestReady);
-    }
-}
-
-/// `Ready` for a held start: once, and never after the sandbox was told to end.
-fn notify_guest_ready(
-    server: &WardenControlServer,
-    sandbox: &RunningSandbox,
-    term_state: &TerminationState,
-    ready_sent: &mut bool,
-) -> Result<(), WardenError> {
-    sandbox.guestfs().set_ready_sink(None);
-    if *ready_sent || term_state.ending.is_requested() {
-        return Ok(());
-    }
-    server.notify_ready().map_err(WardenError::Control)?;
-    *ready_sent = true;
-    Ok(())
 }
 
 enum MonitorEvent {
     GuestDone(SandboxCompletion),
-    GuestReady,
     Command(ControlCommand),
 }
 

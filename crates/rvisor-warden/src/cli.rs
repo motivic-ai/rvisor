@@ -2073,6 +2073,14 @@ mod tests {
         assert_eq!(ctrl.volumes[1].volume_id, 11);
         assert!(ctrl.volumes[1].read_only);
 
+        let WardenCommand::ControlSocket(ctrl_explicit) =
+            parse_args(["--job-dir=/j", "--blob-dir=/b", "--export-root=/x/out.id"]).unwrap()
+        else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(ctrl_explicit.export_root, Some(PathBuf::from("/x/out.id")));
+        assert!(!ctrl_explicit.export_root_from_job_dir);
+
         // `--job-dir` with `--pager-socket` and `--volume` parses: the export-with-volume check
         // runs before the `--job-dir` default `root-export.id` path is filled in.
         let WardenCommand::ControlSocket(ctrl_job) = parse_args([

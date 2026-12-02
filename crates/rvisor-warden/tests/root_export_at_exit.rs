@@ -1569,7 +1569,9 @@ fn control_socket_applies_spec_cwd_and_refuses_missing_cwd() {
     // A spec whose `cwd` does not exist is refused at start and leaves the warden Idle.
     start_cold_boot(&mut conn, bad_cwd_spec);
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Error { .. } => {}
+        WardenControlMessage::Error { message, .. } => {
+            assert!(message.contains("cwd"), "error should name the cwd: {message}");
+        }
         other => panic!("expected Error for missing cwd, got {other:?}"),
     }
 
