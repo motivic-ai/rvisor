@@ -34,11 +34,15 @@ use crate::runtime::{ProbeArtifact, RuntimeBenchConfig, prepare_probe_binary};
 /// or early returns never leak background processes on shared machines.
 pub(crate) struct ChildGuard {
     child: Option<Child>,
+    reap_timeout: Option<Duration>,
 }
 
 impl ChildGuard {
     pub(crate) fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        Self {
+            child: Some(child),
+            reap_timeout: None,
+        }
     }
 
     pub(crate) fn inner_mut(&mut self) -> &mut Child {
@@ -52,6 +56,30 @@ impl ChildGuard {
         }
     }
 
+    /// Kills the child and waits up to `timeout` for it. A child that was not reaped is an error
+    /// that names its pid; the guard keeps it, and from then on its drop waits `timeout` too.
+    pub(crate) fn kill_and_wait_for(&mut self, timeout: Duration) -> Result<(), String> {
+        let Some(c) = self.child.as_mut() else {
+            return Ok(());
+        };
+        self.reap_timeout = Some(timeout);
+        let pid = c.id();
+        let _ = c.kill();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match c.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    return Err(format!("pid {pid} still running {timeout:?} after SIGKILL"));
+                }
+                Err(e) => return Err(format!("try_wait on pid {pid} after SIGKILL: {e}")),
+            }
+        }
+        self.child = None;
+        Ok(())
+    }
+
     pub(crate) fn mark_reaped(&mut self) {
         self.child = None;
     }
@@ -59,7 +87,12 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        match self.reap_timeout {
+            Some(timeout) => {
+                let _ = self.kill_and_wait_for(timeout);
+            }
+            None => self.kill_and_wait(),
+        }
     }
 }
 
