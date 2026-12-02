@@ -94,6 +94,12 @@ const DNS_HEADER_LEN: usize = 12;
 const MAX_DNS_WIRE_NAME_LEN: usize = 255;
 /// Maximum length of a decoded dotted domain name (corresponding to 255 wire octets).
 const MAX_DNS_DOTTED_NAME_LEN: usize = 253;
+/// Maximum compression pointer jumps allowed while decoding a single domain name.
+///
+/// The strict backward-only pointer rule guarantees termination on its own, and a legal
+/// 255-octet domain name has at most 127 labels, so a legal chain has at most 126 jumps
+/// (or 127 if the final label jumps to an earlier bare root octet).
+const MAX_DNS_POINTER_JUMPS: usize = 127;
 
 const MIN_LEARNED_TTL_SECS: u64 = 30;
 const MAX_LEARNED_TTL_SECS: u64 = 3600;
@@ -655,6 +661,11 @@ struct RdataNameLayout {
 /// Applied regardless of `rclass`: these types are class-independent (RFC 1035 §3.3) or share the
 /// same wire layout across classes, so expanding for all classes avoids dangling compression
 /// pointers in non-`IN` answer records and preserves exact `parse(encode(parse(bytes)))` round-trip.
+///
+/// `CNAME` targets are expanded through the dotted-string decoder (ASCII-lowercased, rejecting `.`
+/// and non-UTF-8 labels) so allowance learning follows them as dotted names, whereas every other
+/// type in this table copies wire labels verbatim (preserving `.`, arbitrary octets, and original
+/// case).
 const RDATA_NAME_LAYOUTS: &[RdataNameLayout] = &[
     RdataNameLayout {
         rtype: DNS_TYPE_NS,
@@ -796,8 +807,18 @@ fn expand_rr_rdata(
     }
 
     for _ in 0..layout.name_count {
-        let name = decode_dns_name_bounded(buf, &mut rdata_cur, rdata_end, DNS_HEADER_LEN)?;
-        encode_dns_name(&mut expanded, &name);
+        if rtype == DNS_TYPE_CNAME {
+            let name = decode_dns_name_bounded(buf, &mut rdata_cur, rdata_end, DNS_HEADER_LEN)?;
+            encode_dns_name(&mut expanded, &name);
+        } else {
+            expand_wire_name_bounded(
+                buf,
+                &mut rdata_cur,
+                rdata_end,
+                DNS_HEADER_LEN,
+                &mut expanded,
+            )?;
+        }
     }
 
     let remaining = rdata_end.saturating_sub(rdata_cur);
@@ -866,17 +887,16 @@ fn encode_rr(out: &mut Vec<u8>, rr: &DnsRecord) {
     out.extend_from_slice(&rr.rdata);
 }
 
-fn decode_dns_name(buf: &[u8], cur: &mut usize) -> Result<String, DnsError> {
-    decode_dns_name_bounded(buf, cur, buf.len(), DNS_HEADER_LEN)
-}
-
-fn decode_dns_name_bounded(
+fn walk_dns_name_bounded<F>(
     buf: &[u8],
     cur: &mut usize,
     inline_end: usize,
     min_ptr: usize,
-) -> Result<String, DnsError> {
-    let mut labels: Vec<String> = Vec::new();
+    mut on_label: F,
+) -> Result<(), DnsError>
+where
+    F: FnMut(&[u8]) -> Result<(), DnsError>,
+{
     let mut pos = *cur;
     let mut read_end = inline_end;
     let mut limit = *cur;
@@ -913,7 +933,7 @@ fn decode_dns_name_bounded(
                 jumped = true;
             }
             jumps += 1;
-            if jumps > 32 || ptr < min_ptr || ptr >= limit || ptr >= buf.len() {
+            if jumps > MAX_DNS_POINTER_JUMPS || ptr < min_ptr || ptr >= limit || ptr >= buf.len() {
                 return Err(DnsError::MalformedMessage("invalid compression pointer"));
             }
             read_end = limit;
@@ -938,17 +958,50 @@ fn decode_dns_name_bounded(
                 "label extends past end of packet",
             ));
         }
-        let raw_label = &buf[pos..pos + l];
+        on_label(&buf[pos..pos + l])?;
+        pos += l;
+    }
+
+    Ok(())
+}
+
+fn decode_dns_name(buf: &[u8], cur: &mut usize) -> Result<String, DnsError> {
+    decode_dns_name_bounded(buf, cur, buf.len(), DNS_HEADER_LEN)
+}
+
+fn decode_dns_name_bounded(
+    buf: &[u8],
+    cur: &mut usize,
+    inline_end: usize,
+    min_ptr: usize,
+) -> Result<String, DnsError> {
+    let mut labels: Vec<String> = Vec::new();
+    walk_dns_name_bounded(buf, cur, inline_end, min_ptr, |raw_label| {
         if raw_label.contains(&b'.') {
             return Err(DnsError::MalformedMessage("DNS label contains '.'"));
         }
         let label = core::str::from_utf8(raw_label)
             .map_err(|_| DnsError::MalformedMessage("non-UTF8 DNS label"))?;
         labels.push(label.to_ascii_lowercase());
-        pos += l;
-    }
-
+        Ok(())
+    })?;
     Ok(labels.join("."))
+}
+
+fn expand_wire_name_bounded(
+    buf: &[u8],
+    cur: &mut usize,
+    inline_end: usize,
+    min_ptr: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), DnsError> {
+    walk_dns_name_bounded(buf, cur, inline_end, min_ptr, |raw_label| {
+        out.push(raw_label.len() as u8);
+        out.extend_from_slice(raw_label);
+        Ok(())
+    })?;
+    out.push(0);
+    Ok(())
 }
 
 /// Encode a dotted domain name into uncompressed RFC 1035 wire labels.
@@ -5529,7 +5582,9 @@ options timeout:2 attempts:2
         rclass: u16,
         ttl: u32,
         rdata_raw: Vec<u8>,
-        rdata_names: Vec<String>,
+        /// Uncompressed RFC 1035 wire encodings (`[len][bytes...]...[0]`) of each domain name
+        /// inside this RR's RDATA, preserving `.`, arbitrary octets, and original case.
+        rdata_names: Vec<Vec<u8>>,
     }
 
     #[derive(Debug, Eq, PartialEq)]
@@ -5541,6 +5596,30 @@ options timeout:2 attempts:2
         authorities: Vec<StrictParsedRr>,
         additional: Vec<StrictParsedRr>,
         saw_compression_pointer: bool,
+    }
+
+    fn wire_labels(labels: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_raw_labels(&mut out, labels);
+        out
+    }
+
+    fn ascii_lowercase_wire_name(wire: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(wire.len());
+        let mut cur = 0usize;
+        while cur < wire.len() {
+            let len = wire[cur] as usize;
+            out.push(wire[cur]);
+            cur += 1;
+            if len == 0 {
+                break;
+            }
+            for &b in &wire[cur..cur + len] {
+                out.push(b.to_ascii_lowercase());
+            }
+            cur += len;
+        }
+        out
     }
 
     fn strict_rdata_layout(rtype: u16) -> Option<(usize, u8, usize)> {
@@ -5555,14 +5634,14 @@ options timeout:2 attempts:2
         }
     }
 
-    fn strict_parse_name(
+    fn strict_parse_wire_name(
         buf: &[u8],
         cur: &mut usize,
         inline_end: usize,
         valid_label_offsets: &mut HashSet<usize>,
         saw_ptr: &mut bool,
-    ) -> Result<String, String> {
-        let mut labels = Vec::new();
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
         let mut local_offsets = Vec::new();
         let mut pos = *cur;
         let mut read_end = inline_end;
@@ -5585,6 +5664,7 @@ options timeout:2 attempts:2
                     local_offsets.push(pos);
                     *cur = pos + 1;
                 }
+                out.push(0);
                 break;
             }
             if (len & 0xc0) == 0xc0 {
@@ -5598,7 +5678,7 @@ options timeout:2 attempts:2
                     jumped = true;
                 }
                 jumps += 1;
-                if jumps > 32 {
+                if jumps > MAX_DNS_POINTER_JUMPS {
                     return Err("too many pointer jumps".into());
                 }
                 if ptr >= limit {
@@ -5632,16 +5712,39 @@ options timeout:2 attempts:2
             if pos + l > read_end {
                 return Err(format!("label at {pos} len {l} extends past {read_end}"));
             }
-            let raw = &buf[pos..pos + l];
+            out.push(len);
+            out.extend_from_slice(&buf[pos..pos + l]);
+            pos += l;
+        }
+
+        valid_label_offsets.extend(local_offsets);
+        Ok(out)
+    }
+
+    fn strict_parse_name(
+        buf: &[u8],
+        cur: &mut usize,
+        inline_end: usize,
+        valid_label_offsets: &mut HashSet<usize>,
+        saw_ptr: &mut bool,
+    ) -> Result<String, String> {
+        let wire = strict_parse_wire_name(buf, cur, inline_end, valid_label_offsets, saw_ptr)?;
+        let mut labels = Vec::new();
+        let mut i = 0usize;
+        while i < wire.len() {
+            let l = wire[i] as usize;
+            i += 1;
+            if l == 0 {
+                break;
+            }
+            let raw = &wire[i..i + l];
             if raw.contains(&b'.') {
                 return Err("label contains '.'".into());
             }
             let s = core::str::from_utf8(raw).map_err(|_| "non-UTF8 label".to_owned())?;
             labels.push(s.to_ascii_lowercase());
-            pos += l;
+            i += l;
         }
-
-        valid_label_offsets.extend(local_offsets);
         Ok(labels.join("."))
     }
 
@@ -5711,8 +5814,13 @@ options timeout:2 attempts:2
                     }
                     let mut rcur = rdata_start + prefix;
                     for _ in 0..name_count {
-                        let n =
-                            strict_parse_name(buf, &mut rcur, rdata_end, valid_offsets, saw_ptr)?;
+                        let n = strict_parse_wire_name(
+                            buf,
+                            &mut rcur,
+                            rdata_end,
+                            valid_offsets,
+                            saw_ptr,
+                        )?;
                         rdata_names.push(n);
                     }
                     if rdata_end.saturating_sub(rcur) != suffix {
@@ -5806,7 +5914,10 @@ options timeout:2 attempts:2
 
             let up = strict_parse_dns_message(&wire).expect("valid compressed PTR upstream wire");
             assert!(up.saw_compression_pointer);
-            assert_eq!(up.answers[1].rdata_names, vec!["rev.example.com"]);
+            assert_eq!(
+                up.answers[1].rdata_names,
+                vec![wire_labels(&[b"rev", b"example", b"com"])]
+            );
 
             upstream.add_raw_response("1.2.0.192.in-addr.arpa", DNS_TYPE_PTR, wire);
             let q = build_dns_query(0x4101, "1.2.0.192.in-addr.arpa", DNS_TYPE_PTR);
@@ -5827,9 +5938,15 @@ options timeout:2 attempts:2
             assert_eq!(reply.flags & 0x000f, RCODE_NOERROR);
             assert_eq!(reply.answers.len(), 2);
             assert_eq!(reply.answers[0].name, "1.2.0.192.in-addr.arpa");
-            assert_eq!(reply.answers[0].rdata_names, vec!["1.rev.example.com"]);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![wire_labels(&[b"1", b"rev", b"example", b"com"])]
+            );
             assert_eq!(reply.answers[1].name, "1.rev.example.com");
-            assert_eq!(reply.answers[1].rdata_names, vec!["rev.example.com"]);
+            assert_eq!(
+                reply.answers[1].rdata_names,
+                vec![wire_labels(&[b"rev", b"example", b"com"])]
+            );
         }
 
         // 2. MX answer with compressed exchanges (including one pointing into an earlier MX RDATA).
@@ -5873,8 +5990,14 @@ options timeout:2 attempts:2
 
             let up = strict_parse_dns_message(&wire).expect("valid compressed MX upstream wire");
             assert!(up.saw_compression_pointer);
-            assert_eq!(up.answers[0].rdata_names, vec!["mx1.example.com"]);
-            assert_eq!(up.answers[1].rdata_names, vec!["backup.mx1.example.com"]);
+            assert_eq!(
+                up.answers[0].rdata_names,
+                vec![wire_labels(&[b"mx1", b"example", b"com"])]
+            );
+            assert_eq!(
+                up.answers[1].rdata_names,
+                vec![wire_labels(&[b"backup", b"mx1", b"example", b"com"])]
+            );
 
             upstream.add_raw_response("mail.example.com", DNS_TYPE_MX, wire);
             let q = build_dns_query(0x4102, "mail.example.com", DNS_TYPE_MX);
@@ -5894,9 +6017,15 @@ options timeout:2 attempts:2
             assert!(!reply.saw_compression_pointer);
             assert_eq!(reply.answers.len(), 2);
             assert_eq!(&reply.answers[0].rdata_raw[..2], &10u16.to_be_bytes());
-            assert_eq!(reply.answers[0].rdata_names, vec!["mx1.example.com"]);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![wire_labels(&[b"mx1", b"example", b"com"])]
+            );
             assert_eq!(&reply.answers[1].rdata_raw[..2], &20u16.to_be_bytes());
-            assert_eq!(reply.answers[1].rdata_names, vec!["backup.mx1.example.com"]);
+            assert_eq!(
+                reply.answers[1].rdata_names,
+                vec![wire_labels(&[b"backup", b"mx1", b"example", b"com"])]
+            );
         }
 
         // 3. NS answer with compressed nameservers (second pointing into first RDATA).
@@ -5940,8 +6069,14 @@ options timeout:2 attempts:2
 
             let up = strict_parse_dns_message(&wire).expect("valid compressed NS upstream wire");
             assert!(up.saw_compression_pointer);
-            assert_eq!(up.answers[0].rdata_names, vec!["ns1.dns.example.com"]);
-            assert_eq!(up.answers[1].rdata_names, vec!["ns2.dns.example.com"]);
+            assert_eq!(
+                up.answers[0].rdata_names,
+                vec![wire_labels(&[b"ns1", b"dns", b"example", b"com"])]
+            );
+            assert_eq!(
+                up.answers[1].rdata_names,
+                vec![wire_labels(&[b"ns2", b"dns", b"example", b"com"])]
+            );
 
             upstream.add_raw_response("sub.example.com", DNS_TYPE_NS, wire);
             let q = build_dns_query(0x4103, "sub.example.com", DNS_TYPE_NS);
@@ -5959,8 +6094,14 @@ options timeout:2 attempts:2
             let reply = strict_parse_dns_message(&out.response_wire)
                 .expect("sandbox NS reply must parse strictly");
             assert!(!reply.saw_compression_pointer);
-            assert_eq!(reply.answers[0].rdata_names, vec!["ns1.dns.example.com"]);
-            assert_eq!(reply.answers[1].rdata_names, vec!["ns2.dns.example.com"]);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![wire_labels(&[b"ns1", b"dns", b"example", b"com"])]
+            );
+            assert_eq!(
+                reply.answers[1].rdata_names,
+                vec![wire_labels(&[b"ns2", b"dns", b"example", b"com"])]
+            );
         }
 
         // 4. Negative answer (NXDOMAIN) with a compressed SOA in the authority section
@@ -6014,7 +6155,10 @@ options timeout:2 attempts:2
             assert!(up.saw_compression_pointer);
             assert_eq!(
                 up.authorities[0].rdata_names,
-                vec!["ns1.auth.example.com", "hostmaster.auth.example.com"]
+                vec![
+                    wire_labels(&[b"ns1", b"auth", b"example", b"com"]),
+                    wire_labels(&[b"hostmaster", b"auth", b"example", b"com"]),
+                ]
             );
 
             upstream.add_raw_response("missing.example.com", DNS_TYPE_A, wire);
@@ -6039,7 +6183,10 @@ options timeout:2 attempts:2
             assert_eq!(reply.authorities[0].name, "example.com");
             assert_eq!(
                 reply.authorities[0].rdata_names,
-                vec!["ns1.auth.example.com", "hostmaster.auth.example.com"]
+                vec![
+                    wire_labels(&[b"ns1", b"auth", b"example", b"com"]),
+                    wire_labels(&[b"hostmaster", b"auth", b"example", b"com"]),
+                ]
             );
             let tail = &reply.authorities[0].rdata_raw;
             assert_eq!(&tail[tail.len() - 20..], &timers);
@@ -6092,8 +6239,14 @@ options timeout:2 attempts:2
 
             let up = strict_parse_dns_message(&wire).expect("valid compressed SRV upstream wire");
             assert!(up.saw_compression_pointer);
-            assert_eq!(up.answers[0].rdata_names, vec!["web1.svc.example.com"]);
-            assert_eq!(up.answers[1].rdata_names, vec!["web2.svc.example.com"]);
+            assert_eq!(
+                up.answers[0].rdata_names,
+                vec![wire_labels(&[b"web1", b"svc", b"example", b"com"])]
+            );
+            assert_eq!(
+                up.answers[1].rdata_names,
+                vec![wire_labels(&[b"web2", b"svc", b"example", b"com"])]
+            );
 
             upstream.add_raw_response("_http._tcp.example.com", DNS_TYPE_SRV, wire);
             let q = build_dns_query(0x4105, "_http._tcp.example.com", DNS_TYPE_SRV);
@@ -6112,12 +6265,18 @@ options timeout:2 attempts:2
                 .expect("sandbox SRV reply must parse strictly");
             assert!(!reply.saw_compression_pointer);
             assert_eq!(&reply.answers[0].rdata_raw[..6], &[0, 10, 0, 5, 0x01, 0xbb]);
-            assert_eq!(reply.answers[0].rdata_names, vec!["web1.svc.example.com"]);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![wire_labels(&[b"web1", b"svc", b"example", b"com"])]
+            );
             assert_eq!(
                 &reply.answers[1].rdata_raw[..6],
                 &[0, 20, 0, 10, 0x20, 0xfb]
             );
-            assert_eq!(reply.answers[1].rdata_names, vec!["web2.svc.example.com"]);
+            assert_eq!(
+                reply.answers[1].rdata_names,
+                vec![wire_labels(&[b"web2", b"svc", b"example", b"com"])]
+            );
         }
 
         // 6. Combined response: compressed DNAME + HTTPS with ECH + oversized OPT (4096) + non-IN (CH) PTR
@@ -6192,9 +6351,15 @@ options timeout:2 attempts:2
             let reply = strict_parse_dns_message(&out.response_wire)
                 .expect("combined reply must parse strictly");
             assert!(!reply.saw_compression_pointer);
-            assert_eq!(reply.answers[0].rdata_names, vec!["target.example.com"]);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![wire_labels(&[b"target", b"example", b"com"])]
+            );
             assert_eq!(reply.answers[1].rclass, 3);
-            assert_eq!(reply.answers[1].rdata_names, vec!["target.example.com"]);
+            assert_eq!(
+                reply.answers[1].rdata_names,
+                vec![wire_labels(&[b"target", b"example", b"com"])]
+            );
             assert_eq!(reply.additional.len(), 2);
             assert_eq!(reply.additional[0].rtype, DNS_TYPE_HTTPS);
             assert!(!svcb_rdata_has_ech(&reply.additional[0].rdata_raw));
@@ -6252,8 +6417,10 @@ options timeout:2 attempts:2
                 wire.extend_from_slice(&bad);
 
                 if append_rr3 {
-                    // Valid RR3 whose leading bytes look like label bytes / root `0x00` if RDATA overran.
-                    wire.push(0); // root owner
+                    // Valid RR3 with a non-root owner name `[1]z[0]` so a truncated RDATA that
+                    // overruns `rdata_end` or a forward pointer landing on RR3's owner would parse
+                    // a valid name if bounds or backward-only checks were missing.
+                    wire.extend_from_slice(&[1, b'z', 0]);
                     wire.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
                     wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
                     wire.extend_from_slice(&60u32.to_be_bytes());
@@ -6480,23 +6647,43 @@ options timeout:2 attempts:2
             );
             assert_servfail(&format!("{name}/same_name_label_loop"), wire);
 
-            // (k) Forward pointer into the same RDATA (or later RR)
+            // (k) Forward pointer into a later record (RR3's owner name `[1]z[0]`), with exact
+            //     RDLENGTH so the message would parse cleanly if forward pointers were followed.
             let wire = make_reply(
                 rtype,
                 &|rdata_start| {
                     let mut v = vec![0u8; prefix];
-                    let target_off = rdata_start + v.len() + 2;
-                    v.extend_from_slice(&(0xc000u16 | target_off as u16).to_be_bytes());
-                    v.extend_from_slice(&[1, b'z', 0]);
+                    let expected_rdlen = prefix + 2 + 3 * (name_count as usize - 1) + suffix;
+                    let rr3_owner_off = rdata_start + expected_rdlen;
+                    v.extend_from_slice(&(0xc000u16 | rr3_owner_off as u16).to_be_bytes());
                     for _ in 1..name_count {
                         v.extend_from_slice(&[1, b'b', 0]);
                     }
                     v.extend_from_slice(&vec![0u8; suffix]);
+                    assert_eq!(v.len(), expected_rdlen);
                     v
                 },
-                false,
+                true,
             );
             assert_servfail(&format!("{name}/forward_pointer"), wire);
+
+            // (k2) For 2-name layouts, forward pointer from name 1 to name 2 inside the same
+            //      RDATA (also exact RDLENGTH, target < inline_end).
+            if name_count == 2 {
+                let wire = make_reply(
+                    rtype,
+                    &|rdata_start| {
+                        let mut v = vec![0u8; prefix];
+                        let name2_off = rdata_start + prefix + 2;
+                        v.extend_from_slice(&(0xc000u16 | name2_off as u16).to_be_bytes());
+                        v.extend_from_slice(&[1, b'b', 0]);
+                        v.extend_from_slice(&vec![0u8; suffix]);
+                        v
+                    },
+                    false,
+                );
+                assert_servfail(&format!("{name}/forward_pointer_within_rdata"), wire);
+            }
         }
 
         // (l) Expanded RDATA name exceeding 255 wire octets via compression pointer -> SERVFAIL.
@@ -6589,47 +6776,75 @@ options timeout:2 attempts:2
         }
     }
 
-    fn write_compressed_name(
+    fn split_uncompressed_wire_labels(buf: &[u8], cur: &mut usize) -> Vec<Vec<u8>> {
+        let mut labels = Vec::new();
+        loop {
+            let len = buf[*cur] as usize;
+            *cur += 1;
+            if len == 0 {
+                break;
+            }
+            assert_eq!(len & 0xc0, 0, "expected uncompressed wire label");
+            labels.push(buf[*cur..*cur + len].to_vec());
+            *cur += len;
+        }
+        labels
+    }
+
+    fn write_compressed_wire_labels(
         out: &mut Vec<u8>,
-        name: &str,
-        suffix_offsets: &mut HashMap<String, usize>,
+        labels: &[Vec<u8>],
+        suffix_offsets: &mut HashMap<Vec<u8>, usize>,
         ptrs_emitted: &mut usize,
     ) {
-        if name.is_empty() {
+        if labels.is_empty() {
             out.push(0);
             return;
         }
-        let labels: Vec<&str> = name.split('.').collect();
-        let mut local_new: Vec<(String, usize)> = Vec::new();
+        let mut local_new: Vec<(Vec<u8>, usize)> = Vec::new();
         let mut compressed = false;
         for i in 0..labels.len() {
-            let suffix = labels[i..].join(".").to_ascii_lowercase();
-            if let Some(&target_off) = suffix_offsets.get(&suffix) {
+            let mut key = Vec::new();
+            for lbl in &labels[i..] {
+                key.push(lbl.len() as u8);
+                for &b in lbl {
+                    key.push(b.to_ascii_lowercase());
+                }
+            }
+            key.push(0);
+            if let Some(&target_off) = suffix_offsets.get(&key) {
                 out.extend_from_slice(&(0xc000u16 | target_off as u16).to_be_bytes());
                 *ptrs_emitted += 1;
                 compressed = true;
                 break;
             }
             if out.len() <= 0x3fff {
-                local_new.push((suffix, out.len()));
+                local_new.push((key, out.len()));
             }
-            let bytes = labels[i].as_bytes();
-            out.push(bytes.len() as u8);
-            out.extend_from_slice(bytes);
+            out.push(labels[i].len() as u8);
+            out.extend_from_slice(&labels[i]);
         }
         if !compressed {
             out.push(0);
         }
-        for (suffix, off) in local_new {
-            suffix_offsets.entry(suffix).or_insert(off);
+        for (key, off) in local_new {
+            suffix_offsets.entry(key).or_insert(off);
         }
     }
 
-    fn encode_dns_message_compressed(msg: &DnsMessage) -> (Vec<u8>, usize) {
+    fn dotted_to_label_vecs(name: &str) -> Vec<Vec<u8>> {
+        if name.is_empty() {
+            Vec::new()
+        } else {
+            name.split('.').map(|s| s.as_bytes().to_vec()).collect()
+        }
+    }
+
+    fn encode_dns_message_compressed(msg: &DnsMessage) -> (Vec<u8>, HashMap<u16, usize>) {
         let mut out = Vec::with_capacity(256);
-        let mut suffix_offsets: HashMap<String, usize> = HashMap::new();
+        let mut suffix_offsets: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut owner_ptrs = 0usize;
-        let mut rdata_ptrs = 0usize;
+        let mut per_type_rdata_ptrs: HashMap<u16, usize> = HashMap::new();
 
         out.extend_from_slice(&msg.id.to_be_bytes());
         out.extend_from_slice(&msg.flags.to_be_bytes());
@@ -6639,7 +6854,8 @@ options timeout:2 attempts:2
         out.extend_from_slice(&(msg.additional.len() as u16).to_be_bytes());
 
         for q in &msg.questions {
-            write_compressed_name(&mut out, &q.name, &mut suffix_offsets, &mut owner_ptrs);
+            let labels = dotted_to_label_vecs(&q.name);
+            write_compressed_wire_labels(&mut out, &labels, &mut suffix_offsets, &mut owner_ptrs);
             out.extend_from_slice(&q.qtype.to_be_bytes());
             out.extend_from_slice(&q.qclass.to_be_bytes());
         }
@@ -6650,7 +6866,13 @@ options timeout:2 attempts:2
             .chain(msg.authorities.iter())
             .chain(msg.additional.iter())
         {
-            write_compressed_name(&mut out, &rr.name, &mut suffix_offsets, &mut owner_ptrs);
+            let owner_labels = dotted_to_label_vecs(&rr.name);
+            write_compressed_wire_labels(
+                &mut out,
+                &owner_labels,
+                &mut suffix_offsets,
+                &mut owner_ptrs,
+            );
             out.extend_from_slice(&rr.rtype.to_be_bytes());
             out.extend_from_slice(&rr.rclass.to_be_bytes());
             out.extend_from_slice(&rr.ttl.to_be_bytes());
@@ -6658,16 +6880,22 @@ options timeout:2 attempts:2
             out.extend_from_slice(&0u16.to_be_bytes());
             let rdata_start = out.len();
 
-            if let Some(layout) = rdata_name_layout(rr.rtype) {
+            if let Some((prefix_bytes, name_count, suffix_bytes)) = strict_rdata_layout(rr.rtype) {
                 let mut cur = 0usize;
-                out.extend_from_slice(&rr.rdata[..layout.prefix_bytes]);
-                cur += layout.prefix_bytes;
-                for _ in 0..layout.name_count {
-                    let n = decode_dns_name(&rr.rdata, &mut cur).expect("uncompressed rdata name");
-                    write_compressed_name(&mut out, &n, &mut suffix_offsets, &mut rdata_ptrs);
+                out.extend_from_slice(&rr.rdata[..prefix_bytes]);
+                cur += prefix_bytes;
+                let ptr_counter = per_type_rdata_ptrs.entry(rr.rtype).or_insert(0);
+                for _ in 0..name_count {
+                    let labels = split_uncompressed_wire_labels(&rr.rdata, &mut cur);
+                    write_compressed_wire_labels(
+                        &mut out,
+                        &labels,
+                        &mut suffix_offsets,
+                        ptr_counter,
+                    );
                 }
-                out.extend_from_slice(&rr.rdata[cur..cur + layout.suffix_bytes]);
-                assert_eq!(cur + layout.suffix_bytes, rr.rdata.len());
+                out.extend_from_slice(&rr.rdata[cur..cur + suffix_bytes]);
+                assert_eq!(cur + suffix_bytes, rr.rdata.len());
             } else {
                 out.extend_from_slice(&rr.rdata);
             }
@@ -6676,7 +6904,7 @@ options timeout:2 attempts:2
             out[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
         }
 
-        (out, rdata_ptrs)
+        (out, per_type_rdata_ptrs)
     }
 
     #[test]
@@ -6693,7 +6921,7 @@ options timeout:2 attempts:2
             rng
         };
 
-        let name_pool: &[&str] = &[
+        let owner_name_pool: &[&str] = &[
             "",
             "example.com",
             "api.example.com",
@@ -6709,19 +6937,31 @@ options timeout:2 attempts:2
             "ApI.ExAmPlE.CoM",
         ];
 
+        // Extra raw wire label sequences (containing literal `.`, non-UTF-8 bytes, and mixed
+        // case) generated inside non-CNAME RDATA only, never in owner names or CNAME targets.
+        let raw_rdata_name_pool: &[&[&[u8]]] = &[
+            &[b"first.last", b"example", b"com"],
+            &[b"My Printer.v2", b"svc", b"cdn", b"net"],
+            &[b"raw\xfflabel", b"example", b"com"],
+            &[b"bin\x80\xfe", b"api", b"example", b"com"],
+            &[b"Ops.Admin\xff", b"ExAmPlE", b"CoM"],
+        ];
+
         // All 18 covered types plus raw types (A, AAAA, TXT, unknown type 65001).
         let covered_types: Vec<u16> = RDATA_NAME_LAYOUTS.iter().map(|l| l.rtype).collect();
-        let mut total_rdata_ptrs = 0usize;
+        let mut per_type_rdata_ptrs: HashMap<u16, usize> = HashMap::new();
         let mut covered_type_hits: HashSet<u16> = HashSet::new();
+        let mut dotted_rdata_labels_seen = 0usize;
+        let mut non_utf8_rdata_labels_seen = 0usize;
 
         for iter in 0..500u16 {
-            let pick_name = |next_u64: &mut dyn FnMut() -> u64| -> String {
-                let idx = (next_u64() as usize) % name_pool.len();
-                name_pool[idx].to_owned()
+            let pick_owner = |next_u64: &mut dyn FnMut() -> u64| -> String {
+                let idx = (next_u64() as usize) % owner_name_pool.len();
+                owner_name_pool[idx].to_owned()
             };
 
             let mut make_rr = |next_u64: &mut dyn FnMut() -> u64| -> DnsRecord {
-                let owner = pick_name(next_u64);
+                let owner = pick_owner(next_u64);
                 let ttl = (next_u64() as u32) % 3600;
                 let rclass = if next_u64().is_multiple_of(8) {
                     3
@@ -6738,8 +6978,20 @@ options timeout:2 attempts:2
                         rdata.push((next_u64() & 0xff) as u8);
                     }
                     for _ in 0..layout.name_count {
-                        let target = pick_name(next_u64);
-                        encode_dns_name(&mut rdata, &target);
+                        if rtype != DNS_TYPE_CNAME && next_u64().is_multiple_of(3) {
+                            let idx = (next_u64() as usize) % raw_rdata_name_pool.len();
+                            let labels = raw_rdata_name_pool[idx];
+                            if labels.iter().any(|l| l.contains(&b'.')) {
+                                dotted_rdata_labels_seen += 1;
+                            }
+                            if labels.iter().any(|l| core::str::from_utf8(l).is_err()) {
+                                non_utf8_rdata_labels_seen += 1;
+                            }
+                            encode_raw_labels(&mut rdata, labels);
+                        } else {
+                            let target = pick_owner(next_u64);
+                            encode_dns_name(&mut rdata, &target);
+                        }
                     }
                     for _ in 0..layout.suffix_bytes {
                         rdata.push((next_u64() & 0xff) as u8);
@@ -6839,8 +7091,10 @@ options timeout:2 attempts:2
                 additional,
             };
 
-            let (compressed_wire, rdata_ptrs) = encode_dns_message_compressed(&msg);
-            total_rdata_ptrs += rdata_ptrs;
+            let (compressed_wire, iter_ptrs) = encode_dns_message_compressed(&msg);
+            for (rtype, count) in iter_ptrs {
+                *per_type_rdata_ptrs.entry(rtype).or_insert(0) += count;
+            }
 
             let strict_up = strict_parse_dns_message(&compressed_wire)
                 .unwrap_or_else(|e| panic!("iter {iter}: compressed upstream invalid: {e}"));
@@ -6861,8 +7115,9 @@ options timeout:2 attempts:2
                 "iter {iter}: encode() emitted a compression pointer"
             );
 
-            // Through DnsProxy::handle_query -> sandbox reply has no compression pointers
-            // and preserves every owner and covered RDATA name.
+            // Through DnsProxy::handle_query -> sandbox reply has no compression pointers,
+            // preserves CNAME targets lowercased, and preserves every other covered RDATA name
+            // verbatim byte-for-byte (including `.`, non-UTF-8 bytes, and original case).
             let upstream = MockUpstreamResolver::new();
             upstream.add_raw_response("api.example.com", qtype, compressed_wire);
             let proxy = DnsProxy {
@@ -6891,28 +7146,46 @@ options timeout:2 attempts:2
             assert_eq!(strict_reply.id, strict_up.id);
             assert_eq!(strict_reply.flags, strict_up.flags);
             assert_eq!(strict_reply.questions, strict_up.questions);
-            let extract_names = |rrs: &[StrictParsedRr]| -> Vec<(String, u16, u16, Vec<String>)> {
-                rrs.iter()
-                    .map(|r| (r.name.clone(), r.rtype, r.rclass, r.rdata_names.clone()))
-                    .collect()
-            };
+            let expected_from_up =
+                |rrs: &[StrictParsedRr]| -> Vec<(String, u16, u16, Vec<Vec<u8>>)> {
+                    rrs.iter()
+                        .map(|r| {
+                            let names = if r.rtype == DNS_TYPE_CNAME {
+                                r.rdata_names
+                                    .iter()
+                                    .map(|w| ascii_lowercase_wire_name(w))
+                                    .collect()
+                            } else {
+                                r.rdata_names.clone()
+                            };
+                            (r.name.clone(), r.rtype, r.rclass, names)
+                        })
+                        .collect()
+                };
+            let actual_from_reply =
+                |rrs: &[StrictParsedRr]| -> Vec<(String, u16, u16, Vec<Vec<u8>>)> {
+                    rrs.iter()
+                        .map(|r| (r.name.clone(), r.rtype, r.rclass, r.rdata_names.clone()))
+                        .collect()
+                };
             assert_eq!(
-                extract_names(&strict_reply.answers),
-                extract_names(&strict_up.answers),
+                actual_from_reply(&strict_reply.answers),
+                expected_from_up(&strict_up.answers),
                 "iter {iter}: answers mismatch"
             );
             assert_eq!(
-                extract_names(&strict_reply.authorities),
-                extract_names(&strict_up.authorities),
+                actual_from_reply(&strict_reply.authorities),
+                expected_from_up(&strict_up.authorities),
                 "iter {iter}: authorities mismatch"
             );
             assert_eq!(
-                extract_names(&strict_reply.additional),
-                extract_names(&strict_up.additional),
+                actual_from_reply(&strict_reply.additional),
+                expected_from_up(&strict_up.additional),
                 "iter {iter}: additional mismatch"
             );
         }
 
+        let total_rdata_ptrs: usize = per_type_rdata_ptrs.values().sum();
         assert!(
             total_rdata_ptrs > 500,
             "expected hundreds of compressed RDATA pointers, got {total_rdata_ptrs}"
@@ -6921,6 +7194,22 @@ options timeout:2 attempts:2
             covered_type_hits.len(),
             RDATA_NAME_LAYOUTS.len(),
             "every covered RR type must be exercised"
+        );
+        for layout in RDATA_NAME_LAYOUTS {
+            let count = per_type_rdata_ptrs.get(&layout.rtype).copied().unwrap_or(0);
+            assert!(
+                count > 0,
+                "covered RR type {} must emit at least one RDATA compression pointer",
+                layout.rtype
+            );
+        }
+        assert!(
+            dotted_rdata_labels_seen > 0,
+            "property generator must produce dotted labels in RDATA"
+        );
+        assert!(
+            non_utf8_rdata_labels_seen > 0,
+            "property generator must produce non-UTF-8 labels in RDATA"
         );
     }
 
@@ -7167,7 +7456,10 @@ options timeout:2 attempts:2
                 .expect("whitespace CNAME reply must parse strictly");
             assert!(!reply.saw_compression_pointer);
             assert_eq!(reply.flags & 0x000f, RCODE_NOERROR);
-            assert_eq!(reply.answers[0].rdata_names, vec![" .target.cdn.net"]);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![wire_labels(&[b" ", b"target", b"cdn", b"net"])]
+            );
             assert_eq!(
                 reply.answers[0].rdata_raw,
                 b"\x01 \x06target\x03cdn\x03net\x00".as_slice()
@@ -7246,9 +7538,637 @@ options timeout:2 attempts:2
             let reply = strict_parse_dns_message(&out.response_wire)
                 .expect("leading-space CNAME reply must parse strictly");
             assert!(!reply.saw_compression_pointer);
-            assert_eq!(reply.answers[0].rdata_names, vec![" target.cdn.net"]);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![wire_labels(&[b" target", b"cdn", b"net"])]
+            );
             assert_eq!(out.learned_allowances.len(), 1);
             assert_eq!(out.learned_allowances[0].dst_ip, IpAddr::V4(exact_ip));
         }
+    }
+
+    #[test]
+    fn rdata_names_with_dotted_non_utf8_and_mixed_case_labels_relayed_intact() {
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let policy = EgressPolicy::allow_domains(["*.example.com"]);
+
+        // 1. Negative answers (NXDOMAIN and NODATA) whose authority SOA has:
+        //    - MNAME = `NS1.Example.COM` (mixed case, preserved verbatim)
+        //    - RNAME = `[10]first.last` (ONE label containing `.`, RFC 1035 §8) followed by
+        //      `example.com`, both compressed and uncompressed, plus 20 timer bytes.
+        let mut timers = [0u8; 20];
+        timers[0..4].copy_from_slice(&2_026_120_101u32.to_be_bytes());
+        timers[4..8].copy_from_slice(&3600u32.to_be_bytes());
+        timers[8..12].copy_from_slice(&600u32.to_be_bytes());
+        timers[12..16].copy_from_slice(&86400u32.to_be_bytes());
+        timers[16..20].copy_from_slice(&300u32.to_be_bytes());
+
+        for (label, rcode, qname, qtype, compressed) in [
+            (
+                "nxdomain_compressed",
+                RCODE_NXDOMAIN,
+                "missing.example.com",
+                DNS_TYPE_A,
+                true,
+            ),
+            (
+                "nxdomain_uncompressed",
+                RCODE_NXDOMAIN,
+                "missing.example.com",
+                DNS_TYPE_A,
+                false,
+            ),
+            (
+                "nodata_compressed",
+                RCODE_NOERROR,
+                "v4only.example.com",
+                DNS_TYPE_AAAA,
+                true,
+            ),
+            (
+                "nodata_uncompressed",
+                RCODE_NOERROR,
+                "v4only.example.com",
+                DNS_TYPE_AAAA,
+                false,
+            ),
+        ] {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&0x4401u16.to_be_bytes());
+            wire.extend_from_slice(&(0x8180u16 | rcode).to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            wire.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+            wire.extend_from_slice(&1u16.to_be_bytes()); // NSCOUNT=1
+            wire.extend_from_slice(&0u16.to_be_bytes());
+
+            let qname_off = wire.len();
+            encode_dns_name(&mut wire, qname);
+            let first_label_len = qname.split('.').next().unwrap().len();
+            let example_off = qname_off + 1 + first_label_len;
+            wire.extend_from_slice(&qtype.to_be_bytes());
+            wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+            // Authority 1: SOA for example.com
+            if compressed {
+                wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+            } else {
+                encode_raw_labels(&mut wire, &[b"example", b"com"]);
+            }
+            wire.extend_from_slice(&DNS_TYPE_SOA.to_be_bytes());
+            wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            wire.extend_from_slice(&300u32.to_be_bytes());
+            let rdlen_pos = wire.len();
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            let rstart = wire.len();
+
+            // Build exact expected uncompressed SOA RDATA for what upstream sent.
+            // Note: in the compressed variant the pointer points to lowercase `example.com` in
+            // QNAME, whereas in the uncompressed variant we test mixed-case `NS1.Example.COM`
+            // directly.
+            let mut expected_soa_rdata = Vec::new();
+            if compressed {
+                wire.push(3);
+                wire.extend_from_slice(b"NS1");
+                wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+                wire.push(10);
+                wire.extend_from_slice(b"first.last");
+                wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+
+                encode_raw_labels(&mut expected_soa_rdata, &[b"NS1", b"example", b"com"]);
+                encode_raw_labels(
+                    &mut expected_soa_rdata,
+                    &[b"first.last", b"example", b"com"],
+                );
+            } else {
+                encode_raw_labels(&mut wire, &[b"NS1", b"Example", b"COM"]);
+                encode_raw_labels(&mut wire, &[b"first.last", b"example", b"com"]);
+
+                encode_raw_labels(&mut expected_soa_rdata, &[b"NS1", b"Example", b"COM"]);
+                encode_raw_labels(
+                    &mut expected_soa_rdata,
+                    &[b"first.last", b"example", b"com"],
+                );
+            }
+            wire.extend_from_slice(&timers);
+            expected_soa_rdata.extend_from_slice(&timers);
+            let rdlen = (wire.len() - rstart) as u16;
+            wire[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+
+            let up = strict_parse_dns_message(&wire)
+                .unwrap_or_else(|e| panic!("{label}: upstream wire must parse strictly: {e}"));
+            assert_eq!(up.saw_compression_pointer, compressed, "{label}");
+
+            let upstream = RawResponseUpstream { response: wire };
+            let proxy = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream,
+            };
+            let q = build_dns_query(0x4401, qname, qtype);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let reply = strict_parse_dns_message(&out.response_wire)
+                .unwrap_or_else(|e| panic!("{label}: sandbox reply must parse strictly: {e}"));
+            assert!(!reply.saw_compression_pointer, "{label}");
+            assert_eq!(reply.id, 0x4401, "{label}");
+            assert_eq!(reply.flags & 0x000f, rcode, "{label}");
+            assert!(reply.answers.is_empty(), "{label}");
+            assert_eq!(reply.authorities.len(), 1, "{label}");
+            assert_eq!(reply.authorities[0].name, "example.com", "{label}");
+            assert_eq!(
+                reply.authorities[0].rdata_raw, expected_soa_rdata,
+                "{label}: SOA RDATA must match upstream uncompressed bytes verbatim"
+            );
+            assert_eq!(
+                reply.authorities[0].rdata_names, up.authorities[0].rdata_names,
+                "{label}"
+            );
+        }
+
+        // 2. PTR whose RDATA has a label with `.` and a label with a non-UTF-8 byte (0xff),
+        //    followed by a compressed suffix pointing into QNAME.
+        {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&0x4402u16.to_be_bytes());
+            wire.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes());
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            wire.extend_from_slice(&0u16.to_be_bytes());
+
+            let qname_off = wire.len();
+            encode_raw_labels(&mut wire, &[b"_ipp", b"_tcp", b"example", b"com"]);
+            wire.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+            wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+            wire.extend_from_slice(&(0xc000u16 | qname_off as u16).to_be_bytes());
+            wire.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+            wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            wire.extend_from_slice(&120u32.to_be_bytes());
+            let rdlen_pos = wire.len();
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            let rstart = wire.len();
+            let dotted_label = b"My Printer.v2";
+            let non_utf8_label = b"raw\xfflabel";
+            wire.push(dotted_label.len() as u8);
+            wire.extend_from_slice(dotted_label);
+            wire.push(non_utf8_label.len() as u8);
+            wire.extend_from_slice(non_utf8_label);
+            wire.extend_from_slice(&(0xc000u16 | qname_off as u16).to_be_bytes());
+            let rdlen = (wire.len() - rstart) as u16;
+            wire[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+
+            let expected_ptr_wire = wire_labels(&[
+                dotted_label,
+                non_utf8_label,
+                b"_ipp",
+                b"_tcp",
+                b"example",
+                b"com",
+            ]);
+
+            let upstream = RawResponseUpstream { response: wire };
+            let proxy = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream,
+            };
+            let q = build_dns_query(0x4402, "_ipp._tcp.example.com", DNS_TYPE_PTR);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let reply = strict_parse_dns_message(&out.response_wire)
+                .expect("PTR with dotted and non-UTF-8 labels must parse strictly");
+            assert!(!reply.saw_compression_pointer);
+            assert_eq!(reply.flags & 0x000f, RCODE_NOERROR);
+            assert_eq!(reply.answers.len(), 1);
+            assert_eq!(reply.answers[0].rdata_raw, expected_ptr_wire);
+            assert_eq!(reply.answers[0].rdata_names, vec![expected_ptr_wire]);
+        }
+
+        // 3. RP record (RFC 1183 §2.2: mbox-dname + txt-dname) with dotted mailbox local-part,
+        //    non-UTF-8 byte, mixed case, and compression pointers into QNAME.
+        {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&0x4403u16.to_be_bytes());
+            wire.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes());
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            wire.extend_from_slice(&0u16.to_be_bytes());
+
+            let qname_off = wire.len();
+            encode_raw_labels(&mut wire, &[b"host", b"example", b"com"]);
+            let example_off = qname_off + 5;
+            wire.extend_from_slice(&DNS_TYPE_RP.to_be_bytes());
+            wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+            wire.extend_from_slice(&(0xc000u16 | qname_off as u16).to_be_bytes());
+            wire.extend_from_slice(&DNS_TYPE_RP.to_be_bytes());
+            wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            wire.extend_from_slice(&300u32.to_be_bytes());
+            let rdlen_pos = wire.len();
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            let rstart = wire.len();
+            // mbox-dname: `[9]ops.admin` + ptr(example.com)
+            let mbox_label = b"ops.admin";
+            wire.push(mbox_label.len() as u8);
+            wire.extend_from_slice(mbox_label);
+            wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+            // txt-dname: `[9]Info.TXT\xff` + ptr(example.com)
+            let txt_label = b"Info.TXT\xff";
+            wire.push(txt_label.len() as u8);
+            wire.extend_from_slice(txt_label);
+            wire.extend_from_slice(&(0xc000u16 | example_off as u16).to_be_bytes());
+            let rdlen = (wire.len() - rstart) as u16;
+            wire[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+
+            let expected_mbox = wire_labels(&[mbox_label, b"example", b"com"]);
+            let expected_txt = wire_labels(&[txt_label, b"example", b"com"]);
+            let mut expected_rp_rdata = Vec::new();
+            expected_rp_rdata.extend_from_slice(&expected_mbox);
+            expected_rp_rdata.extend_from_slice(&expected_txt);
+
+            let upstream = RawResponseUpstream { response: wire };
+            let proxy = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream,
+            };
+            let q = build_dns_query(0x4403, "host.example.com", DNS_TYPE_RP);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let reply = strict_parse_dns_message(&out.response_wire)
+                .expect("RP with dotted and non-UTF-8 labels must parse strictly");
+            assert!(!reply.saw_compression_pointer);
+            assert_eq!(reply.flags & 0x000f, RCODE_NOERROR);
+            assert_eq!(reply.answers.len(), 1);
+            assert_eq!(reply.answers[0].rdata_raw, expected_rp_rdata);
+            assert_eq!(
+                reply.answers[0].rdata_names,
+                vec![expected_mbox, expected_txt]
+            );
+        }
+
+        // 4. Documented CNAME asymmetry: CNAME still uses the dotted-string decoder, so a
+        //    non-UTF-8 CNAME target returns SERVFAIL while a mixed-case CNAME is lower-cased.
+        {
+            let mut bad_cname_rdata = Vec::new();
+            encode_raw_labels(
+                &mut bad_cname_rdata,
+                &[b"raw\xfftarget", b"example", b"com"],
+            );
+            let bad_wire = build_raw_dns_response_single_answer(
+                0x4404,
+                &[b"api", b"example", b"com"],
+                DNS_TYPE_A,
+                &[b"api", b"example", b"com"],
+                DNS_TYPE_CNAME,
+                &bad_cname_rdata,
+            );
+            assert!(matches!(
+                DnsMessage::parse(&bad_wire),
+                Err(DnsError::MalformedMessage(_))
+            ));
+            let upstream = RawResponseUpstream { response: bad_wire };
+            let proxy = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream,
+            };
+            let q = build_dns_query(0x4404, "api.example.com", DNS_TYPE_A);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, 0x4404);
+            assert_eq!(resp.rcode(), RCODE_SERVFAIL);
+            assert!(out.learned_allowances.is_empty());
+
+            let mut mixed_cname_rdata = Vec::new();
+            encode_raw_labels(
+                &mut mixed_cname_rdata,
+                &[b"Target", b"CDN", b"Example", b"COM"],
+            );
+            let mixed_wire = build_raw_dns_response_single_answer(
+                0x4405,
+                &[b"api", b"example", b"com"],
+                DNS_TYPE_A,
+                &[b"api", b"example", b"com"],
+                DNS_TYPE_CNAME,
+                &mixed_cname_rdata,
+            );
+            let upstream_mixed = RawResponseUpstream {
+                response: mixed_wire,
+            };
+            let proxy_mixed = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream_mixed,
+            };
+            let q_mixed = build_dns_query(0x4405, "api.example.com", DNS_TYPE_A);
+            let out_mixed = proxy_mixed.handle_query(
+                &q_mixed,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let reply_mixed = strict_parse_dns_message(&out_mixed.response_wire)
+                .expect("mixed-case CNAME reply must parse strictly");
+            assert!(!reply_mixed.saw_compression_pointer);
+            assert_eq!(
+                reply_mixed.answers[0].rdata_names,
+                vec![wire_labels(&[b"target", b"cdn", b"example", b"com"])]
+            );
+        }
+    }
+
+    #[test]
+    fn query_with_forward_or_header_pointer_qname_returns_formerr_without_upstream() {
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let policy = EgressPolicy::allow_domains(["*.example.com", "a"]);
+
+        // 1. Sandbox query whose QNAME is a forward pointer (0xc0 0x12) pointing to a valid
+        //    owner name in an additional record right after the question. If forward pointers
+        //    were followed, this would parse cleanly as a query for `good.example.com`.
+        {
+            let mut query = Vec::new();
+            query.extend_from_slice(&0x4501u16.to_be_bytes());
+            query.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+            query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            query.extend_from_slice(&0u16.to_be_bytes());
+            query.extend_from_slice(&0u16.to_be_bytes());
+            query.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+            // Question at offset 12: QNAME is 2-byte pointer to offset 18 (Additional 1's owner).
+            let target_off = 12usize + 2 + 4;
+            assert_eq!(target_off, 18);
+            query.extend_from_slice(&(0xc000u16 | target_off as u16).to_be_bytes());
+            query.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+            query.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            assert_eq!(query.len(), target_off);
+            // Additional 1: valid TXT record owned by `good.example.com`
+            encode_raw_labels(&mut query, &[b"good", b"example", b"com"]);
+            query.extend_from_slice(&16u16.to_be_bytes()); // TXT
+            query.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            query.extend_from_slice(&0u32.to_be_bytes());
+            query.extend_from_slice(&0u16.to_be_bytes());
+
+            assert!(matches!(
+                DnsMessage::parse(&query),
+                Err(DnsError::MalformedMessage(_))
+            ));
+            let upstream = MockUpstreamResolver::new();
+            let proxy = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream,
+            };
+            let out = proxy.handle_query(
+                &query,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, 0);
+            assert_eq!(resp.rcode(), RCODE_FORMERR);
+            assert!(resp.questions.is_empty());
+            assert!(upstream.observed_queries().is_empty());
+        }
+
+        // 2. Sandbox query whose QNAME is a pointer into the 12-byte header (0xc0 0x00).
+        //    Header bytes 0..3 are `[1, b'a', 0]` (id = 0x0161, flags = 0x0000), so offset 0
+        //    would decode as the valid domain name `"a"` if header pointers were followed.
+        {
+            let mut query = Vec::new();
+            query.extend_from_slice(&[1, b'a']); // id = 0x0161 -> label [1]a
+            query.extend_from_slice(&0x0000u16.to_be_bytes()); // flags -> terminating [0]
+            query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            query.extend_from_slice(&0u16.to_be_bytes());
+            query.extend_from_slice(&0u16.to_be_bytes());
+            query.extend_from_slice(&0u16.to_be_bytes());
+            // Question at offset 12: QNAME points to offset 0 inside the header.
+            query.extend_from_slice(&0xc000u16.to_be_bytes());
+            query.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+            query.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+            assert!(matches!(
+                DnsMessage::parse(&query),
+                Err(DnsError::MalformedMessage(_))
+            ));
+            let upstream = MockUpstreamResolver::new();
+            let proxy = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream,
+            };
+            let out = proxy.handle_query(
+                &query,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, 0);
+            assert_eq!(resp.rcode(), RCODE_FORMERR);
+            assert!(resp.questions.is_empty());
+            assert!(upstream.observed_queries().is_empty());
+        }
+    }
+
+    #[test]
+    fn compression_chain_of_100_single_label_pointers_parses_and_relays() {
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let policy = EgressPolicy::allow_domains(["z"]);
+
+        // Build a valid DNS reply containing a chain of 100 single-label names each ending in a
+        // backward pointer to the previous one (100 jumps, 101 labels, 203 wire octets <= 255):
+        // - Question: base single-label name `[1]z[0]` (offset 12)
+        // - Answer 1..=100: TXT RRs whose owner is `[1]<ch>` + ptr(prev_owner)
+        // - Answer 101: PTR RR whose RDATA is a pointer to Answer 100's owner (101 jumps ->
+        //   exercises `expand_wire_name_bounded` as well as `decode_dns_name_bounded`).
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&0x4601u16.to_be_bytes());
+        wire.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        wire.extend_from_slice(&101u16.to_be_bytes()); // ANCOUNT=101
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut prev_off = wire.len(); // 12
+        wire.extend_from_slice(&[1, b'z', 0]);
+        wire.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+        let mut expected_labels_rev: Vec<u8> = vec![b'z'];
+        for i in 0..100usize {
+            let ch = b'a' + (i % 26) as u8;
+            expected_labels_rev.push(ch);
+            let owner_off = wire.len();
+            wire.push(1);
+            wire.push(ch);
+            wire.extend_from_slice(&(0xc000u16 | prev_off as u16).to_be_bytes());
+            prev_off = owner_off;
+            wire.extend_from_slice(&16u16.to_be_bytes()); // TXT
+            wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            wire.extend_from_slice(&60u32.to_be_bytes());
+            wire.extend_from_slice(&0u16.to_be_bytes());
+        }
+        // Answer 101: PTR owned by `z` whose RDATA points to Answer 100's owner (101 jumps total).
+        wire.extend_from_slice(&0xc00cu16.to_be_bytes());
+        wire.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        wire.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        wire.extend_from_slice(&60u32.to_be_bytes());
+        wire.extend_from_slice(&2u16.to_be_bytes());
+        wire.extend_from_slice(&(0xc000u16 | prev_off as u16).to_be_bytes());
+
+        let expected_labels: Vec<[u8; 1]> =
+            expected_labels_rev.iter().rev().map(|&b| [b]).collect();
+        let expected_dotted = expected_labels
+            .iter()
+            .map(|b| core::str::from_utf8(b).unwrap())
+            .collect::<Vec<_>>()
+            .join(".");
+        let expected_wire: Vec<u8> = {
+            let refs: Vec<&[u8]> = expected_labels.iter().map(|b| b.as_slice()).collect();
+            wire_labels(&refs)
+        };
+        assert_eq!(expected_wire.len(), 203);
+
+        let parsed = DnsMessage::parse(&wire).expect("100-jump chain must parse");
+        assert_eq!(parsed.answers.len(), 101);
+        assert_eq!(parsed.answers[99].name, expected_dotted);
+        assert_eq!(parsed.answers[100].rdata, expected_wire);
+
+        let up_strict = strict_parse_dns_message(&wire).expect("strict parse of 100-jump chain");
+        assert!(up_strict.saw_compression_pointer);
+        assert_eq!(up_strict.answers[99].name, expected_dotted);
+        assert_eq!(
+            up_strict.answers[100].rdata_names,
+            vec![expected_wire.clone()]
+        );
+
+        let upstream = RawResponseUpstream { response: wire };
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let q = build_dns_query(0x4601, "z", DNS_TYPE_PTR);
+        let out = proxy.handle_query(
+            &q,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
+        let reply = strict_parse_dns_message(&out.response_wire)
+            .expect("uncompressed reply for 100-jump chain must parse strictly");
+        assert!(!reply.saw_compression_pointer);
+        assert_eq!(reply.flags & 0x000f, RCODE_NOERROR);
+        assert_eq!(reply.answers[99].name, expected_dotted);
+        assert_eq!(reply.answers[100].rdata_raw, expected_wire);
+        assert_eq!(reply.answers[100].rdata_names, vec![expected_wire]);
+
+        // Also check the exact MAX_DNS_POINTER_JUMPS boundary (127 succeeds, 128 fails).
+        let mut chain_buf = vec![0u8; DNS_HEADER_LEN];
+        let mut last_off = chain_buf.len(); // 12: bare root octet `[0]`
+        chain_buf.push(0);
+        for _ in 0..MAX_DNS_POINTER_JUMPS {
+            let off = chain_buf.len();
+            chain_buf.extend_from_slice(&(0xc000u16 | last_off as u16).to_be_bytes());
+            last_off = off;
+        }
+        let off_127 = last_off;
+        let off_128 = chain_buf.len();
+        chain_buf.extend_from_slice(&(0xc000u16 | off_127 as u16).to_be_bytes());
+
+        let mut cur = off_127;
+        assert_eq!(decode_dns_name(&chain_buf, &mut cur).unwrap(), "");
+        let mut raw_out = Vec::new();
+        let mut cur_raw = off_127;
+        expand_wire_name_bounded(
+            &chain_buf,
+            &mut cur_raw,
+            chain_buf.len(),
+            DNS_HEADER_LEN,
+            &mut raw_out,
+        )
+        .unwrap();
+        assert_eq!(raw_out, vec![0]);
+
+        let mut cur_over = off_128;
+        assert!(matches!(
+            decode_dns_name(&chain_buf, &mut cur_over),
+            Err(DnsError::MalformedMessage("invalid compression pointer"))
+        ));
+        let mut cur_raw_over = off_128;
+        let mut raw_over = Vec::new();
+        assert!(matches!(
+            expand_wire_name_bounded(
+                &chain_buf,
+                &mut cur_raw_over,
+                chain_buf.len(),
+                DNS_HEADER_LEN,
+                &mut raw_over,
+            ),
+            Err(DnsError::MalformedMessage("invalid compression pointer"))
+        ));
     }
 }
