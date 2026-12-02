@@ -20,7 +20,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **Burst recovery** | One flow overshoots a 512 KiB drop-tail queue in slow start (section 8, virtual time); recovery without RTOs (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- burst` (`-- bulk`, `-- netstack`) | Linux 6.18.58 (virtual time; 8 A/B pairs for cost) | `00ed633` | [Below](#recovery-from-a-burst-of-drops-at-a-bounded-queue) |
 | **Slow-start overshoot (Phase 2 Step 9)** | Same-run comparison of today's slow start vs HyStart++ RFC 9406 (`4 ms`) vs lower-floor HyStart++ (`500 us`/`250 us`) vs `1 MiB max_sndbuf` (section 9, 20 interleaved rounds + `guest_tcp_3col` 20 interleaved L2 pairs & full L1–L4) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- slowstart`; `RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=20 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` | Linux 6.18.58 (20 interleaved rounds / pairs) | `net-step9-hystart` (on `1817a7cb`) | [Below](#phase-2-step-9-tcp-slow-start-overshoot-comparison) |
 | **Native arm64** | First arm64 run of `t2_tcp_bench` and `tls_split`, one invocation each (issue `#373`) | `cargo bench -q -p rvisor-kernel-net --bench t2_tcp_bench`, then `--bench tls_split` | Linux 7.0.0 arm64, Neoverse-V1 (1x) | `3cd2f55` | [Below](#native-arm64-run-of-t2_tcp_bench-and-tls_split-issue-373) |
-| **Unix cycle collector** | VFS scan, close-triggered collection and concurrent datagram latency at 1k–100k bystanders | `cargo bench -p rvisor-kernel-net --bench unix_gc` | Linux 7.0.0 x86_64 (3x) | `57216ede` | [Below](#unix-socket-cycle-collector-cost-of-a-collection) |
+| **Unix cycle collector** | VFS scan, close-triggered collection and concurrent datagram latency at 1k–100k bystanders | `cargo bench -p rvisor-kernel-net --bench unix_gc` | Linux 7.0.0 x86_64 (3x, and one later run) | `57216ede` | [Below](#unix-socket-cycle-collector-cost-of-a-collection) |
 
 ---
 
@@ -4086,9 +4086,42 @@ rtt 100000 plain 4949605 5376242 1702 2731 10061 234446 549956 12229/12197/0 122
 scan 100000 rescue 100001 32 3017578 30.18 0 12229/12197/0 12261/12197/0
 ```
 
+Run 4, one more invocation of the same command on the same VM type (192 logical CPUs, Linux 7.0.0-1017-aws, same toolchain) at `8e819e8a`, whose benchmark source is that of `57216ede`. It exited 0. It was made after the tables below were written and is not in their medians or ranges.
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 21980 21.98 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 22762 22.72 32 32/0/0 96/64/0
+loop 1000 self 172910 23134 22468 1.00 1.00 96/64/0 173006/172974/0
+loop 1000 plain 5531046 723 372 0.00 0.00 173006/172974/0 173006/172974/0
+rtt 1000 alone 12929350 0 630 665 2442 957252 1436594 173006/172974/0 173006/172974/0
+rtt 1000 self 2833 370945 2283333 12012333 15725246 16501935 315 173006/172974/0 543951/543919/0
+rtt 1000 plain 4639703 5045000 1824 2823 10408 110996 515523 543951/543919/0 543951/543919/0
+scan 1000 rescue 1001 32 95022 94.93 0 543951/543919/0 543983/543919/0
+scan 10000 empty 10000 32 241977 24.20 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 240044 24.00 32 32/0/0 96/64/0
+loop 10000 self 17071 234317 232273 1.00 1.00 96/64/0 17167/17135/0
+loop 10000 plain 5643411 709 361 0.00 0.00 17167/17135/0 17167/17135/0
+rtt 10000 alone 12987021 0 626 661 1896 441351 1443002 17167/17135/0 17167/17135/0
+rtt 10000 self 2152 38143 1519 74997808 145274755 184996647 239 17167/17135/0 55310/55278/0
+rtt 10000 plain 5463766 5449751 1512 2549 9669 438397 607085 55310/55278/0 55310/55278/0
+scan 10000 rescue 10001 32 351543 35.15 0 55310/55278/0 55342/55278/0
+scan 100000 empty 100000 32 2619791 26.20 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2564880 25.65 32 32/0/0 96/64/0
+loop 100000 self 1526 2621995 2616155 1.00 1.00 96/64/0 1622/1590/0
+loop 100000 plain 5526512 724 370 0.00 0.00 1622/1590/0 1622/1590/0
+rtt 100000 alone 12772860 0 638 672 2044 331536 1419207 1622/1590/0 1622/1590/0
+rtt 100000 self 2000 20992 642 818578419 2514325199 3436785796 38 1622/1590/0 22614/22582/0
+rtt 100000 plain 4794241 5247538 1782 2655 10041 314119 532693 22614/22582/0 22614/22582/0
+scan 100000 rescue 100001 32 2994257 29.94 0 22614/22582/0 22646/22582/0
+```
+
 ### What these numbers show
 
-Tables give the median of three runs, with the minimum and maximum in brackets. Collection and loop times are arithmetic means within each run. A single value means all three runs agreed at the displayed precision.
+Tables give the median of runs 1 to 3, with the minimum and maximum in brackets. Collection and loop times are arithmetic means within each run. A single value means all three runs agreed at the displayed precision.
 
 | Bystanders | Case | ns/collection | ns/live endpoint |
 |---|---|---|---|
@@ -4130,6 +4163,8 @@ Every self-send iteration triggered one full scan and collected one endpoint. Ev
 With the other task collecting, the median p99 was 14.335 ms at N = 1,000 and 15.221 ms at N = 10,000. Under plain contention the corresponding p99s were 3.581 µs and 2.625 µs, and alone they were 0.663 µs and 0.731 µs. At N = 100,000 every collecting run had a p99 above 31 ms. Its range was 31.328–152.423 ms. The 121.095 ms spread exceeds the median gap to either control, so these runs leave the size of that p99 difference unresolved. Median throughput at that N fell from 1,431,154 trips/s alone to 610,640 with plain contention and 130 with back-to-back collections.
 
 At N = 100,000 in run 2, half the round trips completed within 695 ns, yet p99 reached 112.269 ms. The worker completed 6,059 collecting iterations during 2,000 foreground round trips. The p50 alone gives little indication of the time spent waiting in the tail. The spread also exceeds the median gaps for collecting p50 against both controls at N = 1,000, collecting p50 against alone at N = 100,000, and the plain-versus-alone maxima at N = 10,000 and 100,000. Those differences are inconclusive.
+
+**Run 4 against the tables.** Its collection and loop rows are within 3% of the ranges above. Its round-trip rows with the other task collecting are not at the two larger sizes. At N = 10,000 p99 was 74.998 ms and the maximum 184.997 ms, against ranges of 11.492–19.341 ms and 32.010–34.565 ms. At N = 100,000 p99 was 818.578 ms, p99.9 2.514 s and the maximum 3.437 s, against ranges of 31.328–152.423 ms, 65.306–205.413 ms and 94.501–247.931 ms; throughput was 38 trips/s. At N = 1,000 the row is inside the ranges, except its maximum, which is lower at 16.502 ms. Over four runs the collecting p99 at N = 100,000 therefore spans 31 ms to 819 ms. The runs settle that a task collecting back to back delays another task's round trips by milliseconds or more at every size measured; they do not settle by how much. One collection at N = 100,000 takes about 2.6 ms, so the 3.437 s round trip waited through more than a thousand of the other task's collections.
 
 ### Not measured
 
