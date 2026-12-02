@@ -1447,6 +1447,8 @@ mod tests {
             total_memory_mib: 65_536,
             total_cpu_millis: 16_000,
             has_kvm: true,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable,
             reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
             gpu_count: 1,
@@ -1711,6 +1713,62 @@ mod tests {
         bad[12] ^= 0xFF;
         let mut fresh = MembershipStateMachine::default();
         assert!(fresh.restore_snapshot(&bad).is_err());
+    }
+
+    #[test]
+    fn join_command_and_snapshot_keep_the_capability_bits_in_the_byte_that_held_has_kvm() {
+        let join = |has_kvm, vivid, vivid_partial_restore| MembershipCommand::Join {
+            negotiated_protocol_version: 1,
+            identity: "w-vivid".into(),
+            listen_addr: "10.1.2.3:8080".into(),
+            tunnel_addr: String::new(),
+            probe: HostProbe {
+                has_kvm,
+                vivid,
+                vivid_partial_restore,
+                ..sample_probe(false)
+            },
+            locality: Locality::new("eu-central-1", "eu-central-1a", "vpc-eu"),
+            lease_duration_ms: 20_000,
+            fence_margin_ms: 4_000,
+            tunnel_key: [0x5A; 32],
+            telemetry_interval_ms: 2_500,
+        };
+
+        // A command written when the byte was `has_kvm` alone (0 or 1) is the same bytes now.
+        let plain = join(false, false, false).encode().unwrap();
+        let kvm = join(true, false, false).encode().unwrap();
+        let differing: Vec<usize> = (0..plain.len()).filter(|&i| plain[i] != kvm[i]).collect();
+        let [at] = differing[..] else {
+            panic!("has_kvm changes {} bytes", differing.len());
+        };
+        assert_eq!((plain[at], kvm[at]), (0, 1));
+
+        for (has_kvm, vivid, partial, byte) in [
+            (false, false, false, 0),
+            (true, false, false, 1),
+            (true, true, false, 3),
+            (true, true, true, 7),
+        ] {
+            let cmd = join(has_kvm, vivid, partial);
+            let bytes = cmd.encode().unwrap();
+            assert_eq!(bytes[at], byte);
+            assert_eq!(MembershipCommand::decode(&bytes).unwrap(), cmd);
+        }
+        for byte in [2, 4, 8] {
+            let mut bytes = kvm.clone();
+            bytes[at] = byte;
+            assert!(MembershipCommand::decode(&bytes).is_err(), "{byte}");
+        }
+
+        let mut sm = MembershipStateMachine::default();
+        sm.apply(1, LeaderTerm(1), &join(true, true, true).encode().unwrap());
+        let mut restored = MembershipStateMachine::default();
+        restored
+            .restore_snapshot(&sm.encode_snapshot().unwrap())
+            .unwrap();
+        let probe = &restored.get_worker(1).unwrap().probe;
+        assert!(probe.has_kvm && probe.vivid && probe.vivid_partial_restore);
     }
 
     #[test]

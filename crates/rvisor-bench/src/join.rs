@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, FrameHeader, HashAlgorithm, JobId,
-    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnSource, WorkerMessage, negotiate_protocol_version,
+    JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, WorkerMessage, negotiate_protocol_version,
 };
 
 use crate::drain::{ChildGuard, escape_json, extract_json_f64, extract_json_object, write_atomic};
@@ -544,6 +544,7 @@ fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoin
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 250,
                 memory_mib: 128,

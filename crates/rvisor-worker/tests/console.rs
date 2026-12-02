@@ -28,9 +28,9 @@ use rvisor_protocol::console::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ConsoleAttachRequest, ConsoleReadRequest,
     ConsoleStatus, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostArch, JobId, JobLimits,
-    JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, PlacementRecord,
-    RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
-    TerminateStatus, WardenControlMessage, WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementRecord, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
+    TerminateRequest, TerminateStatus, WardenControlMessage, WorkerMessage,
 };
 
 const LEADER: LeaderTerm = LeaderTerm(3);
@@ -460,6 +460,7 @@ impl Worker {
                 ),
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,
@@ -1565,6 +1566,7 @@ fn bare_job_has_no_console_on_attach_or_output() {
         epoch: EPOCH,
         source: SpawnSource::Bare { spec },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Bare,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

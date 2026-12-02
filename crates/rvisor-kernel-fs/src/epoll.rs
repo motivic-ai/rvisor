@@ -34,7 +34,7 @@ use rvisor_kernel_task::{Deadline, DeferredAction, TaskTables, WaitKind, WaitRes
 
 use crate::abi::{PollEvents, Stat};
 use crate::fd_table::FdTable;
-use crate::file::{FileReleaseHook, PinnedFile};
+use crate::file::{FileReleaseHook, PinnedFile, PollPin};
 use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps, ReadinessListener};
 use crate::pipe::TaskWaitGuard;
@@ -490,6 +490,23 @@ struct EpollGraph {
     parents: HashMap<u64, HashMap<u64, usize>>,
 }
 
+/// Pin `fh` for one readiness check through a registration, which holds a handle and no
+/// pin. `false` when the registration is stale (the description is dead or gone). A full
+/// poll pin field is momentary and is waited out; it never drops an event.
+fn pin_for_poll(vfs: &Vfs, thread: &RegisteredThread, fh: Handle<FileDescription>) -> bool {
+    loop {
+        let outcome = {
+            let pin = thread.pin();
+            vfs.file_table().try_pin_poll(&pin, fh)
+        };
+        match outcome {
+            PollPin::Pinned => return true,
+            PollPin::Gone => return false,
+            PollPin::Full => core::hint::spin_loop(),
+        }
+    }
+}
+
 impl EpollGraph {
     fn try_add_edge(&mut self, parent: u64, child: u64) -> Result<(), Errno> {
         if parent == child {
@@ -942,16 +959,12 @@ impl EpollRegistry {
         // Verify outside ALL locks whether any candidate is actually ready right now.
         let mut stale_keys: Vec<(u64, u64)> = Vec::new();
         for (key, fh, mask, snapped_gen) in candidates {
-            let pinned = {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, fh)
-            };
-            if !pinned {
+            if !pin_for_poll(vfs, thread, fh) {
                 stale_keys.push((key, snapped_gen));
                 continue;
             }
             let rev = self.poll_file_readiness(vfs, thread, fh, depth + 1, caller);
-            vfs.unpin_file(thread, PinnedFile(fh));
+            vfs.unpin_file_poll(thread, fh);
             if (rev.bits() & (mask | EPOLLERR | EPOLLHUP)) != 0 {
                 return PollEvents::IN | PollEvents::RDNORM;
             }
@@ -1522,15 +1535,11 @@ impl EpollRegistry {
 
         let mut ready_keys = Vec::new();
         for (key, fh, events) in items {
-            let pinned = {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, fh)
-            };
-            if !pinned {
+            if !pin_for_poll(vfs, thread, fh) {
                 continue;
             }
             let rev = self.poll_file_readiness(vfs, thread, fh, depth, caller);
-            vfs.unpin_file(thread, PinnedFile(fh));
+            vfs.unpin_file_poll(thread, fh);
             if (rev.bits() & (events | EPOLLERR | EPOLLHUP)) != 0 {
                 ready_keys.push(key);
             }
@@ -1590,16 +1599,12 @@ impl EpollRegistry {
         // Phase 2 (ZERO locks held): poll current readiness on every candidate!
         let mut polled: Vec<(u64, u64, Option<PollEvents>)> = Vec::with_capacity(candidates.len());
         for (key, fh, snapped_gen) in candidates {
-            let pinned = {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, fh)
-            };
-            if !pinned {
+            if !pin_for_poll(vfs, thread, fh) {
                 polled.push((key, snapped_gen, None));
                 continue;
             }
             let rev = self.poll_file_readiness(vfs, thread, fh, 0, caller);
-            vfs.unpin_file(thread, PinnedFile(fh));
+            vfs.unpin_file_poll(thread, fh);
             polled.push((key, snapped_gen, Some(rev)));
         }
 

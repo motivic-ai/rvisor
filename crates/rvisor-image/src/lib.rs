@@ -14,6 +14,7 @@ pub mod delta;
 pub mod dockerfile;
 pub mod error;
 pub mod executor;
+mod ext4_writer;
 pub mod format;
 pub mod gpu_layer;
 pub mod ingest;
@@ -96,8 +97,9 @@ pub use spec::{
 };
 pub use vivid_disk::{
     DEFAULT_ROOT_DISK_TOOL_TIMEOUT, ROOT_DISK_BLOCK_SIZE, RootDiskOptions, RootDiskOverlayEntry,
-    RootDiskOverlayKind, RootDiskStats, RootDiskTools, build_root_disk, build_root_disk_with_tools,
-    min_root_disk_size, root_disk_key, root_disk_tools, root_disk_tools_in,
+    RootDiskOverlayKind, RootDiskStats, RootDiskTools, RootDiskWriter, build_root_disk,
+    build_root_disk_with_tools, min_root_disk_size, root_disk_key, root_disk_tools,
+    root_disk_tools_in,
 };
 
 #[cfg(test)]
