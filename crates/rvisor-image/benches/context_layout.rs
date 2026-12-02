@@ -542,6 +542,7 @@ impl<'a> PagerWorkload<'a> {
         id: BlobId,
         key: (&'static str, &'static str, u64),
         rep: usize,
+        fetch_unit: Option<usize>,
         results: &mut Results,
     ) {
         let (layout, tree, ms) = key;
@@ -550,6 +551,10 @@ impl<'a> PagerWorkload<'a> {
             let mut config = PagerConfig::new(dir.0.join("cache"));
             // Covers even 20,000 separate tiny files at the default rounded per-job charge.
             config.max_cache_bytes = 8 << 30;
+            if let Some(bytes) = fetch_unit {
+                config.fetch_unit_bytes = bytes;
+            }
+            let unit = config.fetch_unit_bytes;
             let daemon = PagerDaemon::new(config, store.clone()).unwrap();
             let job = JobId::new(1, 1);
             daemon
@@ -599,12 +604,12 @@ impl<'a> PagerWorkload<'a> {
                     requested,
                 ];
                 println!(
-                    "pager_raw,{layout},{tree},{op},{ms},{rep},{pass},{}",
+                    "pager_raw,{layout},{tree},{op},{ms},{rep},{pass},{unit},{}",
                     fields.map(|v| v.to_string()).join(",")
                 );
                 results
                     .pager_rows
-                    .entry(((layout, tree, op, ms), pass))
+                    .entry(((layout, tree, op, ms), pass, unit))
                     .or_default()
                     .push(fields);
             }
@@ -617,7 +622,7 @@ type Key = (&'static str, &'static str, &'static str, u64);
 #[derive(Default)]
 struct Results {
     rows: BTreeMap<Key, Vec<[u64; 18]>>,
-    pager_rows: BTreeMap<(Key, &'static str), Vec<[u64; 18]>>,
+    pager_rows: BTreeMap<(Key, &'static str, usize), Vec<[u64; 18]>>,
     ids: HashMap<(&'static str, &'static str, &'static str), BlobId>,
 }
 
@@ -635,9 +640,9 @@ impl Results {
         for ((layout, tree, op, ms), rows) in self.rows {
             println!("median,{layout},{tree},{op},{ms},3,{}", summary(&rows));
         }
-        for (((layout, tree, op, ms), pass), rows) in self.pager_rows {
+        for (((layout, tree, op, ms), pass, unit), rows) in self.pager_rows {
             println!(
-                "pager_median,{layout},{tree},{op},{ms},3,{pass},{}",
+                "pager_median,{layout},{tree},{op},{ms},3,{pass},{unit},{}",
                 summary(&rows)
             );
         }
@@ -692,7 +697,7 @@ fn main() {
         "record,layout,tree,op,latency_ms,rep,wall_us,cpu_us,commit_wall_us,commit_cpu_us,head,get,range,put,get_B,range_B,put_B,commit_head,commit_get,commit_range,commit_put,commit_get_B,commit_range_B,commit_put_B"
     );
     println!(
-        "pager_record,layout,tree,op,latency_ms,rep,pass,wall_us,cpu_us,sidecar,sidecar_hits,head,get,range,sidecar_B,get_B,range_B,fill,fill_B,resolves,local_span_hits,pager_read_B,cache_blob_files,cache_accounted_B,file_requested_B"
+        "pager_record,layout,tree,op,latency_ms,rep,pass,unit_B,wall_us,cpu_us,sidecar,sidecar_hits,head,get,range,sidecar_B,get_B,range_B,fill,fill_B,resolves,local_span_hits,pager_read_B,cache_blob_files,cache_accounted_B,file_requested_B"
     );
     let opts = ContextUploadOptions::default();
     let mut cases = vec![
@@ -747,13 +752,18 @@ fn main() {
                                     read(&tree, read_op, &store, id),
                                 );
                             }
-                            pager_workload.measure(
-                                &store,
-                                id,
-                                (label, name, latency),
-                                rep + 1,
-                                &mut results,
-                            );
+                            let mut units = [None, Some(256 * 1024)];
+                            units.rotate_left(rep % 2);
+                            for unit in units {
+                                pager_workload.measure(
+                                    &store,
+                                    id,
+                                    (label, name, latency),
+                                    rep + 1,
+                                    unit,
+                                    &mut results,
+                                );
+                            }
                         }
                         verify(&tree, op, &store.inner, id);
                     }
