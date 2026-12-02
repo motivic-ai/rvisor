@@ -204,7 +204,7 @@ pub enum Opcode {
     QueueGet = 0x0202,
     QueueAck = 0x0203,
     QueueNack = 0x0204,
-    QueueStatsV2 = 0x0206,
+    QueueStats = 0x0206,
     QueuePeek = 0x0207,
 
     // Dict (0x03xx)
@@ -267,7 +267,7 @@ impl Opcode {
             0x0202 => Some(Self::QueueGet),
             0x0203 => Some(Self::QueueAck),
             0x0204 => Some(Self::QueueNack),
-            0x0206 => Some(Self::QueueStatsV2),
+            0x0206 => Some(Self::QueueStats),
             0x0207 => Some(Self::QueuePeek),
 
             0x0301 => Some(Self::DictGet),
