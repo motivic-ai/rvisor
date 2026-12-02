@@ -11932,3 +11932,195 @@ wall time: 30 s of TRACE_BUDGET_S=900
 ```
 
 </details>
+
+## Device memory residue between processes, and the cost of overwriting the card (2026-12-02, L40S, driver 615.71.09)
+
+For the scrub a worker has to run on a GPU slot between two jobs (issue 2306): does device memory that one
+process wrote come back to the next process that allocates, and what does zeroing and reading back all of it cost.
+
+- **Commands (two invocations, back to back):** `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh 4096`, then
+  `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh max`, each with its output redirected to a file. The
+  script compiles `tools/native_gpu_probe/residue.c` with `cc -O2` against the CUDA driver API and runs it.
+- **Commit:** the script and the probe of `7d308177` on this branch, copied to the host; the author compared the
+  two files' sha256 on the host with the commit's before the run. Nothing else of the repository is used.
+- **Machine:** a shared x86-64 cloud virtual machine with one NVIDIA L40S (46,068 MiB), Linux 7.0.0-1017-aws,
+  NVIDIA driver 615.71.09, CUDA toolkit 13.4 headers. `memory.used` read 0 MiB
+  before each invocation, and by the author's account nothing else used the card during them. Not bare metal.
+- **What the probe does.** `fill` allocates with `cuMemAlloc` and writes a marker into every 4 KiB (512 words,
+  each the marker XOR its index, so a page that came back at another address would still be recognised). `scan`
+  allocates the same size and reads all of it without writing first. `sweep` allocates everything `cuMemAlloc`
+  will give, in pieces from 1 GiB down to 2 MiB, and reads it. `scrub` allocates the same way, sets every word to
+  zero on the device (`cuMemsetD32`), and reads all of it back. `verify` is the control: a fill read back from the
+  same allocation.
+
+### Result
+
+`max` is the card's free memory less 512 MiB, rounded down to 64 MiB: 44,544 MiB here. The 4,096 MiB invocation
+found the same: its control matched all 536,870,912 words and every other read found 0.
+
+| step, whole card | what the read found |
+|---|---|
+| control: fill, read the same allocation | all 5,838,471,168 words carry the marker (11,403,264 runs of 4 KiB) |
+| scan before any fill | 0 words that are not zero |
+| fill, exit without freeing; scan in a new process | 0 |
+| fill, free, exit; scan in a new process | 0 |
+| fill, `SIGKILL`; scan in a new process | 0 |
+| fill, free, allocate again and scan in the same process | 0 |
+| fill and exit; sweep of everything allocatable in a new process (45,102 MiB in 48 pieces) | 0; the read took 9.1 s |
+| fill and exit; scrub in a new process | 45,102 MiB set to zero in 69 ms, read back in 9.2 s, 0 words not zero |
+| sweep after the scrub | 0 |
+
+`cuMemGetInfo` reported 45,539 MiB in total and 45,105 MiB free in a process that holds only its context. The
+pieces covered 45,102 MiB or 45,104 MiB and left 3.6 MiB or 1.6 MiB free. `memory.used` read 0 MiB at each of
+the script's readings between processes.
+
+### What it decides
+
+- **On this card and driver, `cuMemAlloc` did not hand a process any word a previous allocation had written,**
+  in five cases at two sizes: the writer exited without freeing, freed, or was killed, and also within one process
+  after a free. The control shows the scan would have seen the marker. This is a sample on one card and one driver
+  version. It is not a statement by the driver's vendor and the scrub does not rely on it.
+- **A scrub that zeroes and reads back everything allocatable costs about 9.2 s on a 46 GiB card,** nearly all of
+  it the read-back over the bus (about 4.8 GiB/s here); the device-side zeroing is 69 ms. The guarantee such a
+  scrub gives is its own coverage: every byte the next process can get from `cuMemAlloc` in pieces of 2 MiB or
+  more was written as zero and read as zero.
+- **Interim choice for the worker's scrub timeout: 60 s per slot** on this card, about six times the measured
+  scrub with a context start. Interim because it rests on two invocations on one shared machine.
+
+### Not answered by this run
+
+- Memory from `cuMemAllocManaged` (UVM), pinned host memory, the 1.6 to 3.6 MiB left free below 2 MiB, and any
+  state the driver or the card keeps outside allocatable memory (the context's own 434 MiB among it).
+- Whether the zeroing happens when memory is freed or when it is allocated; both fit the output.
+- A read while the writer is still alive, two contexts at once, another card or driver version, MIG, bare metal.
+- A verification on the device instead of a read-back over the bus, which would be the way to shorten the scrub.
+- Anything through the warden and the broker: the probe is a native process.
+- An earlier pair of invocations of the probe before it had the control gave the same counts; they are not part
+  of this record.
+
+<details>
+<summary>Raw output of the two invocations, verbatim except that absolute paths are replaced by `<cuda>`, `<tools>` and `<tmp>` (click to expand)</summary>
+
+```text
+######## native_gpu_residue.sh 4096
+2026-12-02T20:07:38Z
+Linux 7.0.0-1017-aws x86_64
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- cc -O2 -I<cuda>/include <tools>/native_gpu_probe/residue.c -o <tmp>/residue -L<cuda>/lib64/stubs -lcuda
+exit=0
+--- <tmp>/residue verify 4096
+FILLED mib=4096
+VERIFY mib=4096 words=536870912 nonzero_words=536870912 marked_words=536870912 marked_4k=1048576 first_nonzero_offset=0
+exit=0
+--- <tmp>/residue scan 4096
+SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill 4096 exit
+FILLED mib=4096
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue scan 4096
+SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill 4096 free
+FILLED mib=4096
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue scan 4096
+SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill 4096 kill
+FILLED mib=4096
+<tools>/native_gpu_residue.sh: line 20: 671854 Killed                  timeout 600 "$@"
+exit=137
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue scan 4096
+SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue reuse 4096
+FILLED mib=4096
+SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill 4096 exit
+FILLED mib=4096
+exit=0
+--- <tmp>/residue sweep
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 set_ms=0 read_ms=9110
+SWEPT mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill 4096 exit
+FILLED mib=4096
+exit=0
+--- <tmp>/residue scrub
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 set_ms=69 read_ms=9109
+SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue sweep
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=0 read_ms=9121
+SWEPT mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+
+######## native_gpu_residue.sh max
+2026-12-02T20:08:20Z
+Linux 7.0.0-1017-aws x86_64
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- cc -O2 -I<cuda>/include <tools>/native_gpu_probe/residue.c -o <tmp>/residue -L<cuda>/lib64/stubs -lcuda
+exit=0
+--- <tmp>/residue verify max
+FILLED mib=44544
+VERIFY mib=44544 words=5838471168 nonzero_words=5838471168 marked_words=5838471168 marked_4k=11403264 first_nonzero_offset=0
+exit=0
+--- <tmp>/residue scan max
+SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill max exit
+FILLED mib=44544
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue scan max
+SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill max free
+FILLED mib=44544
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue scan max
+SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill max kill
+FILLED mib=44544
+<tools>/native_gpu_residue.sh: line 20: 696058 Killed                  timeout 600 "$@"
+exit=137
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue scan max
+SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue reuse max
+FILLED mib=44544
+SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill max exit
+FILLED mib=44544
+exit=0
+--- <tmp>/residue sweep
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=0 read_ms=9094
+SWEPT mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+--- <tmp>/residue fill max exit
+FILLED mib=44544
+exit=0
+--- <tmp>/residue scrub
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=69 read_ms=9161
+SCRUBBED mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+--- <tmp>/residue sweep
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=0 read_ms=9114
+SWEPT mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0
+NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+```
+
+</details>
