@@ -1473,10 +1473,11 @@ impl PlanBuilder {
             && self.last_resident_key == file_key
             && let Some(RamPiece::Resident {
                 image_offset: prev_off,
+                file: prev_file,
                 file_offset: prev_foff,
                 len: prev_len,
-                ..
             }) = self.pieces.last_mut()
+            && Arc::ptr_eq(prev_file, &file)
             && *prev_off + *prev_len == image_offset
             && *prev_foff + *prev_len == file_offset
         {
@@ -2988,6 +2989,31 @@ mod tests {
         assert!(!Arc::ptr_eq(
             &kept_or_later(&kept, later(), Err(failed)),
             &kept
+        ));
+    }
+
+    #[test]
+    fn contiguous_pieces_coalesce_only_on_one_descriptor() {
+        let dir = TempDir::new("no-coalesce");
+        let path = dir.0.join("cache-file");
+        let page = EXTENT_PAGE_SIZE;
+        fs::write(&path, pattern_bytes(3 * page as usize, 5)).unwrap();
+        let (blob, _) = MemoryStore::new().put_data(b"x").unwrap();
+        let unlocked = Arc::new(File::open(&path).unwrap());
+        let key = file_identity(&unlocked).map(|id| (blob, id));
+        let locked = Arc::new(File::open(&path).unwrap());
+        locked.try_lock_shared().unwrap();
+
+        let mut builder = PlanBuilder::default();
+        builder.push_resident(0, Arc::clone(&unlocked), 0, page, key);
+        builder.push_resident(page, Arc::clone(&unlocked), page, page, key);
+        assert_eq!(builder.pieces.len(), 1);
+        // The same file through the descriptor that holds the lock: its piece must keep it.
+        builder.push_resident(2 * page, locked, 2 * page, page, key);
+        assert_eq!(builder.pieces.len(), 2);
+        assert!(matches!(
+            File::open(&path).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
         ));
     }
 
