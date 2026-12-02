@@ -26,8 +26,8 @@ pub use build_fetch::{
     parse_build_version,
 };
 pub use cache::{
-    CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
-    PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode, file_charge,
+    CacheAccountingMode, CacheConfig, CacheStats, JOB_CHARGE_UNIT, LazyVerifyFailureHook,
+    PagerBlobStore, PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode, file_charge,
 };
 pub use client::{PAGER_CLIENT_SPIN_BUDGET, PagerClient, ResolvedRange, default_pager_ring_config};
 pub use daemon::{PagerAdminClient, PagerConfig, PagerDaemon, run_pager_main};

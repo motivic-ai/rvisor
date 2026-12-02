@@ -16,8 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_LEAF_SIZE, ExternalRangeStore,
-    LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
+    BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_FILL_UNIT, DEFAULT_LEAF_SIZE,
+    ExternalRangeStore, LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
 };
 use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig};
@@ -76,7 +76,9 @@ pub struct PagerConfig {
     /// Optional per-tenant byte budget for the external bucket cache
     /// (`<cache_dir>/ext/<tenant>/`; default `None` = unlimited).
     pub max_ext_tenant_bytes: Option<u64>,
-    /// Runtime fetch unit in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
+    /// Fill unit of the blob cache in bytes (default [`DEFAULT_FILL_UNIT`], one blob). The
+    /// external bucket cache, whose objects are not packed blobs, fills in units of this size or
+    /// [`DEFAULT_FETCH_UNIT`], whichever is smaller.
     pub fetch_unit_bytes: usize,
     /// Cryptographic leaf verification mode (default [`VerifyMode::Eager`]).
     pub verify_mode: VerifyMode,
@@ -136,7 +138,7 @@ impl PagerConfig {
             accounting_mode: CacheAccountingMode::FullBlob,
             max_ext_cache_bytes: None,
             max_ext_tenant_bytes: None,
-            fetch_unit_bytes: DEFAULT_FETCH_UNIT,
+            fetch_unit_bytes: DEFAULT_FILL_UNIT,
             verify_mode: VerifyMode::Eager,
             freshness_window_f_ms: DEFAULT_FRESHNESS_WINDOW_F_MS,
             upload_leaf_size: DEFAULT_LEAF_SIZE,
@@ -344,7 +346,7 @@ impl PagerDaemon {
         let uploader = PagerUploader::new(upload_cfg, Arc::clone(&store));
         let external = ExternalCache::with_budgets(
             &config.cache_dir,
-            config.fetch_unit_bytes,
+            config.fetch_unit_bytes.min(DEFAULT_FETCH_UNIT),
             config.max_ext_cache_bytes,
             config.max_ext_tenant_bytes,
             external_fetcher,
@@ -1178,7 +1180,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut accounting_mode = CacheAccountingMode::FullBlob;
     let mut max_ext_cache_bytes: Option<u64> = None;
     let mut max_ext_tenant_bytes: Option<u64> = None;
-    let mut fetch_unit_bytes: usize = DEFAULT_FETCH_UNIT;
+    let mut fetch_unit_bytes: usize = DEFAULT_FILL_UNIT;
     let mut verify_mode = VerifyMode::Eager;
     let mut freshness_window_f_ms: u64 = DEFAULT_FRESHNESS_WINDOW_F_MS;
     let mut exit_after_ms: Option<u64> = None;
