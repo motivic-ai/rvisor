@@ -71,6 +71,7 @@ fn warm_pool_dedup_charges_shared_blob_once_per_tenant() {
     let (blob, data) = make_blob(&store, 0x11, MIB as usize);
 
     let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = UNIT as usize;
     cfg.max_cache_bytes = 16 * MIB;
     cfg.max_job_bytes = Some(4 * MIB);
     cfg.max_tenant_bytes = Some(MIB + MIB / 2); // 1.5 MiB: fits 1 blob, rejects 2+
@@ -127,6 +128,7 @@ fn distinct_blob_tenant_bound_enforced_without_starving_other_tenant() {
     let (blob_b2, data_b2) = make_blob(&store, 0x32, MIB as usize);
 
     let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = UNIT as usize;
     cfg.max_cache_bytes = 16 * MIB;
     cfg.max_job_bytes = Some(8 * MIB);
     cfg.max_tenant_bytes = Some(2 * MIB);
@@ -173,6 +175,7 @@ fn refcount_release_only_refunds_when_last_job_of_tenant_releases() {
     let (blob2, data2) = make_blob(&store, 0x42, MIB as usize);
 
     let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = UNIT as usize;
     cfg.max_cache_bytes = 16 * MIB;
     cfg.max_job_bytes = Some(4 * MIB);
     cfg.max_tenant_bytes = Some(MIB);
@@ -220,6 +223,7 @@ fn evicted_generation_stays_charged_to_tenant_until_holding_job_releases() {
     let (blob3, _) = make_blob(&store, 0x53, MIB as usize);
 
     let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = UNIT as usize;
     // Tight global cache budget (1 MiB) so resolving `filler` evicts unpinned `blob1`.
     cfg.max_cache_bytes = MIB;
     cfg.max_job_bytes = Some(4 * MIB);
@@ -289,6 +293,7 @@ fn sparse_present_units_accounting_and_concurrent_fault_dedup_and_restart_recove
     // 1. Under default FullBlob mode, a 1 MiB tenant/job budget rejects the 16 MiB blob.
     {
         let mut full_cfg = CacheConfig::new(tmp.path().join("cache-full"));
+        full_cfg.fetch_unit_bytes = UNIT as usize;
         full_cfg.max_cache_bytes = 32 * MIB;
         full_cfg.max_job_bytes = Some(MIB);
         full_cfg.max_tenant_bytes = Some(MIB);
@@ -310,6 +315,7 @@ fn sparse_present_units_accounting_and_concurrent_fault_dedup_and_restart_recove
     let sparse_dir = tmp.path().join("cache-sparse");
     {
         let mut cfg = CacheConfig::new(&sparse_dir);
+        cfg.fetch_unit_bytes = UNIT as usize;
         cfg.max_cache_bytes = 32 * MIB;
         cfg.max_job_bytes = Some(MIB);
         cfg.max_tenant_bytes = Some(MIB);
@@ -389,6 +395,7 @@ fn sparse_present_units_accounting_and_concurrent_fault_dedup_and_restart_recove
     // 3. Restart recovery under PresentUnits preserves accurate sparse accounting!
     {
         let mut cfg = CacheConfig::new(&sparse_dir);
+        cfg.fetch_unit_bytes = UNIT as usize;
         cfg.max_cache_bytes = 32 * MIB;
         cfg.max_job_bytes = Some(2 * MIB);
         cfg.max_tenant_bytes = Some(MIB + 2 * UNIT); // 1.5 MiB
@@ -424,6 +431,7 @@ fn pager_daemon_end_to_end_tenant_bound_and_admin_stats() {
     let (blob4, data4) = make_blob(&store, 0x74, MIB as usize);
 
     let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = UNIT as usize;
     cfg.max_cache_bytes = 16 * MIB;
     cfg.max_job_bytes = Some(8 * MIB);
     cfg.max_tenant_bytes = Some(2 * MIB);
@@ -564,6 +572,7 @@ fn present_units_partial_tail_unit_caps_at_blob_size_without_overcharge() {
 
     // Budget equals exact blob length (UNIT + 4096), strictly less than 2 * UNIT.
     let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = UNIT as usize;
     cfg.max_cache_bytes = 4 * MIB;
     cfg.max_job_bytes = Some(partial_blob_len);
     cfg.max_tenant_bytes = Some(partial_blob_len);
@@ -618,6 +627,7 @@ fn late_register_job_tenant_preserves_shared_refcount_and_exact_costs() {
     let (filler, _) = make_blob(&store, 0x93, (2 * MIB) as usize);
 
     let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = UNIT as usize;
     // 2 MiB cache so resolving `filler` evicts unpinned `blob_detached`.
     cfg.max_cache_bytes = 2 * MIB;
     cfg.max_job_bytes = Some(8 * MIB);
@@ -690,6 +700,7 @@ fn migrate_job_tenant_transfers_exact_bytes_across_modes_and_detached_gens() {
         let (filler, _) = make_blob(&store, 0xa3, (2 * MIB) as usize);
 
         let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+        cfg.fetch_unit_bytes = UNIT as usize;
         cfg.max_cache_bytes = 2 * MIB;
         cfg.max_job_bytes = Some(8 * MIB);
         cfg.max_tenant_bytes = Some(8 * MIB);
@@ -737,6 +748,7 @@ fn migrate_job_tenant_transfers_exact_bytes_across_modes_and_detached_gens() {
         let (filler, _) = make_blob(&store, 0xb3, MIB as usize);
 
         let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+        cfg.fetch_unit_bytes = UNIT as usize;
         cfg.max_cache_bytes = MIB;
         cfg.max_job_bytes = Some(8 * MIB);
         cfg.max_tenant_bytes = Some(8 * MIB);

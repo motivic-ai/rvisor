@@ -52,8 +52,9 @@ pub use records::{
     PreemptionOutcome, canonical_mesh_ids, validate_mesh_ids,
 };
 pub use warden::{
-    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
-    WardenStartFromManifest, WardenStatus, WardenTerminate,
+    LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_QUIESCE_TIMEOUT_MS, WardenControlMessage,
+    WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest,
+    WardenStatus, WardenTerminate,
 };
 pub use worker::{
     AdmitDecision, AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CancelRequest,

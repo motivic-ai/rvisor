@@ -248,7 +248,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                     );
                     http_json(
                         "201 Created",
-                        r#"{"job_id":"job-000000000000001a","state":"running","worker_id":1,"attempt":1,"epoch":1,"control_endpoint":"unix:///tmp/w1","tier":"spot","preemption_outcome":"stop"}"#,
+                        r#"{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001","attempt":1,"epoch":1,"control_endpoint":"unix:///tmp/w1","tier":"spot","preemption_outcome":"stop"}"#,
                         true,
                     )
                 }
@@ -257,25 +257,25 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                     if n < 2 {
                         http_json(
                             "200 OK",
-                            r#"{"job_id":"job-000000000000001a","state":"running","worker_id":1,"attempt":1,"epoch":1}"#,
+                            r#"{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001","attempt":1,"epoch":1}"#,
                             true,
                         )
                     } else {
                         http_json(
                             "200 OK",
-                            r#"{"job_id":"job-000000000000001a","state":"exited","worker_id":1,"attempt":1,"epoch":1,"exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1700000000000,"exit_count":1}}"#,
+                            r#"{"job_id":"job-000000000000001a","state":"exited","worker_id":"worker-0000000000001","attempt":1,"epoch":1,"exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1700000000000,"exit_count":1}}"#,
                             true,
                         )
                     }
                 }
                 ("GET", "/v1/sandboxes") => http_json(
                     "200 OK",
-                    r#"{"sandboxes":[{"job_id":"job-000000000000001a","state":"running","worker_id":1}]}"#,
+                    r#"{"sandboxes":[{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001"}]}"#,
                     true,
                 ),
                 ("GET", "/v1/workers") => http_json(
                     "200 OK",
-                    r#"{"workers":[{"worker_id":1,"state":"ready","endpoint":"127.0.0.1:9000","arch":"x86_64","reclaimable":false,"active_jobs":1}]}"#,
+                    r#"{"workers":[{"worker_id":"worker-0000000000001","state":"ready","endpoint":"127.0.0.1:9000","arch":"x86_64","reclaimable":false,"active_jobs":1}]}"#,
                     true,
                 ),
                 ("POST", "/v1/sandboxes/job-000000000000001a/terminate") => {
@@ -302,7 +302,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                 ),
                 ("POST", "/v1/sandboxes/job-000000000000001a/fork") => http_json(
                     "201 Created",
-                    r#"{"job_id":"job-000000000000001b","state":"running","worker_id":1,"attempt":1,"epoch":1,"tier":"on-demand","preemption_outcome":"move"}"#,
+                    r#"{"job_id":"job-000000000000001b","state":"running","worker_id":"worker-0000000000001","attempt":1,"epoch":1,"tier":"on-demand","preemption_outcome":"move"}"#,
                     true,
                 ),
                 ("GET", "/v1/sandboxes/job-00000000000000z7") => http_json(
@@ -423,7 +423,7 @@ fn accepts_bare_json_arrays_and_step0_plaintext_responses() {
             ("GET", "/healthz") => http_text("200 OK", "ok\n", true),
             ("POST", "/v1/sandboxes") => http_text(
                 "201 Created",
-                "job_id=job-0000000000000007\nstate=running\nworker_id=2\n",
+                "job_id=job-0000000000000007\nstate=running\nworker_id=worker-0000000000002\n",
                 true,
             ),
             ("GET", "/v1/sandboxes/job-0000000000000007") => http_text(
@@ -436,9 +436,11 @@ fn accepts_bare_json_arrays_and_step0_plaintext_responses() {
                 r#"[{"job_id":"job-0000000000000007","state":"exited"}]"#,
                 true,
             ),
-            ("GET", "/v1/workers") => {
-                http_json("200 OK", r#"[{"worker_id":2,"state":"ready"}]"#, true)
-            }
+            ("GET", "/v1/workers") => http_json(
+                "200 OK",
+                r#"[{"worker_id":"worker-0000000000002","state":"ready"}]"#,
+                true,
+            ),
             ("POST", "/v1/sandboxes/job-0000000000000007/terminate") => http_text(
                 "200 OK",
                 "job_id=job-0000000000000007\nstatus=already_exited\n",

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -136,6 +136,9 @@ impl From<File> for Mapped {
 /// touches it, through [`Machine::read_guest_memory`] or a buffer the guest handed a device,
 /// is killed by `SIGSEGV`, and the process with it. Retry what can be retried inside it.
 /// Needs kernel-mode `userfaultfd` on the host.
+///
+/// Pages can also be supplied before the guest touches them, from any thread, through
+/// [`Machine::mapped_memory`]; `resolve` is not called for a page that is there.
 pub struct LazyMapped {
     /// Bytes of memory the guest sees.
     pub len: u64,
@@ -145,21 +148,31 @@ pub struct LazyMapped {
 
 /// A [`LazyMapped`] resolver: `(memory, offset, len)`.
 pub type MappedResolver =
-    Box<dyn FnMut(&MappedMemory<'_>, u64, u64) -> Result<(), PlatformError> + Send>;
+    Box<dyn FnMut(&MappedMemory, u64, u64) -> Result<(), PlatformError> + Send>;
 
 /// What [`Machine::save_mapped`] hands pages to: `(offset, bytes)`.
 pub type MappedSink<'a> = dyn FnMut(u64, &[u8]) -> Result<(), Error> + 'a;
 
-/// What a [`LazyMapped`] resolver supplies pages through. Offsets and lengths are multiples of
-/// the host page size; a page that is already there is left as it is.
-pub struct MappedMemory<'a> {
-    ram: &'a GuestRam,
+/// What the pages of a [`LazyMapped`] device are supplied through: by its resolver, and by any
+/// thread that holds a clone ([`Machine::mapped_memory`]). Offsets and lengths are multiples
+/// of the host page size. A page that is already there is left as it is, so a range may be
+/// supplied twice, by two threads at once, or after the guest wrote to it.
+///
+/// It does not keep the machine's memory: once the machine is dropped every call is refused
+/// with [`PlatformError::InvalidArgument`].
+#[derive(Clone)]
+pub struct MappedMemory {
+    ram: Weak<GuestRam>,
 }
 
-impl MappedMemory<'_> {
+impl MappedMemory {
+    fn ram(&self) -> Result<Arc<GuestRam>, PlatformError> {
+        self.ram.upgrade().ok_or(PlatformError::InvalidArgument)
+    }
+
     /// Copies `bytes` in at `offset`.
     pub fn fill(&self, offset: u64, bytes: &[u8]) -> Result<(), PlatformError> {
-        self.ram.fill(offset, bytes)
+        self.ram()?.fill(offset, bytes)
     }
 
     /// Maps `len` bytes of `file` from `file_offset` privately at `offset`, without a copy.
@@ -170,7 +183,7 @@ impl MappedMemory<'_> {
         file_offset: u64,
         len: u64,
     ) -> Result<(), PlatformError> {
-        self.ram.map_piece(offset, file, file_offset, len)
+        self.ram()?.map_piece(offset, file, file_offset, len)
     }
 }
 
@@ -436,7 +449,7 @@ mod private {
     use crate::ram_image::WatchedImage;
     use crate::serial::Serial8250;
 
-    use super::{BuiltConfig, MachineExit, MmioDeviceSlot, RunControl};
+    use super::{BuiltConfig, MachineExit, MappedMemory, MmioDeviceSlot, RunControl};
 
     pub struct SharedState<A: MachineArch> {
         pub(super) cmdline: String,
@@ -455,6 +468,8 @@ mod private {
         // After `machine`, so no vCPU can wait on a page when the watches end, and before
         // `mem`, so they end while the memory they watch is still mapped.
         pub(super) _device_watches: Vec<MissingWatch>,
+        /// One entry per mapped device: what a [`Mapped::Lazy`] one is supplied through.
+        pub(super) lazy_mapped: Vec<Option<MappedMemory>>,
         // Dropped after `machine` (and after vCPU/device threads join) and before `mem`. Its
         // own drop closes the `RamImage` handle before the watches end.
         pub(super) _missing_watches: Option<WatchedImage>,
@@ -486,6 +501,8 @@ mod private {
     {
         const MAX_VCPUS: u8;
         const VIRTIO_MMIO_SIZE: u64;
+        /// Exclusive end of the guest physical addresses device memory may take.
+        const DEVICE_MEMORY_END: u64;
         const SNAPSHOT_MAGIC: &'static [u8; 8];
 
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
@@ -950,6 +967,7 @@ struct UnbootedMachine<A: private::VividArch> {
     devices: Vec<MmioDeviceSlot>,
     machine: KvmMachine<A>,
     device_watches: Vec<MissingWatch>,
+    lazy_mapped: Vec<Option<MappedMemory>>,
     mem: GuestMemory,
     mmio_specs: Vec<(u64, u32)>,
     has_root_disk: bool,
@@ -1159,22 +1177,29 @@ fn build_unbooted<A: private::VividArch>(
     }
 
     let mut device_watches = Vec::new();
+    let mut lazy_mapped = Vec::new();
     for (index, (mapped, (start, len))) in config.extra.mapped.into_iter().zip(placed).enumerate() {
         let ram = Arc::new(GuestRam::reserve(len).map_err(Error::Platform)?);
-        match mapped {
-            Mapped::File(file) => ram
-                .map_piece(0, file.as_fd(), 0, len)
-                .map_err(Error::Platform)?,
+        lazy_mapped.push(match mapped {
+            Mapped::File(file) => {
+                ram.map_piece(0, file.as_fd(), 0, len)
+                    .map_err(Error::Platform)?;
+                None
+            }
             Mapped::Lazy(LazyMapped { mut resolve, .. }) => {
-                let watched = Arc::clone(&ram);
+                let memory = MappedMemory {
+                    ram: Arc::downgrade(&ram),
+                };
+                let watched = memory.clone();
                 let watch = ram
                     .watch_missing(&[(0, len)], move |offset, len| {
-                        resolve(&MappedMemory { ram: &watched }, offset, len)
+                        resolve(&watched, offset, len)
                     })
                     .map_err(Error::Platform)?;
                 device_watches.push(watch);
+                Some(memory)
             }
-        }
+        });
         let ram_slot = u32::try_from(regions.len() + index)
             .map_err(|_| Error::Device("mapped file memory slot overflow"))?;
         machine
@@ -1204,6 +1229,7 @@ fn build_unbooted<A: private::VividArch>(
         devices,
         machine,
         device_watches,
+        lazy_mapped,
         mem,
         mmio_specs,
         has_root_disk,
@@ -1293,6 +1319,7 @@ fn finish_shared<A: private::VividArch>(
         kickers,
         machine: unbooted.machine,
         _device_watches: unbooted.device_watches,
+        lazy_mapped: unbooted.lazy_mapped,
         _missing_watches: missing_watches,
         mem: unbooted.mem,
     })
@@ -1318,7 +1345,14 @@ fn place_mapped<A: private::VividArch>(
         let start = next.ok_or(Error::Device(
             "no guest address available for a mapped file",
         ))?;
-        next = start.checked_add(len);
+        let end = start
+            .raw()
+            .checked_add(len)
+            .filter(|&end| end <= A::DEVICE_MEMORY_END)
+            .ok_or(Error::Device(
+                "a mapped file does not fit in the guest's address space",
+            ))?;
+        next = Some(GuestAddress(end));
         placed.push((start, len));
     }
     Ok(placed)
@@ -1562,6 +1596,14 @@ impl<A: private::VividArch> PreparedMachine<A> {
     /// guest output is lost and later output is discarded.
     pub fn take_agent_channel(&self) -> Option<UnixStream> {
         lock_unpoison(&self.shared.agent_channel_peer).take()
+    }
+
+    /// What the `index`th mapped device is supplied through, for supplying its pages ahead of
+    /// the guest's first touch from any thread, alongside its resolver. `None` for a device
+    /// given as a file, which has nothing left to supply, and for an `index` the machine has
+    /// no mapped device at.
+    pub fn mapped_memory(&self, index: usize) -> Option<MappedMemory> {
+        self.shared.lazy_mapped.get(index).cloned().flatten()
     }
 
     /// Spawns one host thread per device and one per vCPU, and starts executing the guest.
@@ -1832,6 +1874,15 @@ impl<A: private::VividArch> Machine<A> {
     /// the channel for the guest: unread guest output is lost and later output is discarded.
     pub fn take_agent_channel(&self) -> Option<UnixStream> {
         lock_unpoison(&self.shared.agent_channel_peer).take()
+    }
+
+    /// What the `index`th mapped device is supplied through, for supplying its pages ahead of
+    /// the guest's first touch from any thread, alongside its resolver, as on
+    /// [`PreparedMachine::mapped_memory`]. `None` for a device
+    /// given as a file, which has nothing left to supply, and for an `index` the machine has
+    /// no mapped device at.
+    pub fn mapped_memory(&self, index: usize) -> Option<MappedMemory> {
+        self.shared.lazy_mapped.get(index).cloned().flatten()
     }
 
     /// Returns the kernel command line `build` wrote into guest memory. Empty on a restored

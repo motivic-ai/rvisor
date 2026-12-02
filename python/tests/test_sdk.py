@@ -217,7 +217,7 @@ class _MockControlPlane:
                     with parent._lock:
                         active = sum(1 for s in parent.sandboxes.values() if s["state"] == "running")
                     worker: dict[str, Any] = {
-                        "worker_id": 1,
+                        "worker_id": "worker-0000000000001",
                         "state": "ready",
                         "endpoint": "sim://worker-1",
                         "arch": "x86_64",
@@ -299,7 +299,7 @@ class _MockControlPlane:
                     with parent._lock:
                         active = sum(1 for s in parent.sandboxes.values() if s["state"] == "running")
                     worker = {
-                        "worker_id": 1,
+                        "worker_id": "worker-0000000000001",
                         "state": "ready",
                         "endpoint": "sim://worker-1",
                         "arch": "x86_64",
@@ -731,7 +731,7 @@ class _MockControlPlane:
                         sb = {
                             "job_id": jid,
                             "state": "running",
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "attempt": 1,
                             "epoch": 1,
                             "control_endpoint": f"sim://worker-1/{jid}",
@@ -755,7 +755,7 @@ class _MockControlPlane:
                             parent.idempotency[req_id] = jid
 
                     if parent.plaintext_mode:
-                        self._send_text(201, f"job_id={jid}\nstate=running\nworker_id=1\n", force_close=force_close)
+                        self._send_text(201, f"job_id={jid}\nstate=running\nworker_id=worker-0000000000001\n", force_close=force_close)
                     else:
                         self._send_json(201, dict(sb), force_close=force_close)
                     return
@@ -1363,7 +1363,7 @@ class TestTypesAndConfig(unittest.TestCase):
         self.assertEqual(sb.job_id, "job-0010000000000033")
         self.assertEqual(sb.tier, JobTier.SPOT)
 
-        w1 = WorkerInfo.from_dict({"worker_id": 1, "state": "ready", "active_jobs": 4})
+        w1 = WorkerInfo.from_dict({"worker_id": "worker-0000000000001", "state": "ready", "active_jobs": 4})
         self.assertEqual(w1.active_jobs, 4)
         self.assertIsNone(w1.region_id)
         self.assertIsNone(w1.az_id)
@@ -1373,7 +1373,7 @@ class TestTypesAndConfig(unittest.TestCase):
 
         w3 = WorkerInfo.from_dict(
             {
-                "worker_id": 3,
+                "worker_id": "worker-0000000000003",
                 "state": "ready",
                 "region_id": "us-west-2",
                 "az_id": "us-west-2a",
@@ -1390,7 +1390,7 @@ class TestTypesAndConfig(unittest.TestCase):
 
         w_empty = WorkerInfo.from_dict(
             {
-                "worker_id": 4,
+                "worker_id": "worker-0000000000004",
                 "state": "ready",
                 "region_id": "",
                 "az_id": "",
@@ -1471,7 +1471,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertTrue(rvisor.health().ok)
             workers = rvisor.workers()
             self.assertEqual(len(workers), 1)
-            self.assertEqual(workers[0].worker_id, 1)
+            self.assertEqual(workers[0].worker_id, "worker-0000000000001")
 
             # Zero-arg Sandbox() construction + context manager cleanup.
             with rvisor.Sandbox() as sb0:

@@ -8,7 +8,7 @@ import math
 import re
 from typing import Any, Mapping, Sequence
 
-from .ids import parse_job_id
+from .ids import parse_job_id, parse_worker_id
 
 
 BINARY_VERSION: int = 1
@@ -185,6 +185,15 @@ def validate_job_id(job_id: str) -> str:
     return job_id
 
 
+def validate_worker_id(worker_id: str) -> str:
+    """Validate a worker identifier (`worker-` and 13 characters) and return it unchanged."""
+    try:
+        parse_worker_id(worker_id)
+    except ValueError as err:
+        raise ValueError(f"invalid worker_id: {err}") from None
+    return worker_id
+
+
 def validate_request_id(request_id: str) -> str:
     """Validate a 32-hex-character (16-byte) idempotency request ID."""
     trimmed = request_id.strip()
@@ -244,6 +253,13 @@ def _opt_int(data: Mapping[str, Any], *keys: str) -> int | None:
             if isinstance(val, bool):
                 continue
             return int(val)
+    return None
+
+
+def _opt_worker_id(data: Mapping[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        if data.get(key) is not None:
+            return validate_worker_id(data[key])
     return None
 
 
@@ -671,7 +687,7 @@ class SandboxInfo:
     job_id: str
     state: str
     runtime: JobRuntime | None = None
-    worker_id: int | None = None
+    worker_id: str | None = None
     attempt: int | None = None
     epoch: int | None = None
     control_endpoint: str | None = None
@@ -766,7 +782,7 @@ class SandboxInfo:
             job_id=job_id,
             state=state,
             runtime=runtime,
-            worker_id=_opt_int(data, "worker_id"),
+            worker_id=_opt_worker_id(data, "worker_id"),
             attempt=_opt_int(data, "attempt"),
             epoch=_opt_int(data, "epoch"),
             control_endpoint=_opt_str(data, "control_endpoint"),
@@ -830,7 +846,7 @@ class SandboxInfo:
 class WorkerInfo:
     """Worker status returned by `GET /v1/workers`."""
 
-    worker_id: int
+    worker_id: str
     state: str
     endpoint: str | None = None
     arch: str | None = None
@@ -852,7 +868,7 @@ class WorkerInfo:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkerInfo:
-        wid = _opt_int(data, "worker_id", "id")
+        wid = _opt_worker_id(data, "worker_id", "id")
         if wid is None:
             raise ValueError("worker response missing 'worker_id'")
         return cls(

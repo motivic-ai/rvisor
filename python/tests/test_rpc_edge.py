@@ -29,7 +29,8 @@ from rvisor.errors import (
     UnsupportedOperationError,
 )
 from rvisor.rvrpc_runtime import RvrpError, StatusCode
-from rvisor.types import JobTier, PreemptionOutcome
+from rvisor.ids import format_worker_id
+from rvisor.types import CreateMode, JobTier, PreemptionOutcome
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _CRATE_PY = os.path.join(_REPO, "crates", "rvisor-rpc", "python")
@@ -144,6 +145,34 @@ class ConfigTest(unittest.TestCase):
 
         running = info(edge.SandboxState.RUNNING, last_snapshot=b"\xab" * 32)
         self.assertEqual((running.state, running.exit, running.last_snapshot), ("running", None, "ab" * 32))
+        self.assertEqual((running.worker_id, running.attempt, running.epoch), (None, None, None))
+
+        placed = info(edge.SandboxState.RUNNING, worker_id=0x1A2B, attempt=2, epoch=5)
+        self.assertEqual((placed.worker_id, placed.attempt, placed.epoch), (format_worker_id(0x1A2B), 2, 5))
+
+    def test_a_create_and_a_restore_name_the_worker_in_its_text_form(self) -> None:
+        edge = rpc.edge
+        transport = object.__new__(rpc.RpcTransport)
+        asked = dict(
+            request_id="00" * 16, tier=JobTier.ON_DEMAND, preemption_outcome=PreemptionOutcome.MOVE,
+            cpu_millis=None, memory_mib=None, wait_ready=None,
+        )
+
+        def answer(worker_id: int) -> bytes:
+            return edge.CreateSandboxResponse(
+                job_shard=0, job_seq=7, state=edge.SandboxState.RUNNING, deduplicated=False,
+                worker_id=worker_id, attempt=2, epoch=5,
+            ).encode()
+
+        for worker_id, placement in ((0x1A2B, (format_worker_id(0x1A2B), 2, 5)), (0, (None, None, None))):
+            with mock.patch.object(rpc.RpcTransport, "_call", return_value=answer(worker_id)):
+                created = transport.create_sandbox(spec_digest=None, image_digest=None, **asked)
+                cloned = transport.restore_sandbox(
+                    manifest_digest="ab" * 32, mode=CreateMode.CLONE, job_id=None, **asked
+                )
+            for made in (created, cloned):
+                self.assertEqual((made.worker_id, made.attempt, made.epoch), placement)
+        self.assertRegex(format_worker_id(0x1A2B), r"^worker-[0-9a-z]{13}$")
 
     def test_connect_refused_is_transport_error(self) -> None:
         import socket

@@ -368,9 +368,61 @@ fn parses_job_id_and_worker_job_count() {
     let sb_kv = SandboxInfo::from_kv_text("job_id=job-001000000000000c\nstate=running\n").unwrap();
     assert_eq!(sb_kv.job_id, JobId::new(2, 12));
 
-    let w_json = parse_json(r#"{"worker_id":5,"state":"ready","active_jobs":7}"#).unwrap();
+    let w_json =
+        parse_json(r#"{"worker_id":"worker-0000000000005","state":"ready","active_jobs":7}"#)
+            .unwrap();
     let w = WorkerInfo::from_json_value(&w_json).unwrap();
     assert_eq!(w.active_jobs, Some(7));
+}
+
+#[test]
+fn worker_id_is_its_text_form_in_json_and_plain_text() {
+    use rvisor_sdk::{SandboxInfo, WorkerInfo};
+
+    let text = "worker-fzzzzzzzzzzzz";
+    let sb_json = parse_json(&format!(
+        r#"{{"job_id":"job-000g000000000033","state":"running","worker_id":"{text}"}}"#
+    ))
+    .unwrap();
+    let sb = SandboxInfo::from_json_value(&sb_json).unwrap();
+    assert_eq!(sb.worker_id, Some(u64::MAX));
+    assert_eq!(
+        sb.to_json_value().as_object().unwrap().get("worker_id"),
+        Some(&JsonValue::from(text))
+    );
+    let kv = sb.to_kv_text();
+    assert!(kv.contains(&format!("worker_id={text}\n")), "{kv}");
+    assert_eq!(
+        SandboxInfo::from_kv_text(&kv).unwrap().worker_id,
+        Some(u64::MAX)
+    );
+
+    let w_json = parse_json(&format!(r#"{{"worker_id":"{text}","state":"ready"}}"#)).unwrap();
+    let w = WorkerInfo::from_json_value(&w_json).unwrap();
+    assert_eq!(w.worker_id, u64::MAX);
+    assert_eq!(
+        w.to_json_value().as_object().unwrap().get("worker_id"),
+        Some(&JsonValue::from(text))
+    );
+
+    for bad in [
+        "7",
+        r#""7""#,
+        r#""job-000g000000000033""#,
+        r#""worker-g000000000000""#,
+    ] {
+        let sb = parse_json(&format!(
+            r#"{{"job_id":"job-000g000000000033","state":"running","worker_id":{bad}}}"#
+        ))
+        .unwrap();
+        assert!(SandboxInfo::from_json_value(&sb).is_err(), "{bad}");
+        let w = parse_json(&format!(r#"{{"worker_id":{bad},"state":"ready"}}"#)).unwrap();
+        assert!(WorkerInfo::from_json_value(&w).is_err(), "{bad}");
+    }
+    assert!(
+        SandboxInfo::from_kv_text("job_id=job-000g000000000033\nstate=running\nworker_id=7\n")
+            .is_err()
+    );
 }
 
 #[test]
@@ -581,7 +633,7 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
     // All multi-region & hardware topology fields present.
     let raw = parse_json(
         r#"{
-            "worker_id": 42,
+            "worker_id": "worker-000000000001a",
             "state": "ready",
             "endpoint": "10.0.1.5:9090",
             "arch": "x86_64",
@@ -614,7 +666,8 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
     assert_eq!(rt, w);
 
     // Topology fields omitted.
-    let minimal_raw = parse_json(r#"{"worker_id": 7, "state": "ready"}"#).unwrap();
+    let minimal_raw =
+        parse_json(r#"{"worker_id": "worker-0000000000007", "state": "ready"}"#).unwrap();
     let minimal = WorkerInfo::from_json_value(&minimal_raw).unwrap();
     assert_eq!(minimal.region_id, None);
     assert_eq!(minimal.az_id, None);
@@ -629,7 +682,7 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
 
     // Empty topology strings from membership view normalize to None.
     let empty_raw = parse_json(
-        r#"{"worker_id": 8, "state": "ready", "region_id": "", "az_id": "", "vpc_id": ""}"#,
+        r#"{"worker_id": "worker-0000000000008", "state": "ready", "region_id": "", "az_id": "", "vpc_id": ""}"#,
     )
     .unwrap();
     let empty = WorkerInfo::from_json_value(&empty_raw).unwrap();
