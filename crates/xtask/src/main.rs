@@ -199,16 +199,21 @@ fn cmd_check(root: &Path) -> Result<(), String> {
 /// new). With a manifest change pending, a changed lock file is work in progress. `None` when
 /// `root` is not the top of a git checkout.
 fn lockfile_behind_manifests(root: &Path) -> Option<bool> {
+    // Only a repository at `root` itself counts, whatever the directory sits inside and whatever
+    // repository the environment names (a git hook sets these).
+    let ceiling = fs::canonicalize(root).ok()?.parent()?.to_path_buf();
     let changed = |pathspec: &str| {
-        let mut git = Command::new("git");
-        git.current_dir(root)
+        let output = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .args(["status", "--porcelain", "--untracked-files=all", "--"])
             .arg(pathspec)
-            .stderr(Stdio::null());
-        if let Some(parent) = root.parent() {
-            git.env("GIT_CEILING_DIRECTORIES", parent);
-        }
-        let output = git.output().ok()?;
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
         output.status.success().then_some(!output.stdout.is_empty())
     };
     Some(changed("Cargo.lock")? && !changed(":(glob)**/Cargo.toml")?)
@@ -2562,11 +2567,15 @@ mod tests {
             git(&["commit", "-q", "-m", message]);
         };
         git(&["init", "-q"]);
+        // The user's configuration may hide untracked files; the check must still see them.
+        git(&["config", "status.showUntrackedFiles", "no"]);
         assert_eq!(
             lockfile_behind_manifests(&dir),
             Some(false),
             "all of it is new"
         );
+        let below = dir.join("crates");
+        assert_eq!(lockfile_behind_manifests(&below), None, "not the top");
         commit("base");
         assert_eq!(lockfile_behind_manifests(&dir), Some(false));
 
