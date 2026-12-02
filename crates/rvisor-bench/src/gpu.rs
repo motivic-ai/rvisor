@@ -1271,7 +1271,10 @@ impl TempDirGuard {
     }
 }
 
-fn validate_confined_dir(base_temp: &Path, dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn validate_confined_dir(
+    base_temp: &Path,
+    dir: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
     if !base_temp.is_absolute() {
         return Err(format!(
             "temp dir `{}` is not absolute",
@@ -1340,7 +1343,7 @@ fn mountinfo_has_mount_under(mountinfo: &str, path: &Path) -> bool {
     })
 }
 
-fn set_dir_mode_0755(dir: &Path) -> Result<(), String> {
+pub(crate) fn set_dir_mode_0755(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1509,7 +1512,7 @@ fn parse_ldconfig_lib_dir(stdout: &str, soname: &str) -> Option<PathBuf> {
     None
 }
 
-fn privileged_cmd(use_sudo: bool, program: impl AsRef<OsStr>) -> Command {
+pub(crate) fn privileged_cmd(use_sudo: bool, program: impl AsRef<OsStr>) -> Command {
     if use_sudo {
         let mut cmd = Command::new("sudo");
         cmd.arg("-n").arg("--").arg(program);
@@ -1519,13 +1522,13 @@ fn privileged_cmd(use_sudo: bool, program: impl AsRef<OsStr>) -> Command {
     }
 }
 
-fn runsc_root_arg(root: &Path) -> OsString {
+pub(crate) fn runsc_root_arg(root: &Path) -> OsString {
     let mut arg = OsString::from("--root=");
     arg.push(root.as_os_str());
     arg
 }
 
-fn is_effective_root() -> bool {
+pub(crate) fn is_effective_root() -> bool {
     #[cfg(unix)]
     {
         rustix::process::geteuid().is_root()
@@ -1536,7 +1539,7 @@ fn is_effective_root() -> bool {
     }
 }
 
-fn sudo_noninteractive_ok() -> bool {
+pub(crate) fn sudo_noninteractive_ok() -> bool {
     Command::new("sudo")
         .args(["-n", "--", "true"])
         .stdin(Stdio::null())
@@ -1546,7 +1549,7 @@ fn sudo_noninteractive_ok() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-struct RunscContainerGuard {
+pub(crate) struct RunscContainerGuard {
     runsc_bin: PathBuf,
     runsc_root: PathBuf,
     container_id: String,
@@ -1555,7 +1558,12 @@ struct RunscContainerGuard {
 }
 
 impl RunscContainerGuard {
-    fn new(runsc_bin: PathBuf, runsc_root: PathBuf, container_id: String, use_sudo: bool) -> Self {
+    pub(crate) fn new(
+        runsc_bin: PathBuf,
+        runsc_root: PathBuf,
+        container_id: String,
+        use_sudo: bool,
+    ) -> Self {
         Self {
             runsc_bin,
             runsc_root,
@@ -1595,7 +1603,7 @@ impl RunscContainerGuard {
         }
     }
 
-    fn cleanup(&mut self) {
+    pub(crate) fn cleanup(&mut self) {
         if !self.active {
             return;
         }
@@ -1632,10 +1640,10 @@ fn run_cleanup_cmd(cmd: &mut Command, label: &str, path: &Path) -> bool {
     }
 }
 
-struct RunscRootGuard {
-    canon_base: PathBuf,
-    root: PathBuf,
-    use_sudo: bool,
+pub(crate) struct RunscRootGuard {
+    pub(crate) canon_base: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) use_sudo: bool,
 }
 
 impl Drop for RunscRootGuard {
@@ -2646,13 +2654,13 @@ fn format_timed_intervals(runsc: Result<bool, &str>, rvisor: Result<(), &str>) -
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct OciCharDevice {
+pub(crate) struct OciCharDevice {
     path: String,
     major: u32,
     minor: u32,
 }
 
-fn discover_nvidia_oci_devices(gpu_minor: u32) -> Vec<OciCharDevice> {
+pub(crate) fn discover_nvidia_oci_devices(gpu_minor: u32) -> Vec<OciCharDevice> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -2784,7 +2792,7 @@ fn resolve_rvisor_context(
     })
 }
 
-fn runsc_supports_driver(runsc_bin: &Path, driver: &str) -> bool {
+pub(crate) fn runsc_supports_driver(runsc_bin: &Path, driver: &str) -> bool {
     let Ok(out) = Command::new(runsc_bin)
         .args(["nvproxy", "list-supported-drivers"])
         .stdin(Stdio::null())
@@ -3371,7 +3379,7 @@ fn run_one_runsc(
     res
 }
 
-fn write_gpu_oci_bundle(
+pub(crate) fn write_gpu_oci_bundle(
     bundle: &Path,
     rootfs: &Path,
     argv: &[String],

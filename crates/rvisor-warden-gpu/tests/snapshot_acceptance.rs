@@ -29,11 +29,11 @@ use rvisor_warden_gpu::scrub::{
     MockGpuHealthChecker, MockGpuScrubber, ScrubError, ScrubManagerError,
 };
 use rvisor_warden_gpu::snapshot::{
-    CheckpointStorageMode, CudaDriverError, DeviceMappingFault, DeviceRemapping,
-    GPU_SNAPSHOT_MAGIC, GPU_SNAPSHOT_VERSION, GpuHardwareSpec, GpuSnapshotImage,
-    GpuSnapshotOrchestrator, InMemoryCustomStorageSink, MockCudaCheckpointDriver,
-    MockCudaProcessState, MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig,
-    SnapshotError, TaskInfo,
+    CheckpointArtifact, CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError,
+    CustomStorageSink, DeviceMappingFault, DeviceRemapping, GPU_SNAPSHOT_MAGIC,
+    GPU_SNAPSHOT_VERSION, GpuHardwareSpec, GpuSnapshotImage, GpuSnapshotOrchestrator,
+    InMemoryCustomStorageSink, MockCudaCheckpointDriver, MockCudaProcessState,
+    MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig, SnapshotError, TaskInfo,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1128,6 +1128,138 @@ fn lease_deadline_fence_cancels_wait_on_blocking_ioctl_immediately() {
 
     // Cleanly reap background ioctl thread so no threads leak.
     ioctl_thread.join().unwrap();
+}
+
+struct AbandonOnUnlockDriver<'a> {
+    inner: MockCudaCheckpointDriver,
+    proxy: &'a NvidiaProxy<MockNvidiaBroker>,
+    armed: bool,
+}
+
+impl CudaCheckpointDriver for AbandonOnUnlockDriver<'_> {
+    fn uses_job_file_ipc(&self) -> bool {
+        self.inner.uses_job_file_ipc()
+    }
+    fn lock_process(&mut self, tgid: u32, timeout: Duration) -> Result<(), CudaDriverError> {
+        self.inner.lock_process(tgid, timeout)
+    }
+    fn unlock_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
+        if self.armed {
+            self.proxy.abandon_broker();
+        }
+        self.inner.unlock_process(tgid)
+    }
+    fn get_restore_thread_id(&self, tgid: u32) -> Result<Option<u32>, CudaDriverError> {
+        self.inner.get_restore_thread_id(tgid)
+    }
+    fn checkpoint_process<'s>(
+        &mut self,
+        tgid: u32,
+        mode: CheckpointStorageMode,
+        process_ctrl: &mut dyn SandboxProcessControl,
+        custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
+    ) -> Result<CheckpointArtifact, CudaDriverError> {
+        self.inner
+            .checkpoint_process(tgid, mode, process_ctrl, custom_sink)
+    }
+    fn restore_process<'s>(
+        &mut self,
+        tgid: u32,
+        artifact: &CheckpointArtifact,
+        remapping: &DeviceRemapping,
+        process_ctrl: &mut dyn SandboxProcessControl,
+        custom_sink: Option<&(dyn CustomStorageSink + 's)>,
+    ) -> Result<(), CudaDriverError> {
+        self.inner
+            .restore_process(tgid, artifact, remapping, process_ctrl, custom_sink)
+    }
+}
+
+#[test]
+fn abandoned_proxy_refuses_source_resume_without_resuming_tasks() {
+    const MIB: u64 = 1024 * 1024;
+    let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+
+    // No task holds a GPU fd: the image has no CUDA process to restore.
+    {
+        let gpu = h100_gpu(0, 0x100, 0x41);
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let mut ctrl = MockSandboxProcessControl::new(8 * MIB, 0);
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        let image = orch
+            .take_snapshot(
+                &proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut ctrl,
+                &mut driver,
+                None,
+            )
+            .unwrap();
+        assert!(image.cuda_processes.is_empty());
+        assert!(ctrl.is_world_stopped());
+
+        proxy.abandon_broker();
+
+        assert_eq!(
+            orch.resume_source(&image, &proxy, &mut ctrl, &mut driver, None),
+            Err(SnapshotError::Fenced)
+        );
+        assert_eq!(ctrl.resume_all_count, 0);
+        assert!(ctrl.is_world_stopped());
+        assert_eq!(proxy.gate().state(), GateState::Fenced);
+    }
+
+    // The abandon lands while the last CUDA process is being unlocked.
+    {
+        let gpu = h100_gpu(0, 0x100, 0x42);
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu.clone()],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = proxy.open_ctl(0).unwrap();
+        seed_checkpointable_vram(&proxy, 0x42, 2 * MIB);
+        let mut ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+        ctrl.add_task(TaskInfo {
+            tid: 100,
+            tgid: 100,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd],
+        });
+        let mut inner = MockCudaCheckpointDriver::new(true);
+        inner.register_process(100, gpu.uuid, vec![0xAB; (2 * MIB) as usize], Some(102));
+        let mut driver = AbandonOnUnlockDriver {
+            inner,
+            proxy: &proxy,
+            armed: false,
+        };
+        let image = orch
+            .take_snapshot(
+                &proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut ctrl,
+                &mut driver,
+                None,
+            )
+            .unwrap();
+        assert_eq!(image.cuda_processes.len(), 1);
+
+        driver.armed = true;
+        assert_eq!(
+            orch.resume_source(&image, &proxy, &mut ctrl, &mut driver, None),
+            Err(SnapshotError::Fenced)
+        );
+        assert_eq!(ctrl.resume_all_count, 0);
+        assert!(ctrl.is_world_stopped());
+        assert_eq!(ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(ctrl.memory_usage_bytes(), 2 * MIB);
+    }
 }
 
 #[test]

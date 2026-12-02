@@ -771,6 +771,7 @@ impl ShardLog {
         leader_term: LeaderTerm,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Option<WalRecord>, LogError> {
         if self.state_machine_version < SHARD_SM_VERSION_V2 {
             return Err(LogError::UnsupportedCapability {
@@ -798,6 +799,7 @@ impl ShardLog {
         let tenant_id = entry.create_request.tenant_id;
         let already_owned = self.manifest_owners.contains(&(tenant_id, manifest));
         let updates_last_snapshot = entry.state != JobState::Exited
+            && entry.incarnation == capture_incarnation
             && !(entry.last_snapshot == Some(manifest)
                 && entry.last_snapshot_incarnation == entry.incarnation);
         if already_owned && !updates_last_snapshot {
@@ -813,6 +815,7 @@ impl ShardLog {
                 tenant_id,
                 manifest,
                 job_id,
+                capture_incarnation,
             },
         }))
     }
@@ -823,30 +826,31 @@ impl ShardLog {
         tenant_id: TenantId,
         manifest: Digest,
         job_id: JobId,
+        capture_incarnation: u64,
     ) {
         self.log_index = log_index;
         self.manifest_owners.insert((tenant_id, manifest));
         if let Some(entry) = self.jobs.get_mut(&job_id.sequence)
             && entry.state != JobState::Exited
+            && entry.incarnation == capture_incarnation
         {
             entry.last_snapshot = Some(manifest);
             entry.last_snapshot_incarnation = entry.incarnation;
         }
     }
 
-    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on
-    /// and `job_id`'s `last_snapshot` is updated to `Some(manifest)` unless the job's exit is
-    /// already recorded at its current incarnation.
-    /// The tenant is read from the job's create record, never taken from the caller.
-    /// Returns `false` (and writes nothing) when the pair is already recorded AND `last_snapshot`
-    /// would not change.
+    /// Append only to establish tenant ownership or update the snapshot of the still-live
+    /// `capture_incarnation`, returning `false` when neither changes.
     pub fn record_manifest_owner(
         &mut self,
         leader_term: LeaderTerm,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<bool, LogError> {
-        let Some(rec) = self.prepare_record_manifest_owner(leader_term, job_id, manifest)? else {
+        let Some(rec) =
+            self.prepare_record_manifest_owner(leader_term, job_id, manifest, capture_incarnation)?
+        else {
             return Ok(false);
         };
         if let Some(wal) = &mut self.wal {
@@ -856,9 +860,16 @@ impl ShardLog {
             tenant_id,
             manifest,
             job_id,
+            capture_incarnation,
         } = rec.payload
         {
-            self.apply_record_manifest_owner_committed(rec.log_index, tenant_id, manifest, job_id);
+            self.apply_record_manifest_owner_committed(
+                rec.log_index,
+                tenant_id,
+                manifest,
+                job_id,
+                capture_incarnation,
+            );
         }
         Ok(true)
     }
@@ -1027,20 +1038,17 @@ impl ShardLog {
                     CreateMode::Create => {
                         check_claims_manifest(self.state_machine_version, &request)?;
                         let seq = self.next_sequence;
-                        let next_seq = seq
-                            .checked_add(1)
-                            .ok_or(LogError::CounterOverflow("job_sequence"))?;
+                        let assigned_job_id = assign_job_id(self.shard_id, seq)?;
                         let next_index = self
                             .log_index
                             .checked_add(1)
                             .ok_or(LogError::CounterOverflow("log_index"))?;
-                        let assigned_job_id = JobId::new(self.shard_id, seq);
                         vac.insert(DedupEntry {
                             job_id: assigned_job_id,
                             deadline_unix_ms: request.deadline_unix_ms,
                         });
                         self.log_index = next_index;
-                        self.next_sequence = next_seq;
+                        self.next_sequence = seq + 1;
                         self.jobs.insert(
                             seq,
                             JobEntry {
@@ -1956,12 +1964,14 @@ impl ShardLog {
                 tenant_id,
                 manifest,
                 job_id,
+                capture_incarnation,
             } => {
                 self.apply_record_manifest_owner_committed(
                     record.log_index,
                     *tenant_id,
                     *manifest,
                     *job_id,
+                    *capture_incarnation,
                 );
             }
             WalPayload::RemoveManifestOwner {
@@ -2178,6 +2188,7 @@ impl ShardLog {
                 tenant_id,
                 manifest,
                 job_id,
+                capture_incarnation,
             } => {
                 if manifest == [0u8; 32] {
                     return Err(LogError::Corruption(format!(
@@ -2195,7 +2206,13 @@ impl ShardLog {
                         "WAL manifest owner for unknown job {job_id:?} at index {idx}"
                     )));
                 }
-                self.apply_record_manifest_owner_committed(idx, tenant_id, manifest, job_id);
+                self.apply_record_manifest_owner_committed(
+                    idx,
+                    tenant_id,
+                    manifest,
+                    job_id,
+                    capture_incarnation,
+                );
             }
             WalPayload::RemoveManifestOwner {
                 tenant_id,
@@ -2416,6 +2433,13 @@ fn check_leader_term_against(current: LeaderTerm, got: LeaderTerm) -> Result<(),
     Ok(())
 }
 
+fn assign_job_id(shard_id: ShardId, sequence: u64) -> Result<JobId, LogError> {
+    if sequence >= 1 << JobId::PRIVATE_NETWORK_SEQUENCE_BITS {
+        return Err(LogError::CounterOverflow("job_sequence"));
+    }
+    Ok(JobId::new(shard_id, sequence))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_create_against<'a, D, J>(
     shard_id: ShardId,
@@ -2469,10 +2493,7 @@ where
     let assigned_job_id = match request.flags.mode() {
         CreateMode::Create => {
             check_claims_manifest(state_machine_version, &request)?;
-            next_sequence
-                .checked_add(1)
-                .ok_or(LogError::CounterOverflow("job_sequence"))?;
-            JobId::new(shard_id, next_sequence)
+            assign_job_id(shard_id, next_sequence)?
         }
         CreateMode::Resume => {
             let target = request.job_id;
@@ -2526,6 +2547,9 @@ where
                     actual_incarnation: existing.incarnation,
                     last_exit_reason: existing.last_exit.map(|e| e.reason),
                 });
+            }
+            if request.manifest_digest == [0; 32] {
+                return Err(LogError::ResumeMissingManifest(target));
             }
             target
         }
@@ -3318,6 +3342,81 @@ mod tests {
             attribution_id: [0; 16],
             origin_request_id: [0; 16],
         }
+    }
+
+    fn check_private_network_sequence_limit(
+        append: impl Fn(&mut ShardLog, JobCreateRequest) -> Result<CreateOutcome, LogError>,
+    ) {
+        let term = LeaderTerm(1);
+        let mut log = ShardLog::in_memory(3, term);
+        let limit = 1 << JobId::PRIVATE_NETWORK_SEQUENCE_BITS;
+        log.next_sequence = limit - 1;
+        let create = test_create_request(JobKind::Sandbox, 1);
+        let job_id = append(&mut log, create).unwrap().job_id;
+        assert_eq!(job_id, JobId::new(3, limit - 1));
+        let before = log.encode_snapshot().unwrap();
+        let refused = test_create_request(JobKind::Sandbox, 2);
+        assert!(matches!(
+            append(&mut log, refused),
+            Err(LogError::CounterOverflow("job_sequence"))
+        ));
+        assert_eq!(log.encode_snapshot().unwrap(), before);
+        assert!(append(&mut log, create).unwrap().deduplicated);
+
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
+        )
+        .unwrap();
+        log.append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                worker_id: 10,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Moved,
+                exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+        )
+        .unwrap();
+        let mut resume = refused;
+        resume.flags = rvisor_protocol::CreateFlags::new(
+            CreateMode::Resume,
+            rvisor_protocol::JobTier::OnDemand,
+            rvisor_protocol::PreemptionOutcome::Move,
+            false,
+        );
+        resume.job_id = job_id;
+        resume.manifest_digest = [1; 32];
+        let resumed = append(&mut log, resume).unwrap();
+        assert_eq!(resumed.job_id, job_id);
+        assert!(!resumed.deduplicated);
+        assert_eq!(log.next_sequence(), limit);
+
+        log.next_sequence = limit + 1;
+        assert!(matches!(
+            append(&mut log, test_create_request(JobKind::Sandbox, 3)),
+            Err(LogError::CounterOverflow("job_sequence"))
+        ));
+    }
+
+    #[test]
+    fn solo_private_network_sequence_limit() {
+        check_private_network_sequence_limit(|log, req| {
+            log.append_create(LeaderTerm(1), req, 3_000)
+        });
+    }
+
+    #[test]
+    fn replicated_private_network_sequence_limit() {
+        check_private_network_sequence_limit(|log, req| {
+            log.append_validated_create_in_memory(req, 3_000)
+        });
     }
 
     #[test]

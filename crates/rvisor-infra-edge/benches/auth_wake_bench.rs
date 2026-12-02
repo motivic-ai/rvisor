@@ -92,7 +92,6 @@ fn router_child() -> BenchResult<()> {
     let pool = Arc::new(ServicePool::new(
         service_id.clone(),
         1,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));

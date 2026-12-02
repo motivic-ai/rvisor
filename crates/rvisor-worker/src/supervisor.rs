@@ -1309,6 +1309,8 @@ fn try_launch_warden_until_ready(
         if let Err(msg) = net.attach(
             spec.item.job_id,
             shared.pushed_tenant(&spec.item),
+            spec.item.environment_id,
+            spec.item.mesh_ids,
             spec.item.epoch,
             lease,
             &nic_socket,

@@ -2444,7 +2444,7 @@ fn snapshot_job(
     if record_owner {
         state
             .backend
-            .record_manifest_owner(job_id, resp.manifest.digest)
+            .record_manifest_owner(job_id, resp.manifest.digest, q.incarnation)
             .and_then(|recorded| recorded.map_err(BackendError::new))
             .map_err(SnapshotOpError::BackendUnavailable)?;
     }
@@ -3410,38 +3410,20 @@ pub(crate) enum WorkerLookupError {
     NotFound(String),
 }
 
-/// The registered worker hosting `placement`, with a non-empty `listen_addr`.
+/// The worker hosting `placement`, among the registrations of the job's shard, with a non-empty
+/// `listen_addr`. A worker id is assigned by a shard's scheduler, so the same number elsewhere
+/// is another worker.
 pub(crate) fn resolve_worker(
     job_id: JobId,
     placement: &PlacementRecord,
     state: &ApiState,
 ) -> Result<WorkerSummary, WorkerLookupError> {
-    let shard_workers = state
+    let worker = state
         .backend
         .list_workers_for_shard(job_id.shard)
-        .map_err(WorkerLookupError::Backend)?;
-
-    let worker = shard_workers
+        .map_err(WorkerLookupError::Backend)?
         .into_iter()
-        .find(|w| w.worker_id == placement.worker_id)
-        .or_else(|| {
-            state
-                .backend
-                .list_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-        })
-        .or_else(|| {
-            state
-                .membership
-                .as_ref()?
-                .list_membership_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-                .map(|w| w.to_worker_summary())
-        });
+        .find(|w| w.worker_id == placement.worker_id);
 
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(

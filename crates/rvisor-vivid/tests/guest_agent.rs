@@ -118,6 +118,7 @@ fn boot(cmdline: &str) -> Option<(TempDir, X86_64Machine, UnixStream)> {
     let config = MachineConfig {
         ram_bytes: 256 << 20,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: cmdline.into(),
         console: ConsoleConfig {
             output_capacity: 64 << 10,

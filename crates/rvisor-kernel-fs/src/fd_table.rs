@@ -26,7 +26,7 @@ use rvisor_kernel_table::{
 };
 
 use crate::abi::{FD_CLOEXEC, O_CLOEXEC};
-use crate::file::{FileDescriptionTable, PinnedFile};
+use crate::file::{ExternalPin, FileDescriptionTable, PinnedFile};
 use crate::name::host_to_errno;
 
 /// Leaf chunk shift (`2^8 = 256` slots * `16 B` = 1 exact 4 KiB page per populated chunk).
@@ -158,6 +158,8 @@ impl FdTable {
     ///
     /// Acquires **zero** locks; safely retries if racing with `dup2` or returns `EBADF`
     /// if `fd` is closed or concurrently closed.
+    /// At the description's external pin limit, lookup returns `EMFILE` and leaves the
+    /// descriptor open. Raising `RLIMIT_NOFILE` does not increase this per-description limit.
     #[inline]
     pub fn get_and_pin(
         &self,
@@ -172,8 +174,10 @@ impl FdTable {
             if !h.is_valid() {
                 return Err(Errno::EBADF);
             }
-            if files.try_pin_external_nonzero(&pin, h) {
-                return Ok(PinnedFile(h));
+            match files.try_pin_external_nonzero(&pin, h) {
+                ExternalPin::Pinned => return Ok(PinnedFile(h)),
+                ExternalPin::Full => return Err(Errno::EMFILE),
+                ExternalPin::Gone => {}
             }
             // Racing close or dup2 killed `h`: check whether the slot was replaced.
             let again = slot.file.load(Ordering::Acquire);
@@ -181,6 +185,12 @@ impl FdTable {
                 return Err(Errno::EBADF);
             }
         }
+    }
+
+    /// Read the slot without a pin for comparison with a description the caller already holds.
+    pub(crate) fn file_at(&self, fd: u32) -> Option<Handle<FileDescription>> {
+        let file = self.slots.get(fd)?.file.load(Ordering::Acquire);
+        file.is_valid().then_some(file)
     }
 
     /// Read per-descriptor flags (`FD_CLOEXEC`) for `fd` (`fcntl(F_GETFD)`).
@@ -301,8 +311,10 @@ impl FdTable {
         let new_fd = self.find_free_fd_locked(start, meta.nofile_limit)?;
         {
             let pin = thread.pin();
-            if !files.try_pin_external_nonzero(&pin, file) {
-                return Err(Errno::EBADF);
+            match files.try_pin_external_nonzero(&pin, file) {
+                ExternalPin::Pinned => {}
+                ExternalPin::Full => return Err(Errno::EMFILE),
+                ExternalPin::Gone => return Err(Errno::EBADF),
             }
         }
         let new_slot = match self.slots.get_or_alloc(new_fd) {
@@ -400,8 +412,10 @@ impl FdTable {
 
         {
             let pin = thread.pin();
-            if !files.try_pin_external_nonzero(&pin, file) {
-                return Err(Errno::EBADF);
+            match files.try_pin_external_nonzero(&pin, file) {
+                ExternalPin::Pinned => {}
+                ExternalPin::Full => return Err(Errno::EMFILE),
+                ExternalPin::Gone => return Err(Errno::EBADF),
             }
         }
         let new_slot = match self.slots.get_or_alloc(new_fd) {
@@ -562,12 +576,20 @@ impl FdTable {
                     continue;
                 }
                 let fd_flags = src_slot.fd_flags.load(Ordering::Acquire);
-                let ok = {
+                let pinned = {
                     let pin = thread.pin();
                     files.try_pin_external_nonzero(&pin, h)
                 };
-                if !ok {
-                    continue;
+                match pinned {
+                    ExternalPin::Pinned => {}
+                    ExternalPin::Gone => continue,
+                    ExternalPin::Full => {
+                        let pin = thread.pin();
+                        for prev in pinned_so_far {
+                            let _ = files.unpin_external(&pin, prev);
+                        }
+                        return Err(Errno::EMFILE);
+                    }
                 }
                 let dst_slot = match child.slots.get_or_alloc(fd) {
                     Ok(s) => s,
