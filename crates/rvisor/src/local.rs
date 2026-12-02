@@ -3114,18 +3114,13 @@ mod tests {
     /// Written by a child: a file this process wrote can still be open for writing in another
     /// test's forked child when it is executed, which fails with `ETXTBSY`.
     fn write_script(path: &Path, text: &str) {
-        let mut sh = Command::new("sh")
-            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+        let status = Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
             .arg(path)
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("spawn sh");
-        sh.stdin
-            .take()
-            .expect("sh stdin")
-            .write_all(text.as_bytes())
-            .expect("write script");
-        assert!(sh.wait().expect("wait for sh").success());
+            .arg(text)
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "write {}", path.display());
     }
 
     #[test]
