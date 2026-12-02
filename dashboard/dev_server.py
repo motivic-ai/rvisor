@@ -111,6 +111,13 @@ def _format_job_id(shard: int, seq: int) -> str:
     )
 
 
+def _format_worker_id(worker_id: int) -> str:
+    """Text form of a worker id, as `rvisor-protocol` writes it: `worker-` and 13 base32 characters."""
+    return "worker-" + "".join(
+        _JOB_ID_ALPHABET[(worker_id >> (5 * i)) & 31] for i in range(12, -1, -1)
+    )
+
+
 def _parse_job_id(raw: str) -> tuple[int, int] | None:
     """Strict inverse of `_format_job_id`; `None` for anything else, the old colon form included."""
     data = raw.encode("utf-8")
@@ -214,7 +221,7 @@ class _SyntheticSandbox:
             "runtime": self.runtime,
         }
         if self.worker_id != 0:
-            obj["worker_id"] = self.worker_id
+            obj["worker_id"] = _format_worker_id(self.worker_id)
         if self.attempt != 0:
             obj["attempt"] = self.attempt
         if self.epoch != 0:
@@ -239,7 +246,7 @@ class _SyntheticSandbox:
             "runtime": self.runtime,
         }
         if self.worker_id != 0:
-            obj["worker_id"] = self.worker_id
+            obj["worker_id"] = _format_worker_id(self.worker_id)
         if self.attempt != 0:
             obj["attempt"] = self.attempt
         if self.epoch != 0:
@@ -331,7 +338,7 @@ class SyntheticDataset:
             total_mem_mib = mem_mb
             workers.append(
                 {
-                    "worker_id": wid,
+                    "worker_id": _format_worker_id(wid),
                     "state": "draining" if draining else "ready",
                     "endpoint": f"127.0.0.1:{4100 + wid}",
                     "arch": arch,

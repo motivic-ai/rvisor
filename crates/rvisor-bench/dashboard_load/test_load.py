@@ -399,7 +399,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                             "job_id": jid,
                             "state": "running",
                             "runtime": "rvisor",
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "attempt": 1,
                             "epoch": 1,
                             "tier": str(body.get("tier", "on_demand")),
@@ -751,7 +751,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     "surface": "frontend_readonly_v1",
                     "workers": [
                         {
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "state": "ready",
                             "endpoint": "127.0.0.1:0",
                             "arch": "arm64",

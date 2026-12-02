@@ -57,7 +57,7 @@ RESPONSE_JSON = json.dumps(
     {
         "job_id": "job-000000000000001a",
         "state": "running",
-        "worker_id": 1,
+        "worker_id": "worker-0000000000001",
         "attempt": 1,
         "epoch": 1,
         "control_endpoint": "127.0.0.1:9000",
