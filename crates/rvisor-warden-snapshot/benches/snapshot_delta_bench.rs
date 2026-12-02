@@ -30,8 +30,8 @@
 //!    `alloc_extent (cal)` harness calibration row (`ExtentPool::alloc_extent` alone, timer
 //!    stopped before `release_range`): `BenchHost::alloc_region` allocates both `pages`
 //!    (`Vec<AtomicPage>`) and `baseline` (`vec![[0u8; PAGE_SIZE]; count]`) via `__rust_alloc`
-//!    (not `alloc_zeroed`, since `[u8; 4096]` does not specialize to `alloc_zeroed`) and
-//!    eagerly zeroes every 4 KiB page of both buffers (2x extent size).
+//!    (for its runtime `count` this is `__rust_alloc` plus a `memset` per page, not
+//!    `alloc_zeroed`) and eagerly zeroes every 4 KiB page of both buffers (2x extent size).
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
@@ -1903,7 +1903,7 @@ fn run_shared_anon_section() {
         }
     }
     println!(
-        "Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers (`vec![[0u8; PAGE_SIZE]; count]` does not specialize to alloc_zeroed). This is a reference for harness allocation cost inside full-mapping `shared-anon` Restore at 256/1024 MiB (not an exact term to subtract, as page-fault cost can vary across cases); at 16 MiB glibc brk reuse across trials makes it a lower bound not comparable to Restore."
+        "Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one."
     );
     for m in &unforked_manifests {
         let vma_bytes = (m.size_mib as u64) * 1024 * 1024;
@@ -1929,7 +1929,7 @@ fn run_shared_anon_section() {
         "Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping."
     );
     println!(
-        "Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits (and at 16 MiB, below glibc's 32 MiB M_MMAP_THRESHOLD_MAX, the prior full snapshot's freed 16 MiB CopiedBytes buffer also warms the brk heap for `(live)`)."
+        "Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established."
     );
     println!(
         "{:<38} | {:<15} | {:<29} | {:<29} | {:>11} | {:>11}",
