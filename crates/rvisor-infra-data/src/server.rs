@@ -199,6 +199,7 @@ pub struct DataServer {
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     on_writes_stopped: Option<ShutdownHook>,
+    reaper_enabled: bool,
 }
 
 impl DataServer {
@@ -218,6 +219,7 @@ impl DataServer {
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
+                    reaper_enabled: true,
                 })
             }
             #[cfg(unix)]
@@ -241,6 +243,7 @@ impl DataServer {
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
+                    reaper_enabled: true,
                 })
             }
         }
@@ -303,6 +306,13 @@ impl DataServer {
         self
     }
 
+    /// Enable or disable the background reaper thread (default: `true`). Tests with a manual
+    /// clock disable it so wall-clock ticks do not race scripted clock advances.
+    pub fn with_reaper(mut self, enabled: bool) -> Self {
+        self.reaper_enabled = enabled;
+        self
+    }
+
     /// Run `hook` during shutdown once new requests are refused, no connection is dispatching a
     /// request and the reaper has stopped: the point at which a Raft member can stop without
     /// cutting off a proposal. A connection blocked writing to a client that does not read, or
@@ -360,9 +370,14 @@ impl DataServer {
 
     /// Run the accept loop and background reaper until `stop` becomes `true`, then drain.
     pub fn serve_until(self, stop: Arc<AtomicBool>) -> Result<(), DataError> {
-        let reaper_svc = Arc::clone(&self.service);
-        let reaper_stop = Arc::clone(&stop);
-        let reaper = spawn_reaper_thread(reaper_svc, reaper_stop);
+        let reaper = if self.reaper_enabled {
+            Some(spawn_reaper_thread(
+                Arc::clone(&self.service),
+                Arc::clone(&stop),
+            ))
+        } else {
+            None
+        };
         let res = run_accept_loop(
             self.listener,
             Arc::clone(&self.service),
@@ -372,11 +387,13 @@ impl DataServer {
             self.max_connections,
             self.shutdown_timeout,
             self.on_writes_stopped,
-            &reaper,
+            reaper.as_ref(),
         );
         stop.store(true, Ordering::SeqCst);
         self.service.signal_shutdown();
-        let _ = reaper.join();
+        if let Some(reaper) = reaper {
+            let _ = reaper.join();
+        }
         res
     }
 
@@ -518,7 +535,7 @@ impl Drop for InDispatch<'_> {
 /// up is logged: the requests still running may be cut off with an unknown outcome.
 fn wait_for_dispatches(
     workers: &[(JoinHandle<()>, Option<DispatchFlag>)],
-    reaper: &JoinHandle<()>,
+    reaper: Option<&JoinHandle<()>>,
     until: Option<Instant>,
 ) {
     let began = Instant::now();
@@ -529,9 +546,10 @@ fn wait_for_dispatches(
             .filter(|&op| op != 0)
             .collect()
     };
+    let reaper_done = || reaper.is_none_or(JoinHandle::is_finished);
     loop {
         let ops = running();
-        if ops.is_empty() && reaper.is_finished() {
+        if ops.is_empty() && reaper_done() {
             return;
         }
         if until.is_some_and(|d| Instant::now() >= d) {
@@ -545,7 +563,7 @@ fn wait_for_dispatches(
                 began.elapsed().as_millis(),
                 ops.len(),
                 names.join(", "),
-                if reaper.is_finished() {
+                if reaper_done() {
                     ""
                 } else {
                     " and the reaper still running"
@@ -567,7 +585,7 @@ fn run_accept_loop(
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     mut on_writes_stopped: Option<ShutdownHook>,
-    reaper: &JoinHandle<()>,
+    reaper: Option<&JoinHandle<()>>,
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));

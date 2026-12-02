@@ -21,7 +21,8 @@ use rvisor_infra_data::{
     BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient,
     DataError, DataLog, DataServer, DataServerHandle, DataService, DataServiceConfig,
     DictDeltaEntry, DictTxWrite, DurabilityMode, ListenEndpoint, LocalWalDataLog, LockMode,
-    MAX_DATA_FRAME_LEN, ManualClock, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, RawFrameHeader,
+    MAX_DATA_FRAME_LEN, MAX_QUEUE_PEEK_LIMIT, MAX_QUEUE_PEEK_PREVIEW_BYTES, ManualClock,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, QueuePeekEntry, QueuePeekState, RawFrameHeader,
     StatusCode, SystemClock,
 };
 
@@ -98,6 +99,15 @@ fn spawn_in_memory_server() -> (DataServerHandle, DataClient) {
 fn serve_and_connect(svc: Arc<DataService>) -> (DataServerHandle, DataClient) {
     let server =
         DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc).expect("bind test server");
+    let handle = server.spawn();
+    let client = DataClient::connect(handle.bound_addr()).expect("connect client");
+    (handle, client)
+}
+
+fn serve_and_connect_no_reaper(svc: Arc<DataService>) -> (DataServerHandle, DataClient) {
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .expect("bind test server")
+        .with_reaper(false);
     let handle = server.spawn();
     let client = DataClient::connect(handle.bound_addr()).expect("connect client");
     (handle, client)
@@ -4718,4 +4728,783 @@ fn lock_wait_expiry_returns_lock_contended_for_all_lock_kinds() {
             "expected LockContended from LockObject::acquire({kind:?}, {wait_mode:?}), got {err:?}"
         );
     }
+}
+
+fn walk_queue_peek(
+    client: &mut DataClient,
+    oid: u64,
+    limit: u32,
+    preview_bytes: u32,
+    stale_ok: bool,
+) -> (u64, u64, Vec<QueuePeekEntry>, usize) {
+    let mut after = None;
+    let mut all = Vec::new();
+    let mut pages = 0usize;
+    let mut last_counts;
+    loop {
+        let resp = client
+            .queue_peek(oid, after, limit, preview_bytes, stale_ok)
+            .expect("queue_peek");
+        pages += 1;
+        last_counts = (resp.queued, resp.in_flight);
+        if let Some(prev) = after
+            && let Some(first) = resp.entries.first()
+        {
+            assert!(
+                first.seq > prev,
+                "cursor did not advance strictly: first.seq={} <= after={prev}",
+                first.seq
+            );
+        }
+        for win in resp.entries.windows(2) {
+            assert!(
+                win[0].seq < win[1].seq,
+                "entries not strictly ascending: {} >= {}",
+                win[0].seq,
+                win[1].seq
+            );
+        }
+        if let Some(last) = resp.entries.last() {
+            after = Some(last.seq);
+        }
+        all.extend(resp.entries);
+        if resp.done {
+            break;
+        }
+        assert!(
+            !all.is_empty(),
+            "queue_peek returned done=false with no cursor progress"
+        );
+    }
+    (last_counts.0, last_counts.1, all, pages)
+}
+
+#[test]
+fn queue_peek_paged_walk_previews_and_stats_match() {
+    for single_reader in [false, true] {
+        let clock = Arc::new(ManualClock::new(100_000));
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(LocalWalDataLog::in_memory()),
+                Arc::new(MemoryStore::new()),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let (_srv, mut client) = serve_and_connect(svc);
+        let mut req = CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "peek-walk",
+            if single_reader { "sr" } else { "mr" },
+        );
+        if single_reader {
+            req.obj_flags = OBJ_FLAG_SINGLE_READER;
+        }
+        let oid = client.create_or_open(&req).unwrap().object_id;
+
+        // Empty queue returns done=true and zero counts matching QueueStatsV2.
+        let empty = client.queue_peek(oid, None, 0, 64, false).unwrap();
+        assert!(empty.done);
+        assert!(empty.entries.is_empty());
+        let st_empty = client.queue_stats(oid).unwrap();
+        assert_eq!(
+            (empty.queued, empty.in_flight),
+            (st_empty.queued, st_empty.in_flight)
+        );
+
+        // Seed 2,400 messages with varied body sizes (0, 16, 64, 512 bytes) across 24 batches.
+        let total = 2_400usize;
+        let mut expected_bodies: Vec<Vec<u8>> = Vec::with_capacity(total);
+        for chunk_start in (0..total).step_by(100) {
+            let mut batch = Vec::with_capacity(100);
+            for i in chunk_start..(chunk_start + 100) {
+                let len = [0usize, 16, 64, 512][i % 4];
+                let mut body = vec![((i * 13) & 0xFF) as u8; len];
+                if len >= 8 {
+                    body[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                }
+                expected_bodies.push(body.clone());
+                batch.push(body);
+            }
+            client.queue_put_batch(oid, &batch, false).unwrap();
+            clock.advance_ms(10);
+        }
+
+        let st = client.queue_stats(oid).unwrap();
+        assert_eq!((st.queued, st.in_flight), (total as u64, 0));
+
+        // Walk with multiple page sizes, including 0 (server max 200) and > 200 (clamped to 200),
+        // and preview sizes 0, smaller than body (10), equal (64), larger (1024), and > max (8192).
+        for &(limit, preview_bytes) in &[(17u32, 0u32), (100, 10), (200, 64), (0, 512), (500, 8192)]
+        {
+            let effective_lim = if limit == 0 {
+                MAX_QUEUE_PEEK_LIMIT
+            } else {
+                limit.min(MAX_QUEUE_PEEK_LIMIT)
+            } as usize;
+            let effective_preview = preview_bytes.min(MAX_QUEUE_PEEK_PREVIEW_BYTES) as usize;
+
+            let (q, inf, entries, pages) =
+                walk_queue_peek(&mut client, oid, limit, preview_bytes, false);
+            assert_eq!((q, inf), (st.queued, st.in_flight));
+            assert_eq!(entries.len(), total);
+            assert_eq!(pages, total.div_ceil(effective_lim));
+
+            for (idx, entry) in entries.iter().enumerate() {
+                assert_eq!(entry.seq, idx as u64);
+                assert_eq!(entry.state, QueuePeekState::Waiting);
+                assert_eq!(entry.attempts, 0);
+                assert!(entry.age_ms.is_some());
+                assert_eq!(entry.expire_at_ms, 0);
+                assert_eq!(entry.visible_at_ms, 0);
+                assert!(entry.consumer_id.is_empty());
+                let body = &expected_bodies[idx];
+                assert_eq!(entry.body_len, body.len() as u64);
+                let take = effective_preview.min(body.len());
+                assert_eq!(entry.preview, &body[..take]);
+            }
+        }
+
+        // Exact-multiple single-page check: walking from seq 2199 with limit=200 returns 200 items
+        // and done=true immediately.
+        let tail = client.queue_peek(oid, Some(2_199), 200, 32, false).unwrap();
+        assert!(tail.done);
+        assert_eq!(tail.entries.len(), 200);
+        assert_eq!(tail.entries[0].seq, 2_200);
+        assert_eq!(tail.entries[199].seq, 2_399);
+    }
+}
+
+#[test]
+fn queue_peek_states_leases_nacks_and_lease_expiry() {
+    let clock = Arc::new(ManualClock::new(50_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let (_srv, mut client) = serve_and_connect_no_reaper(svc);
+    let oid = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "peek-states",
+            "q",
+        ))
+        .unwrap()
+        .object_id;
+
+    // Put 5 messages at t=50_000 (seq 0..5).
+    for i in 0..5u32 {
+        client
+            .queue_put_batch(oid, &[format!("m{i}")], false)
+            .unwrap();
+        clock.advance_ms(100);
+    }
+    // Clock is now 50_500. Claim seq 0,1 for worker-a (vis 1_000 -> 51_500) and seq 2 for worker-b (vis 400 -> 50_900).
+    let d_a = client
+        .queue_get(oid, "worker-a", 2, 0, 1_000, false)
+        .unwrap();
+    let d_b = client.queue_get(oid, "worker-b", 1, 0, 400, false).unwrap();
+    assert_eq!(d_a.len(), 2);
+    assert_eq!(d_b.len(), 1);
+
+    clock.advance_ms(50); // t=50_550
+    let page = client.queue_peek(oid, None, 10, 64, false).unwrap();
+    assert!(page.done);
+    assert_eq!((page.queued, page.in_flight), (2, 3));
+    assert_eq!(page.entries.len(), 5);
+
+    assert_eq!(page.entries[0].seq, 0);
+    assert_eq!(page.entries[0].state, QueuePeekState::InFlight);
+    assert_eq!(page.entries[0].consumer_id, "worker-a");
+    assert_eq!(page.entries[0].visible_at_ms, 51_500);
+    assert_eq!(page.entries[0].attempts, 1);
+    assert_eq!(page.entries[0].age_ms, Some(550));
+
+    assert_eq!(page.entries[1].seq, 1);
+    assert_eq!(page.entries[1].state, QueuePeekState::InFlight);
+    assert_eq!(page.entries[1].consumer_id, "worker-a");
+    assert_eq!(page.entries[1].visible_at_ms, 51_500);
+    assert_eq!(page.entries[1].attempts, 1);
+
+    assert_eq!(page.entries[2].seq, 2);
+    assert_eq!(page.entries[2].state, QueuePeekState::InFlight);
+    assert_eq!(page.entries[2].consumer_id, "worker-b");
+    assert_eq!(page.entries[2].visible_at_ms, 50_900);
+    assert_eq!(page.entries[2].attempts, 1);
+
+    assert_eq!(page.entries[3].seq, 3);
+    assert_eq!(page.entries[3].state, QueuePeekState::Waiting);
+    assert!(page.entries[3].consumer_id.is_empty());
+    assert_eq!(page.entries[3].visible_at_ms, 0);
+    assert_eq!(page.entries[3].attempts, 0);
+
+    // Nack seq 1: returns to front of ready (delivery order: 1, 3, 4), but peek shows it at seq=1
+    // as Waiting with attempts=1, empty consumer_id, visible_at_ms=0.
+    assert_eq!(client.queue_nack(oid, &[d_a[1].delivery_id]).unwrap(), 1);
+    let page = client.queue_peek(oid, None, 10, 64, false).unwrap();
+    assert_eq!((page.queued, page.in_flight), (3, 2));
+    assert_eq!(page.entries[1].seq, 1);
+    assert_eq!(page.entries[1].state, QueuePeekState::Waiting);
+    assert_eq!(page.entries[1].attempts, 1);
+    assert_eq!(page.entries[1].visible_at_ms, 0);
+    assert!(page.entries[1].consumer_id.is_empty());
+
+    // Advance clock to t=51_000 (past worker-b's lease at 50_900, before worker-a's 51_500)
+    // WITHOUT calling stats/get/tick: peek reports seq=2 as Waiting with attempts=1 at seq=2!
+    clock.set_ms(51_000);
+    let page = client.queue_peek(oid, None, 10, 64, false).unwrap();
+    assert_eq!((page.queued, page.in_flight), (4, 1));
+    assert_eq!(page.entries[0].state, QueuePeekState::InFlight);
+    assert_eq!(page.entries[2].seq, 2);
+    assert_eq!(page.entries[2].state, QueuePeekState::Waiting);
+    assert_eq!(page.entries[2].attempts, 1);
+    assert_eq!(page.entries[2].visible_at_ms, 0);
+    assert!(page.entries[2].consumer_id.is_empty());
+
+    // Stats at the exact same moment agrees with peek's counts.
+    let st = client.queue_stats(oid).unwrap();
+    assert_eq!((st.queued, st.in_flight), (4, 1));
+
+    // Re-deliver seq=2 (earliest-expired sits at front of ready) and verify attempts=2 in both get and peek.
+    let redel = client
+        .queue_get(oid, "worker-c", 1, 0, 1_000, false)
+        .unwrap();
+    assert_eq!(redel.len(), 1);
+    assert_eq!(redel[0].seq, 2);
+    assert_eq!(redel[0].attempts, 2);
+    let page = client.queue_peek(oid, Some(1), 2, 64, false).unwrap();
+    assert_eq!(page.entries[0].seq, 2);
+    assert_eq!(page.entries[0].state, QueuePeekState::InFlight);
+    assert_eq!(page.entries[0].attempts, 2);
+    assert_eq!(page.entries[0].consumer_id, "worker-c");
+}
+
+#[test]
+fn queue_peek_non_interference_randomized_twin_queues() {
+    const SEED: u64 = 0x71B1_0EED_0000_2026;
+    for single_reader in [false, true] {
+        let mut rng = SEED ^ u64::from(single_reader);
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let clock_a = Arc::new(ManualClock::new(20_000));
+        let clock_b = Arc::new(ManualClock::new(20_000));
+        let svc_a = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(LocalWalDataLog::in_memory()),
+                Arc::new(MemoryStore::new()),
+                clock_a.clone(),
+            )
+            .unwrap(),
+        );
+        let svc_b = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(LocalWalDataLog::in_memory()),
+                Arc::new(MemoryStore::new()),
+                clock_b.clone(),
+            )
+            .unwrap(),
+        );
+        let (_srv_a, mut cli_a) = serve_and_connect_no_reaper(svc_a);
+        let (_srv_b, mut cli_b) = serve_and_connect_no_reaper(svc_b);
+
+        let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "twin", "q");
+        if single_reader {
+            req.obj_flags = OBJ_FLAG_SINGLE_READER;
+        }
+        let q_a = cli_a.create_or_open(&req).unwrap().object_id;
+        let q_b = cli_b.create_or_open(&req).unwrap().object_id;
+
+        let mut dids_a: Vec<u64> = Vec::new();
+        let mut dids_b: Vec<u64> = Vec::new();
+
+        for step in 0..200u64 {
+            match next_u64() % 6 {
+                0 | 1 => {
+                    // Put batch with optional max_wait_ms.
+                    let n = (next_u64() % 4 + 1) as usize;
+                    let wait = match next_u64() % 4 {
+                        0 => 0,
+                        1 => 120,
+                        2 => 450,
+                        _ => 2_000,
+                    };
+                    let payloads: Vec<Vec<u8>> = (0..n)
+                        .map(|j| format!("s{step}-i{j}-payload").into_bytes())
+                        .collect();
+                    let ra = cli_a
+                        .queue_put_batch_with_max_wait(q_a, &payloads, wait, false)
+                        .unwrap();
+                    let rb = cli_b
+                        .queue_put_batch_with_max_wait(q_b, &payloads, wait, false)
+                        .unwrap();
+                    assert_eq!(ra, rb, "step {step} put resp diverged (sr={single_reader})");
+                }
+                2 => {
+                    // Get with visibility timeout.
+                    let n = (next_u64() % 3 + 1) as u32;
+                    let vis = if next_u64() % 2 == 0 { 250 } else { 900 };
+                    let auto_ack = next_u64() % 4 == 0;
+                    let cid = format!("c-{}", next_u64() % 4);
+                    let ga = cli_a.queue_get(q_a, &cid, n, 0, vis, auto_ack).unwrap();
+                    let gb = cli_b.queue_get(q_b, &cid, n, 0, vis, auto_ack).unwrap();
+                    assert_eq!(ga, gb, "step {step} get diverged (sr={single_reader})");
+                    for d in &ga {
+                        if d.delivery_id != 0 {
+                            dids_a.push(d.delivery_id);
+                        }
+                    }
+                    for d in &gb {
+                        if d.delivery_id != 0 {
+                            dids_b.push(d.delivery_id);
+                        }
+                    }
+                }
+                3 => {
+                    // Ack one tracked delivery.
+                    if !dids_a.is_empty() {
+                        let idx = (next_u64() as usize) % dids_a.len();
+                        let da = dids_a.swap_remove(idx);
+                        let db = dids_b.swap_remove(idx);
+                        assert_eq!(da, db);
+                        let aa = cli_a.queue_ack(q_a, &[da], false).unwrap();
+                        let ab = cli_b.queue_ack(q_b, &[db], false).unwrap();
+                        assert_eq!(aa, ab, "step {step} ack diverged");
+                    }
+                }
+                4 => {
+                    // Nack one tracked delivery.
+                    if !dids_a.is_empty() {
+                        let idx = (next_u64() as usize) % dids_a.len();
+                        let da = dids_a.swap_remove(idx);
+                        let db = dids_b.swap_remove(idx);
+                        assert_eq!(da, db);
+                        let na = cli_a.queue_nack(q_a, &[da]).unwrap();
+                        let nb = cli_b.queue_nack(q_b, &[db]).unwrap();
+                        assert_eq!(na, nb, "step {step} nack diverged");
+                    }
+                }
+                _ => {
+                    // Advance both clocks identically (drives lease and max-wait expiry).
+                    let dt = 40 + (next_u64() % 220);
+                    clock_a.advance_ms(dt);
+                    clock_b.advance_ms(dt);
+                }
+            }
+
+            // Exhaustively peek ONLY queue B between every step (various page sizes and previews).
+            let lim = [1u32, 3, 7, 25][(step as usize) % 4];
+            let prev = [0u32, 5, 64][(step as usize) % 3];
+            let (pq, pi, entries, _) = walk_queue_peek(&mut cli_b, q_b, lim, prev, false);
+            assert_eq!(entries.len() as u64, pq + pi);
+
+            // Every 5th step (not every step, so unswept periods are also exercised), compare
+            // QueueStatsV2 on both queues identically and assert peek counts matched.
+            if step % 5 == 0 {
+                let st_a = cli_a.queue_stats(q_a).unwrap();
+                let st_b = cli_b.queue_stats(q_b).unwrap();
+                assert_eq!(
+                    st_a, st_b,
+                    "step {step} stats diverged (sr={single_reader}, seed={SEED})"
+                );
+                assert_eq!((pq, pi), (st_b.queued, st_b.in_flight));
+            }
+        }
+
+        // Drain both queues completely at the end and verify identical deliveries & final stats.
+        clock_a.advance_ms(10_000);
+        clock_b.advance_ms(10_000);
+        let drain_a = cli_a.queue_get(q_a, "final", 500, 0, 1_000, true).unwrap();
+        let drain_b = cli_b.queue_get(q_b, "final", 500, 0, 1_000, true).unwrap();
+        assert_eq!(drain_a, drain_b);
+        assert_eq!(
+            cli_a.queue_stats(q_a).unwrap(),
+            cli_b.queue_stats(q_b).unwrap()
+        );
+    }
+}
+
+#[test]
+fn queue_peek_unswept_expired_absent_and_no_sweep() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let (_srv, mut client) = serve_and_connect_no_reaper(svc);
+    let oid = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "peek-exp",
+            "unswept",
+        ))
+        .unwrap()
+        .object_id;
+
+    // seq=0 expires at 10_100; seq=1 has no limit; seq=2 expires at 10_100; seq=3 expires at 15_000.
+    client
+        .queue_put_batch_with_max_wait(oid, &[b"exp-0"], 100, false)
+        .unwrap();
+    client
+        .queue_put_batch_with_max_wait(oid, &[b"keep-1"], 0, false)
+        .unwrap();
+    client
+        .queue_put_batch_with_max_wait(oid, &[b"exp-2"], 100, false)
+        .unwrap();
+    client
+        .queue_put_batch_with_max_wait(oid, &[b"long-3"], 5_000, false)
+        .unwrap();
+
+    // Advance past 10_100 without running stats/get/tick.
+    clock.set_ms(10_200);
+    let page = client.queue_peek(oid, None, 10, 64, false).unwrap();
+    assert!(page.done);
+    assert_eq!((page.queued, page.in_flight), (2, 0));
+    let seqs: Vec<u64> = page.entries.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 3]);
+    assert_eq!(page.entries[0].expire_at_ms, 0);
+    assert_eq!(page.entries[1].expire_at_ms, 15_000);
+
+    // Proof that peek did NOT sweep or mutate `total_expired` or `max_reaped_ms`:
+    // stepping clock back to 10_050 (before 10_100) still finds all 4 messages live and
+    // total_expired == 0! (If peek had swept, total_expired would be 2 and seq 0/2 gone.)
+    clock.set_ms(10_050);
+    let st_before = client.queue_stats(oid).unwrap();
+    assert_eq!(st_before.total_expired, 0);
+    assert_eq!(st_before.queued, 4);
+
+    // Now advance to 10_200 and let stats sweep: total_expired becomes 2 and matches peek.
+    clock.set_ms(10_200);
+    let st_after = client.queue_stats(oid).unwrap();
+    assert_eq!((st_after.queued, st_after.total_expired), (2, 2));
+}
+
+#[test]
+fn queue_peek_concurrent_producers_consumers_and_walker() {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    for single_reader in [false, true] {
+        let (_srv, mut setup) = spawn_in_memory_server();
+        let addr = _srv.bound_addr().clone();
+        let mut req = CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "peek-conc",
+            if single_reader { "sr" } else { "mr" },
+        );
+        if single_reader {
+            req.obj_flags = OBJ_FLAG_SINGLE_READER;
+        }
+        let oid = setup.create_or_open(&req).unwrap().object_id;
+
+        // Seed 600 messages before starting concurrent producers/consumers.
+        // On multi-reader: hold 150 of them in flight with a long lease so they are guaranteed
+        // present throughout every walk; on single-reader: consumers stop once only >= 200
+        // high-seq anchor messages remain or we bound total gets strictly below seeded count.
+        let mut batch = Vec::with_capacity(600);
+        for i in 0..600u32 {
+            batch.push(format!("seed-{i:04}").into_bytes());
+        }
+        let seed_resp = setup.queue_put_batch(oid, &batch, false).unwrap();
+        let anchor_seqs: HashSet<u64> = if !single_reader {
+            let held = setup
+                .queue_get(oid, "anchor-holder", 150, 0, 120_000, false)
+                .unwrap();
+            held.into_iter().map(|d| d.seq).collect()
+        } else {
+            // Consumers will consume at most 300 messages total, so seqs 350..600 stay waiting
+            // in the queue for the entire test.
+            (350..=seed_resp.last_seq).collect()
+        };
+        assert!(!anchor_seqs.is_empty());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        // 2 producer threads (bounded by stop flag).
+        for tid in 0..2u32 {
+            let addr_c = addr.clone();
+            let stop_c = Arc::clone(&stop);
+            handles.push(thread::spawn(move || {
+                let mut cli = DataClient::connect(&addr_c).unwrap();
+                let mut seq_i = 0u64;
+                while !stop_c.load(Ordering::Relaxed) && seq_i < 2_000 {
+                    let msg = format!("p{tid}-{seq_i}");
+                    cli.queue_put_batch(oid, &[msg.as_bytes()], false).unwrap();
+                    seq_i += 1;
+                }
+            }));
+        }
+
+        // 2 consumer threads (bounded by iteration count so anchor_seqs stay live).
+        for tid in 0..2u32 {
+            let addr_c = addr.clone();
+            let stop_c = Arc::clone(&stop);
+            handles.push(thread::spawn(move || {
+                let mut cli = DataClient::connect(&addr_c).unwrap();
+                let max_gets = if single_reader { 120 } else { 1_000 };
+                for i in 0..max_gets {
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let got = cli
+                        .queue_get(oid, &format!("cons-{tid}"), 1, 0, 5_000, single_reader)
+                        .unwrap();
+                    if !single_reader && !got.is_empty() {
+                        let did = got[0].delivery_id;
+                        if i % 5 == 0 {
+                            let _ = cli.queue_nack(oid, &[did]).unwrap();
+                        } else {
+                            let _ = cli.queue_ack(oid, &[did], false).unwrap();
+                        }
+                    }
+                }
+            }));
+        }
+
+        // Walker runs 20 full walks in small pages (limit=29).
+        let mut walker = DataClient::connect(&addr).unwrap();
+        for walk_idx in 0..20 {
+            let (_, _, entries, _) = walk_queue_peek(&mut walker, oid, 29, 32, false);
+            let mut seen = HashSet::with_capacity(entries.len());
+            for e in &entries {
+                assert!(
+                    seen.insert(e.seq),
+                    "walk {walk_idx} (sr={single_reader}): duplicate seq {}",
+                    e.seq
+                );
+            }
+            for &anchor in &anchor_seqs {
+                assert!(
+                    seen.contains(&anchor),
+                    "walk {walk_idx} (sr={single_reader}): missing persistent anchor seq {anchor}"
+                );
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn queue_peek_limits_frame_cap_spilled_range_and_errors() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingStore {
+        inner: MemoryStore,
+        get_calls: AtomicUsize,
+        get_range_calls: AtomicUsize,
+        get_range_bytes: AtomicUsize,
+    }
+
+    impl BlobStore for CountingStore {
+        fn put(
+            &self,
+            id: &rvisor_blob::BlobId,
+            data: &[u8],
+        ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+            self.inner.put(id, data)
+        }
+        fn get(&self, id: &rvisor_blob::BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+            self.get_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(id)
+        }
+        fn get_range(
+            &self,
+            id: &rvisor_blob::BlobId,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+            self.get_range_calls.fetch_add(1, Ordering::Relaxed);
+            let out = self.inner.get_range(id, offset, len)?;
+            self.get_range_bytes.fetch_add(out.len(), Ordering::Relaxed);
+            Ok(out)
+        }
+        fn head(
+            &self,
+            id: &rvisor_blob::BlobId,
+        ) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+            self.inner.head(id)
+        }
+        fn delete(
+            &self,
+            id: &rvisor_blob::BlobId,
+            expected_version: Option<&str>,
+        ) -> Result<bool, rvisor_blob::BlobError> {
+            self.inner.delete(id, expected_version)
+        }
+        fn list(
+            &self,
+            class: Option<rvisor_blob::BlobClass>,
+        ) -> Result<Vec<(rvisor_blob::BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError>
+        {
+            self.inner.list(class)
+        }
+    }
+
+    let store = Arc::new(CountingStore {
+        inner: MemoryStore::new(),
+        get_calls: AtomicUsize::new(0),
+        get_range_calls: AtomicUsize::new(0),
+        get_range_bytes: AtomicUsize::new(0),
+    });
+    let cfg = DataServiceConfig {
+        blob_spill_threshold: 128,
+        ..DataServiceConfig::default()
+    };
+    let svc = Arc::new(
+        DataService::open(
+            cfg,
+            Arc::new(LocalWalDataLog::in_memory()),
+            store.clone(),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let (_srv, mut client) = serve_and_connect(svc);
+
+    // 1. Unknown object and wrong kind match QueueStatsV2.
+    let unknown_stats = client.queue_stats(999_999).unwrap_err();
+    let unknown_peek = client.queue_peek(999_999, None, 10, 64, false).unwrap_err();
+    assert_eq!(unknown_stats.status_code(), StatusCode::NotFound);
+    assert_eq!(unknown_peek.status_code(), StatusCode::NotFound);
+
+    for (kind, name) in [
+        (ObjectKind::Dict, "d"),
+        (ObjectKind::Counter, "c"),
+        (ObjectKind::Ring, "r"),
+    ] {
+        let wrong_oid = client
+            .create_or_open(&CreateOrOpenReq::named(kind, "peek-err", name))
+            .unwrap()
+            .object_id;
+        assert_eq!(
+            client.queue_stats(wrong_oid).unwrap_err().status_code(),
+            StatusCode::KindMismatch
+        );
+        assert_eq!(
+            client
+                .queue_peek(wrong_oid, None, 10, 64, false)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::KindMismatch
+        );
+    }
+
+    // 2. Spilled bodies are read strictly by range, never whole; preview_bytes clamps to 4096.
+    let q_spill = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "peek-spill",
+            "q",
+        ))
+        .unwrap()
+        .object_id;
+    let body0: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+    let body1: Vec<u8> = (0..10_000u32).map(|i| ((i + 7) % 251) as u8).collect();
+    client
+        .queue_put_batch(q_spill, &[body0.as_slice(), body1.as_slice()], false)
+        .unwrap();
+
+    // preview_bytes = 0 reads 0 bytes from blob store.
+    let p0 = client.queue_peek(q_spill, None, 10, 0, false).unwrap();
+    assert_eq!(p0.entries.len(), 2);
+    assert_eq!(p0.entries[0].body_len, 16_384);
+    assert!(p0.entries[0].preview.is_empty());
+    assert_eq!(store.get_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(store.get_range_calls.load(Ordering::Relaxed), 0);
+
+    // preview_bytes = 10_000 clamps to MAX_QUEUE_PEEK_PREVIEW_BYTES (4096).
+    let p_clamped = client.queue_peek(q_spill, None, 10, 10_000, false).unwrap();
+    assert_eq!(
+        p_clamped.entries[0].preview.len(),
+        MAX_QUEUE_PEEK_PREVIEW_BYTES as usize
+    );
+    assert_eq!(
+        p_clamped.entries[0].preview,
+        &body0[..MAX_QUEUE_PEEK_PREVIEW_BYTES as usize]
+    );
+    assert_eq!(
+        p_clamped.entries[1].preview,
+        &body1[..MAX_QUEUE_PEEK_PREVIEW_BYTES as usize]
+    );
+    assert_eq!(
+        store.get_calls.load(Ordering::Relaxed),
+        0,
+        "QueuePeek must never call BlobStore::get"
+    );
+    assert_eq!(store.get_range_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        store.get_range_bytes.load(Ordering::Relaxed),
+        2 * (MAX_QUEUE_PEEK_PREVIEW_BYTES as usize)
+    );
+
+    // 3. Real 16 MiB wire frame cap: 5 in-flight messages each with a 4 MiB consumer_id (> 16 MiB
+    //    combined) must stop early with done=false and finish cleanly on the next page.
+    let q_frame = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "peek-frame",
+            "q",
+        ))
+        .unwrap()
+        .object_id;
+    let big_cid = "x".repeat(4 * 1024 * 1024);
+    for i in 0..5u32 {
+        client
+            .queue_put_batch(q_frame, &[format!("f{i}")], false)
+            .unwrap();
+        let d = client
+            .queue_get(q_frame, &big_cid, 1, 0, 60_000, false)
+            .unwrap();
+        assert_eq!(d.len(), 1);
+    }
+    let fp1 = client.queue_peek(q_frame, None, 200, 64, false).unwrap();
+    assert!(
+        !fp1.done,
+        "exceeding 16 MiB frame limit must stop early with done=false"
+    );
+    assert_eq!(
+        fp1.entries.len(),
+        3,
+        "3 * 4 MiB fits in 16 MiB, 4 * 4 MiB + overhead exceeds it"
+    );
+    let fp2 = client
+        .queue_peek(
+            q_frame,
+            Some(fp1.entries.last().unwrap().seq),
+            200,
+            64,
+            false,
+        )
+        .unwrap();
+    assert!(fp2.done);
+    assert_eq!(fp2.entries.len(), 2);
+    let all_seqs: Vec<u64> = fp1
+        .entries
+        .iter()
+        .chain(fp2.entries.iter())
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(all_seqs, vec![0, 1, 2, 3, 4]);
 }

@@ -219,7 +219,7 @@ impl Default for DataServiceConfig {
 
 enum PrimitiveBody {
     Ring(RingObject),
-    Queue(QueueObject),
+    Queue(Box<QueueObject>),
     Dict(DictObject),
     Counter(CounterObject),
     Lock(LockObject),
@@ -1980,6 +1980,7 @@ impl DataService {
             }
             Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
             Opcode::QueueStatsV2 => self.handle_queue_stats(caller, flags, &req_payload, out),
+            Opcode::QueuePeek => self.handle_queue_peek(caller, flags, &req_payload, out),
 
             Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
             Opcode::DictPut => self.handle_dict_put(caller, flags, durable_flag, &req_payload, out),
@@ -4176,6 +4177,40 @@ impl DataService {
         out.write_opt_u64(st.oldest_queued_age.map(|age| age.as_millis() as u64));
         out.write_u64(st.total_expired);
         Ok(())
+    }
+
+    fn handle_queue_peek(
+        &self,
+        caller: Caller,
+        flags: u16,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let object_id = r.read_u64()?;
+        let after_seq = r.read_opt_u64()?;
+        let limit = r.read_u32()?;
+        let preview_bytes = r.read_u32()?;
+        r.finish()?;
+
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueuePeek)?;
+        if entry.is_remote_global(&self.cfg.region_name) {
+            let resp = self.forward_object_op(&entry, Opcode::QueuePeek, flags, payload)?;
+            out.write_raw(&resp);
+            return Ok(());
+        }
+        let PrimitiveBody::Queue(ref queue) = entry.body else {
+            unreachable!();
+        };
+        queue.peek_into_writer(
+            after_seq,
+            limit,
+            preview_bytes,
+            self.clock.now_ms(),
+            &self.spiller,
+            out,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -6492,11 +6527,11 @@ fn build_primitive_body(
         ))),
         ObjectKind::Queue => {
             let single_reader = (req.obj_flags & OBJ_FLAG_SINGLE_READER) != 0;
-            Ok(PrimitiveBody::Queue(QueueObject::new(
+            Ok(PrimitiveBody::Queue(Box::new(QueueObject::new(
                 single_reader,
                 req.ttl_ms,
                 req.capacity,
-            )))
+            ))))
         }
         ObjectKind::Dict => Ok(PrimitiveBody::Dict(DictObject::new(
             req.consistency,
@@ -6578,6 +6613,7 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::RingSeek
             | Opcode::RingStats
             | Opcode::QueueStatsV2
+            | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys
             | Opcode::DictLen

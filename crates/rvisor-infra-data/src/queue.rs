@@ -2,6 +2,7 @@
 //! zero-overhead single-reader fast path, and competing multi-reader visibility leases + ack/nack.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -10,7 +11,10 @@ use rvisor_blob::BlobId;
 
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
-use crate::proto::{BinReader, BinWriter, MAX_DATA_FRAME_LEN, QueuePutResp, QueueStatsResp};
+use crate::proto::{
+    BinReader, BinWriter, MAX_DATA_FRAME_LEN, MAX_QUEUE_PEEK_LIMIT, MAX_QUEUE_PEEK_PREVIEW_BYTES,
+    QueuePeekState, QueuePutResp, QueueStatsResp,
+};
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::util::{Clock, FastBuildHasher};
 
@@ -20,6 +24,16 @@ pub const DEFAULT_QUEUE_VISIBILITY_TTL_MS: u64 = 30_000;
 /// Minimum dead (tombstoned) entries in the middle of `ready` before triggering a compaction pass
 /// once dead entries reach at least half of `ready.len()`.
 const COMPACT_MIN_TOMBSTONES: usize = 64;
+
+/// Threshold on `front_unsorted` or `in_flight.len()` above which `QueuePeek` builds an on-demand
+/// `BTreeMap` ordered index (at or below this size a bounded scan avoids allocation).
+const PEEK_INDEX_BUILD_THRESHOLD: usize = 256;
+
+/// Idle duration (ms) after the last `QueuePeek` before on-demand peek indexes are dropped.
+const PEEK_INDEX_IDLE_MS: u64 = 30_000;
+
+/// Maximum candidate entries examined under the queue mutex in one `QueuePeek` lock hold.
+const PEEK_MAX_SCAN_STEPS: usize = 4_096;
 
 struct QueueEntry {
     seq: u64,
@@ -48,7 +62,6 @@ fn waited_ms(now_ms: u64, put_stamp: u32) -> u64 {
 
 struct InFlightEntry {
     delivery_id: u64,
-    #[allow(dead_code)]
     consumer_id: String,
     expires_at_ms: u64,
     entry: QueueEntry,
@@ -60,7 +73,22 @@ struct QueueInner {
     next_seq: u64,
     next_delivery_id: u64,
     ready: VecDeque<QueueEntry>,
+    /// Length of the prefix `ready[..front_unsorted]` whose `seq` order is not guaranteed
+    /// ascending (entries pushed to the front on redelivery, or a mixed durable/non-durable put
+    /// race). Invariant: `front_unsorted <= ready.len()` and `ready[front_unsorted..]` is strictly
+    /// ascending in `seq`.
+    front_unsorted: usize,
+    /// Monotonic logical position of `ready[0]`: decremented on `push_front`, incremented on
+    /// `pop_front`, so an entry stored in `front_by_seq` at `pos` sits at
+    /// `ready[pos.wrapping_sub(head_pos) as usize]` while no middle removal shifts indices.
+    head_pos: i64,
+    /// On-demand ordered index (`seq -> logical_pos`) for live entries in `ready[..front_unsorted]`.
+    front_by_seq: Option<BTreeMap<u64, i64>>,
     in_flight: HashMap<u64, InFlightEntry, FastBuildHasher>,
+    /// On-demand ordered index (`seq -> delivery_id`) for `in_flight`.
+    in_flight_by_seq: Option<BTreeMap<u64, u64>>,
+    /// Clock timestamp (`now_ms`) of the most recent `QueuePeek`, for dropping idle peek indexes.
+    last_peek_ms: u64,
     /// Ordered by `(expires_at_ms, delivery_id)` so visibility expiry reaping is O(1) when
     /// nothing is due.
     expirations: BTreeMap<(u64, u64), ()>,
@@ -130,6 +158,68 @@ impl QueueInner {
     }
 
     #[inline]
+    fn maybe_drop_idle_peek_indexes(&mut self, now_ms: u64) {
+        if (self.front_by_seq.is_some() || self.in_flight_by_seq.is_some())
+            && now_ms.saturating_sub(self.last_peek_ms) >= PEEK_INDEX_IDLE_MS
+        {
+            self.front_by_seq = None;
+            self.in_flight_by_seq = None;
+        }
+    }
+
+    #[inline]
+    fn push_ready_front(&mut self, entry: QueueEntry) {
+        let seq = entry.seq;
+        self.ready.push_front(entry);
+        self.head_pos = self.head_pos.wrapping_sub(1);
+        self.front_unsorted += 1;
+        if let Some(idx) = &mut self.front_by_seq {
+            idx.insert(seq, self.head_pos);
+        }
+    }
+
+    #[inline]
+    fn pop_ready_front(&mut self) -> Option<QueueEntry> {
+        let entry = self.ready.pop_front()?;
+        self.head_pos = self.head_pos.wrapping_add(1);
+        if self.front_unsorted > 0 {
+            self.front_unsorted -= 1;
+            if let Some(idx) = &mut self.front_by_seq {
+                idx.remove(&entry.seq);
+            }
+            if self.front_unsorted == 0 {
+                self.front_by_seq = None;
+            }
+        }
+        Some(entry)
+    }
+
+    #[inline]
+    fn remove_ready_at(&mut self, idx: usize) -> QueueEntry {
+        if idx == 0 {
+            return self.pop_ready_front().expect("valid ready index");
+        }
+        let entry = self.ready.remove(idx).expect("valid ready index");
+        if idx < self.front_unsorted {
+            self.front_unsorted -= 1;
+            self.front_by_seq = None;
+        }
+        entry
+    }
+
+    #[inline]
+    fn remove_in_flight(&mut self, did: u64) -> Option<InFlightEntry> {
+        let inf = self.in_flight.remove(&did)?;
+        if let Some(idx) = &mut self.in_flight_by_seq {
+            idx.remove(&inf.entry.seq);
+            if self.in_flight.is_empty() {
+                self.in_flight_by_seq = None;
+            }
+        }
+        Some(inf)
+    }
+
+    #[inline]
     fn push_ready_batch(
         &mut self,
         first_seq: u64,
@@ -140,6 +230,13 @@ impl QueueInner {
         let end_seq = first_seq + items.len() as u64;
         if end_seq > self.next_seq {
             self.next_seq = end_seq;
+        }
+        if !items.is_empty()
+            && let Some(last) = self.ready.back()
+            && first_seq <= last.seq
+        {
+            self.front_unsorted = self.ready.len();
+            self.front_by_seq = None;
         }
         for (i, payload) in items.into_iter().enumerate() {
             let seq = first_seq + i as u64;
@@ -266,6 +363,7 @@ impl QueueInner {
         expires_at_ms: u64,
     ) -> (u64, u32) {
         item.attempts += 1;
+        let seq = item.seq;
         let did = self.next_delivery_id;
         self.next_delivery_id += 1;
         let attempts = item.attempts;
@@ -279,6 +377,9 @@ impl QueueInner {
                 entry: item,
             },
         );
+        if let Some(idx) = &mut self.in_flight_by_seq {
+            idx.insert(seq, did);
+        }
         (did, attempts)
     }
 
@@ -323,7 +424,7 @@ impl QueueInner {
         }
         while let Some(front) = self.ready.front() {
             if self.tombstones.remove(&front.seq) {
-                self.ready.pop_front();
+                self.pop_ready_front();
                 if self.tombstones.is_empty() {
                     break;
                 }
@@ -340,13 +441,29 @@ impl QueueInner {
         if self.tombstones.len() >= self.ready.len() {
             self.ready.clear();
             self.tombstones.clear();
+            self.front_unsorted = 0;
+            self.front_by_seq = None;
             return;
         }
         if self.tombstones.len() >= COMPACT_MIN_TOMBSTONES
             && self.tombstones.len().saturating_mul(2) >= self.ready.len()
         {
             let dead = &self.tombstones;
-            self.ready.retain(|e| !dead.contains(&e.seq));
+            let orig_front = self.front_unsorted;
+            let mut idx = 0usize;
+            let mut removed_in_front = 0usize;
+            self.ready.retain(|e| {
+                let keep = !dead.contains(&e.seq);
+                if !keep && idx < orig_front {
+                    removed_in_front += 1;
+                }
+                idx += 1;
+                keep
+            });
+            self.front_unsorted -= removed_in_front;
+            if removed_in_front > 0 {
+                self.front_by_seq = None;
+            }
             self.tombstones.clear();
         }
     }
@@ -366,6 +483,9 @@ impl QueueInner {
             }
             self.wait_expirations.pop_first();
             self.tombstones.insert(seq);
+            if let Some(idx) = &mut self.front_by_seq {
+                idx.remove(&seq);
+            }
             self.record_local_expired(seq);
             expired_count += 1;
         }
@@ -387,7 +507,7 @@ impl QueueInner {
             self.wait_expirations
                 .insert((inf.entry.expire_at_ms, inf.entry.seq), ());
         }
-        self.ready.push_front(inf.entry);
+        self.push_ready_front(inf.entry);
         self.total_redelivered += 1;
         true
     }
@@ -415,7 +535,7 @@ impl QueueInner {
         let mut requeued = 0usize;
         // Push in reverse order so the earliest-expired entry sits at the very front.
         for did in expired_ids.into_iter().rev() {
-            if let Some(inf) = self.in_flight.remove(&did)
+            if let Some(inf) = self.remove_in_flight(did)
                 && self.requeue_or_expire_in_flight(inf, eff_now_ms)
             {
                 requeued += 1;
@@ -631,7 +751,12 @@ impl QueueObject {
                 next_seq: 0,
                 next_delivery_id: 1,
                 ready: VecDeque::with_capacity(cap),
+                front_unsorted: 0,
+                head_pos: 0,
+                front_by_seq: None,
                 in_flight: HashMap::with_hasher(FastBuildHasher::new()),
+                in_flight_by_seq: None,
+                last_peek_ms: 0,
                 expirations: BTreeMap::new(),
                 wait_expirations: BTreeMap::new(),
                 tombstones: HashSet::with_hasher(FastBuildHasher::new()),
@@ -713,6 +838,7 @@ impl QueueObject {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.wal_tracked = true;
         let now_ms = clock.now_ms();
+        g.maybe_drop_idle_peek_indexes(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
             return QueuePutResp {
@@ -759,6 +885,7 @@ impl QueueObject {
     ) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = clock.now_ms();
+        g.maybe_drop_idle_peek_indexes(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
             return QueuePutResp {
@@ -954,7 +1081,7 @@ impl QueueObject {
             g.pinned_ready_seqs.remove(&seq);
             g.drain_front_tombstones();
             if g.ready.front().is_some_and(|e| e.seq == seq) {
-                let item = g.ready.pop_front().unwrap();
+                let item = g.pop_ready_front().unwrap();
                 g.remove_wait_expiry(item.expire_at_ms, item.seq);
                 g.total_acked += 1;
             } else {
@@ -968,7 +1095,7 @@ impl QueueObject {
             while i < g.ready.len() {
                 let seq = g.ready[i].seq;
                 if set.contains(&seq) && !g.tombstones.contains(&seq) {
-                    let item = g.ready.remove(i).unwrap();
+                    let item = g.remove_ready_at(i);
                     g.remove_wait_expiry(item.expire_at_ms, item.seq);
                     g.total_acked += 1;
                 } else {
@@ -1048,7 +1175,7 @@ impl QueueObject {
                     match selection {
                         SelectedReady::Prefix(count) => {
                             for _ in 0..count {
-                                let item = g.ready.pop_front().unwrap();
+                                let item = g.pop_ready_front().unwrap();
                                 emit(&mut g, item);
                             }
                         }
@@ -1056,7 +1183,7 @@ impl QueueObject {
                             if g.pinned_ready_seqs.is_empty() {
                                 let mut popped = 0usize;
                                 while popped < count {
-                                    let item = g.ready.pop_front().unwrap();
+                                    let item = g.pop_ready_front().unwrap();
                                     if g.tombstones.remove(&item.seq) {
                                         continue;
                                     }
@@ -1066,7 +1193,7 @@ impl QueueObject {
                             } else {
                                 let mut selected = Vec::with_capacity(count);
                                 for &idx in indices.iter().rev() {
-                                    selected.push(g.ready.remove(idx).unwrap());
+                                    selected.push(g.remove_ready_at(idx));
                                 }
                                 for item in selected.into_iter().rev() {
                                     emit(&mut g, item);
@@ -1104,7 +1231,7 @@ impl QueueObject {
                         let Some(pos) = g.ready.iter().position(|e| e.seq == seq) else {
                             continue;
                         };
-                        let item = g.ready.remove(pos).unwrap();
+                        let item = g.remove_ready_at(pos);
                         g.remove_wait_expiry(item.expire_at_ms, item.seq);
                         let bytes = resolved_map.remove(&seq).unwrap();
                         if fast_path {
@@ -1179,7 +1306,7 @@ impl QueueObject {
         let mut acked_set = HashSet::with_hasher(FastBuildHasher::new());
         for &did in delivery_ids {
             g.pinned_in_flight_dids.remove(&did);
-            if let Some(inf) = g.in_flight.remove(&did) {
+            if let Some(inf) = g.remove_in_flight(did) {
                 g.expirations.remove(&(inf.expires_at_ms, inf.delivery_id));
                 g.total_acked += 1;
                 acked += 1;
@@ -1200,7 +1327,7 @@ impl QueueObject {
                 .collect();
             for did in other_dids {
                 g.pinned_in_flight_dids.remove(&did);
-                if let Some(inf) = g.in_flight.remove(&did) {
+                if let Some(inf) = g.remove_in_flight(did) {
                     g.expirations.remove(&(inf.expires_at_ms, inf.delivery_id));
                     missing_seqs.remove(&inf.entry.seq);
                     g.total_acked += 1;
@@ -1213,7 +1340,7 @@ impl QueueObject {
             while i < g.ready.len() {
                 let seq = g.ready[i].seq;
                 if missing_seqs.contains(&seq) && !g.tombstones.contains(&seq) {
-                    let item = g.ready.remove(i).unwrap();
+                    let item = g.remove_ready_at(i);
                     g.remove_wait_expiry(item.expire_at_ms, item.seq);
                     g.pinned_ready_seqs.remove(&seq);
                     g.total_acked += 1;
@@ -1245,7 +1372,7 @@ impl QueueObject {
             if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
                 continue;
             }
-            if let Some(inf) = g.in_flight.remove(&did) {
+            if let Some(inf) = g.remove_in_flight(did) {
                 g.expirations.remove(&(inf.expires_at_ms, inf.delivery_id));
                 g.total_acked += 1;
                 acked += 1;
@@ -1260,13 +1387,14 @@ impl QueueObject {
     /// deliveries currently pinned by an in-flight durable `QueueAck` WAL commit.
     pub fn nack(&self, delivery_ids: &[u64], now_ms: u64) -> u32 {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.maybe_drop_idle_peek_indexes(now_ms);
         let eff_now_ms = g.effective_now_ms(now_ms);
         let mut requeued = 0u32;
         for &did in delivery_ids.iter().rev() {
             if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
                 continue;
             }
-            if let Some(inf) = g.in_flight.remove(&did) {
+            if let Some(inf) = g.remove_in_flight(did) {
                 g.expirations.remove(&(inf.expires_at_ms, inf.delivery_id));
                 if g.requeue_or_expire_in_flight(inf, eff_now_ms) {
                     requeued += 1;
@@ -1283,6 +1411,7 @@ impl QueueObject {
     /// re-queueing unexpired in-flight entries and waking waiters.
     pub fn tick(&self, now_ms: u64) -> usize {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.maybe_drop_idle_peek_indexes(now_ms);
         let n = g.reap_expired_locked(now_ms);
         if n > 0 && g.waiters > 0 {
             self.cv.notify_all();
@@ -1350,7 +1479,7 @@ impl QueueObject {
         while i < g.ready.len() {
             let seq = g.ready[i].seq;
             if seq_set.contains(&seq) {
-                let item = g.ready.remove(i).unwrap();
+                let item = g.remove_ready_at(i);
                 g.remove_wait_expiry(item.expire_at_ms, item.seq);
                 g.pinned_ready_seqs.remove(&seq);
                 if !g.tombstones.remove(&seq) {
@@ -1383,7 +1512,7 @@ impl QueueObject {
         while i < g.ready.len() {
             let seq = g.ready[i].seq;
             if seq_set.contains(&seq) {
-                let item = g.ready.remove(i).unwrap();
+                let item = g.remove_ready_at(i);
                 g.remove_wait_expiry(item.expire_at_ms, item.seq);
                 g.tombstones.remove(&seq);
                 g.pinned_ready_seqs.remove(&seq);
@@ -1416,6 +1545,434 @@ impl QueueObject {
             oldest_queued_age: g.oldest_queued_age_ms(now_ms).map(Duration::from_millis),
             total_expired: g.total_expired,
         }
+    }
+
+    /// Non-consuming paginated read of waiting and in-flight messages in ascending `seq` order
+    /// strictly above `after_seq`.
+    ///
+    /// Never consumes, acknowledges, counts a delivery attempt, touches visibility timers, or
+    /// sweeps/expires messages. Copies metadata and O(1) `StoredValue` handles under the queue
+    /// lock, releases the lock, and reads any spilled body previews by range afterwards.
+    pub fn peek_into_writer(
+        &self,
+        after_seq: Option<u64>,
+        limit: u32,
+        preview_bytes: u32,
+        now_ms: u64,
+        spiller: &BlobSpiller,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        self.peek_with_limits(
+            after_seq,
+            limit,
+            preview_bytes,
+            now_ms,
+            spiller,
+            MAX_DATA_FRAME_LEN as usize,
+            PEEK_MAX_SCAN_STEPS,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn peek_with_limits(
+        &self,
+        after_seq: Option<u64>,
+        limit: u32,
+        preview_bytes: u32,
+        now_ms: u64,
+        spiller: &BlobSpiller,
+        frame_budget: usize,
+        max_scan_steps: usize,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let lim = if limit == 0 {
+            MAX_QUEUE_PEEK_LIMIT
+        } else {
+            limit.min(MAX_QUEUE_PEEK_LIMIT)
+        } as usize;
+        let preview_cap = preview_bytes.min(MAX_QUEUE_PEEK_PREVIEW_BYTES) as usize;
+        let step_cap = max_scan_steps.max(1);
+
+        struct PeekItem {
+            seq: u64,
+            state: QueuePeekState,
+            attempts: u32,
+            age_ms: Option<u64>,
+            expire_at_ms: u64,
+            visible_at_ms: u64,
+            consumer_id: String,
+            payload: StoredValue,
+        }
+
+        #[derive(Copy, Clone)]
+        enum PeekSource {
+            Suffix,
+            Front,
+            InFlight,
+        }
+
+        enum FrontStream<'a> {
+            Empty,
+            Small(std::iter::Peekable<std::vec::IntoIter<(u64, usize)>>),
+            Indexed(std::iter::Peekable<std::collections::btree_map::Range<'a, u64, i64>>),
+        }
+
+        impl FrontStream<'_> {
+            #[inline]
+            fn peek_seq(&mut self) -> Option<u64> {
+                match self {
+                    Self::Empty => None,
+                    Self::Small(it) => it.peek().map(|&(seq, _)| seq),
+                    Self::Indexed(it) => it.peek().map(|&(&seq, _)| seq),
+                }
+            }
+
+            #[inline]
+            fn next_idx(&mut self, head_pos: i64) -> Option<(u64, usize)> {
+                match self {
+                    Self::Empty => None,
+                    Self::Small(it) => it.next(),
+                    Self::Indexed(it) => it
+                        .next()
+                        .map(|(&seq, &pos)| (seq, pos.wrapping_sub(head_pos) as usize)),
+                }
+            }
+        }
+
+        enum InFlightStream<'a> {
+            Empty,
+            Small(std::iter::Peekable<std::vec::IntoIter<(u64, u64)>>),
+            Indexed(std::iter::Peekable<std::collections::btree_map::Range<'a, u64, u64>>),
+        }
+
+        impl InFlightStream<'_> {
+            #[inline]
+            fn peek_seq(&mut self) -> Option<u64> {
+                match self {
+                    Self::Empty => None,
+                    Self::Small(it) => it.peek().map(|&(seq, _)| seq),
+                    Self::Indexed(it) => it.peek().map(|&(&seq, _)| seq),
+                }
+            }
+
+            #[inline]
+            fn next_did(&mut self) -> Option<(u64, u64)> {
+                match self {
+                    Self::Empty => None,
+                    Self::Small(it) => it.next(),
+                    Self::Indexed(it) => it.next().map(|(&seq, &did)| (seq, did)),
+                }
+            }
+        }
+
+        enum InFlightView {
+            InFlight,
+            Waiting,
+            Expired,
+        }
+
+        #[inline]
+        fn is_ready_entry_live(g: &QueueInner, entry: &QueueEntry, eff_now: u64) -> bool {
+            if !g.tombstones.is_empty() && g.tombstones.contains(&entry.seq) {
+                return false;
+            }
+            if entry.expire_at_ms != 0
+                && entry.expire_at_ms <= eff_now
+                && (g.pinned_ready_seqs.is_empty() || !g.pinned_ready_seqs.contains(&entry.seq))
+            {
+                return false;
+            }
+            true
+        }
+
+        #[inline]
+        fn classify_in_flight(
+            g: &QueueInner,
+            did: u64,
+            inf: &InFlightEntry,
+            now_ms: u64,
+            eff_now: u64,
+        ) -> InFlightView {
+            let pinned =
+                !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did);
+            if pinned || inf.expires_at_ms > now_ms {
+                InFlightView::InFlight
+            } else if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
+                InFlightView::Expired
+            } else {
+                InFlightView::Waiting
+            }
+        }
+
+        let mut scan_after = after_seq;
+
+        let (done, queued, in_flight, wire_bytes, selected) = loop {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.last_peek_ms = now_ms;
+            if g.front_unsorted > PEEK_INDEX_BUILD_THRESHOLD && g.front_by_seq.is_none() {
+                let mut pairs = Vec::with_capacity(g.front_unsorted);
+                for (i, entry) in g.ready.iter().take(g.front_unsorted).enumerate() {
+                    if !g.tombstones.is_empty() && g.tombstones.contains(&entry.seq) {
+                        continue;
+                    }
+                    pairs.push((entry.seq, g.head_pos.wrapping_add(i as i64)));
+                }
+                pairs.sort_unstable_by_key(|&(seq, _)| seq);
+                g.front_by_seq = Some(pairs.into_iter().collect());
+            }
+            if g.in_flight.len() > PEEK_INDEX_BUILD_THRESHOLD && g.in_flight_by_seq.is_none() {
+                let mut pairs: Vec<(u64, u64)> = g
+                    .in_flight
+                    .iter()
+                    .map(|(&did, inf)| (inf.entry.seq, did))
+                    .collect();
+                pairs.sort_unstable_by_key(|&(seq, _)| seq);
+                g.in_flight_by_seq = Some(pairs.into_iter().collect());
+            }
+
+            let eff_now = g.max_reaped_ms.max(now_ms);
+            let mut unswept_wait_expired = 0usize;
+            if !g.wait_expirations.is_empty() {
+                for (&(exp_ms, _seq), ()) in g.wait_expirations.range(..=(eff_now, u64::MAX)) {
+                    debug_assert!(exp_ms <= eff_now);
+                    unswept_wait_expired += 1;
+                }
+            }
+            let mut unswept_lease_requeued = 0usize;
+            let mut unswept_lease_expired = 0usize;
+            if !g.expirations.is_empty() {
+                for (&(exp_ms, did), ()) in g.expirations.range(..=(now_ms, u64::MAX)) {
+                    debug_assert!(exp_ms <= now_ms);
+                    if let Some(inf) = g.in_flight.get(&did) {
+                        if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
+                            unswept_lease_expired += 1;
+                        } else {
+                            unswept_lease_requeued += 1;
+                        }
+                    }
+                }
+            }
+            let queued =
+                (g.live_ready_len() - unswept_wait_expired + unswept_lease_requeued) as u64;
+            let in_flight =
+                (g.in_flight.len() - unswept_lease_requeued - unswept_lease_expired) as u64;
+
+            let min_bound = match scan_after {
+                None => Bound::Unbounded,
+                Some(s) => Bound::Excluded(s),
+            };
+
+            // Stream 1: strictly ascending suffix `ready[front_unsorted..]`.
+            let mut suffix_idx = match scan_after {
+                None => g.front_unsorted,
+                Some(after) => {
+                    let mut lo = g.front_unsorted;
+                    let mut hi = g.ready.len();
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if g.ready[mid].seq <= after {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
+                }
+            };
+
+            // Stream 2: out-of-order front `ready[..front_unsorted]`.
+            let mut front_stream = if g.front_unsorted == 0 {
+                FrontStream::Empty
+            } else if let Some(ref map) = g.front_by_seq {
+                FrontStream::Indexed(map.range((min_bound, Bound::Unbounded)).peekable())
+            } else {
+                let mut v = Vec::new();
+                for (i, entry) in g.ready.iter().take(g.front_unsorted).enumerate() {
+                    if scan_after.is_some_and(|a| entry.seq <= a) {
+                        continue;
+                    }
+                    if is_ready_entry_live(&g, entry, eff_now) {
+                        v.push((entry.seq, i));
+                    }
+                }
+                v.sort_unstable_by_key(|&(seq, _)| seq);
+                FrontStream::Small(v.into_iter().peekable())
+            };
+
+            // Stream 3: `in_flight` entries (active leases and unswept expired leases).
+            let mut inflight_stream = if g.in_flight.is_empty() {
+                InFlightStream::Empty
+            } else if let Some(ref map) = g.in_flight_by_seq {
+                InFlightStream::Indexed(map.range((min_bound, Bound::Unbounded)).peekable())
+            } else {
+                let mut v = Vec::new();
+                for (&did, inf) in &g.in_flight {
+                    if scan_after.is_some_and(|a| inf.entry.seq <= a) {
+                        continue;
+                    }
+                    if !matches!(
+                        classify_in_flight(&g, did, inf, now_ms, eff_now),
+                        InFlightView::Expired
+                    ) {
+                        v.push((inf.entry.seq, did));
+                    }
+                }
+                v.sort_unstable_by_key(|&(seq, _)| seq);
+                InFlightStream::Small(v.into_iter().peekable())
+            };
+
+            // Header: done(1) + queued(8) + in_flight(8) + count(4) = 21 bytes.
+            let mut wire_bytes = 21usize;
+            let mut selected: Vec<PeekItem> = Vec::with_capacity(lim.min(64));
+            let mut steps = 0usize;
+            let mut last_examined_seq: Option<u64> = None;
+            let mut retry_after: Option<u64> = None;
+            let done;
+
+            loop {
+                let s_suffix = (suffix_idx < g.ready.len()).then(|| g.ready[suffix_idx].seq);
+                let s_front = front_stream.peek_seq();
+                let s_inflight = inflight_stream.peek_seq();
+
+                let mut best: Option<(u64, PeekSource)> = None;
+                if let Some(s) = s_suffix {
+                    best = Some((s, PeekSource::Suffix));
+                }
+                if let Some(s) = s_front
+                    && best.is_none_or(|(b, _)| s < b)
+                {
+                    best = Some((s, PeekSource::Front));
+                }
+                if let Some(s) = s_inflight
+                    && best.is_none_or(|(b, _)| s < b)
+                {
+                    best = Some((s, PeekSource::InFlight));
+                }
+
+                let Some((seq, source)) = best else {
+                    done = true;
+                    break;
+                };
+
+                if steps >= step_cap {
+                    if selected.is_empty() {
+                        // Every candidate in `(scan_after, last_examined_seq]` was dead; release
+                        // the lock and continue so the caller never receives an empty `done = 0`
+                        // page with no cursor to advance to.
+                        retry_after = last_examined_seq;
+                    }
+                    done = false;
+                    break;
+                }
+
+                steps += 1;
+                last_examined_seq = Some(seq);
+
+                let (entry, state, visible_at_ms, consumer_id): (
+                    &QueueEntry,
+                    QueuePeekState,
+                    u64,
+                    &str,
+                ) = match source {
+                    PeekSource::Suffix => {
+                        let e = &g.ready[suffix_idx];
+                        suffix_idx += 1;
+                        if !is_ready_entry_live(&g, e, eff_now) {
+                            continue;
+                        }
+                        (e, QueuePeekState::Waiting, 0, "")
+                    }
+                    PeekSource::Front => {
+                        let (_, idx) = front_stream.next_idx(g.head_pos).unwrap();
+                        let e = &g.ready[idx];
+                        debug_assert_eq!(e.seq, seq);
+                        if !is_ready_entry_live(&g, e, eff_now) {
+                            continue;
+                        }
+                        (e, QueuePeekState::Waiting, 0, "")
+                    }
+                    PeekSource::InFlight => {
+                        let (_, did) = inflight_stream.next_did().unwrap();
+                        let inf = g.in_flight.get(&did).expect("in_flight_by_seq consistent");
+                        debug_assert_eq!(inf.entry.seq, seq);
+                        match classify_in_flight(&g, did, inf, now_ms, eff_now) {
+                            InFlightView::Expired => continue,
+                            InFlightView::Waiting => (&inf.entry, QueuePeekState::Waiting, 0, ""),
+                            InFlightView::InFlight => (
+                                &inf.entry,
+                                QueuePeekState::InFlight,
+                                inf.expires_at_ms,
+                                inf.consumer_id.as_str(),
+                            ),
+                        }
+                    }
+                };
+
+                if selected.len() >= lim {
+                    done = false;
+                    break;
+                }
+
+                let age_ms = Some(waited_ms(now_ms, entry.put_stamp));
+                let body_len = entry.payload.byte_len();
+                let preview_len = preview_cap.min(body_len);
+                let item_wire = 46usize
+                    .saturating_add(if age_ms.is_some() { 8 } else { 0 })
+                    .saturating_add(consumer_id.len())
+                    .saturating_add(preview_len);
+                if wire_bytes.saturating_add(item_wire) > frame_budget {
+                    if selected.is_empty() {
+                        return Err(DataError::InvalidFrame(format!(
+                            "QueuePeek entry {} exceeds max frame size {frame_budget}",
+                            entry.seq
+                        )));
+                    }
+                    done = false;
+                    break;
+                }
+                wire_bytes += item_wire;
+                selected.push(PeekItem {
+                    seq: entry.seq,
+                    state,
+                    attempts: entry.attempts,
+                    age_ms,
+                    expire_at_ms: entry.expire_at_ms,
+                    visible_at_ms,
+                    consumer_id: if consumer_id.is_empty() {
+                        String::new()
+                    } else {
+                        consumer_id.to_owned()
+                    },
+                    payload: entry.payload.clone(),
+                });
+            }
+
+            if let Some(next_after) = retry_after {
+                drop(g);
+                scan_after = Some(next_after);
+                continue;
+            }
+            break (done, queued, in_flight, wire_bytes, selected);
+        };
+
+        out.reserve(wire_bytes);
+        out.write_u8(u8::from(done));
+        out.write_u64(queued);
+        out.write_u64(in_flight);
+        out.write_u32(selected.len() as u32);
+        for item in selected {
+            out.write_u64(item.seq);
+            out.write_u8(item.state as u8);
+            out.write_u32(item.attempts);
+            out.write_opt_u64(item.age_ms);
+            out.write_u64(item.expire_at_ms);
+            out.write_u64(item.visible_at_ms);
+            out.write_str(&item.consumer_id);
+            out.write_u64(item.payload.byte_len() as u64);
+            spiller.write_preview_bytes(&item.payload, preview_cap, out)?;
+        }
+        Ok(())
     }
 
     /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
@@ -1524,6 +2081,17 @@ impl QueueObject {
             });
         }
 
+        let mut front_unsorted = 0usize;
+        let mut prev_seq: Option<u64> = None;
+        for (i, entry) in ready.iter().enumerate() {
+            if let Some(prev) = prev_seq
+                && entry.seq <= prev
+            {
+                front_unsorted = i;
+            }
+            prev_seq = Some(entry.seq);
+        }
+
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.next_seq = next_seq;
         g.next_delivery_id = 1;
@@ -1538,8 +2106,13 @@ impl QueueObject {
         g.max_reaped_ms = 0;
         g.wal_tracked = true;
         g.ready = ready;
+        g.front_unsorted = front_unsorted;
+        g.head_pos = 0;
+        g.front_by_seq = None;
         g.wait_expirations = wait_expirations;
         g.in_flight.clear();
+        g.in_flight_by_seq = None;
+        g.last_peek_ms = 0;
         g.expirations.clear();
         if g.waiters > 0 {
             self.cv.notify_all();
@@ -2651,5 +3224,698 @@ mod tests {
         queue.commit_fast_path_pop(pin);
         let st = queue.stats(clock.now_ms());
         assert_eq!((st.queued, st.total_acked, st.total_expired), (0, 1, 1));
+    }
+
+    fn decode_peek_resp(buf: &[u8]) -> crate::proto::QueuePeekResp {
+        let mut r = BinReader::new(buf);
+        let done = r.read_bool_u8("done").unwrap();
+        let queued = r.read_u64().unwrap();
+        let in_flight = r.read_u64().unwrap();
+        let count = r.read_checked_count(46).unwrap();
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let seq = r.read_u64().unwrap();
+            let state = QueuePeekState::from_u8(r.read_u8().unwrap()).unwrap();
+            let attempts = r.read_u32().unwrap();
+            let age_ms = r.read_opt_u64().unwrap();
+            let expire_at_ms = r.read_u64().unwrap();
+            let visible_at_ms = r.read_u64().unwrap();
+            let consumer_id = r.read_string().unwrap();
+            let body_len = r.read_u64().unwrap();
+            let preview = r.read_bytes_vec().unwrap();
+            entries.push(crate::proto::QueuePeekEntry {
+                seq,
+                state,
+                attempts,
+                age_ms,
+                expire_at_ms,
+                visible_at_ms,
+                consumer_id,
+                body_len,
+                preview,
+            });
+        }
+        r.finish().unwrap();
+        crate::proto::QueuePeekResp {
+            done,
+            queued,
+            in_flight,
+            entries,
+        }
+    }
+
+    fn assert_queue_invariants(queue: &QueueObject) {
+        let g = queue.inner.lock().unwrap();
+        assert!(
+            g.front_unsorted <= g.ready.len(),
+            "front_unsorted {} > ready.len() {}",
+            g.front_unsorted,
+            g.ready.len()
+        );
+        // Suffix ready[front_unsorted..] must be strictly ascending in seq.
+        for i in g.front_unsorted..g.ready.len().saturating_sub(1) {
+            assert!(
+                g.ready[i].seq < g.ready[i + 1].seq,
+                "ready suffix not strictly ascending at {i}: {} >= {} (front_unsorted={})",
+                g.ready[i].seq,
+                g.ready[i + 1].seq,
+                g.front_unsorted
+            );
+        }
+        // Recompute front_by_seq from scratch and compare if present.
+        if let Some(ref map) = g.front_by_seq {
+            assert!(
+                g.front_unsorted > 0,
+                "front_by_seq present when front_unsorted == 0"
+            );
+            let mut expected = BTreeMap::new();
+            for (i, e) in g.ready.iter().take(g.front_unsorted).enumerate() {
+                if !g.tombstones.contains(&e.seq) {
+                    expected.insert(e.seq, g.head_pos.wrapping_add(i as i64));
+                }
+            }
+            assert_eq!(map, &expected, "front_by_seq diverged from recomputation");
+        }
+        // Recompute in_flight_by_seq from scratch and compare if present.
+        if let Some(ref map) = g.in_flight_by_seq {
+            assert!(
+                !g.in_flight.is_empty(),
+                "in_flight_by_seq present when in_flight empty"
+            );
+            let mut expected = BTreeMap::new();
+            for (&did, inf) in &g.in_flight {
+                let prev = expected.insert(inf.entry.seq, did);
+                assert!(
+                    prev.is_none(),
+                    "duplicate seq {} in in_flight",
+                    inf.entry.seq
+                );
+            }
+            assert_eq!(
+                map, &expected,
+                "in_flight_by_seq diverged from recomputation"
+            );
+        }
+    }
+
+    fn brute_force_peek(
+        queue: &QueueObject,
+        now_ms: u64,
+        preview_cap: usize,
+        spiller: &BlobSpiller,
+    ) -> (u64, u64, Vec<crate::proto::QueuePeekEntry>) {
+        let g = queue.inner.lock().unwrap();
+        let eff_now = g.max_reaped_ms.max(now_ms);
+        let mut queued = 0u64;
+        let mut in_flight = 0u64;
+        let mut items = Vec::new();
+        for e in &g.ready {
+            if g.tombstones.contains(&e.seq) {
+                continue;
+            }
+            if e.expire_at_ms != 0
+                && e.expire_at_ms <= eff_now
+                && !g.pinned_ready_seqs.contains(&e.seq)
+            {
+                continue;
+            }
+            queued += 1;
+            let full = spiller.resolve_to_vec(&e.payload).unwrap();
+            let take = preview_cap.min(full.len());
+            items.push(crate::proto::QueuePeekEntry {
+                seq: e.seq,
+                state: QueuePeekState::Waiting,
+                attempts: e.attempts,
+                age_ms: Some(waited_ms(now_ms, e.put_stamp)),
+                expire_at_ms: e.expire_at_ms,
+                visible_at_ms: 0,
+                consumer_id: String::new(),
+                body_len: full.len() as u64,
+                preview: full[..take].to_vec(),
+            });
+        }
+        for (&did, inf) in &g.in_flight {
+            let pinned = g.pinned_in_flight_dids.contains(&did);
+            let (state, vis, cid) = if pinned || inf.expires_at_ms > now_ms {
+                in_flight += 1;
+                (
+                    QueuePeekState::InFlight,
+                    inf.expires_at_ms,
+                    inf.consumer_id.clone(),
+                )
+            } else if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
+                continue;
+            } else {
+                queued += 1;
+                (QueuePeekState::Waiting, 0, String::new())
+            };
+            let full = spiller.resolve_to_vec(&inf.entry.payload).unwrap();
+            let take = preview_cap.min(full.len());
+            items.push(crate::proto::QueuePeekEntry {
+                seq: inf.entry.seq,
+                state,
+                attempts: inf.entry.attempts,
+                age_ms: Some(waited_ms(now_ms, inf.entry.put_stamp)),
+                expire_at_ms: inf.entry.expire_at_ms,
+                visible_at_ms: vis,
+                consumer_id: cid,
+                body_len: full.len() as u64,
+                preview: full[..take].to_vec(),
+            });
+        }
+        items.sort_unstable_by_key(|e| e.seq);
+        (queued, in_flight, items)
+    }
+
+    fn walk_peek_all(
+        queue: &QueueObject,
+        now_ms: u64,
+        limit: u32,
+        preview_bytes: u32,
+        spiller: &BlobSpiller,
+    ) -> (u64, u64, Vec<crate::proto::QueuePeekEntry>) {
+        let mut after = None;
+        let mut all = Vec::new();
+        let mut first_counts = None;
+        loop {
+            let mut out = BinWriter::new();
+            queue
+                .peek_into_writer(after, limit, preview_bytes, now_ms, spiller, &mut out)
+                .unwrap();
+            let page = decode_peek_resp(out.as_slice());
+            if let Some((q, inf)) = first_counts {
+                assert_eq!((page.queued, page.in_flight), (q, inf));
+            } else {
+                first_counts = Some((page.queued, page.in_flight));
+            }
+            if let Some(last) = page.entries.last() {
+                if let Some(prev) = after {
+                    assert!(
+                        page.entries[0].seq > prev,
+                        "cursor did not advance strictly"
+                    );
+                }
+                after = Some(last.seq);
+            }
+            all.extend(page.entries);
+            if page.done {
+                break;
+            }
+        }
+        let (q, inf) = first_counts.unwrap();
+        (q, inf, all)
+    }
+
+    #[test]
+    fn queue_peek_invariants_across_every_mutation_path() {
+        const SEED: u64 = 0x51A7_E9EE_D001_CAFE;
+        let mut rng = SEED;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let store = Arc::new(MemoryStore::new());
+        let spiller = BlobSpiller::new(store, 32);
+        let clock = ManualClock::new(10_000);
+        let queue = QueueObject::new(false, 400, 0);
+        let mut live_dids: Vec<u64> = Vec::new();
+
+        for step in 0..350u64 {
+            let op = next_u64() % 13;
+            match op {
+                0..=2 => {
+                    // Non-durable put (inline or spilled, with or without max_wait_ms).
+                    let n = (next_u64() % 5 + 1) as usize;
+                    let wait = match next_u64() % 4 {
+                        0 => 0,
+                        1 => 150,
+                        2 => 500,
+                        _ => 3_000,
+                    };
+                    let mut items = Vec::with_capacity(n);
+                    for j in 0..n {
+                        let len = if next_u64() % 5 == 0 { 48 } else { 12 };
+                        let mut buf = vec![((step + j as u64) & 0xFF) as u8; len];
+                        buf[..8].copy_from_slice(&step.to_le_bytes());
+                        items.push(spiller.store_owned(buf).unwrap());
+                    }
+                    queue.put_batch(items, wait, &clock);
+                }
+                3 => {
+                    // Mixed durable + non-durable put race (out-of-order back append).
+                    let (s_dur, e_dur) = queue.reserve_put(2, 1_000, clock.now_ms());
+                    if next_u64() % 2 == 0 {
+                        queue.put_batch(
+                            vec![spiller.store_slice(b"race-nondur").unwrap()],
+                            0,
+                            &clock,
+                        );
+                    }
+                    queue.commit_put_batch(
+                        s_dur,
+                        e_dur,
+                        vec![
+                            spiller.store_slice(b"dur-a").unwrap(),
+                            spiller.store_slice(b"dur-b").unwrap(),
+                        ],
+                        &clock,
+                    );
+                }
+                4..=5 => {
+                    // Visibility-lease QueueGet.
+                    let n = (next_u64() % 4 + 1) as u32;
+                    let vis = if next_u64() % 3 == 0 { 200 } else { 800 };
+                    let cid = format!("worker-{}", next_u64() % 5);
+                    let mut out = BinWriter::new();
+                    let dids = queue
+                        .get_into_writer(
+                            &cid,
+                            n,
+                            0,
+                            vis,
+                            false,
+                            &clock,
+                            &spiller,
+                            &AtomicBool::new(false),
+                            None,
+                            &mut out,
+                        )
+                        .unwrap();
+                    live_dids.extend(dids);
+                }
+                6 => {
+                    // Ack (either direct or pinned durable ack commit / drop).
+                    if !live_dids.is_empty() {
+                        let idx = (next_u64() as usize) % live_dids.len();
+                        let did = live_dids.swap_remove(idx);
+                        match next_u64() % 3 {
+                            0 => {
+                                queue.ack(&[did]);
+                            }
+                            1 => {
+                                let pin = queue.peek_ack_seqs(&[did]);
+                                assert_queue_invariants(&queue);
+                                queue.commit_ack_dids_and_seqs(pin);
+                            }
+                            _ => {
+                                let pin = queue.peek_ack_seqs(&[did]);
+                                assert_queue_invariants(&queue);
+                                drop(pin);
+                                live_dids.push(did);
+                            }
+                        }
+                    }
+                }
+                7 => {
+                    // Nack (returns to front -> grows front_unsorted).
+                    if !live_dids.is_empty() {
+                        let idx = (next_u64() as usize) % live_dids.len();
+                        let did = live_dids.swap_remove(idx);
+                        queue.nack(&[did], clock.now_ms());
+                    }
+                }
+                8 => {
+                    // Durable fast-path pin + commit or drop.
+                    let mut out = BinWriter::new();
+                    let pin = queue
+                        .peek_fast_path_into_writer(2, &clock, &spiller, &mut out)
+                        .unwrap();
+                    assert_queue_invariants(&queue);
+                    if next_u64() % 2 == 0 {
+                        queue.commit_fast_path_pop(pin);
+                    } else {
+                        drop(pin);
+                    }
+                }
+                9 => {
+                    // Advance clock (without tick first, so unswept expiries are tested).
+                    clock.advance_ms(50 + (next_u64() % 250));
+                }
+                10 => {
+                    // Periodic tick (reaps wait expiries, compaction, visibility timeouts).
+                    queue.tick(clock.now_ms());
+                }
+                11 => {
+                    // Replay ack / expire on a random existing seq.
+                    let seq = {
+                        let g = queue.inner.lock().unwrap();
+                        if g.ready.is_empty() {
+                            None
+                        } else {
+                            let i = (next_u64() as usize) % g.ready.len();
+                            Some(g.ready[i].seq)
+                        }
+                    };
+                    if let Some(seq) = seq {
+                        if next_u64() % 2 == 0 {
+                            queue.replay_ack_seqs(&[seq]);
+                        } else {
+                            queue.replay_expire_seqs(&[seq]);
+                        }
+                    }
+                }
+                _ => {
+                    // Snapshot round-trip every ~25 steps.
+                    if step % 25 == 0 {
+                        let mut snap = BinWriter::new();
+                        queue.encode_snapshot(&spiller, &mut snap).unwrap();
+                        queue
+                            .restore_snapshot(
+                                &spiller,
+                                &mut BinReader::new(snap.as_slice()),
+                                clock.now_ms(),
+                            )
+                            .unwrap();
+                        live_dids.clear();
+                    }
+                }
+            }
+
+            assert_queue_invariants(&queue);
+            let now = clock.now_ms();
+            let preview_cap = [0u32, 8, 24, 64][(step as usize) % 4];
+            let page_lim = [1u32, 3, 7, 20][(step as usize) % 4];
+            let (pq, pi, got) = walk_peek_all(&queue, now, page_lim, preview_cap, &spiller);
+            let (eq, ei, want) = brute_force_peek(&queue, now, preview_cap as usize, &spiller);
+            assert_eq!(
+                (pq, pi),
+                (eq, ei),
+                "step {step} (seed {SEED}): counts mismatch"
+            );
+            assert_eq!(got, want, "step {step} (seed {SEED}): entries mismatch");
+            assert_queue_invariants(&queue);
+        }
+    }
+
+    #[test]
+    fn queue_peek_indexes_build_on_demand_and_drop_when_idle_or_empty() {
+        let store = Arc::new(MemoryStore::new());
+        let spiller = BlobSpiller::new(store, 1 << 20);
+        let clock = ManualClock::new(50_000);
+        let queue = QueueObject::new(false, 60_000, 0);
+
+        let total = 700usize;
+        let batch: Vec<StoredValue> = (0..total)
+            .map(|i| StoredValue::from_owned(format!("msg-{i:04}").into_bytes()))
+            .collect();
+        queue.put_batch(batch, 0, &clock);
+
+        // Claim 620 messages into in_flight (> PEEK_INDEX_BUILD_THRESHOLD = 256).
+        let mut dids = Vec::new();
+        for _ in 0..62 {
+            let mut out = BinWriter::new();
+            dids.extend(
+                queue
+                    .get_into_writer(
+                        "c-idx",
+                        10,
+                        0,
+                        60_000,
+                        false,
+                        &clock,
+                        &spiller,
+                        &AtomicBool::new(false),
+                        None,
+                        &mut out,
+                    )
+                    .unwrap(),
+            );
+        }
+        // Nack 300 of them in reverse/shuffled order -> front_unsorted = 300 (> 256), in_flight = 320 (> 256).
+        let to_nack: Vec<u64> = dids.drain(..300).collect();
+        for chunk in to_nack.chunks(15).rev() {
+            queue.nack(chunk, clock.now_ms());
+        }
+
+        // Before any peek: both on-demand indexes must still be None.
+        {
+            let g = queue.inner.lock().unwrap();
+            assert!(g.front_by_seq.is_none());
+            assert!(g.in_flight_by_seq.is_none());
+            assert_eq!(g.front_unsorted, 300);
+            assert_eq!(g.in_flight.len(), 320);
+        }
+
+        // First peek builds both on-demand indexes and matches brute-force exactly.
+        let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), 37, 64, &spiller);
+        let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 64, &spiller);
+        assert_eq!((pq, pi), (eq, ei));
+        assert_eq!(got, want);
+        assert_queue_invariants(&queue);
+        {
+            let g = queue.inner.lock().unwrap();
+            assert!(g.front_by_seq.is_some());
+            assert!(g.in_flight_by_seq.is_some());
+        }
+
+        // Mutations while indexes are live keep them in sync.
+        queue.ack(&dids[..20]);
+        queue.nack(&dids[20..30], clock.now_ms());
+        let mut out = BinWriter::new();
+        let new_dids = queue
+            .get_into_writer(
+                "c-2",
+                15,
+                0,
+                60_000,
+                false,
+                &clock,
+                &spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut out,
+            )
+            .unwrap();
+        assert_queue_invariants(&queue);
+        let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), 53, 64, &spiller);
+        let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 64, &spiller);
+        assert_eq!((pq, pi), (eq, ei));
+        assert_eq!(got, want);
+
+        // Idle timeout drops both on-demand indexes on tick.
+        clock.advance_ms(PEEK_INDEX_IDLE_MS);
+        queue.tick(clock.now_ms());
+        {
+            let g = queue.inner.lock().unwrap();
+            assert!(
+                g.front_by_seq.is_none(),
+                "front_by_seq should drop when idle"
+            );
+            assert!(
+                g.in_flight_by_seq.is_none(),
+                "in_flight_by_seq should drop when idle"
+            );
+        }
+
+        // Rebuild via peek, then drain in_flight completely -> in_flight_by_seq drops immediately.
+        let _ = walk_peek_all(&queue, clock.now_ms(), 200, 16, &spiller);
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
+        queue.ack(&dids[30..]);
+        queue.ack(&new_dids);
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_none());
+        assert_queue_invariants(&queue);
+    }
+
+    #[test]
+    fn queue_peek_scan_cap_and_frame_budget_stop_early_with_done_false() {
+        let f = Fixture::new(false, 10_000);
+        // seq 0: live; seq 1..=50: expire at 10_100; seq 51..=52: live.
+        f.put_with_wait(b"first-live", 10_000);
+        for i in 1..=50u32 {
+            f.put_with_wait(format!("exp-{i}").as_bytes(), 100);
+        }
+        f.put_with_wait(b"after-wall-1", 10_000);
+        f.put_with_wait(b"after-wall-2", 10_000);
+
+        // Advance past 10_100 WITHOUT sweeping.
+        f.clock.set_ms(10_200);
+
+        // First page with max_scan_steps = 12 picks seq=0, examines 11 dead entries, hits cap -> done=false.
+        let mut out = BinWriter::new();
+        f.queue
+            .peek_with_limits(
+                None,
+                200,
+                64,
+                f.clock.now_ms(),
+                &f.spiller,
+                MAX_DATA_FRAME_LEN as usize,
+                12,
+                &mut out,
+            )
+            .unwrap();
+        let p1 = decode_peek_resp(out.as_slice());
+        assert!(!p1.done, "hitting scan cap must return done=false");
+        assert_eq!((p1.queued, p1.in_flight), (3, 0));
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.entries[0].seq, 0);
+
+        // Second page starts at after_seq=Some(0), crosses the remaining dead wall in bounded lock
+        // holds, and returns [51, 52] with done=true.
+        out.clear();
+        f.queue
+            .peek_with_limits(
+                Some(0),
+                200,
+                64,
+                f.clock.now_ms(),
+                &f.spiller,
+                MAX_DATA_FRAME_LEN as usize,
+                12,
+                &mut out,
+            )
+            .unwrap();
+        let p2 = decode_peek_resp(out.as_slice());
+        assert!(p2.done);
+        assert_eq!((p2.queued, p2.in_flight), (3, 0));
+        let seqs: Vec<u64> = p2.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![51, 52]);
+
+        // Peek must NOT have swept or changed total_expired.
+        assert_eq!(f.queue.inner.lock().unwrap().total_expired, 0);
+
+        // Tight frame budget stops after 1 item with done=false.
+        // Header (21) + 1 entry (~54 + 12 = 66) = 87 bytes; budget 100 fits 1 item, not 2.
+        out.clear();
+        f.queue
+            .peek_with_limits(
+                Some(0),
+                200,
+                64,
+                f.clock.now_ms(),
+                &f.spiller,
+                100,
+                PEEK_MAX_SCAN_STEPS,
+                &mut out,
+            )
+            .unwrap();
+        let pf = decode_peek_resp(out.as_slice());
+        assert!(!pf.done, "hitting frame budget must return done=false");
+        assert_eq!(pf.entries.len(), 1);
+        assert_eq!(pf.entries[0].seq, 51);
+
+        // Frame budget too small for even 1 entry returns InvalidFrame.
+        out.clear();
+        let err = f
+            .queue
+            .peek_with_limits(
+                Some(0),
+                200,
+                64,
+                f.clock.now_ms(),
+                &f.spiller,
+                40,
+                PEEK_MAX_SCAN_STEPS,
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DataError::InvalidFrame(_)));
+    }
+
+    struct CountingBlobStore {
+        inner: MemoryStore,
+        get_calls: std::sync::atomic::AtomicUsize,
+        get_range_calls: std::sync::atomic::AtomicUsize,
+        get_range_bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingBlobStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                get_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_range_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_range_bytes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl rvisor_blob::BlobStore for CountingBlobStore {
+        fn put(
+            &self,
+            id: &BlobId,
+            data: &[u8],
+        ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+            self.inner.put(id, data)
+        }
+
+        fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+            self.get_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(id)
+        }
+
+        fn get_range(
+            &self,
+            id: &BlobId,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+            self.get_range_calls.fetch_add(1, Ordering::Relaxed);
+            let out = self.inner.get_range(id, offset, len)?;
+            self.get_range_bytes.fetch_add(out.len(), Ordering::Relaxed);
+            Ok(out)
+        }
+
+        fn head(
+            &self,
+            id: &BlobId,
+        ) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+            self.inner.head(id)
+        }
+
+        fn delete(
+            &self,
+            id: &BlobId,
+            expected_version: Option<&str>,
+        ) -> Result<bool, rvisor_blob::BlobError> {
+            self.inner.delete(id, expected_version)
+        }
+
+        fn list(
+            &self,
+            class: Option<rvisor_blob::BlobClass>,
+        ) -> Result<Vec<(BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+            self.inner.list(class)
+        }
+    }
+
+    #[test]
+    fn queue_peek_spilled_reads_range_only_and_zero_preview_reads_nothing() {
+        let store = Arc::new(CountingBlobStore::new());
+        let spiller = BlobSpiller::new(store.clone(), 64);
+        let clock = ManualClock::new(1_000);
+        let queue = QueueObject::new(false, 500, 0);
+
+        let body: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let sv = spiller.store_slice(&body).unwrap();
+        assert!(sv.is_spilled());
+        queue.put_batch(vec![sv], 0, &clock);
+
+        // preview_bytes = 0 must not call get or get_range at all.
+        let mut out = BinWriter::new();
+        queue
+            .peek_into_writer(None, 10, 0, clock.now_ms(), &spiller, &mut out)
+            .unwrap();
+        let p0 = decode_peek_resp(out.as_slice());
+        assert_eq!(p0.entries.len(), 1);
+        assert_eq!(p0.entries[0].body_len, 8192);
+        assert!(p0.entries[0].preview.is_empty());
+        assert_eq!(store.get_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(store.get_range_calls.load(Ordering::Relaxed), 0);
+
+        // preview_bytes = 128 calls get_range once for 128 bytes, never full get.
+        out.clear();
+        queue
+            .peek_into_writer(None, 10, 128, clock.now_ms(), &spiller, &mut out)
+            .unwrap();
+        let p128 = decode_peek_resp(out.as_slice());
+        assert_eq!(p128.entries[0].body_len, 8192);
+        assert_eq!(p128.entries[0].preview, &body[..128]);
+        assert_eq!(store.get_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(store.get_range_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(store.get_range_bytes.load(Ordering::Relaxed), 128);
     }
 }

@@ -26,3 +26,7 @@ rvisor-infra-registry = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "queue_peek"
+harness = false

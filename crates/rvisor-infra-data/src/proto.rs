@@ -36,6 +36,13 @@ pub const MAX_BLOB_ROOTS_PAGE: usize = 65_536;
 /// Default cap on the ids one [`crate::DataClient::blob_roots`] walk accepts (about 550 MiB of ids).
 pub const DEFAULT_MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
 
+/// Maximum messages returned by a single `QueuePeek` response (`limit == 0` uses this value; larger
+/// values are clamped to it).
+pub const MAX_QUEUE_PEEK_LIMIT: u32 = 200;
+
+/// Maximum body preview bytes returned per message by `QueuePeek` (larger values are clamped to it).
+pub const MAX_QUEUE_PEEK_PREVIEW_BYTES: u32 = 4096;
+
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;
 /// Header flag: `1` = wait for WAL/quorum before ack.
@@ -182,6 +189,7 @@ pub enum Opcode {
     QueueAck = 0x0203,
     QueueNack = 0x0204,
     QueueStatsV2 = 0x0206,
+    QueuePeek = 0x0207,
 
     // Dict (0x03xx)
     DictGet = 0x0301,
@@ -241,6 +249,7 @@ impl Opcode {
             0x0203 => Some(Self::QueueAck),
             0x0204 => Some(Self::QueueNack),
             0x0206 => Some(Self::QueueStatsV2),
+            0x0207 => Some(Self::QueuePeek),
 
             0x0301 => Some(Self::DictGet),
             0x0302 => Some(Self::DictPut),
@@ -1281,6 +1290,47 @@ pub struct QueueStatsResp {
     pub oldest_queued_age: Option<Duration>,
     /// Cumulative count of messages dropped because their maximum wait ran out.
     pub total_expired: u64,
+}
+
+/// Message visibility state reported by `QueuePeek`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum QueuePeekState {
+    Waiting = 1,
+    InFlight = 2,
+}
+
+impl QueuePeekState {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Waiting),
+            2 => Some(Self::InFlight),
+            _ => None,
+        }
+    }
+}
+
+/// One message entry returned by `QueuePeek`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuePeekEntry {
+    pub seq: u64,
+    pub state: QueuePeekState,
+    pub attempts: u32,
+    pub age_ms: Option<u64>,
+    pub expire_at_ms: u64,
+    pub visible_at_ms: u64,
+    pub consumer_id: String,
+    pub body_len: u64,
+    pub preview: Vec<u8>,
+}
+
+/// One page returned by `QueuePeek`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuePeekResp {
+    pub done: bool,
+    pub queued: u64,
+    pub in_flight: u64,
+    pub entries: Vec<QueuePeekEntry>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -20,9 +20,9 @@ use crate::proto::{
     DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite,
     FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
     LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MAX_BLOB_ROOTS_PAGE,
-    MIN_DATA_PROTO_VERSION, ObjectKind, ObjectSummary, Opcode, QueueDelivery, QueuePutResp,
-    QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp,
-    decode_error_payload, read_raw_frame, write_frame,
+    MIN_DATA_PROTO_VERSION, ObjectKind, ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry,
+    QueuePeekResp, QueuePeekState, QueuePutResp, QueueStatsResp, RingAppendResp, RingFetchItem,
+    RingFetchResp, RingSeekResp, RingStatsResp, decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
 use crate::tls::{
@@ -920,6 +920,61 @@ impl DataClient {
         };
         r.finish()?;
         Ok(resp)
+    }
+
+    pub fn queue_peek(
+        &mut self,
+        object_id: u64,
+        after_seq: Option<u64>,
+        limit: u32,
+        preview_bytes: u32,
+        stale_ok: bool,
+    ) -> Result<QueuePeekResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_opt_u64(after_seq);
+        self.req_buf.write_u32(limit);
+        self.req_buf.write_u32(preview_bytes);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::QueuePeek, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let done = r.read_bool_u8("done")?;
+        let queued = r.read_u64()?;
+        let in_flight = r.read_u64()?;
+        let count = r.read_checked_count(46)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let seq = r.read_u64()?;
+            let state_raw = r.read_u8()?;
+            let state = QueuePeekState::from_u8(state_raw).ok_or_else(|| {
+                DataError::InvalidFrame(format!("invalid QueuePeek state {state_raw}"))
+            })?;
+            let attempts = r.read_u32()?;
+            let age_ms = r.read_opt_u64()?;
+            let expire_at_ms = r.read_u64()?;
+            let visible_at_ms = r.read_u64()?;
+            let consumer_id = r.read_string()?;
+            let body_len = r.read_u64()?;
+            let preview = r.read_bytes_vec()?;
+            entries.push(QueuePeekEntry {
+                seq,
+                state,
+                attempts,
+                age_ms,
+                expire_at_ms,
+                visible_at_ms,
+                consumer_id,
+                body_len,
+                preview,
+            });
+        }
+        r.finish()?;
+        Ok(QueuePeekResp {
+            done,
+            queued,
+            in_flight,
+            entries,
+        })
     }
 
     // -----------------------------------------------------------------------

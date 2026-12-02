@@ -140,6 +140,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::RingFetch
         | Opcode::RingStats
         | Opcode::QueueStatsV2
+        | Opcode::QueuePeek
         | Opcode::DictGet
         | Opcode::DictKeys
         | Opcode::DictLen
@@ -304,6 +305,7 @@ mod tests {
             (Opcode::QueueAck, false),
             (Opcode::QueueNack, false),
             (Opcode::QueueStatsV2, true),
+            (Opcode::QueuePeek, true),
             // Dict (0x03xx)
             (Opcode::DictGet, true),
             (Opcode::DictPut, false),
