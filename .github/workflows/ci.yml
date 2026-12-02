@@ -234,13 +234,11 @@ jobs:
         if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: |
-            target/fixtures/x86_64-vivid
-            target/fixtures/downloads
-          key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs', 'crates/xtask/src/main.rs') }}
-          restore-keys: vivid-fixture-${{ matrix.arch }}-
+          path: target/fixtures/x86_64-vivid
+          key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles('crates/xtask/src/main.rs') }}
+          restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-
 
-      - name: Build x86_64 Vivid guest fixture and check /dev/kvm
+      - name: Build x86_64 Vivid guest fixture and open /dev/kvm to the runner
         if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
         timeout-minutes: 10
         run: |
@@ -251,7 +249,11 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
               gcc make flex bison bc xz-utils e2fsprogs libelf-dev
           fi
-          cargo xtask fixtures --vivid
+          cargo xtask fixtures --arch x86_64 --vivid
+          if [ -e /dev/kvm ]; then
+            # A single-use runner: its user may open the device the Vivid tests need.
+            sudo chmod a+rw /dev/kvm
+          fi
           if [ ! -e /dev/kvm ]; then
             echo "/dev/kvm: absent"
           elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
