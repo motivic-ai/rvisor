@@ -2295,16 +2295,19 @@ pub(crate) fn execute_snapshot(
     if mode == SnapshotMode::Stop {
         // Confirm the stop in the log before answering; on an unconfirmed outcome read the
         // job back in case the append or the worker's exit report already landed.
-        let stop = state.backend.append_exit(ExitRecord {
-            record_version: RECORD_VERSION,
-            job_id,
-            reason: ExitReason::Moved,
-            worker_id: placement.worker_id,
-            epoch: placement.epoch,
-            attempt: placement.attempt,
-            exit_code: 0,
-            exited_at_unix_ms: now_unix_ms(),
-        });
+        let stop = state.backend.append_exit_with_result(
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Moved,
+                worker_id: placement.worker_id,
+                epoch: placement.epoch,
+                attempt: placement.attempt,
+                exit_code: 0,
+                exited_at_unix_ms: now_unix_ms(),
+            },
+            Some(resp.manifest),
+        );
         let confirmed = match stop {
             Ok(Ok(ExitOutcome::Recorded { .. })) => true,
             Ok(Ok(ExitOutcome::Deduplicated { record, .. })) => {

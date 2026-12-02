@@ -707,6 +707,9 @@ impl TerminalFallback<BurstPlacementContext, Option<WorkerId>> for BuiltinPlacem
     }
 
     fn evaluate(&self, ctx: &BurstPlacementContext) -> Option<WorkerId> {
+        if ctx.constraints.gpu_count > 0 && ctx.constraints.gpu_exact_class.is_some() {
+            return None;
+        }
         let mut feasible = Vec::new();
         for w in &ctx.workers {
             if let Ok(snap) =

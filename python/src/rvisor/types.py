@@ -918,6 +918,11 @@ class TerminateResponse:
         return cls.from_dict(parse_kv_lines(text), fallback_job_id=fallback_job_id)
 
 
+# Mirrored from `crates/rvisor-protocol/src/exec.rs`.
+DEFAULT_EXEC_TIMEOUT_MS = 60_000
+MAX_EXEC_TIMEOUT_MS = 3_600_000
+
+
 @dataclass(frozen=True)
 class ExecResult:
     """Result of executing a command inside a sandbox (`POST /v1/sandboxes/<id>/exec`)."""
@@ -926,6 +931,7 @@ class ExecResult:
     stdout: str = ""
     stderr: str = ""
     snapshot_id: str | None = None
+    timeout_ms: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -938,11 +944,18 @@ class ExecResult:
             raise ValueError("exec response missing integer 'exit_code'")
         raw_stdout = data.get("stdout")
         raw_stderr = data.get("stderr")
+        raw_timeout = data.get("timeout_ms")
+        timeout_ms = (
+            raw_timeout
+            if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and raw_timeout >= 0
+            else None
+        )
         return cls(
             exit_code=int(raw_code),
             stdout="" if raw_stdout is None else str(raw_stdout),
             stderr="" if raw_stderr is None else str(raw_stderr),
             snapshot_id=_opt_str(data, "snapshot_id"),
+            timeout_ms=timeout_ms,
         )
 
 

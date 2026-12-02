@@ -288,6 +288,26 @@ impl DirLeaseManager {
         st.unpublished_files.get(&file_inode).copied()
     }
 
+    /// If `file_inode` is an unpublished file under a directory lease, wait until any in-flight
+    /// batch flush for its root directory completes, then re-check whether `file_inode` is still
+    /// unpublished. If it is, run `f(root_dir)` while preventing any new flush of `root_dir` from
+    /// starting until `f` returns; otherwise return `None`.
+    pub fn with_unpublished_file_unflushed<R>(
+        &self,
+        file_inode: InodeId,
+        f: impl FnOnce(InodeId) -> R,
+    ) -> Option<R> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let root_dir = *st.unpublished_files.get(&file_inode)?;
+            if st.flushing_roots.contains(&root_dir) {
+                st = self.flush_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            return Some(f(root_dir));
+        }
+    }
+
     /// Returns `true` if `dir_inode` was created locally under a directory lease and has not
     /// yet been flushed to the service.
     pub fn is_unpublished_dir(&self, dir_inode: InodeId) -> bool {
