@@ -238,7 +238,7 @@ jobs:
           key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles('crates/xtask/src/main.rs') }}
           restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-
 
-      - name: Build x86_64 Vivid guest fixture and open /dev/kvm to the runner
+      - name: Build the x86_64 Vivid guest fixture
         if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
         timeout-minutes: 10
         run: |
@@ -250,18 +250,23 @@ jobs:
               gcc make flex bison bc xz-utils e2fsprogs libelf-dev
           fi
           cargo xtask fixtures --arch x86_64 --vivid
-          if [ -e /dev/kvm ]; then
-            # A single-use runner: its user may open the device the Vivid tests need.
-            sudo chmod a+rw /dev/kvm
+          ls -lah target/fixtures/x86_64-vivid
+
+      - name: Let the runner's user open /dev/kvm
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.tests != 'none')
+        run: |
+          # A test that needs KVM skips, and so passes, when it cannot open the device. The runner
+          # is single-use and its user already has sudo.
+          if [ -e /dev/kvm ] && ! { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
+            sudo chmod a+rw /dev/kvm || true
           fi
           if [ ! -e /dev/kvm ]; then
             echo "/dev/kvm: absent"
           elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-            echo "/dev/kvm: present, readable and writable by $(id -un)"
+            echo "/dev/kvm: readable and writable by $(id -un)"
           else
             echo "/dev/kvm: present, not readable and writable by $(id -un) ($(ls -ld /dev/kvm))"
           fi
-          ls -lah target/fixtures/x86_64-vivid
 
       - name: Run default workspace tests (main stays green)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
@@ -319,10 +324,15 @@ jobs:
           fi
           # The step above hides a passing test's output, and a Vivid test that finds no KVM or
           # no fixture passes. Run the three that boot the fixture again and read what they say.
-          cargo nextest run --workspace --no-capture \
+          cargo nextest run --workspace --no-capture --no-tests=fail \
             -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
           if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
             echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
+            exit 1
+          fi
+          ran=$(grep -c '^test [a-z0-9_]* \.\.\. ok$' "$RUNNER_TEMP/vivid-boot.log" || true)
+          if [ "$ran" -ne 3 ]; then
+            echo "::error::Expected the three Vivid boot tests, and $ran ran. Change the filter and the count with the tests."
             exit 1
           fi
 
