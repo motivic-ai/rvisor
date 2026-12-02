@@ -1,0 +1,97 @@
+# Canonical text-encoding test vectors for JobId and WorkerId.
+#
+# Shared across Rust (`rvisor-protocol`), the Python SDK, and the dashboard so
+# every implementation stays byte-for-byte identical. Keep this format trivially
+# parseable:
+#   - Ignore blank lines and lines starting with `#`.
+#   - Strip only line endings (`\r` / `\n`); do NOT strip spaces from lines.
+#   - Fields are separated by a single ASCII space (` `):
+#       job <shard decimal> <sequence decimal> <text>
+#       worker <decimal> <text>
+#       bad-job <text>
+#       bad-worker <text>
+#   - For `bad-job` and `bad-worker`, split on the first single space so leading
+#     and trailing spaces in `<text>` are preserved verbatim.
+
+# --- Valid job ids ---
+# Zero sentinel
+job 0 0 job-0000000000000000
+# Shard 0, sequence 400 (400 = 12 * 32 + 16 -> "cg")
+job 0 400 job-00000000000000cg
+# Largest shard (u16::MAX) and sequence (u64::MAX)
+job 65535 18446744073709551615 job-zzzzzzzzzzzzzzzz
+# One case per big-endian byte position with a distinctive value:
+# [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32]
+job 256 0 job-0400000000000000
+job 35 0 job-00hg000000000000
+job 0 4971973988617027584 job-0004a00000000000
+job 0 28991922601197568 job-00000sr000000000
+job 0 150633093005312 job-0000004900000000
+job 0 734439407616 job-00000000nc000000
+job 0 3439329280 job-00000000036g0000
+job 0 15663104 job-00000000000ey000
+job 0 4096 job-0000000000000400
+job 0 50 job-000000000000001j
+# All 10 distinctive big-endian bytes combined (shard 0x0123, seq 0x456789abcdef1032)
+job 291 5001117282205634610 job-04hmasw9nf6yy41j
+# Non-zero regions: (region=1, local_shard=0 -> 1024) and (region=5, local_shard=17 -> 5137)
+job 1024 1 job-0g00000000000001
+job 5137 123456789 job-2g8g0000003nqk8n
+
+# --- Valid worker ids ---
+worker 0 worker-0000000000000
+worker 1 worker-0000000000001
+worker 400 worker-00000000000cg
+worker 81985529216486895 worker-028t5cy4tqkff
+# 1 << 63
+worker 9223372036854775808 worker-8000000000000
+# u64::MAX
+worker 18446744073709551615 worker-fzzzzzzzzzzzz
+
+# --- Refused job ids ---
+# Uppercase
+bad-job JOB-00000000000000cg
+bad-job job-00000000000000CG
+bad-job job-00000000000000Cg
+# Excluded Crockford letters (i, l, o, u)
+bad-job job-000000000000000i
+bad-job job-000000000000000l
+bad-job job-000000000000000o
+bad-job job-000000000000000u
+# Wrong body length (15 and 17 characters)
+bad-job job-00000000000000c
+bad-job job-00000000000000cg0
+# Old colon form
+bad-job 0:400
+# Missing prefix
+bad-job 00000000000000cg
+# Leading and trailing space (note: trailing space on the second line is intentional)
+bad-job  job-00000000000000cg
+bad-job job-00000000000000cg 
+# Other kind's prefix
+bad-job worker-0000000000000
+# Punctuation inside body
+bad-job job-00000000-00000cg
+
+# --- Refused worker ids ---
+# Uppercase
+bad-worker WORKER-0000000000000
+bad-worker worker-00000000000CG
+# Excluded Crockford letters (i, l, o, u)
+bad-worker worker-000000000000i
+bad-worker worker-000000000000l
+bad-worker worker-000000000000o
+bad-worker worker-000000000000u
+# Wrong body length (12 and 14 characters)
+bad-worker worker-000000000000
+bad-worker worker-00000000000000
+# Plain decimal form
+bad-worker 42
+# Leading and trailing space (note: trailing space on the second line is intentional)
+bad-worker  worker-0000000000000
+bad-worker worker-0000000000000 
+# Other kind's prefix
+bad-worker job-00000000000000cg
+# Overflow: first character above 'f' (65-bit value >= 2^64)
+bad-worker worker-g000000000000
+bad-worker worker-zzzzzzzzzzzzz

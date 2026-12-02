@@ -40,6 +40,165 @@ pub type TenantId = u64;
 /// Worker identifier assigned on `join`.
 pub type WorkerId = u64;
 
+/// Fixed byte length of a text-encoded [`WorkerId`] (`"worker-"` + 13 Crockford base32 chars).
+pub const WORKER_ID_TEXT_LEN: usize = 20;
+
+/// Required prefix of a text-encoded [`WorkerId`] (`"worker-"`).
+pub const WORKER_ID_TEXT_PREFIX: &str = "worker-";
+
+/// Fixed-size stack-allocated canonical text form of a [`WorkerId`].
+///
+/// Always 20 ASCII bytes: `"worker-"` followed by 13 lowercase Crockford base32
+/// characters encoding the 64-bit id in big-endian bit order. The 13 characters
+/// hold 65 bits with the top bit fixed to zero, so the first character is always
+/// `'0'..='f'`.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct WorkerIdText {
+    bytes: [u8; WORKER_ID_TEXT_LEN],
+}
+
+impl WorkerIdText {
+    /// Fixed byte length of the formatted worker id (`20`).
+    pub const LEN: usize = WORKER_ID_TEXT_LEN;
+
+    /// Required prefix of the formatted worker id (`"worker-"`).
+    pub const PREFIX: &str = WORKER_ID_TEXT_PREFIX;
+
+    /// Return the formatted worker id as a string slice.
+    pub const fn as_str(&self) -> &str {
+        match core::str::from_utf8(&self.bytes) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        }
+    }
+}
+
+impl AsRef<str> for WorkerIdText {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl core::fmt::Display for WorkerIdText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl core::fmt::Debug for WorkerIdText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("WorkerIdText").field(&self.as_str()).finish()
+    }
+}
+
+/// Format a [`WorkerId`] into its fixed 20-byte canonical text form without allocation.
+pub const fn format_worker_id(id: WorkerId) -> WorkerIdText {
+    WorkerIdText {
+        bytes: encode_worker_id_bytes(id),
+    }
+}
+
+/// Parse a canonical text-encoded [`WorkerId`] (`"worker-"` followed by 13
+/// lowercase Crockford base32 characters).
+///
+/// Parsing is strict: lowercase only, exact length, no surrounding whitespace,
+/// and no Crockford aliases (`i`, `l`, `o`). The first character must be
+/// `'0'..='f'` so the 65-bit base32 payload fits in a `u64`; any higher alphabet
+/// character fails with [`IdTextError::Overflow`].
+pub const fn parse_worker_id(s: &str) -> Result<WorkerId, IdTextError> {
+    let bytes = s.as_bytes();
+    let prefix = WORKER_ID_TEXT_PREFIX.as_bytes();
+    if !starts_with_bytes(bytes, prefix) {
+        if starts_with_bytes(bytes, JobId::TEXT_PREFIX.as_bytes()) {
+            return Err(IdTextError::WrongKind {
+                expected: "worker",
+                found: "job",
+            });
+        }
+        return Err(IdTextError::MissingPrefix {
+            expected: WORKER_ID_TEXT_PREFIX,
+        });
+    }
+    if bytes.len() != WORKER_ID_TEXT_LEN {
+        return Err(IdTextError::Length {
+            expected: WORKER_ID_TEXT_LEN,
+            found: bytes.len(),
+        });
+    }
+    let first = CROCKFORD_DECODE[bytes[prefix.len()] as usize];
+    if first == CROCKFORD_INVALID {
+        return Err(IdTextError::Character {
+            index: prefix.len(),
+        });
+    }
+    if first > 0x0F {
+        return Err(IdTextError::Overflow);
+    }
+    let mut value = first as u64;
+    let mut j = 1usize;
+    while j < WORKER_ID_BODY_LEN {
+        let index = prefix.len() + j;
+        let digit = CROCKFORD_DECODE[bytes[index] as usize];
+        if digit == CROCKFORD_INVALID {
+            return Err(IdTextError::Character { index });
+        }
+        value = (value << 5) | (digit as u64);
+        j += 1;
+    }
+    Ok(value)
+}
+
+/// Errors returned when parsing a text-encoded [`JobId`] or [`WorkerId`].
+///
+/// Formatted messages never echo the rejected input so callers can surface them
+/// in API responses or logs without reflecting arbitrary bytes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IdTextError {
+    /// Input began with the prefix of another known id kind (for example
+    /// `"worker-"` where a `"job-"` id was expected).
+    WrongKind {
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// Input did not start with the required prefix (`"job-"` or `"worker-"`).
+    MissingPrefix { expected: &'static str },
+    /// Input had the expected prefix, but its total byte length differed from `expected`.
+    Length { expected: usize, found: usize },
+    /// Input contained a byte outside the lowercase Crockford base32 alphabet
+    /// at zero-based byte offset `index` in the input string.
+    Character { index: usize },
+    /// Worker id's 13-character base32 body exceeded 64 bits (first character above `'f'`).
+    Overflow,
+}
+
+impl core::fmt::Display for IdTextError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::WrongKind { expected, found } => {
+                write!(
+                    f,
+                    "expected a {expected} id ({expected}-\u{2026}), got a {found} id"
+                )
+            }
+            Self::MissingPrefix { expected } => {
+                write!(f, "missing id prefix \"{expected}\"")
+            }
+            Self::Length { expected, found } => {
+                write!(
+                    f,
+                    "invalid id length: expected {expected} bytes, got {found}"
+                )
+            }
+            Self::Character { index } => {
+                write!(f, "invalid id character at byte {index}")
+            }
+            Self::Overflow => f.write_str("worker id overflows 64 bits"),
+        }
+    }
+}
+
+impl std::error::Error for IdTextError {}
+
 /// Interned shape class identifier (arch, platform class, GPU/CPU feature profile).
 pub type ShapeClassId = u32;
 
@@ -247,6 +406,11 @@ impl BlobId {
 /// (never by the API front and never from the consensus batch index). Kept
 /// across resume, move, and warden upgrade. Fits in the host bits of a
 /// private IPv6 address.
+///
+/// Text form (`Display` / `FromStr`): `job-` followed by 16 lowercase Crockford base32 characters
+/// encoding `shard` then `sequence` in big-endian byte order (e.g. `(0, 400)` is
+/// `job-00000000000000cg`), so text order matches `(shard, sequence)` order; the binary wire
+/// encoding ([`Self::to_le_bytes`]) is little-endian, not big-endian.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct JobId {
     pub shard: ShardId,
@@ -256,6 +420,12 @@ pub struct JobId {
 impl JobId {
     /// Fixed wire size in bytes (`u16` shard + `u64` sequence = 10 bytes = 80 bits).
     pub const WIRE_LEN: usize = 10;
+
+    /// Fixed byte length of the canonical text form (`"job-"` + 16 Crockford base32 chars).
+    pub const TEXT_LEN: usize = 20;
+
+    /// Required prefix of the canonical text form (`"job-"`).
+    pub const TEXT_PREFIX: &str = "job-";
 
     /// Zero sentinel (used in create requests before the shard assigns an ID).
     pub const ZERO: Self = Self {
@@ -312,5 +482,173 @@ impl JobId {
         let shard = u16::from_le_bytes([b[0], b[1]]);
         let sequence = u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]]);
         Self { shard, sequence }
+    }
+}
+
+impl core::fmt::Display for JobId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let bytes = encode_job_id_bytes(*self);
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        };
+        f.pad(text)
+    }
+}
+
+impl core::str::FromStr for JobId {
+    type Err = IdTextError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_job_id(s)
+    }
+}
+
+const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+const CROCKFORD_INVALID: u8 = 0xFF;
+
+const CROCKFORD_DECODE: [u8; 256] = {
+    let mut table = [CROCKFORD_INVALID; 256];
+    let mut i = 0usize;
+    while i < 32 {
+        table[CROCKFORD_ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+const JOB_ID_BODY_LEN: usize = 16;
+const WORKER_ID_BODY_LEN: usize = 13;
+
+const _: () = assert!(JobId::TEXT_PREFIX.len() + JOB_ID_BODY_LEN == JobId::TEXT_LEN);
+const _: () = assert!(WORKER_ID_TEXT_PREFIX.len() + WORKER_ID_BODY_LEN == WORKER_ID_TEXT_LEN);
+
+const fn starts_with_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn encode_job_id_bytes(id: JobId) -> [u8; JobId::TEXT_LEN] {
+    let mut out = [0u8; JobId::TEXT_LEN];
+    let prefix = JobId::TEXT_PREFIX.as_bytes();
+    let mut i = 0usize;
+    while i < prefix.len() {
+        out[i] = prefix[i];
+        i += 1;
+    }
+    // Big-endian bit order: shard (high 16 bits) then sequence (low 64 bits).
+    // Matches the IPv6 host-bit layout in `rvisor-kernel-net`, not `JobId::to_le_bytes`.
+    let bits = ((id.shard as u128) << 64) | (id.sequence as u128);
+    let mut j = 0usize;
+    while j < JOB_ID_BODY_LEN {
+        let shift = 75 - 5 * j;
+        out[prefix.len() + j] = CROCKFORD_ALPHABET[((bits >> shift) & 0x1F) as usize];
+        j += 1;
+    }
+    out
+}
+
+const fn parse_job_id(s: &str) -> Result<JobId, IdTextError> {
+    let bytes = s.as_bytes();
+    let prefix = JobId::TEXT_PREFIX.as_bytes();
+    if !starts_with_bytes(bytes, prefix) {
+        if starts_with_bytes(bytes, WORKER_ID_TEXT_PREFIX.as_bytes()) {
+            return Err(IdTextError::WrongKind {
+                expected: "job",
+                found: "worker",
+            });
+        }
+        return Err(IdTextError::MissingPrefix {
+            expected: JobId::TEXT_PREFIX,
+        });
+    }
+    if bytes.len() != JobId::TEXT_LEN {
+        return Err(IdTextError::Length {
+            expected: JobId::TEXT_LEN,
+            found: bytes.len(),
+        });
+    }
+    let mut bits = 0u128;
+    let mut j = 0usize;
+    while j < JOB_ID_BODY_LEN {
+        let index = prefix.len() + j;
+        let digit = CROCKFORD_DECODE[bytes[index] as usize];
+        if digit == CROCKFORD_INVALID {
+            return Err(IdTextError::Character { index });
+        }
+        bits = (bits << 5) | (digit as u128);
+        j += 1;
+    }
+    Ok(JobId {
+        shard: (bits >> 64) as u16,
+        sequence: bits as u64,
+    })
+}
+
+const fn encode_worker_id_bytes(id: WorkerId) -> [u8; WORKER_ID_TEXT_LEN] {
+    let mut out = [0u8; WORKER_ID_TEXT_LEN];
+    let prefix = WORKER_ID_TEXT_PREFIX.as_bytes();
+    let mut i = 0usize;
+    while i < prefix.len() {
+        out[i] = prefix[i];
+        i += 1;
+    }
+    // 13 base32 characters hold 65 bits; bit 64 is always 0, so the first char is '0'..='f'.
+    let mut j = 0usize;
+    while j < WORKER_ID_BODY_LEN {
+        let shift = 60 - 5 * j;
+        out[prefix.len() + j] = CROCKFORD_ALPHABET[((id >> shift) & 0x1F) as usize];
+        j += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crockford_alphabet_is_32_sorted_lowercase_ascii_and_bijective() {
+        assert_eq!(CROCKFORD_ALPHABET.len(), 32);
+        for window in CROCKFORD_ALPHABET.windows(2) {
+            assert!(
+                window[0] < window[1],
+                "alphabet must be strictly ASCII-sorted for lexicographic ordering"
+            );
+        }
+        for excluded in *b"ilouILOU" {
+            assert_eq!(CROCKFORD_DECODE[excluded as usize], CROCKFORD_INVALID);
+        }
+        let mut valid_count = 0usize;
+        for byte in 0u8..=u8::MAX {
+            let decoded = CROCKFORD_DECODE[byte as usize];
+            if decoded != CROCKFORD_INVALID {
+                assert_eq!(CROCKFORD_ALPHABET[decoded as usize], byte);
+                assert!(byte.is_ascii_digit() || byte.is_ascii_lowercase());
+                valid_count += 1;
+            }
+        }
+        assert_eq!(valid_count, 32);
+    }
+
+    #[test]
+    fn const_codec_helpers_evaluate_at_compile_time() {
+        const SAMPLE_JOB: [u8; JobId::TEXT_LEN] = encode_job_id_bytes(JobId::new(0, 400));
+        const SAMPLE_WORKER: WorkerIdText = format_worker_id(400);
+        const PARSED_WORKER: Result<WorkerId, IdTextError> =
+            parse_worker_id("worker-00000000000cg");
+
+        assert_eq!(&SAMPLE_JOB, b"job-00000000000000cg");
+        assert_eq!(SAMPLE_WORKER.as_str(), "worker-00000000000cg");
+        assert_eq!(PARSED_WORKER, Ok(400));
     }
 }
