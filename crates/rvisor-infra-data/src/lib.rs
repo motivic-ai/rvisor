@@ -69,6 +69,7 @@ pub use server::{
 pub use service::{
     DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
     DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, FrozenDataSnapshot,
+    ReaperCoverageReport,
 };
 pub use tls::{
     DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DEFAULT_SVID_RELOAD_INTERVAL_MS,

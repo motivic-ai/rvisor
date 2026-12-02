@@ -78,3 +78,7 @@ harness = false
 [[bench]]
 name = "queue_peek"
 harness = false
+
+[[bench]]
+name = "reaper"
+harness = false
