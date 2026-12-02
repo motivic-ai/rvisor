@@ -158,6 +158,8 @@ impl FdTable {
     ///
     /// Acquires **zero** locks; safely retries if racing with `dup2` or returns `EBADF`
     /// if `fd` is closed or concurrently closed.
+    /// At the description's external pin limit, lookup returns `EMFILE` and leaves the
+    /// descriptor open. Raising `RLIMIT_NOFILE` does not increase this per-description limit.
     #[inline]
     pub fn get_and_pin(
         &self,
@@ -183,6 +185,12 @@ impl FdTable {
                 return Err(Errno::EBADF);
             }
         }
+    }
+
+    /// Read the slot without a pin for comparison with a description the caller already holds.
+    pub(crate) fn file_at(&self, fd: u32) -> Option<Handle<FileDescription>> {
+        let file = self.slots.get(fd)?.file.load(Ordering::Acquire);
+        file.is_valid().then_some(file)
     }
 
     /// Read per-descriptor flags (`FD_CLOEXEC`) for `fd` (`fcntl(F_GETFD)`).

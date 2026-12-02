@@ -1210,6 +1210,79 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
     }
 }
 
+#[test]
+fn execve_preserves_shared_files_and_image_at_external_pin_limit() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let elf = proc_model_fixture(arch);
+        env.put_file(&init, b"/proc-model", &elf);
+        let fd = env.open(&init, b"/proc-model", OpenFlags::CLOEXEC) as u32;
+        let child_pid = ret(env.clone(&mut init, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        let old_as = child.address_space;
+        let old_pc = env.tasks.general_regs(&child.owner).pc;
+        let action = KernelSigAction {
+            handler: 0x40_1000,
+            ..Default::default()
+        };
+        env.tasks
+            .sigaction(child.thread_group, SIGUSR1, Some(action), &env.thread)
+            .unwrap();
+        let path = env.mmap(old_as, PAGE, MAP_PRIVATE);
+        env.write(old_as, path, b"/proc-model\0");
+        let args = [path, 0, 0, 0, 0, 0];
+
+        let shared = init.files.as_ref().unwrap();
+        let before = shared.list_open_fds();
+        let pinned = shared
+            .get_and_pin(&env.thread, env.vfs.file_table(), fd)
+            .unwrap();
+        env.vfs.file_table().set_external_pins_for_test(
+            &env.thread.pin(),
+            pinned.handle(),
+            (1 << 31) - 1,
+        );
+        let result = env.sys(&mut child, "execve", args);
+        env.vfs
+            .file_table()
+            .set_external_pins_for_test(&env.thread.pin(), pinned.handle(), 2);
+        env.vfs.unpin_file(&env.thread, pinned);
+
+        assert_eq!(result, SyscallOutcome::Error(Errno::EMFILE));
+        assert_eq!(child.address_space, old_as);
+        assert_eq!(
+            env.tasks
+                .task_handles(&env.thread, child.owner.handle())
+                .unwrap()
+                .address_space,
+            old_as
+        );
+        assert_eq!(env.tasks.general_regs(&child.owner).pc, old_pc);
+        assert_eq!(
+            env.tasks
+                .sigaction(child.thread_group, SIGUSR1, None, &env.thread),
+            Ok(action)
+        );
+        assert_eq!(shared.list_open_fds(), before);
+
+        assert_eq!(
+            env.sys(&mut child, "execve", args),
+            SyscallOutcome::NoWriteReturn
+        );
+        assert_eq!(env.tasks.general_regs(&child.owner).pc, elf_entry(&elf));
+        assert_eq!(
+            env.vfs
+                .proc_files(child_pid as u32)
+                .unwrap()
+                .get_fd_flags(fd),
+            Err(Errno::EBADF)
+        );
+        assert_eq!(shared.get_fd_flags(fd), Ok(rvisor_kernel_fs::FD_CLOEXEC));
+        env.exit(child, TaskExit::GroupExited(0));
+        env.teardown(init);
+    }
+}
+
 /// A forked child, a thread and an exec'd image all map the one `vvar` page and the
 /// vDSO image, and `execve` announces the vDSO in the new image's auxv.
 #[test]

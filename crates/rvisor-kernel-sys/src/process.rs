@@ -637,6 +637,13 @@ impl Kernel {
             .insert(task);
     }
 
+    fn files_shared(&self, task: Handle<Task>) -> bool {
+        self.shared_files_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&task)
+    }
+
     pub(crate) fn take_files_shared(&self, task: Handle<Task>) -> bool {
         self.shared_files_tasks
             .lock()
@@ -2042,12 +2049,26 @@ fn execve_inner(
         }
     };
 
+    // Linux `unshare_files`: a table shared with another process is copied before anything is
+    // given up, so a copy that is refused fails the exec with the task untouched.
+    let me = ctx.owner.handle();
+    let new_ft = match ctx.fd_table {
+        Some(ft) if kernel.files_shared(me) && Arc::strong_count(ft) > 1 => {
+            Some(vfs.clone_fd_table(ctx.thread, ft).inspect_err(|_| {
+                let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+            })?)
+        }
+        _ => None,
+    };
+
     // Kill sibling threads and wait for them to leave. A sibling that is
     // exec'ing too wins or loses here; the loser exits from the run loop.
-    let me = ctx.owner.handle();
     let tg = ctx.thread_group;
     let tasks = ctx.tasks;
     if !kernel.begin_exec(me, tg) {
+        if let Some(ft) = new_ft {
+            vfs.close_all_fds(ctx.thread, &ft);
+        }
         let _ = ctx.mm.put_address_space(ctx.thread, new_as);
         return Err(Errno::EINTR);
     }
@@ -2062,6 +2083,9 @@ fn execve_inner(
         // so the process cannot continue (Linux's `de_thread` failure is fatal too).
         tasks.initiate_group_exit(tg, crate::signal::encode_signal_exit_status(SIGKILL, false));
         kernel.end_exec(tg);
+        if let Some(ft) = new_ft {
+            vfs.close_all_fds(ctx.thread, &ft);
+        }
         let _ = ctx.mm.put_address_space(ctx.thread, new_as);
         return Err(Errno::EAGAIN);
     }
@@ -2084,11 +2108,8 @@ fn execve_inner(
     }
     tasks.clear_robust_list(ctx.owner);
     if let Some(ft) = ctx.fd_table {
-        // Linux `unshare_files`: if this process shares its fd table with another
-        // process (e.g. `clone(CLONE_FILES | CLONE_VFORK)`), clone it before closing
-        // `O_CLOEXEC` descriptors so the other process's descriptors stay intact.
-        if kernel.take_files_shared(me) && Arc::strong_count(ft) > 1 {
-            let new_ft = vfs.clone_fd_table(ctx.thread, ft)?;
+        kernel.take_files_shared(me);
+        if let Some(new_ft) = new_ft {
             vfs.close_on_exec(ctx.thread, &new_ft);
             if let Some(meta) = tasks.task_meta(ctx.thread, me) {
                 vfs.register_proc_files(meta.tgid, &new_ft);

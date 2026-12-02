@@ -463,6 +463,43 @@ fn posix_conflict_matrix_between_two_processes() {
 }
 
 #[test]
+fn posix_locks_survive_at_external_pin_limit() {
+    const MAX: u32 = (1 << 31) - 1;
+    for arch in ARCHES {
+        let sb = Sandbox::new();
+        let (mut a, mut b) = (sb.process(arch), sb.process(arch));
+        let fa = a.open("/f", O_RDWR);
+        let fb = b.open("/f", O_RDWR);
+        assert_eq!(a.lk(fa, F_SETLK, WR, 0, 10), OK);
+
+        let pinned = a
+            .fds
+            .get_and_pin(&a.thread, a.vfs.file_table(), fa as u32)
+            .unwrap();
+        let file = pinned.handle();
+        a.vfs
+            .file_table()
+            .set_external_pins_for_test(&a.thread.pin(), file, MAX - 1);
+        let second = a.lk(fa, F_SETLK, WR, 20, 10);
+        let first_conflict = b.lk(fb, F_SETLK, WR, 0, 10);
+        a.vfs
+            .file_table()
+            .set_external_pins_for_test(&a.thread.pin(), file, MAX);
+        let refused = a.lk(fa, F_SETLK, WR, 40, 10);
+        a.vfs
+            .file_table()
+            .set_external_pins_for_test(&a.thread.pin(), file, 2);
+        a.vfs.unpin_file(&a.thread, pinned);
+
+        assert_eq!((second, first_conflict), (OK, err(Errno::EAGAIN)));
+        assert_eq!(refused, err(Errno::EMFILE));
+        assert_eq!(b.lk(fb, F_SETLK, WR, 0, 10), err(Errno::EAGAIN));
+        assert_eq!(b.lk(fb, F_SETLK, WR, 20, 10), err(Errno::EAGAIN));
+        assert_eq!(b.lk(fb, F_SETLK, WR, 40, 10), OK);
+    }
+}
+
+#[test]
 fn getlk_reports_blocker_with_pid_and_leaves_struct_alone_when_free() {
     for arch in ARCHES {
         let sb = Sandbox::new();
