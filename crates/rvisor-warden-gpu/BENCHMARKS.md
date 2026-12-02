@@ -12063,9 +12063,9 @@ driver has the memory free again after that is not arranged by it.
 - **Commit:** `850462f9` on this branch for the check on the card. By the author's account the files of that
   commit were on the host and compared one by one against the commit, on the machine and card of the invocations
   above, with nothing else on the card, the command was invoked once as written, and its exit status was 0. The
-  commit after it, `2b584fae`, changes in the two scripts only the header comment of the scrub command, the form
-  of the check's message when it cannot be set up and its label after a failed wait, none of which this run
-  reached.
+  next change to the two scripts, at `2b584fae`, is the last: it changes only the header comment of the scrub
+  command, the form of the check's message when it cannot be set up and its label after a failed wait, none of
+  which this run reached.
 
 | case | exit | result |
 |---|---|---|
@@ -12083,7 +12083,7 @@ driver has the memory free again after that is not arranged by it.
   `timeout` and `sleep`; the output does not time the kill or the reading. These are single readings and no bound
   on how soon the card is free.
 - **With stand-ins for the tools:** by the author's account `cargo xtask test rvisor-warden-gpuio native_gpu` at
-  `2b584fae` on the same machine: 3 passed, exit 0 (raw output below). One of the three,
+  `1894c63c` on the same machine: 3 passed, exit 0 (raw output below). One of the three,
   `native_gpu_scrub_says_clean_only_for_the_answers_it_names`, runs the script against stand-ins: an `nvidia-smi`
   that answers only when the number of its arguments and their text joined by spaces are those of one of the
   script's four calls, that answers differently once the stand-in probe has run, and whose memory and health
@@ -12098,7 +12098,7 @@ driver has the memory free again after that is not arranged by it.
   pattern not read back, less read back than set, one word more or less than set, a gap of 65 MiB, coverage over
   the free memory, piece counts that cannot add up to the coverage (0, 1 and 45 for 45,104 MiB, 1,025 for 2,048
   MiB), 4,096 pieces, which is over the limit, no coverage at all, an odd coverage, more left free than the total,
-  an ECC count of 1, a pending retirement and health rows in other forms. A failed probe's report has to be in the
+  an ECC count of 1, a pending retirement and health rows in other forms. A failed probe's two-line report has to be in the
   output too. A last case runs the script with `SHELLOPTS=noexec` and expects exit 0 with nothing on standard
   output, which is why a caller reads the verdict line.
 - **Not run:** on a card, a scrub that fails its read-back or its pattern control, an ECC error, a pending
@@ -12289,12 +12289,12 @@ check: ok
 <summary>Raw output of `cargo xtask test rvisor-warden-gpuio native_gpu` between two `date` lines, by the author's account verbatim except that the tree's absolute path is replaced by `<tree>`; the line before the closing timestamp is the invoking shell's echo of the exit status (click to expand)</summary>
 
 ```text
-2026-12-02T22:03:57Z
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+2026-12-02T22:08:15Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
      Running `target/debug/xtask test rvisor-warden-gpuio native_gpu`
    Compiling rvisor-warden-gpuio v0.1.0 (<tree>/crates/rvisor-warden-gpuio)
    Compiling rvisor-warden-gpu v0.1.0 (<tree>/crates/rvisor-warden-gpu)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.27s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.34s
      Running unittests src/lib.rs (target/debug/build/rvisor-warden-gpuio/af98ff03bebd0313/out/rvisor_warden_gpuio-af98ff03bebd0313)
 
 running 0 tests
@@ -12338,7 +12338,7 @@ test native_gpu_probe_script_parses ... ok
 test native_gpu_probe_self_test_passes ... ok
 test native_gpu_scrub_says_clean_only_for_the_answers_it_names ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.55s
 
      Running tests/nv_interpose.rs (target/debug/build/rvisor-warden-gpuio/d23d2e1f57f0229c/out/nv_interpose-d23d2e1f57f0229c)
 
@@ -12353,7 +12353,7 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 test exit=0
-2026-12-02T22:04:01Z
+2026-12-02T22:08:19Z
 ```
 
 </details>
