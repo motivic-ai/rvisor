@@ -12,7 +12,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_blob::VolumeMountSpec;
@@ -81,7 +81,7 @@ impl fmt::Debug for WardenDataFile {
             Self::WorkerRelay(file) => f
                 .debug_struct("WardenDataFile::WorkerRelay")
                 .field("relay_socket", &file.relay_socket_path())
-                .field("sandbox_id", &file.sandbox_id())
+                .field("job_id", &file.job_id())
                 .field("namespace", &file.namespace())
                 .field("open_count", &file.open_count())
                 .finish(),
@@ -128,7 +128,7 @@ impl WardenDataFile {
     pub fn clone_for_new_sandbox(
         &self,
         vfs: &Vfs,
-        new_sandbox_id: u64,
+        new_job_id: JobId,
         new_scope: Option<DataScope>,
         new_namespace: Option<String>,
     ) -> io::Result<Self> {
@@ -139,11 +139,9 @@ impl WardenDataFile {
             }
             Self::WorkerRelay(f) => {
                 let ns = new_namespace.or_else(|| new_scope.map(|s| s.namespace));
-                Ok(Self::WorkerRelay(f.clone_for_new_sandbox(
-                    vfs,
-                    new_sandbox_id,
-                    ns,
-                )))
+                Ok(Self::WorkerRelay(
+                    f.clone_for_new_sandbox(vfs, new_job_id, ns),
+                ))
             }
         }
     }
@@ -178,12 +176,6 @@ impl WardenDataFile {
             Self::WorkerRelay(f) => Arc::clone(f) as Arc<dyn FileOps>,
         }
     }
-}
-
-/// Derive a deterministic per-sandbox `u64` identifier from a [`JobId`] for `WorkerRelayDataFile`.
-pub fn sandbox_id_from_job(job_id: JobId) -> u64 {
-    let id = (u64::from(job_id.shard) << 48) ^ job_id.sequence;
-    if id == 0 { 1 } else { id }
 }
 
 /// Where a sandbox's `/` comes from.
@@ -422,6 +414,9 @@ pub struct SandboxFs {
     fd_table: Arc<FdTable>,
     fs_ctx: Handle<FsContext>,
     stdin_queue: Handle<WaitQueue>,
+    stdout_queue: Handle<WaitQueue>,
+    stdout_waker: Option<Arc<StdoutWaker>>,
+    console_output: Arc<ConsoleOutputPump>,
     extent_root: Option<Arc<ExtentFs>>,
     rvim: Option<Arc<RvimExtentImageSource>>,
     export_root_at_exit: bool,
@@ -481,6 +476,13 @@ impl SandboxFs {
             .map_err(fs_err("create root fs context"))?;
         let processes = Arc::clone(vfs.proc_processes());
         let stdin_queue = tasks.wait_table().create_queue(thread)?;
+        let stdout_queue = tasks.wait_table().create_queue(thread)?;
+        let stdout_waker = Arc::new(StdoutWaker {
+            tasks: Arc::clone(tasks),
+            epoll: Arc::clone(vfs.epoll_registry()),
+            queue: stdout_queue,
+        });
+        let console_output = ConsoleOutputPump::new(Arc::downgrade(&stdout_waker));
         let fd_table = FdTable::with_default_limit();
         let guestfs = GuestFs::new(
             Arc::clone(&quiescence),
@@ -494,6 +496,9 @@ impl SandboxFs {
             fd_table,
             fs_ctx,
             stdin_queue,
+            stdout_queue,
+            stdout_waker: Some(stdout_waker),
+            console_output,
             extent_root,
             rvim: config.root.rvim(),
             export_root_at_exit: config.export_root_at_exit,
@@ -568,11 +573,10 @@ impl SandboxFs {
             })?;
             Some(WardenDataFile::Direct(file))
         } else if let Some(ref worker_sock) = config.data_worker_socket {
-            let sandbox_id = sandbox_id_from_job(config.guest.job_id);
             let file = WorkerRelayDataFile::new(
                 &sandbox.vfs,
                 worker_sock.clone(),
-                sandbox_id,
+                config.guest.job_id,
                 validated_namespace,
             );
             Some(WardenDataFile::WorkerRelay(file))
@@ -714,6 +718,13 @@ impl SandboxFs {
         let quiescence = Arc::clone(vfs.quiescence());
         let processes = Arc::clone(vfs.proc_processes());
         let stdin_queue = tasks.wait_table().create_queue(thread)?;
+        let stdout_queue = tasks.wait_table().create_queue(thread)?;
+        let stdout_waker = Arc::new(StdoutWaker {
+            tasks: Arc::clone(tasks),
+            epoll: Arc::clone(vfs.epoll_registry()),
+            queue: stdout_queue,
+        });
+        let console_output = ConsoleOutputPump::new(Arc::downgrade(&stdout_waker));
         let guestfs = GuestFs::new(
             Arc::clone(&quiescence),
             thread,
@@ -733,6 +744,8 @@ impl SandboxFs {
             CONSOLE_KIND,
             Arc::new(ConsoleOps {
                 waker,
+                stdout_queue,
+                output: Arc::clone(&console_output),
                 stderr_passthrough: config.stderr_passthrough,
             }),
         );
@@ -1014,6 +1027,9 @@ impl SandboxFs {
             fd_table: init_fd_table,
             fs_ctx: init_fs_ctx,
             stdin_queue,
+            stdout_queue,
+            stdout_waker: Some(stdout_waker),
+            console_output,
             extent_root,
             rvim: config.root.rvim(),
             export_root_at_exit: config.export_root_at_exit,
@@ -1075,11 +1091,10 @@ impl SandboxFs {
             })?;
             Some(WardenDataFile::Direct(file))
         } else if let Some(ref worker_sock) = config.data_worker_socket {
-            let sandbox_id = sandbox_id_from_job(config.guest.job_id);
             let file = WorkerRelayDataFile::new(
                 &sandbox.vfs,
                 worker_sock.clone(),
-                sandbox_id,
+                config.guest.job_id,
                 validated_namespace,
             );
             Some(WardenDataFile::WorkerRelay(file))
@@ -1348,6 +1363,8 @@ impl SandboxFs {
         });
         let ops = ConsoleOps {
             waker,
+            stdout_queue: self.stdout_queue,
+            output: Arc::clone(&self.console_output),
             stderr_passthrough,
         };
         self.vfs.register_file_ops(CONSOLE_KIND, Arc::new(ops));
@@ -1608,6 +1625,10 @@ impl SandboxFs {
     /// Resizes the sandbox's terminal, when it has one.
     pub fn tty_handle(&self) -> Option<TtyHandle> {
         self.tty.as_ref().map(TtyConsole::handle)
+    }
+
+    pub(crate) fn console_output(&self) -> Arc<ConsoleOutputPump> {
+        Arc::clone(&self.console_output)
     }
 
     /// The init task's FD table and a pin on the root `FsContext`; the task
@@ -1918,6 +1939,8 @@ impl SandboxFs {
         if let Some(tty) = self.tty.take() {
             tty.shutdown(&self.vfs, thread);
         }
+        self.console_output.drain_and_stop();
+        self.stdout_waker = None;
         if let Some(volumes) = self.volumes.as_mut() {
             volumes.stop_recalls();
         }
@@ -1935,6 +1958,10 @@ impl SandboxFs {
             .tasks()
             .wait_table()
             .destroy_queue(self.stdin_queue, thread);
+        self.vfs
+            .tasks()
+            .wait_table()
+            .destroy_queue(self.stdout_queue, thread);
         volume_sync_error
     }
 }
@@ -3211,11 +3238,16 @@ impl<P: Platform + 'static> FileContentHost for WeakMmHost<P> {
     }
 }
 
+const CONSOLE_OUTPUT_BUFFER_CAP: usize = 64 * 1024;
+const CONSOLE_ATOMIC_WRITE_MAX: usize = 4096;
+
 /// Guest console: fd 0 reads the warden's stdin through [`StdinPump`], fd 1 goes
-/// to the `Host` console sink (warden stdout, flushed per write), fd 2 to the
-/// same sink or, with [`SandboxFsConfig::stderr_passthrough`], to stderr.
+/// through [`ConsoleOutputPump`] to the `Host` console sink (warden stdout), fd 2 to
+/// the same or, with [`SandboxFsConfig::stderr_passthrough`], straight to stderr.
 struct ConsoleOps {
     waker: Arc<StdinWaker>,
+    stdout_queue: Handle<WaitQueue>,
+    output: Arc<ConsoleOutputPump>,
     stderr_passthrough: bool,
 }
 
@@ -3229,33 +3261,44 @@ impl FileOps for ConsoleOps {
     }
 
     fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_writable() {
+            return Err(Errno::EBADF);
+        }
         match ctx.backend_id {
             STDERR if self.stderr_passthrough => {
                 let mut err = io::stderr().lock();
                 let _ = err.write_all(data);
                 let _ = err.flush();
+                Ok(data.len())
             }
-            STDOUT | STDERR => host().write_console(data),
-            _ => return Err(Errno::EBADF),
+            STDOUT | STDERR => self
+                .output
+                .write(data, ctx.flags.contains(OpenFlags::NONBLOCK)),
+            _ => Err(Errno::EBADF),
         }
-        Ok(data.len())
     }
 
     fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
-        if ctx.backend_id != STDIN {
-            return PollEvents::OUT;
+        match ctx.backend_id {
+            STDIN => STDIN_PUMP
+                .get()
+                .map_or(PollEvents::empty(), StdinPump::readiness),
+            STDERR if self.stderr_passthrough => PollEvents::OUT,
+            STDOUT | STDERR => self.output.readiness(),
+            _ => PollEvents::empty(),
         }
-        STDIN_PUMP
-            .get()
-            .map_or(PollEvents::empty(), StdinPump::readiness)
     }
 
     fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
-        if ctx.backend_id != STDIN {
-            return Vec::new();
+        match ctx.backend_id {
+            STDIN => {
+                self.waker.subscribe();
+                vec![self.waker.queue]
+            }
+            STDERR if self.stderr_passthrough => Vec::new(),
+            STDOUT | STDERR => vec![self.stdout_queue],
+            _ => Vec::new(),
         }
-        self.waker.subscribe();
-        vec![self.waker.queue]
     }
 
     fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
@@ -3270,6 +3313,250 @@ impl FileOps for ConsoleOps {
             blksize: 1024,
             ..Stat::default()
         })
+    }
+}
+
+struct StdoutWaker {
+    tasks: Arc<TaskTables>,
+    epoll: Arc<EpollRegistry>,
+    queue: Handle<WaitQueue>,
+}
+
+impl StdoutWaker {
+    fn wake(&self) {
+        let thread = self.tasks.quiescence().register();
+        let mut deferred = DeferredList::new();
+        let _ = self.tasks.wait_table().notify(
+            self.queue,
+            (PollEvents::OUT | PollEvents::WRNORM).bits(),
+            &thread,
+            &mut deferred,
+        );
+        self.epoll.drain_deferred(&thread, &mut deferred);
+    }
+}
+
+/// Bounded buffer between guest console writes and the host sink, drained by one host
+/// thread, so a stalled reader of the warden's stdout blocks a guest write as an
+/// interruptible guest wait and never a host thread that runs guest tasks.
+pub(crate) struct ConsoleOutputPump {
+    state: Mutex<ConsoleOutputState>,
+    data_cv: Condvar,
+    drained_cv: Condvar,
+    waker: Weak<StdoutWaker>,
+}
+
+struct ConsoleOutputState {
+    buf: Vec<u8>,
+    closing: bool,
+    discard: bool,
+    exited: bool,
+    notify_space: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ConsoleOutputPump {
+    fn new(waker: Weak<StdoutWaker>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ConsoleOutputState {
+                buf: Vec::new(),
+                closing: false,
+                discard: false,
+                exited: false,
+                notify_space: false,
+                thread: None,
+            }),
+            data_cv: Condvar::new(),
+            drained_cv: Condvar::new(),
+            waker,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ConsoleOutputState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(self: &Arc<Self>, data: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.lock();
+        if st.discard || st.closing {
+            return Ok(data.len());
+        }
+        let avail = CONSOLE_OUTPUT_BUFFER_CAP.saturating_sub(st.buf.len());
+        // Keep short writes atomic (like PIPE_BUF) and avoid short blocking writes up to cap.
+        let need = if data.len() <= CONSOLE_ATOMIC_WRITE_MAX {
+            data.len()
+        } else if nonblock {
+            1
+        } else {
+            data.len().min(CONSOLE_OUTPUT_BUFFER_CAP)
+        };
+        if avail < need {
+            st.notify_space = true;
+            return Err(Errno::EAGAIN);
+        }
+        if st.thread.is_none() {
+            let pump = Arc::clone(self);
+            match thread::Builder::new()
+                .name("warden-stdout".into())
+                .spawn(move || pump.run())
+            {
+                Ok(handle) => {
+                    st.buf.reserve(CONSOLE_OUTPUT_BUFFER_CAP);
+                    st.thread = Some(handle);
+                }
+                Err(_) => {
+                    drop(st);
+                    host().write_console(data);
+                    return Ok(data.len());
+                }
+            }
+        }
+        let n = data.len().min(avail);
+        let was_empty = st.buf.is_empty();
+        st.buf.extend_from_slice(&data[..n]);
+        if CONSOLE_OUTPUT_BUFFER_CAP.saturating_sub(st.buf.len()) < CONSOLE_ATOMIC_WRITE_MAX {
+            st.notify_space = true;
+        }
+        drop(st);
+        if was_empty {
+            self.data_cv.notify_one();
+        }
+        Ok(n)
+    }
+
+    fn readiness(&self) -> PollEvents {
+        let mut st = self.lock();
+        if st.discard || st.closing {
+            return PollEvents::OUT;
+        }
+        let avail = CONSOLE_OUTPUT_BUFFER_CAP.saturating_sub(st.buf.len());
+        if avail >= CONSOLE_ATOMIC_WRITE_MAX {
+            PollEvents::OUT
+        } else {
+            st.notify_space = true;
+            PollEvents::empty()
+        }
+    }
+
+    pub(crate) fn discard(&self) {
+        let mut st = self.lock();
+        st.discard = true;
+        st.buf.clear();
+        let wake = std::mem::take(&mut st.notify_space);
+        drop(st);
+        self.data_cv.notify_all();
+        self.drained_cv.notify_all();
+        if wake && let Some(waker) = self.waker.upgrade() {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn drain_within(&self, limit: Duration) {
+        let mut timed_out = false;
+        let handle = {
+            let mut st = self.lock();
+            st.closing = true;
+            if st.thread.is_none() {
+                return;
+            }
+            if st.discard {
+                st.buf.clear();
+                let _ = st.thread.take();
+                return;
+            }
+            self.data_cv.notify_all();
+            let (mut st, _) = self
+                .drained_cv
+                .wait_timeout_while(st, limit, |st| !st.discard && !st.exited)
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.discard {
+                st.buf.clear();
+                let _ = st.thread.take();
+                None
+            } else if st.exited {
+                st.thread.take()
+            } else {
+                timed_out = true;
+                let _ = st.thread.take();
+                None
+            }
+        };
+        if timed_out {
+            self.discard();
+        } else if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    pub(crate) fn drain_and_stop(&self) {
+        let handle = {
+            let mut st = self.lock();
+            st.closing = true;
+            if st.thread.is_none() {
+                return;
+            }
+            if st.discard {
+                st.buf.clear();
+                let _ = st.thread.take();
+                return;
+            }
+            self.data_cv.notify_all();
+            st = self
+                .drained_cv
+                .wait_while(st, |st| !st.discard && !st.exited)
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.discard {
+                st.buf.clear();
+                let _ = st.thread.take();
+                None
+            } else {
+                st.thread.take()
+            }
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    fn run(&self) {
+        let mut scratch = Vec::with_capacity(CONSOLE_OUTPUT_BUFFER_CAP);
+        loop {
+            let wake_writers = {
+                let mut st = self.lock();
+                loop {
+                    if st.discard {
+                        st.buf.clear();
+                        st.exited = true;
+                        drop(st);
+                        self.drained_cv.notify_all();
+                        return;
+                    }
+                    if !st.buf.is_empty() {
+                        break;
+                    }
+                    if st.closing {
+                        st.exited = true;
+                        drop(st);
+                        self.drained_cv.notify_all();
+                        return;
+                    }
+                    st = self
+                        .data_cv
+                        .wait(st)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                std::mem::swap(&mut st.buf, &mut scratch);
+                std::mem::take(&mut st.notify_space)
+            };
+            if wake_writers && let Some(waker) = self.waker.upgrade() {
+                waker.wake();
+            }
+            host().write_console(&scratch);
+            scratch.clear();
+        }
     }
 }
 
