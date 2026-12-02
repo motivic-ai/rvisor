@@ -1668,7 +1668,7 @@ pub fn probe_host_gpu_prerequisites(config: &GpuSnapshotConfig) -> HostGpuProbe 
     }
 }
 
-fn select_host_gpu<'a>(
+pub(crate) fn select_host_gpu<'a>(
     gpus: &'a [DiscoveredGpu],
     requested_uuid: Option<&str>,
 ) -> Result<&'a DiscoveredGpu, String> {
@@ -2053,10 +2053,10 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     Ok(report)
 }
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
@@ -2065,7 +2065,7 @@ impl TempDirGuard {
         Ok(Self(dir))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -2076,7 +2076,10 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn spawn_gpuio_broker(broker_bin: &Path, sock_path: &Path) -> Result<ChildGuard, String> {
+pub(crate) fn spawn_gpuio_broker(
+    broker_bin: &Path,
+    sock_path: &Path,
+) -> Result<ChildGuard, String> {
     let child = Command::new(broker_bin)
         .arg("--socket")
         .arg(sock_path)
@@ -2171,7 +2174,7 @@ fn run_command_with_timeout(
     Ok((stdout, stderr, elapsed))
 }
 
-fn parse_blob_id_hex(hex: &str) -> Result<BlobId, String> {
+pub(crate) fn parse_blob_id_hex(hex: &str) -> Result<BlobId, String> {
     if hex.len() != BlobId::WIRE_LEN * 2 {
         return Err(format!("invalid BlobId hex length: {}", hex.len()));
     }
@@ -2231,18 +2234,28 @@ fn parse_helper_resume_ms(lines: &[String]) -> Result<f64, String> {
 }
 
 #[cfg(unix)]
-struct ControlWardenSession {
+pub(crate) struct ControlWardenSession {
     child: ChildGuard,
     conn: std::os::unix::net::UnixStream,
     stdin: Option<std::process::ChildStdin>,
     stdout_rx: mpsc::Receiver<String>,
     stderr_lines: Arc<Mutex<Vec<String>>>,
+    stdout_log: StampedLog,
+}
+
+/// Every stdout line of a child with the wall-clock time, in nanoseconds, it was read at.
+pub(crate) type StampedLog = Arc<Mutex<Vec<(u64, String)>>>;
+
+pub(crate) fn realtime_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
 }
 
 #[cfg(unix)]
 impl ControlWardenSession {
     #[allow(clippy::too_many_arguments)]
-    fn spawn(
+    pub(crate) fn spawn(
         warden: &Path,
         control_sock: &Path,
         blob_dir: &Path,
@@ -2286,8 +2299,13 @@ impl ControlWardenSession {
             .ok_or("missing warden stderr")?;
 
         let (tx, rx) = mpsc::channel();
+        let stdout_log = StampedLog::default();
+        let log = Arc::clone(&stdout_log);
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(mut g) = log.lock() {
+                    g.push((realtime_ns(), line.clone()));
+                }
                 let _ = tx.send(line);
             }
         });
@@ -2336,6 +2354,7 @@ impl ControlWardenSession {
             stdin,
             stdout_rx: rx,
             stderr_lines,
+            stdout_log,
         };
         session.send(
             &WardenControlMessage::Hello {
@@ -2350,14 +2369,22 @@ impl ControlWardenSession {
         }
     }
 
-    fn stderr_summary(&self) -> String {
+    pub(crate) fn stdout_log(&self) -> StampedLog {
+        Arc::clone(&self.stdout_log)
+    }
+
+    pub(crate) fn pid(&mut self) -> u32 {
+        self.child.inner_mut().id()
+    }
+
+    pub(crate) fn stderr_summary(&self) -> String {
         self.stderr_lines
             .lock()
             .map(|g| g.join(" | "))
             .unwrap_or_default()
     }
 
-    fn wait_helper_resume_ms(&self, timeout: Duration) -> Result<f64, String> {
+    pub(crate) fn wait_helper_resume_ms(&self, timeout: Duration) -> Result<f64, String> {
         let deadline = Instant::now() + timeout;
         loop {
             let snapshot: Vec<String> = self
@@ -2379,7 +2406,7 @@ impl ControlWardenSession {
         }
     }
 
-    fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+    pub(crate) fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, seq)
             .map_err(|e| format!("encode control frame: {e}"))?;
@@ -2388,7 +2415,7 @@ impl ControlWardenSession {
             .map_err(|e| format!("write control frame: {e}"))
     }
 
-    fn recv(&mut self) -> Result<WardenControlMessage, String> {
+    pub(crate) fn recv(&mut self) -> Result<WardenControlMessage, String> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         self.conn.read_exact(&mut hdr).map_err(|e| {
             format!(
@@ -2484,7 +2511,7 @@ impl ControlWardenSession {
         }
     }
 
-    fn wait_exited(&mut self) -> Result<ExitRecord, String> {
+    pub(crate) fn wait_exited(&mut self) -> Result<ExitRecord, String> {
         loop {
             match self.recv()? {
                 WardenControlMessage::Exited(rec) => return Ok(rec),
@@ -2496,7 +2523,7 @@ impl ControlWardenSession {
         }
     }
 
-    fn finish(mut self) -> Result<(), String> {
+    pub(crate) fn finish(mut self) -> Result<(), String> {
         drop(self.stdin.take());
         drop(self.conn);
         let stderr_summary = || {
@@ -2581,7 +2608,7 @@ fn check_guest_state_running(
 /// Verify that a committed GPU snapshot manifest exists in `store`, reported
 /// `bytes_written > 0`, carries `SnapshotParts::GPU`, has `IndexKind::Manifest`,
 /// and references a valid `GpuSnapshotImage` data blob.
-fn verify_committed_gpu_manifest(
+pub(crate) fn verify_committed_gpu_manifest(
     store: &dyn BlobStore,
     committed: &WardenSnapshotCommitted,
 ) -> Result<(), String> {
@@ -3866,7 +3893,7 @@ fn opt_percentile_from_json(val: &JsonVal) -> Result<Option<PercentileSummary>, 
     }
 }
 
-fn read_kernel_release() -> String {
+pub(crate) fn read_kernel_release() -> String {
     if let Ok(s) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
@@ -3876,13 +3903,13 @@ fn read_kernel_release() -> String {
     "unknown".to_owned()
 }
 
-fn read_nvidia_driver_version() -> Option<String> {
+pub(crate) fn read_nvidia_driver_version() -> Option<String> {
     let raw = fs::read_to_string("/sys/module/nvidia/version").ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let cand = dir.join(name);
@@ -3893,7 +3920,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn resolve_sibling_bin(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_sibling_bin(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }

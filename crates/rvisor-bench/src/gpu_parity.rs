@@ -1,0 +1,1476 @@
+//! GPU checkpoint and restore parity scoreboard (`rvisor-bench gpu-parity`).
+//!
+//! One probe binary (`ckpt serve`, see `crates/rvisor-warden-gpu/tools/native_gpu_probe/ckpt.c`)
+//! runs in every column: `native` (on the host, around the driver's own `cuda-checkpoint`),
+//! `runsc` (gVisor, the comparison point) and `warden`. It launches a kernel over its device
+//! memory in a loop and logs every launch with both clocks, and it checks every byte after any
+//! gap. The scores are read from that log:
+//!
+//! - `live_interruption_ms`: the longest time between two completed launches on the source,
+//!   from the last one before the checkpoint request to the first one after its acknowledgement
+//!   (the probe's monotonic clock).
+//! - `stop_to_durable_ms`: the stop request to every snapshot file and its directory `fsync`ed
+//!   by this harness, after the runtime's own acknowledgement.
+//! - `restore_to_ready_ms`: the restore request to the runtime's own "ready". What that word
+//!   means differs per column, so this is never compared across columns on its own.
+//! - `restore_to_verified_ms`: the restore request to the first full byte check that passes on
+//!   the destination (wall clock on both sides, one host).
+//!
+//! A step that did not run is unavailable with its reason, never a pass and never a zero. Every
+//! repeat is a raw row, failed ones included.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore};
+use rvisor_protocol::{
+    Attempt, ExitReason, JobId, PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode,
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenTerminate,
+};
+
+use crate::drain::{ChildGuard, escape_json, percentile, write_atomic};
+use crate::gpu::{
+    AssembledGuestImage, assemble_ckpt_guest_image, build_ckpt_probe, build_ckpt_ptx,
+    discover_host_gpus, resolve_probe_src_dir,
+};
+use crate::gpu_snapshot::{
+    ControlWardenSession, StampedLog, TempDirGuard, find_in_path, parse_blob_id_hex,
+    read_kernel_release, read_nvidia_driver_version, realtime_ns, resolve_sibling_bin,
+    select_host_gpu, spawn_gpuio_broker, verify_committed_gpu_manifest,
+};
+use crate::snapshot::format_byte_size;
+
+pub const COLUMNS: [&str; 3] = ["native", "runsc", "warden"];
+
+const LEASE_MS: u64 = 900_000;
+const STEP_TIMEOUT: Duration = Duration::from_secs(600);
+const SETTLE_OPS: usize = 20;
+
+/// Every metric a row can carry: key, whether it is one of the four scores, and what it is.
+pub const METRICS: &[(&str, bool, &str)] = &[
+    (
+        "live_interruption_ms",
+        true,
+        "longest gap between completed launches across a live checkpoint",
+    ),
+    (
+        "stop_to_durable_ms",
+        true,
+        "stop request to snapshot files fsynced",
+    ),
+    (
+        "restore_to_ready_ms",
+        true,
+        "restore request to the runtime's own ready",
+    ),
+    (
+        "restore_to_verified_ms",
+        true,
+        "restore request to first full byte check passed",
+    ),
+    (
+        "live_request_to_ack_ms",
+        false,
+        "live checkpoint request to acknowledgement",
+    ),
+    (
+        "live_request_to_durable_ms",
+        false,
+        "live checkpoint request to snapshot files fsynced",
+    ),
+    (
+        "live_ops_before_durable",
+        false,
+        "launches completed on the source between the live request and durable",
+    ),
+    (
+        "stop_request_to_ack_ms",
+        false,
+        "stop request to acknowledgement",
+    ),
+    (
+        "restore_to_first_op_ms",
+        false,
+        "restore request to first completed launch",
+    ),
+    (
+        "helper_resume_ms",
+        false,
+        "the guest helper's resume inside the restore",
+    ),
+    ("driver_lock_ms", false, "cuda-checkpoint lock"),
+    (
+        "driver_checkpoint_ms",
+        false,
+        "cuda-checkpoint checkpoint (device to host)",
+    ),
+    (
+        "driver_restore_ms",
+        false,
+        "cuda-checkpoint restore (host to device)",
+    ),
+    ("driver_unlock_ms", false, "cuda-checkpoint unlock"),
+    (
+        "live_snapshot_bytes",
+        false,
+        "bytes of the files the live checkpoint wrote",
+    ),
+    (
+        "stop_snapshot_bytes",
+        false,
+        "bytes of the files the stop checkpoint wrote",
+    ),
+    (
+        "stop_snapshot_files",
+        false,
+        "files the stop checkpoint wrote",
+    ),
+    (
+        "restore_disk_read_bytes",
+        false,
+        "bytes the destination's processes read from storage (/proc/<pid>/io read_bytes)",
+    ),
+    (
+        "restore_read_calls",
+        false,
+        "read system calls of the destination's processes (/proc/<pid>/io syscr)",
+    ),
+    (
+        "restore_read_call_bytes",
+        false,
+        "bytes those read calls returned (/proc/<pid>/io rchar)",
+    ),
+    (
+        "source_peak_rss_bytes",
+        false,
+        "sum of VmHWM over the source runtime's process tree",
+    ),
+    (
+        "restore_peak_rss_bytes",
+        false,
+        "sum of VmHWM over the destination runtime's process tree",
+    ),
+    (
+        "clock_offset_ms",
+        false,
+        "largest (harness read time - probe wall clock) over the launches",
+    ),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuParityConfig {
+    pub vram_sizes: Vec<u64>,
+    pub runs: usize,
+    pub columns: Vec<String>,
+    pub warden: Option<PathBuf>,
+    pub gpuio_broker: Option<PathBuf>,
+    pub cuda_checkpoint: Option<PathBuf>,
+    pub runsc: Option<PathBuf>,
+    /// Drop the page cache of the snapshot's files before the restore.
+    pub drop_cache: bool,
+}
+
+impl Default for GpuParityConfig {
+    fn default() -> Self {
+        Self {
+            vram_sizes: vec![1 << 30, 4 << 30],
+            runs: 3,
+            columns: COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
+            warden: None,
+            gpuio_broker: None,
+            cuda_checkpoint: None,
+            runsc: None,
+            drop_cache: true,
+        }
+    }
+}
+
+impl GpuParityConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.runs == 0 {
+            return Err("--runs must be at least 1".to_owned());
+        }
+        if self.vram_sizes.is_empty() || self.vram_sizes.iter().any(|&b| b < (1 << 20)) {
+            return Err("--vram-sizes needs sizes of at least 1 MiB".to_owned());
+        }
+        if self.columns.is_empty() {
+            return Err("--columns must name at least one column".to_owned());
+        }
+        for c in &self.columns {
+            if !COLUMNS.contains(&c.as_str()) {
+                return Err(format!(
+                    "unknown column `{c}` (expected {})",
+                    COLUMNS.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One line of the probe's serving log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeLine {
+    Ready {
+        pid: u32,
+        dev_bytes: u64,
+    },
+    Op {
+        seq: u64,
+        mono_done_ns: u64,
+        real_done_ns: u64,
+    },
+    Full {
+        seq: u64,
+        mismatches: u64,
+        real_done_ns: u64,
+        ok: bool,
+    },
+    Failed(String),
+    Other,
+}
+
+fn kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn kv_u64(line: &str, key: &str) -> Option<u64> {
+    kv(line, key)?.parse().ok()
+}
+
+pub fn parse_probe_line(line: &str) -> ProbeLine {
+    let line = line.trim();
+    let parsed = if line.starts_with("READY ") {
+        (|| {
+            Some(ProbeLine::Ready {
+                pid: kv(line, "pid")?.parse().ok()?,
+                dev_bytes: kv_u64(line, "dev_bytes")?,
+            })
+        })()
+    } else if line.starts_with("OP ") && line.ends_with(" ok") {
+        (|| {
+            Some(ProbeLine::Op {
+                seq: kv_u64(line, "seq")?,
+                mono_done_ns: kv_u64(line, "mono_done_ns")?,
+                real_done_ns: kv_u64(line, "real_done_ns")?,
+            })
+        })()
+    } else if line.starts_with("FULL ") {
+        (|| {
+            Some(ProbeLine::Full {
+                seq: kv_u64(line, "seq")?,
+                mismatches: kv_u64(line, "mismatches")?,
+                real_done_ns: kv_u64(line, "real_done_ns")?,
+                ok: line.ends_with(" ok"),
+            })
+        })()
+    } else if line.starts_with("OP ") {
+        Some(ProbeLine::Failed(line.to_owned()))
+    } else {
+        Some(ProbeLine::Other)
+    };
+    parsed.unwrap_or_else(|| ProbeLine::Failed(format!("unparseable probe line: `{line}`")))
+}
+
+/// A completed launch: `(seq, mono_done_ns, real_done_ns)`.
+type Op = (u64, u64, u64);
+
+fn ops_of(lines: &[(u64, String)]) -> Vec<Op> {
+    lines
+        .iter()
+        .filter_map(|(_, l)| match parse_probe_line(l) {
+            ProbeLine::Op {
+                seq,
+                mono_done_ns,
+                real_done_ns,
+            } => Some((seq, mono_done_ns, real_done_ns)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The longest time between two consecutive completed launches, from the last one completed
+/// at or before `request_real_ns` to the first one completed after `ack_real_ns`.
+pub fn live_interruption_ms(
+    ops: &[Op],
+    request_real_ns: u64,
+    ack_real_ns: u64,
+) -> Result<f64, String> {
+    let before = ops
+        .iter()
+        .rposition(|&(_, _, real)| real <= request_real_ns)
+        .ok_or("no launch completed before the checkpoint request")?;
+    let after = ops
+        .iter()
+        .position(|&(_, _, real)| real > ack_real_ns)
+        .ok_or("no launch completed on the source after the checkpoint was acknowledged")?;
+    let mut longest = 0u64;
+    for pair in ops[before..=after].windows(2) {
+        if pair[1].0 != pair[0].0 + 1 {
+            return Err(format!(
+                "launch sequence jumps from {} to {} across the checkpoint",
+                pair[0].0, pair[1].0
+            ));
+        }
+        longest = longest.max(pair[1].1.saturating_sub(pair[0].1));
+    }
+    Ok(longest as f64 / 1e6)
+}
+
+fn ops_completed_between(ops: &[Op], from_real_ns: u64, to_real_ns: u64) -> usize {
+    ops.iter()
+        .filter(|&&(_, _, real)| real > from_real_ns && real <= to_real_ns)
+        .count()
+}
+
+/// One repeat of one column at one size.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunRow {
+    pub column: String,
+    pub vram_bytes: u64,
+    pub run: usize,
+    pub values: BTreeMap<&'static str, f64>,
+    pub unavailable: BTreeMap<&'static str, String>,
+    pub error: Option<String>,
+}
+
+impl RunRow {
+    fn new(column: &str, vram_bytes: u64, run: usize) -> Self {
+        Self {
+            column: column.to_owned(),
+            vram_bytes,
+            run,
+            ..Self::default()
+        }
+    }
+
+    fn set(&mut self, key: &'static str, value: f64) {
+        debug_assert!(METRICS.iter().any(|m| m.0 == key));
+        self.values.insert(key, value);
+    }
+
+    fn lacks(&mut self, keys: &[&'static str], reason: &str) {
+        for key in keys {
+            self.unavailable.insert(key, reason.to_owned());
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuParityReport {
+    pub kernel: String,
+    pub driver_version: Option<String>,
+    pub gpu_name: Option<String>,
+    pub probe_sha256: Option<String>,
+    pub runsc_version: Option<String>,
+    pub cache: &'static str,
+    pub columns: Vec<String>,
+    pub column_unavailable: BTreeMap<String, String>,
+    pub rows: Vec<RunRow>,
+}
+
+impl GpuParityReport {
+    /// True when every requested column produced every repeat without an error.
+    pub fn passed(&self) -> bool {
+        self.column_unavailable.is_empty()
+            && !self.rows.is_empty()
+            && self.rows.iter().all(|r| r.error.is_none())
+    }
+
+    fn samples(&self, column: &str, vram_bytes: u64, key: &str) -> Vec<f64> {
+        self.rows
+            .iter()
+            .filter(|r| r.column == column && r.vram_bytes == vram_bytes && r.error.is_none())
+            .filter_map(|r| r.values.get(key).copied())
+            .collect()
+    }
+
+    fn cell(&self, column: &str, vram_bytes: u64, key: &str) -> String {
+        if let Some(reason) = self.column_unavailable.get(column) {
+            return format!("unavailable: {reason}");
+        }
+        let mut samples = self.samples(column, vram_bytes, key);
+        if samples.is_empty() {
+            let rows: Vec<&RunRow> = self
+                .rows
+                .iter()
+                .filter(|r| r.column == column && r.vram_bytes == vram_bytes)
+                .collect();
+            if let Some(reason) = rows.iter().find_map(|r| r.unavailable.get(key)) {
+                return format!("unavailable: {reason}");
+            }
+            let score = METRICS.iter().any(|m| m.0 == key && m.1);
+            return if score && rows.iter().any(|r| r.error.is_some()) {
+                "failed (see raw rows)".to_owned()
+            } else {
+                String::new()
+            };
+        }
+        samples.sort_by(f64::total_cmp);
+        let unit = |v: f64| {
+            if key.ends_with("_bytes") {
+                format!("{:.1} MiB", v / (1u64 << 20) as f64)
+            } else if key.ends_with("_ms") {
+                format!("{v:.1}")
+            } else {
+                format!("{v:.0}")
+            }
+        };
+        format!(
+            "{} [{} .. {}] (n={})",
+            unit(percentile(&samples, 50.0)),
+            unit(samples[0]),
+            unit(samples[samples.len() - 1]),
+            samples.len()
+        )
+    }
+
+    pub fn render_table(&self) -> String {
+        let mut out = String::new();
+        out.push_str("=== rvisor GPU checkpoint parity scoreboard ===\n");
+        out.push_str(&format!(
+            "kernel: {} | driver: {} | gpu: {} | snapshot page cache before restore: {}\n",
+            self.kernel,
+            self.driver_version.as_deref().unwrap_or("unknown"),
+            self.gpu_name.as_deref().unwrap_or("unknown"),
+            self.cache
+        ));
+        out.push_str(&format!(
+            "probe sha256: {} | runsc: {}\n",
+            self.probe_sha256.as_deref().unwrap_or("unknown"),
+            self.runsc_version.as_deref().unwrap_or("not run")
+        ));
+        for (column, reason) in &self.column_unavailable {
+            out.push_str(&format!("column {column} unavailable: {reason}\n"));
+        }
+        out.push_str("cells: median [min .. max] (n) over the repeats that completed\n");
+        let mut sizes: Vec<u64> = self.rows.iter().map(|r| r.vram_bytes).collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        for size in sizes {
+            out.push_str(&format!(
+                "\n--- device memory {} ---\n",
+                format_byte_size(size)
+            ));
+            out.push_str("| metric |");
+            for c in &self.columns {
+                out.push_str(&format!(" {c} |"));
+            }
+            out.push_str("\n|---|");
+            out.push_str(&"---|".repeat(self.columns.len()));
+            out.push('\n');
+            for &(key, score, _) in METRICS {
+                let cells: Vec<String> = self
+                    .columns
+                    .iter()
+                    .map(|c| self.cell(c, size, key))
+                    .collect();
+                let measured_somewhere = cells
+                    .iter()
+                    .zip(&self.columns)
+                    .any(|(cell, c)| !cell.is_empty() && !self.column_unavailable.contains_key(c));
+                if !measured_somewhere {
+                    continue;
+                }
+                out.push_str(&format!(
+                    "| {}{key} |",
+                    if score { "**score** " } else { "" }
+                ));
+                for cell in cells {
+                    out.push_str(&format!(" {cell} |"));
+                }
+                out.push('\n');
+            }
+        }
+        let failed: Vec<&RunRow> = self.rows.iter().filter(|r| r.error.is_some()).collect();
+        if !failed.is_empty() {
+            out.push_str("\nfailed repeats:\n");
+            for r in failed {
+                out.push_str(&format!(
+                    "- {} {} run {}: {}\n",
+                    r.column,
+                    format_byte_size(r.vram_bytes),
+                    r.run,
+                    r.error.as_deref().unwrap_or_default()
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> String {
+        let opt = |v: &Option<String>| match v {
+            Some(s) => format!("\"{}\"", escape_json(s)),
+            None => "null".to_owned(),
+        };
+        let rows: Vec<String> = self
+            .rows
+            .iter()
+            .map(|r| {
+                let values: Vec<String> = r
+                    .values
+                    .iter()
+                    .map(|(k, v)| format!("\"{k}\":{v}"))
+                    .collect();
+                let lacks: Vec<String> = r
+                    .unavailable
+                    .iter()
+                    .map(|(k, v)| format!("\"{k}\":\"{}\"", escape_json(v)))
+                    .collect();
+                format!(
+                    "{{\"column\":\"{}\",\"vram_bytes\":{},\"run\":{},\"values\":{{{}}},\"unavailable\":{{{}}},\"error\":{}}}",
+                    r.column,
+                    r.vram_bytes,
+                    r.run,
+                    values.join(","),
+                    lacks.join(","),
+                    opt(&r.error)
+                )
+            })
+            .collect();
+        let column_unavailable: Vec<String> = self
+            .column_unavailable
+            .iter()
+            .map(|(k, v)| format!("\"{k}\":\"{}\"", escape_json(v)))
+            .collect();
+        format!(
+            "{{\"scoreboard\":\"gpu-parity\",\"kernel\":\"{}\",\"driver_version\":{},\"gpu_name\":{},\"probe_sha256\":{},\"runsc_version\":{},\"cache\":\"{}\",\"column_unavailable\":{{{}}},\"rows\":[{}]}}",
+            escape_json(&self.kernel),
+            opt(&self.driver_version),
+            opt(&self.gpu_name),
+            opt(&self.probe_sha256),
+            opt(&self.runsc_version),
+            self.cache,
+            column_unavailable.join(","),
+            rows.join(",")
+        )
+    }
+
+    pub fn save_json(&self, path: &Path) -> Result<(), String> {
+        write_atomic(path, &self.to_json())
+    }
+}
+
+fn wait_log<T>(
+    log: &StampedLog,
+    timeout: Duration,
+    what: &str,
+    mut pred: impl FnMut(&[(u64, String)]) -> Option<Result<T, String>>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found = {
+            let lines = log
+                .lock()
+                .map_err(|_| "probe log lock poisoned".to_owned())?;
+            if let Some(bad) = lines
+                .iter()
+                .find(|(_, l)| matches!(parse_probe_line(l), ProbeLine::Failed(_)))
+            {
+                return Err(format!("probe reported a failure: `{}`", bad.1));
+            }
+            pred(&lines)
+        };
+        if let Some(res) = found {
+            return res;
+        }
+        if Instant::now() >= deadline {
+            let tail: Vec<String> = log
+                .lock()
+                .map(|l| l.iter().rev().take(3).map(|(_, s)| s.clone()).collect())
+                .unwrap_or_default();
+            return Err(format!(
+                "timed out after {}s waiting for {what}; last probe lines: {tail:?}",
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits for `READY`, the first full check, and a few launches after it.
+fn wait_serving(log: &StampedLog) -> Result<u64, String> {
+    wait_log(log, STEP_TIMEOUT, "the probe to serve", |lines| {
+        let mut dev_bytes = None;
+        let mut full_at = None;
+        for (i, (_, l)) in lines.iter().enumerate() {
+            match parse_probe_line(l) {
+                ProbeLine::Ready { dev_bytes: b, .. } => dev_bytes = Some(b),
+                ProbeLine::Full { ok: true, .. } if full_at.is_none() => full_at = Some(i),
+                ProbeLine::Full { ok: false, .. } => {
+                    return Some(Err(format!("full check failed: `{l}`")));
+                }
+                _ => {}
+            }
+        }
+        let settled = ops_of(&lines[full_at?..]).len() >= SETTLE_OPS;
+        settled.then(|| dev_bytes.ok_or_else(|| "no READY line before serving".to_owned()))
+    })
+}
+
+/// Waits for the full check that follows the gap and for a launch completed after
+/// `after_real_ns`. The check can land just before the acknowledgement is read.
+fn wait_served_after(log: &StampedLog, from_line: usize, after_real_ns: u64) -> Result<(), String> {
+    wait_log(
+        log,
+        STEP_TIMEOUT,
+        "a full check and a launch after the checkpoint",
+        |lines| {
+            let mut op_after = false;
+            let mut checked = false;
+            for (_, l) in &lines[from_line.min(lines.len())..] {
+                match parse_probe_line(l) {
+                    ProbeLine::Op { real_done_ns, .. } => op_after |= real_done_ns > after_real_ns,
+                    ProbeLine::Full { ok: false, .. } => {
+                        return Some(Err(format!("full check failed: `{l}`")));
+                    }
+                    ProbeLine::Full { ok: true, .. } => checked = true,
+                    _ => {}
+                }
+            }
+            (op_after && checked).then_some(Ok(()))
+        },
+    )
+}
+
+fn log_len(log: &StampedLog) -> usize {
+    log.lock().map(|l| l.len()).unwrap_or(0)
+}
+
+fn log_snapshot(log: &StampedLog) -> Vec<(u64, String)> {
+    log.lock().map(|l| l.clone()).unwrap_or_default()
+}
+
+fn clock_offset_ms(lines: &[(u64, String)]) -> Option<f64> {
+    lines
+        .iter()
+        .filter_map(|(read_ns, l)| match parse_probe_line(l) {
+            ProbeLine::Op { real_done_ns, .. } => Some(*read_ns as f64 - real_done_ns as f64),
+            _ => None,
+        })
+        .max_by(f64::total_cmp)
+        .map(|ns| ns / 1e6)
+}
+
+fn ms_between(from_real_ns: u64, to_real_ns: u64) -> f64 {
+    (to_real_ns as f64 - from_real_ns as f64) / 1e6
+}
+
+/// `fsync`s every file under `dir` modified at or after `since`, and the directories holding
+/// them. Returns the files and their total length.
+fn fsync_files_since(dir: &Path, since: SystemTime) -> Result<(Vec<PathBuf>, u64), String> {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(d) = pending.pop() {
+        let mut any = false;
+        for entry in fs::read_dir(&d).map_err(|e| format!("read {}: {e}", d.display()))? {
+            let entry = entry.map_err(|e| format!("read {}: {e}", d.display()))?;
+            let meta = entry
+                .metadata()
+                .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() && meta.modified().is_ok_and(|m| m >= since) {
+                fs::File::open(entry.path())
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| format!("fsync {}: {e}", entry.path().display()))?;
+                bytes += meta.len();
+                files.push(entry.path());
+                any = true;
+            }
+        }
+        if any {
+            fs::File::open(&d)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("fsync {}: {e}", d.display()))?;
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// Drops the page cache of each file, one file at a time (`dd iflag=nocache count=0`), so
+/// nothing else on a shared host is touched.
+fn drop_page_cache(files: &[PathBuf]) -> Result<(), String> {
+    for f in files {
+        let status = Command::new("dd")
+            .arg(format!("if={}", f.display()))
+            .args(["iflag=nocache", "count=0", "status=none"])
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| format!("dd iflag=nocache: {e}"))?;
+        if !status.success() {
+            return Err(format!("dd iflag=nocache {} exited {status}", f.display()));
+        }
+    }
+    Ok(())
+}
+
+/// `root` and its descendants.
+fn tree_pids(root: u32) -> Vec<u32> {
+    let mut parent_of = BTreeMap::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(ppid) = proc_field(pid, "status", "PPid:") {
+            parent_of.insert(pid, ppid as u32);
+        }
+    }
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        for (&pid, &ppid) in &parent_of {
+            if ppid == tree[i] && !tree.contains(&pid) {
+                tree.push(pid);
+            }
+        }
+        i += 1;
+    }
+    tree
+}
+
+fn proc_field(pid: u32, file: &str, name: &str) -> Option<u64> {
+    fs::read_to_string(format!("/proc/{pid}/{file}"))
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(name)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+}
+
+/// The sum of one `/proc/<pid>/<file>` field over `root` and its descendants.
+fn tree_sum(root: u32, file: &str, name: &str) -> Option<f64> {
+    let values: Vec<u64> = tree_pids(root)
+        .into_iter()
+        .filter_map(|pid| proc_field(pid, file, name))
+        .collect();
+    (!values.is_empty()).then(|| values.iter().sum::<u64>() as f64)
+}
+
+/// Sum of `VmHWM` over `root` and its descendants, in bytes.
+fn tree_peak_rss_bytes(root: u32) -> Option<f64> {
+    tree_sum(root, "status", "VmHWM:").map(|kib| kib * 1024.0)
+}
+
+fn spawn_logged(mut cmd: Command) -> Result<(ChildGuard, StampedLog), String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = ChildGuard::new(cmd.spawn().map_err(|e| format!("spawn probe: {e}"))?);
+    let stdout = child
+        .inner_mut()
+        .stdout
+        .take()
+        .ok_or("missing probe stdout")?;
+    let log = StampedLog::default();
+    let sink = Arc::clone(&log);
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(mut g) = sink.lock() {
+                g.push((realtime_ns(), line));
+            }
+        }
+    });
+    Ok((child, log))
+}
+
+fn timed(mut cmd: Command, what: &str) -> Result<f64, String> {
+    let t0 = Instant::now();
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{what}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{what} exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+const NO_NATIVE_SNAPSHOT: &str = "no process snapshot natively";
+
+fn run_native(
+    ckpt: &Path,
+    ptx: &Path,
+    cuda_checkpoint: &Path,
+    mib: u64,
+    row: &mut RunRow,
+) -> Result<(), String> {
+    row.lacks(
+        &[
+            "stop_to_durable_ms",
+            "restore_to_ready_ms",
+            "restore_to_verified_ms",
+        ],
+        NO_NATIVE_SNAPSHOT,
+    );
+    let mut cmd = Command::new(ckpt);
+    cmd.args(["serve", &mib.to_string()]).env("CKPT_PTX", ptx);
+    let (mut child, log) = spawn_logged(cmd)?;
+    wait_serving(&log)?;
+    let pid = child.inner_mut().id().to_string();
+    let from_line = log_len(&log);
+    let request = realtime_ns();
+    for (action, key) in [
+        ("lock", "driver_lock_ms"),
+        ("checkpoint", "driver_checkpoint_ms"),
+        ("restore", "driver_restore_ms"),
+        ("unlock", "driver_unlock_ms"),
+    ] {
+        let mut cmd = Command::new(cuda_checkpoint);
+        cmd.args(["--action", action, "--pid", &pid]);
+        if action == "lock" {
+            cmd.args(["--timeout", "15000"]);
+        }
+        let ms = timed(cmd, &format!("cuda-checkpoint --action {action}"))?;
+        row.set(key, ms);
+    }
+    let ack = realtime_ns();
+    row.set("live_request_to_ack_ms", ms_between(request, ack));
+    wait_served_after(&log, from_line, ack)?;
+    let lines = log_snapshot(&log);
+    row.set(
+        "live_interruption_ms",
+        live_interruption_ms(&ops_of(&lines), request, ack)?,
+    );
+    if let Some(ms) = clock_offset_ms(&lines) {
+        row.set("clock_offset_ms", ms);
+    }
+    if let Some(b) = tree_peak_rss_bytes(child.inner_mut().id()) {
+        row.set("source_peak_rss_bytes", b);
+    }
+    child.kill_and_wait();
+    Ok(())
+}
+
+struct WardenCtx<'a> {
+    warden: &'a Path,
+    broker: &'a Path,
+    image: &'a AssembledGuestImage,
+    driver: &'a str,
+    gpu_spec: &'a str,
+    drop_cache: bool,
+}
+
+/// A committed snapshot with the wall-clock times of its request, its acknowledgement and the
+/// end of this harness's `fsync` of the files it wrote.
+struct Taken {
+    committed: WardenSnapshotCommitted,
+    request: u64,
+    ack: u64,
+    durable: u64,
+    files: Vec<PathBuf>,
+    bytes: u64,
+}
+
+fn snapshot(
+    session: &mut ControlWardenSession,
+    store: &LocalDirStore,
+    blob_dir: &Path,
+    mode: SnapshotMode,
+    seq: u64,
+) -> Result<Taken, String> {
+    let since = SystemTime::now();
+    let request = realtime_ns();
+    session.send(
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode,
+            parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+        }),
+        seq,
+    )?;
+    let committed = match session.recv()? {
+        WardenControlMessage::SnapshotCommitted(c) => c,
+        WardenControlMessage::Error { code, message } => {
+            return Err(format!(
+                "{mode:?} snapshot refused ({code}): {message} (stderr: {})",
+                session.stderr_summary()
+            ));
+        }
+        other => return Err(format!("unexpected {mode:?} snapshot reply: {other:?}")),
+    };
+    let ack = realtime_ns();
+    let (files, bytes) = fsync_files_since(blob_dir, since)?;
+    let durable = realtime_ns();
+    verify_committed_gpu_manifest(store, &committed)?;
+    Ok(Taken {
+        committed,
+        request,
+        ack,
+        durable,
+        files,
+        bytes,
+    })
+}
+
+fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Result<(), String> {
+    let tmp = TempDirGuard::new("rvisor-gpu-parity")?;
+    let blob_dir = &ctx.image.blob_dir;
+    let store = LocalDirStore::open(blob_dir).map_err(|e| format!("open blob dir: {e}"))?;
+    let job_id = JobId::new(22, 100 + run as u64);
+    let (spec_blob, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: parse_blob_id_hex(&ctx.image.image_id)?,
+            argv: vec!["/bench/ckpt".into(), "serve".into(), mib.to_string()],
+            env: vec![
+                "PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned(),
+                "CKPT_PTX=/bench/ckpt_kernel.ptx".to_owned(),
+            ],
+            tty: false,
+            options: Default::default(),
+        })
+        .map_err(|e| format!("put cold boot spec: {e}"))?;
+
+    let spawn = |n: u32| -> Result<(ChildGuard, ControlWardenSession), String> {
+        let broker_sock = tmp.path().join(format!("gpuio-{n}.sock"));
+        let broker = spawn_gpuio_broker(ctx.broker, &broker_sock)?;
+        let session = ControlWardenSession::spawn(
+            ctx.warden,
+            &tmp.path().join(format!("control-{n}.sock")),
+            blob_dir,
+            &tmp.path().join(format!("exit-{n}.journal")),
+            &broker_sock,
+            ctx.driver,
+            ctx.gpu_spec,
+        )?;
+        Ok((broker, session))
+    };
+
+    let (mut broker1, mut s1) = spawn(1)?;
+    s1.send(
+        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: LEASE_MS,
+        }),
+        1,
+    )?;
+    match s1.recv()? {
+        WardenControlMessage::Ready => {}
+        other => {
+            return Err(format!(
+                "StartColdBoot expected Ready, got {other:?} (stderr: {})",
+                s1.stderr_summary()
+            ));
+        }
+    }
+    let log1 = s1.stdout_log();
+    wait_serving(&log1)?;
+
+    let from_line = log_len(&log1);
+    let live = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Fork, 2)?;
+    wait_served_after(&log1, from_line, live.durable)?;
+    let lines = log_snapshot(&log1);
+    let ops = ops_of(&lines);
+    row.set(
+        "live_interruption_ms",
+        live_interruption_ms(&ops, live.request, live.ack)?,
+    );
+    row.set("live_request_to_ack_ms", ms_between(live.request, live.ack));
+    row.set(
+        "live_request_to_durable_ms",
+        ms_between(live.request, live.durable),
+    );
+    row.set(
+        "live_ops_before_durable",
+        ops_completed_between(&ops, live.request, live.durable) as f64,
+    );
+    row.set("live_snapshot_bytes", live.bytes as f64);
+
+    let stop = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Stop, 3)?;
+    row.set("stop_request_to_ack_ms", ms_between(stop.request, stop.ack));
+    row.set("stop_to_durable_ms", ms_between(stop.request, stop.durable));
+    row.set("stop_snapshot_bytes", stop.bytes as f64);
+    row.set("stop_snapshot_files", stop.files.len() as f64);
+    if let Some(b) = tree_peak_rss_bytes(s1.pid()) {
+        row.set("source_peak_rss_bytes", b);
+    }
+    s1.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        4,
+    )?;
+    let exit = s1.wait_exited()?;
+    if exit.reason != ExitReason::Moved {
+        return Err(format!(
+            "source after a stop snapshot expected Moved, got {:?}",
+            exit.reason
+        ));
+    }
+    s1.finish()?;
+    broker1.kill_and_wait();
+    let source_lines = log_snapshot(&log1);
+    let last_source_seq = ops_of(&source_lines)
+        .last()
+        .map(|op| op.0)
+        .ok_or("the source logged no launch")?;
+
+    if ctx.drop_cache {
+        drop_page_cache(&stop.files)?;
+    }
+
+    let (mut broker2, mut s2) = spawn(2)?;
+    let log2 = s2.stdout_log();
+    let request = realtime_ns();
+    let t0 = Instant::now();
+    s2.send(
+        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id,
+            worker_id: 2,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+            manifest: stop.committed.manifest,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: LEASE_MS,
+        }),
+        1,
+    )?;
+    match s2.recv()? {
+        WardenControlMessage::Ready => {}
+        WardenControlMessage::Error { code, message } => {
+            return Err(format!(
+                "StartFromManifest failed ({code}): {message} (stderr: {})",
+                s2.stderr_summary()
+            ));
+        }
+        other => return Err(format!("StartFromManifest expected Ready, got {other:?}")),
+    }
+    row.set("restore_to_ready_ms", t0.elapsed().as_secs_f64() * 1000.0);
+    row.set(
+        "helper_resume_ms",
+        s2.wait_helper_resume_ms(Duration::from_secs(2))?,
+    );
+    let (first_op, verified) = wait_log(
+        &log2,
+        STEP_TIMEOUT,
+        "a launch and a full check on the destination",
+        |lines| {
+            let mut first_op = None;
+            for (_, l) in lines {
+                match parse_probe_line(l) {
+                    ProbeLine::Op {
+                        seq, real_done_ns, ..
+                    } if first_op.is_none() => {
+                        if seq <= last_source_seq {
+                            return Some(Err(format!(
+                                "the destination's first launch is seq {seq}, not after the source's last ({last_source_seq}): an older state came back"
+                            )));
+                        }
+                        first_op = Some(real_done_ns);
+                    }
+                    ProbeLine::Full {
+                        ok,
+                        mismatches,
+                        real_done_ns,
+                        ..
+                    } => {
+                        return Some(match (first_op, ok && mismatches == 0) {
+                            (Some(op), true) => Ok((op, real_done_ns)),
+                            _ => Err(format!("full check on the destination failed: `{l}`")),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            None
+        },
+    )?;
+    row.set("restore_to_first_op_ms", ms_between(request, first_op));
+    row.set("restore_to_verified_ms", ms_between(request, verified));
+    let mut all = source_lines;
+    all.extend(log_snapshot(&log2));
+    if let Some(ms) = clock_offset_ms(&all) {
+        row.set("clock_offset_ms", ms);
+    }
+    let dest = s2.pid();
+    if let Some(b) = tree_peak_rss_bytes(dest) {
+        row.set("restore_peak_rss_bytes", b);
+    }
+    if let Some(b) = tree_sum(dest, "io", "read_bytes:") {
+        row.set("restore_disk_read_bytes", b);
+    }
+    if let Some(n) = tree_sum(dest, "io", "syscr:") {
+        row.set("restore_read_calls", n);
+    }
+    if let Some(b) = tree_sum(dest, "io", "rchar:") {
+        row.set("restore_read_call_bytes", b);
+    }
+    s2.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        2,
+    )?;
+    s2.wait_exited()?;
+    drop(s2);
+    broker2.kill_and_wait();
+    Ok(())
+}
+
+fn sha256_hex(path: &Path) -> Option<String> {
+    let out = Command::new("sha256sum").arg(path).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    text.split_whitespace().next().map(str::to_owned)
+}
+
+fn gpu_name() -> Option<String> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    String::from_utf8(out.stdout)
+        .ok()?
+        .lines()
+        .next()
+        .map(|l| l.trim().to_owned())
+}
+
+pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityReport, String> {
+    config.validate()?;
+    let wants = |c: &str| config.columns.iter().any(|x| x == c);
+    let driver_version = read_nvidia_driver_version();
+    let mut report = GpuParityReport {
+        kernel: read_kernel_release(),
+        driver_version: driver_version.clone(),
+        gpu_name: gpu_name(),
+        probe_sha256: None,
+        runsc_version: None,
+        cache: if config.drop_cache { "dropped" } else { "kept" },
+        columns: COLUMNS
+            .iter()
+            .filter(|c| wants(c))
+            .map(|c| (*c).to_owned())
+            .collect(),
+        column_unavailable: BTreeMap::new(),
+        rows: Vec::new(),
+    };
+
+    let tmp = TempDirGuard::new("rvisor-gpu-parity-img")?;
+    let stop = AtomicBool::new(false);
+    let src = resolve_probe_src_dir();
+    let ckpt = build_ckpt_probe(&src, &tmp.path().join("ckpt"), &stop)?;
+    let ptx = build_ckpt_ptx(&src, &tmp.path().join("ckpt_kernel.ptx"), &stop)?;
+    report.probe_sha256 = sha256_hex(&ckpt);
+
+    let cuda_checkpoint = config
+        .cuda_checkpoint
+        .clone()
+        .or_else(|| find_in_path("cuda-checkpoint"));
+    if wants("native") && cuda_checkpoint.is_none() {
+        report.column_unavailable.insert(
+            "native".to_owned(),
+            "cuda-checkpoint not found (pass --cuda-checkpoint)".to_owned(),
+        );
+    }
+    if wants("runsc") {
+        report.column_unavailable.insert(
+            "runsc".to_owned(),
+            "the runsc column is not in this revision".to_owned(),
+        );
+    }
+
+    let warden_bin = resolve_sibling_bin(config.warden.as_deref(), "rvisor-warden");
+    let broker_bin = resolve_sibling_bin(config.gpuio_broker.as_deref(), "rvisor-warden-gpuio");
+    let helper_bin = resolve_sibling_bin(None, "rvisor-gpu-checkpoint");
+    let warden_parts = if !wants("warden") {
+        None
+    } else {
+        let parts = (|| {
+            let warden = warden_bin.ok_or("rvisor-warden not found (pass --warden)")?;
+            let broker = broker_bin.ok_or("rvisor-warden-gpuio not found (pass --gpuio-broker)")?;
+            let helper = helper_bin.ok_or("rvisor-gpu-checkpoint not found beside rvisor-bench")?;
+            let driver = driver_version
+                .clone()
+                .ok_or("NVIDIA driver version not detected")?;
+            let gpu_spec = select_host_gpu(&discover_host_gpus()?, None)?.to_warden_gpu_spec();
+            let image =
+                assemble_ckpt_guest_image(tmp.path(), &driver, &ckpt, &helper, Some(&ptx), &stop)?;
+            Ok::<_, String>((warden, broker, driver, gpu_spec, image))
+        })();
+        match parts {
+            Ok(p) => Some(p),
+            Err(e) => {
+                report.column_unavailable.insert("warden".to_owned(), e);
+                None
+            }
+        }
+    };
+
+    for &vram_bytes in &config.vram_sizes {
+        let mib = vram_bytes >> 20;
+        for run in 0..config.runs {
+            // The order of the columns alternates from one repeat to the next.
+            let mut order: Vec<&str> = report.columns.iter().map(String::as_str).collect();
+            if run % 2 == 1 {
+                order.reverse();
+            }
+            for column in order {
+                if report.column_unavailable.contains_key(column) {
+                    continue;
+                }
+                let mut row = RunRow::new(column, vram_bytes, run);
+                let res = match column {
+                    "native" => run_native(
+                        &ckpt,
+                        &ptx,
+                        cuda_checkpoint.as_deref().expect("checked above"),
+                        mib,
+                        &mut row,
+                    ),
+                    "warden" => {
+                        let (warden, broker, driver, gpu_spec, image) =
+                            warden_parts.as_ref().expect("checked above");
+                        let ctx = WardenCtx {
+                            warden,
+                            broker,
+                            image,
+                            driver,
+                            gpu_spec,
+                            drop_cache: config.drop_cache,
+                        };
+                        run_warden(&ctx, mib, run, &mut row)
+                    }
+                    _ => unreachable!("column filtered above"),
+                };
+                row.error = res.err();
+                let scores: Vec<String> = METRICS
+                    .iter()
+                    .filter(|m| m.1)
+                    .filter_map(|m| row.values.get(m.0).map(|v| format!("{}={v:.1}", m.0)))
+                    .collect();
+                eprintln!(
+                    "gpu-parity [{column} {mib}MiB run={run}]: {}{}",
+                    scores.join(" "),
+                    row.error
+                        .as_ref()
+                        .map(|e| format!(" ERROR: {e}"))
+                        .unwrap_or_default()
+                );
+                report.rows.push(row);
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(seq: u64, mono_ms: u64, real_ms: u64) -> String {
+        format!(
+            "OP seq={seq} launches={} mono_start_ns={} mono_done_ns={} real_done_ns={} digest=00000000deadbeef ok",
+            (seq + 1) % 256,
+            mono_ms * 1_000_000 - 500_000,
+            mono_ms * 1_000_000,
+            real_ms * 1_000_000
+        )
+    }
+
+    #[test]
+    fn probe_lines_parse_and_a_failed_or_torn_line_is_a_failure() {
+        assert_eq!(
+            parse_probe_line("READY pid=7 mib=64 dev_bytes=67108864 cuda_driver=13040"),
+            ProbeLine::Ready {
+                pid: 7,
+                dev_bytes: 67108864
+            }
+        );
+        assert_eq!(
+            parse_probe_line(&op(3, 40, 1040)),
+            ProbeLine::Op {
+                seq: 3,
+                mono_done_ns: 40_000_000,
+                real_done_ns: 1_040_000_000
+            }
+        );
+        assert_eq!(
+            parse_probe_line(
+                "FULL seq=3 launches=4 mismatches=0 mono_done_ns=41000000 real_done_ns=1041000000 ok"
+            ),
+            ProbeLine::Full {
+                seq: 3,
+                mismatches: 0,
+                real_done_ns: 1_041_000_000,
+                ok: true
+            }
+        );
+        assert!(matches!(
+            parse_probe_line(
+                "FULL seq=3 launches=4 mismatches=9 mono_done_ns=1 real_done_ns=2 FAIL"
+            ),
+            ProbeLine::Full {
+                ok: false,
+                mismatches: 9,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_probe_line(
+                "OP seq=4 launches=5 launch=CUDA_ERROR_UNKNOWN (999) mismatches=0 FAIL"
+            ),
+            ProbeLine::Failed(_)
+        ));
+        assert!(matches!(
+            parse_probe_line("OP seq=4 launches=5 mono_start_ns=1 real_done_ns=2 ok"),
+            ProbeLine::Failed(_)
+        ));
+        assert_eq!(parse_probe_line("  child alloc: x"), ProbeLine::Other);
+    }
+
+    #[test]
+    fn live_interruption_is_the_longest_gap_across_the_checkpoint_on_the_probe_clock() {
+        // Launches every 10 ms; the checkpoint is requested at 1025 and acknowledged at 1500.
+        // One launch slips in after the request (1030), then nothing until 1530.
+        let lines: Vec<(u64, String)> = [
+            (0, 10, 1010),
+            (1, 20, 1020),
+            (2, 30, 1030),
+            (3, 530, 1530),
+            (4, 540, 1540),
+        ]
+        .iter()
+        .map(|&(s, m, r)| (0, op(s, m, r)))
+        .collect();
+        let ops = ops_of(&lines);
+        let ms = live_interruption_ms(&ops, 1_025_000_000, 1_500_000_000).unwrap();
+        assert!((ms - 500.0).abs() < 1e-9, "{ms}");
+        assert_eq!(ops_completed_between(&ops, 1_025_000_000, 1_500_000_000), 1);
+
+        // Nothing completed after the acknowledgement: not a zero, an error.
+        assert!(live_interruption_ms(&ops[..3], 1_025_000_000, 1_500_000_000).is_err());
+        // Nothing completed before the request.
+        assert!(live_interruption_ms(&ops, 1_000_000_000, 1_500_000_000).is_err());
+        // A sequence jump means the log lost launches or the state went back.
+        let mut jumped = ops.clone();
+        jumped[3].0 = 7;
+        assert!(live_interruption_ms(&jumped, 1_025_000_000, 1_500_000_000).is_err());
+    }
+
+    fn sample_report() -> GpuParityReport {
+        let mut ok = RunRow::new("warden", 1 << 30, 0);
+        ok.set("live_interruption_ms", 4000.0);
+        ok.set("stop_snapshot_bytes", (1u64 << 30) as f64);
+        let mut ok2 = RunRow::new("warden", 1 << 30, 1);
+        ok2.set("live_interruption_ms", 5000.0);
+        let mut failed = RunRow::new("warden", 1 << 30, 2);
+        failed.set("live_interruption_ms", 1.0);
+        failed.error = Some("restore \"timed out\"".to_owned());
+        let mut native = RunRow::new("native", 1 << 30, 0);
+        native.set("live_interruption_ms", 900.0);
+        native.lacks(&["stop_to_durable_ms"], NO_NATIVE_SNAPSHOT);
+        GpuParityReport {
+            kernel: "7.0.0".to_owned(),
+            driver_version: Some("615.71.09".to_owned()),
+            gpu_name: None,
+            probe_sha256: Some("ab".to_owned()),
+            runsc_version: None,
+            cache: "dropped",
+            columns: COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
+            column_unavailable: BTreeMap::from([("runsc".to_owned(), "not installed".to_owned())]),
+            rows: vec![native, ok, ok2, failed],
+        }
+    }
+
+    #[test]
+    fn a_cell_is_a_median_with_its_range_and_never_counts_a_failed_or_missing_repeat() {
+        let report = sample_report();
+        assert_eq!(
+            report.cell("warden", 1 << 30, "live_interruption_ms"),
+            "5000.0 [4000.0 .. 5000.0] (n=2)"
+        );
+        assert_eq!(
+            report.cell("native", 1 << 30, "stop_to_durable_ms"),
+            format!("unavailable: {NO_NATIVE_SNAPSHOT}")
+        );
+        assert_eq!(
+            report.cell("runsc", 1 << 30, "live_interruption_ms"),
+            "unavailable: not installed"
+        );
+        assert_eq!(report.cell("native", 1 << 30, "restore_to_ready_ms"), "");
+        assert_eq!(
+            report.cell("warden", 1 << 30, "restore_to_ready_ms"),
+            "failed (see raw rows)"
+        );
+        assert_eq!(report.cell("warden", 1 << 30, "driver_lock_ms"), "");
+        assert!(!report.passed());
+
+        let table = report.render_table();
+        assert!(table.contains("| **score** live_interruption_ms | 900.0 [900.0 .. 900.0] (n=1) | unavailable: not installed | 5000.0 [4000.0 .. 5000.0] (n=2) |"));
+        assert!(table.contains("column runsc unavailable: not installed\n"));
+        assert!(table.contains(
+            "| **score** restore_to_ready_ms |  | unavailable: not installed | failed (see raw rows) |"
+        ));
+        assert!(!table.contains("driver_lock_ms"));
+        assert!(table.contains("| stop_snapshot_bytes |  | unavailable: not installed | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=1) |"));
+        assert!(table.contains("- warden 1 GiB run 2: restore \"timed out\""));
+
+        let json = report.to_json();
+        assert!(json.contains("\"error\":\"restore \\\"timed out\\\"\""));
+        assert!(json.contains("\"column_unavailable\":{\"runsc\":\"not installed\"}"));
+    }
+
+    #[test]
+    fn a_report_passes_only_with_every_requested_column_and_no_failed_repeat() {
+        let mut report = sample_report();
+        report.rows.retain(|r| r.error.is_none());
+        assert!(!report.passed(), "an unavailable column is not a pass");
+        report.column_unavailable.clear();
+        assert!(report.passed());
+        report.rows.clear();
+        assert!(!report.passed(), "no rows is not a pass");
+    }
+
+    #[test]
+    fn config_rejects_unknown_columns_zero_runs_and_tiny_sizes() {
+        assert!(GpuParityConfig::default().validate().is_ok());
+        let bad = |f: fn(&mut GpuParityConfig)| {
+            let mut c = GpuParityConfig::default();
+            f(&mut c);
+            c.validate().is_err()
+        };
+        assert!(bad(|c| c.runs = 0));
+        assert!(bad(|c| c.columns = vec!["kvm".to_owned()]));
+        assert!(bad(|c| c.columns.clear()));
+        assert!(bad(|c| c.vram_sizes = vec![4096]));
+    }
+
+    #[test]
+    fn fsync_files_since_takes_only_files_written_after_the_request() {
+        let tmp = TempDirGuard::new("rvisor-gpu-parity-test").unwrap();
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        fs::write(tmp.path().join("a/old"), [0u8; 10]).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let since = SystemTime::now();
+        thread::sleep(Duration::from_millis(30));
+        fs::write(tmp.path().join("a/b/new"), [0u8; 7]).unwrap();
+        fs::write(tmp.path().join("top"), [0u8; 5]).unwrap();
+        let (mut files, bytes) = fsync_files_since(tmp.path(), since).unwrap();
+        files.sort();
+        assert_eq!(files, [tmp.path().join("a/b/new"), tmp.path().join("top")]);
+        assert_eq!(bytes, 12);
+    }
+}

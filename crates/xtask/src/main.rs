@@ -486,7 +486,7 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
             "rvisor-warden",
         ]);
         run_checked(&mut build, "build drain-bench binaries (--release)")?;
-    } else if args[0] == "gpu" || args[0] == "gpu-snapshot" {
+    } else if args[0] == "gpu" || args[0] == "gpu-snapshot" || args[0] == "gpu-parity" {
         let pkgs = gpu_bench_packages(&args[0], &args[1..], host_has_nvidia_gpu());
         if !pkgs.is_empty() {
             let mut build = Command::new("cargo");
@@ -602,6 +602,9 @@ fn gpu_bench_packages(subcmd: &str, args: &[String], has_nvidia_gpu: bool) -> Ve
             if !has_opt("--image") && !has_opt("--rootfs") {
                 pkgs.push("rvisor-image");
             }
+        }
+        "gpu-parity" if has_nvidia_gpu => {
+            pkgs.extend(["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]);
         }
         "gpu-snapshot" if !has_nvidia_gpu => {}
         "gpu-snapshot" => {
@@ -3320,6 +3323,16 @@ mod tests {
         assert!(pkgs(&["--allow-unavailable"], false).is_empty());
         assert!(pkgs(&["--warden", "/w", "--gpuio-broker", "/b"], false).is_empty());
         assert!(!pkgs(&[], true).is_empty());
+    }
+
+    #[test]
+    fn gpu_parity_packages_are_built_only_on_a_host_with_a_card() {
+        assert!(gpu_bench_packages("gpu-parity", &[], false).is_empty());
+        assert_eq!(
+            gpu_bench_packages("gpu-parity", &[], true),
+            ["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+        );
+        assert!(gpu_bench_packages("gpu-parity", &["--help".to_owned()], true).is_empty());
     }
 
     #[test]
