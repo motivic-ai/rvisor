@@ -4,17 +4,18 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use rvisor_worker_switch::{
-    EgressPolicy, InMemoryAliasDirectory, InMemoryNicPort, LocationEntry, LocationFetch,
-    LocationFetchError, LocationLookup, LocationResolverConfig, ManualClock, MeshSet,
-    MockUpstreamResolver, MonotonicClock, NicFrame, RateLimits, ResolvingLocationDirectory,
-    SandboxRegistration, Switch, SwitchConfig, SwitchStats, UdpTunnelTransport,
-    build_ipv6_udp_packet,
+    DEFAULT_MAX_ENTRIES, EgressPolicy, InMemoryAliasDirectory, InMemoryNicPort, LocationEntry,
+    LocationFetch, LocationFetchError, LocationLookup, LocationResolverConfig, ManualClock,
+    MeshSet, MockUpstreamResolver, MonotonicClock, NicFrame, RateLimits,
+    ResolvingLocationDirectory, SandboxRegistration, Switch, SwitchConfig, SwitchStats,
+    UdpTunnelTransport, build_ipv6_udp_packet,
 };
 
 type FetchResult = Result<Option<LocationEntry>, LocationFetchError>;
@@ -273,13 +274,9 @@ fn lookup_returns_none_while_blocked_and_deduplicates_concurrent_misses() {
     ));
     let _guard = fake.release_on_drop();
 
-    let start = Instant::now();
+    // The gate for job1 stays closed until release_once below, so returning here proves lookup
+    // did not wait on fetch.
     assert_eq!(dir.lookup(job1), None);
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "lookup must not wait on blocked fetch; took {elapsed:?}"
-    );
 
     fake.wait_for_entered(job1, 1, Duration::from_secs(5));
 
@@ -386,6 +383,12 @@ fn stale_while_refreshing_and_failed_refresh_until_max_stale() {
     // Old entry stays in place while within error_backoff (no extra fetch) and right up to max_stale.
     clock.set_ms(21_200);
     assert_eq!(dir.lookup(job1), Some(v2));
+    wait_until(
+        "no pending fetch during backoff",
+        Duration::from_secs(5),
+        || dir.stats().pending == 0,
+    );
+    assert_eq!(dir.stats().misses_enqueued, 3);
     assert_eq!(fake.call_count(job1), 3);
 
     // At t = 11_000 + 59_999 (1 ms before max_stale): still returns v2.
@@ -606,18 +609,21 @@ fn pending_queue_and_table_eviction_bounds() {
         assert_eq!(unique.len(), max_pending);
     }
 
-    // Part B: max_entries eviction order (expired negative & over-max_stale first, then LRF).
+    // Part B: max_entries eviction rule:
+    // - When marks exist, a new id evicts the oldest mark (expired or not) and no positive.
+    // - When no marks exist, a new id evicts the least recently fetched positive.
+    // - Refreshing a positive moves it to the back so it is not the next victim.
     {
         let fake = FakeLocationFetch::new();
         let clock = Arc::new(ManualClock::new(1_000));
         let dir = ResolvingLocationDirectory::with_clock(
             Arc::clone(&fake) as Arc<dyn LocationFetch>,
             LocationResolverConfig {
-                refresh_after: Duration::from_millis(4_500),
-                max_stale: Duration::from_secs(5),
-                negative_ttl: Duration::from_secs(1),
-                error_backoff: Duration::from_millis(500),
-                max_entries: 3,
+                refresh_after: Duration::from_secs(10),
+                max_stale: Duration::from_secs(60),
+                negative_ttl: Duration::from_secs(10),
+                error_backoff: Duration::from_secs(10),
+                max_entries: 4,
                 workers: 1,
                 ..LocationResolverConfig::default()
             },
@@ -625,66 +631,84 @@ fn pending_queue_and_table_eviction_bounds() {
         );
         let _guard = fake.release_on_drop();
 
-        let fresh_a = JobId::new(2, 1);
-        let neg_x = JobId::new(2, 2);
-        let fresh_b = JobId::new(2, 3);
-        let fresh_c = JobId::new(2, 4);
-        let fresh_d = JobId::new(2, 5);
-        let fresh_e = JobId::new(2, 6);
+        let pos_a = JobId::new(2, 1);
+        let neg_1 = JobId::new(2, 2);
+        let pos_b = JobId::new(2, 3);
+        let err_2 = JobId::new(2, 4);
+        let pos_c = JobId::new(2, 5);
+        let pos_d = JobId::new(2, 6);
+        let pos_e = JobId::new(2, 7);
 
-        // 1. Expired negative is evicted before an older fresh positive entry.
-        assert!(dir.insert(entry(fresh_a, 10, 7001, 1))); // fetched_at = 1_000 (oldest seq)
+        // Fill table with 2 positives and 2 unexpired marks (order: pos_a, neg_1, pos_b, err_2).
+        assert!(dir.insert(entry(pos_a, 10, 7001, 1)));
         clock.set_ms(1_100);
-        fake.open(neg_x, Ok(None));
-        assert_eq!(dir.lookup(neg_x), None);
-        wait_until("neg_x stored", Duration::from_secs(5), || {
+        fake.open(neg_1, Ok(None));
+        assert_eq!(dir.lookup(neg_1), None);
+        wait_until("neg_1 stored", Duration::from_secs(5), || {
             dir.stats().fetches_not_found == 1 && dir.stats().pending == 0
-        }); // expires at 2_100
+        });
         clock.set_ms(1_200);
-        assert!(dir.insert(entry(fresh_b, 10, 7003, 1))); // fetched_at = 1_200
-        assert_eq!(dir.stats().entries, 3);
+        assert!(dir.insert(entry(pos_b, 10, 7003, 1)));
+        clock.set_ms(1_300);
+        fake.open(err_2, Err(LocationFetchError::new("temporary error")));
+        assert_eq!(dir.lookup(err_2), None);
+        wait_until("err_2 stored", Duration::from_secs(5), || {
+            dir.stats().fetches_failed == 1 && dir.stats().pending == 0
+        });
+        assert_eq!(dir.stats().entries, 4);
 
-        // Advance past neg_x's negative_ttl; fresh_a and fresh_b are still live.
-        clock.set_ms(2_200);
-        assert!(dir.insert(entry(fresh_c, 10, 7004, 1)));
+        // 1. Table full of positives and marks: storing pos_c evicts the oldest mark (neg_1)
+        // even though it has not expired, and evicts no positive.
+        clock.set_ms(1_400);
+        assert!(dir.insert(entry(pos_c, 10, 7005, 1)));
         assert_eq!(dir.stats().evictions, 1);
-        assert_eq!(dir.stats().entries, 3);
-        // fresh_a (oldest) and fresh_b must both survive; neg_x was evicted.
-        let misses_before = dir.stats().misses_enqueued;
-        assert!(dir.lookup(fresh_a).is_some());
-        assert!(dir.lookup(fresh_b).is_some());
-        assert!(dir.lookup(fresh_c).is_some());
-        assert_eq!(dir.stats().misses_enqueued, misses_before);
+        assert_eq!(dir.stats().entries, 4);
 
-        // 2. Over-max_stale positive entry is evicted before fresh entries.
-        // Refresh fresh_a at t = 5_500 so its max_stale is 10_500; fresh_b is over-stale at 6_200;
-        // fresh_c is over-stale at 7_200.
-        clock.set_ms(5_500);
-        assert!(dir.insert(entry(fresh_a, 10, 7001, 2)));
-        clock.set_ms(6_300);
-        assert!(dir.insert(entry(fresh_d, 10, 7005, 1)));
+        // pos_a, pos_b, pos_c all survive; err_2 is still cached as a mark; neg_1 was evicted.
+        let misses_before = dir.stats().misses_enqueued;
+        let neg_hits_before = dir.stats().negative_hits;
+        assert!(dir.lookup(pos_a).is_some());
+        assert!(dir.lookup(pos_b).is_some());
+        assert!(dir.lookup(pos_c).is_some());
+        assert_eq!(dir.lookup(err_2), None);
+        assert_eq!(dir.stats().misses_enqueued, misses_before);
+        assert_eq!(dir.stats().negative_hits, neg_hits_before + 1);
+
+        // Storing pos_d evicts the remaining mark (err_2), leaving all 4 positives in the table.
+        clock.set_ms(1_500);
+        assert!(dir.insert(entry(pos_d, 10, 7006, 1)));
         assert_eq!(dir.stats().evictions, 2);
-        assert_eq!(dir.stats().entries, 3);
+        assert_eq!(dir.stats().entries, 4);
         let misses_before = dir.stats().misses_enqueued;
-        assert!(dir.lookup(fresh_a).is_some());
-        assert!(dir.lookup(fresh_c).is_some());
-        assert!(dir.lookup(fresh_d).is_some());
+        assert!(dir.lookup(pos_a).is_some());
+        assert!(dir.lookup(pos_b).is_some());
+        assert!(dir.lookup(pos_c).is_some());
+        assert!(dir.lookup(pos_d).is_some());
         assert_eq!(dir.stats().misses_enqueued, misses_before);
 
-        // 3. When all entries are live (none expired or over-max_stale), least recently fetched
-        // is evicted: fetch order is fresh_c (t=2_200), fresh_a (t=5_500), fresh_d (t=6_300).
-        clock.set_ms(6_400);
-        assert!(dir.insert(entry(fresh_e, 10, 7006, 1)));
-        assert_eq!(dir.stats().evictions, 3);
-        assert_eq!(dir.stats().entries, 3);
-        assert!(dir.lookup(fresh_a).is_some());
-        assert!(dir.lookup(fresh_d).is_some());
-        assert!(dir.lookup(fresh_e).is_some());
+        // 2. Refresh pos_a so positives order becomes [pos_b, pos_c, pos_d, pos_a]:
+        // pos_a is NOT the next victim; pos_b (least recently fetched) is.
+        clock.set_ms(1_600);
+        assert!(dir.insert(entry(pos_a, 10, 7001, 2)));
+        assert_eq!(dir.stats().evictions, 2);
+        assert_eq!(dir.stats().entries, 4);
 
-        // fresh_c was evicted, so looking it up now misses and enqueues a fetch.
-        fake.block(fresh_c);
+        // 3. With no marks present, storing pos_e evicts the least recently fetched positive (pos_b).
+        clock.set_ms(1_700);
+        assert!(dir.insert(entry(pos_e, 10, 7007, 1)));
+        assert_eq!(dir.stats().evictions, 3);
+        assert_eq!(dir.stats().entries, 4);
+
         let misses_before = dir.stats().misses_enqueued;
-        assert_eq!(dir.lookup(fresh_c), None);
+        assert!(dir.lookup(pos_a).is_some());
+        assert!(dir.lookup(pos_c).is_some());
+        assert!(dir.lookup(pos_d).is_some());
+        assert!(dir.lookup(pos_e).is_some());
+        assert_eq!(dir.stats().misses_enqueued, misses_before);
+
+        // pos_b was evicted, so looking it up now misses and enqueues a fetch.
+        fake.block(pos_b);
+        assert_eq!(dir.lookup(pos_b), None);
         assert_eq!(dir.stats().misses_enqueued, misses_before + 1);
     }
 }
@@ -1133,4 +1157,316 @@ fn switch_counts_location_miss_drop_and_tunnels_retransmission_after_resolve() {
             ..SwitchStats::default()
         }
     );
+}
+
+// ============================================================================
+// Test 11: Full 65 536-entry table + 65 536 more stores under concurrent lookup
+// ============================================================================
+
+#[test]
+fn full_table_evictions_preserve_bound_under_concurrent_lookup() {
+    let fake = FakeLocationFetch::new();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let cap = DEFAULT_MAX_ENTRIES;
+    assert_eq!(cap, 65_536);
+
+    let dir = Arc::new(ResolvingLocationDirectory::with_clock(
+        Arc::clone(&fake) as Arc<dyn LocationFetch>,
+        LocationResolverConfig {
+            max_entries: cap,
+            ..LocationResolverConfig::default()
+        },
+        clock,
+    ));
+    let _guard = fake.release_on_drop();
+
+    // Fill the table to 65 536 entries, placing the watched positive entry at the back.
+    for i in 1..(cap as u64) {
+        let id = JobId::new(10, i);
+        assert!(dir.insert(entry(id, 10, 7000, 1)));
+    }
+    let held_id = JobId::new(10, cap as u64);
+    let held_entry = entry(held_id, 20, 7020, 1);
+    assert!(dir.insert(held_entry));
+    assert_eq!(dir.stats().entries, cap);
+    assert_eq!(dir.stats().evictions, 0);
+
+    let start_barrier = Arc::new(Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_dir = Arc::clone(&dir);
+    let reader_barrier = Arc::clone(&start_barrier);
+    let reader_done = Arc::clone(&done);
+    let reader = thread::spawn(move || {
+        reader_barrier.wait();
+        let mut lookups = 0u64;
+        loop {
+            assert_eq!(reader_dir.lookup(held_id), Some(held_entry));
+            lookups += 1;
+            if lookups.is_multiple_of(64) {
+                assert!(reader_dir.stats().entries <= cap);
+            }
+            if reader_done.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        assert!(reader_dir.stats().entries <= cap);
+        lookups
+    });
+
+    start_barrier.wait();
+    // Store 65 536 more distinct ids, refreshing held_id once halfway through so it stays held
+    // for the entire run while every new store evicts the least recently fetched positive.
+    let half = (cap / 2) as u64;
+    for offset in 1..=(cap as u64) {
+        if offset == half + 1 {
+            assert!(dir.insert(held_entry));
+        }
+        let id = JobId::new(10, (cap as u64) + offset);
+        assert!(dir.insert(entry(id, 10, 7000, 1)));
+    }
+    done.store(true, Ordering::Release);
+
+    let lookups = reader.join().unwrap();
+    assert!(lookups > 0);
+    assert_eq!(dir.lookup(held_id), Some(held_entry));
+    let st = dir.stats();
+    assert_eq!(st.entries, cap);
+    assert_eq!(st.evictions, cap as u64);
+}
+
+// ============================================================================
+// Test 12: on_worker_departed invalidates all in-flight fetches (not queued)
+// ============================================================================
+
+#[test]
+fn on_worker_departed_invalidates_all_in_flight_fetches_but_not_queued() {
+    // Subtest A: in-flight fetch for an id with no entry raced against on_worker_departed.
+    {
+        let fake = FakeLocationFetch::new();
+        let clock = Arc::new(ManualClock::new(1_000));
+        let job_missing = JobId::new(1, 1201);
+        fake.block(job_missing);
+
+        let dir = ResolvingLocationDirectory::with_clock(
+            Arc::clone(&fake) as Arc<dyn LocationFetch>,
+            LocationResolverConfig::default(),
+            clock,
+        );
+        let _guard = fake.release_on_drop();
+
+        let (tx, rx) = mpsc::channel();
+        dir.set_on_resolved(Box::new(move |id| {
+            let _ = tx.send(id);
+        }));
+
+        assert_eq!(dir.lookup(job_missing), None);
+        fake.wait_for_entered(job_missing, 1, Duration::from_secs(5));
+
+        assert_eq!(dir.on_worker_departed(10), 0);
+
+        let pre_departure = entry(job_missing, 10, 7010, 1);
+        fake.release_once(job_missing, Ok(Some(pre_departure)));
+        wait_until("invalidated fetch settled", Duration::from_secs(5), || {
+            dir.stats().fetches_ok == 1 && dir.stats().pending == 0
+        });
+        assert_eq!(dir.stats().entries, 0);
+        assert!(
+            rx.try_recv().is_err(),
+            "hook must not fire for fetch invalidated by on_worker_departed"
+        );
+
+        // Next lookup fetches again and stores the post-departure placement.
+        assert_eq!(dir.lookup(job_missing), None);
+        fake.wait_for_entered(job_missing, 2, Duration::from_secs(5));
+        let post_departure = entry(job_missing, 20, 7020, 2);
+        fake.release_once(job_missing, Ok(Some(post_departure)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_missing));
+        wait_until(
+            "post-departure fetch stored",
+            Duration::from_secs(5),
+            || dir.stats().fetches_ok == 2 && dir.stats().pending == 0,
+        );
+        assert_eq!(dir.lookup(job_missing), Some(post_departure));
+    }
+
+    // Subtest B: in-flight fetch refreshing a held entry on another worker raced against
+    // on_worker_departed.
+    {
+        let fake = FakeLocationFetch::new();
+        let clock = Arc::new(ManualClock::new(1_000));
+        let job_other = JobId::new(1, 1202);
+        let old_w20 = entry(job_other, 20, 7020, 1);
+        let refreshed_w20 = entry(job_other, 20, 7021, 2);
+        fake.block(job_other);
+
+        let dir = ResolvingLocationDirectory::with_clock(
+            Arc::clone(&fake) as Arc<dyn LocationFetch>,
+            LocationResolverConfig {
+                refresh_after: Duration::from_secs(10),
+                max_stale: Duration::from_secs(60),
+                ..LocationResolverConfig::default()
+            },
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        );
+        let _guard = fake.release_on_drop();
+
+        let (tx, rx) = mpsc::channel();
+        dir.set_on_resolved(Box::new(move |id| {
+            let _ = tx.send(id);
+        }));
+
+        assert!(dir.insert(old_w20));
+        clock.set_ms(11_000);
+        assert_eq!(dir.lookup(job_other), Some(old_w20));
+        fake.wait_for_entered(job_other, 1, Duration::from_secs(5));
+
+        // Worker 10 departs while job_other (on worker 20) has a refresh in flight.
+        assert_eq!(dir.on_worker_departed(10), 0);
+
+        fake.release_once(job_other, Ok(Some(refreshed_w20)));
+        wait_until(
+            "invalidated refresh settled",
+            Duration::from_secs(5),
+            || dir.stats().fetches_ok == 1 && dir.stats().pending == 0,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Held entry was not updated; next lookup still serves old_w20 and fetches again.
+        assert_eq!(dir.lookup(job_other), Some(old_w20));
+        fake.wait_for_entered(job_other, 2, Duration::from_secs(5));
+        fake.release_once(job_other, Ok(Some(refreshed_w20)));
+        wait_until("second refresh applied", Duration::from_secs(5), || {
+            dir.stats().fetches_ok == 2 && dir.stats().pending == 0
+        });
+        assert_eq!(dir.lookup(job_other), Some(refreshed_w20));
+        assert!(rx.try_recv().is_err());
+    }
+
+    // Subtest C: queued id that has not started fetching is left alone by on_worker_departed.
+    {
+        let fake = FakeLocationFetch::new();
+        let clock = Arc::new(ManualClock::new(1_000));
+        let job_inflight = JobId::new(1, 1203);
+        let job_queued = JobId::new(1, 1204);
+        let e_inflight = entry(job_inflight, 10, 7010, 1);
+        let e_queued = entry(job_queued, 20, 7020, 1);
+        fake.block(job_inflight);
+        fake.open(job_queued, Ok(Some(e_queued)));
+
+        let dir = ResolvingLocationDirectory::with_clock(
+            Arc::clone(&fake) as Arc<dyn LocationFetch>,
+            LocationResolverConfig {
+                workers: 1,
+                ..LocationResolverConfig::default()
+            },
+            clock,
+        );
+        let _guard = fake.release_on_drop();
+
+        let (tx, rx) = mpsc::channel();
+        dir.set_on_resolved(Box::new(move |id| {
+            let _ = tx.send(id);
+        }));
+
+        // Occupy the sole worker with job_inflight, then queue job_queued behind it.
+        assert_eq!(dir.lookup(job_inflight), None);
+        fake.wait_for_entered(job_inflight, 1, Duration::from_secs(5));
+        assert_eq!(dir.lookup(job_queued), None);
+        assert_eq!(fake.call_count(job_queued), 0);
+        assert_eq!(dir.stats().pending, 2);
+
+        assert_eq!(dir.on_worker_departed(10), 0);
+
+        fake.release_once(job_inflight, Ok(Some(e_inflight)));
+        wait_until("both fetches completed", Duration::from_secs(5), || {
+            dir.stats().fetches_ok == 2 && dir.stats().pending == 0
+        });
+
+        // job_inflight was discarded, while job_queued fetched after departure and was stored.
+        assert_eq!(dir.stats().entries, 1);
+        assert_eq!(dir.lookup(job_queued), Some(e_queued));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_queued));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+// ============================================================================
+// Test 13: insert racing an in-flight fetch (lower, equal, higher epoch, None)
+// ============================================================================
+
+#[test]
+fn insert_racing_in_flight_fetch_respects_epoch_and_store_order() {
+    let fake = FakeLocationFetch::new();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = ResolvingLocationDirectory::with_clock(
+        Arc::clone(&fake) as Arc<dyn LocationFetch>,
+        LocationResolverConfig::default(),
+        clock,
+    );
+    let _guard = fake.release_on_drop();
+
+    let (tx, rx) = mpsc::channel();
+    dir.set_on_resolved(Box::new(move |id| {
+        let _ = tx.send(id);
+    }));
+
+    // 1. Fetch returns a lower epoch than the concurrent insert -> discarded, counted as stale.
+    let job_lower = JobId::new(1, 1301);
+    fake.block(job_lower);
+    assert_eq!(dir.lookup(job_lower), None);
+    fake.wait_for_entered(job_lower, 1, Duration::from_secs(5));
+    let inserted_lower = entry(job_lower, 10, 7050, 5);
+    assert!(dir.insert(inserted_lower));
+    fake.release_once(job_lower, Ok(Some(entry(job_lower, 9, 7040, 4))));
+    wait_until("lower-epoch fetch settled", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 1 && dir.stats().pending == 0
+    });
+    assert_eq!(dir.lookup(job_lower), Some(inserted_lower));
+    assert_eq!(dir.stats().stale_epochs_discarded, 1);
+    assert!(rx.try_recv().is_err());
+
+    // 2. Fetch returns an equal epoch to the concurrent insert -> later-stored insert wins.
+    let job_equal = JobId::new(1, 1302);
+    fake.block(job_equal);
+    assert_eq!(dir.lookup(job_equal), None);
+    fake.wait_for_entered(job_equal, 1, Duration::from_secs(5));
+    let inserted_equal = entry(job_equal, 10, 7050, 5);
+    assert!(dir.insert(inserted_equal));
+    fake.release_once(job_equal, Ok(Some(entry(job_equal, 11, 7051, 5))));
+    wait_until("equal-epoch fetch settled", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 2 && dir.stats().pending == 0
+    });
+    assert_eq!(dir.lookup(job_equal), Some(inserted_equal));
+    assert_eq!(dir.stats().stale_epochs_discarded, 1);
+    assert!(rx.try_recv().is_err());
+
+    // 3. Fetch returns a strictly higher epoch than the concurrent insert -> fetched replaces it.
+    let job_higher = JobId::new(1, 1303);
+    fake.block(job_higher);
+    assert_eq!(dir.lookup(job_higher), None);
+    fake.wait_for_entered(job_higher, 1, Duration::from_secs(5));
+    let inserted_higher = entry(job_higher, 10, 7050, 5);
+    assert!(dir.insert(inserted_higher));
+    let fetched_higher = entry(job_higher, 12, 7060, 6);
+    fake.release_once(job_higher, Ok(Some(fetched_higher)));
+    wait_until("higher-epoch fetch settled", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 3 && dir.stats().pending == 0
+    });
+    assert_eq!(dir.lookup(job_higher), Some(fetched_higher));
+    assert_eq!(dir.stats().stale_epochs_discarded, 1);
+    assert!(rx.try_recv().is_err());
+
+    // 4. Fetch returns Ok(None) after a concurrent insert -> inserted entry is kept.
+    let job_none = JobId::new(1, 1304);
+    fake.block(job_none);
+    assert_eq!(dir.lookup(job_none), None);
+    fake.wait_for_entered(job_none, 1, Duration::from_secs(5));
+    let inserted_none = entry(job_none, 10, 7050, 5);
+    assert!(dir.insert(inserted_none));
+    fake.release_once(job_none, Ok(None));
+    wait_until("not-found fetch settled", Duration::from_secs(5), || {
+        dir.stats().fetches_not_found == 1 && dir.stats().pending == 0
+    });
+    assert_eq!(dir.lookup(job_none), Some(inserted_none));
+    assert!(rx.try_recv().is_err());
 }

@@ -24,13 +24,17 @@
 //! - **`max_pending` (default 1024):** caps total outstanding fetches (queued plus in flight).
 //!   When full, new misses are dropped and counted rather than growing the queue unboundedly.
 //! - **`max_entries` (default 65 536):** caps total entries in the table (positive, negative,
-//!   and error marks). This protects the worker against unbounded memory growth if a sandbox
-//!   scans the address space for unknown job IDs (each unknown ID produces a negative entry).
-//!   When full, expired negative/error marks and over-`max_stale` entries are swept first, then
-//!   the least recently fetched entry is evicted. The cost of the bound is one linear sweep per
-//!   expiry wave (amortized O(1)) and, under a flood exceeding `max_entries` within
-//!   `negative_ttl`, eviction of older live entries (requiring one re-fetch and miss-drop per
-//!   evicted active peer).
+//!   and error marks). Entries live in a slab indexed by `HashMap<JobId, usize>` and linked into
+//!   two intrusive doubly linked lists ordered from oldest-stored (front) to most-recently-stored
+//!   (back): **marks** (negative and error entries) and **positives**. When the table is full and
+//!   a new ID is stored, if the marks list is non-empty its front (the oldest mark, expired or
+//!   not) is evicted; otherwise the front of the positives list (the least recently fetched) is
+//!   evicted — one eviction per store, O(1) in the worst case. Consequently, a sandbox scanning
+//!   unknown IDs can only evict other marks (each of which costs one more fetch when asked again;
+//!   at most one positive slot if the table held zero marks when the scan began), while positive
+//!   entries are evicted by other positive entries, least recently fetched first. An expired mark
+//!   or an over-`max_stale` positive entry that is never asked for again stays in the table until
+//!   evicted, which is fine because the table is bounded; `stats().entries` counts them.
 //!
 //! # Clock
 //!
@@ -43,9 +47,10 @@
 //! # Lock order and shutdown
 //!
 //! Two mutexes exist and are never nested:
-//! - `shared.inner`: guards the in-memory table, fetch-order queue, pending queue / in-flight
-//!   set, stats counters, `stopped` flag, and optional `on_resolved` hook. Never held across
-//!   [`LocationFetch::fetch`], condition-variable notifications, or the `on_resolved` hook.
+//! - `shared.inner`: guards the in-memory slab table (index and two intrusive lists), pending
+//!   queue / in-flight set, stats counters, `stopped` flag, and optional `on_resolved` hook. Never
+//!   held across [`LocationFetch::fetch`], clock reads, condition-variable notifications, or the
+//!   `on_resolved` hook (including dropping a replaced or stopped hook).
 //! - `threads`: guards the resolver thread [`JoinHandle`]s during shutdown. Worker threads never
 //!   touch `threads`.
 //!
@@ -126,7 +131,8 @@ pub trait LocationFetch: Send + Sync {
 /// Configuration for [`ResolvingLocationDirectory`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LocationResolverConfig {
-    /// Age after which a positive entry is still served while a background refresh is enqueued.
+    /// Age after which a positive entry is still served while a background refresh is enqueued
+    /// (clamped to `max_stale`).
     pub refresh_after: Duration,
     /// Maximum age after which an unrefreshed positive entry is no longer returned.
     pub max_stale: Duration,
@@ -199,9 +205,11 @@ struct ResolvedConfig {
 
 impl ResolvedConfig {
     fn from_config(cfg: LocationResolverConfig) -> Self {
+        let max_stale_ms = duration_to_ms(cfg.max_stale);
+        let refresh_after_ms = duration_to_ms(cfg.refresh_after).min(max_stale_ms);
         Self {
-            refresh_after_ms: duration_to_ms(cfg.refresh_after),
-            max_stale_ms: duration_to_ms(cfg.max_stale),
+            refresh_after_ms,
+            max_stale_ms,
             negative_ttl_ms: duration_to_ms(cfg.negative_ttl),
             error_backoff_ms: duration_to_ms(cfg.error_backoff),
             max_pending: cfg.max_pending,
@@ -222,41 +230,263 @@ enum EntryState {
         /// Earliest timestamp at which a refresh may be enqueued after a failed or stale-epoch
         /// refresh attempt. `0` means no backoff is active.
         retry_after_ms: u64,
+        /// Monotonic store sequence assigned when this positive entry was stored, used to order
+        /// concurrent `insert` calls against fetches that started earlier.
         seq: u64,
     },
     Negative {
         expires_at_ms: u64,
-        seq: u64,
     },
     Error {
         expires_at_ms: u64,
-        seq: u64,
     },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ListKind {
+    Marks,
+    Positives,
 }
 
 impl EntryState {
     #[inline]
-    fn seq(&self) -> u64 {
+    fn list_kind(&self) -> ListKind {
         match *self {
-            Self::Positive { seq, .. } | Self::Negative { seq, .. } | Self::Error { seq, .. } => {
-                seq
-            }
+            Self::Positive { .. } => ListKind::Positives,
+            Self::Negative { .. } | Self::Error { .. } => ListKind::Marks,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct ListEnds {
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct EntryNode {
+    job_id: JobId,
+    state: EntryState,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Slab-backed table with a `HashMap<JobId, usize>` index and two intrusive doubly linked lists
+/// (`marks` and `positives`), each ordered from oldest-stored (`head`) to most-recently-stored
+/// (`tail`). Every point operation (`get`, `get_mut`, `store`, `remove`, eviction) is O(1) in the
+/// worst case.
+struct EntryTable {
+    index: HashMap<JobId, usize>,
+    slots: Vec<Option<EntryNode>>,
+    free_list: Vec<usize>,
+    marks: ListEnds,
+    positives: ListEnds,
+}
+
+impl EntryTable {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free_list: Vec::new(),
+            marks: ListEnds::default(),
+            positives: ListEnds::default(),
         }
     }
 
     #[inline]
-    fn dead_at_ms(&self, max_stale_ms: u64) -> u64 {
-        match *self {
-            Self::Positive { fetched_at_ms, .. } => fetched_at_ms.saturating_add(max_stale_ms),
-            Self::Negative { expires_at_ms, .. } | Self::Error { expires_at_ms, .. } => {
-                expires_at_ms
-            }
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn list_mut(&mut self, kind: ListKind) -> &mut ListEnds {
+        match kind {
+            ListKind::Marks => &mut self.marks,
+            ListKind::Positives => &mut self.positives,
         }
     }
 
     #[inline]
-    fn is_dead_at(&self, now_ms: u64, max_stale_ms: u64) -> bool {
-        now_ms >= self.dead_at_ms(max_stale_ms)
+    fn get(&self, job_id: &JobId) -> Option<&EntryState> {
+        let &idx = self.index.get(job_id)?;
+        self.slots[idx].as_ref().map(|node| &node.state)
+    }
+
+    /// Borrow an entry's state mutably in place. Callers must not change the `EntryState`
+    /// variant (and therefore its [`ListKind`]); use [`Self::store`] to replace an entry.
+    #[inline]
+    fn get_mut(&mut self, job_id: &JobId) -> Option<&mut EntryState> {
+        let &idx = self.index.get(job_id)?;
+        self.slots[idx].as_mut().map(|node| &mut node.state)
+    }
+
+    fn unlink(&mut self, idx: usize, kind: ListKind) {
+        let (prev, next) = {
+            let node = self.slots[idx]
+                .as_mut()
+                .expect("unlink called on vacant slot");
+            let prev = node.prev.take();
+            let next = node.next.take();
+            (prev, next)
+        };
+
+        match prev {
+            Some(p) => {
+                self.slots[p]
+                    .as_mut()
+                    .expect("prev node must be occupied")
+                    .next = next;
+            }
+            None => {
+                self.list_mut(kind).head = next;
+            }
+        }
+
+        match next {
+            Some(n) => {
+                self.slots[n]
+                    .as_mut()
+                    .expect("next node must be occupied")
+                    .prev = prev;
+            }
+            None => {
+                self.list_mut(kind).tail = prev;
+            }
+        }
+    }
+
+    fn push_back(&mut self, idx: usize, kind: ListKind) {
+        let old_tail = self.list_mut(kind).tail;
+        {
+            let node = self.slots[idx]
+                .as_mut()
+                .expect("push_back called on vacant slot");
+            node.prev = old_tail;
+            node.next = None;
+        }
+
+        match old_tail {
+            Some(t) => {
+                self.slots[t]
+                    .as_mut()
+                    .expect("tail node must be occupied")
+                    .next = Some(idx);
+            }
+            None => {
+                self.list_mut(kind).head = Some(idx);
+            }
+        }
+        self.list_mut(kind).tail = Some(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize, kind: ListKind) {
+        self.unlink(idx, kind);
+        let node = self.slots[idx]
+            .take()
+            .expect("remove_slot called on vacant slot");
+        self.index.remove(&node.job_id);
+        self.free_list.push(idx);
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let Some((victim_idx, kind)) = self
+            .marks
+            .head
+            .map(|idx| (idx, ListKind::Marks))
+            .or_else(|| self.positives.head.map(|idx| (idx, ListKind::Positives)))
+        else {
+            return false;
+        };
+        self.remove_slot(victim_idx, kind);
+        true
+    }
+
+    /// Store `state` for `job_id`, enforcing `max_entries`.
+    /// Returns `(stored, evicted)`.
+    fn store(&mut self, job_id: JobId, state: EntryState, max_entries: usize) -> (bool, bool) {
+        if max_entries == 0 {
+            return (false, false);
+        }
+
+        let new_kind = state.list_kind();
+
+        if let Some(&idx) = self.index.get(&job_id) {
+            let old_kind = self.slots[idx]
+                .as_ref()
+                .expect("indexed slot must be occupied")
+                .state
+                .list_kind();
+            self.unlink(idx, old_kind);
+            if let Some(node) = self.slots[idx].as_mut() {
+                node.state = state;
+            }
+            self.push_back(idx, new_kind);
+            return (true, false);
+        }
+
+        let evicted = if self.index.len() >= max_entries {
+            self.evict_one()
+        } else {
+            false
+        };
+
+        let node = EntryNode {
+            job_id,
+            state,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(free_idx) = self.free_list.pop() {
+            self.slots[free_idx] = Some(node);
+            free_idx
+        } else {
+            let new_idx = self.slots.len();
+            self.slots.push(Some(node));
+            new_idx
+        };
+        self.index.insert(job_id, idx);
+        self.push_back(idx, new_kind);
+        (true, evicted)
+    }
+
+    fn remove(&mut self, job_id: &JobId) -> bool {
+        let Some(&idx) = self.index.get(job_id) else {
+            return false;
+        };
+        let kind = self.slots[idx]
+            .as_ref()
+            .expect("indexed slot must be occupied")
+            .state
+            .list_kind();
+        self.remove_slot(idx, kind);
+        true
+    }
+
+    /// Remove every positive entry pointing at `worker_id` in a single pass over the positives
+    /// list, returning the number of entries removed.
+    fn remove_positives_for_worker(&mut self, worker_id: WorkerId) -> usize {
+        let mut removed = 0usize;
+        let mut cursor = self.positives.head;
+        while let Some(idx) = cursor {
+            let (next, matches_worker) = {
+                let node = self.slots[idx]
+                    .as_ref()
+                    .expect("positives list node must be occupied");
+                let matches = matches!(
+                    node.state,
+                    EntryState::Positive { entry, .. } if entry.worker_id == worker_id
+                );
+                (node.next, matches)
+            };
+            if matches_worker {
+                self.remove_slot(idx, ListKind::Positives);
+                removed += 1;
+            }
+            cursor = next;
+        }
+        removed
     }
 }
 
@@ -264,24 +494,21 @@ impl EntryState {
 enum OutstandingState {
     Queued,
     InFlight {
-        /// Monotonic table sequence number when this fetch was popped by a worker.
+        /// Monotonic positive-store sequence number when this fetch was popped by a worker.
         start_seq: u64,
-        /// Set by `invalidate` / `on_worker_departed` while this fetch is in flight so a
-        /// pre-invalidation response is discarded on return.
+        /// `Inner::departure_gen` snapshot when this fetch started; if `on_worker_departed` runs
+        /// before the fetch completes, the mismatch discards its result.
+        departure_gen: u64,
+        /// Set by `invalidate` while this fetch is in flight so a pre-invalidation response is
+        /// discarded on return.
         invalidated: bool,
     },
 }
 
 struct Inner {
-    entries: HashMap<JobId, EntryState>,
-    /// Generation-tagged fetch-order queue `(job_id, seq)` for O(1) amortized eviction of the
-    /// least recently fetched entry once expired / over-`max_stale` entries have been swept.
-    fetch_order: VecDeque<(JobId, u64)>,
+    table: EntryTable,
     next_seq: u64,
-    /// Conservative lower bound on `dead_at_ms` across all entries in `entries`. When
-    /// `now_ms < min_expiry_ms`, no entry is expired or over-`max_stale`, so the Tier-1 sweep is
-    /// skipped in O(1).
-    min_expiry_ms: u64,
+    departure_gen: u64,
     pending_queue: VecDeque<JobId>,
     outstanding: HashMap<JobId, OutstandingState>,
     stats: LocationResolverStats,
@@ -293,10 +520,9 @@ impl Inner {
     fn new(max_pending: usize) -> Self {
         let prealloc_pending = max_pending.min(DEFAULT_MAX_PENDING);
         Self {
-            entries: HashMap::new(),
-            fetch_order: VecDeque::new(),
+            table: EntryTable::new(),
             next_seq: 0,
-            min_expiry_ms: u64::MAX,
+            departure_gen: 0,
             pending_queue: VecDeque::with_capacity(prealloc_pending),
             outstanding: HashMap::with_capacity(prealloc_pending),
             stats: LocationResolverStats::default(),
@@ -332,84 +558,12 @@ impl Inner {
 
     /// Store `state` for `job_id`, enforcing `max_entries` when inserting a new key.
     /// Returns `true` if stored, or `false` if `max_entries == 0`.
-    fn store_entry(
-        &mut self,
-        job_id: JobId,
-        state: EntryState,
-        now_ms: u64,
-        cfg: &ResolvedConfig,
-    ) -> bool {
-        if cfg.max_entries == 0 {
-            return false;
-        }
-        if !self.entries.contains_key(&job_id) && self.entries.len() >= cfg.max_entries {
-            self.evict_for_insert(now_ms, cfg);
-        }
-        let seq = state.seq();
-        let dead_at = state.dead_at_ms(cfg.max_stale_ms);
-        self.entries.insert(job_id, state);
-        self.fetch_order.push_back((job_id, seq));
-        if dead_at < self.min_expiry_ms {
-            self.min_expiry_ms = dead_at;
-        }
-        let compact_limit = cfg.max_entries.saturating_mul(2).saturating_add(64);
-        if self.fetch_order.len() > compact_limit {
-            self.compact_fetch_order();
-        }
-        true
-    }
-
-    /// Make room for at least one new entry:
-    /// 1. Sweep all expired negative/error marks and over-`max_stale` positive entries first.
-    /// 2. If still at or above `max_entries`, evict the least recently fetched entry.
-    fn evict_for_insert(&mut self, now_ms: u64, cfg: &ResolvedConfig) {
-        if now_ms >= self.min_expiry_ms {
-            let max_stale_ms = cfg.max_stale_ms;
-            let before = self.entries.len();
-            let mut next_min = u64::MAX;
-            self.entries.retain(|_, state| {
-                if state.is_dead_at(now_ms, max_stale_ms) {
-                    false
-                } else {
-                    let d = state.dead_at_ms(max_stale_ms);
-                    if d < next_min {
-                        next_min = d;
-                    }
-                    true
-                }
-            });
-            let removed = before - self.entries.len();
-            self.stats.evictions += removed as u64;
-            self.min_expiry_ms = next_min;
-        }
-
-        if self.entries.len() < cfg.max_entries {
-            return;
-        }
-
-        while let Some((cand_id, cand_seq)) = self.fetch_order.pop_front() {
-            if self
-                .entries
-                .get(&cand_id)
-                .is_some_and(|e| e.seq() == cand_seq)
-            {
-                self.entries.remove(&cand_id);
-                self.stats.evictions += 1;
-                return;
-            }
-        }
-
-        // Fallback if fetch_order ever ran dry (unreachable under invariants, kept for totality).
-        if let Some((&oldest_id, _)) = self.entries.iter().min_by_key(|(_, e)| e.seq()) {
-            self.entries.remove(&oldest_id);
+    fn store_entry(&mut self, job_id: JobId, state: EntryState, max_entries: usize) -> bool {
+        let (stored, evicted) = self.table.store(job_id, state, max_entries);
+        if evicted {
             self.stats.evictions += 1;
         }
-    }
-
-    fn compact_fetch_order(&mut self) {
-        let entries = &self.entries;
-        self.fetch_order
-            .retain(|&(id, seq)| entries.get(&id).is_some_and(|e| e.seq() == seq));
+        stored
     }
 }
 
@@ -442,20 +596,24 @@ impl Shared {
                     continue;
                 };
                 let start_seq = inner.next_seq;
+                let departure_gen = inner.departure_gen;
                 inner.outstanding.insert(
                     id,
                     OutstandingState::InFlight {
                         start_seq,
+                        departure_gen,
                         invalidated: false,
                     },
                 );
                 id
             };
 
-            // Blocking directory query runs with NO lock held. A fetcher that panics is a failed
-            // fetch: the id must not stay in flight for ever and the thread must survive.
+            // Blocking directory query and clock read run with NO lock held. A fetcher that
+            // panics is a failed fetch: the id must not stay in flight for ever and the thread
+            // must survive.
             let result = catch_unwind(AssertUnwindSafe(|| self.fetcher.fetch(job_id)))
                 .unwrap_or_else(|_| Err(LocationFetchError::new("location fetch panicked")));
+            let now = self.clock.now_ms();
 
             let wake_hook = {
                 let mut inner = self.lock();
@@ -466,12 +624,15 @@ impl Shared {
                 let (start_seq, was_invalidated) = match outstanding {
                     Some(OutstandingState::InFlight {
                         start_seq,
+                        departure_gen,
                         invalidated,
-                    }) => (start_seq, invalidated),
+                    }) => (
+                        start_seq,
+                        invalidated || departure_gen != inner.departure_gen,
+                    ),
                     _ => (0, false),
                 };
 
-                let now = self.clock.now_ms();
                 let cfg = self.config;
 
                 if was_invalidated {
@@ -486,18 +647,26 @@ impl Shared {
                         Ok(Some(fetched)) => {
                             inner.stats.fetches_ok += 1;
                             let mut should_wake = false;
-                            let mut reject_stale_epoch = false;
+                            let mut reject = false;
                             if let Some(EntryState::Positive {
                                 entry: existing,
                                 fetched_at_ms,
                                 retry_after_ms,
-                                ..
-                            }) = inner.entries.get_mut(&job_id)
+                                seq: existing_seq,
+                            }) = inner.table.get_mut(&job_id)
                             {
                                 if fetched.epoch < existing.epoch {
-                                    *retry_after_ms = now.saturating_add(cfg.error_backoff_ms);
+                                    if *existing_seq <= start_seq {
+                                        *retry_after_ms = now.saturating_add(cfg.error_backoff_ms);
+                                    }
                                     inner.stats.stale_epochs_discarded += 1;
-                                    reject_stale_epoch = true;
+                                    reject = true;
+                                } else if fetched.epoch == existing.epoch
+                                    && *existing_seq > start_seq
+                                {
+                                    // The held entry was stored after this fetch started at the
+                                    // same epoch; the later-stored entry wins.
+                                    reject = true;
                                 } else {
                                     should_wake =
                                         now.saturating_sub(*fetched_at_ms) >= cfg.max_stale_ms;
@@ -506,7 +675,7 @@ impl Shared {
                                 should_wake = true;
                             }
 
-                            if reject_stale_epoch {
+                            if reject {
                                 None
                             } else {
                                 let seq = inner.alloc_seq();
@@ -518,8 +687,7 @@ impl Shared {
                                         retry_after_ms: 0,
                                         seq,
                                     },
-                                    now,
-                                    &cfg,
+                                    cfg.max_entries,
                                 );
                                 if should_wake && stored {
                                     inner.on_resolved.clone()
@@ -531,19 +699,16 @@ impl Shared {
                         Ok(None) => {
                             inner.stats.fetches_not_found += 1;
                             let newer_positive = matches!(
-                                inner.entries.get(&job_id),
+                                inner.table.get(&job_id),
                                 Some(EntryState::Positive { seq, .. }) if *seq > start_seq
                             );
                             if !newer_positive {
-                                let seq = inner.alloc_seq();
                                 inner.store_entry(
                                     job_id,
                                     EntryState::Negative {
                                         expires_at_ms: now.saturating_add(cfg.negative_ttl_ms),
-                                        seq,
                                     },
-                                    now,
-                                    &cfg,
+                                    cfg.max_entries,
                                 );
                             }
                             None
@@ -554,21 +719,18 @@ impl Shared {
                                 retry_after_ms,
                                 seq,
                                 ..
-                            }) = inner.entries.get_mut(&job_id)
+                            }) = inner.table.get_mut(&job_id)
                             {
                                 if *seq <= start_seq {
                                     *retry_after_ms = now.saturating_add(cfg.error_backoff_ms);
                                 }
                             } else {
-                                let seq = inner.alloc_seq();
                                 inner.store_entry(
                                     job_id,
                                     EntryState::Error {
                                         expires_at_ms: now.saturating_add(cfg.error_backoff_ms),
-                                        seq,
                                     },
-                                    now,
-                                    &cfg,
+                                    cfg.max_entries,
                                 );
                             }
                             None
@@ -639,7 +801,7 @@ impl ResolvingLocationDirectory {
     /// in flight, its response will be discarded when it returns.
     pub fn invalidate(&self, job_id: JobId) -> bool {
         let mut inner = self.shared.lock();
-        let removed = inner.entries.remove(&job_id).is_some();
+        let removed = inner.table.remove(&job_id);
         if let Some(OutstandingState::InFlight { invalidated, .. }) =
             inner.outstanding.get_mut(&job_id)
         {
@@ -648,34 +810,19 @@ impl ResolvingLocationDirectory {
         removed
     }
 
-    /// Forget every positive entry currently pointing at `worker_id`.
+    /// Forget every positive entry currently pointing at `worker_id` and invalidate every fetch
+    /// currently in flight (for any job ID).
     ///
-    /// Entries on other workers, as well as negative and error marks, are untouched. Returns the
-    /// number of entries removed. Any in-flight fetch for a removed job will have its result
-    /// discarded on return.
+    /// Positive entries on other workers, negative and error marks, and queued IDs that have not
+    /// started fetching are untouched. Returns the number of positive entries removed.
+    ///
+    /// Holds `shared.inner` for a single pass over the positive entries list; this is accepted
+    /// because worker departures are rare and every positive entry must be checked against the
+    /// departed worker.
     pub fn on_worker_departed(&self, worker_id: WorkerId) -> usize {
         let mut inner = self.shared.lock();
-        let mut removed_ids = Vec::new();
-        inner.entries.retain(|&id, state| {
-            let drop_entry = matches!(
-                state,
-                EntryState::Positive { entry, .. } if entry.worker_id == worker_id
-            );
-            if drop_entry {
-                removed_ids.push(id);
-                false
-            } else {
-                true
-            }
-        });
-        for id in &removed_ids {
-            if let Some(OutstandingState::InFlight { invalidated, .. }) =
-                inner.outstanding.get_mut(id)
-            {
-                *invalidated = true;
-            }
-        }
-        removed_ids.len()
+        inner.departure_gen = inner.departure_gen.wrapping_add(1);
+        inner.table.remove_positives_for_worker(worker_id)
     }
 
     /// Seed or push a placement entry obtained elsewhere (for example from a `Moved` redirect or
@@ -689,7 +836,7 @@ impl ResolvingLocationDirectory {
         let mut inner = self.shared.lock();
         if let Some(EntryState::Positive {
             entry: existing, ..
-        }) = inner.entries.get(&entry.job_id)
+        }) = inner.table.get(&entry.job_id)
             && entry.epoch < existing.epoch
         {
             inner.stats.stale_epochs_discarded += 1;
@@ -704,24 +851,35 @@ impl ResolvingLocationDirectory {
                 retry_after_ms: 0,
                 seq,
             },
-            now,
-            &cfg,
+            cfg.max_entries,
         )
     }
 
     /// Register a wake hook called from a resolver thread, with no lock held, after a missing
     /// (absent, negative, error-marked, or over-`max_stale`) job ID becomes a fresh positive entry.
+    ///
+    /// Replacing an existing hook drops the old hook after releasing the internal lock.
+    ///
+    /// A hook must not hold a strong reference (`Arc`) to the directory — capture a
+    /// [`std::sync::Weak`] instead — or [`Drop`] will never run.
     pub fn set_on_resolved(&self, hook: Box<dyn Fn(JobId) + Send + Sync>) {
         let hook: WakeHook = Arc::from(hook);
-        let mut inner = self.shared.lock();
-        inner.on_resolved = Some(hook);
+        let old_hook = {
+            let mut inner = self.shared.lock();
+            if inner.stopped {
+                Some(hook)
+            } else {
+                inner.on_resolved.replace(hook)
+            }
+        };
+        drop(old_hook);
     }
 
     /// Return a consistent snapshot of resolver counters and current table/queue occupancy.
     pub fn stats(&self) -> LocationResolverStats {
         let inner = self.shared.lock();
         let mut snap = inner.stats;
-        snap.entries = inner.entries.len();
+        snap.entries = inner.table.len();
         snap.pending = inner.outstanding.len();
         snap
     }
@@ -729,9 +887,10 @@ impl ResolvingLocationDirectory {
     /// Stop all resolver threads promptly and join them.
     ///
     /// Queued IDs that have not started fetching are discarded immediately. Any fetch already in
-    /// flight finishes on the fetcher's own terms and its result is discarded. Idempotent.
+    /// flight finishes on the fetcher's own terms and its result is discarded. Any installed
+    /// `on_resolved` hook is removed under the lock and dropped after releasing it. Idempotent.
     pub fn stop(&self) {
-        {
+        let old_hook = {
             let mut inner = self.shared.lock();
             inner.stopped = true;
             while let Some(id) = inner.pending_queue.pop_front() {
@@ -739,16 +898,20 @@ impl ResolvingLocationDirectory {
                     inner.outstanding.remove(&id);
                 }
             }
-        }
+            inner.on_resolved.take()
+        };
         self.shared.cvar.notify_all();
 
         let current_id = thread::current().id();
-        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-        for handle in threads.drain(..) {
-            if handle.thread().id() != current_id {
-                let _ = handle.join();
+        {
+            let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+            for handle in threads.drain(..) {
+                if handle.thread().id() != current_id {
+                    let _ = handle.join();
+                }
             }
         }
+        drop(old_hook);
     }
 }
 
@@ -759,7 +922,7 @@ impl LocationLookup for ResolvingLocationDirectory {
 
         let (result, notify) = {
             let mut inner = self.shared.lock();
-            match inner.entries.get(&job_id).copied() {
+            match inner.table.get(&job_id).copied() {
                 Some(EntryState::Positive {
                     entry,
                     fetched_at_ms,
@@ -786,8 +949,8 @@ impl LocationLookup for ResolvingLocationDirectory {
                         (None, notify)
                     }
                 }
-                Some(EntryState::Negative { expires_at_ms, .. })
-                | Some(EntryState::Error { expires_at_ms, .. })
+                Some(EntryState::Negative { expires_at_ms })
+                | Some(EntryState::Error { expires_at_ms })
                     if now < expires_at_ms =>
                 {
                     inner.stats.negative_hits += 1;
@@ -849,11 +1012,17 @@ mod tests {
             Arc::new(NullFetch),
             LocationResolverConfig {
                 workers: 0,
+                refresh_after: Duration::from_secs(120),
+                max_stale: Duration::from_secs(30),
                 ..LocationResolverConfig::default()
             },
             clock,
         );
         assert_eq!(dir.threads.lock().unwrap().len(), 1);
+        assert_eq!(
+            dir.shared.config.refresh_after_ms,
+            dir.shared.config.max_stale_ms
+        );
         dir.stop();
         dir.stop();
         assert_eq!(dir.threads.lock().unwrap().len(), 0);
@@ -862,26 +1031,122 @@ mod tests {
     }
 
     #[test]
-    fn fetch_order_compacts_after_repeated_refreshes() {
-        let clock = Arc::new(ManualClock::new(1_000));
-        let dir = ResolvingLocationDirectory::with_clock(
-            Arc::new(NullFetch),
-            LocationResolverConfig {
-                max_entries: 4,
-                ..LocationResolverConfig::default()
-            },
-            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
-        );
-        let id = JobId::new(1, 1);
-        for epoch in 1..=200 {
-            assert!(dir.insert(make_entry(1, epoch)));
-            clock.advance_ms(1);
+    fn entry_table_slab_and_list_invariants() {
+        use std::collections::HashSet;
+
+        fn assert_invariants(table: &EntryTable, max_entries: usize) {
+            assert!(table.index.len() <= max_entries);
+            assert!(table.slots.len() <= max_entries);
+            assert_eq!(table.index.len() + table.free_list.len(), table.slots.len());
+
+            let mut free_seen = HashSet::new();
+            for &idx in &table.free_list {
+                assert!(idx < table.slots.len());
+                assert!(table.slots[idx].is_none());
+                assert!(free_seen.insert(idx), "duplicate free_list index {idx}");
+            }
+
+            for (&id, &idx) in &table.index {
+                let node = table.slots[idx].as_ref().expect("indexed slot occupied");
+                assert_eq!(node.job_id, id);
+                assert!(!free_seen.contains(&idx));
+            }
+
+            let mut visited = HashSet::new();
+            for (kind, ends) in [
+                (ListKind::Marks, table.marks),
+                (ListKind::Positives, table.positives),
+            ] {
+                assert_eq!(ends.head.is_some(), ends.tail.is_some());
+                let mut prev = None;
+                let mut cur = ends.head;
+                while let Some(idx) = cur {
+                    assert!(visited.insert(idx), "cycle or duplicate node {idx}");
+                    let node = table.slots[idx].as_ref().expect("linked slot occupied");
+                    assert_eq!(node.state.list_kind(), kind);
+                    assert_eq!(node.prev, prev);
+                    assert_eq!(table.index.get(&node.job_id), Some(&idx));
+                    prev = Some(idx);
+                    cur = node.next;
+                }
+                assert_eq!(prev, ends.tail);
+            }
+            assert_eq!(visited.len(), table.index.len());
         }
-        let inner = dir.shared.inner.lock().unwrap();
-        assert_eq!(inner.entries.len(), 1);
-        // Compaction keeps fetch_order bounded by 2 * max_entries + 64.
-        assert!(inner.fetch_order.len() <= 2 * 4 + 64);
-        assert!(inner.entries.contains_key(&id));
+
+        let pos = |seq: u64, worker_id: WorkerId| EntryState::Positive {
+            entry: LocationEntry {
+                worker_id,
+                ..make_entry(seq, 1)
+            },
+            fetched_at_ms: 1_000,
+            retry_after_ms: 0,
+            seq,
+        };
+        let neg = EntryState::Negative {
+            expires_at_ms: 2_000,
+        };
+        let err = EntryState::Error {
+            expires_at_ms: 1_500,
+        };
+
+        let mut table = EntryTable::new();
+        let cap = 4;
+        assert_invariants(&table, cap);
+
+        // Fill with 2 positives and 2 marks.
+        assert_eq!(
+            table.store(JobId::new(1, 1), pos(1, 10), cap),
+            (true, false)
+        );
+        assert_eq!(table.store(JobId::new(1, 2), neg, cap), (true, false));
+        assert_eq!(
+            table.store(JobId::new(1, 3), pos(3, 20), cap),
+            (true, false)
+        );
+        assert_eq!(table.store(JobId::new(1, 4), err, cap), (true, false));
+        assert_invariants(&table, cap);
+
+        // Repeated refreshes of an existing entry never grow slots or evict.
+        for s in 10..30 {
+            assert_eq!(
+                table.store(JobId::new(1, 1), pos(s, 10), cap),
+                (true, false)
+            );
+            assert_invariants(&table, cap);
+        }
+        assert_eq!(table.slots.len(), 4);
+
+        // New store when full evicts oldest mark (id 2), reusing its slot.
+        assert_eq!(table.store(JobId::new(1, 5), pos(5, 10), cap), (true, true));
+        assert!(table.get(&JobId::new(1, 2)).is_none());
+        assert_invariants(&table, cap);
+
+        // Transition an existing mark (id 4) into a positive (moves across lists).
+        assert_eq!(
+            table.store(JobId::new(1, 4), pos(4, 20), cap),
+            (true, false)
+        );
+        assert!(table.marks.head.is_none());
+        assert_invariants(&table, cap);
+
+        // Transition an existing positive (id 3) into a mark (moves back to marks).
+        assert_eq!(table.store(JobId::new(1, 3), neg, cap), (true, false));
+        assert_invariants(&table, cap);
+
+        // remove_positives_for_worker(10) drops ids 1 and 5, leaving positive 4 and mark 3.
+        assert_eq!(table.remove_positives_for_worker(10), 2);
+        assert_eq!(table.len(), 2);
+        assert!(table.get(&JobId::new(1, 4)).is_some());
+        assert!(table.get(&JobId::new(1, 3)).is_some());
+        assert_invariants(&table, cap);
+
+        // Remove remaining entries down to empty.
+        assert!(table.remove(&JobId::new(1, 4)));
+        assert!(table.remove(&JobId::new(1, 3)));
+        assert!(!table.remove(&JobId::new(1, 3)));
+        assert_eq!(table.len(), 0);
+        assert_invariants(&table, cap);
     }
 
     #[test]
@@ -924,6 +1189,14 @@ mod tests {
                 Ok(Some(self.entry))
             }
         }
+        struct ReleaseGateOnDrop(Arc<GatedFetch>);
+        impl Drop for ReleaseGateOnDrop {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.1 = true;
+                self.0.cvar.notify_all();
+            }
+        }
 
         let id = JobId::new(1, 99);
         let gated = Arc::new(GatedFetch {
@@ -937,6 +1210,7 @@ mod tests {
             LocationResolverConfig::default(),
             clock,
         );
+        let release_guard = ReleaseGateOnDrop(Arc::clone(&gated));
 
         assert_eq!(dir.lookup(id), None);
         {
@@ -948,11 +1222,7 @@ mod tests {
 
         // Invalidate while fetch is in flight; release fetch; result must be discarded.
         assert!(!dir.invalidate(id));
-        {
-            let mut st = gated.state.lock().unwrap();
-            st.1 = true;
-            gated.cvar.notify_all();
-        }
+        drop(release_guard);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while dir.stats().pending != 0 {
             assert!(std::time::Instant::now() < deadline);
@@ -961,6 +1231,54 @@ mod tests {
         assert_eq!(dir.stats().fetches_ok, 1);
         assert_eq!(dir.stats().entries, 0);
     }
+
+    #[test]
+    fn stop_and_replace_drop_hook_off_lock() {
+        struct DropChecksUnlocked {
+            dir: std::sync::Weak<ResolvingLocationDirectory>,
+            _token: Arc<()>,
+        }
+        impl Drop for DropChecksUnlocked {
+            fn drop(&mut self) {
+                if let Some(dir) = self.dir.upgrade() {
+                    // Acquiring shared.inner here would deadlock if the hook were dropped under it.
+                    let _ = dir.stats();
+                }
+            }
+        }
+
+        let clock = Arc::new(ManualClock::new(1_000));
+        let dir = Arc::new(ResolvingLocationDirectory::with_clock(
+            Arc::new(NullFetch),
+            LocationResolverConfig::default(),
+            clock,
+        ));
+
+        let token1 = Arc::new(());
+        let guard1 = DropChecksUnlocked {
+            dir: Arc::downgrade(&dir),
+            _token: Arc::clone(&token1),
+        };
+        dir.set_on_resolved(Box::new(move |_| {
+            let _keep = &guard1;
+        }));
+        assert_eq!(Arc::strong_count(&token1), 2);
+
+        let token2 = Arc::new(());
+        let guard2 = DropChecksUnlocked {
+            dir: Arc::downgrade(&dir),
+            _token: Arc::clone(&token2),
+        };
+        dir.set_on_resolved(Box::new(move |_| {
+            let _keep = &guard2;
+        }));
+        assert_eq!(Arc::strong_count(&token1), 1);
+        assert_eq!(Arc::strong_count(&token2), 2);
+
+        dir.stop();
+        assert_eq!(Arc::strong_count(&token2), 1);
+    }
+
     #[test]
     fn a_panicking_fetch_is_a_failed_fetch_and_the_thread_survives() {
         struct PanicOnce {
@@ -1010,5 +1328,57 @@ mod tests {
         assert_eq!(dir.lookup(id), None);
         settle("the surviving thread fetched again", &|s| s.fetches_ok == 1);
         assert_eq!(dir.lookup(id), Some(make_entry(77, 1)));
+    }
+
+    #[test]
+    fn a_panicking_hook_stores_entry_and_the_thread_survives() {
+        struct StaticFetch;
+        impl LocationFetch for StaticFetch {
+            fn fetch(&self, job_id: JobId) -> Result<Option<LocationEntry>, LocationFetchError> {
+                Ok(Some(make_entry(job_id.sequence, 1)))
+            }
+        }
+
+        let id1 = JobId::new(1, 88);
+        let id2 = JobId::new(1, 89);
+        let clock = Arc::new(ManualClock::new(1_000));
+        let dir = ResolvingLocationDirectory::with_clock(
+            Arc::new(StaticFetch),
+            LocationResolverConfig {
+                workers: 1,
+                ..LocationResolverConfig::default()
+            },
+            clock,
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        dir.set_on_resolved(Box::new(move |job_id| {
+            assert_ne!(job_id, id1, "hook panics on first id");
+            let _ = tx.send(job_id);
+        }));
+
+        assert_eq!(dir.lookup(id1), None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(dir.stats().fetches_ok == 1 && dir.stats().pending == 0) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(dir.lookup(id1), Some(make_entry(88, 1)));
+        assert_eq!(dir.stats().fetches_ok, 1);
+        assert_eq!(dir.stats().fetches_failed, 0);
+
+        // The single resolver thread survived the panicking hook and resolves id2 afterwards.
+        assert_eq!(dir.lookup(id2), None);
+        let woke = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("surviving thread must resolve second id and invoke hook");
+        assert_eq!(woke, id2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while dir.stats().pending != 0 {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(dir.lookup(id2), Some(make_entry(89, 1)));
+        assert_eq!(dir.stats().fetches_ok, 2);
     }
 }
