@@ -17,9 +17,11 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_arch::arm64::{FpState, Regs, UserPtRegs};
 use rvisor_kernel_core::LockLevel;
-use rvisor_kernel_core::kind::{AddressSpace, Credentials, FdTable, FsContext, Namespace};
+use rvisor_kernel_core::kind::{
+    AddressSpace, Credentials, FdTable, FsContext, Namespace, Task, ThreadGroup,
+};
 use rvisor_kernel_table::{
-    DeferredList, GlobalLock, Handle, OwnershipState, Plain, QuiescenceDomain,
+    DeferredList, GlobalLock, Handle, OwnershipState, Plain, QuiescenceDomain, RegisteredThread,
 };
 use rvisor_kernel_task::{
     ClockId, DefaultSignalAction, DeferredAction, SignalDisposition, StopTheWorldCoordinator,
@@ -967,4 +969,104 @@ fn unit_regs_fp_handles_fork_copy_and_forced_fault() {
 
     let _ = tasks.exit_task(child.owner, 0, &thread);
     let _ = tasks.exit_task(owner, 0, &thread);
+}
+
+/// One thread waits for `SIGUSR1` and another sends it. The sender spins on the
+/// round counter, so the send lands anywhere between the waiter opening the
+/// round and its sleep. With `unblock_in_round` the waiter starts each round
+/// with the signal blocked and unblocks it just before waiting, the way
+/// `rt_sigtimedwait`, `rt_sigsuspend` and `ppoll` do. A lost wake-up ends the
+/// round at the deadline, where the wait still reports the signal, so the test
+/// times each round.
+fn signal_races_waiter(
+    unblock_in_round: bool,
+    send: impl Fn(&TaskTables, Handle<Task>, Handle<ThreadGroup>, &RegisteredThread),
+) {
+    const ROUNDS: usize = 10_000;
+    const DEADLINE: Duration = Duration::from_secs(20);
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let main_thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let init = tasks
+        .spawn_init_process(&main_thread, TaskHandleSet::default())
+        .unwrap();
+    let (task, tg) = (init.task, init.thread_group);
+    let mut owner = init.owner;
+    let opened = Arc::new(AtomicUsize::new(0));
+
+    let t_tasks = Arc::clone(&tasks);
+    let t_domain = Arc::clone(&domain);
+    let t_opened = Arc::clone(&opened);
+    let waiter = thread::spawn(move || {
+        let mut reg = t_domain.register();
+        for round in 0..ROUNDS {
+            if unblock_in_round {
+                t_tasks.set_blocked_mask(&mut owner, SigSet::of(SIGUSR1));
+            }
+            let began = Instant::now();
+            t_opened.store(round + 1, Ordering::Release);
+            for _ in 0..(round / 64) % 64 {
+                core::hint::spin_loop();
+            }
+            t_tasks.set_blocked_mask(&mut owner, SigSet::EMPTY);
+            let ticket = t_tasks.prepare_wait(task);
+            let deadline = t_tasks
+                .clock_rebase()
+                .deadline_after(ClockId::Monotonic, DEADLINE.as_nanos() as u64);
+            let res = t_tasks.wait_with_ticket(
+                &owner,
+                &mut reg,
+                ticket,
+                WaitKind::Interruptible,
+                Some(deadline),
+            );
+            assert_eq!(res, WaitResult::InterruptedBySignal, "round {round}");
+            assert!(began.elapsed() < DEADLINE, "round {round}: wake-up lost");
+            let delivered = t_tasks.dequeue_deliverable_signal(&owner, &reg);
+            assert_eq!(delivered.map(|d| d.signo), Some(SIGUSR1), "round {round}");
+        }
+        let _ = t_tasks.exit_task(owner, 0, &reg);
+    });
+
+    'rounds: for round in 0..ROUNDS {
+        let mut spins = 0u32;
+        while opened.load(Ordering::Acquire) <= round {
+            if waiter.is_finished() {
+                break 'rounds;
+            }
+            spins += 1;
+            if spins.is_multiple_of(256) {
+                thread::yield_now();
+            }
+            core::hint::spin_loop();
+        }
+        for _ in 0..round % 64 {
+            core::hint::spin_loop();
+        }
+        send(&tasks, task, tg, &main_thread);
+    }
+    waiter.join().unwrap();
+}
+
+#[test]
+fn stress_task_signal_is_not_lost_against_a_waiter_going_to_sleep() {
+    for unblock_in_round in [false, true] {
+        signal_races_waiter(unblock_in_round, |tasks, task, _, thread| {
+            tasks
+                .queue_task_signal(task, SIGUSR1, SigInfo::default(), thread)
+                .unwrap();
+        });
+    }
+}
+
+#[test]
+fn stress_group_signal_is_not_lost_against_a_waiter_going_to_sleep() {
+    for unblock_in_round in [false, true] {
+        signal_races_waiter(unblock_in_round, |tasks, _, tg, thread| {
+            tasks
+                .queue_group_signal(tg, SIGUSR1, SigInfo::default(), thread)
+                .unwrap();
+        });
+    }
 }

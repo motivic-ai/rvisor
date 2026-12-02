@@ -16,6 +16,8 @@ use rvisor_protocol::{HostArch, JobId, JobRuntime, JobTier, WorkerId};
 
 fn base_worker(worker_id: WorkerId) -> WorkerHardwareProfile {
     WorkerHardwareProfile {
+        vivid: false,
+        vivid_partial_restore: false,
         worker_id,
         arch: HostArch::X86_64,
         cpu_caps: 0b1111,
@@ -269,7 +271,7 @@ fn sensitive_numa_pool_enforces_strict_bidirectional_isolation() {
 }
 
 #[test]
-fn reserved_vivid_runtime_fails_hard_feasibility_and_is_not_placed() {
+fn bursting_vivid_placement_requires_both_capabilities() {
     let estimator = EqPeakHoldEstimator::default();
     let mut worker = WorkerCapacityLedger::new(base_worker(1));
     let mut job = on_demand_job(1_000, 1_000, 1_024, 1_024);
@@ -281,10 +283,50 @@ fn reserved_vivid_runtime_fails_hard_feasibility_and_is_not_placed() {
     );
     assert!(
         worker
-            .place_job(JobId::new(0, 9), job, &estimator, 0)
+            .place_job(JobId::new(0, 9), job.clone(), &estimator, 0)
             .is_err()
     );
     assert_eq!(worker.job_count(), 0);
+    worker.profile.vivid = true;
+    assert_eq!(
+        worker
+            .place_job(JobId::new(0, 10), job.clone(), &estimator, 0)
+            .unwrap_err(),
+        FeasibilityReject::UnsupportedRuntime(JobRuntime::Vivid)
+    );
+    worker.profile.vivid_partial_restore = true;
+    worker
+        .place_job(JobId::new(0, 10), job, &estimator, 0)
+        .unwrap();
+    assert_eq!(worker.job_count(), 1);
+}
+
+#[test]
+fn bursting_fallback_selects_the_vivid_worker_before_comparing_headroom() {
+    let mut ctx = BurstPlacementContext {
+        job_id: JobId::new(0, 1),
+        constraints: JobPlacementConstraints {
+            runtime: JobRuntime::Vivid,
+            ..on_demand_job(1000, 2000, 1024, 2048)
+        },
+        workers: vec![
+            WorkerCapacityLedger::new(base_worker(1)),
+            WorkerCapacityLedger::new(WorkerHardwareProfile {
+                vivid: true,
+                allocatable_ram_mib: 4096,
+                ..base_worker(2)
+            }),
+        ],
+        estimator: Arc::new(EqPeakHoldEstimator::default()),
+        now_unix_ms: 0,
+        rng_seed: 1,
+    };
+    let fallback = BuiltinPlacementFallback::default();
+    assert_eq!(fallback.evaluate(&ctx), None);
+    ctx.workers[1].profile.vivid_partial_restore = true;
+    assert_eq!(fallback.evaluate(&ctx), Some(2));
+    ctx.constraints.runtime = JobRuntime::Rvisor;
+    assert_eq!(fallback.evaluate(&ctx), Some(1));
 }
 
 #[test]

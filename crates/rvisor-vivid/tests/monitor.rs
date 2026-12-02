@@ -16,6 +16,7 @@ mod x86_64_linux {
 
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::Kvm;
+    use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{
         Attempt, BlobId, CONSOLE_PROTOCOL_VERSION, ExitReason, FrameHeader, JobId,
         MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
@@ -23,7 +24,7 @@ mod x86_64_linux {
         WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
         WardenTerminate,
     };
-    use rvisor_vivid::monitor::error_codes;
+    use rvisor_vivid::monitor::{error_codes, probe_kvm};
     use rvisor_warden_control::{
         DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, error_codes as control_error_codes, read_frame,
         write_frame,
@@ -120,14 +121,95 @@ mod x86_64_linux {
         env!("CARGO_BIN_EXE_rvisor-vivid-monitor")
     }
 
-    fn kvm_and_fixture() -> Option<(PathBuf, PathBuf)> {
+    fn kvm_available() -> bool {
         match Kvm::open() {
-            Ok(_) => {}
-            Err(PlatformError::Unsupported) => {
-                eprintln!("skipping Vivid monitor test: /dev/kvm is not available on this host");
-                return None;
-            }
+            Ok(_) => true,
+            Err(PlatformError::Unsupported) => false,
             Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
+        }
+    }
+
+    /// Checks a probe's exit status, its line and its reasons, and returns the reason for `kvm`
+    /// and for `userfaultfd`: `None` where the line says 1. Lines on standard error that are not
+    /// the monitor's (a loader's warning) are passed over.
+    fn probe_report(context: &str, run: (ExitStatus, String, String)) -> [Option<String>; 2] {
+        let (status, stdout, stderr) = run;
+        assert_eq!(status.code(), Some(0), "{context}: {stderr}");
+        let bits = stdout
+            .strip_prefix("kvm=")
+            .and_then(|rest| rest.strip_suffix(" arch=x86_64\n"))
+            .and_then(|rest| rest.split_once(" userfaultfd="));
+        let Some((kvm, userfaultfd)) = bits else {
+            panic!("{context}: {stdout:?}")
+        };
+        let mut reasons = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("rvisor-vivid-monitor: "));
+        let report = [("kvm: ", kvm), ("userfaultfd: ", userfaultfd)].map(|(key, bit)| match bit {
+            "1" => None,
+            "0" => match reasons.next().and_then(|line| line.strip_prefix(key)) {
+                Some(reason) if !reason.is_empty() => Some(reason.to_owned()),
+                _ => panic!("{context}: no reason for {key}0: {stderr}"),
+            },
+            _ => panic!("{context}: {stdout:?}"),
+        });
+        assert_eq!(reasons.next(), None, "{context}: {stderr}");
+        report
+    }
+
+    /// The binary's line says what the two library probes say in this process.
+    #[test]
+    fn probe_reports_host_capabilities() {
+        let expected = [probe_kvm().is_ok(), probe_userfaultfd().is_ok()];
+        let run =
+            ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        let report = probe_report("host", run);
+        assert_eq!(
+            report.each_ref().map(Option::is_none),
+            expected,
+            "{report:?}"
+        );
+    }
+
+    /// A probe that runs out of descriptors says `kvm=0` and gives errno 24 as the reason,
+    /// whichever step ran out. The child closes descriptors 3 to 9, so under a limit of `n` it
+    /// has exactly `n - 3` free whatever the test harness passed down. Two are too few for
+    /// `/dev/kvm`, a VM and a vCPU; how many are enough is the machine builder's business and is
+    /// not asserted. The probe without a limit says whether this host builds a machine at all.
+    #[test]
+    fn probe_says_kvm_0_when_it_runs_out_of_descriptors() {
+        let run =
+            ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        if let [Some(reason), _] = probe_report("no limit", run) {
+            eprintln!("skipping the descriptor limits: this host builds no machine ({reason})");
+            return;
+        }
+        for limit in 4..=10 {
+            let child = Command::new("sh")
+                .args([
+                    "-c",
+                    "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ulimit -n \"$1\" && exec \"$0\" --probe",
+                ])
+                .arg(monitor_bin())
+                .arg(limit.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn sh");
+            let run = ChildGuard { child: Some(child) }
+                .wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+            match &probe_report(&format!("limit {limit}"), run)[0] {
+                None => assert!(limit > 5, "a machine built with {} descriptors", limit - 3),
+                Some(reason) => assert!(reason.contains("errno 24"), "limit {limit}: {reason}"),
+            }
+        }
+    }
+
+    fn kvm_and_fixture() -> Option<(PathBuf, PathBuf)> {
+        if !kvm_available() {
+            eprintln!("skipping Vivid monitor test: /dev/kvm is not available on this host");
+            return None;
         }
 
         if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
