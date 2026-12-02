@@ -1993,12 +1993,55 @@ impl TaskTables {
     }
 
     /// Set a task's blocked signal mask directly (always strips `SIGKILL`/`SIGSTOP`).
+    /// A group signal that the task blocks from now on is offered to the group's other
+    /// threads (Linux `retarget_shared_pending`).
     #[inline]
     pub fn set_blocked_mask(&self, owner: &mut PrivateOwner<Task>, mask: SigSet) {
         let clean = mask.without_uncatchable();
-        self.task_private.get_mut(owner).blocked_mask = clean.0;
+        let st = self.task_private.get_mut(owner);
+        let newly_blocked = clean.0 & !st.blocked_mask;
+        st.blocked_mask = clean.0;
         if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
             a.blocked_mask.store(clean.0, Ordering::Release);
+        }
+        if newly_blocked != 0 {
+            self.retarget_group_pending(owner.handle(), newly_blocked);
+        }
+    }
+
+    /// `queue_group_signal` may have chosen `task` as the thread to take a signal from a
+    /// mask it read before `task` blocked that signal. Wake the sleepers that still take it.
+    fn retarget_group_pending(&self, task: Handle<Task>, newly_blocked: u64) {
+        // Pairs with `queue_group_signal`: it publishes pending, fences, then reads masks.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let Some(tg) = self.task_tg_owner.owner_of(&self.tasks, task) else {
+            return;
+        };
+        let pending = self
+            .tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
+        let mut stranded = pending & newly_blocked;
+        if stranded == 0 {
+            return;
+        }
+        let Some(tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+            return;
+        };
+        let mut cur = tg_guard.read(&self.tg_tasks).head;
+        while cur.is_valid() && stranded != 0 {
+            let next = self
+                .task_tg_links
+                .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            let takes = self
+                .task_atomics
+                .get_guarded(&self.tasks, cur)
+                .map_or(0, |a| stranded & !a.blocked_mask.load(Ordering::Acquire));
+            if cur != task && takes != 0 && self.waiters.wake_signal(cur) {
+                stranded &= !takes;
+            }
+            cur = next;
         }
     }
 
@@ -2267,7 +2310,8 @@ impl TaskTables {
     ///   private queue (returns `Ok(false)` when coalesced or ignored).
     /// - Real-time signals (`32..=64`) are appended FIFO preserving `info`,
     ///   returning `Err(Errno::EAGAIN)` if the RT queue limit is reached.
-    /// - Wakes `task` if the signal is currently unblocked (or `SIGKILL`/`SIGSTOP`).
+    /// - Wakes `task` from an interruptible wait; the waiter goes back to sleep if it
+    ///   blocks the signal.
     pub fn queue_task_signal(
         &self,
         task: Handle<Task>,
@@ -2460,9 +2504,9 @@ impl TaskTables {
                 .store(pending.pending_mask().0, Ordering::Release);
         }
 
-        if is_uncatchable(signo) || !blocked.contains(signo) {
-            let _ = self.waiters.wake_signal(task);
-        }
+        // Not gated on `blocked`: it was read before the store above, and a waiter that
+        // unblocked `signo` since then may already have seen nothing pending.
+        let _ = self.waiters.wake_signal(task);
 
         drop(tg_guard);
         self.notify_signalfd(tg, Some(task), signo, thread);

@@ -229,7 +229,6 @@ fn start_router(backend_addr: SocketAddr, auth: Arc<HashedServiceAuth>) -> Servi
     let pool = Arc::new(ServicePool::new(
         "ws-revoke-test".to_owned(),
         42,
-        1,
         BalancingPolicy::RoundRobin,
         false,
     ));

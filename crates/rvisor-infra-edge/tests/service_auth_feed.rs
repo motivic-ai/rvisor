@@ -224,7 +224,6 @@ fn feed_admits_issued_tokens_and_denies_after_revoke_non_200_and_staleness() {
     let pool = Arc::new(ServicePool::new(
         SERVICE.into(),
         TENANT,
-        1,
         BalancingPolicy::LeastInFlight,
         true,
     ));
@@ -387,7 +386,6 @@ fn host_check_refuses_non_dns_and_oversized_hosts_without_a_lookup() {
     let pool = Arc::new(ServicePool::new(
         SERVICE.into(),
         TENANT,
-        1,
         BalancingPolicy::LeastInFlight,
         false,
     ));
@@ -455,7 +453,6 @@ fn service_tokens_are_stripped_before_the_replica() {
     let pool = Arc::new(ServicePool::new(
         SERVICE.into(),
         TENANT,
-        1,
         BalancingPolicy::LeastInFlight,
         false,
     ));
@@ -574,7 +571,6 @@ impl TtlDirectory {
         Ok(ResolvedService {
             service_id: SERVICE.into(),
             tenant_id: TENANT,
-            network_id: 1,
             exposure: ExposureMode::SharedProxy,
             matched_hostname: REAL_HOST.into(),
             is_custom_domain: false,
@@ -621,7 +617,6 @@ fn router_with_hosts(hosts: Arc<dyn IngressDirectory>, per_sec: u32) -> io::Resu
     let pool = Arc::new(ServicePool::new(
         SERVICE.into(),
         TENANT,
-        1,
         BalancingPolicy::LeastInFlight,
         false,
     ));
@@ -720,7 +715,6 @@ fn junk_host_flood_does_not_starve_this_services_hosts() {
         pool: Arc::new(ServicePool::new(
             SERVICE.into(),
             TENANT,
-            1,
             BalancingPolicy::LeastInFlight,
             false,
         )),
@@ -818,7 +812,6 @@ impl DynamicHostDirectory {
             pool: Arc::new(ServicePool::new(
                 SERVICE.into(),
                 TENANT,
-                1,
                 BalancingPolicy::LeastInFlight,
                 false,
             )),
@@ -829,7 +822,6 @@ impl DynamicHostDirectory {
         ResolvedService {
             service_id: service_id.into(),
             tenant_id,
-            network_id: 1,
             exposure: ExposureMode::SharedProxy,
             matched_hostname: host.into(),
             is_custom_domain: false,
@@ -883,7 +875,6 @@ fn router_with_seeded_hosts(
     let pool = Arc::new(ServicePool::new(
         SERVICE.into(),
         TENANT,
-        1,
         BalancingPolicy::LeastInFlight,
         false,
     ));
