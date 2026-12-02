@@ -1570,7 +1570,7 @@ fn control_socket_applies_spec_cwd_and_refuses_missing_cwd() {
     start_cold_boot(&mut conn, bad_cwd_spec);
     match read_warden_frame(&mut conn) {
         WardenControlMessage::Error { message, .. } => {
-            assert!(message.contains("cwd"), "error should name the cwd: {message}");
+            assert!(message.contains("chdir /no-such-dir"), "{message}");
         }
         other => panic!("expected Error for missing cwd, got {other:?}"),
     }
