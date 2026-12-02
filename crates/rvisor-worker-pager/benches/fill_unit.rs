@@ -25,9 +25,7 @@ use rvisor_blob::{
     LeafManifest, MemoryStore,
 };
 use rvisor_protocol::JobId;
-use rvisor_worker_pager::{
-    CacheConfig, PagerBlobStore, PagerCache, PagerCacheBlobStore, file_charge,
-};
+use rvisor_worker_pager::{CacheConfig, PagerBlobStore, PagerCache, PagerCacheBlobStore};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -40,6 +38,7 @@ const SHORT_LEN: usize = 100 * KIB;
 const TAIL_LEN: usize = 5 * MIB + 12 * KIB;
 const SCATTERED_TOUCHES: usize = 256;
 const WAITERS: usize = 8;
+const JOB: JobId = JobId::new(1, 1);
 /// The delayed upstream: a round trip, and a link of about 250 MB/s.
 const DELAY_PER_REQUEST: Duration = Duration::from_millis(5);
 const DELAY_NS_PER_BYTE: u64 = 4;
@@ -189,7 +188,7 @@ fn open(fx: &Fixture, dir: &Path, unit: usize, label: &str) -> PagerCacheBlobSto
     config.max_cache_bytes = 8 << 30;
     let cache = PagerCache::open(config, Arc::clone(&fx.upstream) as Arc<dyn PagerBlobStore>)
         .expect("open cache");
-    PagerCacheBlobStore::new(Arc::new(cache), JobId::new(1, 1))
+    PagerCacheBlobStore::new(Arc::new(cache), JOB)
 }
 
 fn read(store: &PagerCacheBlobStore, blob: &Blob, offset: usize, len: usize) {
@@ -372,10 +371,10 @@ fn run_unit(unit: usize, repeats: usize, dir: &Path) {
                 second.push(pass(&store, &fx, touches));
                 if row == "short_blobs_64x100kib" && repeat == 0 {
                     println!(
-                        "unit={unit} upstream={upstream} row={row}_charge stored_bytes={} cache_accounted_bytes={} job_charge_bytes={}",
+                        "unit={unit} upstream={upstream} row={row}_charge stored_bytes={} cache_accounted_bytes={} job_charged_bytes={}",
                         SHORT_BLOBS * SHORT_LEN,
                         store.cache().stats().accounted_bytes,
-                        SHORT_BLOBS as u64 * file_charge(SHORT_LEN as u64, unit as u64)
+                        store.cache().job_charged_bytes(JOB)
                     );
                 }
             }
