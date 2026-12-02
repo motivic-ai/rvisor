@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_log::{JobQueryStatus, JobState};
 use rvisor_protocol::{
-    AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, JobCreateRequest,
-    JobId, JobKind, RECORD_VERSION, SnapshotMode, SnapshotStatus,
+    AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, HashAlgorithm,
+    JobCreateRequest, JobId, JobKind, RECORD_VERSION, SnapshotMode, SnapshotStatus,
 };
 use rvisor_rpc::edge::{
     self, CreateSandboxRequest, CreateSandboxResponse, ExecStreamChunk, ExecStreamRequest,
@@ -418,7 +418,7 @@ impl ApiRpcHandler {
             return Ok(CreateSandboxResponse {
                 job_shard: outcome.job_id.shard,
                 job_seq: outcome.job_id.sequence,
-                state: to_rpc_state(ready_status.state),
+                state: to_rpc_state(ready_status.state, ready_status.exit.map(|e| e.reason)),
                 deduplicated: outcome.deduplicated,
                 worker_id: worker_id.unwrap_or(0),
                 attempt: attempt.map_or(0, |a| a.0),
@@ -441,7 +441,7 @@ impl ApiRpcHandler {
                 return Ok(CreateSandboxResponse {
                     job_shard: outcome.job_id.shard,
                     job_seq: outcome.job_id.sequence,
-                    state: to_rpc_state(q.state),
+                    state: to_rpc_state(q.state, q.exit.map(|e| e.reason)),
                     deduplicated: true,
                     worker_id: worker_id.unwrap_or(0),
                     attempt: attempt.map_or(0, |a| a.0),
@@ -565,7 +565,7 @@ impl ApiRpcHandler {
             sandboxes.push(SandboxRecord {
                 job_shard: job.job_id.shard,
                 job_seq: job.job_id.sequence,
-                state: to_rpc_state(job.state),
+                state: to_rpc_state(job.state, job.exit_reason),
                 tier: edge::JobTier::OnDemand,
                 preemption: edge::PreemptionOutcome::Move,
                 worker_id: job.worker_id,
@@ -576,6 +576,7 @@ impl ApiRpcHandler {
                 exit_code: job.exit_code.unwrap_or(0),
                 exit_count: u64::from(job.exit_code.is_some()),
                 name,
+                last_snapshot: [0; 32],
             });
         }
 
@@ -1219,7 +1220,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
     SandboxRecord {
         job_shard: status.job_id.shard,
         job_seq: status.job_id.sequence,
-        state: to_rpc_state(status.state),
+        state: to_rpc_state(status.state, status.exit.map(|e| e.reason)),
         tier,
         preemption,
         worker_id: worker_id.unwrap_or(0),
@@ -1230,6 +1231,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
         exit_code: status.exit.map_or(0, |e| e.exit_code),
         exit_count: status.exit_count,
         name,
+        last_snapshot: status.last_snapshot.unwrap_or_default(),
     }
 }
 
@@ -1342,11 +1344,13 @@ const fn to_rpc_preemption(p: rvisor_protocol::PreemptionOutcome) -> edge::Preem
     }
 }
 
-const fn to_rpc_state(s: JobState) -> SandboxState {
-    match s {
-        JobState::Pending | JobState::Placed => SandboxState::Pending,
-        JobState::Running => SandboxState::Running,
-        JobState::Exited => SandboxState::Exited,
+/// As `sandbox_state_str`: a job whose last exit is `Moved` is stopped and resumable.
+const fn to_rpc_state(s: JobState, exit: Option<ExitReason>) -> SandboxState {
+    match (s, exit) {
+        (JobState::Pending | JobState::Placed, _) => SandboxState::Pending,
+        (JobState::Running, _) => SandboxState::Running,
+        (JobState::Exited, Some(ExitReason::Moved)) => SandboxState::Stopped,
+        (JobState::Exited, _) => SandboxState::Exited,
     }
 }
 

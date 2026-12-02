@@ -120,6 +120,31 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(err.status, status)
             self.assertIn("rvrp:Get", str(err))
 
+    def test_a_stopped_record_is_resumable_and_an_exited_one_is_not(self) -> None:
+        edge = rpc.edge
+
+        def info(state: int, **over: object) -> rvisor.SandboxInfo:
+            fields: dict[str, object] = dict(
+                job_shard=0, job_seq=7, state=state, tier=edge.JobTier.ON_DEMAND,
+                preemption=edge.PreemptionOutcome.MOVE, worker_id=0, attempt=0, epoch=0,
+                cpu_millis=0, memory_mib=0, exit_code=0, exit_count=0, name="",
+                last_snapshot=bytes(32),
+            )
+            fields.update(over)
+            wire = edge.SandboxRecord(**fields).encode()
+            return rpc._info_from_record(edge.SandboxRecord.decode(wire))
+
+        stopped = info(edge.SandboxState.STOPPED, exit_count=1, last_snapshot=b"\xab" * 32)
+        self.assertEqual((stopped.state, stopped.last_snapshot), ("stopped", "ab" * 32))
+        self.assertEqual(stopped.exit.reason, rvisor.ExitReason.MOVED)
+
+        exited = info(edge.SandboxState.EXITED, exit_code=3, exit_count=1)
+        self.assertEqual((exited.state, exited.last_snapshot), ("exited", None))
+        self.assertEqual((exited.exit.reason, exited.exit.exit_code), (rvisor.ExitReason.EXITED, 3))
+
+        running = info(edge.SandboxState.RUNNING, last_snapshot=b"\xab" * 32)
+        self.assertEqual((running.state, running.exit, running.last_snapshot), ("running", None, "ab" * 32))
+
     def test_connect_refused_is_transport_error(self) -> None:
         import socket
 

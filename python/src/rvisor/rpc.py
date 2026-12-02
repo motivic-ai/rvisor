@@ -63,6 +63,7 @@ _STATE = {
     edge.SandboxState.PENDING: "pending",
     edge.SandboxState.RUNNING: "running",
     edge.SandboxState.EXITED: "exited",
+    edge.SandboxState.STOPPED: "stopped",
 }
 _SNAPSHOT_MODE = {
     SnapshotMode.FORK: edge.SnapshotMode.FORK,
@@ -364,8 +365,10 @@ def _placement(worker_id: int, attempt: int, epoch: int) -> dict[str, int | None
 
 
 def _info_from_record(r: edge.SandboxRecord) -> SandboxInfo:
-    """`RVRP` records carry `exit_code`/`exit_count` but not the exit reason or timestamp."""
-    exited = r.state == edge.SandboxState.EXITED or r.exit_count > 0
+    """`RVRP` records carry `exit_code`/`exit_count` but not the exit timestamp, and of the exit
+    reason only whether the job stopped (`moved`, resumable) or exited."""
+    stopped = r.state == edge.SandboxState.STOPPED
+    exited = stopped or r.state == edge.SandboxState.EXITED or r.exit_count > 0
     data: dict[str, object] = {
         "job_id": f"{r.job_shard}:{r.job_seq}",
         "state": _STATE[r.state],
@@ -374,5 +377,11 @@ def _info_from_record(r: edge.SandboxRecord) -> SandboxInfo:
         **_placement(r.worker_id, r.attempt, r.epoch),
     }
     if exited:
-        data["exit"] = {"exit_code": r.exit_code, "exit_count": max(1, r.exit_count)}
+        data["exit"] = {
+            "reason": "moved" if stopped else "exited",
+            "exit_code": r.exit_code,
+            "exit_count": max(1, r.exit_count),
+        }
+    if any(r.last_snapshot):
+        data["last_snapshot"] = r.last_snapshot.hex()
     return SandboxInfo.from_dict(data)
