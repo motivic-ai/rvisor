@@ -106,6 +106,7 @@ impl WorkerDaemonGuard {
         let tmp = TempDir::new(label);
         let sock_path = tmp.path().join("pager.sock");
         let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+        cfg.fetch_unit_bytes = 256 * 1024;
         cfg.prefetch_workers = prefetch_workers;
         let daemon = PagerDaemon::new(cfg, backing)?;
         daemon.bind_unix(&sock_path)?;

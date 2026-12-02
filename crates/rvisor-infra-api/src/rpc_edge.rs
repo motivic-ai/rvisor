@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_log::{JobQueryStatus, JobState};
 use rvisor_protocol::{
-    AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, JobCreateRequest,
-    JobId, JobKind, RECORD_VERSION, SnapshotMode, SnapshotStatus,
+    AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, HashAlgorithm,
+    JobCreateRequest, JobId, JobKind, RECORD_VERSION, SnapshotMode, SnapshotStatus,
 };
 use rvisor_rpc::edge::{
     self, CreateSandboxRequest, CreateSandboxResponse, ExecStreamChunk, ExecStreamRequest,
@@ -48,8 +48,8 @@ use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TENANT_ID, NotResumable, SnapshotOpError, TerminateOpError, execute_snapshot,
-    execute_terminate, extract_placement_ids, format_job_id, generate_request_id, job_tier_str,
-    manifest_allowed, manifest_not_found, now_unix_ms, resume_target,
+    execute_terminate, extract_placement_ids, generate_request_id, job_tier_str, manifest_allowed,
+    manifest_not_found, now_unix_ms, resume_target,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -230,6 +230,9 @@ impl ApiRpcHandler {
             job_id: req.job_id,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         if req.mode == CreateMode::Resume {
             let target = resume_target(&self.state, auth, req.job_id)
@@ -237,7 +240,7 @@ impl ApiRpcHandler {
                 .ok_or_else(|| {
                     RpcError::new(
                         StatusCode::NotFound,
-                        format!("sandbox {} not found", format_job_id(req.job_id)),
+                        format!("sandbox {} not found", req.job_id),
                     )
                 })?;
             target.resumable().map_err(|refusal| match refusal {
@@ -388,15 +391,12 @@ impl ApiRpcHandler {
                 let msg = if ready_status.failed_message.is_empty() {
                     format!(
                         "sandbox {} failed to become ready (code={})",
-                        format_job_id(outcome.job_id),
-                        ready_status.failed_code
+                        outcome.job_id, ready_status.failed_code
                     )
                 } else {
                     format!(
                         "sandbox {} failed to become ready (code={}): {}",
-                        format_job_id(outcome.job_id),
-                        ready_status.failed_code,
-                        ready_status.failed_message
+                        outcome.job_id, ready_status.failed_code, ready_status.failed_message
                     )
                 };
                 return Err(RpcError::new(StatusCode::Internal, msg));
@@ -418,7 +418,7 @@ impl ApiRpcHandler {
             return Ok(CreateSandboxResponse {
                 job_shard: outcome.job_id.shard,
                 job_seq: outcome.job_id.sequence,
-                state: to_rpc_state(ready_status.state),
+                state: to_rpc_state(ready_status.state, ready_status.exit.map(|e| e.reason)),
                 deduplicated: outcome.deduplicated,
                 worker_id: worker_id.unwrap_or(0),
                 attempt: attempt.map_or(0, |a| a.0),
@@ -441,7 +441,7 @@ impl ApiRpcHandler {
                 return Ok(CreateSandboxResponse {
                     job_shard: outcome.job_id.shard,
                     job_seq: outcome.job_id.sequence,
-                    state: to_rpc_state(q.state),
+                    state: to_rpc_state(q.state, q.exit.map(|e| e.reason)),
                     deduplicated: true,
                     worker_id: worker_id.unwrap_or(0),
                     attempt: attempt.map_or(0, |a| a.0),
@@ -482,7 +482,7 @@ impl ApiRpcHandler {
         if !status.found {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             ));
         }
 
@@ -493,7 +493,7 @@ impl ApiRpcHandler {
         {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             ));
         }
 
@@ -565,7 +565,7 @@ impl ApiRpcHandler {
             sandboxes.push(SandboxRecord {
                 job_shard: job.job_id.shard,
                 job_seq: job.job_id.sequence,
-                state: to_rpc_state(job.state),
+                state: to_rpc_state(job.state, job.exit_reason),
                 tier: edge::JobTier::OnDemand,
                 preemption: edge::PreemptionOutcome::Move,
                 worker_id: job.worker_id,
@@ -576,6 +576,7 @@ impl ApiRpcHandler {
                 exit_code: job.exit_code.unwrap_or(0),
                 exit_count: u64::from(job.exit_code.is_some()),
                 name,
+                last_snapshot: [0; 32],
             });
         }
 
@@ -608,7 +609,7 @@ impl ApiRpcHandler {
             .encode()),
             Err(TerminateOpError::NotFound) => Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             )),
             Err(TerminateOpError::DeadlineExceeded) => Err(RpcError::new(
                 StatusCode::DeadlineExceeded,
@@ -654,14 +655,14 @@ impl ApiRpcHandler {
         let not_found = || {
             RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             )
         };
         let ok = execute_snapshot(job_id, mode, auth, &self.state).map_err(|err| match err {
             SnapshotOpError::NotFound => not_found(),
             SnapshotOpError::NotRunning(st) => RpcError::new(
                 StatusCode::FailedPrecondition,
-                format!("sandbox {} is {st}", format_job_id(job_id)),
+                format!("sandbox {} is {st}", job_id),
             ),
             SnapshotOpError::Refused(status, msg) => {
                 let code = match status {
@@ -742,7 +743,7 @@ impl ApiRpcHandler {
         if !status.found {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(target_job)),
+                format!("sandbox {} not found", target_job),
             ));
         }
         if let AuthIdentity::Tenant(auth_tid) = auth
@@ -752,7 +753,7 @@ impl ApiRpcHandler {
         {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(target_job)),
+                format!("sandbox {} not found", target_job),
             ));
         }
 
@@ -1219,7 +1220,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
     SandboxRecord {
         job_shard: status.job_id.shard,
         job_seq: status.job_id.sequence,
-        state: to_rpc_state(status.state),
+        state: to_rpc_state(status.state, status.exit.map(|e| e.reason)),
         tier,
         preemption,
         worker_id: worker_id.unwrap_or(0),
@@ -1230,6 +1231,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
         exit_code: status.exit.map_or(0, |e| e.exit_code),
         exit_count: status.exit_count,
         name,
+        last_snapshot: status.current_snapshot().unwrap_or_default(),
     }
 }
 
@@ -1342,11 +1344,13 @@ const fn to_rpc_preemption(p: rvisor_protocol::PreemptionOutcome) -> edge::Preem
     }
 }
 
-const fn to_rpc_state(s: JobState) -> SandboxState {
-    match s {
-        JobState::Pending | JobState::Placed => SandboxState::Pending,
-        JobState::Running => SandboxState::Running,
-        JobState::Exited => SandboxState::Exited,
+/// As `sandbox_state_str`: a job whose last exit is `Moved` is stopped and resumable.
+const fn to_rpc_state(s: JobState, exit: Option<ExitReason>) -> SandboxState {
+    match (s, exit) {
+        (JobState::Pending | JobState::Placed, _) => SandboxState::Pending,
+        (JobState::Running, _) => SandboxState::Running,
+        (JobState::Exited, Some(ExitReason::Moved)) => SandboxState::Stopped,
+        (JobState::Exited, _) => SandboxState::Exited,
     }
 }
 

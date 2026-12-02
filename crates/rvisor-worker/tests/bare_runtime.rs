@@ -22,10 +22,10 @@ use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, FrameHeader,
-    JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus,
-    WardenControlMessage, WardenTerminate, WorkerMessage,
+    JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
+    PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
+    TerminateRequest, TerminateStatus, WardenControlMessage, WardenTerminate, WorkerMessage,
 };
 use rvisor_warden_control::ExitJournal;
 
@@ -227,12 +227,15 @@ impl Stack {
             epoch: PlacementEpoch(1),
             source: SpawnSource::Bare { spec: self.spec },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Bare,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }
     }
 
@@ -653,6 +656,7 @@ fn inbound_listen_peer_cannot_spawn_cold_boot_or_bare_jobs() {
     let bare = stack.item(6);
     let mut cold = stack.item(7);
     cold.source = SpawnSource::ColdBoot { spec: stack.spec };
+    cold.runtime = JobRuntime::Rvisor;
     let mut peer = TcpStream::connect(stack.listen_addr()).expect("connect to worker --listen");
     peer.set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -790,6 +794,69 @@ fn inbound_loopback_snapshot_is_looked_up_and_cannot_raise_the_leader_term() {
 
 /// A spec the supervisor cannot start is reported as a failed start with its reason, and
 /// leaves no process, socket or job directory behind.
+/// The source says where a job starts from and the runtime what runs it. An item where the two
+/// disagree is refused as `InvalidSpec`, and one whose runtime this worker does not run as
+/// `UnsupportedBuild`; neither starts anything, and the next item is admitted as usual.
+#[test]
+fn an_item_whose_runtime_and_source_disagree_or_is_not_run_here_is_refused() {
+    let mut stack = Stack::new("rvisor-bare-runtime-byte");
+    stack.start_worker();
+    let mut conn = stack.join(1, 30_000, 5_000);
+
+    let bare_as_rvisor = SpawnItem {
+        runtime: JobRuntime::Rvisor,
+        ..stack.item(30)
+    };
+    let cold_as_bare = SpawnItem {
+        source: SpawnSource::ColdBoot { spec: stack.spec },
+        ..stack.item(31)
+    };
+    let bare_as_vivid = SpawnItem {
+        runtime: JobRuntime::Vivid,
+        ..stack.item(32)
+    };
+    let vivid = SpawnItem {
+        source: SpawnSource::ColdBoot { spec: stack.spec },
+        runtime: JobRuntime::Vivid,
+        ..stack.item(33)
+    };
+    for (item, reason) in [
+        (bare_as_rvisor, RefusalReason::InvalidSpec),
+        (cold_as_bare, RefusalReason::InvalidSpec),
+        (bare_as_vivid, RefusalReason::InvalidSpec),
+        (vivid, RefusalReason::UnsupportedBuild),
+    ] {
+        send(
+            &mut conn,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![item],
+            }),
+            12,
+        );
+        let reply = expect(&mut conn, |m| {
+            matches!(m, WorkerMessage::SpawnAdmitReply(_))
+        });
+        let WorkerMessage::SpawnAdmitReply(reply) = reply else {
+            unreachable!()
+        };
+        assert_eq!(reply.job_id, item.job_id);
+        assert_eq!(
+            reply.decision,
+            AdmitDecision::Refused(reason),
+            "{:?} from {:?}",
+            item.runtime,
+            item.source
+        );
+        let (job_dir, _, warden_sock) = stack.paths(&item);
+        assert!(!job_dir.exists() && !warden_sock.exists());
+    }
+
+    let pid = stack.spawn_ready(&mut conn, stack.item(34), 1);
+    assert!(alive(pid));
+}
+
 #[test]
 fn bare_specs_that_cannot_start_fail_with_a_reason_and_leave_nothing() {
     let mut stack = Stack::new("rvisor-bare-refuse");

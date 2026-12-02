@@ -14,11 +14,13 @@ use crate::machine::{BootParams, ExitAction, SharedState, VividArch};
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::output::lock_unpoison;
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
-use crate::x86_64::layout::{KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, ram_regions, virtio_mmio_addr};
+use crate::x86_64::layout::{
+    KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, device_memory_start, ram_regions, virtio_mmio_addr,
+};
 
 pub use crate::machine::{
-    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, MachineConfig,
-    MachineExit,
+    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, LazyMapped,
+    MachineConfig, MachineExit, Mapped, MappedMemory, MappedPrepare, MappedResolver, MappedSink,
 };
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 
@@ -149,6 +151,7 @@ fn handle_pio(
 impl VividArch for X86_64 {
     const MAX_VCPUS: u8 = MAX_VCPUS;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
+    const DEVICE_MEMORY_END: u64 = u64::MAX;
     const SNAPSHOT_MAGIC: &'static [u8; 8] = b"RVVMDX64";
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
@@ -166,6 +169,10 @@ impl VividArch for X86_64 {
 
     fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {
         virtio_mmio_addr(index)
+    }
+
+    fn device_memory_start(ram_bytes: u64) -> Option<GuestAddress> {
+        device_memory_start(ram_bytes)
     }
 
     fn virtio_irq_line(irqchip: &Self::IrqChip, index: u32) -> Option<u32> {

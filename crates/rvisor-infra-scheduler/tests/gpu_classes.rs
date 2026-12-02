@@ -46,6 +46,8 @@ fn make_gpu_probe(gpu_count: u16, gpu_classes: Vec<GpuSlotClass>) -> HostProbe {
         total_memory_mib: 65_536,
         total_cpu_millis: 16_000,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable: false,
         reclaim_notice_ms: 0,
         gpu_count,
@@ -125,6 +127,9 @@ fn sample_job_request() -> JobCreateRequest {
         spec_digest: [0u8; 32],
         expected_incarnation: 0,
         affinity_hint: AffinityHint::default(),
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -143,6 +148,7 @@ fn scheduler_accepts_join_gpu_classes_v4_negotiates_session_protocol_and_filters
         max_protocol_version: PROTOCOL_VERSION,
         identity: "gpu-h100-worker".into(),
         listen_addr: "10.0.1.1:9100".into(),
+        tunnel_addr: String::new(),
         probe: make_gpu_probe(5, h100_slots.clone()),
     });
     let frame1 = join1
@@ -174,6 +180,7 @@ fn scheduler_accepts_join_gpu_classes_v4_negotiates_session_protocol_and_filters
         max_protocol_version: PROTOCOL_VERSION,
         identity: "gpu-l4-worker".into(),
         listen_addr: "10.0.1.2:9100".into(),
+        tunnel_addr: String::new(),
         probe: make_gpu_probe(2, l4_slots.clone()),
     });
     let frame2 = join2
@@ -401,6 +408,7 @@ fn membership_bridge_propagates_gpu_classes_into_worker_table_and_filters() {
         worker_id: 10,
         identity: "mem-h100".into(),
         listen_addr: "10.0.2.10:9100".into(),
+        tunnel_addr: String::new(),
         probe: make_gpu_probe(5, h100_slots.clone()),
         locality: MembershipLocality::new("us-west-2", "usw2-az1", "vpc-gpu"),
         lease_term: LeaseTerm(1),
@@ -415,6 +423,7 @@ fn membership_bridge_propagates_gpu_classes_into_worker_table_and_filters() {
         worker_id: 20,
         identity: "mem-l4".into(),
         listen_addr: "10.0.2.20:9100".into(),
+        tunnel_addr: String::new(),
         probe: make_gpu_probe(2, l4_slots.clone()),
         locality: MembershipLocality::new("us-west-2", "usw2-az1", "vpc-gpu"),
         lease_term: LeaseTerm(2),
@@ -1154,6 +1163,7 @@ fn table_and_filter_exact_class_matching_rejects_mismatched_short_and_legacy() {
         tunnel_key: [0x10; 32],
         telemetry_interval_ms: 5_000,
         status: WorkerStatus::Active,
+        tunnel_addr: String::new(),
     };
     bridge.apply_snapshot(
         &[

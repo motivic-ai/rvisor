@@ -29,7 +29,7 @@ use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_LEASE_MARGIN_MS,
     MIN_LEASE_MARGIN_MS, NodeId, RaftConfig, RaftNode, WalDurability,
 };
-use rvisor_infra_svid::SvidRoleKind;
+use rvisor_infra_svid::{DataGrantVerifier, SvidRoleKind, parse_data_grant_key_file};
 #[cfg(unix)]
 use rvisor_infra_svid::{
     PemReloadOutcome, PemReloadTrigger, PemSvidReloadHandle, PemSvidReloader, spawn_pem_reloader,
@@ -79,6 +79,7 @@ struct CliArgs {
     durability: DurabilityMode,
     raft: Option<RaftArgs>,
     tls: Option<TlsArgs>,
+    grant_keys: Option<PathBuf>,
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
     max_connections: usize,
@@ -122,7 +123,8 @@ fn usage() -> &'static str {
        --tls-shard <shard>              Expected SPIFFE log shard segment (default: data)\n\
        --tls-server-name <sni>          TLS SNI server name for outbound peer links (default: rvisor-data.internal)\n\
        --tls-client-roles <csv>         Comma-separated allowed RVDT client roles (default: worker,switch,edge,api,scheduler,log,membership,autoscaler)\n\
-       --tls-reload-interval-ms <ms>    On-disk SVID PEM hot-reload poll interval in ms (default: 5000, 0 disables; Unix SIGHUP always triggers immediate reload)\n\n\
+       --tls-reload-interval-ms <ms>    On-disk SVID PEM hot-reload poll interval in ms (default: 5000, 0 disables; Unix SIGHUP always triggers immediate reload)\n\
+       --data-grant-keys <file>         Keys that sign job grants, one `<kid>:<64 hex>` line each; a worker peer then needs a grant naming audience `<trust domain>/<shard>` (requires --tls-*)\n\n\
      Certificate rotation: while --tls-* is enabled, --tls-cert, --tls-key, and --tls-trust-bundle\n\
      are reloaded from disk on --tls-reload-interval-ms (unless 0) and on Unix SIGHUP without\n\
      dropping connections or restarting listeners. Invalid, mismatched, or wrong-role/region/shard\n\
@@ -194,6 +196,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut tls_shard: Option<String> = None;
     let mut tls_server_name: Option<String> = None;
     let mut tls_client_roles: Option<String> = None;
+    let mut grant_keys: Option<PathBuf> = None;
     let mut tls_reload_interval_ms: Option<u64> = None;
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
@@ -340,6 +343,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--tls-shard" => tls_shard = Some(next_val()?),
             "--tls-server-name" => tls_server_name = Some(next_val()?),
             "--tls-client-roles" => tls_client_roles = Some(next_val()?),
+            "--data-grant-keys" => grant_keys = Some(PathBuf::from(next_val()?)),
             "--tls-reload-interval-ms" => {
                 let v = next_val()?;
                 let ms = v
@@ -502,6 +506,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         None
     };
 
+    if grant_keys.is_some() && tls.is_none() {
+        return Err(
+            "--data-grant-keys requires --tls-*: a grant is presented by a worker's SVID".into(),
+        );
+    }
+
     Ok(Some(CliArgs {
         listen,
         state_dir,
@@ -512,6 +522,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         durability: resolved_durability,
         raft,
         tls,
+        grant_keys,
         remote_regions,
         blob_spill_threshold,
         max_connections,
@@ -787,6 +798,17 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("failed to initialize data service: {e}"))?,
     );
 
+    if let (Some(path), Some(tls)) = (&cli.grant_keys, &cli.tls) {
+        let keys = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| parse_data_grant_key_file(&text).map_err(|e| e.to_string()))
+            .map_err(|e| format!("failed to load --data-grant-keys {}: {e}", path.display()))?;
+        service.require_grants(
+            DataGrantVerifier::new(keys),
+            format!("{}/{}", tls.trust_domain, tls.shard),
+        );
+    }
+
     let endpoint = ListenEndpoint::parse(&cli.listen)
         .map_err(|e| format!("invalid --listen endpoint: {e}"))?;
     let mut server = DataServer::bind(endpoint, service)
@@ -858,6 +880,12 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Option<CliArgs>, String> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         parse_args(&owned)
+    }
+
+    #[test]
+    fn grant_keys_need_tls() {
+        let err = parse(&["--data-grant-keys", "keys.txt"]).err().unwrap();
+        assert!(err.contains("--data-grant-keys requires --tls-*"), "{err}");
     }
 
     #[test]

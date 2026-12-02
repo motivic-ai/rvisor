@@ -172,7 +172,7 @@ impl FdTable {
             if !h.is_valid() {
                 return Err(Errno::EBADF);
             }
-            if files.try_pin_external(&pin, h) {
+            if files.try_pin_external_nonzero(&pin, h) {
                 return Ok(PinnedFile(h));
             }
             // Racing close or dup2 killed `h`: check whether the slot was replaced.
@@ -301,7 +301,7 @@ impl FdTable {
         let new_fd = self.find_free_fd_locked(start, meta.nofile_limit)?;
         {
             let pin = thread.pin();
-            if !files.try_pin_external(&pin, file) {
+            if !files.try_pin_external_nonzero(&pin, file) {
                 return Err(Errno::EBADF);
             }
         }
@@ -400,7 +400,7 @@ impl FdTable {
 
         {
             let pin = thread.pin();
-            if !files.try_pin_external(&pin, file) {
+            if !files.try_pin_external_nonzero(&pin, file) {
                 return Err(Errno::EBADF);
             }
         }
@@ -564,7 +564,7 @@ impl FdTable {
                 let fd_flags = src_slot.fd_flags.load(Ordering::Acquire);
                 let ok = {
                     let pin = thread.pin();
-                    files.try_pin_external(&pin, h)
+                    files.try_pin_external_nonzero(&pin, h)
                 };
                 if !ok {
                     continue;

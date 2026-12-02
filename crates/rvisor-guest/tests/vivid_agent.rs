@@ -121,6 +121,7 @@ impl Drop for PidGuard {
 
 struct AgentSession {
     client: Option<UnixStream>,
+    introduced: bool,
     done_rx: mpsc::Receiver<Result<(), AgentError>>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -141,6 +142,7 @@ impl AgentSession {
         });
         Self {
             client: Some(client),
+            introduced: false,
             done_rx,
             handle: Some(handle),
         }
@@ -161,7 +163,7 @@ impl AgentSession {
         );
         let (hdr, msg) = recv_frame(self.client()).expect("expected HelloAck frame");
         assert_eq!(hdr.correlation_id, correlation_id);
-        match msg {
+        let version = match msg {
             WardenControlMessage::HelloAck {
                 negotiated_protocol_version,
             } => {
@@ -170,7 +172,14 @@ impl AgentSession {
                 negotiated_protocol_version
             }
             other => panic!("expected HelloAck, got {other:?}"),
+        };
+        // The agent says what it is once, after the first HelloAck of the session.
+        if !std::mem::replace(&mut self.introduced, true) {
+            let (hdr, msg) = recv_frame(self.client()).expect("expected AgentInfo frame");
+            assert_eq!((hdr.correlation_id, hdr.version), (0, version));
+            assert_eq!(msg, agent_info());
         }
+        version
     }
 
     fn send(&mut self, version: u16, corr_id: u64, msg: &WardenControlMessage) {
@@ -246,6 +255,14 @@ impl Drop for AgentSession {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn agent_info() -> WardenControlMessage {
+    WardenControlMessage::AgentInfo {
+        agent_version: BINARY_VERSION_TAG.to_owned(),
+        guest_os: std::env::consts::OS.to_owned(),
+        guest_arch: std::env::consts::ARCH.to_owned(),
     }
 }
 
@@ -540,38 +557,23 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
 }
 
 #[test]
-fn exec_below_exec_protocol_version_returns_malformed_and_keeps_session_open() {
-    if !require_sh() {
-        return;
-    }
-
+fn exec_framed_below_the_protocol_version_is_refused_and_closes() {
     let mut session = AgentSession::start(AgentConfig::default());
-    let ver = session.handshake(1);
+    session.handshake(1);
 
-    // Mirror WardenControlServer: a valid v2 frame header carrying msg_type 115 (Exec)
-    // fails payload decoding with InvalidDiscriminant -> MALFORMED_FRAME, framing intact.
-    let v3_frame = WardenControlMessage::Exec(sh_exec("printf nope", LONG_TIMEOUT_MS))
-        .encode_frame_with_version(PROTOCOL_VERSION, 40)
-        .unwrap();
-    let payload = &v3_frame[FrameHeader::WIRE_LEN..];
-    let mut v2_frame = FrameHeader {
-        version: PROTOCOL_VERSION - 1,
-        msg_type: 115,
-        payload_len: payload.len() as u32,
-        correlation_id: 40,
-    }
-    .encode()
-    .to_vec();
-    v2_frame.extend_from_slice(payload);
-    session.send_raw(&v2_frame);
-    assert_eq!(session.recv_error_code(40), CONTROL_ERR_MALFORMED_FRAME);
-
-    // Session stays open and executes a subsequent v3 Exec normally.
-    assert_eq!(
-        session.exec(ver, 41, sh_exec("printf still-open", LONG_TIMEOUT_MS)),
-        exited(0, b"still-open", b"")
+    // No version below `PROTOCOL_VERSION` exists any more: an Exec header at the previous one
+    // is refused before a payload is read, so framing is lost and the session ends.
+    session.send_raw(
+        &FrameHeader {
+            version: PROTOCOL_VERSION - 1,
+            msg_type: 115,
+            payload_len: 0,
+            correlation_id: 40,
+        }
+        .encode(),
     );
-    assert!(session.close_and_join().is_ok());
+    assert_eq!(session.recv_error_code(40), CONTROL_ERR_MALFORMED_FRAME);
+    session.expect_eof_and_malformed();
 }
 
 #[test]
@@ -1499,8 +1501,14 @@ fn writer_failure_mid_frame_poisons_and_cancels_in_flight() {
             max_protocol_version: PROTOCOL_VERSION,
         },
     );
-    let ack_bytes = fail_writer.wait_for_bytes(FrameHeader::WIRE_LEN + 2);
-    let (ack_hdr, ack_msg) = WardenControlMessage::decode_frame(&ack_bytes).expect("HelloAck");
+    let ack_len = FrameHeader::WIRE_LEN + 2;
+    let intro = agent_info()
+        .encode_frame_with_version(PROTOCOL_VERSION, 0)
+        .expect("encode AgentInfo");
+    let ack_bytes = fail_writer.wait_for_bytes(ack_len + intro.len());
+    assert_eq!(ack_bytes[ack_len..], intro[..]);
+    let (ack_hdr, ack_msg) =
+        WardenControlMessage::decode_frame(&ack_bytes[..ack_len]).expect("HelloAck");
     assert_eq!(ack_hdr.correlation_id, 1);
     let ver = match ack_msg {
         WardenControlMessage::HelloAck {
@@ -1618,12 +1626,16 @@ fn binary_stdio_roundtrip_and_version_flag() {
     };
     assert_eq!(ver, PROTOCOL_VERSION);
 
+    // Sent before the introduction is read, so a binary that sends none fails the next
+    // assertion with this answer instead of leaving the pipe read waiting.
     send_frame(
         &mut stdin,
         ver,
         2,
         &WardenControlMessage::Exec(sh_exec("printf hello-vivid; exit 5", LONG_TIMEOUT_MS)),
     );
+    let (hdr, msg) = recv_frame(&mut stdout).expect("AgentInfo from binary");
+    assert_eq!((hdr.correlation_id, msg), (0, agent_info()));
     let (hdr, msg) = recv_frame(&mut stdout).expect("ExecResult from binary");
     assert_eq!(hdr.correlation_id, 2);
     assert_eq!(

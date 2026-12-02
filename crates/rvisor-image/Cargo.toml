@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+crc32c = { workspace = true }
 flate2 = { workspace = true }
 rustls = { workspace = true }
 rustix = { workspace = true }
@@ -27,4 +28,8 @@ workspace = true
 
 [[bench]]
 name = "overlay_patch_scaling"
+harness = false
+
+[[bench]]
+name = "root_disk_control"
 harness = false

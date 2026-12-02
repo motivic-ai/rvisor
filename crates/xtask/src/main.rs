@@ -15,7 +15,7 @@
 //!   `bench storage [suite...]` runs the storage swath's `storage_runsc_bench` (rootfs/volume),
 //!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
-//! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
+//! - `e2e [args...]`: runs the Python SDK and bench workload unit tests and `e2e/run_e2e.py`
 //! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]`: builds the
 //!   musl-static gate test binaries under `target/fixtures/` and fetches a pinned static musl
 //!   `busybox`; `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem;
@@ -614,13 +614,16 @@ fn gpu_bench_packages(subcmd: &str, args: &[String], has_nvidia_gpu: bool) -> Ve
                 pkgs.push("rvisor-image");
             }
         }
+        "gpu-snapshot" if !has_nvidia_gpu => {}
         "gpu-snapshot" => {
+            let uses_builtin_control = !has_opt("--cuda-probe") || !has_opt("--uvm-probe");
             if !has_opt("--warden") && !has_opt("--warden-bin") {
                 pkgs.push("rvisor-warden");
             }
-            if !has_opt("--gpuio-broker") && !has_opt("--broker-bin") {
+            if (!has_opt("--gpuio-broker") && !has_opt("--broker-bin")) || uses_builtin_control {
                 pkgs.push("rvisor-warden-gpuio");
             }
+            pkgs.push("rvisor-image");
         }
         _ => {}
     }
@@ -778,6 +781,20 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
                 .env("PYTHONPATH", &pythonpath)
                 .args(["-m", "unittest", "discover", "-s", "python/tests", "-v"]),
             "python SDK unit tests",
+        )?;
+        println!("==> Running the root-disk lifecycle workload's unit tests");
+        run_checked(
+            Command::new("python3")
+                .current_dir(root)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .args([
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "crates/rvisor-bench/root_lifecycle",
+                ]),
+            "root-disk lifecycle workload unit tests",
         )?;
     }
 
@@ -3295,19 +3312,75 @@ mod tests {
             ),
             vec!["rvisor-warden-gpuio"]
         );
-        for has_gpu in [false, true] {
+        assert_eq!(
+            pkgs("gpu-snapshot", &[], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+        );
+        assert!(pkgs("gpu-snapshot", &["--self-test"], true).is_empty());
+        for args in [
+            &[
+                "--warden",
+                "/w",
+                "--gpuio-broker",
+                "/b",
+                "--cuda-probe",
+                "/c",
+                "--uvm-probe",
+                "/u",
+            ][..],
+            &[
+                "--warden=/w",
+                "--gpuio-broker=/b",
+                "--cuda-probe=/c",
+                "--uvm-probe=/u",
+            ],
+            &[
+                "--warden-bin=/w",
+                "--broker-bin=/b",
+                "--cuda-probe=/c",
+                "--uvm-probe=/u",
+            ],
+        ] {
+            assert_eq!(pkgs("gpu-snapshot", args, true), vec!["rvisor-image"]);
+        }
+    }
+
+    #[test]
+    fn gpu_snapshot_packages_gated_on_nvidia_gpu() {
+        let pkgs = |args: &[&str], has_gpu: bool| {
+            gpu_bench_packages(
+                "gpu-snapshot",
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                has_gpu,
+            )
+        };
+        assert!(pkgs(&[], false).is_empty());
+        assert!(pkgs(&["--allow-unavailable"], false).is_empty());
+        assert!(pkgs(&["--warden", "/w", "--gpuio-broker", "/b"], false).is_empty());
+        assert!(!pkgs(&[], true).is_empty());
+    }
+
+    #[test]
+    fn gpu_snapshot_packages_builds_gpuio_for_builtin_control_even_with_broker_flag() {
+        let pkgs = |args: &[&str]| {
+            gpu_bench_packages(
+                "gpu-snapshot",
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                true,
+            )
+        };
+        for args in [
+            &["--warden", "/w", "--gpuio-broker", "/b"][..],
+            &["--warden=/w", "--gpuio-broker=/b"],
+            &["--warden-bin=/w", "--broker-bin=/b"],
+            &["--warden=/w", "--gpuio-broker=/b", "--cuda-probe=/c"],
+            &["--warden=/w", "--gpuio-broker=/b", "--uvm-probe=/u"],
+        ] {
             assert_eq!(
-                pkgs("gpu-snapshot", &[], has_gpu),
-                vec!["rvisor-warden", "rvisor-warden-gpuio"]
+                pkgs(args),
+                vec!["rvisor-warden-gpuio", "rvisor-image"],
+                "args={args:?}"
             );
-            for args in [
-                &["--self-test"][..],
-                &["--warden", "/w", "--gpuio-broker", "/b"],
-                &["--warden=/w", "--gpuio-broker=/b"],
-                &["--warden-bin=/w", "--broker-bin=/b"],
-            ] {
-                assert!(pkgs("gpu-snapshot", args, has_gpu).is_empty());
-            }
         }
     }
 }

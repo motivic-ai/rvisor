@@ -11,20 +11,23 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::kvm::arm64::{Arm64, Arm64VcpuConfig, Arm64VmConfig};
-use rvisor_kernel_platform::{Kvm, MachineArch, dirty_page_bytes};
+use rvisor_kernel_platform::{GuestRam, Kvm, MachineArch, dirty_page_bytes};
 use rvisor_vivid::arm64::layout::{
     GIC_DIST_ADDR, GIC_REDIST_ADDR, IPA_LIMIT, MIN_RAM_BYTES, RAM_ALIGN, RAM_BASE, UART_ADDR,
-    virtio_mmio_addr, virtio_mmio_spi,
+    device_memory_start, virtio_mmio_addr, virtio_mmio_spi,
 };
 use rvisor_vivid::arm64::{
-    AgentChannelConfig, Arm64Machine, ConsoleConfig, MachineConfig, MachineExit,
+    AgentChannelConfig, Arm64Machine, ConsoleConfig, ExtraDevices, FatalExit, LazyMapped,
+    MAX_VIRTIO_DEVICES, MachineConfig, MachineExit, Mapped, MappedMemory, MappedResolver,
+    PreparedMachine,
 };
 use rvisor_vivid::block::{
     Block, BlockBackend, FileBlockBackend, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
@@ -36,8 +39,9 @@ use rvisor_vivid::mmio::{
     REG_QUEUE_SEL, REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
     STATUS_FEATURES_OK,
 };
+use rvisor_vivid::pmem::PMEM_ALIGN;
 use rvisor_vivid::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-use rvisor_vivid::{Error, GuestAddress, RamPiece, console};
+use rvisor_vivid::{Error, GuestAddress, RamImage, RamPiece, console};
 
 // Deadlines sized for KVM running inside QEMU TCG emulated EL2.
 const TINY_DEADLINE: Duration = Duration::from_secs(60);
@@ -553,6 +557,16 @@ impl Asm64 {
     // `orr xd, xn, xm`
     fn orr_x_reg(&mut self, rd: u32, rn: u32, rm: u32) {
         self.emit(0xaa00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    // `eor xd, xn, xm`
+    fn eor_x_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0xca00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    // `mul xd, xn, xm` (`madd xd, xn, xm, xzr`)
+    fn mul_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9b00_7c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
 
     // `tst wn, wm` (`ands wzr, wn, wm`)
@@ -1694,6 +1708,1714 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
         assert_eq!(machine.write_console_input(b"after-reboot\n"), 0);
         eprintln!("arm64 vivid console+reboot completed in {:?}", t0.elapsed());
     }
+}
+
+// ---------------------------------------------------------------------------
+// A writable root on plain and quota images; overlayfs and EROFS in the guest
+// ---------------------------------------------------------------------------
+
+fn guest_failure(mut machine: Arm64Machine, what: &str) -> ! {
+    let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+    let exit = machine.stop();
+    panic!("{what} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}");
+}
+
+fn file_disk(file: File, read_only: bool) -> Block<Box<dyn BlockBackend>> {
+    let backend = FileBlockBackend::new(file).expect("FileBlockBackend::new");
+    Block::new(Box::new(backend) as Box<dyn BlockBackend>, read_only, 256).expect("Block::new")
+}
+
+fn only_disks(disks: Vec<Block<Box<dyn BlockBackend>>>) -> ExtraDevices {
+    ExtraDevices {
+        disks,
+        ..Default::default()
+    }
+}
+
+/// A one-vCPU Linux machine on `root` with a shell on `hvc0`, and `extra` after the root disk
+/// and the agent channel.
+fn linux_config(
+    root: File,
+    agent_channel: Option<AgentChannelConfig>,
+    extra: ExtraDevices,
+) -> MachineConfig {
+    MachineConfig {
+        ram_bytes: GUEST_RAM_BYTES,
+        vcpus: 1,
+        extra_cmdline: String::from("init=/sbin/vivid-init"),
+        console: ConsoleConfig {
+            output_capacity: 64 * 1024,
+            input_capacity: 4096,
+            input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+        },
+        root_disk: Some(file_disk(root, false)),
+        output_capacity: 0,
+        agent_channel,
+        extra,
+    }
+}
+
+/// Boots the Linux fixture on `rootfs_file` with a shell on `hvc0`, types `script`, waits for
+/// `done` in the shell's output, reboots, and returns everything the console printed.
+fn run_guest_script(image_path: &Path, rootfs_file: File, script: &str, done: &[u8]) -> String {
+    run_guest_script_with(
+        image_path,
+        rootfs_file,
+        ExtraDevices::default(),
+        script,
+        done,
+    )
+}
+
+/// As [`run_guest_script`], with `extra` attached after the root disk.
+fn run_guest_script_with(
+    image_path: &Path,
+    rootfs_file: File,
+    extra: ExtraDevices,
+    script: &str,
+    done: &[u8],
+) -> String {
+    let then = |_: &Arm64Machine| {};
+    run_guest_script_then(image_path, rootfs_file, extra, script, done, then)
+}
+
+/// As [`run_guest_script_with`], calling `then` on the machine between the script's end and the
+/// reboot.
+fn run_guest_script_then(
+    image_path: &Path,
+    rootfs_file: File,
+    extra: ExtraDevices,
+    script: &str,
+    done: &[u8],
+    then: impl FnOnce(&Arm64Machine),
+) -> String {
+    let mut kernel = File::open(image_path).expect("open Image");
+
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(linux_config(rootfs_file, None, extra), &mut kernel)
+        .expect("Arm64Machine::start (guest script)");
+
+    if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + LINUX_BOOT_DEADLINE) {
+        guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+    }
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+        guest_failure(machine, "guest shell prompt did not appear");
+    }
+    write_all_console_input(&machine, script.as_bytes(), deadline);
+    if !machine.wait_console(done, deadline) {
+        guest_failure(machine, "guest script did not finish");
+    }
+    then(&machine);
+    let reset_deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+    if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
+        guest_failure(machine, "reboot -f did not reset the machine");
+    }
+    let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    machine.stop();
+    text
+}
+
+fn find_tune2fs() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RVISOR_VIVID_TUNE2FS") {
+        return Some(PathBuf::from(path));
+    }
+    ["/usr/sbin/tune2fs", "/sbin/tune2fs", "/usr/bin/tune2fs"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// The read-only-compatible feature word of an ext4 image's superblock.
+fn ext4_ro_compat_features(image: &Path) -> u32 {
+    let mut word = [0u8; 4];
+    let mut file = File::open(image).expect("open ext4 image");
+    file.seek(SeekFrom::Start(1024 + 0x64))
+        .expect("seek to the superblock");
+    file.read_exact(&mut word).expect("read the feature word");
+    u32::from_le_bytes(word)
+}
+
+/// The Linux guest's root is mounted read-write and a file created there is written, synced and
+/// read back, on the fixture's image and on a copy given the ext4 quota and project features.
+#[test]
+fn linux_root_is_writable_on_plain_and_quota_images() {
+    const EXT4_RO_COMPAT_QUOTA: u32 = 0x0100;
+    const EXT4_RO_COMPAT_PROJECT: u32 = 0x2000;
+    // The shell echoes what is typed; the quotes keep the end marker out of that echo.
+    const SCRIPT: &str = "while read d m f o r; do [ \"$m\" = / ] && echo \"WP-MOUNT=$o\"; \
+        done < /proc/mounts; echo wp-data-$((6*7)) | dd of=/wprobe conv=fsync 2>/dev/null; \
+        echo \"WP-DD=$?\"; echo \"WP-READ=$(cat /wprobe)\"; echo WP\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let check = |what: &str, text: &str| {
+        for needle in ["WP-MOUNT=rw", "WP-DD=0", "WP-READ=wp-data-42"] {
+            assert!(
+                text.contains(needle),
+                "{what}: the guest did not print {needle}\n--- hvc0 ---\n{text}"
+            );
+        }
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-plain");
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"WP-DONE");
+    check("plain image", &text);
+
+    let Some(tune2fs) = find_tune2fs() else {
+        eprintln!(
+            "skipping the quota half of the writable-root test: no tune2fs found \
+             (set RVISOR_VIVID_TUNE2FS)"
+        );
+        return;
+    };
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-quota");
+    let image = tmp.path().join("rootfs.ext4");
+    let out = std::process::Command::new(&tune2fs)
+        .args(["-O", "quota,project"])
+        .arg(&image)
+        .output()
+        .expect("run tune2fs");
+    assert!(
+        out.status.success(),
+        "tune2fs -O quota,project failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let features = ext4_ro_compat_features(&image);
+    assert_eq!(
+        features & (EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT),
+        EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT,
+        "the image does not have the quota and project features ({features:#x})"
+    );
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"WP-DONE");
+    check("image with the quota and project features", &text);
+}
+
+fn find_debugfs() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RVISOR_VIVID_DEBUGFS") {
+        return Some(PathBuf::from(path));
+    }
+    ["/usr/sbin/debugfs", "/sbin/debugfs", "/usr/bin/debugfs"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// The guest kernel has ext4's security and ACL attributes: a file capability on the root disk
+/// takes effect for an unprivileged user, and an ACL lets in a user the mode keeps out.
+#[test]
+fn linux_guest_honours_file_capabilities_and_acls_on_ext4() {
+    // Written into a copy of the root disk before the guest starts: `/cap/sh`, the fixture's
+    // shell with a file capability (CAP_NET_RAW, permitted and effective), and two files only
+    // root may read by their mode, one with an ACL that lets user 1000 read it. A guest kernel
+    // built without ext4's security and ACL attributes ignores both.
+    const CAP_NET_RAW: u64 = 1 << 13;
+    const SCRIPT: &str = "echo 'u:x:1000:1000::/:/bin/sh' >> /etc/passwd; \
+        echo 'while read k v; do [ \"$k\" = CapEff: ] && echo $v; done < /proc/self/status' \
+        > /probe.sh; \
+        echo \"XA-PLAIN=$(/bin/busybox su u -c '/bin/sh /probe.sh' 2>&1)\"; \
+        echo \"XA-CAP=$(/bin/busybox su u -c '/cap/sh /probe.sh' 2>&1)\"; \
+        echo \"XA-MODE=$(/bin/busybox su u -c 'cat /mode-file' 2>&1)\"; \
+        echo \"XA-ACL=$(/bin/busybox su u -c 'cat /acl-file' 2>&1)\"; \
+        echo \"XA-ROOT=$(cat /mode-file)\"; echo XA\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+    let Some(debugfs) = find_debugfs() else {
+        eprintln!("skipping the ext4 attribute test: no debugfs found (set RVISOR_VIVID_DEBUGFS)");
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "ext4-attributes");
+    let image = tmp.path().join("rootfs.ext4");
+    let at = |name: &str| tmp.path().join(name).display().to_string();
+    // `struct vfs_cap_data`, revision 2 with the effective bit: one capability permitted.
+    let mut capability = Vec::new();
+    for word in [0x0200_0001_u32, CAP_NET_RAW as u32, 0, 0, 0] {
+        capability.extend_from_slice(&word.to_le_bytes());
+    }
+    fs::write(at("capability"), capability).expect("write the capability");
+    // A POSIX ACL as `getxattr` gives it: version 2, then (tag, permissions, id). The owner
+    // reads and writes, user 1000 reads, the group and the others get nothing.
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01_u16, 6_u16, u32::MAX),
+        (0x02, 4, 1000),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    fs::write(at("acl"), acl).expect("write the ACL");
+    fs::write(at("line"), "root-only-42\n").expect("write the line");
+    let requests = format!(
+        "dump /bin/busybox {shell}\nmkdir cap\nwrite {shell} cap/sh\n\
+         sif cap/sh mode 0100755\nsif cap/sh uid 0\nsif cap/sh gid 0\n\
+         ea_set -f {capability} cap/sh security.capability\n\
+         write {line} mode-file\nwrite {line} acl-file\n\
+         sif mode-file mode 0100600\nsif mode-file uid 0\nsif mode-file gid 0\n\
+         sif acl-file mode 0100640\nsif acl-file uid 0\nsif acl-file gid 0\n\
+         ea_set -f {acl} acl-file system.posix_acl_access\n",
+        shell = at("busybox"),
+        capability = at("capability"),
+        line = at("line"),
+        acl = at("acl"),
+    );
+    fs::write(at("requests"), requests).expect("write the debugfs requests");
+    let out = std::process::Command::new(&debugfs)
+        .args(["-w", "-f", &at("requests")])
+        .arg(&image)
+        .output()
+        .expect("run debugfs");
+    let edits = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "debugfs failed:\n{edits}");
+
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"XA-DONE");
+    for needle in [
+        // User 1000 has no capability of its own, and gets the file's from `/cap/sh`.
+        String::from("XA-PLAIN=0000000000000000"),
+        format!("XA-CAP={CAP_NET_RAW:016x}"),
+        // The mode keeps user 1000 out, and the ACL lets it in.
+        String::from("XA-MODE=cat: can't open '/mode-file': Permission denied"),
+        String::from("XA-ACL=root-only-42"),
+        String::from("XA-ROOT=root-only-42"),
+    ] {
+        assert!(
+            text.contains(&needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}\n--- debugfs ---\n{edits}"
+        );
+    }
+}
+
+/// The Linux guest mounts an overlay whose writes land in the upper and leave the lower alone,
+/// and has EROFS among its filesystems.
+#[test]
+fn linux_guest_has_overlayfs_and_erofs() {
+    // An overlay of a tmpfs upper over a directory of the root: a file is read through it,
+    // a write to it lands in the upper, and the lower keeps its last line. EROFS has no
+    // image here to mount, so the check is that the guest kernel registered it.
+    const SCRIPT: &str = "mkdir /tmp/u /tmp/w /tmp/m; \
+        mount -t overlay overlay -o lowerdir=/sbin,upperdir=/tmp/u,workdir=/tmp/w /tmp/m; \
+        echo \"OV-MNT=$?\"; echo \"OV-LOWER=$(head -n 1 /tmp/m/vivid-init)\"; \
+        echo ov-data-$((6*7)) >> /tmp/m/vivid-init; \
+        echo \"OV-UPPER=$(tail -n 1 /tmp/u/vivid-init)\"; \
+        echo \"OV-ROOT=$(tail -n 1 /sbin/vivid-init)\"; \
+        while read a b; do [ \"$a\" = erofs ] && echo \"FS-BLOCK=$a\"; done < /proc/filesystems; \
+        echo OV\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "overlay");
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"OV-DONE");
+    for needle in [
+        "OV-MNT=0",
+        "OV-LOWER=#!/bin/sh",
+        "OV-UPPER=ov-data-42",
+        "OV-ROOT=exec /bin/sh",
+        "FS-BLOCK=erofs",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extra block devices after the root disk
+// ---------------------------------------------------------------------------
+
+/// Creates `path` as a zero-filled disk of `sectors` sectors with `line` at each of `marked`
+/// sectors, for a guest to read back.
+fn create_marked_disk(path: &Path, sectors: u64, marked: &[(u64, &str)]) {
+    let file = File::create_new(path).expect("create disk file");
+    file.set_len(sectors * 512).expect("size disk file");
+    for &(sector, line) in marked {
+        file.write_all_at(line.as_bytes(), sector * 512)
+            .expect("write disk marker");
+    }
+}
+
+fn open_disk(path: &Path, writable: bool) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .open(path)
+        .expect("open disk file")
+}
+
+/// The text at the start of `sector`, up to its first NUL.
+fn disk_line(path: &Path, sector: u64) -> String {
+    let mut buf = [0u8; 512];
+    open_disk(path, false)
+        .read_exact_at(&mut buf, sector * 512)
+        .expect("read disk sector");
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// The name Linux gives its `index`th virtio disk: `vda` to `vdz`, then `vdaa`.
+fn virtio_disk_name(index: usize) -> String {
+    let letter = |n: usize| char::from(b'a' + n as u8);
+    if index < 26 {
+        format!("vd{}", letter(index))
+    } else {
+        format!("vd{}{}", letter(index / 26 - 1), letter(index % 26))
+    }
+}
+
+/// The guest names the extra disks `vdb`, `vdc`, in the order given, reads each and writes the
+/// writable ones; a machine with more devices than virtio slots is refused.
+#[test]
+fn linux_guest_reads_and_writes_extra_disks_by_name() {
+    // Each disk has its own size and its own line at sector 7, so what the guest reads under a
+    // name says which backend the name got; the first is read-only.
+    const SCRIPT: &str = "for d in vdb vdc vdd vde; do \
+        echo \"XD-$d: size=$(cat /sys/block/$d/size) ro=$(cat /sys/block/$d/ro) \
+        host=$(dd if=/dev/$d bs=512 skip=7 count=1 2>/dev/null | head -n 1)\"; \
+        echo guest-$d-$((6*7)) | dd of=/dev/$d bs=512 seek=3 2>/dev/null; \
+        echo \"XD-$d: write=$?\"; done; sync; echo XD\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "extra-disks");
+    let paths: Vec<PathBuf> = (0..4)
+        .map(|i| tmp.path().join(format!("extra-{i}.img")))
+        .collect();
+    let mut disks = Vec::new();
+    for (i, path) in (0u64..).zip(&paths) {
+        create_marked_disk(path, (i + 1) * 2048, &[(7, &format!("host-disk-{i}\n"))]);
+        disks.push(file_disk(open_disk(path, i != 0), i == 0));
+    }
+
+    let extra = only_disks(disks);
+    let text = run_guest_script_with(&image_path, rootfs_file, extra, SCRIPT, b"XD-DONE");
+    for needle in [
+        "XD-vdb: size=2048 ro=1 host=host-disk-0",
+        "XD-vdc: size=4096 ro=0 host=host-disk-1",
+        "XD-vdd: size=6144 ro=0 host=host-disk-2",
+        "XD-vde: size=8192 ro=0 host=host-disk-3",
+        "XD-vdb: write=1",
+        "XD-vdc: write=0",
+        "XD-vdd: write=0",
+        "XD-vde: write=0",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    assert_eq!(disk_line(&paths[0], 3), "");
+    assert_eq!(disk_line(&paths[1], 3), "guest-vdc-42\n");
+    assert_eq!(disk_line(&paths[2], 3), "guest-vdd-42\n");
+    assert_eq!(disk_line(&paths[3], 3), "guest-vde-42\n");
+
+    // One device more than the machine has virtio slots has no address, and the machine says
+    // so instead of starting.
+    let (over_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "extra-disks-over");
+    let disks = (0..MAX_VIRTIO_DEVICES - 1)
+        .map(|i| {
+            let path = over_tmp.path().join(format!("extra-{i}.img"));
+            create_marked_disk(&path, 8, &[]);
+            file_disk(open_disk(&path, true), false)
+        })
+        .collect();
+    let mut kernel = File::open(&image_path).expect("open Image");
+    match Arm64Machine::start(
+        linux_config(rootfs_file, None, only_disks(disks)),
+        &mut kernel,
+    ) {
+        Err(err) => assert_eq!(
+            err,
+            Error::Device("no virtio-mmio address available for extra disk")
+        ),
+        Ok(_) => panic!("a machine with more devices than virtio slots started"),
+    }
+}
+
+/// An overlay with its lower on one extra disk and its upper on another: a write through it
+/// lands on the upper disk and the read-only lower disk is not written.
+#[test]
+fn linux_overlay_of_a_lower_disk_and_an_upper_disk() {
+    // The shape of a root made of two devices: a read-only lower on `vdb` and a writable
+    // upper on `vdc`, both copies of the fixture's ext4 image here.
+    const SCRIPT: &str = "mkdir /tmp/lo /tmp/up /tmp/m; \
+        mount -t ext4 -o ro /dev/vdb /tmp/lo; echo \"OD-LO=$?\"; \
+        mount -t ext4 /dev/vdc /tmp/up; echo \"OD-UP=$?\"; mkdir /tmp/up/u /tmp/up/w; \
+        mount -t overlay overlay \
+        -o lowerdir=/tmp/lo/sbin,upperdir=/tmp/up/u,workdir=/tmp/up/w /tmp/m; \
+        echo \"OD-MNT=$?\"; echo \"OD-READ=$(head -n 1 /tmp/m/vivid-init)\"; \
+        echo od-data-$((6*7)) >> /tmp/m/vivid-init; \
+        echo \"OD-UPPER=$(tail -n 1 /tmp/up/u/vivid-init)\"; \
+        echo \"OD-LOWER=$(tail -n 1 /tmp/lo/sbin/vivid-init)\"; \
+        umount /tmp/m; umount /tmp/up; echo \"OD-UMNT=$?\"; echo OD\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "overlay-disks");
+    let lower_path = tmp.path().join("lower.ext4");
+    let upper_path = tmp.path().join("upper.ext4");
+    fs::copy(&rootfs_path, &lower_path).expect("copy the lower image");
+    fs::copy(&rootfs_path, &upper_path).expect("copy the upper image");
+    let disks = vec![
+        file_disk(open_disk(&lower_path, false), true),
+        file_disk(open_disk(&upper_path, true), false),
+    ];
+
+    let extra = only_disks(disks);
+    let text = run_guest_script_with(&image_path, rootfs_file, extra, SCRIPT, b"OD-DONE");
+    for needle in [
+        "OD-LO=0",
+        "OD-UP=0",
+        "OD-MNT=0",
+        "OD-READ=#!/bin/sh",
+        "OD-UPPER=od-data-42",
+        "OD-LOWER=exec /bin/sh",
+        "OD-UMNT=0",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    let fixture = fs::read(&rootfs_path).expect("read the fixture image");
+    assert!(
+        fs::read(&lower_path).expect("read the lower image") == fixture,
+        "the read-only lower disk was written"
+    );
+    let upper = fs::read(&upper_path).expect("read the upper image");
+    let written = b"od-data-42\n";
+    assert!(
+        upper.windows(written.len()).any(|w| w == written),
+        "the line written through the overlay is not on the upper disk"
+    );
+}
+
+/// A Linux guest gets a mapped file as `/dev/pmem0`, mounts the filesystem on it with `dax`, runs
+/// a program from it and writes to it; the host's file is not written.
+#[test]
+fn linux_guest_maps_a_file_as_persistent_memory() {
+    // The mapped file is a copy of the fixture's ext4 image, mounted with `dax`. A program run
+    // from the mount is mapped straight from the device, a file written through the mount and
+    // synced (a flush request to the device) reads back, and the host's file is unchanged
+    // afterwards: the mapping is private. An extra disk sits in the slot before the mapped file
+    // and still answers. A second, small mapped file is `/dev/pmem1`; the guest overwrites its
+    // first line and the host's file keeps its own.
+    const SCRIPT: &str = "echo \"PM-SIZE=$(cat /sys/block/pmem0/size)\"; mkdir /tmp/pm; \
+        mount -t ext4 -o dax /dev/pmem0 /tmp/pm; echo \"PM-MNT=$?\"; \
+        while read dev dir type opts rest; do \
+        [ \"$dir\" = /tmp/pm ] && echo \"PM-OPTS=$opts\"; done < /proc/mounts; \
+        echo \"PM-EXEC=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\"; \
+        echo pm-data-$((6*7)) > /tmp/pm/pm-file; \
+        dd if=/dev/zero of=/tmp/pm/pm-synced bs=4096 count=4 conv=fsync 2>/dev/null; \
+        echo \"PM-FSYNC=$?\"; \
+        echo \"PM-READ=$(cat /tmp/pm/pm-file)\"; \
+        echo \"PM-DISK=$(head -n 1 /dev/vdb)\"; \
+        echo \"PM1-SIZE=$(cat /sys/block/pmem1/size)\"; \
+        echo \"PM1-HOST=$(head -n 1 /dev/pmem1)\"; \
+        echo guest-pmem1-0 > /dev/pmem1; sync; \
+        echo \"PM1-GUEST=$(head -n 1 /dev/pmem1)\"; \
+        umount /tmp/pm; echo \"PM-UMNT=$?\"; echo PM\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-file");
+    let mapped_path = tmp.path().join("mapped.ext4");
+    fs::copy(&rootfs_path, &mapped_path).expect("copy the mapped image");
+    let image_len = fs::metadata(&mapped_path).expect("mapped image").len();
+    let mapped_len = image_len.next_multiple_of(PMEM_ALIGN);
+    open_disk(&mapped_path, true)
+        .set_len(mapped_len)
+        .expect("pad the mapped image");
+    let before = fs::read(&mapped_path).expect("read the mapped image");
+    let sectors = mapped_len / 512;
+    let disk_path = tmp.path().join("disk.img");
+    create_marked_disk(&disk_path, 2048, &[(0, "host-disk-0\n")]);
+    let small_path = tmp.path().join("small.img");
+    create_marked_disk(&small_path, PMEM_ALIGN / 512, &[(0, "host-pmem1-0\n")]);
+    let extra = ExtraDevices {
+        disks: vec![file_disk(open_disk(&disk_path, false), true)],
+        mapped: vec![
+            open_disk(&mapped_path, false).into(),
+            open_disk(&small_path, false).into(),
+        ],
+    };
+
+    let text = run_guest_script_with(&image_path, rootfs_file, extra, SCRIPT, b"PM-DONE");
+    for needle in [
+        format!("PM-SIZE={sectors}"),
+        String::from("PM-MNT=0"),
+        String::from("PM-EXEC=ran-42"),
+        String::from("PM-FSYNC=0"),
+        String::from("PM-READ=pm-data-42"),
+        String::from("PM-DISK=host-disk-0"),
+        format!("PM1-SIZE={}", PMEM_ALIGN / 512),
+        String::from("PM1-HOST=host-pmem1-0"),
+        String::from("PM1-GUEST=guest-pmem1-0"),
+        String::from("PM-UMNT=0"),
+    ] {
+        assert!(
+            text.contains(&needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    let opts = text
+        .lines()
+        .find_map(|l| l.strip_prefix("PM-OPTS="))
+        .expect("the guest printed the mount's options");
+    assert!(
+        opts.split(',').any(|o| o.trim().starts_with("dax")),
+        "{opts}"
+    );
+    assert!(
+        fs::read(&mapped_path).expect("read the mapped image") == before,
+        "the guest's writes reached the mapped file"
+    );
+    assert_eq!(disk_line(&small_path, 0), "host-pmem1-0\n");
+}
+
+/// Whether this host lets a process watch its own memory for first touches.
+fn missing_watch_available() -> bool {
+    let ram = GuestRam::reserve(PMEM_ALIGN).expect("reserve");
+    match ram.watch_missing(&[(0, PMEM_ALIGN)], |_, _| Ok(())) {
+        Ok(_) => true,
+        Err(PlatformError::Unsupported) => {
+            eprintln!("skipping arm64 Vivid missing-memory test: no kernel-mode userfaultfd");
+            false
+        }
+        Err(err) => panic!("watch_missing: {err:?}"),
+    }
+}
+
+/// Mapped memory that starts empty is supplied by its resolver where it is first touched, by
+/// the guest or by the monitor, by a copy or by mapping a file, and only there.
+#[test]
+fn linux_guest_uses_lazily_supplied_mapped_memory() {
+    const UNIT: u64 = 64 * 1024;
+    const SCRIPT: &str = "echo \"LZ-SIZE=$(cat /sys/block/pmem0/size)\"; mkdir /tmp/pm; \
+        echo \"LZ-TAIL=$(dd if=/dev/pmem0 bs=4096 \
+        skip=$(($(cat /sys/block/pmem0/size)/8-1)) count=1 2>/dev/null | head -n 1)\"; \
+        mount -t ext4 -o dax /dev/pmem0 /tmp/pm; echo \"LZ-MNT=$?\"; \
+        echo \"LZ-EXEC=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\"; \
+        echo lz-data-$((6*7)) > /tmp/pm/lz-file; \
+        dd if=/dev/zero of=/tmp/pm/lz-synced bs=4096 count=4 conv=fsync 2>/dev/null; \
+        echo \"LZ-FSYNC=$?\"; echo \"LZ-READ=$(cat /tmp/pm/lz-file)\"; \
+        umount /tmp/pm; echo \"LZ-UMNT=$?\"; echo LZ\"\"-DONE\n";
+
+    if !kvm_available() || !missing_watch_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    // The image is followed by 2 MiB the filesystem does not reach, with a line in its first
+    // page, which the monitor reads, and one in its last page, the device's last, which the
+    // guest reads: every part of the device is the resolver's to supply, whoever touches it.
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "lazy-mapped");
+    let mapped_path = tmp.path().join("image.ext4");
+    fs::copy(&rootfs_path, &mapped_path).expect("copy the image");
+    let len = fs::metadata(&mapped_path)
+        .expect("image")
+        .len()
+        .next_multiple_of(PMEM_ALIGN)
+        + PMEM_ALIGN;
+    let (monitor_at, tail_at) = (len - PMEM_ALIGN, len - 4096);
+    let padded = open_disk(&mapped_path, true);
+    padded.set_len(len).expect("pad the image");
+    padded
+        .write_all_at(b"lz-monitor-0\n", monitor_at)
+        .expect("write the monitor's line");
+    padded
+        .write_all_at(b"lz-tail-0\n", tail_at)
+        .expect("write the last page's line");
+    let before = fs::read(&mapped_path).expect("read the image");
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let image = open_disk(&mapped_path, false);
+    let resolve = {
+        let asked = Arc::clone(&asked);
+        move |memory: &MappedMemory, offset: u64, fault_len: u64| {
+            asked.lock().expect("asked").push((offset, fault_len));
+            let unit = offset - offset % UNIT;
+            if (unit / UNIT).is_multiple_of(2) {
+                let mut bytes = vec![0u8; UNIT as usize];
+                image
+                    .read_exact_at(&mut bytes, unit)
+                    .map_err(|_| PlatformError::InvalidArgument)?;
+                memory.fill(unit, &bytes)
+            } else {
+                memory.map_piece(unit, image.as_fd(), unit, UNIT)
+            }
+        }
+    };
+    let extra = ExtraDevices {
+        mapped: vec![Mapped::Lazy(LazyMapped {
+            len,
+            missing: None,
+            prepare: None,
+            resolve: Box::new(resolve),
+        })],
+        ..Default::default()
+    };
+
+    // A read by the monitor of a page nobody touched waits for the resolver as a vCPU does.
+    let page = dirty_page_bytes();
+    let monitor_reads = |machine: &Arm64Machine| {
+        let asked_for = |offset| asked.lock().expect("asked").contains(&(offset, page));
+        assert!(!asked_for(monitor_at), "the monitor's page was asked for");
+        let mut line = [0u8; 13];
+        let start = device_memory_start(GUEST_RAM_BYTES).expect("device memory start");
+        machine
+            .read_guest_memory(start.checked_add(monitor_at).expect("address"), &mut line)
+            .expect("read the monitor's line");
+        assert_eq!(&line, b"lz-monitor-0\n");
+        assert!(asked_for(monitor_at), "the resolver was not asked");
+    };
+    let text = run_guest_script_then(
+        &image_path,
+        rootfs_file,
+        extra,
+        SCRIPT,
+        b"LZ-DONE",
+        monitor_reads,
+    );
+    for needle in [
+        format!("LZ-SIZE={}", len / 512),
+        String::from("LZ-TAIL=lz-tail-0"),
+        String::from("LZ-MNT=0"),
+        String::from("LZ-EXEC=ran-42"),
+        String::from("LZ-FSYNC=0"),
+        String::from("LZ-READ=lz-data-42"),
+        String::from("LZ-UMNT=0"),
+    ] {
+        assert!(
+            text.contains(&needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+
+    let asked = asked.lock().expect("asked");
+    assert!(!asked.is_empty(), "the resolver was never called");
+    let mut units = std::collections::BTreeSet::new();
+    for &(offset, fault_len) in asked.iter() {
+        assert!(
+            offset.is_multiple_of(page) && fault_len == page && offset + fault_len <= len,
+            "asked for {offset:#x}+{fault_len:#x} of {len:#x}"
+        );
+        assert!(
+            units.insert(offset / UNIT),
+            "asked again for the unit at {offset:#x}, which was supplied"
+        );
+    }
+    // Both ways of supplying were used, and most of the image was never asked for.
+    assert!(units.iter().any(|u| u % 2 == 0) && units.iter().any(|u| u % 2 == 1));
+    assert!(
+        (units.len() as u64) < len / UNIT / 2,
+        "{} of {} units were asked for",
+        units.len(),
+        len / UNIT
+    );
+    assert!(
+        fs::read(&mapped_path).expect("read the image") == before,
+        "the guest's writes reached the image"
+    );
+}
+
+/// A resolver that fails leaves its page inaccessible: the vCPU that touches it ends the machine
+/// with a platform error, and stopping the machine does not hang.
+#[test]
+fn lazy_mapped_resolver_failure_ends_the_machine() {
+    if !kvm_available() || !missing_watch_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "lazy-mapped-fails");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolve = {
+        let calls = Arc::clone(&calls);
+        move |_: &MappedMemory, _: u64, _: u64| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            Err(PlatformError::Backend(5))
+        }
+    };
+    let extra = ExtraDevices {
+        mapped: vec![Mapped::Lazy(LazyMapped {
+            len: PMEM_ALIGN,
+            missing: None,
+            prepare: None,
+            resolve: Box::new(resolve),
+        })],
+        ..Default::default()
+    };
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let mut machine = Arm64Machine::start(linux_config(rootfs_file, None, extra), &mut kernel)
+        .expect("Arm64Machine::start (failing resolver)");
+
+    let exit = machine.wait_exit(Instant::now() + LINUX_BOOT_DEADLINE);
+    assert!(
+        matches!(
+            exit,
+            Some(MachineExit::Error {
+                vcpu: 0,
+                exit: FatalExit::Platform(_),
+            })
+        ),
+        "{exit:?}"
+    );
+    assert!(calls.load(Ordering::Acquire) >= 1);
+    machine.stop();
+}
+
+/// Mapped memory supplied from another thread before the machine starts is never asked of its
+/// resolver, memory supplied while the guest runs is not asked for again, and supplying what is
+/// there leaves the guest's writes.
+#[test]
+fn mapped_memory_is_supplied_ahead_of_the_guest() {
+    // Three mapped devices. The first, an ext4 image, is supplied whole before the machine
+    // starts. The second is left to its resolver until the guest has read its first line, then
+    // supplied whole while the guest runs. The third is a file and has nothing to supply.
+    const UNIT: u64 = 64 * 1024;
+    const FIRST: &str = "echo \"AH-HOST=$(head -n 1 /dev/pmem1)\"; echo AH\"\"-FIRST\n";
+    const SCRIPT: &str = "mkdir /tmp/pm; mount -t ext4 -o dax /dev/pmem0 /tmp/pm; \
+        echo \"AH-MNT=$?\"; echo \"AH-EXEC=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\"; \
+        echo ah-data-$((6*7)) > /tmp/pm/ah-file; sync; \
+        echo \"AH-READ=$(cat /tmp/pm/ah-file)\"; \
+        dd if=/dev/pmem1 of=/dev/null bs=1M 2>/dev/null; echo \"AH-DD=$?\"; \
+        echo \"AH-END=$(dd if=/dev/pmem1 bs=512 skip=8191 count=1 2>/dev/null | head -n 1)\"; \
+        echo guest-pmem1-0 > /dev/pmem1; sync; \
+        echo \"AH-GUEST=$(head -n 1 /dev/pmem1)\"; echo AH\"\"-DONE\n";
+
+    if !kvm_available() || !missing_watch_available() {
+        return;
+    }
+    let Some((kernel_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-ahead");
+    let image_path = tmp.path().join("image.ext4");
+    fs::copy(&rootfs_path, &image_path).expect("copy the image");
+    let len = fs::metadata(&image_path)
+        .expect("image")
+        .len()
+        .next_multiple_of(PMEM_ALIGN);
+    open_disk(&image_path, true)
+        .set_len(len)
+        .expect("pad the image");
+    let image = fs::read(&image_path).expect("read the image");
+    let second_path = tmp.path().join("second.img");
+    let second_len = 2 * PMEM_ALIGN;
+    create_marked_disk(
+        &second_path,
+        second_len / 512,
+        &[(0, "host-pmem1-0\n"), (8191, "host-pmem1-end\n")],
+    );
+    let second = fs::read(&second_path).expect("read the second device's file");
+    let small_path = tmp.path().join("small.img");
+    create_marked_disk(&small_path, PMEM_ALIGN / 512, &[(0, "host-pmem2-0\n")]);
+
+    // Each resolver maps 64 KiB of its file around the touch and counts its calls.
+    let lazy = |path: &Path, len: u64, calls: &Arc<AtomicUsize>| {
+        let (file, calls) = (open_disk(path, false), Arc::clone(calls));
+        Mapped::Lazy(LazyMapped {
+            len,
+            missing: None,
+            prepare: None,
+            resolve: Box::new(move |memory, offset, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                let unit = offset - offset % UNIT;
+                memory.map_piece(unit, file.as_fd(), unit, UNIT)
+            }),
+        })
+    };
+    let (image_calls, second_calls) =
+        (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let cfg = mapped_cfg(
+        rootfs_file,
+        vec![
+            lazy(&image_path, len, &image_calls),
+            lazy(&second_path, second_len, &second_calls),
+            open_disk(&small_path, false).into(),
+        ],
+    );
+    let lens = [len, second_len, PMEM_ALIGN];
+
+    let mut kernel = File::open(&kernel_path).expect("open Image");
+    let prepared = Arm64Machine::build(cfg, &mut kernel).expect("Arm64Machine::build");
+    let image_memory = prepared
+        .mapped_memory(0)
+        .expect("the first device's memory");
+    let second_memory = prepared
+        .mapped_memory(1)
+        .expect("the second device's memory");
+    assert!(
+        prepared.mapped_memory(2).is_none(),
+        "a device given as a file has memory to supply"
+    );
+    assert!(prepared.mapped_memory(3).is_none());
+
+    let supply_whole = |memory: &MappedMemory, path: &Path, len: u64| {
+        let (memory, file) = (memory.clone(), open_disk(path, false));
+        thread::spawn(move || memory.map_piece(0, file.as_fd(), 0, len))
+            .join()
+            .expect("supplying thread")
+    };
+    assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
+
+    let t0 = Instant::now();
+    let mut machine = prepared.start().expect("PreparedMachine::start");
+    assert!(machine.mapped_memory(2).is_none());
+    if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + LINUX_BOOT_DEADLINE) {
+        guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+    }
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+        guest_failure(machine, "guest shell prompt did not appear");
+    }
+    write_all_console_input(&machine, FIRST.as_bytes(), deadline);
+    if !machine.wait_console(b"AH-FIRST", deadline) {
+        guest_failure(machine, "guest did not read the second device");
+    }
+    let calls_before = second_calls.load(Ordering::Acquire);
+    assert!(
+        calls_before >= 1,
+        "the second device's resolver was never called"
+    );
+
+    // The handle the running machine gives is the same memory. Some of it is there already.
+    let running_memory = machine
+        .mapped_memory(1)
+        .expect("the second device's memory");
+    assert_eq!(
+        supply_whole(&running_memory, &second_path, second_len),
+        Ok(())
+    );
+    write_all_console_input(&machine, SCRIPT.as_bytes(), deadline);
+    if !machine.wait_console(b"AH-DONE", deadline) {
+        guest_failure(machine, "guest script did not finish");
+    }
+    let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    for needle in [
+        "AH-HOST=host-pmem1-0",
+        "AH-MNT=0",
+        "AH-EXEC=ran-42",
+        "AH-READ=ah-data-42",
+        "AH-DD=0",
+        "AH-END=host-pmem1-end",
+        "AH-GUEST=guest-pmem1-0",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    assert_eq!(
+        image_calls.load(Ordering::Acquire),
+        0,
+        "the resolver of memory supplied before the start was called"
+    );
+    assert_eq!(
+        second_calls.load(Ordering::Acquire),
+        calls_before,
+        "the resolver was called for memory that had been supplied"
+    );
+
+    // Supplying again, by a mapping or by a copy, leaves what the guest wrote.
+    machine.pause().expect("pause");
+    let image_now = read_mapped(&machine, &lens, 0);
+    let second_now = read_mapped(&machine, &lens, 1);
+    assert!(image_now != image, "the guest wrote nothing to the image");
+    assert!(second_now.starts_with(b"guest-pmem1-0\n"));
+    assert!(second_now[14..] == second[14..]);
+    let page = dirty_page_bytes();
+    // The guest read all of the second device. On arm64 a read leaves a page the file's even
+    // when the vCPU waited for it, so the machine's own is the one page the guest wrote.
+    let kept = capture_mapped(&machine, 1, second_len);
+    assert_eq!(
+        kept.iter()
+            .map(|(at, bytes)| (*at, bytes.len()))
+            .collect::<Vec<_>>(),
+        [(0, page as usize)],
+        "the machine's own pages of the second device after {calls_before} calls"
+    );
+    assert!(kept[0].1 == second_now[..page as usize]);
+    assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
+    assert_eq!(
+        supply_whole(&second_memory, &second_path, second_len),
+        Ok(())
+    );
+    assert_eq!(second_memory.fill(0, &vec![0xaa; page as usize]), Ok(()));
+    assert!(read_mapped(&machine, &lens, 0) == image_now);
+    assert!(read_mapped(&machine, &lens, 1) == second_now);
+    machine.resume();
+
+    let reset_deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+    if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
+        guest_failure(machine, "reboot -f did not reset the machine");
+    }
+    machine.stop();
+    drop(machine);
+
+    // A handle does not outlive the machine's memory.
+    assert_eq!(
+        supply_whole(&image_memory, &image_path, len),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        second_memory.fill(0, &vec![0u8; page as usize]),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert!(
+        fs::read(&image_path).expect("read the image") == image,
+        "the guest's writes reached the image"
+    );
+    assert!(fs::read(&second_path).expect("read the second device's file") == second);
+}
+
+/// What `save_mapped` handed over for one device, in the order given.
+type Captured = Vec<(u64, Vec<u8>)>;
+
+/// Runs `save_mapped` on a paused machine and checks the shape of what it hands over: whole host
+/// pages inside the device, in ascending order.
+fn capture_mapped(machine: &Arm64Machine, index: usize, len: u64) -> Captured {
+    let page = dirty_page_bytes();
+    let mut captured = Captured::new();
+    let mut end = 0;
+    machine
+        .save_mapped(index, &mut |offset, bytes| {
+            let bytes_len = bytes.len() as u64;
+            assert!(
+                offset >= end
+                    && offset.is_multiple_of(page)
+                    && bytes_len != 0
+                    && bytes_len.is_multiple_of(page)
+                    && offset + bytes_len <= len,
+                "save_mapped gave {offset:#x}+{bytes_len:#x} after {end:#x} of {len:#x}"
+            );
+            end = offset + bytes_len;
+            captured.push((offset, bytes.to_vec()));
+            Ok(())
+        })
+        .expect("save_mapped");
+    captured
+}
+
+fn overlay(image: &mut [u8], captured: &Captured) {
+    for (offset, bytes) in captured {
+        image[*offset as usize..][..bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+fn captured_holds(captured: &Captured, needle: &[u8]) -> bool {
+    captured
+        .iter()
+        .any(|(_, bytes)| bytes.windows(needle.len()).any(|w| w == needle))
+}
+
+/// The memory of the `index`th mapped device of a machine whose devices are `lens` long.
+fn read_mapped(machine: &Arm64Machine, lens: &[u64], index: usize) -> Vec<u8> {
+    let start = device_memory_start(GUEST_RAM_BYTES).expect("device memory start");
+    let before: u64 = lens[..index].iter().sum();
+    let mut memory = vec![0u8; lens[index] as usize];
+    machine
+        .read_guest_memory(
+            start.checked_add(before).expect("mapped device address"),
+            &mut memory,
+        )
+        .expect("read a mapped device's memory");
+    memory
+}
+
+const RESTORE_UNIT: u64 = 64 * 1024;
+
+/// A resolver for memory that reads as `file` with `captured` over it. A 64 KiB unit that holds
+/// a captured page is copied in, any other is mapped from the file; each unit supplied is noted
+/// in `supplied` with whether it was copied.
+fn restoring_resolver(
+    file: File,
+    captured: &Captured,
+    supplied: &Arc<Mutex<Vec<(u64, bool)>>>,
+) -> MappedResolver {
+    let captured = captured.clone();
+    let supplied = Arc::clone(supplied);
+    Box::new(move |memory, offset, _| {
+        let unit = offset - offset % RESTORE_UNIT;
+        let mut bytes = vec![0u8; RESTORE_UNIT as usize];
+        file.read_exact_at(&mut bytes, unit)
+            .map_err(|_| PlatformError::InvalidArgument)?;
+        let mut copied = false;
+        for (start, page) in &captured {
+            let end = start + page.len() as u64;
+            let (from, to) = ((*start).max(unit), end.min(unit + RESTORE_UNIT));
+            if from < to {
+                bytes[(from - unit) as usize..(to - unit) as usize]
+                    .copy_from_slice(&page[(from - start) as usize..(to - start) as usize]);
+                copied = true;
+            }
+        }
+        supplied.lock().expect("supplied").push((unit, copied));
+        if copied {
+            memory.fill(unit, &bytes)
+        } else {
+            memory.map_piece(unit, file.as_fd(), unit, RESTORE_UNIT)
+        }
+    })
+}
+
+fn mapped_cfg(root: File, mapped: Vec<Mapped>) -> MachineConfig {
+    let extra = ExtraDevices {
+        mapped,
+        ..Default::default()
+    };
+    linux_config(root, None, extra)
+}
+
+/// A mapped file the guest cannot map or the machine cannot place is refused by a start and by a
+/// restore, and a save keeps nothing of mapped memory that was only read.
+#[test]
+fn mapped_file_length_is_checked_and_memory_only_read_is_not_saved() {
+    const BAD_LENGTH: Error =
+        Error::Device("a mapped file's length is not a non-zero multiple of 2 MiB");
+    const TOO_LONG: Error =
+        Error::Device("a mapped file does not fit in the guest's address space");
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-file-checks");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let mapped_path = tmp.path().join("mapped.img");
+    File::create_new(&mapped_path).expect("create the mapped file");
+    let make_cfg = |root: File, mapped_len: u64| {
+        let mapped = open_disk(&mapped_path, true);
+        mapped.set_len(mapped_len).expect("size the mapped file");
+        if mapped_len != 0 {
+            mapped
+                .write_all_at(b"host-mapped-0\n", 0)
+                .expect("mark the mapped file");
+        }
+        mapped_cfg(root, vec![mapped.into()])
+    };
+
+    // Refused for what the configuration asks: by a start, and by a restore before the saved
+    // state or RAM is looked at. The last length would end above the guest's physical address
+    // limit; that file is sparse and takes no space on the host.
+    let start = device_memory_start(GUEST_RAM_BYTES).expect("device memory start");
+    let too_long = IPA_LIMIT - start.raw() + PMEM_ALIGN;
+    for (len, refusal) in [
+        (0, BAD_LENGTH),
+        (4096, BAD_LENGTH),
+        (PMEM_ALIGN - 4096, BAD_LENGTH),
+        (PMEM_ALIGN + 4096, BAD_LENGTH),
+        (too_long, TOO_LONG),
+    ] {
+        let mut kernel = File::open(&image_path).expect("open Image");
+        let started = Arm64Machine::start(make_cfg(open_disk(&root_path, true), len), &mut kernel);
+        assert_eq!(started.err().as_ref(), Some(&refusal), "length {len}");
+
+        let mut ram = CountingReader::new(&[0u8; 16]);
+        let restored = Arm64Machine::restore(
+            make_cfg(open_disk(&root_path, true), len),
+            b"not a saved machine",
+            &mut ram,
+        );
+        assert_eq!(restored.err().as_ref(), Some(&refusal), "length {len}");
+        assert_eq!(ram.bytes_read, 0);
+        let restored = Arm64Machine::restore_mapped(
+            make_cfg(open_disk(&root_path, true), len),
+            b"not a saved machine",
+            &[],
+        );
+        assert_eq!(restored.err().as_ref(), Some(&refusal), "length {len}");
+    }
+
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(make_cfg(rootfs_file, PMEM_ALIGN), &mut kernel)
+        .expect("Arm64Machine::start (mapped file checks)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"echo \"RE\"\"AD:L=$(head -n 1 /dev/pmem0):END\"\n",
+        deadline,
+    );
+    let read = wait_console_line_containing(&mut machine, "READ:", ":END", deadline, "read marker");
+    assert_eq!(extract_field(&read, "L="), "host-mapped-0");
+
+    // A device may be handed a buffer in the mapped file's memory, so the monitor reads it like
+    // RAM, at the address the layout gives the first mapped file.
+    let memory = read_mapped(&machine, &[PMEM_ALIGN], 0);
+    assert_eq!(&memory[..14], b"host-mapped-0\n");
+
+    let refused = machine.save_mapped(0, &mut |_, _| panic!("handed a page while running"));
+    assert_eq!(refused, Err(Error::NotPaused));
+    machine.pause().expect("pause");
+    let refused = machine.save_mapped(1, &mut |_, _| panic!("handed a page of no device"));
+    assert_eq!(
+        refused,
+        Err(Error::Device("no mapped device at this index"))
+    );
+    // The guest's driver, the guest's read and the monitor's read all left the pages the file's
+    // own, so there is nothing to keep, and the machine saves like any other.
+    assert_eq!(capture_mapped(&machine, 0, PMEM_ALIGN), Captured::new());
+    machine.save_state().expect("save_state");
+    machine.resume();
+    machine.stop();
+}
+
+/// A save hands over the mapped memory the guest wrote. A machine restored with resolvers that
+/// supply the files with those pages over them keeps its mount and its open file, and its own
+/// save keeps what it holds alone.
+#[test]
+fn snapshot_and_restore_keep_mapped_memory() {
+    if !kvm_available() || !missing_watch_available() {
+        return;
+    }
+    let Some((kernel_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    // `pmem0` is a copy of the fixture's ext4 image, `pmem1` a small file with one line.
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-snapshot");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let image_path = tmp.path().join("image.ext4");
+    fs::copy(&rootfs_path, &image_path).expect("copy the image");
+    let len = fs::metadata(&image_path)
+        .expect("image")
+        .len()
+        .next_multiple_of(PMEM_ALIGN);
+    open_disk(&image_path, true)
+        .set_len(len)
+        .expect("pad the image");
+    let small_path = tmp.path().join("small.img");
+    create_marked_disk(&small_path, PMEM_ALIGN / 512, &[(0, "host-pmem1-0\n")]);
+    let lens = [len, PMEM_ALIGN];
+    let image = fs::read(&image_path).expect("read the image");
+    let small = fs::read(&small_path).expect("read the small file");
+    let image_file = || Mapped::from(open_disk(&image_path, false));
+    let small_file = || Mapped::from(open_disk(&small_path, false));
+
+    let mut kernel = File::open(&kernel_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(
+        mapped_cfg(rootfs_file, vec![image_file(), small_file()]),
+        &mut kernel,
+    )
+    .expect("Arm64Machine::start (mapped snapshot)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+
+    // The guest has the filesystem mounted with `dax`, a file it wrote there open on fd 4, and
+    // its own first line on `pmem1`.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"mkdir /tmp/pm; mount -t ext4 -o dax /dev/pmem0 /tmp/pm; M=$?\n\
+          echo before-$((6*7)) > /tmp/pm/kept; sync\n\
+          exec 4</tmp/pm/kept\n\
+          echo guest-pmem1-0 > /dev/pmem1; sync\n\
+          echo \"PR\"\"EP:M=$M:END\"\n",
+        deadline,
+    );
+    let prep =
+        wait_console_line_containing(&mut machine, "PREP:", ":END", deadline, "setup marker");
+    wait_prompt_after(&mut machine, prep.as_bytes(), deadline, "PREP");
+    assert_eq!(extract_field(&prep, "M="), "0");
+
+    machine.pause().expect("pause");
+    let state = machine.save_state().expect("save_state");
+    let mut ram = Vec::new();
+    machine.save_ram(&mut ram).expect("save_ram");
+    let kept = [
+        capture_mapped(&machine, 0, lens[0]),
+        capture_mapped(&machine, 1, lens[1]),
+    ];
+    // An error from the sink ends the save with that error.
+    let mut calls = 0;
+    let failed = machine.save_mapped(0, &mut |_, _| {
+        calls += 1;
+        Err(Error::Io(io::ErrorKind::StorageFull))
+    });
+    assert_eq!(failed, Err(Error::Io(io::ErrorKind::StorageFull)));
+    assert_eq!(calls, 1);
+
+    // What was handed over, laid over the files, is the devices' memory: nothing the guest
+    // wrote is missing. It is the guest's writes and little else.
+    let mut expect = [image.clone(), small.clone()];
+    for index in 0..2 {
+        overlay(&mut expect[index], &kept[index]);
+        assert!(
+            read_mapped(&machine, &lens, index) == expect[index],
+            "pmem{index}: the file with the saved pages over it is not the device's memory"
+        );
+    }
+    assert!(captured_holds(&kept[0], b"before-42\n"));
+    let kept_bytes: u64 = kept[0].iter().map(|(_, b)| b.len() as u64).sum();
+    assert!(
+        kept_bytes < lens[0] / 2,
+        "{kept_bytes} of {} bytes were kept",
+        lens[0]
+    );
+    let page = dirty_page_bytes() as usize;
+    assert_eq!(kept[1].len(), 1, "{:?}", kept[1].iter().map(|k| k.0));
+    assert_eq!(kept[1][0].0, 0);
+    assert_eq!(kept[1][0].1.len(), page);
+    assert!(kept[1][0].1.starts_with(b"guest-pmem1-0\n"));
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert!(fs::read(&image_path).expect("read the image") == image);
+    assert_eq!(disk_line(&small_path, 0), "host-pmem1-0\n");
+
+    // A machine with another list of mapped devices is not the one that was saved.
+    let refused = |mapped: Vec<Mapped>, field: &'static str| {
+        let cfg = mapped_cfg(open_disk(&root_path, true), mapped);
+        let mut reader = CountingReader::new(&ram);
+        match Arm64Machine::restore(cfg, &state, &mut reader) {
+            Err(err) => assert_eq!(err, Error::SnapshotConfigMismatch { field }),
+            Ok(_) => panic!("restore with a differing {field} was accepted"),
+        }
+        assert_eq!(reader.bytes_read, 0);
+    };
+    refused(Vec::new(), "extra.mapped");
+    refused(vec![image_file()], "extra.mapped");
+    refused(
+        vec![image_file(), small_file(), small_file()],
+        "extra.mapped",
+    );
+    refused(vec![small_file(), image_file()], "extra.mapped.len");
+    refused(vec![image_file(), image_file()], "extra.mapped.len");
+
+    // Each mapped device's saved transport is checked against the device it is restored into,
+    // before any RAM is read: with the root disk's record in its place, each mapped device in
+    // turn is handed the state of a block device.
+    let mut pos = snapshot_section_bounds(&state)[3].0 + 7 + 4;
+    let mut records = Vec::new();
+    for _ in 0..4 {
+        let len = u32::from_le_bytes(state[pos..pos + 4].try_into().expect("u32")) as usize;
+        records.push(pos + 4..pos + 4 + len);
+        pos += 4 + len;
+    }
+    for mapped_record in &records[2..] {
+        assert_eq!(records[1].len(), mapped_record.len());
+        let mut replaced = state.clone();
+        replaced.copy_within(records[1].clone(), mapped_record.start);
+        let cfg = mapped_cfg(
+            open_disk(&root_path, true),
+            vec![image_file(), small_file()],
+        );
+        let mut reader = CountingReader::new(&ram);
+        match Arm64Machine::restore(cfg, &replaced, &mut reader) {
+            Err(Error::SnapshotMalformed(_)) => {}
+            Err(err) => panic!("replaced mapped transport: unexpected error {err:?}"),
+            Ok(_) => panic!("a block device's state for a mapped device was accepted"),
+        }
+        assert_eq!(reader.bytes_read, 0);
+    }
+
+    // The restored machine's mapped memory starts empty. Each resolver supplies what its file
+    // holds with the saved pages over it.
+    let supplied = [
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    ];
+    let cfg = mapped_cfg(
+        open_disk(&root_path, true),
+        vec![
+            Mapped::Lazy(LazyMapped {
+                len: lens[0],
+                missing: None,
+                prepare: None,
+                resolve: restoring_resolver(open_disk(&image_path, false), &kept[0], &supplied[0]),
+            }),
+            Mapped::Lazy(LazyMapped {
+                len: lens[1],
+                missing: None,
+                prepare: None,
+                resolve: restoring_resolver(open_disk(&small_path, false), &kept[1], &supplied[1]),
+            }),
+        ],
+    );
+    let mut machine = Arm64Machine::restore(cfg, &state, &mut Cursor::new(&ram))
+        .expect("restore with the saved mapped memory")
+        .start()
+        .expect("start the restored machine");
+
+    // The open file still reads what was written before the save, a program the guest had not
+    // run yet runs from the mount, the line on `pmem1` is the guest's, and a write and a flush
+    // after the restore succeed.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"K=$(cat <&4)\n\
+          X=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\n\
+          echo 3 > /proc/sys/vm/drop_caches\n\
+          P=$(head -n 1 /dev/pmem1)\n\
+          echo after-$((6*7)) > /tmp/pm/later; sync; W=$?\n\
+          echo \"CH\"\"K:K=$K:X=$X:P=$P:W=$W:END\"\n",
+        deadline,
+    );
+    let chk = wait_console_line_containing(&mut machine, "CHK:", ":END", deadline, "check marker");
+    wait_prompt_after(&mut machine, chk.as_bytes(), deadline, "CHK");
+    assert_eq!(extract_field(&chk, "K="), "before-42");
+    assert_eq!(extract_field(&chk, "X="), "ran-42");
+    assert_eq!(extract_field(&chk, "P="), "guest-pmem1-0");
+    assert_eq!(extract_field(&chk, "W="), "0");
+    assert_eq!(
+        *supplied[1].lock().expect("supplied"),
+        [(0, true)],
+        "the read of pmem1 after the restore did not come from its resolver"
+    );
+
+    // A second save keeps the pages this machine holds alone. The rest of a unit mapped from
+    // the file is not kept, and neither is a unit nobody has touched.
+    machine.pause().expect("pause");
+    let before_save = supplied[0].lock().expect("supplied").clone();
+    let kept_again = capture_mapped(&machine, 0, lens[0]);
+    assert!(captured_holds(&kept_again, b"after-42\n"));
+    let mapped_units = before_save.iter().filter(|&&(_, copied)| !copied).count() as u64;
+    let mut kept_of_mapped = 0;
+    for (start, bytes) in &kept_again {
+        for at in (*start..start + bytes.len() as u64).step_by(page) {
+            let unit = at - at % RESTORE_UNIT;
+            match before_save.iter().find(|&&(u, _)| u == unit) {
+                Some(&(_, copied)) => kept_of_mapped += u64::from(!copied),
+                None => panic!("kept {at:#x}, in a unit that was never supplied"),
+            }
+        }
+    }
+    assert!(mapped_units != 0, "no unit was mapped from the file");
+    assert!(
+        kept_of_mapped * page as u64 * 2 < mapped_units * RESTORE_UNIT,
+        "{kept_of_mapped} pages were kept of {mapped_units} units mapped from the file"
+    );
+    overlay(&mut expect[0], &kept_again);
+    assert!(
+        read_mapped(&machine, &lens, 0) == expect[0],
+        "pmem0: the second save's pages over the first's are not the device's memory"
+    );
+    let units: Vec<u64> = supplied[0]
+        .lock()
+        .expect("supplied")
+        .iter()
+        .map(|&(unit, _)| unit)
+        .collect();
+    let distinct: std::collections::BTreeSet<u64> = units.iter().copied().collect();
+    assert_eq!(units.len(), distinct.len(), "a unit was supplied twice");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert!(fs::read(&image_path).expect("read the image") == image);
+    assert_eq!(disk_line(&small_path, 0), "host-pmem1-0\n");
+}
+
+/// Scratch probe, not for a pull request: what a second task in a one-vCPU guest gets done while
+/// a first waits for a cold page of lazily supplied mapped memory, by who touches the page.
+/// A machine saved with extra disks is restored only into the same list of disks, and the
+/// restored guest goes on reading and writing them.
+#[test]
+fn snapshot_and_restore_keep_extra_disks() {
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "extra-disks-snapshot");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let ro_path = tmp.path().join("ro.img");
+    let rw_path = tmp.path().join("rw.img");
+    // Sector 2000 of the read-only disk is far from anything the guest reads before the save,
+    // so reading it afterwards is a request to the restored device.
+    create_marked_disk(&ro_path, 4096, &[(2000, "host-ro-2000\n")]);
+    create_marked_disk(&rw_path, 2048, &[(0, "host-rw-0\n"), (1, "host-rw-1\n")]);
+    let ro_disk = || file_disk(open_disk(&ro_path, false), true);
+    let rw_disk = || file_disk(open_disk(&rw_path, true), false);
+
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(
+        linux_config(rootfs_file, None, only_disks(vec![ro_disk(), rw_disk()])),
+        &mut kernel,
+    )
+    .expect("Arm64Machine::start (extra disks snapshot)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+
+    // The guest keeps `vdc` open on fd 4, one sector in, and has written sector 3.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"exec 4</dev/vdc\n\
+          S0=$(dd bs=512 count=1 <&4 2>/dev/null | head -n 1)\n\
+          echo before-$((6*7)) | dd of=/dev/vdc bs=512 seek=3 2>/dev/null; W0=$?; sync\n\
+          echo \"PR\"\"EP:S0=$S0:W0=$W0:END\"\n",
+        deadline,
+    );
+    let prep =
+        wait_console_line_containing(&mut machine, "PREP:", ":END", deadline, "setup marker");
+    wait_prompt_after(&mut machine, prep.as_bytes(), deadline, "PREP");
+    assert_eq!(extract_field(&prep, "S0="), "host-rw-0");
+    assert_eq!(extract_field(&prep, "W0="), "0");
+
+    machine.pause().expect("pause");
+    let state = machine.save_state().expect("save_state");
+    let mut ram = Vec::new();
+    machine.save_ram(&mut ram).expect("save_ram");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert_eq!(disk_line(&rw_path, 3), "before-42\n");
+
+    // A machine with another list of extra disks is not the one that was saved.
+    let refused = |disks: Vec<Block<Box<dyn BlockBackend>>>, field: &'static str| {
+        let cfg = linux_config(open_disk(&root_path, true), None, only_disks(disks));
+        match Arm64Machine::restore(cfg, &state, &mut Cursor::new(&ram)) {
+            Err(err) => assert_eq!(err, Error::SnapshotConfigMismatch { field }),
+            Ok(_) => panic!("restore with a differing {field} was accepted"),
+        }
+    };
+    refused(Vec::new(), "extra.disks");
+    refused(vec![ro_disk()], "extra.disks");
+    refused(vec![rw_disk(), ro_disk()], "extra.disks.sectors");
+    refused(
+        vec![file_disk(open_disk(&ro_path, true), false), rw_disk()],
+        "extra.disks.read_only",
+    );
+    let small_queue = Block::new(
+        Box::new(FileBlockBackend::new(open_disk(&rw_path, true)).expect("FileBlockBackend"))
+            as Box<dyn BlockBackend>,
+        false,
+        128,
+    )
+    .expect("Block::new");
+    refused(vec![ro_disk(), small_queue], "extra.disks.queue_size");
+
+    // Each extra disk's saved transport is checked against the disk it is restored into, before
+    // any RAM is read: with the two records exchanged, the writable disk is handed the
+    // read-only feature it never offered.
+    let mut pos = snapshot_section_bounds(&state)[3].0 + 7 + 4;
+    let mut records = Vec::new();
+    for _ in 0..4 {
+        let len = u32::from_le_bytes(state[pos..pos + 4].try_into().expect("u32")) as usize;
+        records.push(pos + 4..pos + 4 + len);
+        pos += 4 + len;
+    }
+    assert_eq!(records[2].len(), records[3].len());
+    let mut exchanged = state.clone();
+    exchanged[records[2].clone()].copy_from_slice(&state[records[3].clone()]);
+    exchanged[records[3].clone()].copy_from_slice(&state[records[2].clone()]);
+    let cfg = linux_config(
+        open_disk(&root_path, true),
+        None,
+        only_disks(vec![ro_disk(), rw_disk()]),
+    );
+    let mut reader = CountingReader::new(&ram);
+    match Arm64Machine::restore(cfg, &exchanged, &mut reader) {
+        Err(Error::SnapshotMalformed(_)) => {}
+        Err(err) => panic!("exchanged disk transports: unexpected error {err:?}"),
+        Ok(_) => panic!("restore with exchanged disk transports was accepted"),
+    }
+    assert_eq!(reader.bytes_read, 0);
+
+    let cfg = linux_config(
+        open_disk(&root_path, true),
+        None,
+        only_disks(vec![ro_disk(), rw_disk()]),
+    );
+    let mut machine = Arm64Machine::restore(cfg, &state, &mut Cursor::new(&ram))
+        .expect("restore with the saved disks")
+        .start()
+        .expect("start the restored machine");
+
+    // The open file is still one sector in, the read-only disk answers a read it has not served
+    // before, and a write to the writable disk reaches its file.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"S1=$(dd bs=512 count=1 <&4 2>/dev/null | head -n 1)\n\
+          R=$(dd if=/dev/vdb bs=512 skip=2000 count=1 2>/dev/null | head -n 1)\n\
+          echo after-$((6*7)) | dd of=/dev/vdc bs=512 seek=5 2>/dev/null; W1=$?; sync\n\
+          echo \"CH\"\"K:S1=$S1:R=$R:W1=$W1:END\"\n",
+        deadline,
+    );
+    let chk = wait_console_line_containing(&mut machine, "CHK:", ":END", deadline, "check marker");
+    assert_eq!(extract_field(&chk, "S1="), "host-rw-1");
+    assert_eq!(extract_field(&chk, "R="), "host-ro-2000");
+    assert_eq!(extract_field(&chk, "W1="), "0");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert_eq!(disk_line(&rw_path, 3), "before-42\n");
+    assert_eq!(disk_line(&rw_path, 5), "after-42\n");
+}
+
+/// Every virtio slot the arm64 machine has is in use: the console, the root disk, the agent
+/// channel, and disks up to the last slot. The guest finds the channel third and the disks
+/// after it in the order given, and the machine is saved and restored with its last disk still
+/// answering.
+#[test]
+fn linux_machine_with_every_virtio_slot_in_use_runs_and_is_restored() {
+    const SCRIPT: &str = "echo \"FS-CH\"\"AN=$(cat /sys/bus/virtio/devices/virtio2/device)\"; \
+        for b in /sys/block/vd*; do d=${b##*/}; [ $d = vda ] && continue; \
+        echo \"FS-$d: size=$(cat $b/size) \
+        host=$(dd if=/dev/$d bs=512 skip=7 count=1 2>/dev/null | head -n 1)\"; done; \
+        echo FS\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "every-slot");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let count = MAX_VIRTIO_DEVICES as usize - 3;
+    let paths: Vec<PathBuf> = (0..count)
+        .map(|i| tmp.path().join(format!("extra-{i}.img")))
+        .collect();
+    // Each disk has its own size and its own line at sector 7. Sector 2000 of the last one is
+    // far from anything the guest reads before the save.
+    for (i, path) in (0u64..).zip(&paths) {
+        create_marked_disk(path, 2048 + 8 * i, &[(7, &format!("host-disk-{i}\n"))]);
+    }
+    let last_path = &paths[count - 1];
+    open_disk(last_path, true)
+        .write_all_at(b"host-late-2000\n", 2000 * 512)
+        .expect("write the late marker");
+    let last = virtio_disk_name(count);
+    let config = |root: File| {
+        let disks = paths
+            .iter()
+            .map(|path| file_disk(open_disk(path, true), false))
+            .collect();
+        linux_config(root, Some(AgentChannelConfig::default()), only_disks(disks))
+    };
+
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(config(rootfs_file), &mut kernel)
+        .expect("Arm64Machine::start (every slot)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(&machine, SCRIPT.as_bytes(), deadline);
+    wait_prompt_after(&mut machine, b"FS-DONE", deadline, "the list of disks");
+    let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    assert!(
+        text.contains("FS-CHAN=0x0003"),
+        "the third device is not the channel\n--- hvc0 ---\n{text}"
+    );
+    for (i, sectors) in (0..count).zip((2048u64..).step_by(8)) {
+        let needle = format!(
+            "FS-{}: size={sectors} host=host-disk-{i}",
+            virtio_disk_name(i + 1)
+        );
+        assert!(
+            text.contains(&needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    assert!(
+        !text.contains(&format!("FS-{}:", virtio_disk_name(count + 1))),
+        "the guest has a disk more than it was given\n--- hvc0 ---\n{text}"
+    );
+
+    machine.pause().expect("pause");
+    let state = machine.save_state().expect("save_state");
+    let mut ram = Vec::new();
+    machine.save_ram(&mut ram).expect("save_ram");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+
+    let mut machine = Arm64Machine::restore(
+        config(open_disk(&root_path, true)),
+        &state,
+        &mut Cursor::new(&ram),
+    )
+    .expect("restore with every slot in use")
+    .start()
+    .expect("start the restored machine");
+
+    // The disk in the last slot answers a read it has not served before and takes a write.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    let check = format!(
+        "L=$(dd if=/dev/{last} bs=512 skip=2000 count=1 2>/dev/null | head -n 1)\n\
+         echo after-$((6*7)) | dd of=/dev/{last} bs=512 seek=3 2>/dev/null; W=$?; sync\n\
+         echo \"FS\"\"CHK:L=$L:W=$W:END\"\n"
+    );
+    write_all_console_input(&machine, check.as_bytes(), deadline);
+    let chk =
+        wait_console_line_containing(&mut machine, "FSCHK:", ":END", deadline, "check marker");
+    assert_eq!(extract_field(&chk, "L="), "host-late-2000");
+    assert_eq!(extract_field(&chk, "W="), "0");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert_eq!(disk_line(last_path, 3), "after-42\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -4757,6 +6479,541 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
 }
 
 // ---------------------------------------------------------------------------
+// Partial restore: RAM that is missing until a resolver supplies it
+// ---------------------------------------------------------------------------
+
+// Offsets into the RAM image, which starts at `RAM_BASE`.
+const PARTIAL_UNIT: u64 = 256 * 1024;
+const PARTIAL_TRIGGER_OFF: u64 = 0x0f00;
+const PARTIAL_DONE_OFF: u64 = 0x0f08;
+const PARTIAL_LUT_OFF: usize = 0x0f10;
+const PARTIAL_READ_OFF: u64 = 0x20_0000;
+const PARTIAL_READ_PAGES: u64 = 256; // four units
+const PARTIAL_WRITE_OFF: u64 = 0x30_0000;
+const PARTIAL_WRITE_PAGES: u64 = 128; // two units
+const PARTIAL_FAIL_OFF: u64 = 0x40_0000;
+const PARTIAL_SEED: u64 = 0x1122_3344_5566_7789;
+const PARTIAL_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// A guest in two phases. The first writes a distinct value at the start of each of
+/// `PARTIAL_READ_PAGES` 4 KiB pages from `PARTIAL_READ_OFF`, prints `R` and waits for the byte
+/// at `PARTIAL_TRIGGER_OFF`. The second hashes those values (64-bit FNV-1a), writes values
+/// derived from the hash across `PARTIAL_WRITE_PAGES` pages from `PARTIAL_WRITE_OFF`, prints
+/// the hash as 16 hex digits and `!`, and waits for the byte at `PARTIAL_DONE_OFF`.
+fn build_partial_pattern_guest_image() -> Vec<u8> {
+    let base = RAM_BASE.raw();
+    let mut code = Asm64::new();
+    code.mov_u64(10, UART_ADDR.raw());
+    code.mov_u64(9, 0x1000);
+
+    code.mov_u64(1, base + PARTIAL_READ_OFF);
+    code.mov_u64(2, PARTIAL_READ_PAGES);
+    code.mov_u64(0, PARTIAL_SEED);
+    code.mov_u64(3, PARTIAL_STEP);
+    let fill = code.pos();
+    code.add_x_reg(0, 0, 3);
+    code.str_x(0, 1, 0);
+    code.add_x_reg(1, 1, 9);
+    code.sub_x_imm(2, 2, 1);
+    code.cbnz_x_back(2, fill);
+
+    code.emit_uart_str(10, 2, b"R");
+    code.mov_u64(4, base + PARTIAL_TRIGGER_OFF);
+    let wait = code.pos();
+    code.ldrb(5, 4, 0);
+    code.cbz_w_back(5, wait);
+
+    code.mov_u64(0, FNV_BASIS);
+    code.mov_u64(7, FNV_PRIME);
+    code.mov_u64(1, base + PARTIAL_READ_OFF);
+    code.mov_u64(2, PARTIAL_READ_PAGES);
+    let hash = code.pos();
+    code.ldr_x(6, 1, 0);
+    code.eor_x_reg(0, 0, 6);
+    code.mul_x(0, 0, 7);
+    code.add_x_reg(1, 1, 9);
+    code.sub_x_imm(2, 2, 1);
+    code.cbnz_x_back(2, hash);
+    code.mov_x(8, 0);
+
+    code.mov_u64(1, base + PARTIAL_WRITE_OFF);
+    code.mov_u64(2, PARTIAL_WRITE_PAGES);
+    let derive = code.pos();
+    code.eor_x_reg(0, 0, 2);
+    code.str_x(0, 1, 0);
+    code.add_x_reg(1, 1, 9);
+    code.sub_x_imm(2, 2, 1);
+    code.cbnz_x_back(2, derive);
+
+    code.mov_u64(11, 0xf);
+    code.mov_u64(12, base + PARTIAL_LUT_OFF as u64);
+    for nibble in (0..16u16).rev() {
+        code.movz_x(3, nibble * 4, 0);
+        code.lsr_x_reg(2, 8, 3);
+        code.and_x_reg(2, 2, 11);
+        code.ldrb_reg(2, 12, 2);
+        code.strb(2, 10, 0);
+    }
+    code.emit_uart_str(10, 2, b"!");
+
+    code.mov_u64(4, base + PARTIAL_DONE_OFF);
+    let done = code.pos();
+    code.ldrb(5, 4, 0);
+    code.cbz_w_back(5, done);
+    code.emit(Asm64::b_rel(0));
+
+    assert!(IMAGE_HEADER_SIZE + code.pos() * 4 <= PARTIAL_TRIGGER_OFF as usize);
+    build_arm64_image(
+        0,
+        0x2_0000,
+        0,
+        code.words(),
+        &[(PARTIAL_LUT_OFF, b"0123456789abcdef")],
+    )
+}
+
+fn expected_partial_reply() -> String {
+    let (mut val, mut hash) = (PARTIAL_SEED, FNV_BASIS);
+    for _ in 0..PARTIAL_READ_PAGES {
+        val = val.wrapping_add(PARTIAL_STEP);
+        hash = (hash ^ val).wrapping_mul(FNV_PRIME);
+    }
+    format!("{hash:016x}!")
+}
+
+/// A guest that prints `R`, waits for the byte at `PARTIAL_TRIGGER_OFF`, reads the page at
+/// `PARTIAL_FAIL_OFF` and prints `!`.
+fn build_partial_fail_touch_guest_image() -> Vec<u8> {
+    let base = RAM_BASE.raw();
+    let mut code = Asm64::new();
+    code.mov_u64(10, UART_ADDR.raw());
+    code.emit_uart_str(10, 2, b"R");
+    code.mov_u64(4, base + PARTIAL_TRIGGER_OFF);
+    let wait = code.pos();
+    code.ldrb(5, 4, 0);
+    code.cbz_w_back(5, wait);
+    code.mov_u64(1, base + PARTIAL_FAIL_OFF);
+    code.ldr_x(0, 1, 0);
+    code.emit_uart_str(10, 2, b"!");
+    code.emit(Asm64::b_rel(0));
+    build_arm64_image(0, 0x2_0000, 0, code.words(), &[])
+}
+
+fn partial_cfg() -> MachineConfig {
+    MachineConfig {
+        output_capacity: 4096,
+        ..tiny_config(1)
+    }
+}
+
+/// Boots `image`, waits for `R`, and saves the machine: the state is returned and the RAM
+/// image is written to `ram_path` with the trigger byte set, so that a machine restored from
+/// it goes straight on to the second phase.
+fn partial_boot_and_save(image: &[u8], ram_path: &Path) -> Vec<u8> {
+    let mut orig = Arm64Machine::start(partial_cfg(), &mut Cursor::new(image))
+        .expect("Arm64Machine::start (partial restore setup)");
+    assert!(
+        orig.wait_serial(b"R", Instant::now() + TINY_DEADLINE),
+        "the setup guest did not print R"
+    );
+    orig.pause().expect("pause the setup guest");
+    let state = orig.save_state().expect("save_state");
+    let mut ram = Vec::new();
+    orig.save_ram(&mut ram).expect("save_ram");
+    assert_eq!(orig.stop(), MachineExit::Stopped);
+    assert_eq!(ram.len() as u64, MIN_RAM_BYTES);
+    ram[PARTIAL_TRIGGER_OFF as usize] = 1;
+    fs::write(ram_path, &ram).expect("write ram.img");
+    state
+}
+
+fn restore_partial_or_skip<P, R>(
+    config: MachineConfig,
+    state: &[u8],
+    missing: &[(u64, u64)],
+    prepare: P,
+) -> Option<PreparedMachine>
+where
+    P: FnOnce(RamImage) -> io::Result<R>,
+    R: FnMut(u64, u64) -> io::Result<()> + Send + 'static,
+{
+    if !missing_watch_available() {
+        return None;
+    }
+    Some(Arm64Machine::restore_partial(config, state, missing, prepare).expect("restore_partial"))
+}
+
+fn in_ranges(offset: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, len)| offset >= start && offset < start + len)
+}
+
+// What the two pattern-guest tests leave missing: two of the four units the guest reads, and
+// everything from the second unit it writes to the end of RAM.
+const PARTIAL_MISSING: [(u64, u64); 2] = [
+    (0x28_0000, 2 * PARTIAL_UNIT),
+    (0x34_0000, MIN_RAM_BYTES - 0x34_0000),
+];
+const PARTIAL_MISSING_UNITS: u64 = 2 + (MIN_RAM_BYTES - 0x34_0000) / PARTIAL_UNIT;
+
+/// A machine restored with part of its RAM missing answers as an eagerly restored twin does.
+/// Part of the image is mapped and part copied before the start; the rest is supplied in
+/// 256 KiB units, by a copy or by mapping the file, where the guest first touches it.
+#[test]
+fn restore_partial_mixed_image_matches_eager_restore() {
+    if !kvm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new("partial-mixed");
+    let img_path = tmp.path().join("ram.img");
+    let state = partial_boot_and_save(&build_partial_pattern_guest_image(), &img_path);
+
+    let eager_reply = {
+        let mut ram = File::open(&img_path).expect("open ram.img");
+        let mut eager = Arm64Machine::restore(partial_cfg(), &state, &mut ram)
+            .expect("restore the eager twin")
+            .start()
+            .expect("start the eager twin");
+        assert!(
+            eager.wait_serial(b"!", Instant::now() + TINY_DEADLINE),
+            "the eager twin did not reply"
+        );
+        let reply = String::from_utf8(eager.serial_output().snapshot()).expect("utf8 reply");
+        assert_eq!(eager.stop(), MachineExit::Stopped);
+        reply
+    };
+    assert_eq!(eager_reply, expected_partial_reply());
+
+    // [0, 0x24_0000): mapped before the start (the code and the first unit the guest reads).
+    // [0x24_0000, 0x28_0000): copied before the start, in two calls split at an odd byte.
+    // [0x28_0000, 0x30_0000): missing; the first unit is supplied by a copy, the second mapped.
+    // [0x30_0000, 0x34_0000): mapped before the start (the first unit the guest writes).
+    // [0x34_0000, end): missing; the first unit is supplied by a copy, the rest mapped.
+    let calls = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let calls_cb = Arc::clone(&calls);
+    let img = Arc::new(File::open(&img_path).expect("open ram.img"));
+    let Some(prepared) =
+        restore_partial_or_skip(partial_cfg(), &state, &PARTIAL_MISSING, move |handle| {
+            handle
+                .map_piece(0, img.as_fd(), 0, 0x24_0000)
+                .map_err(io::Error::other)?;
+            let mut unit = vec![0u8; PARTIAL_UNIT as usize];
+            img.read_exact_at(&mut unit, 0x24_0000)?;
+            handle
+                .fill(0x24_0000, &unit[..12345])
+                .map_err(io::Error::other)?;
+            handle
+                .fill(0x24_0000 + 12345, &unit[12345..])
+                .map_err(io::Error::other)?;
+            handle
+                .map_piece(0x30_0000, img.as_fd(), 0x30_0000, PARTIAL_UNIT)
+                .map_err(io::Error::other)?;
+
+            Ok(move |image_offset: u64, len: u64| {
+                calls_cb.lock().expect("calls").push((image_offset, len));
+                let start = image_offset - image_offset % PARTIAL_UNIT;
+                if start == 0x28_0000 || start == 0x34_0000 {
+                    let mut buf = vec![0u8; PARTIAL_UNIT as usize];
+                    img.read_exact_at(&mut buf, start)?;
+                    handle.fill(start, &buf).map_err(io::Error::other)
+                } else {
+                    handle
+                        .map_piece(start, img.as_fd(), start, PARTIAL_UNIT)
+                        .map_err(io::Error::other)
+                }
+            })
+        })
+    else {
+        return;
+    };
+
+    let mut partial = prepared.start().expect("start the partial twin");
+    assert!(
+        partial.wait_serial(b"!", Instant::now() + TINY_DEADLINE),
+        "the partial twin did not reply"
+    );
+    let partial_reply = String::from_utf8(partial.serial_output().snapshot()).expect("utf8 reply");
+    assert_eq!(partial_reply, eager_reply);
+    assert_eq!(partial.stop(), MachineExit::Stopped);
+    drop(partial);
+
+    let calls = calls.lock().expect("calls");
+    assert!(
+        (calls.len() as u64) <= PARTIAL_MISSING_UNITS,
+        "the resolver was called {} times for {PARTIAL_MISSING_UNITS} missing units",
+        calls.len()
+    );
+    for &(offset, len) in calls.iter() {
+        assert_eq!(len, dirty_page_bytes());
+        assert!(
+            in_ranges(offset, &PARTIAL_MISSING),
+            "the resolver was called for {offset:#x}, which was not missing"
+        );
+    }
+    let asked_in = |unit: u64| calls.iter().any(|&(o, _)| o - o % PARTIAL_UNIT == unit);
+    assert!(asked_in(0x28_0000), "the guest's read of a copied unit");
+    assert!(asked_in(0x2c_0000), "the guest's read of a mapped unit");
+    assert!(asked_in(0x34_0000), "the guest's write to a copied unit");
+}
+
+/// A save of the RAM after a partial restore supplies every unit still missing, once, and is
+/// byte for byte the save of an eagerly restored twin taken through the same steps.
+#[test]
+fn restore_partial_save_ram_matches_eager_twin_byte_for_byte() {
+    if !kvm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new("partial-save");
+    let img_path = tmp.path().join("ram.img");
+    let state = partial_boot_and_save(&build_partial_pattern_guest_image(), &img_path);
+
+    let eager_saved = {
+        let mut ram = File::open(&img_path).expect("open ram.img");
+        let mut eager = Arm64Machine::restore(partial_cfg(), &state, &mut ram)
+            .expect("restore the eager twin")
+            .start()
+            .expect("start the eager twin");
+        assert!(
+            eager.wait_serial(b"!", Instant::now() + TINY_DEADLINE),
+            "the eager twin did not reply"
+        );
+        eager.pause().expect("pause the eager twin");
+        let mut saved = Vec::with_capacity(MIN_RAM_BYTES as usize);
+        eager.save_ram(&mut saved).expect("save_ram (eager)");
+        assert_eq!(eager.stop(), MachineExit::Stopped);
+        saved
+    };
+
+    let calls = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let calls_cb = Arc::clone(&calls);
+    let img = Arc::new(File::open(&img_path).expect("open ram.img"));
+    let Some(prepared) =
+        restore_partial_or_skip(partial_cfg(), &state, &PARTIAL_MISSING, move |handle| {
+            handle
+                .map_piece(0, img.as_fd(), 0, 0x24_0000)
+                .map_err(io::Error::other)?;
+            let mut unit = vec![0u8; PARTIAL_UNIT as usize];
+            img.read_exact_at(&mut unit, 0x24_0000)?;
+            handle.fill(0x24_0000, &unit).map_err(io::Error::other)?;
+            handle
+                .map_piece(0x30_0000, img.as_fd(), 0x30_0000, PARTIAL_UNIT)
+                .map_err(io::Error::other)?;
+
+            Ok(move |image_offset: u64, _len: u64| {
+                calls_cb.lock().expect("calls").push(image_offset);
+                let start = image_offset - image_offset % PARTIAL_UNIT;
+                if (start / PARTIAL_UNIT).is_multiple_of(2) {
+                    let mut buf = vec![0u8; PARTIAL_UNIT as usize];
+                    img.read_exact_at(&mut buf, start)?;
+                    handle.fill(start, &buf).map_err(io::Error::other)
+                } else {
+                    handle
+                        .map_piece(start, img.as_fd(), start, PARTIAL_UNIT)
+                        .map_err(io::Error::other)
+                }
+            })
+        })
+    else {
+        return;
+    };
+
+    let mut partial = prepared.start().expect("start the partial twin");
+    assert!(
+        partial.wait_serial(b"!", Instant::now() + TINY_DEADLINE),
+        "the partial twin did not reply"
+    );
+    partial.pause().expect("pause the partial twin");
+    assert!(
+        calls.lock().expect("calls").len() >= 3,
+        "the guest touches three missing units"
+    );
+    let mut partial_saved = Vec::with_capacity(MIN_RAM_BYTES as usize);
+    partial
+        .save_ram(&mut partial_saved)
+        .expect("save_ram (partial)");
+    assert_eq!(partial.stop(), MachineExit::Stopped);
+    drop(partial);
+
+    assert_eq!(partial_saved.len(), eager_saved.len());
+    assert!(
+        partial_saved == eager_saved,
+        "the two saves differ, first at {:#x}",
+        partial_saved
+            .iter()
+            .zip(&eager_saved)
+            .position(|(a, b)| a != b)
+            .unwrap_or(0)
+    );
+
+    let calls = calls.lock().expect("calls");
+    assert_eq!(
+        calls.len() as u64,
+        PARTIAL_MISSING_UNITS,
+        "the save supplies every unit still missing, once"
+    );
+    for &offset in calls.iter() {
+        assert!(
+            in_ranges(offset, &PARTIAL_MISSING),
+            "the resolver was called for {offset:#x}, which was not missing"
+        );
+    }
+}
+
+/// A resolver that fails for a page the guest touches ends the machine with a platform error,
+/// the guest does not go on, and stopping the machine does not hang.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_without_hanging() {
+    if !kvm_available() {
+        return;
+    }
+
+    let page = dirty_page_bytes();
+    let tmp = TempDir::new("partial-fails");
+    let img_path = tmp.path().join("ram.img");
+    let state = partial_boot_and_save(&build_partial_fail_touch_guest_image(), &img_path);
+
+    let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let asked_cb = Arc::clone(&asked);
+    let img = File::open(&img_path).expect("open ram.img");
+    let missing = [(PARTIAL_FAIL_OFF, page)];
+    let Some(prepared) = restore_partial_or_skip(partial_cfg(), &state, &missing, move |handle| {
+        let after = PARTIAL_FAIL_OFF + page;
+        handle
+            .map_piece(0, img.as_fd(), 0, PARTIAL_FAIL_OFF)
+            .map_err(io::Error::other)?;
+        handle
+            .map_piece(after, img.as_fd(), after, MIN_RAM_BYTES - after)
+            .map_err(io::Error::other)?;
+        Ok(move |image_offset: u64, _len: u64| {
+            asked_cb.lock().expect("asked").push(image_offset);
+            Err(io::Error::other("the fetch of a missing page failed"))
+        })
+    }) else {
+        return;
+    };
+
+    let mut machine = prepared.start().expect("start the guest");
+    let exit = machine
+        .wait_exit(Instant::now() + TINY_DEADLINE)
+        .expect("the machine ends when the resolver fails");
+    assert!(
+        matches!(
+            exit,
+            MachineExit::Error {
+                vcpu: 0,
+                exit: FatalExit::Platform(_),
+            }
+        ),
+        "{exit:?}"
+    );
+    assert!(
+        !machine.serial_output().snapshot().contains(&b'!'),
+        "the guest went on past the page that was refused"
+    );
+    assert_eq!(*asked.lock().expect("asked"), vec![PARTIAL_FAIL_OFF]);
+
+    let t0 = Instant::now();
+    assert_eq!(machine.stop(), exit);
+    drop(machine);
+    assert!(t0.elapsed() < TINY_DEADLINE, "stopping took too long");
+}
+
+/// A Linux guest restored with all of its RAM missing runs a command and still has the file it
+/// wrote before the save; its memory arrives in 256 KiB units as it is touched.
+#[test]
+fn restore_partial_whole_image_missing_linux_guest() {
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "partial-linux");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let ram_path = tmp.path().join("ram.img");
+
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(
+        linux_config(rootfs_file, None, ExtraDevices::default()),
+        &mut kernel,
+    )
+    .expect("Arm64Machine::start (partial restore, Linux)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"echo vivid-partial-secret-4291 > /tmp/before_save.txt\n\
+          echo \"WR\"\"OTE:OK:END\"\n",
+        deadline,
+    );
+    let wrote = wait_console_line_containing(&mut machine, "WROTE:", ":END", deadline, "WROTE");
+    wait_prompt_after(&mut machine, wrote.as_bytes(), deadline, "WROTE");
+
+    machine.pause().expect("pause");
+    let state = machine.save_state().expect("save_state");
+    {
+        let mut ram = BufWriter::new(File::create(&ram_path).expect("create ram.img"));
+        machine.save_ram(&mut ram).expect("save_ram");
+        ram.flush().expect("flush ram.img");
+    }
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+
+    let ram = File::open(&ram_path).expect("open ram.img");
+    let supplied = Arc::new(AtomicUsize::new(0));
+    let supplied_cb = Arc::clone(&supplied);
+    let missing = [(0, GUEST_RAM_BYTES)];
+    let config = linux_config(open_disk(&root_path, true), None, ExtraDevices::default());
+    let Some(prepared) = restore_partial_or_skip(config, &state, &missing, move |handle| {
+        Ok(move |image_offset: u64, _len: u64| {
+            supplied_cb.fetch_add(1, Ordering::Relaxed);
+            let start = image_offset - image_offset % PARTIAL_UNIT;
+            handle
+                .map_piece(start, ram.as_fd(), start, PARTIAL_UNIT)
+                .map_err(io::Error::other)
+        })
+    }) else {
+        return;
+    };
+
+    let mut machine = prepared.start().expect("start the restored guest");
+    let deadline = Instant::now() + LINUX_BOOT_DEADLINE;
+    write_all_console_input(&machine, b"echo \"CM\"\"D1:$(uname -s):END\"\n", deadline);
+    let cmd1 = wait_console_line_containing(&mut machine, "CMD1:", ":END", deadline, "CMD1");
+    assert_eq!(cmd1, "CMD1:Linux:END");
+    wait_prompt_after(&mut machine, cmd1.as_bytes(), deadline, "CMD1");
+    write_all_console_input(
+        &machine,
+        b"echo \"CM\"\"D2:$(cat /tmp/before_save.txt):END\"\n",
+        deadline,
+    );
+    let cmd2 = wait_console_line_containing(&mut machine, "CMD2:", ":END", deadline, "CMD2");
+    assert_eq!(cmd2, "CMD2:vivid-partial-secret-4291:END");
+    wait_prompt_after(&mut machine, cmd2.as_bytes(), deadline, "CMD2");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+
+    let supplied = supplied.load(Ordering::Relaxed) as u64;
+    assert!(supplied > 0, "the resolver was never called");
+    assert!(
+        supplied <= GUEST_RAM_BYTES / PARTIAL_UNIT,
+        "the resolver was called {supplied} times"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Agent channel: a second virtio console in a Linux guest
 // ---------------------------------------------------------------------------
 
@@ -4807,7 +7064,7 @@ fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
     let deadline = Instant::now() + LINUX_CMD_DEADLINE;
     write_all_console_input(
         &machine,
-        b"ls -d /sys/bus/virtio/devices/virtio2 >/dev/null && \
+        b"[ \"$(cat /sys/bus/virtio/devices/virtio2/device)\" = 0x0003 ] && \
           exec 3<>/dev/hvc1 && stty raw -echo <&3 && echo \"HVC1\"\"_OPEN\"\n",
         deadline,
     );

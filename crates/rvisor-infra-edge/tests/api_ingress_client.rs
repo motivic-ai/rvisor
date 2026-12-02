@@ -220,7 +220,7 @@ fn replica_pool_lookup_json(
 ) -> String {
     let replicas = match backend_addr {
         Some(addr) => format!(
-            r#"{{ "job_id": "1:10", "endpoint": "{addr}", "state": "healthy", "reported_load_score": 10 }}"#
+            r#"{{ "job_id": "job-000g00000000000a", "endpoint": "{addr}", "state": "healthy", "reported_load_score": 10 }}"#
         ),
         None => String::new(),
     };
@@ -285,7 +285,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
                         "ownership_state": "platform_wildcard",
                         "target": {{
                             "kind": "single_job",
-                            "job_id": "1:42",
+                            "job_id": "job-000g00000000001a",
                             "network_id": 100,
                             "port": 8080,
                             "tls_mode": "terminate"
@@ -316,7 +316,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
                         "ownership_state": "platform_wildcard",
                         "target": {{
                             "kind": "single_job",
-                            "job_id": "2:99",
+                            "job_id": "job-0010000000000033",
                             "network_id": 101,
                             "port": 443,
                             "tls_mode": "passthrough",
@@ -373,7 +373,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
     let r1 = dir
         .resolve_hostname("foo.apps.rvisor.local")
         .expect("single_job resolves");
-    assert_eq!(r1.service_id, "job:1:42");
+    assert_eq!(r1.service_id, "job:job-000g00000000001a");
     assert_eq!(r1.tenant_id, 100);
     assert_eq!(r1.network_id, 100);
     assert_eq!(r1.exposure, ExposureMode::SharedProxy);
@@ -384,7 +384,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
     let r2 = dir
         .resolve_hostname("FOO.APPS.RVISOR.LOCAL.")
         .expect("normalized cache hit");
-    assert_eq!(r2.service_id, "job:1:42");
+    assert_eq!(r2.service_id, "job:job-000g00000000001a");
     assert_eq!(
         lookup_calls.load(Ordering::Acquire),
         1,
@@ -498,7 +498,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
     let pt_resolved = dir
         .resolve_hostname("passthrough.apps.rvisor.local")
         .expect("passthrough single_job resolves");
-    assert_eq!(pt_resolved.service_id, "job:2:99");
+    assert_eq!(pt_resolved.service_id, "job:job-0010000000000033");
     assert_eq!(pt_resolved.exposure, ExposureMode::PublicIpv6);
     assert_eq!(pt_resolved.pool.eligible_replica_count(), 1);
     let pt_raw = dir
@@ -554,8 +554,8 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                     "scale_from_zero": false,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        { "job_id": "1:10", "endpoint": "127.0.0.1:18010", "state": "healthy", "reported_load_score": 100 },
-                        { "job_id": "1:11", "endpoint": "127.0.0.1:18011", "state": "healthy", "reported_load_score": 500 }
+                        { "job_id": "job-000g00000000000a", "endpoint": "127.0.0.1:18010", "state": "healthy", "reported_load_score": 100 },
+                        { "job_id": "job-000g00000000000b", "endpoint": "127.0.0.1:18011", "state": "healthy", "reported_load_score": 500 }
                     ]
                 }
             }"#
@@ -581,9 +581,9 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                     "scale_from_zero": false,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        { "job_id": "1:10", "endpoint": "127.0.0.1:18010", "state": "draining", "reported_load_score": 9000 },
-                        { "job_id": "1:12", "endpoint": "127.0.0.1:18012", "state": "healthy", "reported_load_score": 250 },
-                        { "job_id": "1:13", "endpoint": "127.0.0.1:18013", "state": "unhealthy", "reported_load_score": 10 }
+                        { "job_id": "job-000g00000000000a", "endpoint": "127.0.0.1:18010", "state": "draining", "reported_load_score": 9000 },
+                        { "job_id": "job-000g00000000000c", "endpoint": "127.0.0.1:18012", "state": "healthy", "reported_load_score": 250 },
+                        { "job_id": "job-000g00000000000d", "endpoint": "127.0.0.1:18013", "state": "unhealthy", "reported_load_score": 10 }
                     ]
                 }
             }"#
@@ -609,8 +609,8 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        { "job_id": "1:12", "endpoint": "127.0.0.1:18012", "state": "healthy", "reported_load_score": 1200 },
-                        { "job_id": "1:14", "endpoint": "127.0.0.1:18014", "state": "healthy", "reported_load_score": 50 }
+                        { "job_id": "job-000g00000000000c", "endpoint": "127.0.0.1:18012", "state": "healthy", "reported_load_score": 1200 },
+                        { "job_id": "job-000g00000000000e", "endpoint": "127.0.0.1:18014", "state": "healthy", "reported_load_score": 50 }
                     ]
                 }
             }"#
@@ -1405,8 +1405,8 @@ fn extract_json_string_field(json_str: &str, key: &str) -> Option<String> {
 #[test]
 fn lookup_network_alias_resolves_job_id_and_handles_404_and_auth() {
     let mut table: HashMap<(u64, String), String> = HashMap::new();
-    table.insert((100, "db-primary".into()), "1:42".into());
-    table.insert((100, "api v2/blue".into()), "3:9001".into());
+    table.insert((100, "db-primary".into()), "job-000g00000000001a".into());
+    table.insert((100, "api v2/blue".into()), "job-001g0000000008s9".into());
     let table = Arc::new(table);
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
@@ -2902,7 +2902,7 @@ fn replica_pool_lookup_json_with_settings(
 ) -> String {
     let replicas = match backend_addr {
         Some(addr) => format!(
-            r#"{{ "job_id": "1:10", "endpoint": "{addr}", "state": "healthy", "reported_load_score": 10 }}"#
+            r#"{{ "job_id": "job-000g00000000000a", "endpoint": "{addr}", "state": "healthy", "reported_load_score": 10 }}"#
         ),
         None => String::new(),
     };
@@ -4800,9 +4800,9 @@ fn api_restart_reconciles_cached_service_and_resets_directory() {
                 match host.as_str() {
                     "restart-cached.apps.rvisor.local" => {
                         let (ver, rep) = if is_restarted {
-                            (2, Some(("1:20", backend_new)))
+                            (2, Some(("job-000g00000000000m", backend_new)))
                         } else {
-                            (40, Some(("1:10", backend_old)))
+                            (40, Some(("job-000g00000000000a", backend_old)))
                         };
                         MockHttpResponse::json(
                             200,
@@ -4908,7 +4908,7 @@ fn api_restart_releases_watched_cold_service_hold() {
             ("GET", "/v1/ingress/lookup") => {
                 let ver = if is_restarted { hub_bg.version() } else { 40 };
                 let rep = (is_restarted && ready_bg.load(Ordering::Acquire))
-                    .then_some(("1:30", backend_addr));
+                    .then_some(("job-000g00000000000y", backend_addr));
                 MockHttpResponse::json(
                     200,
                     "OK",
@@ -5058,7 +5058,7 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
                 let ver = ver_bg.load(Ordering::Acquire);
                 let rep = ready_bg
                     .load(Ordering::Acquire)
-                    .then_some(("1:31", backend_addr));
+                    .then_some(("job-000g00000000000z", backend_addr));
                 MockHttpResponse::json(
                     200,
                     "OK",
@@ -5221,7 +5221,7 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
                             "svc-new-epoch",
                             DEFAULT_DIRECTORY_EPOCH,
                             40,
-                            Some(("1:10", backend_old)),
+                            Some(("job-000g00000000000a", backend_old)),
                         ),
                     ),
                     1 => {
@@ -5235,7 +5235,7 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
                                 "svc-new-epoch",
                                 SECOND_DIRECTORY_EPOCH,
                                 2,
-                                Some(("1:20", backend_v2)),
+                                Some(("job-000g00000000000m", backend_v2)),
                             ),
                         )
                     }
@@ -5247,7 +5247,7 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
                             "svc-new-epoch",
                             SECOND_DIRECTORY_EPOCH,
                             3,
-                            Some(("1:30", backend_v3)),
+                            Some(("job-000g00000000000y", backend_v3)),
                         ),
                     ),
                 }
@@ -5462,7 +5462,12 @@ fn replica_pool_service_ids_leave_out_a_resolved_single_job_route() {
             ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
-                single_job_lookup_json("sj.apps.rvisor.local", "1:43", 10, endpoint),
+                single_job_lookup_json(
+                    "sj.apps.rvisor.local",
+                    "job-000g00000000001b",
+                    10,
+                    endpoint,
+                ),
             ),
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -5483,7 +5488,7 @@ fn replica_pool_service_ids_leave_out_a_resolved_single_job_route() {
     let resolved = dir
         .resolve_hostname("sj.apps.rvisor.local")
         .expect("single_job lookup");
-    assert_eq!(resolved.service_id, "job:1:43");
+    assert_eq!(resolved.service_id, "job:job-000g00000000001b");
     assert_eq!(dir.replica_pool_service_ids(), ["job:runner"]);
 }
 
@@ -5512,7 +5517,12 @@ fn stale_single_job_lookup_through_second_hostname_does_not_downgrade() {
                         MockHttpResponse::json(
                             200,
                             "OK",
-                            single_job_lookup_json("sj1.apps.rvisor.local", "1:42", ver, ep),
+                            single_job_lookup_json(
+                                "sj1.apps.rvisor.local",
+                                "job-000g00000000001a",
+                                ver,
+                                ep,
+                            ),
                         )
                     }
                     "sj2.apps.rvisor.local" => {
@@ -5522,7 +5532,7 @@ fn stale_single_job_lookup_through_second_hostname_does_not_downgrade() {
                             "OK",
                             single_job_lookup_json(
                                 "sj2.apps.rvisor.local",
-                                "1:42",
+                                "job-000g00000000001a",
                                 10,
                                 endpoint_old,
                             ),
@@ -5545,7 +5555,7 @@ fn stale_single_job_lookup_through_second_hostname_does_not_downgrade() {
     let initial = dir
         .resolve_hostname("sj1.apps.rvisor.local")
         .expect("initial v10 single_job lookup");
-    assert_eq!(initial.service_id, "job:1:42");
+    assert_eq!(initial.service_id, "job:job-000g00000000001a");
     let pool = Arc::clone(&initial.pool);
     assert_eq!(
         pool.eligible_replicas(),
@@ -5557,7 +5567,7 @@ fn stale_single_job_lookup_through_second_hostname_does_not_downgrade() {
     let t_sj2 = thread::spawn(move || dir_bg.resolve_hostname("sj2.apps.rvisor.local"));
     sj2_gate.wait_arrived(Duration::from_secs(5), "stale sj2 v10 lookup parked");
 
-    // Advance `job:1:42` to v11 with `endpoint_new`.
+    // Advance `job:job-000g00000000001a` to v11 with `endpoint_new`.
     let updated = dir
         .refresh_hostname("sj1.apps.rvisor.local")
         .expect("v11 single_job refresh");
@@ -5752,7 +5762,7 @@ fn out_of_order_answers_are_not_a_restart() {
                         // R1: parked before the mock reads the version / answers.
                         r1_gate_bg.arrive_and_wait();
                         let ver = ver_bg.load(Ordering::Acquire);
-                        let rep = (ver >= 11).then_some(("1:11", backend_v11));
+                        let rep = (ver >= 11).then_some(("job-000g00000000000b", backend_v11));
                         MockHttpResponse::json(
                             200,
                             "OK",
@@ -5864,9 +5874,9 @@ fn epoch_change_with_higher_version_resets_directory_and_reconciles_service() {
                 match host.as_str() {
                     "higher-epoch.apps.rvisor.local" => {
                         let (ver, rep) = if is_e2 {
-                            (50, Some(("1:20", backend_new)))
+                            (50, Some(("job-000g00000000000m", backend_new)))
                         } else {
-                            (10, Some(("1:10", backend_old)))
+                            (10, Some(("job-000g00000000000a", backend_old)))
                         };
                         MockHttpResponse::json(
                             200,
@@ -5883,7 +5893,7 @@ fn epoch_change_with_higher_version_resets_directory_and_reconciles_service() {
                     "other-higher.apps.rvisor.local" => {
                         let (ver, rep) = if is_e2 {
                             // Lower than E1's v10, proving `applied_version_by_service` was cleared.
-                            (5, Some(("1:25", backend_other)))
+                            (5, Some(("job-000g00000000000s", backend_other)))
                         } else {
                             (10, None)
                         };
@@ -6006,7 +6016,7 @@ fn missing_and_malformed_directory_epoch_rejected_at_every_site() {
                     "balancing_policy": "least_in_flight",
                     "scale_from_zero": false,
                     "drain_timeout_ms": 5000,
-                    "replicas": [{{ "job_id": "1:10", "endpoint": "127.0.0.1:41230", "state": "healthy" }}]
+                    "replicas": [{{ "job_id": "job-000g00000000000a", "endpoint": "127.0.0.1:41230", "state": "healthy" }}]
                 }}
             }}"#
         );
@@ -6437,7 +6447,7 @@ fn late_old_epoch_answer_flips_and_recovers_to_new_epoch() {
                             "svc-late-flip",
                             DEFAULT_DIRECTORY_EPOCH,
                             10,
-                            Some(("1:10", backend_e1_v10)),
+                            Some(("job-000g00000000000a", backend_e1_v10)),
                         ),
                     ),
                     1 => {
@@ -6451,7 +6461,7 @@ fn late_old_epoch_answer_flips_and_recovers_to_new_epoch() {
                                 "svc-late-flip",
                                 DEFAULT_DIRECTORY_EPOCH,
                                 11,
-                                Some(("1:11", backend_e1_v11)),
+                                Some(("job-000g00000000000b", backend_e1_v11)),
                             ),
                         )
                     }
@@ -6463,7 +6473,7 @@ fn late_old_epoch_answer_flips_and_recovers_to_new_epoch() {
                             "svc-late-flip",
                             SECOND_DIRECTORY_EPOCH,
                             2,
-                            Some(("1:20", backend_e2_v2)),
+                            Some(("job-000g00000000000m", backend_e2_v2)),
                         ),
                     ),
                     _ => MockHttpResponse::json(
@@ -6474,7 +6484,7 @@ fn late_old_epoch_answer_flips_and_recovers_to_new_epoch() {
                             "svc-late-flip",
                             SECOND_DIRECTORY_EPOCH,
                             3,
-                            Some(("1:30", backend_e2_v3)),
+                            Some(("job-000g00000000000y", backend_e2_v3)),
                         ),
                     ),
                 }

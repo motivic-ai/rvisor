@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rvisor_infra_log::raft::{RaftNode, StateMachine};
-use rvisor_infra_svid::peer_svid_from_server_conn;
+use rvisor_infra_svid::{SvidRoleKind, peer_svid_from_server_conn};
 
-use crate::auth::Caller;
+use crate::auth::{Caller, GrantRule, JobGrant, grant_rule};
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
-    BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
-    RawFrameHeader, read_raw_frame, write_frame, write_raw_error_frame,
+    BinWriter, FLAG_CANCEL, FLAG_GRANT, FRAME_HEADER_LEN, FrameHeader, GRANT_HANDLE_LEN,
+    MAX_DATA_FRAME_LEN, Opcode, RawFrameHeader, read_raw_frame, write_frame, write_raw_error_frame,
 };
 use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
@@ -32,6 +32,10 @@ use crate::tls::{
 
 /// Default upper bound on concurrent accepted client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+/// Most grants one connection holds at a time. A grant presented again for the same job takes
+/// the place of the one before it.
+pub const MAX_GRANTS_PER_CONNECTION: usize = 4096;
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -885,6 +889,64 @@ fn try_pop_buffered_durable_frame(
     Some(BufferedBurstFrame { hdr, payload })
 }
 
+/// Keep a verified grant for this connection and answer its handle. A newer grant for a job
+/// replaces the older one under the same handle; an older one is refused.
+fn store_grant(grants: &mut Vec<JobGrant>, presented: JobGrant) -> Result<u32, DataError> {
+    let new = presented.grant();
+    if let Some(slot) = grants.iter().position(|g| g.grant().job_id == new.job_id) {
+        let held = grants[slot].grant();
+        if (new.incarnation, new.epoch.0) < (held.incarnation, held.epoch.0) {
+            return Err(DataError::FencingTokenStale(format!(
+                "a grant for {} at incarnation {} epoch {} was already presented here",
+                new.job_id, held.incarnation, held.epoch.0
+            )));
+        }
+        grants[slot] = presented;
+        return Ok(slot as u32);
+    }
+    if grants.len() == MAX_GRANTS_PER_CONNECTION {
+        return Err(DataError::InvalidArgument(format!(
+            "this connection already holds {MAX_GRANTS_PER_CONNECTION} grants"
+        )));
+    }
+    grants.push(presented);
+    Ok((grants.len() - 1) as u32)
+}
+
+/// Who a request frame acts for: the job whose grant handle ends its payload, or the peer.
+/// Once the node checks grants, a `worker` peer may run without one only what touches no object.
+fn frame_caller<'g>(
+    service: &DataService,
+    peer: Caller<'g>,
+    grants: &'g [JobGrant],
+    hdr: &FrameHeader,
+    payload: &mut Vec<u8>,
+) -> Result<Caller<'g>, DataError> {
+    if (hdr.flags & FLAG_GRANT) != 0 {
+        let Some(at) = payload.len().checked_sub(GRANT_HANDLE_LEN) else {
+            return Err(DataError::InvalidFrame(
+                "FLAG_GRANT on a payload shorter than a grant handle".into(),
+            ));
+        };
+        let handle = u32::from_le_bytes(payload[at..].try_into().expect("four bytes"));
+        payload.truncate(at);
+        return grants
+            .get(handle as usize)
+            .map(Caller::Job)
+            .ok_or_else(|| DataError::Unauthorized(format!("unknown grant handle {handle}")));
+    }
+    if service.grants_required()
+        && peer == Caller::Role(SvidRoleKind::Worker)
+        && grant_rule(hdr.opcode) != GrantRule::Free
+    {
+        return Err(DataError::Unauthorized(format!(
+            "a worker needs a job's grant to run {:?}",
+            hdr.opcode
+        )));
+    }
+    Ok(peer)
+}
+
 fn handle_connection(
     conn_id: u64,
     stream: ConnStream,
@@ -927,6 +989,7 @@ fn handle_connection(
     let mut err_writer = BinWriter::with_capacity(512);
     let mut burst_frames: Vec<BufferedBurstFrame> = Vec::new();
     let mut burst_results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)> = Vec::new();
+    let mut grants: Vec<JobGrant> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         // NEVER block on socket reads while buffered responses (or TLS ciphertext) are waiting!
@@ -1026,6 +1089,60 @@ fn handle_connection(
             }
             continue;
         }
+
+        if hdr.opcode == Opcode::GrantPresent {
+            let presented = if caller == Caller::Role(SvidRoleKind::Worker) {
+                service
+                    .verify_grant(&req_payload)
+                    .and_then(|grant| store_grant(&mut grants, grant))
+            } else {
+                Err(DataError::Unauthorized(
+                    "only a worker presents a job's grant".into(),
+                ))
+            };
+            let written = match presented {
+                Ok(handle) => {
+                    let resp_hdr = FrameHeader::response(
+                        hdr.opcode,
+                        StatusCode::Ok,
+                        hdr.stream_id,
+                        GRANT_HANDLE_LEN as u32,
+                    );
+                    write_frame(&mut conn, &resp_hdr, &handle.to_le_bytes())
+                }
+                Err(err) => write_raw_error_frame(
+                    &mut conn,
+                    hdr.opcode as u16,
+                    hdr.stream_id,
+                    &err,
+                    &mut err_writer,
+                ),
+            };
+            if written.is_err()
+                || (!has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err())
+            {
+                break;
+            }
+            continue;
+        }
+        let caller = match frame_caller(&service, caller, &grants, &hdr, &mut req_payload) {
+            Ok(caller) => caller,
+            Err(err) => {
+                if write_raw_error_frame(
+                    &mut conn,
+                    hdr.opcode as u16,
+                    hdr.stream_id,
+                    &err,
+                    &mut err_writer,
+                )
+                .is_err()
+                    || (!has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err())
+                {
+                    break;
+                }
+                continue;
+            }
+        };
 
         // Pipelined durable-burst fast path: ONLY triggers when >= 2 complete eligible durable
         // frames are ALREADY sitting in `conn.read_buffer()` (zero latency overhead for `P=1` and

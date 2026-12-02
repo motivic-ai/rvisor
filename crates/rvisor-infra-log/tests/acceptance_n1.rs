@@ -34,6 +34,9 @@ fn make_create_request(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateReq
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -66,6 +69,9 @@ fn make_resume_request(
         job_id,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -126,8 +132,15 @@ fn n1_resume_prevents_concurrent_duplicate_live_job() {
         .append_create(term, make_create_request([0x10; 16], 10_000), 1_000)
         .unwrap();
     let sid = created.job_id;
-    let placement =
-        PlacementRecord::assigned(sid, 101, Attempt(1), PlacementEpoch(1), 0x1111, 0x2222);
+    let placement = PlacementRecord::assigned(
+        sid,
+        101,
+        Attempt(1),
+        PlacementEpoch(1),
+        0x1111,
+        0x2222,
+        1_000,
+    );
     log.append_placement(term, placement).unwrap();
 
     // Resume while currently live -> rejected.
@@ -139,16 +152,18 @@ fn n1_resume_prevents_concurrent_duplicate_live_job() {
     );
     assert_eq!(log.job(sid).unwrap().state, JobState::Placed);
 
-    // Record a valid terminal exit for the current placement.
+    // Record a stop for the current placement: the exit a resume comes back from.
     let exit = ExitRecord {
         record_version: RECORD_VERSION,
         job_id: sid,
-        reason: ExitReason::Exited,
+        reason: ExitReason::Moved,
         worker_id: 101,
         epoch: PlacementEpoch(1),
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 3_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let exit_out = log.append_exit(term, exit).unwrap();
     assert!(matches!(
@@ -168,8 +183,15 @@ fn n1_resume_prevents_concurrent_duplicate_live_job() {
     assert_eq!(log.next_placement_epoch(sid), Some(PlacementEpoch(2)));
 
     // Re-placing the resumed sandbox advances epoch cleanly.
-    let placement2 =
-        PlacementRecord::assigned(sid, 202, Attempt(1), PlacementEpoch(2), 0x3333, 0x4444);
+    let placement2 = PlacementRecord::assigned(
+        sid,
+        202,
+        Attempt(1),
+        PlacementEpoch(2),
+        0x3333,
+        0x4444,
+        1_000,
+    );
     log.append_placement(term, placement2).unwrap();
     assert_eq!(log.placement(sid), Some(placement2));
 
@@ -198,6 +220,7 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
         PlacementEpoch(1),
         0xDEAD_BEEF,
         0xCAFE_BABE,
+        1_000,
     );
     log.append_placement(term1, placement).unwrap();
 
@@ -231,7 +254,7 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
     let stale_placement = log
         .append_placement(
             term1,
-            PlacementRecord::assigned(sid, 88, Attempt(3), PlacementEpoch(2), 1, 2),
+            PlacementRecord::assigned(sid, 88, Attempt(3), PlacementEpoch(2), 1, 2, 1_000),
         )
         .unwrap_err();
     assert!(matches!(
@@ -254,6 +277,8 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
                 attempt: Attempt(2),
                 exit_code: 0,
                 exited_at_unix_ms: 2_500,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap_err();
@@ -286,12 +311,12 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
     // Initial placement on worker 10 at epoch 1, then re-placed on worker 20 at epoch 2.
     log.append_placement(
         term,
-        PlacementRecord::assigned(sid, 10, Attempt(1), PlacementEpoch(1), 1, 1),
+        PlacementRecord::assigned(sid, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
     )
     .unwrap();
     log.append_placement(
         term,
-        PlacementRecord::assigned(sid, 20, Attempt(2), PlacementEpoch(2), 1, 2),
+        PlacementRecord::assigned(sid, 20, Attempt(2), PlacementEpoch(2), 1, 2, 1_000),
     )
     .unwrap();
 
@@ -305,6 +330,8 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
         attempt: Attempt(2),
         exit_code: 1,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit(term, wrong_worker).unwrap_err(),
@@ -320,6 +347,8 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 2_001,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit(term, stale_epoch).unwrap_err(),
@@ -335,6 +364,8 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 2_002,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit(term, wrong_attempt).unwrap_err(),
@@ -356,6 +387,8 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
         attempt: Attempt(2),
         exit_code: 0,
         exited_at_unix_ms: 3_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let out1 = log.append_exit(term, valid_exit).unwrap();
     assert!(matches!(

@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default minimum interval between emitted slow-write diagnostic lines.
@@ -53,6 +54,11 @@ impl SlowWriteGate {
         self.bound = bound;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
+    }
+
     /// Evaluate an event that took `elapsed` and finished at `now`.
     ///
     /// Returns `Some(SlowWriteEmit { suppressed })` if a diagnostic line should
@@ -88,6 +94,79 @@ pub fn format_slow_log_call_line(
         format!("{prefix}: slow log write {call}: {ms} ms")
     } else {
         format!("{prefix}: slow log write {call}: {ms} ms (suppressed={suppressed})")
+    }
+}
+
+/// Where a [`SlowWriteTimer`] sends a line.
+pub type SlowWriteSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Times a log client's write calls and reports the slow ones as
+/// `<prefix>: slow log write <call>: <ms> ms`, rate-limited by a [`SlowWriteGate`], to stderr
+/// unless it was given a sink.
+pub struct SlowWriteTimer {
+    prefix: &'static str,
+    bound: Duration,
+    gate: Mutex<SlowWriteGate>,
+    sink: Option<SlowWriteSink>,
+}
+
+impl SlowWriteTimer {
+    /// A timer that prints to stderr at most once per [`SLOW_WRITE_LOG_INTERVAL`].
+    pub const fn new(prefix: &'static str, bound: Duration) -> Self {
+        Self {
+            prefix,
+            bound,
+            gate: Mutex::new(SlowWriteGate::new(bound)),
+            sink: None,
+        }
+    }
+
+    /// This timer with its lines going to `sink` instead of stderr.
+    #[must_use]
+    pub fn with_sink(mut self, sink: SlowWriteSink) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// This timer reporting through `gate`, whose bound becomes the timer's.
+    #[must_use]
+    pub fn with_gate(mut self, gate: SlowWriteGate) -> Self {
+        self.bound = gate.bound();
+        self.gate = Mutex::new(gate);
+        self
+    }
+
+    /// The duration above which a write is reported.
+    pub const fn bound(&self) -> Duration {
+        self.bound
+    }
+
+    /// Run `f` as the write named `call`.
+    pub fn time<T>(&self, call: &str, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let out = f();
+        let now = Instant::now();
+        self.record(call, now.saturating_duration_since(start), now);
+        out
+    }
+
+    /// Report a write named `call` that took `elapsed` and finished at `now`, if it was slow.
+    pub fn record(&self, call: &str, elapsed: Duration, now: Instant) {
+        if elapsed <= self.bound {
+            return;
+        }
+        let emit = {
+            self.gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(elapsed, now)
+        };
+        let Some(emit) = emit else { return };
+        let line = format_slow_log_call_line(self.prefix, call, elapsed, emit.suppressed);
+        match &self.sink {
+            Some(sink) => sink(&line),
+            None => eprintln!("{line}"),
+        }
     }
 }
 
@@ -387,6 +466,59 @@ mod tests {
             gate.check(Duration::from_millis(150), t0 + Duration::from_millis(2200)),
             Some(SlowWriteEmit { suppressed: 0 })
         );
+    }
+
+    #[test]
+    fn slow_write_timer_reports_through_its_gate_to_its_sink() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = |lines: &Arc<Mutex<Vec<String>>>| -> SlowWriteSink {
+            let lines = Arc::clone(lines);
+            Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_owned()))
+        };
+        let timer = SlowWriteTimer::new("rvisor-infra-api", Duration::from_millis(250))
+            .with_sink(sink(&lines));
+        assert_eq!(timer.bound(), Duration::from_millis(250));
+        let t0 = Instant::now();
+        timer.record("append_create", Duration::from_millis(250), t0);
+        timer.record("append_create", Duration::from_millis(310), t0);
+        timer.record(
+            "append_exit",
+            Duration::from_millis(400),
+            t0 + Duration::from_millis(200),
+        );
+        timer.record(
+            "append_exit",
+            Duration::from_millis(401),
+            t0 + Duration::from_millis(999),
+        );
+        timer.record(
+            "append_exit",
+            Duration::from_millis(405),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "rvisor-infra-api: slow log write append_create: 310 ms",
+                "rvisor-infra-api: slow log write append_exit: 405 ms (suppressed=2)",
+            ]
+        );
+
+        lines.lock().unwrap().clear();
+        let no_bound = SlowWriteTimer::new("client", Duration::ZERO).with_sink(sink(&lines));
+        let out = no_bound.time("write", || {
+            std::thread::sleep(Duration::from_millis(20));
+            7
+        });
+        assert_eq!(out, 7);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // The line reports the time the call took, which the sleep bounds from below.
+        let ms = lines[0]
+            .strip_prefix("client: slow log write write: ")
+            .and_then(|rest| rest.strip_suffix(" ms"))
+            .and_then(|ms| ms.parse::<u64>().ok());
+        assert!(ms.is_some_and(|ms| ms >= 20), "{lines:?}");
     }
 
     #[test]

@@ -24,7 +24,7 @@ use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -34,6 +34,7 @@ use rvisor_blob::{BlobId, BlobStore, Digest};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::ImageError;
+use crate::ext4_writer::{Ext4Params, write_ext4};
 use crate::format::{
     ImageIndex, ImageInodeId, ImageXattr, InodeKind, MAX_NAME_LEN, MODE_PERM_MASK, ROOT_INODE_ID,
 };
@@ -135,6 +136,17 @@ pub struct RootDiskOverlayEntry {
     pub gid: u32,
 }
 
+/// What lays out the file system of a root disk.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RootDiskWriter {
+    /// `mke2fs -d` over a staged copy of the tree, then `debugfs`.
+    #[default]
+    Tools,
+    /// This crate's own writer: no staging, no external tool. The disk has the same content as
+    /// a tool-built one and other bytes.
+    Native,
+}
+
 /// Options controlling [`build_root_disk`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RootDiskOptions {
@@ -150,6 +162,8 @@ pub struct RootDiskOptions {
     pub max_inodes: u32,
     /// Maximum total logical regular-file bytes permitted across the merged tree.
     pub max_staged_bytes: u64,
+    /// What lays out the file system.
+    pub writer: RootDiskWriter,
 }
 
 impl RootDiskOptions {
@@ -163,6 +177,7 @@ impl RootDiskOptions {
             tool_timeout: DEFAULT_ROOT_DISK_TOOL_TIMEOUT,
             max_inodes: DEFAULT_MAX_TOTAL_INODES,
             max_staged_bytes: DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES,
+            writer: RootDiskWriter::default(),
         }
     }
 }
@@ -191,7 +206,7 @@ pub struct RootDiskStats {
     pub xattr_count: u64,
     /// Total special inodes (`CharDevice`, `BlockDevice`, `Fifo`) created via `debugfs`.
     pub special_inode_count: u64,
-    /// Wall time spent staging the merged tree on disk.
+    /// Wall time spent staging the merged tree on disk, or the native writer's whole time.
     pub stage_duration: Duration,
     /// Wall time spent running `mke2fs`.
     pub mke2fs_duration: Duration,
@@ -238,8 +253,8 @@ pub fn root_disk_tools_in(
 /// Compute the deterministic cache key for a root disk built from `(image_id, opts)`.
 ///
 /// The key commits to `image_id`, `opts.size_bytes`, and every overlay entry (in order: path,
-/// kind, payload bytes, mode, uid, gid). It is independent of `opts.work_dir`,
-/// `opts.tool_timeout`, and staging limits.
+/// kind, payload bytes, mode, uid, gid), and to `opts.writer`. It is independent of
+/// `opts.work_dir`, `opts.tool_timeout`, and staging limits.
 ///
 /// Two builds under one key are the same bytes on one e2fsprogs version, with one exception: a
 /// host that forces an extended attribute onto staged entries and will not let it be removed
@@ -273,6 +288,9 @@ pub fn root_disk_key(image_id: &BlobId, opts: &RootDiskOptions) -> Digest {
         h.update(entry.uid.to_le_bytes());
         h.update(entry.gid.to_le_bytes());
     }
+    if opts.writer == RootDiskWriter::Native {
+        h.update(b"native-ext4-v2");
+    }
     h.finalize().into()
 }
 
@@ -297,17 +315,32 @@ pub fn build_root_disk<S: BlobStore + ?Sized>(
     opts: &RootDiskOptions,
     out: &Path,
 ) -> Result<RootDiskStats, ImageError> {
-    let tools = root_disk_tools()?;
-    build_root_disk_with_tools(store, image_id, opts, out, &tools)
+    let tools = match opts.writer {
+        RootDiskWriter::Tools => Some(root_disk_tools()?),
+        RootDiskWriter::Native => None,
+    };
+    build(store, image_id, opts, out, tools.as_ref())
 }
 
 /// Like [`build_root_disk`], but uses caller-supplied [`RootDiskTools`] instead of scanning `PATH`.
+/// They are not run when `opts.writer` is [`RootDiskWriter::Native`].
 pub fn build_root_disk_with_tools<S: BlobStore + ?Sized>(
     store: &S,
     image_id: &BlobId,
     opts: &RootDiskOptions,
     out: &Path,
     tools: &RootDiskTools,
+) -> Result<RootDiskStats, ImageError> {
+    let tools = (opts.writer == RootDiskWriter::Tools).then_some(tools);
+    build(store, image_id, opts, out, tools)
+}
+
+fn build<S: BlobStore + ?Sized>(
+    store: &S,
+    image_id: &BlobId,
+    opts: &RootDiskOptions,
+    out: &Path,
+    tools: Option<&RootDiskTools>,
 ) -> Result<RootDiskStats, ImageError> {
     if !opts.size_bytes.is_multiple_of(ROOT_DISK_BLOCK_SIZE) {
         return Err(ImageError::InvalidFormat(format!(
@@ -349,6 +382,45 @@ pub fn build_root_disk_with_tools<S: BlobStore + ?Sized>(
     }
 
     let disk_key = root_disk_key(image_id, opts);
+    let Some(tools) = tools else {
+        let tmp_out = unique_sibling_tmp_path(out)?;
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_out)?;
+        // Armed once the file is this build's: a name somebody else holds is left alone.
+        let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
+        file.set_len(opts.size_bytes)?;
+        let start = Instant::now();
+        let written = write_ext4(
+            store,
+            image,
+            &tree,
+            &file,
+            &Ext4Params {
+                size_bytes: opts.size_bytes,
+                uuid: derive_uuid_bytes(FS_UUID_DOMAIN, &disk_key),
+                hash_seed: derive_uuid_bytes(HASH_SEED_DOMAIN, &disk_key),
+                time: E2FSPROGS_FAKE_TIME_SECS as u32,
+                min_inodes: target_inode_count(summary.inode_count),
+            },
+        )?;
+        drop(file);
+        fs::rename(&tmp_out, out)?;
+        tmp_out_guard.disarm();
+        return Ok(RootDiskStats {
+            disk_key,
+            size_bytes: opts.size_bytes,
+            allocated_bytes: allocated_file_bytes(out)?,
+            inode_count: summary.inode_count,
+            staged_bytes: summary.logical_bytes,
+            xattr_count: written.xattrs,
+            special_inode_count: written.special_inodes,
+            stage_duration: start.elapsed(),
+            mke2fs_duration: Duration::ZERO,
+            debugfs_duration: Duration::ZERO,
+        });
+    };
     let fs_uuid = derive_uuid(FS_UUID_DOMAIN, &disk_key);
     let hash_seed = derive_uuid(HASH_SEED_DOMAIN, &disk_key);
 
@@ -441,7 +513,7 @@ pub fn build_root_disk_with_tools<S: BlobStore + ?Sized>(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum NodePayload {
+pub(crate) enum NodePayload {
     Directory(BTreeMap<Vec<u8>, usize>),
     ImageRegular {
         image_inode: ImageInodeId,
@@ -461,23 +533,23 @@ enum NodePayload {
 }
 
 #[derive(Clone, Debug)]
-struct DiskNode {
-    kind: InodeKind,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    mtime_sec: i64,
-    mtime_nsec: u32,
-    payload: NodePayload,
-    xattrs: Vec<ImageXattr>,
+pub(crate) struct DiskNode {
+    pub(crate) kind: InodeKind,
+    pub(crate) mode: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: u32,
+    pub(crate) payload: NodePayload,
+    pub(crate) xattrs: Vec<ImageXattr>,
 }
 
 impl DiskNode {
-    const fn full_mode(&self) -> u32 {
+    pub(crate) const fn full_mode(&self) -> u32 {
         self.kind.mode_type_bits() | (self.mode & MODE_PERM_MASK)
     }
 
-    const fn is_special(&self) -> bool {
+    pub(crate) const fn is_special(&self) -> bool {
         matches!(
             self.kind,
             InodeKind::CharDevice | InodeKind::BlockDevice | InodeKind::Fifo
@@ -485,9 +557,9 @@ impl DiskNode {
     }
 }
 
-struct MergedTree {
+pub(crate) struct MergedTree {
     /// Arena of nodes; index `0` is always the root directory (`/`).
-    nodes: Vec<DiskNode>,
+    pub(crate) nodes: Vec<DiskNode>,
 }
 
 struct TreeSummary {
@@ -887,6 +959,13 @@ impl MergedTree {
                         .saturating_add(len.div_ceil(ROOT_DISK_BLOCK_SIZE));
                 }
                 NodePayload::Symlink(target) => {
+                    // No guest reads such a target back; one an overlay entry replaced is gone.
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "symlink {:?} has an empty target or a NUL byte in it",
+                            String::from_utf8_lossy(&abs_path)
+                        )));
+                    }
                     if target.len() > 60 {
                         summary.symlink_blocks += 1;
                     }
@@ -1451,7 +1530,7 @@ fn write_sparse_slice(
     Ok(())
 }
 
-fn is_all_zero(bytes: &[u8]) -> bool {
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
     let (prefix, middle, suffix) = {
         let len = bytes.len();
         let mut i = 0;
@@ -1636,7 +1715,7 @@ fn write_inode_meta_cmds<W: Write>(
 
 /// Encode `(sec, nsec)` into ext4's `(i_mtime, i_mtime_extra)` pair, clamping seconds to ext4's
 /// 34-bit signed range (`1901-12-13`..`2446-05-10`).
-fn encode_ext4_time(sec: i64, nsec: u32) -> (u32, u32) {
+pub(crate) fn encode_ext4_time(sec: i64, nsec: u32) -> (u32, u32) {
     let clamped = sec.clamp(EXT4_MIN_TIME_SEC, EXT4_MAX_TIME_SEC);
     let lo = clamped as u32;
     let epoch = (((clamped - i64::from(clamped as i32)) >> 32) & 0x3) as u32;
@@ -1776,7 +1855,7 @@ const fn round_up_block(bytes: u64) -> u64 {
 // Deterministic UUID derivation
 // ---------------------------------------------------------------------------
 
-fn derive_uuid(domain: &[u8], key: &Digest) -> String {
+fn derive_uuid_bytes(domain: &[u8], key: &Digest) -> [u8; 16] {
     let mut h = Sha256::new();
     h.update(domain);
     h.update(key);
@@ -1786,6 +1865,11 @@ fn derive_uuid(domain: &[u8], key: &Digest) -> String {
     // Set RFC 4122 version 4 and variant 1 bits.
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
+    b
+}
+
+fn derive_uuid(domain: &[u8], key: &Digest) -> String {
+    let b = derive_uuid_bytes(domain, key);
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0],
@@ -1891,6 +1975,7 @@ fn run_debugfs(
     fake_time: &str,
     timeout: Duration,
 ) -> Result<(), ImageError> {
+    // It runs in `xattr_dir`, where a path relative to this process means something else.
     let mut cmd = Command::new(debugfs);
     cmd.current_dir(xattr_dir)
         .env_clear()
@@ -1899,8 +1984,8 @@ fn run_debugfs(
         .env("LC_ALL", "C")
         .arg("-w")
         .arg("-f")
-        .arg(script_path)
-        .arg(img_path);
+        .arg(path::absolute(script_path)?)
+        .arg(path::absolute(img_path)?);
 
     let (status, stderr) = run_command_with_timeout(cmd, "debugfs", timeout)?;
     let unexpected: Vec<&str> = stderr

@@ -2864,7 +2864,8 @@ where
             "Service Unavailable",
             "replica_spawn_exhausted",
             "exceeded replica creation attempt limit after skipped slots",
-        ));
+        )
+        .with_header("Retry-After", "1"));
     }
     Ok(Some(SpawnCommitOutcome {
         entry: final_entry,
@@ -3480,6 +3481,7 @@ fn queue_full_response(queued: u64, max_queued: u64, count: u64) -> HttpResponse
     obj.insert("queued".into(), JsonValue::from(queued));
     obj.insert("max_queued".into(), JsonValue::from(max_queued));
     HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(obj))
+        .with_header("Retry-After", "1")
 }
 
 fn admit_ok_response(
@@ -3586,6 +3588,9 @@ fn build_function_replica_create(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -4957,6 +4962,7 @@ mod tests {
                 worker_id: WORKER_ID,
                 identity: "in-proc-test-worker".into(),
                 listen_addr: addr.to_string(),
+                tunnel_addr: String::new(),
                 arch: HostArch::X86_64,
                 lease_term: LeaseTerm(1),
                 total_cpu_millis: 64_000,
@@ -5024,6 +5030,8 @@ mod tests {
                                     attempt: Attempt(1),
                                     exit_code: 0,
                                     exited_at_unix_ms: now_unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 },
                             );
                             let reply = WorkerMessage::TerminateResponse(TerminateResponse {
@@ -5059,6 +5067,7 @@ mod tests {
                                             PlacementEpoch(1),
                                             0,
                                             0,
+                                            1_000,
                                         ),
                                     )
                                     .is_ok()
@@ -5098,7 +5107,7 @@ mod tests {
             use rvisor_protocol::{Attempt, PlacementEpoch, PlacementRecord};
             let _ = log.append_placement(
                 rvisor_protocol::LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(job_id, 77, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             );
             log.report_ready(ReadyReport {
                 job_id,
@@ -6285,6 +6294,8 @@ mod tests {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .unwrap();
@@ -6332,6 +6343,14 @@ mod tests {
         a_go_tx.send(()).unwrap();
         let resp_a = thread_a.join().unwrap();
         assert_eq!(resp_a.status, 503);
+        assert!(
+            resp_a
+                .extra_headers
+                .iter()
+                .any(|(name, value)| *name == "Retry-After" && value == "1"),
+            "{:?}",
+            resp_a.extra_headers
+        );
         let body_a = String::from_utf8(resp_a.body).unwrap();
         assert!(
             body_a.contains("replica_spawn_exhausted"),

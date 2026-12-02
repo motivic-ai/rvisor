@@ -8,6 +8,8 @@ import math
 import re
 from typing import Any, Mapping, Sequence
 
+from .ids import parse_job_id, parse_worker_id
+
 
 BINARY_VERSION: int = 1
 BINARY_VERSION_TAG: str = "v1"
@@ -25,7 +27,6 @@ ATTACH_SESSION_ID_HEX_LEN: int = 32
 _U32_MAX: int = 0xFFFF_FFFF
 _U64_MAX: int = 0xFFFF_FFFF_FFFF_FFFF
 
-_JOB_ID_RE = re.compile(r"^[0-9]+:[0-9]+\Z")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _REGION_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\Z")
@@ -176,16 +177,21 @@ class ExitReason(str, Enum):
 
 
 def validate_job_id(job_id: str) -> str:
-    """Validate `<shard>:<sequence>` job identifier."""
-    trimmed = job_id.strip()
-    if not _JOB_ID_RE.match(trimmed):
-        raise ValueError(f"invalid job_id {job_id!r} (expected '<shard>:<sequence>')")
-    shard_s, seq_s = trimmed.split(":", 1)
-    shard = int(shard_s)
-    seq = int(seq_s)
-    if shard > 0xFFFF or seq > 0xFFFF_FFFF_FFFF_FFFF:
-        raise ValueError(f"job_id out of range: {job_id!r}")
-    return f"{shard}:{seq}"
+    """Validate a job identifier (`job-` and 16 characters) and return it unchanged."""
+    try:
+        parse_job_id(job_id)
+    except ValueError as err:
+        raise ValueError(f"invalid job_id: {err}") from None
+    return job_id
+
+
+def validate_worker_id(worker_id: str) -> str:
+    """Validate a worker identifier (`worker-` and 13 characters) and return it unchanged."""
+    try:
+        parse_worker_id(worker_id)
+    except ValueError as err:
+        raise ValueError(f"invalid worker_id: {err}") from None
+    return worker_id
 
 
 def validate_request_id(request_id: str) -> str:
@@ -247,6 +253,13 @@ def _opt_int(data: Mapping[str, Any], *keys: str) -> int | None:
             if isinstance(val, bool):
                 continue
             return int(val)
+    return None
+
+
+def _opt_worker_id(data: Mapping[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        if data.get(key) is not None:
+            return validate_worker_id(data[key])
     return None
 
 
@@ -674,7 +687,7 @@ class SandboxInfo:
     job_id: str
     state: str
     runtime: JobRuntime | None = None
-    worker_id: int | None = None
+    worker_id: str | None = None
     attempt: int | None = None
     epoch: int | None = None
     control_endpoint: str | None = None
@@ -691,7 +704,7 @@ class SandboxInfo:
 
     @property
     def id(self) -> str:
-        """Canonical `<shard>:<sequence>` job identifier."""
+        """The job identifier in its text form (`job-` and 16 characters)."""
         return self.job_id
 
     @property
@@ -769,7 +782,7 @@ class SandboxInfo:
             job_id=job_id,
             state=state,
             runtime=runtime,
-            worker_id=_opt_int(data, "worker_id"),
+            worker_id=_opt_worker_id(data, "worker_id"),
             attempt=_opt_int(data, "attempt"),
             epoch=_opt_int(data, "epoch"),
             control_endpoint=_opt_str(data, "control_endpoint"),
@@ -833,7 +846,7 @@ class SandboxInfo:
 class WorkerInfo:
     """Worker status returned by `GET /v1/workers`."""
 
-    worker_id: int
+    worker_id: str
     state: str
     endpoint: str | None = None
     arch: str | None = None
@@ -855,7 +868,7 @@ class WorkerInfo:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkerInfo:
-        wid = _opt_int(data, "worker_id", "id")
+        wid = _opt_worker_id(data, "worker_id", "id")
         if wid is None:
             raise ValueError("worker response missing 'worker_id'")
         return cls(

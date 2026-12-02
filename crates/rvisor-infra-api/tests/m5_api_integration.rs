@@ -5,8 +5,8 @@
 //!   - Small tenant (`HomeShard`) pinned to exact home shard
 //!   - Large tenant (`SplitAcrossShards`) spread across shards with 0 duplicates on retries
 //!   - `CreateMode::Resume` pinned to `job_id.shard`
-//!   - Cross-shard `GET /v1/sandboxes`, direct `GET /v1/sandboxes/{shard}:{seq}`, and
-//!     `POST /v1/sandboxes/{shard}:{seq}/terminate` carrying each shard's exact `LeaderTerm`
+//!   - Cross-shard `GET /v1/sandboxes`, direct `GET /v1/sandboxes/<job_id>`, and
+//!     `POST /v1/sandboxes/<job_id>/terminate` carrying each shard's exact `LeaderTerm`
 //! - Tenancy, salted API keys, cross-tenant isolation, token-bucket `429` + `Retry-After`,
 //!   per-tier (`on-demand` vs `spot`) concurrent-job & memory quotas, idempotent retries
 //!   never double-charged, and automatic quota release on shard log exit
@@ -220,8 +220,7 @@ fn req_id_hex(seed: u8, tag: u8) -> (String, [u8; 16]) {
 }
 
 fn parse_job_id_str(s: &str) -> JobId {
-    let (sh, sq) = s.split_once(':').expect("shard:seq");
-    JobId::new(sh.parse().unwrap(), sq.parse().unwrap())
+    s.parse::<JobId>().expect("job id text")
 }
 
 struct MockWorker {
@@ -319,6 +318,7 @@ fn start_three_shards(
                 worker_id: 77,
                 identity: "worker-77".into(),
                 listen_addr: w_addr.to_string(),
+                tunnel_addr: String::new(),
                 arch: HostArch::X86_64,
                 lease_term: LeaseTerm(5),
                 total_cpu_millis: 16_000,
@@ -479,8 +479,19 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
     logs[2]
         .append_placement(
             shard2_term,
-            PlacementRecord::assigned(resume_target, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(
+                resume_target,
+                77,
+                Attempt(1),
+                PlacementEpoch(1),
+                0,
+                0,
+                1_000,
+            ),
         )
+        .unwrap();
+    logs[2]
+        .record_manifest_owner(resume_target, [0xA1; 32])
         .unwrap();
     logs[2]
         .append_exit(
@@ -488,12 +499,14 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
             ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id: resume_target,
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: 77,
                 epoch: PlacementEpoch(1),
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -508,8 +521,8 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
         }
     }
     let resume_body = format!(
-        r#"{{"request_id":"{resume_hex}","mode":"resume","job_id":"{}:{}"}}"#,
-        resume_target.shard, resume_target.sequence
+        r#"{{"request_id":"{resume_hex}","mode":"resume","job_id":"{}"}}"#,
+        resume_target
     );
     let r1 = http_send(
         addr,
@@ -552,7 +565,7 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
     assert_eq!(all_list.status, 200);
     for item in &one_per_shard {
         let jid = item.unwrap();
-        let needle = format!(r#""job_id":"{}:{}""#, jid.shard, jid.sequence);
+        let needle = format!(r#""job_id":"{}""#, jid);
         assert!(
             all_list.body.contains(&needle),
             "aggregated list missing {needle}"
@@ -563,7 +576,7 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
     let unknown_shard = http_send(
         addr,
         "GET",
-        "/v1/sandboxes/99:1",
+        "/v1/sandboxes/job-01hg000000000001",
         &[
             ("Authorization", admin_auth),
             ("Accept", "application/json"),
@@ -584,7 +597,7 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
         logs[s]
             .append_placement(
                 expected_terms[s],
-                PlacementRecord::assigned(jid, 77, Attempt(1), epoch, 0, 0),
+                PlacementRecord::assigned(jid, 77, Attempt(1), epoch, 0, 0, 1_000),
             )
             .unwrap();
         logs[s].report_ready(ReadyReport {
@@ -597,7 +610,7 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
             error_message: String::new(),
         });
 
-        let term_path = format!("/v1/sandboxes/{}:{}/terminate", jid.shard, jid.sequence);
+        let term_path = format!("/v1/sandboxes/{}/terminate", jid);
         let term = http_send(
             addr,
             "POST",
@@ -1013,7 +1026,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
     logs[a1_shard]
         .append_placement(
             shard_term,
-            PlacementRecord::assigned(a1_id, 1, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(a1_id, 1, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
         )
         .unwrap();
     logs[a1_shard]
@@ -1028,6 +1041,8 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_001_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -1192,7 +1207,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
         ],
-        r#"{"hostname":"a.b.apps.rvisor.local","job_id":"0:1"}"#,
+        r#"{"hostname":"a.b.apps.rvisor.local","job_id":"job-0000000000000001"}"#,
     );
     assert_eq!(nested_wild.status, 400, "body={}", nested_wild.body);
 
@@ -2065,7 +2080,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         logs[s]
             .append_placement(
                 terms[s],
-                PlacementRecord::assigned(jid, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(jid, 77, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             )
             .unwrap();
     }
@@ -2090,6 +2105,8 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -2260,6 +2277,9 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         log.append_create(Some(LeaderTerm(1)), req, 1).unwrap();
         shards.push((sid, log));
@@ -2844,7 +2864,7 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
     shared_log
         .append_placement(
             LeaderTerm(1),
-            PlacementRecord::assigned(a_id, 1, Attempt(1), PlacementEpoch(1), 1001, 0),
+            PlacementRecord::assigned(a_id, 1, Attempt(1), PlacementEpoch(1), 1001, 0, 1_000),
         )
         .unwrap();
 
@@ -2887,7 +2907,7 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
                 ("Authorization", &auth_b),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"hostname":"hijack2.apps.rvisor.local","job_id":"0:999","network_id":20}"#,
+            r#"{"hostname":"hijack2.apps.rvisor.local","job_id":"job-00000000000000z7","network_id":20}"#,
         )
         .status,
         404
@@ -2976,7 +2996,7 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
                 ("Authorization", &auth_b),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"job_id":"0:999","network_id":20}"#,
+            r#"{"job_id":"job-00000000000000z7","network_id":20}"#,
         )
         .status,
         404
@@ -3146,6 +3166,9 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 job_id: JobId::ZERO,
                 batch_start_deadline_unix_ms: 0,
                 expected_incarnation: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
+                attribution_id: [0; 16],
             },
             1_000,
         )
@@ -3184,10 +3207,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
             .body
             .contains(r#""error":"request_id_conflict""#)
     );
-    let foreign_str = format!(
-        "{}:{}",
-        foreign_job.job_id.shard, foreign_job.job_id.sequence
-    );
+    let foreign_str = format!("{}", foreign_job.job_id);
     assert!(
         !collide_resp.body.contains(&foreign_str),
         "409 conflict body MUST NOT leak foreign JobId: {}",
@@ -3200,7 +3220,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
     shared_log
         .append_placement(
             LeaderTerm(1),
-            PlacementRecord::assigned(a_job, 1, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(a_job, 1, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
         )
         .unwrap();
     shared_log
@@ -3215,6 +3235,8 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -3269,7 +3291,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
             ("Authorization", &format!("Bearer {kb_dead}")),
             ("Content-Type", "application/json"),
         ],
-        r#"{"mode":"resume","job_id":"0:1"}"#,
+        r#"{"mode":"resume","job_id":"job-0000000000000001"}"#,
     );
     assert_eq!(
         resume_503.status, 503,
@@ -4416,7 +4438,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     );
     assert_eq!(
         extract_json_str(&warm.body, "job_id").as_deref(),
-        Some("1:3")
+        Some("job-000g000000000003")
     );
     assert_eq!(
         extract_json_u64(&warm.body, "directory_version"),
@@ -4551,7 +4573,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     );
     assert_eq!(
         extract_json_str(&woke_bg.body, "job_id").as_deref(),
-        Some("2:9")
+        Some("job-0010000000000009")
     );
     assert!(extract_json_u64(&woke_bg.body, "directory_version").unwrap() > cur_ver);
     drop(api_default);
@@ -4593,7 +4615,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     );
     assert_eq!(
         extract_json_str(&woken.body, "job_id").as_deref(),
-        Some("3:44")
+        Some("job-001g00000000001c")
     );
     let woken_ver = extract_json_u64(&woken.body, "directory_version").unwrap();
 
@@ -5658,7 +5680,7 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
                 ("Authorization", admin_hdr),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"hostname":"rot.apps.rvisor.local","tenant_id":10,"job_id":"0:1","network_id":10}"#,
+            r#"{"hostname":"rot.apps.rvisor.local","tenant_id":10,"job_id":"job-0000000000000001","network_id":10}"#,
         )
         .status,
         201

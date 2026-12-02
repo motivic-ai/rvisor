@@ -4,10 +4,14 @@ R=${PROBE_ROOT:-}
 if [ -x /bin/busybox ] && [ -z "${PROBE_ROOT:-}" ]; then bb() { /bin/busybox "$@"; }; else bb() { "$@"; }; fi
 
 # One tab-separated line per path, so a name may hold spaces:
-# F path sha256 "mode uid gid size nlink mtime inode" | L path target | M path (missing) | O path (other)
+# F path sha256 "mode uid gid size nlink mtime inode" | L path target sha256-read-through-it (- when it leads
+# to no regular file) | M path (missing) | O path (other)
 state() {
   f=$R$1
-  if [ -L "$f" ]; then printf 'L\t%s\t%s\n' "$1" "$(bb readlink "$f")"
+  if [ -L "$f" ]; then
+    through=-
+    if [ -f "$f" ]; then sum=$(bb sha256sum "$f") || exit 4; through=${sum%% *}; fi
+    printf 'L\t%s\t%s\t%s\n' "$1" "$(bb readlink "$f")" "$through"
   elif [ -f "$f" ]; then
     sum=$(bb sha256sum "$f") || exit 4
     printf 'F\t%s\t%s\t%s\n' "$1" "${sum%% *}" "$(bb stat -c '%a %u %g %s %h %Y %i' "$f")"

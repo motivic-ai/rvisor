@@ -142,16 +142,16 @@ class ExpectationTests(unittest.TestCase):
         _, self.manifest = _small_corpus(self.tmp)
 
     def test_state_lines_parse_and_differences_name_the_field(self) -> None:
-        text = "F\t/a b\t" + "0" * 64 + "\t644 0 0 12 1 1700000000 77\nL\t/b\tx y\nM\t/c\nO\t/d\n"
+        text = "F\t/a b\t" + "0" * 64 + "\t644 0 0 12 1 1700000000 77\nL\t/b\tx y\t-\nM\t/c\nO\t/d\n"
         state = workload.parse_state(text)
         self.assertEqual(state["/a b"], {"kind": "file", "sha256": "0" * 64, "mode": 0o644, "uid": 0, "gid": 0,
                                           "size": 12, "nlink": 1, "mtime": 1_700_000_000, "inode": 77})
         self.assertEqual((state["/b"], state["/c"], state["/d"]),
-                         ({"kind": "symlink", "target": "x y"}, {"kind": "missing"}, {"kind": "other"}))
+                         ({"kind": "symlink", "target": "x y", "resolves_to": "-"}, {"kind": "missing"}, {"kind": "other"}))
         self.assertEqual(workload.differences(state, state), [])
         wrong = workload.differences({"/a b": state["/a b"] | {"mode": 0o600}, "/c": {"kind": "file"}, "/e": {"kind": "missing"}}, state)
         self.assertEqual(wrong, ["/a b: mode expected 384 got 420", "/c: kind expected 'file' got 'missing'", "/e: not reported"])
-        for bad in ("X\t/a\n", "F\t/a\tdigest\n", "M\t/a\textra\n"):
+        for bad in ("X\t/a\n", "F\t/a\tdigest\n", "L\t/a\ttarget\n", "M\t/a\textra\n"):
             with self.assertRaises(ValueError):
                 workload.parse_state(bad)
 
@@ -159,8 +159,15 @@ class ExpectationTests(unittest.TestCase):
         expected = workload.expected_from_manifest(self.manifest)
         self.assertEqual(len(expected), FILES + 2)
         self.assertEqual(expected["/links/h0000000"], expected["/nested/d00/f0000000"])
-        self.assertEqual(expected["/nested/d00/link"], {"kind": "symlink", "target": "f0000000"})
+        self.assertEqual(expected["/nested/d00/link"],
+                         {"kind": "symlink", "target": "f0000000", "resolves_to": self.manifest["first"]["sha256"]})
         self.assertEqual(workload.same_inode(self.manifest), [("/nested/d00/f0000000", "/links/h0000000")])
+        first = self.manifest["first"]
+        for target, leads_to in (("../../links/h0000000", first), ("/nested/d00/f0000000", first), ("/links/../links/h0000000", first),
+                                 ("nowhere", None), ("../../../nested/d00/f0000000", None), ("/etc/hostname", None)):
+            elsewhere = self.manifest | {"symlink": {"path": "nested/d00/link", "target": target}}
+            self.assertIs(workload.symlink_leads_to(elsewhere), leads_to, target)
+        self.assertEqual(workload.expected_from_manifest(elsewhere)["/nested/d00/link"], {"kind": "symlink", "target": "/etc/hostname"})
         _, bare = _small_corpus(self.tmp, links=False)
         self.assertEqual((len(workload.expected_from_manifest(bare)), workload.same_inode(bare)), (FILES, []))
 
@@ -179,9 +186,17 @@ class ExpectationTests(unittest.TestCase):
         self.assertEqual((one.args[0], len(one.args), len(set(one.args))), ("pabcdef01", 7, 7))
         self.assertEqual(one.args[1], one.args[2].rpartition("/")[0] + "/new.pabcdef01")
         self.assertEqual(one.args[4], one.overwritten)
+        self.assertEqual(one.pair, (one.args[5], one.args[5] + ".link"))
         self.assertNotIn("sha256", one.after[one.overwritten])
         self.assertNotIn("mtime", one.after[one.overwritten])
         self.assertEqual(workload.mutation(self.manifest, "pabcdef01", set()).args, one.args)
+
+    def test_the_file_the_symlink_leads_to_is_never_changed(self) -> None:
+        picked = workload.mutation(self.manifest, "pabcdef01", set()).overwritten
+        directory, _, name = picked.rpartition("/")
+        led_to = self.manifest | {"symlink": {"path": directory.lstrip("/") + "/link", "target": name}}
+        self.assertEqual(workload.symlink_leads_to(led_to)["path"], picked.lstrip("/"))
+        self.assertNotIn(picked.lstrip("/"), workload.mutation(led_to, "pabcdef01", set()).used)
 
     def test_too_few_plain_files_is_an_error(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "too few plain files"):
@@ -196,8 +211,11 @@ class ExpectationTests(unittest.TestCase):
 
 
 def _fake_rvisor(tar_path: Path, work: Path, *, shared_clone: bool = False, read_only: bool = False,
-                 extra_api: bool = False, split_links: bool = False):
-    """A stand-in SDK: a sandbox is a directory, exec runs the probe on it, a snapshot is a copy."""
+                 extra_api: bool = False, split_links: bool | str = False, blind_links: bool = False, copy_up: str = ""):
+    """A stand-in SDK: a sandbox is a directory, exec runs the probe on it, a snapshot is a copy.
+
+    `copy_up` is the first letter of a mutation's tag: after that mutation the two names its hardlink
+    step made are two inodes, and each still reports two links."""
     counter = iter(range(1_000_000))
     state = {"sandboxes": [], "deleted": [], "closed": False}
 
@@ -206,8 +224,8 @@ def _fake_rvisor(tar_path: Path, work: Path, *, shared_clone: bool = False, read
             self.stdout, self.stderr, self.exit_code = proc.stdout, proc.stderr, proc.returncode
 
     class Snapshot:
-        def __init__(self, root: Path):
-            self.root, self.manifest_digest = root, hashlib.sha256(str(root).encode()).hexdigest()
+        def __init__(self, root: Path, mode: str):
+            self.root, self.mode, self.manifest_digest = root, mode, hashlib.sha256(str(root).encode()).hexdigest()
 
     class Sandbox:
         def __init__(self, root: Path):
@@ -227,7 +245,8 @@ def _fake_rvisor(tar_path: Path, work: Path, *, shared_clone: bool = False, read
             if shared_clone:
                 return cls(snapshot.root)
             root = work / f"root-{next(counter)}"
-            subprocess.run(["cp", "-a", *(["--no-preserve=links"] if split_links else []), str(snapshot.root), str(root)], check=True)
+            split = split_links is True or split_links == snapshot.mode
+            subprocess.run(["cp", "-a", *(["--no-preserve=links"] if split else []), str(snapshot.root), str(root)], check=True)
             return cls(root)
 
         def exec(self, *argv, timeout=None):
@@ -235,14 +254,26 @@ def _fake_rvisor(tar_path: Path, work: Path, *, shared_clone: bool = False, read
             if read_only and argv[5] in ("write-check", "mutate"):
                 return Result(subprocess.CompletedProcess(argv, 3, "write_check=create_failed\n", "Read-only file system\n"))
             env = dict(os.environ, PROBE_ROOT=str(self.root))
-            return Result(subprocess.run(["sh", "-c", *argv[3:]], env=env, capture_output=True, text=True, timeout=timeout))
+            proc = subprocess.run(["sh", "-c", *argv[3:]], env=env, capture_output=True, text=True, timeout=timeout)
+            if copy_up and argv[5] == "mutate" and argv[6].startswith(copy_up) and proc.returncode == 0:
+                name = self.root / argv[11].lstrip("/")
+                link = name.with_name(name.name + ".link")
+                link.unlink()
+                subprocess.run(["cp", "-a", str(name), str(link)], check=True)
+                for path in (name, link):
+                    os.link(path, self.root / f".spare-{next(counter)}")
+            if blind_links and argv[5] == "state":
+                # The link keeps its text and nothing can be read through it.
+                proc.stdout = "".join(line.rpartition("\t")[0] + "\t-\n" if line.startswith("L\t") else line
+                                      for line in proc.stdout.splitlines(keepends=True))
+            return Result(proc)
 
         def snapshot(self, *, mode):
             root = work / f"snap-{next(counter)}"
             subprocess.run(["cp", "-a", str(self.root), str(root)], check=True)
             if mode == "stop":
                 self.alive = False
-            return Snapshot(root)
+            return Snapshot(root, mode)
 
         def terminate(self, grace_ms=0):
             self.alive = False
@@ -350,8 +381,51 @@ class LifecycleTests(unittest.TestCase):
         rc, rows, _ = self.run_workload(split_links=True)
         self.assertEqual(rc, 1)
         row = next(r for r in rows if r.get("check") == "clone_has_parent_tree")
-        self.assertEqual(row["ok"], False)
+        # Four names with one link where two were expected, and two pairs that are not one inode.
+        self.assertEqual((row["ok"], row["mismatches"]), (False, 6))
         self.assertIn("/nested/d00/f0000000 and /links/h0000000: not one inode", row["first"])
+
+    def failed_checks(self, rows: list[dict]) -> dict[tuple[str, str], list[str]]:
+        return {(r["check"], r["who"]): r["first"] for r in rows if r["kind"] == "check" and r["ok"] is False}
+
+    def test_a_copy_up_that_breaks_the_parents_new_hard_link_fails_wherever_that_tree_is_checked(self) -> None:
+        rc, rows, _ = self.run_workload(copy_up="p")
+        self.assertEqual(rc, 1)
+        failed = self.failed_checks(rows)
+        self.assertEqual(set(failed), {
+            ("parent_has_its_changes", "parent"), ("clone_has_parent_tree", "clone_a"), ("clone_has_parent_tree", "clone_b"),
+            ("unchanged_by_sibling_writes", "parent"), ("unchanged_by_sibling_writes", "clone_b"),
+            ("stop_restore_has_parent_tree", "from_stop"),
+        })
+        # Both names still report two links, so the inode is the only thing that tells.
+        (only,) = {tuple(first) for first in failed.values()}
+        self.assertRegex(only[0], r"^(/\S+) and \1\.link: not one inode$")
+        self.assertEqual(len(only), 1)
+
+    def test_a_copy_up_that_breaks_a_clones_new_hard_link_fails_in_that_clone_only(self) -> None:
+        rc, rows, _ = self.run_workload(copy_up="a")
+        self.assertEqual(rc, 1)
+        ((where, first),) = self.failed_checks(rows).items()
+        self.assertEqual((where, len(first)), (("clone_a_has_its_changes", "clone_a"), 1))
+        self.assertRegex(first[0], r"^(/\S+) and \1\.link: not one inode$")
+
+    def test_a_stop_restore_whose_hard_links_became_copies_fails(self) -> None:
+        rc, rows, _ = self.run_workload(split_links="stop")
+        self.assertEqual(rc, 1)
+        by_check = {r["check"]: r for r in rows if r["kind"] == "check"}
+        self.assertEqual([by_check[c]["ok"] for c in ("clone_has_parent_tree", "unchanged_by_sibling_writes")], [True, True])
+        row = by_check["stop_restore_has_parent_tree"]
+        # Each of the four names has one link where two were expected, and neither pair is one inode:
+        # the corpus's two names and the two the parent's own hardlink step left.
+        self.assertEqual((row["ok"], row["mismatches"]), (False, 6))
+        self.assertIn("/nested/d00/f0000000 and /links/h0000000: not one inode", row["first"])
+
+    def test_a_symlink_that_keeps_its_text_and_leads_nowhere_fails(self) -> None:
+        rc, rows, _ = self.run_workload(blind_links=True)
+        self.assertEqual(rc, 1)
+        row = next(r for r in rows if r.get("check") == "sample_matches_manifest")
+        self.assertEqual((row["ok"], row["first"]),
+                         (False, [f"/nested/d00/link: resolves_to expected {self.manifest['first']['sha256']!r} got '-'"]))
 
     def test_a_manifest_without_link_records_says_so_and_checks_the_rest(self) -> None:
         self.tar, self.manifest = _small_corpus(self.tmp, links=False)

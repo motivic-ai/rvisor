@@ -2,6 +2,9 @@
 # Retry a single failed test once under 4-vCPU parallel scheduling jitter;
 # deterministic failures still fail 2/2 and nextest flags any 1/2 pass as FLAKY.
 retries = { backoff = "fixed", count = 1, delay = "1s" }
+# A test still running after three minutes is stopped and reported by name with its output,
+# so a hang fails as that test and not as the step's deadline, which names nothing.
+slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Live-kernel ptrace/systrap/KVM integration tests spawn multi-threaded guests;
 # cap their concurrency so 4-vCPU CI runners do not oversubscribe guest timing loops.

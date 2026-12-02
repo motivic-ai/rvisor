@@ -285,7 +285,7 @@ mod linux_live {
         let meta = run_in_warden(&bins, work.path(), &["meta", "--json"]);
         assert_eq!(meta.code, Some(0), "meta stderr: {}", meta.stderr);
         assert!(
-            meta.stdout.contains("\"job_id\": \"0:0\""),
+            meta.stdout.contains("\"job_id\": \"job-0000000000000000\""),
             "stdout: {}",
             meta.stdout
         );
@@ -312,7 +312,7 @@ mod linux_live {
             "meta job_id stderr: {}",
             job_id.stderr
         );
-        assert_eq!(job_id.stdout.trim(), "0:0");
+        assert_eq!(job_id.stdout.trim(), "job-0000000000000000");
 
         let tier = run_in_warden(&bins, work.path(), &["meta", "tier"]);
         assert_eq!(tier.code, Some(0), "meta tier stderr: {}", tier.stderr);
@@ -327,7 +327,7 @@ mod linux_live {
         let info = run_in_warden(&bins, work.path(), &["info", "--json"]);
         assert_eq!(info.code, Some(0), "info stderr: {}", info.stderr);
         assert!(
-            info.stdout.contains("\"job_id\": \"0:0\""),
+            info.stdout.contains("\"job_id\": \"job-0000000000000000\""),
             "stdout: {}",
             info.stdout
         );

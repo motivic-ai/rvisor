@@ -302,12 +302,15 @@ fn make_image_build_item(seq: u64, spec: BlobId) -> SpawnItem {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ImageBuild { spec },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
         },
         deadline_unix_ms: now_unix_ms() + 60_000,
         tenant_id: 7,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -407,6 +410,8 @@ fn fake_warden_exit_zero_helper() {
         reason: ExitReason::Exited,
         exit_code: 0,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     ExitJournal::write_atomic(&journal, &record).expect("write fake warden exit journal");
     let _ = server.notify_exited(record);
@@ -671,12 +676,15 @@ fn sandbox_job_exit_report_carries_zero_result() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: spec_id },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 64,
         },
         deadline_unix_ms: now_unix_ms() + 60_000,
         tenant_id: 1,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     };
     let outcome = spawn_and_wait_ready(&mut conn, 1, 50, item);
     assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");
@@ -717,10 +725,12 @@ fn recovered_build_exit_without_result_file_downgrades_to_failed() {
         reason: ExitReason::Exited,
         exit_code: 0,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     ExitJournal::write_atomic(&exit_journal_path, &exit_rec).expect("write exit journal");
-    let store = JournalStore::open(journal_dir).expect("open worker journal");
-    store
+    JournalStore::open(journal_dir)
+        .expect("open worker journal")
         .save(&JournalData {
             highest_leader_term: LeaderTerm(1),
             tombstones: Vec::new(),
@@ -1092,6 +1102,9 @@ fn end_to_end_scheduler_and_worker_build_records_exit_with_result() {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     let job_id = log
         .append_create(None, req, now)

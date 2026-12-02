@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -217,11 +217,13 @@ fn run_cell(op: Op, clients: usize) -> Cell {
 
     let start = Arc::new(Barrier::new(clients + 1));
     let measuring = Arc::new(Barrier::new(clients + 1));
+    let (warmed_tx, warmed_rx) = mpsc::channel();
     let workers: Vec<_> = (0..clients)
         .map(|t| {
             let mut conn = DataClient::connect_str(&group.leader_addr).expect("connect leader");
             let obj = objects[t];
             let (start, measuring) = (Arc::clone(&start), Arc::clone(&measuring));
+            let warmed = warmed_tx.clone();
             let consumer = format!("c{t}");
             let key = format!("k{t}");
             thread::spawn(move || {
@@ -249,6 +251,8 @@ fn run_cell(op: Op, clients: usize) -> Cell {
                 while Instant::now() < warm_until {
                     one(&mut conn);
                 }
+                let _ = warmed.send(());
+                drop(warmed);
                 measuring.wait();
                 let mut lat = Vec::with_capacity(16_384);
                 let mut errors = 0u64;
@@ -269,6 +273,7 @@ fn run_cell(op: Op, clients: usize) -> Cell {
             })
         })
         .collect();
+    drop(warmed_tx);
 
     if matches!(op, Op::QueueGetAck | Op::QueueGetOneCall) {
         // More than the consumers can remove in the run, so no get comes back empty.
@@ -280,8 +285,12 @@ fn run_cell(op: Op, clients: usize) -> Cell {
         }
     }
     start.wait();
-    measuring.wait();
+    // Every client is between its warm-up and the measured window: no write is in flight.
+    for _ in 0..clients {
+        warmed_rx.recv().expect("bench worker warmed up");
+    }
     let before = group.leader.durable_timing();
+    measuring.wait();
     let mut lat = Vec::new();
     let mut ops_per_s = 0.0;
     let mut errors = 0;

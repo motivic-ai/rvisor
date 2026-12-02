@@ -505,6 +505,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
         worker_id: 77,
         identity: "worker-77".to_owned(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(9),
         total_cpu_millis: 8000,
@@ -571,6 +572,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
                     PlacementEpoch(3),
                     1,
                     0,
+                    1_000,
                 );
                 log_bg
                     .append_placement(LeaderTerm(5), placement)
@@ -680,6 +682,8 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
                 reason: ExitReason::Exited,
                 exit_code: 42,
                 exited_at_unix_ms: 1_700_000_005_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("append exit");
@@ -1058,7 +1062,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         "expected deduplicated=true on RVRP retry"
     );
     assert_eq!(
-        format!("{}:{}", rvrp_retry.job_shard, rvrp_retry.job_seq),
+        JobId::new(rvrp_retry.job_shard, rvrp_retry.job_seq).to_string(),
         http_job_id
     );
 
@@ -1081,7 +1085,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     );
     assert_eq!(
         extract_json_str(&http_retry.body, "job_id").unwrap(),
-        format!("{}:{}", rvrp_first.job_shard, rvrp_first.job_seq)
+        JobId::new(rvrp_first.job_shard, rvrp_first.job_seq).to_string()
     );
 
     // RVRP takes `image_digest` as the spec when `spec_digest` is zero; HTTP ignores it. The
@@ -1105,7 +1109,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     assert_eq!(http_same.status, 200, "{}", http_same.body);
     assert_eq!(
         extract_json_str(&http_same.body, "job_id").unwrap(),
-        format!("{}:{}", rvrp_image_only.job_shard, rvrp_image_only.job_seq)
+        JobId::new(rvrp_image_only.job_shard, rvrp_image_only.job_seq).to_string()
     );
     let other_spec = format!(
         r#"{{"request_id":"{}","spec_digest":"{}"}}"#,
@@ -1903,6 +1907,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
         worker_id: 88,
         identity: "worker-88".to_owned(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(4),
         total_cpu_millis: 8000,
@@ -1993,7 +1998,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
     shared_log
         .append_placement(
             LeaderTerm(2),
-            PlacementRecord::assigned(job_placed, 88, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job_placed, 88, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap();
     let mut sync_conn =
