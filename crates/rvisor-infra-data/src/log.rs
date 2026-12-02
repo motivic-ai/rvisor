@@ -112,6 +112,15 @@ pub trait DataLog: Send + Sync {
         Ok((idx, 0))
     }
 
+    /// Like [`Self::append_enqueue`], optionally fencing replicated submission to `expected_term`.
+    fn append_enqueue_for_term(
+        &self,
+        payload: &[u8],
+        _expected_term: Option<LeaderTerm>,
+    ) -> Result<(u64, u64), DataError> {
+        self.append_enqueue(payload)
+    }
+
     /// Enqueue a single serialized state-machine command formed by concatenating `prefix` and
     /// `payload`, avoiding an intermediate heap copy on disk-backed WAL logs.
     fn append_enqueue_prefixed(
@@ -123,6 +132,17 @@ pub trait DataLog: Send + Sync {
         combined.extend_from_slice(prefix);
         combined.extend_from_slice(payload);
         self.append_enqueue(&combined)
+    }
+
+    /// Like [`Self::append_enqueue_prefixed`], optionally fencing replicated submission to
+    /// `expected_term`.
+    fn append_enqueue_prefixed_for_term(
+        &self,
+        prefix: &[u8],
+        payload: &[u8],
+        _expected_term: Option<LeaderTerm>,
+    ) -> Result<(u64, u64), DataError> {
+        self.append_enqueue_prefixed(prefix, payload)
     }
 
     /// Enqueue a batch of serialized state-machine commands into the WAL without blocking on disk
@@ -138,9 +158,26 @@ pub trait DataLog: Send + Sync {
         Ok((indices, max_tok))
     }
 
+    /// Like [`Self::append_batch_enqueue`], optionally fencing replicated submission to
+    /// `expected_term`.
+    fn append_batch_enqueue_for_term(
+        &self,
+        payloads: &[Vec<u8>],
+        _expected_term: Option<LeaderTerm>,
+    ) -> Result<(Vec<u64>, u64), DataError> {
+        self.append_batch_enqueue(payloads)
+    }
+
     /// Block until the `sync_token` returned by [`Self::append_enqueue`] is durably persisted.
     fn wait_synced(&self, _sync_token: u64) -> Result<(), DataError> {
         Ok(())
+    }
+
+    /// Like [`Self::wait_synced`], also returning the committed log index when known (used by
+    /// replicated logs whose index is assigned asynchronously by the consensus actor).
+    fn wait_synced_index(&self, sync_token: u64) -> Result<u64, DataError> {
+        self.wait_synced(sync_token)?;
+        Ok(0)
     }
 
     /// Return the highest `sync_token` known to be durably persisted on disk if this log

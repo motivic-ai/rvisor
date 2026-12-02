@@ -248,21 +248,22 @@ enum ApplySlotStatus {
 }
 
 struct PendingApplySlot {
-    wal_idx: u64,
+    order_key: u64,
     sync_tok: u64,
     status: ApplySlotStatus,
     apply: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct ApplyQueueInner {
+    next_order_key: u64,
     slots: VecDeque<PendingApplySlot>,
     waiters: usize,
 }
 
-/// Per-object ordered post-fsync apply queue enabling local WAL group-commit coalescing across
-/// concurrent threads on the SAME object while strictly guaranteeing:
-/// 1. In-memory state is NEVER mutated before `fdatasync` succeeds, AND
-/// 2. Concurrent durable mutations apply to memory in EXACT WAL-index order!
+/// Per-object ordered post-sync apply queue enabling local WAL group-commit and Raft pipelining
+/// across concurrent threads on the SAME object while strictly guaranteeing:
+/// 1. In-memory state is NEVER mutated before commit/fdatasync succeeds, AND
+/// 2. Concurrent durable mutations apply to memory in EXACT log submission order!
 struct DurableApplyQueue {
     inner: Mutex<ApplyQueueInner>,
     pending_count: AtomicUsize,
@@ -273,6 +274,7 @@ impl DurableApplyQueue {
     fn new() -> Self {
         Self {
             inner: Mutex::new(ApplyQueueInner {
+                next_order_key: 1,
                 slots: VecDeque::new(),
                 waiters: 0,
             }),
@@ -281,21 +283,29 @@ impl DurableApplyQueue {
         }
     }
 
-    fn enqueue(&self, wal_idx: u64, sync_tok: u64, apply: Box<dyn FnOnce() + Send>) {
+    #[inline]
+    fn pending_count(&self) -> usize {
+        self.pending_count.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, sync_tok: u64, apply: Box<dyn FnOnce() + Send>) -> u64 {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let order_key = guard.next_order_key;
+        guard.next_order_key += 1;
         guard.slots.push_back(PendingApplySlot {
-            wal_idx,
+            order_key,
             sync_tok,
             status: ApplySlotStatus::Waiting,
             apply: Some(apply),
         });
         self.pending_count.fetch_add(1, Ordering::Release);
+        order_key
     }
 
     /// One-shot monotonic drain for logs with monotonic `sync_tok` (`LocalWalDataLog`):
     /// the first thread woken after `fdatasync` drains ALL front slots whose `sync_tok <= synced_tok`
-    /// in exact ascending `wal_idx` order without waiting for other threads to wake from the OS!
-    fn drain_synced(&self, my_wal_idx: u64, synced_tok: u64) -> bool {
+    /// in exact ascending `order_key` order without waiting for other threads to wake from the OS!
+    fn drain_synced(&self, my_order_key: u64, synced_tok: u64) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = 0usize;
         while let Some(front) = guard.slots.front() {
@@ -318,12 +328,12 @@ impl DurableApplyQueue {
                 self.cv.notify_all();
             }
         }
-        !guard.slots.iter().any(|s| s.wal_idx == my_wal_idx)
+        !guard.slots.iter().any(|s| s.order_key == my_order_key)
     }
 
-    fn mark_and_drain_nonblocking(&self, wal_idx: u64, committed: bool) -> bool {
+    fn mark_and_drain_nonblocking(&self, order_key: u64, committed: bool) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = guard.slots.iter_mut().find(|s| s.wal_idx == wal_idx) {
+        if let Some(slot) = guard.slots.iter_mut().find(|s| s.order_key == order_key) {
             slot.status = if committed {
                 ApplySlotStatus::Ready
             } else {
@@ -352,10 +362,10 @@ impl DurableApplyQueue {
                 self.cv.notify_all();
             }
         }
-        !guard.slots.iter().any(|s| s.wal_idx == wal_idx)
+        !guard.slots.iter().any(|s| s.order_key == order_key)
     }
 
-    fn wait_drained(&self, wal_idx: u64) {
+    fn wait_drained(&self, order_key: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let mut drained = 0usize;
@@ -377,7 +387,7 @@ impl DurableApplyQueue {
                     self.cv.notify_all();
                 }
             }
-            if !guard.slots.iter().any(|s| s.wal_idx == wal_idx) {
+            if !guard.slots.iter().any(|s| s.order_key == order_key) {
                 return;
             }
             guard.waiters += 1;
@@ -386,9 +396,31 @@ impl DurableApplyQueue {
         }
     }
 
-    fn finish_and_drain(&self, wal_idx: u64, committed: bool) {
-        if !self.mark_and_drain_nonblocking(wal_idx, committed) {
-            self.wait_drained(wal_idx);
+    fn finish_and_drain(&self, order_key: u64, committed: bool) {
+        if !self.mark_and_drain_nonblocking(order_key, committed) {
+            self.wait_drained(order_key);
+        }
+    }
+
+    /// Wait until every apply slot already enqueued when this call began has drained, without
+    /// starving behind new writes enqueued later.
+    #[inline]
+    fn wait_in_flight(&self) {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target_key) = guard.slots.back().map(|s| s.order_key) else {
+            return;
+        };
+        while guard
+            .slots
+            .front()
+            .is_some_and(|f| f.order_key <= target_key)
+        {
+            guard.waiters += 1;
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            guard.waiters -= 1;
         }
     }
 
@@ -403,6 +435,136 @@ impl DurableApplyQueue {
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             guard.waiters -= 1;
         }
+    }
+}
+
+enum PipelinedWalPayload<'a> {
+    Single { prefix: &'a [u8], payload: &'a [u8] },
+    Batch(&'a [Vec<u8>]),
+}
+
+enum PipelinedEnqueue<R> {
+    Immediate(R),
+    Pending {
+        order_key: u64,
+        sync_tok: u64,
+        result_cell: Arc<(AtomicBool, Mutex<Option<R>>)>,
+    },
+}
+
+struct OwnedFastPathPin {
+    entry: Arc<ObjectEntry>,
+    seqs: Vec<u64>,
+    active: bool,
+}
+
+impl OwnedFastPathPin {
+    fn new(entry: Arc<ObjectEntry>, seqs: Vec<u64>) -> Self {
+        let active = !seqs.is_empty();
+        Self {
+            entry,
+            seqs,
+            active,
+        }
+    }
+
+    fn commit(mut self) {
+        self.active = false;
+        let PrimitiveBody::Queue(ref queue) = self.entry.body else {
+            unreachable!();
+        };
+        queue.commit_fast_path_seqs(&self.seqs);
+    }
+}
+
+impl Drop for OwnedFastPathPin {
+    fn drop(&mut self) {
+        if !self.active || self.seqs.is_empty() {
+            return;
+        }
+        let PrimitiveBody::Queue(ref queue) = self.entry.body else {
+            unreachable!();
+        };
+        queue.unpin_fast_path_seqs(&self.seqs);
+    }
+}
+
+struct OwnedAckPin {
+    entry: Arc<ObjectEntry>,
+    dids: Vec<u64>,
+    seqs: Vec<u64>,
+    active: bool,
+}
+
+impl OwnedAckPin {
+    fn new(entry: Arc<ObjectEntry>, (dids, seqs): (Vec<u64>, Vec<u64>)) -> Self {
+        let active = !seqs.is_empty();
+        Self {
+            entry,
+            dids,
+            seqs,
+            active,
+        }
+    }
+
+    fn commit(mut self) -> u32 {
+        self.active = false;
+        let PrimitiveBody::Queue(ref queue) = self.entry.body else {
+            unreachable!();
+        };
+        queue.commit_ack_dids_and_seqs_raw(&self.dids, &self.seqs)
+    }
+}
+
+impl Drop for OwnedAckPin {
+    fn drop(&mut self) {
+        if !self.active || self.dids.is_empty() {
+            return;
+        }
+        let PrimitiveBody::Queue(ref queue) = self.entry.body else {
+            unreachable!();
+        };
+        queue.unpin_ack_dids(&self.dids);
+    }
+}
+
+struct OwnedExpireFlushGuard {
+    entry: Arc<ObjectEntry>,
+    seqs: Vec<u64>,
+    active: bool,
+}
+
+impl OwnedExpireFlushGuard {
+    fn new(entry: Arc<ObjectEntry>, seqs: Vec<u64>) -> Self {
+        let active = !seqs.is_empty();
+        Self {
+            entry,
+            seqs,
+            active,
+        }
+    }
+
+    fn commit(mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let PrimitiveBody::Queue(ref queue) = self.entry.body else {
+            unreachable!();
+        };
+        queue.commit_expire_seqs_and_unclaim(&self.seqs);
+    }
+}
+
+impl Drop for OwnedExpireFlushGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let PrimitiveBody::Queue(ref queue) = self.entry.body else {
+            unreachable!();
+        };
+        queue.unclaim_expire_flush();
     }
 }
 
@@ -475,6 +637,8 @@ enum BurstPrepareResult {
 struct ObjectEntry {
     meta: ObjectMeta,
     create_params: CreateOrOpenReq,
+    /// Raft term in which this entry was created or restored (`0` for local WAL / pre-sync).
+    synced_term: u64,
     /// Fast-path Acquire load ONLY flipped to `true` AFTER `WAL_CMD_CREATE_OBJECT` has committed.
     logged_in_wal_fast: AtomicBool,
     /// Serializes `WAL_CMD_CREATE_OBJECT` logging so no concurrent thread can race ahead of it.
@@ -482,7 +646,7 @@ struct ObjectEntry {
     /// Per-object durable write gate serializing durable WAL append + in-memory mutation order.
     /// Untouched on non-durable hot paths (`durable == false`).
     durable_gate: Mutex<()>,
-    /// Ordered post-fsync apply queue for local WAL group-commit coalescing.
+    /// Ordered post-sync apply queue for local WAL group-commit and Raft pipelining.
     pending_applies: DurableApplyQueue,
     body: PrimitiveBody,
 }
@@ -492,11 +656,13 @@ impl ObjectEntry {
         meta: ObjectMeta,
         create_params: CreateOrOpenReq,
         logged: bool,
+        synced_term: u64,
         body: PrimitiveBody,
     ) -> Self {
         Self {
             meta,
             create_params,
+            synced_term,
             logged_in_wal_fast: AtomicBool::new(logged),
             wal_create_mu: Mutex::new(logged),
             durable_gate: Mutex::new(()),
@@ -768,6 +934,15 @@ impl DataService {
         self.sync_from_log_inner(false)
     }
 
+    fn sync_from_log_as_follower(&self) -> Result<u64, DataError> {
+        let _sync_guard = self
+            .failover_sync_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stepped_down = self.synced_leader_term.swap(0, Ordering::AcqRel) != 0;
+        self.sync_from_log_inner(stepped_down)
+    }
+
     fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_applied = *applied_guard;
@@ -1030,6 +1205,8 @@ impl DataService {
         if entry.is_remote_global(&self.cfg.region_name) {
             return Ok(());
         }
+        let _gate = self.durable_gate(entry);
+        entry.pending_applies.wait_empty();
         let logged = *entry
             .wal_create_mu
             .lock()
@@ -1533,46 +1710,68 @@ impl DataService {
         Ok(idx)
     }
 
-    fn commit_wal_batch(&self, wal_payloads: &[Vec<u8>]) -> Result<u64, DataError> {
-        CONFIRMED.set(true);
-        let indices = self.timed_commit(|| self.log.append_batch(wal_payloads))?;
-        let last_idx = indices.last().copied().unwrap_or(0);
-        if self.log.is_replicated() && last_idx > 0 {
-            let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-            if last_idx > *applied {
-                *applied = last_idx;
-            }
-        }
-        Ok(last_idx)
-    }
-
     /// Replicate any locally-expired sequences for a WAL-tracked queue in bounded batches so the
     /// replicated state machine and snapshots do not retain expired messages indefinitely.
-    fn flush_queue_expired_seqs(&self, entry: &ObjectEntry, queue: &QueueObject) {
+    fn flush_queue_expired_seqs(&self, entry: &Arc<ObjectEntry>, queue: &QueueObject) {
         if !entry.logged_in_wal_fast.load(Ordering::Acquire) || !queue.has_pending_expired_seqs() {
             return;
         }
         loop {
-            let _gate = self.durable_gate(entry);
-            entry.pending_applies.wait_empty();
-            let seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            let gate = self.durable_gate(entry);
+            let seqs = queue.try_claim_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
             if seqs.is_empty() {
                 break;
             }
+            let len = seqs.len();
             let wal = encode_queue_expire_seqs_wal(entry.meta.object_id, &seqs);
-            if self.commit_wal_bytes(&wal).is_err() {
+            let expire_guard = OwnedExpireFlushGuard::new(Arc::clone(entry), seqs);
+            let Ok(enqueued) = self.enqueue_pipelined_under_gate(
+                entry,
+                gate,
+                PipelinedWalPayload::Single {
+                    prefix: &[],
+                    payload: &wal,
+                },
+                move || {
+                    expire_guard.commit();
+                },
+            ) else {
+                break;
+            };
+            if self.finish_pipelined_commit(entry, enqueued).is_err() {
                 break;
             }
-            queue.commit_expire_seqs(&seqs);
-            if seqs.len() < MAX_QUEUE_EXPIRE_WAL_BATCH {
+            if len < MAX_QUEUE_EXPIRE_WAL_BATCH {
                 break;
             }
         }
     }
 
-    /// Execute an unconditional durable mutation with strict WAL-before-mutate AND strict
-    /// WAL-index apply order, coalescing `fdatasync` across concurrent threads on the same object
-    /// when running single-node local WAL group commit (not Raft).
+    #[inline]
+    fn current_entry_term(&self) -> u64 {
+        if self.log.is_replicated() {
+            self.log.leader_term().0
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn expected_entry_term(&self, entry: &ObjectEntry) -> Option<LeaderTerm> {
+        (self.log.is_replicated() && entry.synced_term != 0)
+            .then_some(LeaderTerm(entry.synced_term))
+    }
+
+    #[inline]
+    fn wait_replicated_read_applies(&self, entry: &ObjectEntry, stale_ok: bool) {
+        if self.log.is_replicated() && !stale_ok {
+            entry.pending_applies.wait_in_flight();
+        }
+    }
+
+    /// Execute an unconditional durable mutation with strict log-before-mutate AND strict
+    /// log-submission apply order, sharing commits across concurrent threads on the same object
+    /// in both Raft and local `fdatasync` WAL modes.
     fn commit_ordered_durable<R: Send + 'static>(
         &self,
         entry: &ObjectEntry,
@@ -1589,66 +1788,150 @@ impl DataService {
         wal_payload: &[u8],
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, DataError> {
-        if self.log.is_replicated() {
-            let _gate = self.durable_gate(entry);
-            entry.pending_applies.wait_empty();
-            self.ensure_object_logged(entry)?;
-            if wal_prefix.is_empty() {
-                self.commit_wal_bytes(wal_payload)?;
-            } else {
-                let mut combined = Vec::with_capacity(wal_prefix.len() + wal_payload.len());
-                combined.extend_from_slice(wal_prefix);
-                combined.extend_from_slice(wal_payload);
-                self.commit_wal_bytes(&combined)?;
-            }
-            return Ok(apply_fn());
-        }
+        let gate = self.durable_gate(entry);
+        let enqueued = self.enqueue_pipelined_under_gate(
+            entry,
+            gate,
+            PipelinedWalPayload::Single {
+                prefix: wal_prefix,
+                payload: wal_payload,
+            },
+            apply_fn,
+        )?;
+        self.finish_pipelined_commit(entry, enqueued)
+    }
 
-        // Local WAL group-commit coalescing path:
-        // - If `sync_tok == 0` (`WalBuffered`, `InMemory`, or already-synced log), apply directly
-        //   under `_gate` with ZERO heap allocation and ZERO `pending_applies` lock/condvar traffic!
-        // - If `sync_tok > 0` (`WalFdatasyncGroupCommit`), hold `durable_gate` ONLY while enqueueing
-        //   to WAL + `pending_applies` (~microseconds), release `durable_gate` BEFORE waiting on
-        //   `fdatasync`, then drain ALL synced slots in one shot via `drain_synced`!
-        let result_cell: Arc<(AtomicBool, Mutex<Option<R>>)>;
-        let (wal_idx, sync_tok) = {
-            let _gate = self.durable_gate(entry);
-            self.ensure_object_logged(entry)?;
-            let (idx, tok) = if wal_prefix.is_empty() {
-                self.log.append_enqueue(wal_payload)?
-            } else {
-                self.log.append_enqueue_prefixed(wal_prefix, wal_payload)?
-            };
-            if tok == 0 {
-                entry.pending_applies.wait_empty();
-                return Ok(apply_fn());
-            }
-            result_cell = Arc::new((AtomicBool::new(false), Mutex::new(None)));
+    /// Enqueue WAL record(s) and their ordered post-commit apply closure while holding `gate`,
+    /// releasing `gate` before returning so concurrent writers on the same object can share a
+    /// commit.
+    fn enqueue_pipelined_under_gate<R: Send + 'static>(
+        &self,
+        entry: &ObjectEntry,
+        gate: std::sync::MutexGuard<'_, ()>,
+        wal: PipelinedWalPayload<'_>,
+        apply_fn: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<PipelinedEnqueue<R>, DataError> {
+        self.ensure_object_logged(entry)?;
+
+        if self.log.is_replicated() {
+            // Insert the apply slot BEFORE submitting to Raft so no linearizable ReadIndex can
+            // finish after commit without seeing this write in `pending_applies`.
+            let result_cell = Arc::new((AtomicBool::new(false), Mutex::new(None)));
             let cell_writer = Arc::clone(&result_cell);
-            entry.pending_applies.enqueue(
-                idx,
-                tok,
+            let order_key = entry.pending_applies.enqueue(
+                0,
                 Box::new(move || {
                     let res = apply_fn();
                     *cell_writer.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                     cell_writer.0.store(true, Ordering::Release);
                 }),
             );
-            (idx, tok)
+            let expected_term = self.expected_entry_term(entry);
+            let submit_res = match wal {
+                PipelinedWalPayload::Single {
+                    prefix: [],
+                    payload,
+                } => self.log.append_enqueue_for_term(payload, expected_term),
+                PipelinedWalPayload::Single { prefix, payload } => self
+                    .log
+                    .append_enqueue_prefixed_for_term(prefix, payload, expected_term),
+                PipelinedWalPayload::Batch(payloads) => self
+                    .log
+                    .append_batch_enqueue_for_term(payloads, expected_term)
+                    .map(|(_, tok)| (0, tok)),
+            };
+            let sync_tok = match submit_res {
+                Ok((_, tok)) => tok,
+                Err(err) => {
+                    entry
+                        .pending_applies
+                        .mark_and_drain_nonblocking(order_key, false);
+                    drop(gate);
+                    return Err(err);
+                }
+            };
+            drop(gate);
+            return Ok(PipelinedEnqueue::Pending {
+                order_key,
+                sync_tok,
+                result_cell,
+            });
+        }
+
+        // Local WAL path:
+        // - If `sync_tok == 0` (`WalBuffered`, `InMemory`, or already-synced log), apply directly
+        //   under `gate` with zero heap allocation and zero `pending_applies` traffic.
+        // - If `sync_tok > 0` (`WalFdatasyncGroupCommit`), enqueue into `pending_applies` and
+        //   release `gate` before waiting on `fdatasync`.
+        let sync_tok = match wal {
+            PipelinedWalPayload::Single {
+                prefix: [],
+                payload,
+            } => self.log.append_enqueue(payload)?.1,
+            PipelinedWalPayload::Single { prefix, payload } => {
+                self.log.append_enqueue_prefixed(prefix, payload)?.1
+            }
+            PipelinedWalPayload::Batch(payloads) => self.log.append_batch_enqueue(payloads)?.1,
+        };
+        if sync_tok == 0 {
+            entry.pending_applies.wait_empty();
+            let res = apply_fn();
+            drop(gate);
+            return Ok(PipelinedEnqueue::Immediate(res));
+        }
+        let result_cell = Arc::new((AtomicBool::new(false), Mutex::new(None)));
+        let cell_writer = Arc::clone(&result_cell);
+        let order_key = entry.pending_applies.enqueue(
+            sync_tok,
+            Box::new(move || {
+                let res = apply_fn();
+                *cell_writer.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                cell_writer.0.store(true, Ordering::Release);
+            }),
+        );
+        drop(gate);
+        Ok(PipelinedEnqueue::Pending {
+            order_key,
+            sync_tok,
+            result_cell,
+        })
+    }
+
+    /// Wait for the enqueued commit outside `durable_gate`, then drain `pending_applies` in
+    /// exact submission order and return the apply result.
+    fn finish_pipelined_commit<R>(
+        &self,
+        entry: &ObjectEntry,
+        enqueued: PipelinedEnqueue<R>,
+    ) -> Result<R, DataError> {
+        let (order_key, sync_tok, result_cell) = match enqueued {
+            PipelinedEnqueue::Immediate(res) => return Ok(res),
+            PipelinedEnqueue::Pending {
+                order_key,
+                sync_tok,
+                result_cell,
+            } => (order_key, sync_tok, result_cell),
         };
 
-        match self.log.wait_synced(sync_tok) {
-            Ok(()) => {
+        CONFIRMED.set(true);
+        match self.timed_commit(|| self.log.wait_synced_index(sync_tok)) {
+            Ok(raft_idx) => {
                 if !result_cell.0.load(Ordering::Acquire) {
                     let drained = if let Some(synced_tok) = self.log.synced_token() {
                         entry
                             .pending_applies
-                            .drain_synced(wal_idx, synced_tok.max(sync_tok))
+                            .drain_synced(order_key, synced_tok.max(sync_tok))
                     } else {
                         false
                     };
                     if !drained && !result_cell.0.load(Ordering::Acquire) {
-                        entry.pending_applies.finish_and_drain(wal_idx, true);
+                        entry.pending_applies.finish_and_drain(order_key, true);
+                    }
+                }
+                if self.log.is_replicated() && raft_idx > 0 {
+                    let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+                    if raft_idx > *applied {
+                        *applied = raft_idx;
                     }
                 }
                 let out = result_cell
@@ -1660,7 +1943,9 @@ impl DataService {
                 Ok(out)
             }
             Err(err) => {
-                entry.pending_applies.finish_and_drain(wal_idx, false);
+                entry
+                    .pending_applies
+                    .mark_and_drain_nonblocking(order_key, false);
                 Err(err)
             }
         }
@@ -2067,7 +2352,7 @@ impl DataService {
                         return (Err(err), req_payload);
                     }
                 } else if stale_ok {
-                    if let Err(err) = self.sync_from_log() {
+                    if let Err(err) = self.sync_from_log_as_follower() {
                         return (Err(err), req_payload);
                     }
                 } else if let Err(err) = self.log.check_leader() {
@@ -2590,7 +2875,7 @@ impl DataService {
                 stored: Vec<StoredValue>,
             },
             QueueExpire {
-                seqs: Vec<u64>,
+                guard: OwnedExpireFlushGuard,
             },
         }
 
@@ -2773,10 +3058,12 @@ impl DataService {
         }
         flush_counter_delta(&mut pending_counter_delta, &mut wal_payloads);
         if let PrimitiveBody::Queue(ref queue) = entry.body {
-            let expire_seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            let expire_seqs = queue.try_claim_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
             if !expire_seqs.is_empty() {
                 wal_payloads.push(encode_queue_expire_seqs_wal(object_id, &expire_seqs));
-                apply_tasks.push(ApplyTask::QueueExpire { seqs: expire_seqs });
+                apply_tasks.push(ApplyTask::QueueExpire {
+                    guard: OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs),
+                });
             }
         }
 
@@ -2864,11 +3151,8 @@ impl DataService {
                         enc.write_u64(resp.backlog);
                         results.push((slot_idx, Ok(enc.as_slice().to_vec())));
                     }
-                    ApplyTask::QueueExpire { seqs } => {
-                        let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
-                            unreachable!();
-                        };
-                        queue.commit_expire_seqs(&seqs);
+                    ApplyTask::QueueExpire { guard } => {
+                        guard.commit();
                     }
                 }
             }
@@ -2887,7 +3171,7 @@ impl DataService {
         };
 
         match enqueue_res {
-            Ok((last_wal_idx, sync_tok)) => {
+            Ok((_last_wal_idx, sync_tok)) => {
                 if sync_tok == 0 {
                     entry.pending_applies.wait_empty();
                     run_apply(&entry, apply_tasks, shared_outputs);
@@ -2899,8 +3183,7 @@ impl DataService {
                 let outputs_clone = Arc::clone(shared_outputs);
                 let applied = Arc::new(AtomicBool::new(false));
                 let applied_writer = Arc::clone(&applied);
-                entry.pending_applies.enqueue(
-                    last_wal_idx,
+                let order_key = entry.pending_applies.enqueue(
                     sync_tok,
                     Box::new(move || {
                         run_apply(&entry_clone, apply_tasks, &outputs_clone);
@@ -2910,7 +3193,7 @@ impl DataService {
                 drop(_gate);
                 pending_drains.push(PendingBurstDrain {
                     entry: Arc::clone(&entry),
-                    wal_idx: last_wal_idx,
+                    wal_idx: order_key,
                     sync_tok,
                     applied,
                     slots: slot_indices,
@@ -3471,7 +3754,13 @@ impl DataService {
                 remote_object_id,
             };
 
-            let entry = Arc::new(ObjectEntry::new(meta, req.clone(), false, body));
+            let entry = Arc::new(ObjectEntry::new(
+                meta,
+                req.clone(),
+                false,
+                self.current_entry_term(),
+                body,
+            ));
             cat.by_id.insert(object_id, Arc::clone(&entry));
             if !ephemeral {
                 cat.insert_by_name(&req.namespace, req.name.clone(), object_id);
@@ -4097,6 +4386,7 @@ impl DataService {
         };
         let cancel_ref = guard.as_ref().map(|g| g.flag.as_ref());
 
+        self.wait_replicated_read_applies(&entry, (flags & FLAG_STALE_OK) != 0);
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
@@ -4133,6 +4423,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, (flags & FLAG_STALE_OK) != 0);
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
@@ -4161,6 +4452,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, (flags & FLAG_STALE_OK) != 0);
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
@@ -4217,51 +4509,83 @@ impl DataService {
         };
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable && !stored.is_empty() {
-            let _gate = self.durable_gate(&entry);
-            entry.pending_applies.wait_empty();
-            if let Err(err) = self.ensure_object_logged(&entry) {
-                return (Err(err), recycled);
-            }
-            let (first_seq, expire_at_ms) =
-                queue.reserve_put(stored.len() as u64, max_wait_ms, self.clock.now_ms());
-            let inline = self.inline_wal_values();
-            let est_bytes: usize = stored
-                .iter()
-                .map(|v| {
-                    if !inline && v.is_spilled() {
-                        38
-                    } else {
-                        5 + v.byte_len()
+            let enqueued = {
+                let gate = self.durable_gate(&entry);
+                if let Err(err) = self.ensure_object_logged(&entry) {
+                    return (Err(err), recycled);
+                }
+                let (first_seq, expire_at_ms) =
+                    queue.reserve_put(stored.len() as u64, max_wait_ms, self.clock.now_ms());
+                let inline = self.inline_wal_values();
+                let est_bytes: usize = stored
+                    .iter()
+                    .map(|v| {
+                        if !inline && v.is_spilled() {
+                            38
+                        } else {
+                            5 + v.byte_len()
+                        }
+                    })
+                    .sum();
+                let mut w = BinWriter::with_capacity(32 + est_bytes);
+                w.write_u8(WAL_CMD_QUEUE_PUT_V2);
+                w.write_u64(object_id);
+                w.write_u64(first_seq);
+                w.write_u64(expire_at_ms);
+                w.write_u32(stored.len() as u32);
+                for v in &stored {
+                    if let Err(err) = self.spiller.encode_wal_value(v, inline, &mut w) {
+                        return (Err(err), recycled);
                     }
-                })
-                .sum();
-            let mut w = BinWriter::with_capacity(32 + est_bytes);
-            w.write_u8(WAL_CMD_QUEUE_PUT_V2);
-            w.write_u64(object_id);
-            w.write_u64(first_seq);
-            w.write_u64(expire_at_ms);
-            w.write_u32(stored.len() as u32);
-            for v in &stored {
-                if let Err(err) = self.spiller.encode_wal_value(v, inline, &mut w) {
-                    return (Err(err), recycled);
                 }
+                let expire_seqs =
+                    queue.try_claim_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+                let expire_guard = (!expire_seqs.is_empty())
+                    .then(|| OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs.clone()));
+                let entry_clone = Arc::clone(&entry);
+                let clock = Arc::clone(&self.clock);
+                let apply_fn = move || {
+                    if let Some(eg) = expire_guard {
+                        eg.commit();
+                    }
+                    let PrimitiveBody::Queue(ref q) = entry_clone.body else {
+                        unreachable!();
+                    };
+                    q.commit_put_batch(first_seq, expire_at_ms, stored, clock.as_ref())
+                };
+                if expire_seqs.is_empty() {
+                    match self.enqueue_pipelined_under_gate(
+                        &entry,
+                        gate,
+                        PipelinedWalPayload::Single {
+                            prefix: &[],
+                            payload: w.as_slice(),
+                        },
+                        apply_fn,
+                    ) {
+                        Ok(enq) => enq,
+                        Err(err) => return (Err(err), recycled),
+                    }
+                } else {
+                    let batch = [
+                        w.into_vec(),
+                        encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                    ];
+                    match self.enqueue_pipelined_under_gate(
+                        &entry,
+                        gate,
+                        PipelinedWalPayload::Batch(&batch),
+                        apply_fn,
+                    ) {
+                        Ok(enq) => enq,
+                        Err(err) => return (Err(err), recycled),
+                    }
+                }
+            };
+            match self.finish_pipelined_commit(&entry, enqueued) {
+                Ok(r) => r,
+                Err(err) => return (Err(err), recycled),
             }
-            let expire_seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
-            if expire_seqs.is_empty() {
-                if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
-                    return (Err(err), recycled);
-                }
-            } else {
-                let batch = [
-                    w.into_vec(),
-                    encode_queue_expire_seqs_wal(object_id, &expire_seqs),
-                ];
-                if let Err(err) = self.commit_wal_batch(&batch) {
-                    return (Err(err), recycled);
-                }
-                queue.commit_expire_seqs(&expire_seqs);
-            }
-            queue.commit_put_batch(first_seq, expire_at_ms, stored, self.clock.as_ref())
         } else {
             queue.put_batch(stored, max_wait_ms, self.clock.as_ref())
         };
@@ -4324,10 +4648,10 @@ impl DataService {
             } else {
                 Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
             };
+            let mut waited_in_flight = false;
             loop {
-                {
-                    let _gate = self.durable_gate(&entry);
-                    entry.pending_applies.wait_empty();
+                let maybe_enqueued = {
+                    let gate = self.durable_gate(&entry);
                     out.clear();
                     let fast_pin = queue.peek_fast_path_into_writer(
                         max_items,
@@ -4336,7 +4660,6 @@ impl DataService {
                         out,
                     )?;
                     if !fast_pin.is_empty() {
-                        self.ensure_object_logged(&entry)?;
                         let peeked_seqs = fast_pin.seqs();
                         let mut w = BinWriter::with_capacity(16 + peeked_seqs.len() * 8);
                         w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
@@ -4345,21 +4668,59 @@ impl DataService {
                         for &s in peeked_seqs {
                             w.write_u64(s);
                         }
-                        let expire_seqs = queue
-                            .peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, peeked_seqs);
-                        if expire_seqs.is_empty() {
-                            self.commit_wal_bytes(w.as_slice())?;
+                        let expire_seqs = queue.try_claim_pending_expired_seqs(
+                            MAX_QUEUE_EXPIRE_WAL_BATCH,
+                            peeked_seqs,
+                        );
+                        let expire_guard = (!expire_seqs.is_empty()).then(|| {
+                            OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs.clone())
+                        });
+                        let owned_pin =
+                            OwnedFastPathPin::new(Arc::clone(&entry), fast_pin.into_seqs());
+                        let apply_fn = move || {
+                            if let Some(eg) = expire_guard {
+                                eg.commit();
+                            }
+                            owned_pin.commit();
+                        };
+                        let enqueued = if expire_seqs.is_empty() {
+                            self.enqueue_pipelined_under_gate(
+                                &entry,
+                                gate,
+                                PipelinedWalPayload::Single {
+                                    prefix: &[],
+                                    payload: w.as_slice(),
+                                },
+                                apply_fn,
+                            )?
                         } else {
                             let batch = [
                                 w.into_vec(),
                                 encode_queue_expire_seqs_wal(object_id, &expire_seqs),
                             ];
-                            self.commit_wal_batch(&batch)?;
-                            queue.commit_expire_seqs(&expire_seqs);
-                        }
-                        queue.commit_fast_path_pop(fast_pin);
-                        return Ok(());
+                            self.enqueue_pipelined_under_gate(
+                                &entry,
+                                gate,
+                                PipelinedWalPayload::Batch(&batch),
+                                apply_fn,
+                            )?
+                        };
+                        Some(enqueued)
+                    } else {
+                        None
                     }
+                };
+                if let Some(enqueued) = maybe_enqueued {
+                    self.finish_pipelined_commit(&entry, enqueued)?;
+                    return Ok(());
+                }
+                if deadline.is_none()
+                    && !waited_in_flight
+                    && entry.pending_applies.pending_count() > 0
+                {
+                    waited_in_flight = true;
+                    entry.pending_applies.wait_in_flight();
+                    continue;
                 }
                 let Some(dl) = deadline else {
                     out.clear();
@@ -4379,6 +4740,7 @@ impl DataService {
             }
         }
 
+        self.wait_replicated_read_applies(&entry, false);
         let delivery_ids = queue.get_into_writer(
             consumer_id,
             max_items,
@@ -4431,34 +4793,70 @@ impl DataService {
         };
         let durable = durable_flag || entry.meta.durable_default;
         let acked = if durable {
-            let _gate = self.durable_gate(&entry);
-            entry.pending_applies.wait_empty();
-            let ack_pin = queue.peek_ack_seqs(&dids);
-            if !ack_pin.is_empty() {
-                self.ensure_object_logged(&entry)?;
-                let acked_seqs = ack_pin.seqs();
-                let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
-                w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
-                w.write_u64(object_id);
-                w.write_u32(acked_seqs.len() as u32);
-                for &s in acked_seqs {
-                    w.write_u64(s);
+            let mut waited_pinned = false;
+            loop {
+                let (maybe_enqueued, any_pinned) = {
+                    let gate = self.durable_gate(&entry);
+                    let ack_pin = queue.peek_ack_seqs(&dids);
+                    if !ack_pin.is_empty() {
+                        let acked_seqs = ack_pin.seqs();
+                        let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
+                        w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
+                        w.write_u64(object_id);
+                        w.write_u32(acked_seqs.len() as u32);
+                        for &s in acked_seqs {
+                            w.write_u64(s);
+                        }
+                        let expire_seqs = queue
+                            .try_claim_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, acked_seqs);
+                        let expire_guard = (!expire_seqs.is_empty()).then(|| {
+                            OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs.clone())
+                        });
+                        let owned_pin =
+                            OwnedAckPin::new(Arc::clone(&entry), ack_pin.into_dids_and_seqs());
+                        let apply_fn = move || {
+                            if let Some(eg) = expire_guard {
+                                eg.commit();
+                            }
+                            owned_pin.commit()
+                        };
+                        let enqueued = if expire_seqs.is_empty() {
+                            self.enqueue_pipelined_under_gate(
+                                &entry,
+                                gate,
+                                PipelinedWalPayload::Single {
+                                    prefix: &[],
+                                    payload: w.as_slice(),
+                                },
+                                apply_fn,
+                            )?
+                        } else {
+                            let batch = [
+                                w.into_vec(),
+                                encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                            ];
+                            self.enqueue_pipelined_under_gate(
+                                &entry,
+                                gate,
+                                PipelinedWalPayload::Batch(&batch),
+                                apply_fn,
+                            )?
+                        };
+                        (Some(enqueued), false)
+                    } else {
+                        let pinned = !waited_pinned && queue.has_any_pinned_ack(&dids);
+                        (None, pinned)
+                    }
+                };
+                if let Some(enqueued) = maybe_enqueued {
+                    break self.finish_pipelined_commit(&entry, enqueued)?;
                 }
-                let expire_seqs =
-                    queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, acked_seqs);
-                if expire_seqs.is_empty() {
-                    self.commit_wal_bytes(w.as_slice())?;
-                } else {
-                    let batch = [
-                        w.into_vec(),
-                        encode_queue_expire_seqs_wal(object_id, &expire_seqs),
-                    ];
-                    self.commit_wal_batch(&batch)?;
-                    queue.commit_expire_seqs(&expire_seqs);
+                if any_pinned {
+                    waited_pinned = true;
+                    entry.pending_applies.wait_in_flight();
+                    continue;
                 }
-                queue.commit_ack_dids_and_seqs(ack_pin)
-            } else {
-                0
+                break 0;
             }
         } else {
             queue.ack(&dids).0
@@ -4516,6 +4914,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, (flags & FLAG_STALE_OK) != 0);
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
@@ -4552,6 +4951,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, (flags & FLAG_STALE_OK) != 0);
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
@@ -4616,6 +5016,7 @@ impl DataService {
             return Ok(());
         }
 
+        self.wait_replicated_read_applies(&entry, stale_ok);
         dict.get_batch_into_writer(&keys, &self.spiller, out)
     }
 
@@ -4902,6 +5303,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, stale_ok);
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4939,6 +5341,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, stale_ok);
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -5099,6 +5502,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, stale_ok);
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -5193,16 +5597,27 @@ impl DataService {
             w.write_u8(WAL_CMD_COUNTER_ADD);
             w.write_u64(object_id);
             w.write_i64(delta);
-            if !self.log.is_replicated() && counter.is_safe_to_pipeline_add(delta) {
+            let gate = self.durable_gate(&entry);
+            if counter
+                .is_safe_to_pipeline_add_with_pending(delta, entry.pending_applies.pending_count())
+            {
                 let entry_clone = Arc::clone(&entry);
-                self.commit_ordered_durable(&entry, w.as_slice(), move || {
-                    let PrimitiveBody::Counter(ref c) = entry_clone.body else {
-                        unreachable!();
-                    };
-                    c.add(delta)
-                })??
+                let enqueued = self.enqueue_pipelined_under_gate(
+                    &entry,
+                    gate,
+                    PipelinedWalPayload::Single {
+                        prefix: &[],
+                        payload: w.as_slice(),
+                    },
+                    move || {
+                        let PrimitiveBody::Counter(ref c) = entry_clone.body else {
+                            unreachable!();
+                        };
+                        c.add(delta)
+                    },
+                )?;
+                self.finish_pipelined_commit(&entry, enqueued)??
             } else {
-                let _gate = self.durable_gate(&entry);
                 entry.pending_applies.wait_empty();
                 counter.validate_add(delta)?;
                 self.ensure_object_logged(&entry)?;
@@ -5243,6 +5658,7 @@ impl DataService {
             out.write_raw(&resp);
             return Ok(());
         }
+        self.wait_replicated_read_applies(&entry, stale_ok);
         out.write_i64(counter.get());
         Ok(())
     }
@@ -6352,7 +6768,13 @@ impl DataService {
                 },
                 remote_object_id: None,
             };
-            let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
+            let entry = Arc::new(ObjectEntry::new(
+                meta,
+                req.clone(),
+                true,
+                self.current_entry_term(),
+                body,
+            ));
             if !ephemeral {
                 if let Some(ns_map) = by_name.get_mut(&req.namespace) {
                     ns_map.insert(req.name, object_id);
@@ -6482,7 +6904,13 @@ impl DataService {
                     },
                     remote_object_id: None,
                 };
-                let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
+                let entry = Arc::new(ObjectEntry::new(
+                    meta,
+                    req.clone(),
+                    true,
+                    self.current_entry_term(),
+                    body,
+                ));
                 cat.by_id.insert(object_id, entry);
                 if !ephemeral {
                     cat.insert_by_name(&req.namespace, req.name, object_id);

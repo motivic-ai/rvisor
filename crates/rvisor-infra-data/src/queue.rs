@@ -106,6 +106,7 @@ struct QueueInner {
     /// Messages expired locally on a WAL-tracked queue whose `WAL_CMD_QUEUE_EXPIRE_SEQS` record
     /// has not yet committed.
     pending_expired_seqs: HashSet<u64, FastBuildHasher>,
+    expire_flush_in_flight: bool,
     /// Ready sequences currently pinned by an in-flight durable fast-path `QueueGet` WAL commit.
     /// While pinned, they are absent from `wait_expirations` and skipped by concurrent readers.
     pinned_ready_seqs: HashSet<u64, FastBuildHasher>,
@@ -242,6 +243,38 @@ impl QueueInner {
     fn is_skipped(&self, seq: u64) -> bool {
         (!self.tombstones.is_empty() && self.tombstones.contains(&seq))
             || (!self.pinned_ready_seqs.is_empty() && self.pinned_ready_seqs.contains(&seq))
+    }
+
+    /// Locate `seq` in `self.ready` in O(1) at front / O(front_unsorted + log N) elsewhere.
+    fn find_ready_index(&self, seq: u64) -> Option<usize> {
+        if self.ready.front().is_some_and(|e| e.seq == seq) {
+            return Some(0);
+        }
+        let unsorted = self.front_unsorted.min(self.ready.len());
+        for (i, item) in self.ready.iter().enumerate().take(unsorted) {
+            if item.seq == seq {
+                return Some(i);
+            }
+        }
+        let (a, b) = self.ready.as_slices();
+        if unsorted < a.len() {
+            if let Ok(pos) = a[unsorted..].binary_search_by_key(&seq, |e| e.seq) {
+                return Some(unsorted + pos);
+            }
+            if !b.is_empty()
+                && let Ok(pos) = b.binary_search_by_key(&seq, |e| e.seq)
+            {
+                return Some(a.len() + pos);
+            }
+        } else {
+            let b_start = unsorted - a.len();
+            if b_start < b.len()
+                && let Ok(pos) = b[b_start..].binary_search_by_key(&seq, |e| e.seq)
+            {
+                return Some(unsorted + pos);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -622,6 +655,11 @@ impl<'a> FastPathPin<'a> {
     pub fn is_empty(&self) -> bool {
         self.seqs.is_empty()
     }
+
+    pub(crate) fn into_seqs(mut self) -> Vec<u64> {
+        self.active = false;
+        std::mem::take(&mut self.seqs)
+    }
 }
 
 impl Drop for FastPathPin<'_> {
@@ -629,37 +667,7 @@ impl Drop for FastPathPin<'_> {
         if !self.active || self.seqs.is_empty() {
             return;
         }
-        let mut g = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut unpinned: HashSet<u64, FastBuildHasher> =
-            HashSet::with_capacity_and_hasher(self.seqs.len(), FastBuildHasher::new());
-        for &seq in &self.seqs {
-            if g.pinned_ready_seqs.remove(&seq) {
-                unpinned.insert(seq);
-            }
-        }
-        if !unpinned.is_empty() {
-            let mut remaining = unpinned.len();
-            let QueueInner {
-                ready,
-                tombstones,
-                wait_expirations,
-                ..
-            } = &mut *g;
-            for entry in ready.iter() {
-                if unpinned.contains(&entry.seq) {
-                    if entry.expire_at_ms != 0 && !tombstones.contains(&entry.seq) {
-                        wait_expirations.insert((entry.expire_at_ms, entry.seq), ());
-                    }
-                    remaining -= 1;
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-            }
-            if g.available_ready_len() > 0 && g.waiters > 0 {
-                self.queue.cv.notify_all();
-            }
-        }
+        self.queue.unpin_fast_path_seqs(&self.seqs);
     }
 }
 
@@ -681,6 +689,14 @@ impl AckPin<'_> {
     pub fn is_empty(&self) -> bool {
         self.seqs.is_empty()
     }
+
+    pub(crate) fn into_dids_and_seqs(mut self) -> (Vec<u64>, Vec<u64>) {
+        self.active = false;
+        (
+            std::mem::take(&mut self.dids),
+            std::mem::take(&mut self.seqs),
+        )
+    }
 }
 
 impl Drop for AckPin<'_> {
@@ -688,20 +704,7 @@ impl Drop for AckPin<'_> {
         if !self.active || self.dids.is_empty() {
             return;
         }
-        let mut g = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut restored = false;
-        for &did in &self.dids {
-            if g.pinned_in_flight_dids.remove(&did)
-                && let Some(inf) = g.in_flight.get(&did)
-            {
-                let exp = inf.expires_at_ms;
-                g.expirations.insert((exp, did), ());
-                restored = true;
-            }
-        }
-        if restored && g.waiters > 0 {
-            self.queue.cv.notify_all();
-        }
+        self.queue.unpin_ack_dids(&self.dids);
     }
 }
 
@@ -740,6 +743,7 @@ impl QueueObject {
                 total_redelivered: 0,
                 total_expired: 0,
                 pending_expired_seqs: HashSet::with_hasher(FastBuildHasher::new()),
+                expire_flush_in_flight: false,
                 pinned_ready_seqs: HashSet::with_hasher(FastBuildHasher::new()),
                 pinned_in_flight_dids: HashSet::with_hasher(FastBuildHasher::new()),
                 wal_tracked: false,
@@ -1046,12 +1050,16 @@ impl QueueObject {
     /// Pop previously peeked and WAL-committed fast-path sequences from `ready`.
     pub fn commit_fast_path_pop(&self, mut pin: FastPathPin<'_>) {
         pin.active = false;
-        if pin.seqs.is_empty() {
+        self.commit_fast_path_seqs(&pin.seqs);
+    }
+
+    pub(crate) fn commit_fast_path_seqs(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
             return;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut remaining_fallback: Option<HashSet<u64, FastBuildHasher>> = None;
-        for &seq in &pin.seqs {
+        for &seq in seqs {
             g.pinned_ready_seqs.remove(&seq);
             g.drain_front_tombstones();
             if g.ready.front().is_some_and(|e| e.seq == seq) {
@@ -1065,19 +1073,62 @@ impl QueueObject {
             }
         }
         if let Some(set) = remaining_fallback {
-            let mut i = 0;
-            while i < g.ready.len() {
-                let seq = g.ready[i].seq;
-                if set.contains(&seq) && !g.tombstones.contains(&seq) {
-                    let item = g.remove_ready_at(i);
-                    g.remove_wait_expiry(item.expire_at_ms, item.seq);
-                    g.total_acked += 1;
-                } else {
-                    i += 1;
+            for seq in set {
+                if let Some(idx) = g.find_ready_index(seq) {
+                    if idx == 0 {
+                        let item = g.pop_ready_front().unwrap();
+                        g.remove_wait_expiry(item.expire_at_ms, item.seq);
+                        if !g.tombstones.remove(&seq) {
+                            g.total_acked += 1;
+                        }
+                    } else if !g.tombstones.contains(&seq) {
+                        let exp = g.ready[idx].expire_at_ms;
+                        g.remove_wait_expiry(exp, seq);
+                        g.tombstones.insert(seq);
+                        g.total_acked += 1;
+                    }
                 }
             }
         }
         g.drain_front_tombstones();
+        g.maybe_compact_ready();
+    }
+
+    pub(crate) fn unpin_fast_path_seqs(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unpinned: HashSet<u64, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(seqs.len(), FastBuildHasher::new());
+        for &seq in seqs {
+            if g.pinned_ready_seqs.remove(&seq) {
+                unpinned.insert(seq);
+            }
+        }
+        if !unpinned.is_empty() {
+            let mut remaining = unpinned.len();
+            let QueueInner {
+                ready,
+                tombstones,
+                wait_expirations,
+                ..
+            } = &mut *g;
+            for entry in ready.iter() {
+                if unpinned.contains(&entry.seq) {
+                    if entry.expire_at_ms != 0 && !tombstones.contains(&entry.seq) {
+                        wait_expirations.insert((entry.expire_at_ms, entry.seq), ());
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if g.available_ready_len() > 0 && g.waiters > 0 {
+                self.cv.notify_all();
+            }
+        }
     }
 
     /// Dequeue up to `max_items` messages, using the zero-claim single-reader fast path whenever
@@ -1335,8 +1386,43 @@ impl QueueObject {
     /// acknowledged deliveries (and any matching sequence still in `in_flight` or `ready`).
     pub fn commit_ack_dids_and_seqs(&self, mut pin: AckPin<'_>) -> u32 {
         pin.active = false;
+        self.commit_ack_dids_and_seqs_raw(&pin.dids, &pin.seqs)
+    }
+
+    pub(crate) fn commit_ack_dids_and_seqs_raw(&self, dids: &[u64], seqs: &[u64]) -> u32 {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::commit_ack_dids_and_seqs_locked(&mut g, &pin.dids, &pin.seqs)
+        Self::commit_ack_dids_and_seqs_locked(&mut g, dids, seqs)
+    }
+
+    pub(crate) fn unpin_ack_dids(&self, dids: &[u64]) {
+        if dids.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut restored = false;
+        for &did in dids {
+            if g.pinned_in_flight_dids.remove(&did)
+                && let Some(inf) = g.in_flight.get(&did)
+            {
+                let exp = inf.expires_at_ms;
+                g.expirations.insert((exp, did), ());
+                restored = true;
+            }
+        }
+        if restored && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn has_any_pinned_ack(&self, delivery_ids: &[u64]) -> bool {
+        if delivery_ids.is_empty() {
+            return false;
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !g.pinned_in_flight_dids.is_empty()
+            && delivery_ids
+                .iter()
+                .any(|did| g.pinned_in_flight_dids.contains(did))
     }
 
     /// Acknowledge in-flight deliveries, permanently removing them. Skips deliveries currently
@@ -1428,6 +1514,48 @@ impl QueueObject {
         out
     }
 
+    /// Claim up to `max_count` locally-expired sequences for a single in-flight
+    /// `WAL_CMD_QUEUE_EXPIRE_SEQS` commit so concurrent pipelined queue operations do not
+    /// redundantly piggyback the same expiry batch.
+    pub(crate) fn try_claim_pending_expired_seqs(
+        &self,
+        max_count: usize,
+        exclude: &[u64],
+    ) -> Vec<u64> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.expire_flush_in_flight || g.pending_expired_seqs.is_empty() || max_count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(g.pending_expired_seqs.len().min(max_count));
+        for &seq in &g.pending_expired_seqs {
+            if !exclude.is_empty() && exclude.contains(&seq) {
+                continue;
+            }
+            out.push(seq);
+            if out.len() >= max_count {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            out.sort_unstable();
+            g.expire_flush_in_flight = true;
+        }
+        out
+    }
+
+    pub(crate) fn commit_expire_seqs_and_unclaim(&self, seqs: &[u64]) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for &seq in seqs {
+            g.pending_expired_seqs.remove(&seq);
+        }
+        g.expire_flush_in_flight = false;
+    }
+
+    pub(crate) fn unclaim_expire_flush(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.expire_flush_in_flight = false;
+    }
+
     /// Commit a `WAL_CMD_QUEUE_EXPIRE_SEQS` batch on the live leader after WAL commit succeeds,
     /// removing the sequences from `pending_expired_seqs` (`total_expired` was already
     /// incremented once when each message expired locally).
@@ -1450,27 +1578,31 @@ impl QueueObject {
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.wal_tracked = true;
-        let seq_set: HashSet<u64, FastBuildHasher> = seqs.iter().copied().collect();
         let mut newly_expired = 0u64;
-        let mut i = 0;
-        while i < g.ready.len() {
-            let seq = g.ready[i].seq;
-            if seq_set.contains(&seq) {
-                let item = g.remove_ready_at(i);
-                g.remove_wait_expiry(item.expire_at_ms, item.seq);
-                g.pinned_ready_seqs.remove(&seq);
-                if !g.tombstones.remove(&seq) {
-                    newly_expired += 1;
+        for &seq in seqs {
+            g.drain_front_tombstones();
+            if let Some(idx) = g.find_ready_index(seq) {
+                if idx == 0 {
+                    let item = g.pop_ready_front().unwrap();
+                    g.remove_wait_expiry(item.expire_at_ms, item.seq);
+                    g.pinned_ready_seqs.remove(&seq);
+                    if !g.tombstones.remove(&seq) {
+                        newly_expired += 1;
+                    }
+                } else {
+                    let exp = g.ready[idx].expire_at_ms;
+                    g.remove_wait_expiry(exp, seq);
+                    g.pinned_ready_seqs.remove(&seq);
+                    if g.tombstones.insert(seq) {
+                        newly_expired += 1;
+                    }
                 }
-            } else {
-                i += 1;
             }
-        }
-        for seq in seq_set {
             g.pending_expired_seqs.remove(&seq);
         }
         g.total_expired += newly_expired;
         g.drain_front_tombstones();
+        g.maybe_compact_ready();
     }
 
     /// Remove specific acknowledged sequence numbers during WAL replay (reconstructing durable
@@ -1481,32 +1613,34 @@ impl QueueObject {
         if seqs.is_empty() {
             return;
         }
-        let seq_set: HashSet<u64, FastBuildHasher> = seqs.iter().copied().collect();
-        let mut accounted: HashSet<u64, FastBuildHasher> =
-            HashSet::with_hasher(FastBuildHasher::new());
         let mut removed = 0u64;
-        let mut i = 0;
-        while i < g.ready.len() {
-            let seq = g.ready[i].seq;
-            if seq_set.contains(&seq) {
-                let item = g.remove_ready_at(i);
-                g.remove_wait_expiry(item.expire_at_ms, item.seq);
-                g.tombstones.remove(&seq);
-                g.pinned_ready_seqs.remove(&seq);
-                g.pending_expired_seqs.remove(&seq);
-                accounted.insert(seq);
-                removed += 1;
-            } else {
-                i += 1;
-            }
-        }
-        for seq in seq_set {
-            if !accounted.contains(&seq) && g.pending_expired_seqs.remove(&seq) {
+        for &seq in seqs {
+            g.drain_front_tombstones();
+            if let Some(idx) = g.find_ready_index(seq) {
+                if idx == 0 {
+                    let item = g.pop_ready_front().unwrap();
+                    g.remove_wait_expiry(item.expire_at_ms, item.seq);
+                    g.tombstones.remove(&seq);
+                    g.pinned_ready_seqs.remove(&seq);
+                    g.pending_expired_seqs.remove(&seq);
+                    removed += 1;
+                } else {
+                    let exp = g.ready[idx].expire_at_ms;
+                    g.remove_wait_expiry(exp, seq);
+                    g.pinned_ready_seqs.remove(&seq);
+                    let newly_tombstoned = g.tombstones.insert(seq);
+                    let was_pending_expired = g.pending_expired_seqs.remove(&seq);
+                    if newly_tombstoned || was_pending_expired {
+                        removed += 1;
+                    }
+                }
+            } else if g.pending_expired_seqs.remove(&seq) {
                 removed += 1;
             }
         }
         g.total_acked += removed;
         g.drain_front_tombstones();
+        g.maybe_compact_ready();
     }
 
     pub fn stats(&self, now_ms: u64) -> QueueStatsResp {
@@ -2079,6 +2213,7 @@ impl QueueObject {
         g.total_redelivered = total_redelivered;
         g.total_expired = total_expired;
         g.pending_expired_seqs.clear();
+        g.expire_flush_in_flight = false;
         g.pinned_ready_seqs.clear();
         g.pinned_in_flight_dids.clear();
         g.tombstones.clear();

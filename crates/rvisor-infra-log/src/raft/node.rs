@@ -89,6 +89,60 @@ pub struct CommitReceipt {
     pub response: Vec<u8>,
 }
 
+/// Handle for a proposal batch already queued onto a [`RaftNode`] actor.
+///
+/// Waiting on it yields the same result as [`RaftNode::propose_batch_with_timeout`].
+pub struct PendingProposal {
+    inner: PendingProposalInner,
+}
+
+enum PendingProposalInner {
+    Queued {
+        reply_rx: mpsc::Receiver<Result<Vec<CommitReceipt>, RaftError>>,
+        current_term: Arc<AtomicU64>,
+        default_timeout: Duration,
+    },
+    Ready(Result<Vec<CommitReceipt>, RaftError>),
+}
+
+impl PendingProposal {
+    /// Wrap an already-resolved batch outcome.
+    pub fn ready(result: Result<Vec<CommitReceipt>, RaftError>) -> Self {
+        Self {
+            inner: PendingProposalInner::Ready(result),
+        }
+    }
+
+    /// Wait up to the node's configured `default_timeout` for the batch to commit.
+    pub fn wait(self) -> Result<Vec<CommitReceipt>, RaftError> {
+        match self.inner {
+            PendingProposalInner::Queued {
+                default_timeout, ..
+            } => self.wait_timeout(default_timeout),
+            PendingProposalInner::Ready(res) => res,
+        }
+    }
+
+    /// Wait up to `timeout` for the batch to commit.
+    pub fn wait_timeout(self, timeout: Duration) -> Result<Vec<CommitReceipt>, RaftError> {
+        match self.inner {
+            PendingProposalInner::Ready(res) => res,
+            PendingProposalInner::Queued {
+                reply_rx,
+                current_term,
+                ..
+            } => match reply_rx.recv_timeout(timeout) {
+                Ok(res) => res,
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(RaftError::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(RaftError::OutcomeUnknown {
+                    leader_hint: None,
+                    current_term: LeaderTerm(current_term.load(Ordering::Acquire)),
+                }),
+            },
+        }
+    }
+}
+
 /// Generic replicated log interface shared across C1 request-log shards,
 /// C0 membership, and M9 volume metadata.
 ///
@@ -97,6 +151,15 @@ pub struct CommitReceipt {
 pub trait ReplicatedLog: Send + Sync {
     fn propose(&self, payload: Vec<u8>) -> Result<CommitReceipt, RaftError>;
     fn propose_batch(&self, payloads: Vec<Vec<u8>>) -> Result<Vec<CommitReceipt>, RaftError>;
+    /// Queue a batch onto the Raft actor without waiting for commit; two sequential calls
+    /// accepted in the same leader term are appended to the log in submission order.
+    fn submit_batch(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        _expected_term: Option<LeaderTerm>,
+    ) -> Result<PendingProposal, RaftError> {
+        Ok(PendingProposal::ready(self.propose_batch(payloads)))
+    }
     fn read_index(&self) -> Result<u64, RaftError>;
     fn replay_from(&self, from_index: u64) -> Result<Vec<CommittedEntry>, RaftError>;
     fn leader_term(&self) -> LeaderTerm;
@@ -576,17 +639,20 @@ impl<S: StateMachine> RaftNode<S> {
         receipts.pop().ok_or(RaftError::NodeStopped)
     }
 
-    pub fn propose_batch_with_timeout(
+    /// Queue a batch of payloads onto the actor without waiting for commit.
+    ///
+    /// Two submissions made sequentially (from one thread or under a lock) are drained and
+    /// appended to the Raft log in that order whenever both are accepted in the same leader term.
+    pub fn submit_batch(
         &self,
         payloads: Vec<Vec<u8>>,
         expected_term: Option<LeaderTerm>,
-        timeout: Duration,
-    ) -> Result<Vec<CommitReceipt>, RaftError> {
+    ) -> Result<PendingProposal, RaftError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(RaftError::NodeStopped);
         }
         if payloads.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PendingProposal::ready(Ok(Vec::new())));
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.event_tx
@@ -596,11 +662,23 @@ impl<S: StateMachine> RaftNode<S> {
                 reply: reply_tx,
             }))
             .map_err(|_| RaftError::NodeStopped)?;
-        match reply_rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(RaftError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.outcome_unknown()),
-        }
+        Ok(PendingProposal {
+            inner: PendingProposalInner::Queued {
+                reply_rx,
+                current_term: Arc::clone(&self.current_term),
+                default_timeout: self.default_timeout,
+            },
+        })
+    }
+
+    pub fn propose_batch_with_timeout(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        expected_term: Option<LeaderTerm>,
+        timeout: Duration,
+    ) -> Result<Vec<CommitReceipt>, RaftError> {
+        self.submit_batch(payloads, expected_term)?
+            .wait_timeout(timeout)
     }
 
     fn outcome_unknown(&self) -> RaftError {
@@ -780,6 +858,14 @@ impl<S: StateMachine> ReplicatedLog for RaftNode<S> {
 
     fn propose_batch(&self, payloads: Vec<Vec<u8>>) -> Result<Vec<CommitReceipt>, RaftError> {
         self.propose_batch_with_timeout(payloads, None, self.default_timeout)
+    }
+
+    fn submit_batch(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        expected_term: Option<LeaderTerm>,
+    ) -> Result<PendingProposal, RaftError> {
+        RaftNode::submit_batch(self, payloads, expected_term)
     }
 
     fn read_index(&self) -> Result<u64, RaftError> {
@@ -2059,5 +2145,201 @@ mod tests {
         assert_eq!(exact_rx.try_recv().unwrap(), Ok(()));
         assert_eq!(beyond_rx.try_recv().unwrap(), Ok(()));
         assert_eq!(node.snapshot_index(), index);
+    }
+
+    fn drain_queued_proposes<S: StateMachine>(
+        actor: &mut RaftActor<S>,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) {
+        let mut proposes = Vec::new();
+        while let Ok(ev) = actor.event_rx.try_recv() {
+            if let ActorEvent::Cmd(NodeCmd::ProposeBatch {
+                payloads,
+                expected_term,
+                reply,
+            }) = ev
+            {
+                proposes.push(QueuedPropose {
+                    payloads,
+                    expected_term,
+                    reply,
+                });
+            }
+        }
+        actor.handle_coalesced_proposals(proposes, now_ms, effects);
+        actor.drain_effects(now_ms, effects);
+    }
+
+    #[test]
+    fn submit_batch_preserves_submission_order() {
+        let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let cluster = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+        let config = RaftConfig::new(1, cluster, WalDurability::InMemory, None);
+        let node = RaftNode::spawn(config, NoopStateMachine, Some(bound)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !node.is_leader() {
+            assert!(Instant::now() < deadline, "lone voter never became leader");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let term = node.leader_term();
+        let first = node
+            .submit_batch(vec![b"first-a".to_vec(), b"first-b".to_vec()], Some(term))
+            .unwrap();
+        let second = node
+            .submit_batch(vec![b"second".to_vec()], Some(term))
+            .unwrap();
+
+        let r1 = first.wait().unwrap();
+        let r2 = second.wait().unwrap();
+        assert_eq!(r1.len(), 2);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r1[0].index + 1, r1[1].index);
+        assert_eq!(r1[1].index + 1, r2[0].index);
+
+        let replayed = node.replay_from(r1[0].index).unwrap();
+        let payloads: Vec<&[u8]> = replayed.iter().map(|e| e.payload.as_slice()).collect();
+        assert_eq!(
+            payloads,
+            vec![
+                b"first-a".as_slice(),
+                b"first-b".as_slice(),
+                b"second".as_slice()
+            ]
+        );
+        node.shutdown();
+    }
+
+    #[test]
+    fn submit_batch_reports_not_leader_stale_term_transfer_stopped_and_leadership_loss() {
+        // 1. Follower rejects pre-append with NotLeader; stopped node rejects at submit_batch.
+        let b1 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let b2 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let cluster = ClusterConfig::voters_only(vec![(1, b1.addr), (2, b2.addr)]);
+        let config = RaftConfig::new(1, cluster.clone(), WalDurability::InMemory, None);
+        let (node, mut actor) = RaftNode::build(config, NoopStateMachine, Some(b1)).unwrap();
+
+        let mut effects = Vec::new();
+        let follower_pending = node.submit_batch(vec![b"x".to_vec()], None).unwrap();
+        drain_queued_proposes(&mut actor, 0, &mut effects);
+        assert!(matches!(
+            follower_pending.wait(),
+            Err(RaftError::NotLeader { .. })
+        ));
+
+        // 2. Elect node 1 as leader in a 2-node cluster (peer 2 votes, then stays silent so
+        //    entries append locally on leader 1 without committing yet).
+        let step_ms = 500;
+        let mut now_ms = step_ms;
+        actor.core.tick(now_ms, &mut effects);
+        actor.drain_effects(now_ms, &mut effects);
+        let pre_term = LeaderTerm(actor.core.current_term().0 + 1);
+        actor.core.handle_rpc(
+            RaftRpc::PreVoteResp {
+                from: 2,
+                term: pre_term,
+                vote_granted: true,
+            },
+            now_ms,
+            &mut effects,
+        );
+        actor.drain_effects(now_ms, &mut effects);
+        let elect_term = actor.core.current_term();
+        actor.core.handle_rpc(
+            RaftRpc::RequestVoteResp {
+                from: 2,
+                term: elect_term,
+                vote_granted: true,
+            },
+            now_ms,
+            &mut effects,
+        );
+        actor.drain_effects(now_ms, &mut effects);
+        assert_eq!(actor.core.role(), Role::Leader);
+
+        // 3. Stale expected_term is rejected pre-append with StaleLeaderTerm.
+        let stale = node
+            .submit_batch(vec![b"stale".to_vec()], Some(LeaderTerm(elect_term.0 + 1)))
+            .unwrap();
+        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+        assert!(matches!(
+            stale.wait(),
+            Err(RaftError::StaleLeaderTerm { expected, actual })
+                if expected == LeaderTerm(elect_term.0 + 1) && actual == elect_term
+        ));
+
+        // 4. Two valid proposals append in order without committing yet (peer 2 silent).
+        let p1 = node
+            .submit_batch(vec![b"in-flight-1".to_vec()], Some(elect_term))
+            .unwrap();
+        let p2 = node
+            .submit_batch(vec![b"in-flight-2".to_vec()], Some(elect_term))
+            .unwrap();
+        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+
+        // 5. Waiting with a short timeout before commit returns Timeout.
+        let p_timeout = node
+            .submit_batch(vec![b"timeout".to_vec()], Some(elect_term))
+            .unwrap();
+        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+        assert!(matches!(
+            p_timeout.wait_timeout(Duration::from_millis(5)),
+            Err(RaftError::Timeout)
+        ));
+
+        // 6. Leadership transfer in progress rejects new submissions pre-append with NotLeader.
+        actor
+            .core
+            .start_transfer_leadership(Some(2), now_ms, &mut effects)
+            .unwrap();
+        actor.drain_effects(now_ms, &mut effects);
+        let during_transfer = node
+            .submit_batch(vec![b"transfer".to_vec()], Some(elect_term))
+            .unwrap();
+        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+        assert!(matches!(
+            during_transfer.wait(),
+            Err(RaftError::NotLeader { .. })
+        ));
+
+        // 7. Losing leadership after append resolves previously-appended waiters with OutcomeUnknown.
+        now_ms += 10;
+        actor.core.handle_rpc(
+            RaftRpc::AppendEntries {
+                term: LeaderTerm(elect_term.0 + 1),
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: LeaderTerm(0),
+                entries: Vec::new(),
+                leader_commit: 0,
+                read_ctx: 0,
+            },
+            now_ms,
+            &mut effects,
+        );
+        actor.drain_effects(now_ms, &mut effects);
+        assert!(matches!(p1.wait(), Err(RaftError::OutcomeUnknown { .. })));
+        assert!(matches!(p2.wait(), Err(RaftError::OutcomeUnknown { .. })));
+
+        // 8. Dropping the actor before processing resolves queued handle as OutcomeUnknown,
+        //    and subsequent submit_batch after stop/drop returns NodeStopped immediately.
+        let orphan = node.submit_batch(vec![b"orphan".to_vec()], None).unwrap();
+        drop(actor);
+        assert!(matches!(
+            orphan.wait(),
+            Err(RaftError::OutcomeUnknown { .. })
+        ));
+        assert!(matches!(
+            node.submit_batch(vec![b"after-drop".to_vec()], None),
+            Err(RaftError::NodeStopped)
+        ));
+        node.stopped.store(true, Ordering::Release);
+        assert!(matches!(
+            node.submit_batch(vec![b"stopped".to_vec()], None),
+            Err(RaftError::NodeStopped)
+        ));
+        drop(b2);
     }
 }

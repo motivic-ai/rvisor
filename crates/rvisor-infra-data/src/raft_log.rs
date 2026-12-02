@@ -12,11 +12,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rvisor_blob::MemoryStore;
-use rvisor_infra_log::raft::{NodeId, RaftError, RaftNode, ReplicatedLog, StateMachine};
+use rvisor_infra_log::raft::{
+    NodeId, PendingProposal, RaftError, RaftNode, ReplicatedLog, StateMachine,
+};
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::DataError;
@@ -191,6 +193,8 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     snapshot_provider: Option<SnapshotProvider>,
     compaction_status_provider: Option<CompactionStatusProvider>,
     estimated_snapshot_bytes_provider: Option<EstimatedSnapshotBytesProvider>,
+    next_pending_token: AtomicU64,
+    pending_proposals: Mutex<HashMap<u64, PendingProposal>>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -215,7 +219,27 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             snapshot_provider: None,
             compaction_status_provider: None,
             estimated_snapshot_bytes_provider: None,
+            next_pending_token: AtomicU64::new(1),
+            pending_proposals: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn submit_pending(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        expected_term: Option<LeaderTerm>,
+    ) -> Result<u64, DataError> {
+        self.check_leader()?;
+        let pending = self
+            .log
+            .submit_batch(payloads, expected_term)
+            .map_err(|e| self.map_propose_error(e))?;
+        let tok = self.next_pending_token.fetch_add(1, Ordering::Relaxed);
+        self.pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tok, pending);
+        Ok(tok)
     }
 
     /// Attach a `NodeId -> client service address` lookup table used to populate
@@ -440,6 +464,8 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
             snapshot_provider: Some(provider),
             compaction_status_provider: Some(status_provider),
             estimated_snapshot_bytes_provider: Some(est_provider),
+            next_pending_token: AtomicU64::new(1),
+            pending_proposals: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -452,6 +478,74 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .propose(payload.to_vec())
             .map_err(|e| self.map_propose_error(e))?;
         Ok(receipt.index)
+    }
+
+    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        self.append_enqueue_for_term(payload, None)
+    }
+
+    fn append_enqueue_for_term(
+        &self,
+        payload: &[u8],
+        expected_term: Option<LeaderTerm>,
+    ) -> Result<(u64, u64), DataError> {
+        let tok = self.submit_pending(vec![payload.to_vec()], expected_term)?;
+        Ok((tok, tok))
+    }
+
+    fn append_enqueue_prefixed(
+        &self,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<(u64, u64), DataError> {
+        self.append_enqueue_prefixed_for_term(prefix, payload, None)
+    }
+
+    fn append_enqueue_prefixed_for_term(
+        &self,
+        prefix: &[u8],
+        payload: &[u8],
+        expected_term: Option<LeaderTerm>,
+    ) -> Result<(u64, u64), DataError> {
+        let mut combined = Vec::with_capacity(prefix.len() + payload.len());
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(payload);
+        let tok = self.submit_pending(vec![combined], expected_term)?;
+        Ok((tok, tok))
+    }
+
+    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+        self.append_batch_enqueue_for_term(payloads, None)
+    }
+
+    fn append_batch_enqueue_for_term(
+        &self,
+        payloads: &[Vec<u8>],
+        expected_term: Option<LeaderTerm>,
+    ) -> Result<(Vec<u64>, u64), DataError> {
+        if payloads.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let tok = self.submit_pending(payloads.to_vec(), expected_term)?;
+        Ok((vec![tok; payloads.len()], tok))
+    }
+
+    fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
+        self.wait_synced_index(sync_token).map(|_| ())
+    }
+
+    fn wait_synced_index(&self, sync_token: u64) -> Result<u64, DataError> {
+        if sync_token == 0 {
+            return Ok(0);
+        }
+        let pending = self
+            .pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sync_token)
+            .ok_or_else(|| DataError::Io(format!("unknown Raft sync token {sync_token}")))?;
+        let receipts = pending.wait().map_err(|e| self.map_propose_error(e))?;
+        Ok(receipts.last().map_or(0, |r| r.index))
     }
 
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
