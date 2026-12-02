@@ -1983,6 +1983,85 @@ fn save_machine(machine: &Machine<Arm64>) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn machine_arm64_prepare_restore_checks_machine_view() {
+    use rvisor_kernel_platform::kvm::machine::{MachineMismatch, MachineRestoreError};
+
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let Some(src) = try_build_machine(&kvm, 2) else {
+        return;
+    };
+    let dest = Arm64::build(&kvm, &src.config.0, &src.config.1).expect("build destination");
+    let view = Arm64::machine_view(&src);
+    assert!(!view.is_empty());
+    assert_eq!(Arm64::machine_view(&dest), view);
+    let (_, state) = save_machine(&src);
+    assert_eq!(Arm64::prepare_restore(&dest, view, &state), Ok(()));
+    let mut wrong_regs = state.clone();
+    let secondary_regs = split_state_sections(&state)[6].0;
+    wrong_regs[secondary_regs + 8] ^= 1; // first id after the section length and register count
+    assert_eq!(
+        Arm64::prepare_restore(&dest, view, &wrong_regs),
+        Err(MachineRestoreError::Platform(
+            PlatformError::InvalidArgument
+        ))
+    );
+
+    let word = |off: usize| u32::from_le_bytes(view[off..off + 4].try_into().unwrap());
+    let doubleword = |off: usize| u64::from_le_bytes(view[off..off + 8].try_into().unwrap());
+    let id_count = word(32) as usize;
+    let count_offset = 36 + id_count * 8;
+    let pair_count = word(count_offset) as usize;
+    let pairs = count_offset + 4;
+    assert_eq!(pairs + pair_count * 16 + 8, view.len());
+    let value_offset = |id| {
+        (pairs..pairs + pair_count * 16)
+            .step_by(16)
+            .find(|&off| doubleword(off) == id)
+            .expect("missing identification register")
+            + 8
+    };
+    const MIDR_EL1: u64 = 0x6030_0000_0013_c000;
+    const CNTFRQ_EL0: u64 = 0x6030_0000_0013_df00;
+    const DCZID_EL0: u64 = 0x6030_0000_0013_d807;
+    let cntfrq = doubleword(value_offset(CNTFRQ_EL0));
+    let dczid = doubleword(value_offset(DCZID_EL0));
+    eprintln!(
+        "{id_count} register ids, {pair_count} identification pairs, CNTFRQ_EL0={cntfrq} Hz, DCZID_EL0={dczid:#x}"
+    );
+
+    let off = value_offset(MIDR_EL1);
+    let host = doubleword(off);
+    let mut changed = view.to_vec();
+    changed[off] ^= 1;
+    assert_eq!(
+        Arm64::prepare_restore(&dest, &changed, &state),
+        Err(MachineRestoreError::Mismatch(MachineMismatch::Register {
+            id: MIDR_EL1,
+            saved: host ^ 1,
+            host,
+        }))
+    );
+    let mut changed = view.to_vec();
+    changed[0] ^= 1;
+    assert_eq!(
+        Arm64::prepare_restore(&dest, &changed, &state),
+        Err(MachineRestoreError::Mismatch(MachineMismatch::VcpuInit {
+            word: 0,
+            saved: word(0) ^ 1,
+            host: word(0),
+        }))
+    );
+    assert_eq!(
+        Arm64::prepare_restore(&dest, &view[..view.len() - 1], &state),
+        Err(MachineRestoreError::Platform(
+            PlatformError::InvalidArgument
+        ))
+    );
+}
+
+#[test]
 fn machine_arm64_config_encoding_round_trips() {
     for (ipa_bits, dist, redist, count) in [
         (32u8, 0x0800_0000u64, 0x080a_0000u64, 1usize),
