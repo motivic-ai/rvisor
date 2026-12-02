@@ -23306,7 +23306,7 @@ The arm64 record of the benchmark the section above describes; the layout, the `
 ### Environment
 
 - **Commit:** `main` at `dbd4af9f`, which has the benchmark (`a1563539`), built from a temporary branch by workflow run 46841215157.
-- **Machines:** two hosts of the hosted arm64 CI runner, which gave two different CPUs: **Neoverse-N1** (job 143322017963) and **Ampere-1a** (job 143322018232). Both: 4 CPUs, one thread per core, 11,939 MiB of memory, Linux `6.6.141` `aarch64`, 4 KiB pages, `vm.max_map_count` 262144, nothing else running. The 1-minute load average before the three invocations was 0.52, 0.72 and 1.01 on the first host and 0.34, 0.80 and 0.85 on the second.
+- **Machines:** two hosts of the hosted arm64 CI runner, which gave two different CPUs: **Neoverse-N1** (job 143322017963) and **Ampere-1a** (job 143322018232). Both: 4 CPUs, one thread per core, 11,939 MiB of memory, Linux `6.6.141` `aarch64`, 4 KiB pages, `vm.max_map_count` 262144, nothing else running. `systemd-detect-virt` answered `none` on both; they are a CI provider's runners, and whether they are shared cannot be told from inside. The 1-minute load average before the three invocations was 0.52, 0.72 and 1.01 on the first host and 0.34, 0.80 and 0.85 on the second.
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
 
 ### Command
@@ -23323,13 +23323,13 @@ Ranges are the lowest and highest round of a layout across the three invocations
 
 - **On arm64 `MAX_MM_RANGE_RPC_LEN` stays 64 MiB and is no longer interim, for hosts with 4 KiB pages.** The densest layout, 64 MiB of 16,384 one-page mappings with every page touched, took 16.8 to 20.5 ms to `unmap` and 12.0 to 17.6 ms to `protect` on the Neoverse-N1 host, and 28.2 to 44.2 ms and 19.9 to 30.6 ms on the Ampere-1a host: at most 4.1% and 8.8% of the 500 ms deadline. The largest round of any other row is 10.8 ms on the first host and 25.0 ms on the second, and no row on either is `TIMEOUT` or `SKIP`.
 - **The margin is judged on the slower of the two CPUs.** The median `unmap` of the densest row is 17.5 to 19.0 ms on Neoverse-N1 and 31.5 to 34.5 ms on Ampere-1a over the six rows of each host. A slower CPU than these was not run.
-- **Both the mappings and the touched pages cost.** At one-page mappings the untouched 64 MiB piece takes 7.1 to 8.2 ms (Neoverse-N1) and 9.6 to 14.7 ms (Ampere-1a) to `unmap`; at 256 KiB mappings the untouched piece takes 0.12 to 0.25 ms and 0.12 to 0.29 ms, and the touched one 3.8 to 4.6 ms and 3.5 to 5.2 ms.
+- **Both the mappings and the touched pages cost.** At one-page mappings the untouched 64 MiB piece takes 7.1 to 8.2 ms (Neoverse-N1) and 9.6 to 14.6 ms (Ampere-1a) to `unmap`; at 256 KiB mappings the untouched piece takes 0.12 to 0.25 ms and 0.12 to 0.29 ms, and the touched one 3.8 to 4.6 ms and 3.5 to 5.2 ms.
 - **Two spinning sibling vCPUs make no visible difference**: with and without them the ranges overlap in every 64 MiB cell, for both calls, on both hosts.
 - **This is not the case that started #1939**, for the reason the section above gives: those were a GPU driver's mappings, not `memfd` pages.
 
 ### Not measured
 
-Hosts with 16 KiB or 64 KiB pages, so the mapping counts are the 4 KiB ones and the decision is stated for 4 KiB pages only; more than 4 CPUs; a loaded host; whether the runner's hosts are virtual machines (the report does not say); mappings of a device or of anything but `memfd` pages; more than two sibling vCPUs, or siblings touching the piece while it is unmapped; a host short of memory or under a memory cgroup limit; transparent or explicit huge pages; a range longer than one piece.
+Hosts with 16 KiB or 64 KiB pages, so the mapping counts are the 4 KiB ones and the decision is stated for 4 KiB pages only; more than 4 CPUs; a loaded host; mappings of a device or of anything but `memfd` pages; more than two sibling vCPUs, or siblings touching the piece while it is unmapped; a host short of memory or under a memory cgroup limit; transparent or explicit huge pages; a range longer than one piece.
 
 ### Raw output
 
