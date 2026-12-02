@@ -114,7 +114,7 @@ pub enum Error {
         /// Required byte alignment.
         align: u64,
     },
-    /// Guest RAM layout calculation overflowed `u64`.
+    /// Guest RAM extends beyond the physical address space.
     RamSizeOverflow {
         /// Requested guest RAM size in bytes.
         bytes: u64,

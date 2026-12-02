@@ -51,6 +51,17 @@ fn key(e: &Entry) -> (u32, u32) {
     (u32::from_le_bytes(e[0]), u32::from_le_bytes(e[1]))
 }
 
+impl super::X86_64 {
+    /// Physical address width advertised by CPUID.80000008H:EAX[7:0] in a machine view.
+    pub fn phys_addr_bits(view: &[u8]) -> Result<u8, PlatformError> {
+        let cpuid = decode(view)?.cpuid;
+        let index = cpuid
+            .binary_search_by_key(&(0x8000_0008, 0), key)
+            .map_err(|_| PlatformError::InvalidArgument)?;
+        Ok(cpuid[index][3][0])
+    }
+}
+
 fn missing(entry: &Entry, in_saved: bool) -> MachineRestoreError {
     let (leaf, subleaf) = key(entry);
     MachineRestoreError::Mismatch(MachineMismatch::Cpuid {

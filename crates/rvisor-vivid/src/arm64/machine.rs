@@ -152,7 +152,7 @@ fn classify_system_exit(exit: VmExit) -> ExitAction {
 impl VividArch for Arm64 {
     const MAX_VCPUS: u8 = LAYOUT_MAX_VCPUS as u8;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
-    const DEVICE_MEMORY_END: u64 = IPA_LIMIT;
+    const LAYOUT_END: u64 = IPA_LIMIT;
     const SNAPSHOT_MAGIC: &'static [u8; 8] = crate::snapshot::ARM64_MAGIC;
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {

@@ -8740,6 +8740,78 @@ mod x86_64_machine_tests {
     }
 
     #[test]
+    fn mapped_device_limit_uses_the_built_and_saved_machine_views() {
+        use sha2::Digest;
+
+        if !kvm_available() {
+            return;
+        }
+        let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
+        let config = |last_len, prepare| {
+            let device = |len, prepare| {
+                Mapped::Lazy(LazyMapped {
+                    len,
+                    missing: Some(vec![]),
+                    prepare,
+                    resolve: Box::new(|_, _, _| unreachable!()),
+                })
+            };
+            let mut cfg = spinner_config();
+            cfg.extra.mapped = vec![device(PMEM_ALIGN, prepare), device(last_len, None)];
+            cfg
+        };
+        let mut machine =
+            X86_64Machine::start(config(PMEM_ALIGN, None), &mut Cursor::new(&elf)).unwrap();
+        machine.pause().unwrap();
+        let mut state = machine.save_state().unwrap();
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        drop(machine);
+
+        let sections = snapshot_section_bounds(&state);
+        let (view, end) = sections[4];
+        let bits = X86_64::phys_addr_bits(&state[view..end]).unwrap();
+        let limit = 1u64 << bits;
+        let start = device_memory_start(MIN_RAM_BYTES).unwrap().raw();
+        eprintln!("built Vivid machine reports {bits} physical address bits");
+        let refused = Some(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ));
+        // The first device fits, but even its prepare callback must never run.
+        let first_prepare: MappedPrepare = Box::new(|_| panic!("reserved the first device"));
+        assert_eq!(
+            X86_64Machine::build(
+                config(limit - start, Some(first_prepare)),
+                &mut Cursor::new(&elf)
+            )
+            .err(),
+            refused,
+        );
+
+        // A saved machine with a narrower view: the same two devices cross 4 GiB.
+        let count = u32::from_le_bytes(state[view + 4..view + 8].try_into().unwrap()) as usize;
+        let leaf = state[view + 8..view + 8 + count * 28]
+            .as_chunks_mut::<28>()
+            .0
+            .iter_mut()
+            .find(|entry| entry[..4] == 0x8000_0008u32.to_le_bytes())
+            .unwrap();
+        leaf[12] = 32;
+        let digest = sha2::Sha256::digest([&state[..8], &state[view..end]].concat());
+        state[12..44].copy_from_slice(&digest);
+        assert_eq!(
+            X86_64Machine::restore_mapped(config(PMEM_ALIGN, None), &state, &[]).err(),
+            refused
+        );
+        assert_eq!(
+            X86_64Machine::restore_partial(config(PMEM_ALIGN, None), &state, &[(0, 0)], |_| {
+                Ok(|_, _| Ok(()))
+            })
+            .err(),
+            refused,
+        );
+    }
+
+    #[test]
     fn saved_machine_view_digest_matches_host_probe() {
         if !kvm_available() {
             return;
