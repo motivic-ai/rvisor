@@ -559,6 +559,19 @@ fn cli_info_flags_and_error_handling() {
         .expect("run mixed flags");
     assert_eq!(mixed.status.code(), Some(2));
 
+    // The worker relay without a job id is refused before anything starts.
+    let relay_without_job = Command::new(bin)
+        .args(["--run", "/bin/foo", "--data-worker-socket", "relay.sock"])
+        .output()
+        .expect("run relay without job id");
+    assert_eq!(relay_without_job.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&relay_without_job.stderr)
+            .contains("`--data-worker-socket` requires `--job-id"),
+        "stderr: {}",
+        String::from_utf8_lossy(&relay_without_job.stderr)
+    );
+
     // --run with missing file exits non-zero with diagnostic on stderr.
     let tmp = TempDir::new("rvisor-warden-missing");
     let missing = tmp.0.join("does-not-exist.elf");
