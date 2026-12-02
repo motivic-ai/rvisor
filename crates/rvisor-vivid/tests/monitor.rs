@@ -44,10 +44,15 @@ mod x86_64_linux {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let pid = std::process::id();
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-vivid-mon-{pid}-{seq}-{tag}"));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self { path }
+            loop {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("rvisor-vivid-mon-{pid}-{seq}-{tag}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => panic!("create temp dir: {err}"),
+                }
+            }
         }
 
         fn path(&self) -> &Path {
@@ -130,17 +135,29 @@ mod x86_64_linux {
     }
 
     /// Checks a probe's exit status, its line and its reasons, and returns the reason for `kvm`
-    /// and for `userfaultfd`: `None` where the line says 1. Lines on standard error that are not
-    /// the monitor's (a loader's warning) are passed over.
-    fn probe_report(context: &str, run: (ExitStatus, String, String)) -> [Option<String>; 2] {
+    /// and for `userfaultfd` (`None` where the line says 1) and the line's `view`, which is
+    /// there exactly when the line says `kvm=1`. Lines on standard error that are not the
+    /// monitor's (a loader's warning) are passed over.
+    fn probe_report(
+        context: &str,
+        run: (ExitStatus, String, String),
+    ) -> ([Option<String>; 2], Option<String>) {
         let (status, stdout, stderr) = run;
         assert_eq!(status.code(), Some(0), "{context}: {stderr}");
-        let bits = stdout
+        let fields = stdout
             .strip_prefix("kvm=")
-            .and_then(|rest| rest.strip_suffix(" arch=x86_64\n"))
-            .and_then(|rest| rest.split_once(" userfaultfd="));
-        let Some((kvm, userfaultfd)) = bits else {
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .and_then(|rest| rest.split_once(" userfaultfd="))
+            .and_then(|(kvm, rest)| Some((kvm, rest.split_once(" arch=x86_64")?)));
+        let Some((kvm, (userfaultfd, rest))) = fields else {
             panic!("{context}: {stdout:?}")
+        };
+        let hex =
+            |view: &str| view.len() == 64 && view.bytes().all(|b| b"0123456789abcdef".contains(&b));
+        let view = match (kvm, rest.strip_prefix(" view=")) {
+            ("1", Some(view)) if hex(view) => Some(view.to_owned()),
+            ("0", None) if rest.is_empty() => None,
+            _ => panic!("{context}: {stdout:?}"),
         };
         let mut reasons = stderr
             .lines()
@@ -154,21 +171,27 @@ mod x86_64_linux {
             _ => panic!("{context}: {stdout:?}"),
         });
         assert_eq!(reasons.next(), None, "{context}: {stderr}");
-        report
+        (report, view)
     }
 
-    /// The binary's line says what the two library probes say in this process.
+    /// The binary's line says what the two library probes say in this process, the view's
+    /// digest included.
     #[test]
     fn probe_reports_host_capabilities() {
-        let expected = [probe_kvm().is_ok(), probe_userfaultfd().is_ok()];
+        let kvm = probe_kvm();
+        let expected = [kvm.is_ok(), probe_userfaultfd().is_ok()];
         let run =
             ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-        let report = probe_report("host", run);
+        let (report, view) = probe_report("host", run);
         assert_eq!(
             report.each_ref().map(Option::is_none),
             expected,
             "{report:?}"
         );
+        let digest = kvm
+            .ok()
+            .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        assert_eq!(view, digest);
     }
 
     /// A probe that runs out of descriptors says `kvm=0` and gives errno 24 as the reason,
@@ -180,7 +203,8 @@ mod x86_64_linux {
     fn probe_says_kvm_0_when_it_runs_out_of_descriptors() {
         let run =
             ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-        if let [Some(reason), _] = probe_report("no limit", run) {
+        let (report, view) = probe_report("no limit", run);
+        if let [Some(reason), _] = report {
             eprintln!("skipping the descriptor limits: this host builds no machine ({reason})");
             return;
         }
@@ -199,8 +223,12 @@ mod x86_64_linux {
                 .expect("spawn sh");
             let run = ChildGuard { child: Some(child) }
                 .wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-            match &probe_report(&format!("limit {limit}"), run)[0] {
-                None => assert!(limit > 5, "a machine built with {} descriptors", limit - 3),
+            let (report, limited_view) = probe_report(&format!("limit {limit}"), run);
+            match &report[0] {
+                None => {
+                    assert!(limit > 5, "a machine built with {} descriptors", limit - 3);
+                    assert_eq!(limited_view, view, "limit {limit}");
+                }
                 Some(reason) => assert!(reason.contains("errno 24"), "limit {limit}: {reason}"),
             }
         }
@@ -534,6 +562,215 @@ mod x86_64_linux {
         assert_eq!(status.code(), Some(0), "stderr: {stderr}");
         assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
         assert_dir_entries(dir.path(), &["exit.journal", "rootfs.ext4"]);
+    }
+
+    const INIT_TOKEN: &[u8] = b"VIVID-INITRD-INIT-RAN";
+
+    /// A static x86-64 program for `/init`: mounts devtmpfs on `/dev`, writes [`INIT_TOKEN`] at the
+    /// start of `/dev/vda`, and restarts the machine with `reboot(2)` and its magic numbers.
+    fn token_writing_init() -> Vec<u8> {
+        const BASE: u32 = 0x40_0000;
+        const CODE_OFF: u32 = 120;
+        const CODE_LEN: u32 = 85;
+        const NAMES: &[u8] = b"devtmpfs\0/dev\0/dev/vda\0";
+        const EAX: u8 = 0xb8;
+        const EDX: u8 = 0xba;
+        const ESI: u8 = 0xbe;
+        const EDI: u8 = 0xbf;
+        const SYSCALL: [u8; 2] = [0x0f, 0x05];
+        fn mov(code: &mut Vec<u8>, register: u8, value: u32) {
+            code.push(register);
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        let names = BASE + CODE_OFF + CODE_LEN;
+        let mut code = Vec::new();
+        mov(&mut code, EDI, names); // mount("devtmpfs", "/dev", "devtmpfs", 0, NULL)
+        mov(&mut code, ESI, names + 9);
+        code.extend_from_slice(&[0x89, 0xfa]); // mov edx, edi
+        code.extend_from_slice(&[0x45, 0x31, 0xd2]); // xor r10d, r10d
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        mov(&mut code, EAX, 165);
+        code.extend_from_slice(&SYSCALL);
+        mov(&mut code, EDI, names + 14); // open("/dev/vda", O_WRONLY | O_SYNC)
+        mov(&mut code, ESI, 0x10_1001);
+        mov(&mut code, EAX, 2);
+        code.extend_from_slice(&SYSCALL);
+        code.extend_from_slice(&[0x89, 0xc7]); // mov edi, eax; write(fd, token, len)
+        mov(&mut code, ESI, names + NAMES.len() as u32);
+        mov(&mut code, EDX, INIT_TOKEN.len() as u32);
+        mov(&mut code, EAX, 1);
+        code.extend_from_slice(&SYSCALL);
+        mov(&mut code, EAX, 169); // reboot(0xfee1dead, 0x28121969, LINUX_REBOOT_CMD_RESTART)
+        mov(&mut code, EDI, 0xfee1_dead);
+        mov(&mut code, ESI, 0x2812_1969);
+        mov(&mut code, EDX, 0x0123_4567);
+        code.extend_from_slice(&SYSCALL);
+        code.extend_from_slice(&[0xeb, 0xfe]); // jmp .
+        assert_eq!(code.len(), CODE_LEN as usize);
+        code.extend_from_slice(NAMES);
+        code.extend_from_slice(INIT_TOKEN);
+
+        let len = u64::from(CODE_OFF) + code.len() as u64;
+        let base = u64::from(BASE);
+        let mut elf = Vec::new();
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&(base + u64::from(CODE_OFF)).to_le_bytes());
+        elf.extend_from_slice(&64u64.to_le_bytes()); // program headers follow the header
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        for half in [64u16, 56, 1, 0, 0, 0] {
+            elf.extend_from_slice(&half.to_le_bytes());
+        }
+        elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf.extend_from_slice(&5u32.to_le_bytes()); // read and execute
+        for word in [0, base, base, len, len, 4096] {
+            elf.extend_from_slice(&word.to_le_bytes());
+        }
+        elf.extend_from_slice(&code);
+        elf
+    }
+
+    fn newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, rdev: (u32, u32), data: &[u8]) {
+        let ino = out.len() as u32 + 1;
+        out.extend_from_slice(b"070701");
+        for field in [
+            ino,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            rdev.0,
+            rdev.1,
+            name.len() as u32 + 1,
+            0,
+        ] {
+            write!(out, "{field:08x}").unwrap();
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+
+    /// With `--initrd` the guest's first program is the RAM disk's `/init`, root disk or not: the
+    /// program leaves a token on the disk, which nothing else writes, and restarts the machine.
+    #[test]
+    fn monitor_boots_the_init_of_its_initial_ram_disk() {
+        let Some((vmlinux, _)) = kvm_and_fixture() else {
+            return;
+        };
+        let config = fs::read_to_string(vmlinux.with_file_name("kernel.config"))
+            .expect("read Vivid fixture kernel.config");
+        assert!(
+            config.lines().any(|line| line == "CONFIG_BLK_DEV_INITRD=y"),
+            "Vivid fixture is old: rebuild with CONFIG_BLK_DEV_INITRD=y"
+        );
+        let dir = TempDir::new("initrd");
+        let mut archive = Vec::new();
+        newc_entry(
+            &mut archive,
+            "init",
+            0o100755,
+            (0, 0),
+            &token_writing_init(),
+        );
+        newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
+        let initrd = dir.path().join("initrd.cpio");
+        fs::write(&initrd, archive).expect("write initrd");
+        let disk = dir.path().join("disk.img");
+        fs::write(&disk, vec![0; 1 << 20]).expect("write disk");
+
+        let sock_path = dir.path().join("warden.sock");
+        let journal_path = dir.path().join("exit.journal");
+        let mut child = ChildGuard::spawn(&[
+            "--control-socket",
+            sock_path.to_str().expect("utf8 sock path"),
+            "--exit-journal",
+            journal_path.to_str().expect("utf8 journal path"),
+            "--kernel",
+            vmlinux.to_str().expect("utf8 kernel path"),
+            "--initrd",
+            initrd.to_str().expect("utf8 initrd path"),
+            "--root-disk",
+            disk.to_str().expect("utf8 disk path"),
+        ]);
+        let mut client =
+            connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+        let start = sample_cold_boot(309, 60_000);
+        send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(msg, WardenControlMessage::Ready);
+        let (_, msg) = recv_msg(&mut client, BOOT_EXIT_TIMEOUT);
+        let WardenControlMessage::Exited(record) = msg else {
+            panic!("expected Exited from the RAM disk's init, got {msg:?}");
+        };
+        assert_eq!(record.reason, ExitReason::Exited);
+        assert_eq!(record.exit_code, 0);
+        let written = fs::read(&disk).expect("read disk");
+        assert_eq!(&written[..INIT_TOKEN.len()], INIT_TOKEN);
+    }
+
+    /// A start fails, without waiting, on an initial RAM disk that is missing, is not a regular
+    /// file (a directory, a FIFO nobody writes to), or is larger than the guest's RAM.
+    #[test]
+    fn monitor_refuses_an_initial_ram_disk_it_cannot_load() {
+        let dir = TempDir::new("initrd-refused");
+        let kernel = dir.path().join("kernel");
+        fs::write(&kernel, b"").expect("write kernel placeholder");
+        let fifo = dir.path().join("fifo");
+        let made = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+        let large = dir.path().join("large");
+        fs::File::create(&large)
+            .and_then(|file| file.set_len((32 << 20) + 1))
+            .expect("create large file");
+        let resolve = error_codes::IMAGE_RESOLVE_FAILED;
+        let cases = [
+            (dir.path().join("missing"), resolve, "No such file"),
+            (dir.path().to_path_buf(), resolve, "not a regular file"),
+            (fifo, resolve, "not a regular file"),
+            (large, error_codes::RUNTIME_INIT_FAILED, "does not fit"),
+        ];
+        for (seq, (initrd, code, reason)) in cases.into_iter().enumerate() {
+            let sock_path = dir.path().join(format!("warden-{seq}.sock"));
+            let journal_path = dir.path().join(format!("exit-{seq}.journal"));
+            let mut child = ChildGuard::spawn(&[
+                "--control-socket",
+                sock_path.to_str().expect("utf8 sock path"),
+                "--exit-journal",
+                journal_path.to_str().expect("utf8 journal path"),
+                "--kernel",
+                kernel.to_str().expect("utf8 kernel path"),
+                "--initrd",
+                initrd.to_str().expect("utf8 initrd path"),
+                "--memory-mib",
+                "32",
+            ]);
+            let mut client =
+                connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+            let start = sample_cold_boot(420 + seq as u64, 60_000);
+            send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+            let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+            let WardenControlMessage::Error { code: got, message } = msg else {
+                panic!("expected Error for {}, got {msg:?}", initrd.display());
+            };
+            assert_eq!(got, code, "{message}");
+            assert!(message.contains(reason), "{message}");
+            drop(client);
+            let (status, _, stderr) = child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+            assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+        }
     }
 
     #[test]

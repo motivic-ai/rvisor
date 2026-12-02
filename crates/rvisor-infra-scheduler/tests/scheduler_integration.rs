@@ -426,6 +426,13 @@ fn no_head_of_line_blocking_for_independent_admitted_jobs() {
             other => panic!("expected SpawnBatch, got {other:?}"),
         }
     }
+    assert_ne!(job1, job2);
+    for job_id in [job1, job2] {
+        let status = shared_log.query_job(job_id);
+        let network_id = status.placement.unwrap().network_id;
+        assert_eq!(Some(network_id), job_id.private_network_id());
+        assert_ne!(network_id, status.create_request.unwrap().tenant_id);
+    }
     let item1 = *items.iter().find(|i| i.job_id == job1).expect("job1 item");
     let item2 = *items.iter().find(|i| i.job_id == job2).expect("job2 item");
 
@@ -3790,7 +3797,7 @@ fn sandbox_exit_after_api_stop_and_manifest_delete_acks_without_resurrecting_man
 
         // API records M2 ownership and Moved exit (without result), then tenant deletes M2.
         shared_log
-            .record_manifest_owner(job_id, m2.digest)
+            .record_manifest_owner(job_id, m2.digest, 1)
             .expect("record M2 owner");
         let term = shared_log.ping().1;
         shared_log

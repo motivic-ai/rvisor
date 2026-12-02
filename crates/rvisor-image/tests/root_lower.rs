@@ -383,8 +383,9 @@ fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
 
     let root = fs_.inode(fs_.root);
     assert_eq!((root.mode, root.mtime), (0o040_755, 1_700_000_000));
-    // `.`, `..`, and one more for each of dev, etc, hard, opt and var.
-    assert_eq!(root.links, 7);
+    // `.`, `..`, one more for each of dev, etc, hard, opt and var, and for the added proc, run
+    // and sys.
+    assert_eq!(root.links, 10);
 
     let etc_app = fs_.at("/etc/app");
     assert_eq!(etc_app.mode, 0o040_750);
@@ -743,7 +744,55 @@ fn the_lower_accepts_a_tree_over_the_root_disk_budgets() {
         );
     }
     let stats = build_root_lower(&store, &id, &tmp.path.join("lower")).unwrap();
-    assert_eq!((stats.inode_count, stats.file_bytes), (2, size));
+    assert_eq!((stats.inode_count, stats.file_bytes), (6, size));
+}
+
+#[test]
+fn the_root_has_the_inits_mountpoints_and_keeps_the_images_own() {
+    let tmp = TempDir::new("mountpoints");
+    let (out, stats) = lower_of(&tmp, |store, b| {
+        b.add_dir(&[b"proc"], NodeSpec::dir(0o555).owner(7, 8).mtime(9, 0));
+        b.add_file(store, &[b"proc", b"kept"], b"k", NodeSpec::file(0o644));
+        b.add_symlink(&[b"run"], b"var/run", NodeSpec::symlink());
+    });
+    let fs_ = Erofs::open(&out);
+    let root = fs_.inode(fs_.root);
+    let names: Vec<_> = fs_
+        .readdir(&root)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .filter(|name| !name.starts_with(b"."))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            b"dev".to_vec(),
+            b"proc".into(),
+            b"run".into(),
+            b"sys".into()
+        ]
+    );
+    assert_eq!(root.links, 5);
+    for added in ["/dev", "/sys"] {
+        let dir = fs_.at(added);
+        assert_eq!(
+            (dir.mode, dir.uid, dir.gid, dir.mtime, dir.nsec, dir.links),
+            (0o040755, 0, 0, 0, 0, 2),
+            "{added}"
+        );
+        assert_eq!(fs_.readdir(&dir).len(), 2, "{added}");
+    }
+    let proc = fs_.at("/proc");
+    assert_eq!(
+        (proc.mode, proc.uid, proc.gid, proc.mtime),
+        (0o040555, 7, 8, 9)
+    );
+    assert_eq!(fs_.data(&fs_.at("/proc/kept")), b"k");
+    let run = fs_.at("/run");
+    assert_eq!(run.mode & 0o170000, 0o120000);
+    assert_eq!(fs_.data(&run), b"var/run");
+    assert_eq!(stats.inode_count, 6);
+    fsck(&out);
 }
 
 #[test]
@@ -793,7 +842,8 @@ fn empty_or_nul_image_symlinks_leave_no_lower_or_temporary_file() {
 fn lookup_zero_fills_the_last_directory_block_after_its_logical_end() {
     let tmp = TempDir::new("dir-tail");
     let (out, _) = lower_of(&tmp, |store, b| {
-        b.add_file(store, &[b"last"], b"", NodeSpec::file(0o644));
+        // Sorts after the added `sys`.
+        b.add_file(store, &[b"tail"], b"", NodeSpec::file(0o644));
     });
     let fs_ = Erofs::open(&out);
     let mut dir = fs_.inode(fs_.root);
@@ -808,9 +858,9 @@ fn lookup_zero_fills_the_last_directory_block_after_its_logical_end() {
         .write_all_at(b"X", fs_.block_at(&dir, 0) as u64 + dir.size)
         .unwrap();
     let dir = fs_.inode(fs_.root);
-    assert!(fs_.lookup(&dir, b"last").is_some());
-    assert!(fs_.lookup(&dir, b"lastX").is_none());
-    assert_eq!(fs_.readdir(&dir).last().unwrap().0, b"last");
+    assert!(fs_.lookup(&dir, b"tail").is_some());
+    assert!(fs_.lookup(&dir, b"tailX").is_none());
+    assert_eq!(fs_.readdir(&dir).last().unwrap().0, b"tail");
 }
 
 #[test]

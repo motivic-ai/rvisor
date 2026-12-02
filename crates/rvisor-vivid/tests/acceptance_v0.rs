@@ -1801,11 +1801,16 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-vivid-{tag}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
+        loop {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("rvisor-vivid-{tag}-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("create temp dir: {err}"),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -3936,6 +3941,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 4096,
@@ -4000,6 +4006,117 @@ mod x86_64_machine_tests {
         );
     }
 
+    const INITRD_MARKER: &str = "VIVID-INITRD-INIT";
+
+    fn initrd_init_elf() -> Vec<u8> {
+        let base = 0x400000;
+        let mut code = Asm64::new();
+        code.push(INITRD_MARKER.as_bytes());
+        code.push(b"\n");
+        let len = code.pos() as u64;
+        code.mov_rax_imm64(1); // write(1, marker, len)
+        code.mov_rdi_rax();
+        code.mov_rsi_imm64(base);
+        code.mov_rdx_imm64(len);
+        code.push(&[0x0f, 0x05]);
+        let wait = code.pos();
+        code.mov_rax_imm64(34); // pause()
+        code.push(&[0x0f, 0x05]);
+        code.jmp_back(wait);
+
+        let segment = ElfPhdrSpec {
+            p_offset: 4096,
+            p_paddr: base,
+            p_filesz: code.pos() as u64,
+            p_memsz: code.pos() as u64,
+        };
+        let mut elf = build_elf64(base + len, &[segment], &[(4096, &code.0)]);
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes()); // PT_LOAD flags: read and execute
+        elf
+    }
+
+    fn newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, rdev: (u32, u32), data: &[u8]) {
+        let ino = out.len() as u32 + 1;
+        out.extend_from_slice(b"070701");
+        for field in [
+            ino,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            rdev.0,
+            rdev.1,
+            name.len() as u32 + 1,
+            0,
+        ] {
+            write!(out, "{field:08x}").unwrap();
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+
+    pub(super) fn boot_initial_ram_disk(with_root_disk: bool, with_init: bool) {
+        if !kvm_available() {
+            return;
+        }
+        let Some((kernel, rootfs)) = locate_fixture() else {
+            return;
+        };
+        let config = fs::read_to_string(kernel.with_file_name("kernel.config"))
+            .expect("read Vivid fixture kernel.config");
+        assert!(
+            config.lines().any(|line| line == "CONFIG_BLK_DEV_INITRD=y"),
+            "Vivid fixture is old: rebuild with CONFIG_BLK_DEV_INITRD=y"
+        );
+
+        let tmp = TempDir::new("initrd");
+        let mut archive = Vec::new();
+        newc_entry(&mut archive, "dev", 0o040755, (0, 0), &[]);
+        newc_entry(&mut archive, "dev/console", 0o020600, (5, 1), &[]);
+        let root_disk = with_root_disk.then(|| {
+            let path = tmp.path().join("rootfs.ext4");
+            fs::copy(rootfs, &path).expect("copy root disk");
+            file_disk(open_disk(&path, true), false)
+        });
+        let marker = if with_init {
+            newc_entry(&mut archive, "init", 0o100755, (0, 0), &initrd_init_elf());
+            INITRD_MARKER
+        } else {
+            "VIVID-FIXTURE-READY"
+        };
+        newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: GUEST_RAM_BYTES,
+                vcpus: 1,
+                initrd: Some(archive),
+                extra_cmdline: String::from("init=/sbin/vivid-init"),
+                console: ConsoleConfig {
+                    output_capacity: 64 * 1024,
+                    input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                },
+                root_disk,
+                output_capacity: 0,
+                agent_channel: None,
+                extra: ExtraDevices::default(),
+            },
+            &mut File::open(kernel).expect("open vmlinux"),
+        )
+        .expect("boot with initial RAM disk");
+        if !machine.wait_console(marker.as_bytes(), Instant::now() + BOOT_DEADLINE) {
+            guest_failure(machine, &format!("guest did not print {marker}"));
+        }
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+    }
+
     pub(super) fn run_linux_boots_to_user_space() {
         if !kvm_available() {
             return;
@@ -4021,6 +4138,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: GUEST_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::from("init=/sbin/vivid-init"),
                     console: ConsoleConfig {
                         output_capacity: 64 * 1024,
@@ -4074,6 +4192,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: GUEST_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::from("init=/sbin/vivid-init vivid.exit=reboot"),
                     console: ConsoleConfig {
                         output_capacity: 64 * 1024,
@@ -4133,6 +4252,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 4,
+                initrd: None,
                 extra_cmdline: String::from(
                     "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot",
                 ),
@@ -4204,6 +4324,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 4096,
@@ -4246,6 +4367,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 4096,
@@ -4294,6 +4416,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 4096,
@@ -4328,6 +4451,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 4096,
@@ -4368,6 +4492,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 4096,
@@ -4733,6 +4858,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 2,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 4096,
@@ -4985,6 +5111,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 2,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 4096,
@@ -5022,6 +5149,7 @@ mod x86_64_machine_tests {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 2,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 4096,
@@ -5293,6 +5421,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 4096,
@@ -5369,6 +5498,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 4096,
@@ -5612,6 +5742,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: format!("init=/sbin/vivid-init {extra_cmdline}"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -5849,6 +5980,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -6196,6 +6328,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -6533,6 +6666,7 @@ mod x86_64_machine_tests {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
@@ -7283,6 +7417,7 @@ mod x86_64_machine_tests {
         let make_cfg = |root: File, disks: Vec<Block<Box<dyn BlockBackend>>>| MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
@@ -7432,6 +7567,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -7643,6 +7779,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -7941,8 +8078,8 @@ mod x86_64_machine_tests {
     }
 
     fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 5] {
-        assert!(blob.len() >= 12, "snapshot header too short");
-        let mut pos = 12usize;
+        assert!(blob.len() >= 44, "snapshot header too short");
+        let mut pos = 44usize;
         let mut bounds = [(0usize, 0usize); 5];
         for slot in &mut bounds {
             let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("u32")) as usize;
@@ -8501,16 +8638,11 @@ mod x86_64_machine_tests {
         .expect("Block::new")
     }
 
-    #[test]
-    fn restore_checks_machine_view_before_ram_and_restores_tsc_frequency() {
-        use rvisor_kernel_platform::kvm::machine::MachineMismatch;
-
-        if query_irq_line(0).is_none() {
-            return;
-        }
-        let config = || MachineConfig {
+    fn spinner_config() -> MachineConfig {
+        MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -8521,9 +8653,37 @@ mod x86_64_machine_tests {
             output_capacity: 0,
             agent_channel: None,
             extra: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn saved_machine_view_digest_matches_host_probe() {
+        if !kvm_available() {
+            return;
+        }
         let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
-        let mut machine = X86_64Machine::start(config(), &mut Cursor::new(elf)).unwrap();
+        // Two vCPUs and twice the RAM of the one-vCPU machine the probe builds.
+        let config = MachineConfig {
+            ram_bytes: 2 * MIN_RAM_BYTES,
+            ..spinner_config()
+        };
+        let mut machine = X86_64Machine::start(config, &mut Cursor::new(elf)).unwrap();
+        machine.pause().unwrap();
+        let state = machine.save_state().unwrap();
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        assert_eq!(&state[12..44], rvisor_vivid::monitor::probe_kvm().unwrap());
+    }
+
+    #[test]
+    fn restore_checks_machine_view_before_ram_and_restores_tsc_frequency() {
+        use rvisor_kernel_platform::kvm::machine::MachineMismatch;
+        use sha2::Digest;
+
+        if query_irq_line(0).is_none() {
+            return;
+        }
+        let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
+        let mut machine = X86_64Machine::start(spinner_config(), &mut Cursor::new(elf)).unwrap();
         machine.pause().unwrap();
         let state = machine.save_state().unwrap();
         let mut ram = Vec::new();
@@ -8532,7 +8692,7 @@ mod x86_64_machine_tests {
         drop(machine);
 
         let sections = snapshot_section_bounds(&state);
-        let view = sections[4].0;
+        let (view, view_end) = sections[4];
         let first_leaf = view + 8;
         let word = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
         let eax = first_leaf + 12;
@@ -8558,10 +8718,10 @@ mod x86_64_machine_tests {
         }];
         let assert_refused = |state: &[u8], expected| {
             let mut reader = Cursor::new(&ram);
-            let streaming = X86_64Machine::restore(config(), state, &mut reader).err();
-            let mapped = X86_64Machine::restore_mapped(config(), state, &pieces).err();
+            let streaming = X86_64Machine::restore(spinner_config(), state, &mut reader).err();
+            let mapped = X86_64Machine::restore_mapped(spinner_config(), state, &pieces).err();
             let mut prepared = false;
-            let partial = X86_64Machine::restore_partial(config(), state, &[], |_| {
+            let partial = X86_64Machine::restore_partial(spinner_config(), state, &[], |_| {
                 prepared = true;
                 Ok(|_, _| Ok(()))
             })
@@ -8570,6 +8730,12 @@ mod x86_64_machine_tests {
             assert_eq!(reader.position(), 0);
             assert!(!prepared);
         };
+        assert_refused(
+            &changed,
+            Error::SnapshotMalformed("machine view digest mismatch"),
+        );
+        let digest = sha2::Sha256::digest([&state[..8], &changed[view..view_end]].concat());
+        changed[12..44].copy_from_slice(&digest);
         assert_refused(&changed, expected);
 
         let tsc_end = sections[2].1;
@@ -8586,7 +8752,7 @@ mod x86_64_machine_tests {
         changed[last_msr] ^= 1;
         assert_refused(&changed, Error::Platform(PlatformError::InvalidArgument));
 
-        let mut restored = X86_64Machine::restore(config(), &state, &mut Cursor::new(&ram))
+        let mut restored = X86_64Machine::restore(spinner_config(), &state, &mut Cursor::new(&ram))
             .unwrap()
             .start()
             .unwrap();
@@ -8616,6 +8782,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 2,
+                initrd: None,
                 extra_cmdline: String::from("foo=bar"),
                 console: ConsoleConfig {
                     output_capacity: 4096,
@@ -8645,6 +8812,7 @@ mod x86_64_machine_tests {
         let base_cfg = || MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::from("foo=bar"),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -8737,6 +8905,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 2,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 4096,
@@ -8872,6 +9041,7 @@ mod x86_64_machine_tests {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 2,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 4096,
@@ -8909,6 +9079,7 @@ mod x86_64_machine_tests {
         let make_cfg = || MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -8934,7 +9105,7 @@ mod x86_64_machine_tests {
         }
 
         // 2b. Unknown versions, bad magic, trailing byte, and truncated RAM stream are refused.
-        for ver in [0u32, 1, 3, 99, u32::MAX] {
+        for ver in [0u32, 1, 2, 4, 99, u32::MAX] {
             let mut bad_ver = state.clone();
             bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
             assert!(matches!(
@@ -9047,6 +9218,7 @@ mod x86_64_machine_tests {
         let make_cfg = || MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -9527,6 +9699,7 @@ mod x86_64_machine_tests {
         let make_cfg = || MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -9637,6 +9810,31 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
     eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     x86_64_machine_tests::run_linux_boots_to_user_space();
+}
+
+#[test]
+fn linux_guest_runs_init_from_an_initial_ram_disk() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::boot_initial_ram_disk(false, true);
+}
+
+/// The RAM disk's `/init` runs first with a root disk attached too.
+#[test]
+fn linux_guest_runs_init_from_an_initial_ram_disk_before_its_root_disk() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::boot_initial_ram_disk(true, true);
+}
+
+#[test]
+fn linux_guest_boots_root_disk_when_initial_ram_disk_has_no_init() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::boot_initial_ram_disk(true, false);
 }
 
 /// With more than one vCPU configured, the guest reports every processor online.
@@ -9980,6 +10178,7 @@ mod mapped_restore_tests {
         MachineConfig {
             ram_bytes,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -10937,6 +11136,7 @@ mod serial_restore_test {
         let make_cfg = || MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,

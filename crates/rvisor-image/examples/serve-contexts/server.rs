@@ -62,7 +62,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_blob::{Digest, LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_blob::{BlobError, Digest, LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_image::ImageError;
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
     MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES, MAX_PUT_FILES_COUNT,
@@ -929,6 +930,10 @@ fn map_upload_error(err: ContextUploadError, store_put_bytes: u64) -> Response {
         ContextUploadError::InvalidInput(_) => Response::error(400, &msg, store_put_bytes, false),
         ContextUploadError::LimitExceeded(_) => Response::error(413, &msg, store_put_bytes, true),
         ContextUploadError::NotFound(_) => Response::error(404, &msg, store_put_bytes, false),
+        ContextUploadError::Image(ImageError::Io(_))
+        | ContextUploadError::Blob(BlobError::Io(_)) => {
+            Response::error(500, "internal storage error", store_put_bytes, false)
+        }
         ContextUploadError::Image(_) => Response::error(400, &msg, store_put_bytes, false),
         ContextUploadError::Blob(_) => Response::error(500, &msg, store_put_bytes, false),
         ContextUploadError::Io(_) => Response::error(400, &msg, store_put_bytes, true),

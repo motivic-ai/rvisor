@@ -319,6 +319,7 @@ fn boot_fixture_with_disks(
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: console_config(),
             root_disk: Some(block),
@@ -1029,6 +1030,7 @@ fn agent_channel_20_start_stop_cycles_no_thread_or_fd_leak() {
         let cfg = MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: None,
@@ -1299,6 +1301,7 @@ fn save_and_restore_with_and_without_agent_channel() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: Some(open_restored_block()),
@@ -1322,6 +1325,7 @@ fn save_and_restore_with_and_without_agent_channel() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: Some(open_restored_block()),
@@ -1348,6 +1352,7 @@ fn save_and_restore_with_and_without_agent_channel() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: Some(open_restored_block()),
@@ -1412,7 +1417,7 @@ fn save_and_restore_with_and_without_agent_channel() {
     );
     assert_eq!(restored.stop(), MachineExit::Stopped);
 
-    // Version 2 snapshot without agent channel: exact v2 header, config section bytes, and restore.
+    // Snapshot without an agent channel: header, config section bytes, and restore.
     {
         let elf = minimal_hlt_elf();
         let mut plain = MachineGuard::new(
@@ -1420,6 +1425,7 @@ fn save_and_restore_with_and_without_agent_channel() {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: console_config(),
                     root_disk: None,
@@ -1429,25 +1435,25 @@ fn save_and_restore_with_and_without_agent_channel() {
                 },
                 &mut Cursor::new(&elf),
             )
-            .expect("start plain v2 machine"),
+            .expect("start plain machine"),
         );
         thread::sleep(Duration::from_millis(20));
-        plain.as_mut().pause().expect("pause plain v2");
-        let v2_state = plain.as_ref().save_state().expect("save plain v2 state");
-        let mut v2_ram = Vec::new();
+        plain.as_mut().pause().expect("pause plain");
+        let plain_state = plain.as_ref().save_state().expect("save plain state");
+        let mut plain_ram = Vec::new();
         plain
             .as_ref()
-            .save_ram(&mut v2_ram)
-            .expect("save plain v2 ram");
+            .save_ram(&mut plain_ram)
+            .expect("save plain ram");
         assert_eq!(plain.stop(), MachineExit::Stopped);
 
-        // Verify exact v2 header and 28-byte config section (no trailing agent channel bytes).
-        assert_eq!(&v2_state[0..8], b"RVVMDX64");
+        // Verify version and 28-byte config section (no trailing agent channel bytes).
+        assert_eq!(&plain_state[0..8], b"RVVMDX64");
         assert_eq!(
-            u32::from_le_bytes(v2_state[8..12].try_into().expect("ver")),
-            2
+            u32::from_le_bytes(plain_state[8..12].try_into().expect("ver")),
+            3
         );
-        let cfg_len = u32::from_le_bytes(v2_state[12..16].try_into().expect("cfg_len")) as usize;
+        let cfg_len = u32::from_le_bytes(plain_state[44..48].try_into().expect("cfg_len")) as usize;
         let mut expected_cfg = Vec::with_capacity(28);
         expected_cfg.extend_from_slice(&MIN_RAM_BYTES.to_le_bytes());
         expected_cfg.push(1u8);
@@ -1456,13 +1462,14 @@ fn save_and_restore_with_and_without_agent_channel() {
         expected_cfg.extend_from_slice(&console::DEFAULT_INPUT_QUEUE_SIZE.to_le_bytes());
         expected_cfg.push(0u8); // has_root_disk = false
         assert_eq!(cfg_len, expected_cfg.len());
-        assert_eq!(&v2_state[16..16 + cfg_len], expected_cfg.as_slice());
+        assert_eq!(&plain_state[48..48 + cfg_len], expected_cfg.as_slice());
 
-        // Restoring the v2 snapshot without agent channel succeeds and has no agent channel.
+        // Restoring the snapshot without agent channel succeeds and has no agent channel.
         let prep = X86_64Machine::restore(
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: console_config(),
                 root_disk: None,
@@ -1470,12 +1477,12 @@ fn save_and_restore_with_and_without_agent_channel() {
                 agent_channel: None,
                 extra: Default::default(),
             },
-            &v2_state,
-            &mut Cursor::new(&v2_ram),
+            &plain_state,
+            &mut Cursor::new(&plain_ram),
         )
-        .expect("restore plain v2");
+        .expect("restore plain");
         assert!(prep.take_agent_channel().is_none());
-        let mut restored_plain = MachineGuard::new(prep.start().expect("start restored plain v2"));
+        let mut restored_plain = MachineGuard::new(prep.start().expect("start restored plain"));
         assert_eq!(restored_plain.stop(), MachineExit::Stopped);
     }
 }

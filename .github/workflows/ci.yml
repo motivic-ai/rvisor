@@ -349,6 +349,61 @@ jobs:
             fi
           done
 
+      - name: arm64 KVM and Vivid tests in an emulated-EL2 guest
+        # The arm64 runners have no /dev/kvm, so there these tests compile and skip (#2082). Not
+        # on pushes to main to begin with.
+        if: matrix.arch == 'x86_64' && github.ref != 'refs/heads/main' && steps.plan.outputs.vivid != 'false'
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            qemu-system-arm cpio gcc-aarch64-linux-gnu gcc make flex bison bc xz-utils e2fsprogs
+          cargo xtask fixtures --vivid --arch arm64
+          EL2_TIMEOUT=300 EL2_DENY='skipping ' bash crates/rvisor-kernel-platform/tests/arm64_el2.sh 2>&1 | tee "$RUNNER_TEMP/el2-kvm.log"
+          if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/el2-kvm.log"; then
+            echo "::error::No arm64 KVM test ran in the emulated guest."
+            exit 1
+          fi
+          vivid=(
+            every_configured_vcpu_comes_online_tiny_guest
+            linux_boots_to_user_space_with_its_root_on_virtio_block
+            every_configured_vcpu_comes_online_in_the_guest
+            linux_console_input_runs_shell_commands_poweroff_and_reboot
+            linux_root_is_writable_on_plain_and_quota_images
+            linux_guest_honours_file_capabilities_and_acls_on_ext4
+            linux_guest_has_overlayfs_and_erofs
+            linux_guest_reads_and_writes_extra_disks_by_name
+            linux_overlay_of_a_lower_disk_and_an_upper_disk
+            linux_guest_maps_a_file_as_persistent_memory
+            linux_guest_uses_lazily_supplied_mapped_memory
+            lazy_mapped_resolver_failure_ends_the_machine
+            mapped_memory_is_supplied_ahead_of_the_guest
+            mapped_file_length_is_checked_and_memory_only_read_is_not_saved
+            snapshot_and_restore_keep_mapped_memory
+            snapshot_and_restore_keep_extra_disks
+            linux_machine_with_every_virtio_slot_in_use_runs_and_is_restored
+            pause_stops_every_vcpu_and_device_and_resume_continues
+            snapshot_and_restore_keep_guest_memory_and_an_open_file_offset
+            restore_partial_mixed_image_matches_eager_restore
+            restore_partial_save_ram_matches_eager_twin_byte_for_byte
+            restore_partial_failing_resolver_ends_machine_without_hanging
+            restore_partial_whole_image_missing_linux_guest
+            linux_agent_channel_is_a_second_console_carrying_bytes_both_ways
+          )
+          EL2_PACKAGE=rvisor-vivid EL2_FILES=target/fixtures/arm64-vivid \
+            EL2_GUEST_ENV=RVISOR_VIVID_FIXTURE=/files EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
+            bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test acceptance_v0_arm64 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
+          # Three skips are expected in this guest: it has no tune2fs or debugfs (#2257), and the
+          # loader's test wants the x86-64 kernel. Any other is a test that did not run.
+          if grep -F 'skipping' "$RUNNER_TEMP/el2-vivid.log" | grep -v -F \
+              -e 'test linux_root_is_writable_on_plain_and_quota_images ... skipping the quota half of the writable-root test: no tune2fs found' \
+              -e 'test linux_guest_honours_file_capabilities_and_acls_on_ext4 ... skipping the ext4 attribute test: no debugfs found' \
+              -e 'test loader::tests::loads_fixture_vmlinux_if_present ... skipping fixture vmlinux test: no x86-64'; then
+            echo "::error::An arm64 Vivid test skipped in the emulated guest."
+            exit 1
+          fi
+
       - name: Build local stack binaries once (debug profile)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')
         run: |
@@ -426,7 +481,7 @@ jobs:
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-api) & binary(create_inline_spec_real_worker)'
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-data) & binary(bare_supervised_raft)'
           fi
-          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
+          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote,m3 --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
