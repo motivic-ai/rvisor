@@ -547,6 +547,166 @@ fn fork_snapshot_keeps_running_and_clone_gets_a_new_job_once_per_request() {
     assert_eq!(status, 409, "{body}");
 }
 
+/// Issue #2022: `POST /v1/sandboxes/<id>/fork` is one child and one owned manifest, whichever
+/// way it is retried.
+#[test]
+fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
+    let stack = Stack::start_with(true);
+    let (m1, m2) = ([0xf1; 32], [0xf2; 32]);
+    let (status, body) = stack.post_as(
+        KEY_A,
+        "/v1/sandboxes",
+        r#"{"request_id":"000000000000000000000000000000f0"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let parent = job_id_of(&body);
+    stack.run(parent, 1);
+    let fork_path = format!("/v1/sandboxes/{}:{}/fork", parent.shard, parent.sequence);
+    let fork = r#"{"request_id":"000000000000000000000000000000f1","tier":"spot"}"#;
+    let owned = |m: &[u8; 32]| stack.log.manifest_owned(TENANT_A, m);
+    let snapshots = || stack.worker.snapshots.lock().unwrap().len();
+
+    // Refused before the worker is asked: a bad tier, a field a create takes and a fork does
+    // not, another tenant's parent, an unknown parent.
+    let names_a_manifest = format!(r#"{{"manifest_digest":"{}"}}"#, hex(&m1));
+    for (key, path, body, expected) in [
+        (KEY_A, fork_path.as_str(), r#"{"tier":"gold"}"#, 400),
+        (KEY_A, fork_path.as_str(), names_a_manifest.as_str(), 400),
+        (KEY_B, fork_path.as_str(), fork, 404),
+        (KEY_A, "/v1/sandboxes/0:999/fork", fork, 404),
+    ] {
+        let (status, resp) = stack.post_as(key, path, body);
+        assert_eq!(status, expected, "{path} {body}: {resp}");
+    }
+    assert_eq!((snapshots(), stack.log.list_jobs().len()), (0, 1));
+
+    stack.worker.set_manifest(m1);
+    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    assert_eq!(status, 201, "{body}");
+    let child = job_id_of(&body);
+    assert_ne!(child, parent);
+    let r = stack.log.query_job(child).create_request.unwrap();
+    assert_eq!(
+        (r.tenant_id, r.manifest_digest, r.flags.tier().unwrap()),
+        (TENANT_A, m1, JobTier::Spot)
+    );
+    let asked = stack.worker.snapshots.lock().unwrap()[0];
+    assert_eq!((asked.job_id, asked.mode), (parent, SnapshotMode::Fork));
+    let p = stack.log.query_job(parent);
+    assert_eq!((p.state, p.last_snapshot), (JobState::Running, Some(m1)));
+    assert!(owned(&m1));
+
+    // The front that made the child remembers it: a retry pauses nothing.
+    stack.worker.set_manifest(m2);
+    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
+    assert_eq!(snapshots(), 1);
+
+    // So does another front on the same log, as a restarted one would.
+    let replica = start_api(stack.log_server.local_addr(), true);
+    let (status, body) = http_as(replica.local_addr(), Some(KEY_A), "POST", &fork_path, fork);
+    assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
+    assert_eq!(snapshots(), 1);
+    assert!(owned(&m1) && !owned(&m2));
+    assert_eq!(stack.log.query_job(parent).last_snapshot, Some(m1));
+
+    // A request that died after the child's create and before the owner record: its retry
+    // writes the record for the manifest the child was made from.
+    assert!(stack.log.remove_manifest_owner(TENANT_A, m1).unwrap());
+    assert!(!owned(&m1));
+    let (status, body) = http_as(replica.local_addr(), Some(KEY_A), "POST", &fork_path, fork);
+    assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
+    assert!(owned(&m1) && !owned(&m2));
+
+    // The request id of a create that was not a fork is a conflict, and makes nothing.
+    let (status, body) = stack.post_as(
+        KEY_A,
+        &fork_path,
+        r#"{"request_id":"000000000000000000000000000000f0"}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("request_id_conflict"), "{body}");
+    assert_eq!(stack.log.list_jobs().len(), 2);
+}
+
+/// Without tenant keys no front remembers a request, so every retry of a fork takes a snapshot
+/// before its create is deduplicated. It is still one child, and only the manifest the child
+/// was made from is owned.
+#[test]
+fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
+    let stack = Stack::start();
+    let (m1, m2) = ([0xd1; 32], [0xd2; 32]);
+    let parent = stack.create_running(r#"{"request_id":"000000000000000000000000000000d0"}"#);
+    let tenant = stack
+        .log
+        .query_job(parent)
+        .create_request
+        .unwrap()
+        .tenant_id;
+    let fork_path = format!("/v1/sandboxes/{}:{}/fork", parent.shard, parent.sequence);
+    let fork = r#"{"request_id":"000000000000000000000000000000d1"}"#;
+
+    stack.worker.set_manifest(m1);
+    let (status, body) = stack.post(&fork_path, fork);
+    assert_eq!(status, 201, "{body}");
+    let child = job_id_of(&body);
+
+    stack.worker.set_manifest(m2);
+    let replica = start_api(stack.log_server.local_addr(), false);
+    for (taken, addr) in [(2, stack.api.local_addr()), (3, replica.local_addr())] {
+        let (status, body) = http(addr, "POST", &fork_path, fork);
+        assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
+        assert_eq!(stack.worker.snapshots.lock().unwrap().len(), taken);
+    }
+    assert_eq!(stack.log.list_jobs().len(), 2);
+    assert!(stack.log.manifest_owned(tenant, &m1) && !stack.log.manifest_owned(tenant, &m2));
+    assert_eq!(stack.log.query_job(parent).last_snapshot, Some(m1));
+}
+
+/// A fork that fails leaves no child and no owned manifest, and the same request then succeeds.
+#[test]
+fn fork_that_fails_records_nothing_and_can_be_retried() {
+    let stack = Stack::start_with(true);
+    let m1 = [0xf3; 32];
+    let (status, body) = stack.post_as(
+        KEY_A,
+        "/v1/sandboxes",
+        r#"{"request_id":"000000000000000000000000000000e0"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let parent = job_id_of(&body);
+    let fork_path = format!("/v1/sandboxes/{}:{}/fork", parent.shard, parent.sequence);
+    let fork = r#"{"request_id":"000000000000000000000000000000e1"}"#;
+    let nothing_made = || {
+        assert_eq!(stack.log.list_jobs().len(), 1);
+        assert!(!stack.log.manifest_owned(TENANT_A, &m1));
+        assert_eq!(stack.log.query_job(parent).last_snapshot, None);
+    };
+
+    // A parent that is not running yet.
+    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("not_running"), "{body}");
+    assert!(stack.worker.snapshots.lock().unwrap().is_empty());
+    nothing_made();
+
+    // The worker refuses the snapshot.
+    stack.run(parent, 1);
+    stack.worker.set_manifest(m1);
+    stack.worker.set_status(SnapshotStatus::Failed);
+    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    assert_eq!(status, 500, "{body}");
+    nothing_made();
+
+    stack.worker.set_status(SnapshotStatus::Committed);
+    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    assert_eq!(status, 201, "{body}");
+    let child = stack.log.query_job(job_id_of(&body));
+    assert_eq!(child.create_request.unwrap().manifest_digest, m1);
+    assert!(stack.log.manifest_owned(TENANT_A, &m1));
+    assert_eq!(stack.log.list_jobs().len(), 2);
+}
+
 #[test]
 fn cancel_of_a_stopped_job_commits_a_terminal_exit_without_a_worker() {
     let stack = Stack::start();
