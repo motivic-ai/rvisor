@@ -85,7 +85,10 @@ fn ingested_image_holds_what_the_manifest_says() {
     assert_eq!(kinds[&(InodeKind::Symlink as u8)], manifest.symlinks);
     assert_eq!(total_bytes, manifest.total_file_bytes);
 
-    assert_eq!(manifest.sample.len(), 256);
+    // 256 picked by the seed, and the three one-off files it did not pick.
+    let picked: Vec<u64> = manifest.sample.iter().map(|d| d.file.index).collect();
+    assert!((256..=259).contains(&picked.len()), "{}", picked.len());
+    assert!([1, 997, 998].iter().all(|i| picked.contains(i)));
     assert!(
         manifest
             .sample
@@ -123,6 +126,10 @@ fn ingested_image_holds_what_the_manifest_says() {
             "{}",
             file.path
         );
+        assert_eq!(file.link_name.is_some(), file.nlink == 2, "{}", file.path);
+        if let Some(link_name) = &file.link_name {
+            assert_eq!(at(link_name), ino);
+        }
         assert!(
             format!("files-1000 file {}\n", file.index)
                 .as_bytes()
@@ -143,6 +150,17 @@ fn ingested_image_holds_what_the_manifest_says() {
 
     let first = at("nested/d00/f0000000");
     assert_eq!(at("links/h0000000"), first);
+    assert_eq!(
+        manifest.first.file.link_name.as_deref(),
+        Some("links/h0000000")
+    );
+    assert_eq!(
+        (
+            manifest.symlink.path.as_str(),
+            manifest.symlink.target.as_str()
+        ),
+        ("nested/d00/link", "f0000000")
+    );
     assert_eq!(reader.getattr(first).unwrap().nlink, 2);
     assert_eq!(
         reader
@@ -200,7 +218,15 @@ fn manifest_json_parses_and_names_its_format() {
         Some(manifest.tar_sha256.as_str())
     );
     let sample = json.get_array("sample").unwrap();
-    assert_eq!(sample.len(), 256);
+    assert_eq!(sample.len(), manifest.sample.len());
+    let symlink = json.get("symlink").unwrap();
+    assert_eq!(symlink.get_str("path"), Some("nested/d00/link"));
+    assert_eq!(symlink.get_str("target"), Some("f0000000"));
+    assert_eq!(
+        json.get("first").unwrap().get_str("link_name"),
+        Some("links/h0000000")
+    );
+    assert_eq!(json.get("middle").unwrap().get_str("link_name"), None);
     let last = json.get("last").unwrap();
     assert_eq!(last.get_str("path"), Some(manifest.last.file.path.as_str()));
     assert_eq!(last.get_str("sha256"), Some(manifest.last.sha256.as_str()));

@@ -41,7 +41,7 @@ pub use context_upload::{
 };
 pub use corpus::{
     CORPUS_MANIFEST_FORMAT, CORPUS_MTIME_EPOCH, CORPUS_SAMPLE_FILES, CORPUS_XATTR_NAME,
-    CorpusContent, CorpusDigest, CorpusFile, CorpusKind, CorpusManifest, CorpusSpec,
+    CorpusContent, CorpusDigest, CorpusFile, CorpusKind, CorpusManifest, CorpusSpec, CorpusSymlink,
     DEFAULT_CORPUS_SEED,
 };
 pub use delta::{

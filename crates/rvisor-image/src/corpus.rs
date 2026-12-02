@@ -16,7 +16,8 @@ use crate::json::push_json_string;
 /// The `format` field of a manifest.
 pub const CORPUS_MANIFEST_FORMAT: &str = "rvisor-root-disk-corpus/1";
 pub const DEFAULT_CORPUS_SEED: u64 = 1971;
-/// Files a manifest describes one by one, besides the first, middle and last.
+/// Files picked by the seed for a manifest's `sample`. The sample also always has the setuid
+/// file and the two files under `names/`.
 pub const CORPUS_SAMPLE_FILES: u64 = 256;
 /// The xattr every 1,024th file carries; its value is the file's index in decimal.
 pub const CORPUS_XATTR_NAME: &str = "user.rvisor.corpus";
@@ -61,9 +62,17 @@ pub struct CorpusFile {
     pub uid: u32,
     pub gid: u32,
     pub mtime: u64,
-    /// 2 when the file has a second name `links/h<index>`.
+    /// 2 when the file has a second name, `link_name`.
     pub nlink: u32,
+    pub link_name: Option<String>,
     pub has_xattr: bool,
+}
+
+/// One of the corpus's symlinks: `link` in the directory of the first file, pointing at it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorpusSymlink {
+    pub path: String,
+    pub target: String,
 }
 
 /// A [`CorpusFile`] with the SHA-256 of its content, in hex.
@@ -87,6 +96,7 @@ pub struct CorpusManifest {
     pub first: CorpusDigest,
     pub middle: CorpusDigest,
     pub last: CorpusDigest,
+    pub symlink: CorpusSymlink,
     /// Ascending by index.
     pub sample: Vec<CorpusDigest>,
 }
@@ -122,6 +132,7 @@ impl CorpusSpec {
     /// The file with this index, `0..file_count()`.
     pub fn file(&self, index: u64) -> CorpusFile {
         assert!(index < self.file_count(), "corpus file index out of range");
+        let linked = index.is_multiple_of(HARD_LINK_EVERY);
         CorpusFile {
             index,
             path: self.path(index),
@@ -134,11 +145,8 @@ impl CorpusSpec {
             uid: if index % 8 == 3 { 1000 } else { 0 },
             gid: if index % 8 == 3 { 1000 } else { 0 },
             mtime: CORPUS_MTIME_EPOCH + index,
-            nlink: if index.is_multiple_of(HARD_LINK_EVERY) {
-                2
-            } else {
-                1
-            },
+            nlink: if linked { 2 } else { 1 },
+            link_name: linked.then(|| format!("links/h{index:07}")),
             has_xattr: index.is_multiple_of(XATTR_EVERY),
         }
     }
@@ -164,6 +172,7 @@ impl CorpusSpec {
             out.insert(mix(self.seed ^ 0x7361_6d70_6c65_0000, k) % n);
             k += 1;
         }
+        out.extend([1, n - 3, n - 2]);
         out
     }
 
@@ -215,9 +224,9 @@ impl CorpusSpec {
             };
             tar.append_data(&mut header, &file.path, &mut content)?;
             total_file_bytes += file.size;
-            if file.nlink == 2 {
+            if let Some(link_name) = &file.link_name {
                 let mut header = header_like(EntryType::Link, &file);
-                tar.append_link(&mut header, format!("links/h{index:07}"), &file.path)?;
+                tar.append_link(&mut header, link_name, &file.path)?;
                 hard_link_names += 1;
             }
             if let Some(hasher) = content.hasher {
@@ -238,6 +247,8 @@ impl CorpusSpec {
                 .clone()
         };
         let sample = self.sample_indices();
+        let first = digest_of(first);
+        let (parent, leaf_name) = first.file.path.rsplit_once('/').expect("parent");
         Ok(CorpusManifest {
             name: self.name(),
             seed: self.seed,
@@ -248,7 +259,11 @@ impl CorpusSpec {
             total_file_bytes,
             tar_bytes: out.len,
             tar_sha256: hex(&out.hasher.finalize()),
-            first: digest_of(first),
+            symlink: CorpusSymlink {
+                path: format!("{parent}/link"),
+                target: leaf_name.to_owned(),
+            },
+            first,
             middle: digest_of(middle),
             last: digest_of(last),
             sample: digests
@@ -398,7 +413,11 @@ impl CorpusManifest {
             let _ = write!(out, ",\n  \"{key}\": ");
             push_file(&mut out, digest);
         }
-        out.push_str(",\n  \"sample\": [");
+        out.push_str(",\n  \"symlink\": {\"path\": ");
+        push_json_string(&mut out, &self.symlink.path);
+        out.push_str(", \"target\": ");
+        push_json_string(&mut out, &self.symlink.target);
+        out.push_str("},\n  \"sample\": [");
         for (i, digest) in self.sample.iter().enumerate() {
             out.push_str(if i == 0 { "\n    " } else { ",\n    " });
             push_file(&mut out, digest);
@@ -414,7 +433,7 @@ fn push_file(out: &mut String, digest: &CorpusDigest) {
     push_json_string(out, &file.path);
     let _ = write!(
         out,
-        ", \"size\": {}, \"sha256\": \"{}\", \"mode\": {}, \"uid\": {}, \"gid\": {}, \"mtime\": {}, \"nlink\": {}, \"xattr\": {}}}",
+        ", \"size\": {}, \"sha256\": \"{}\", \"mode\": {}, \"uid\": {}, \"gid\": {}, \"mtime\": {}, \"nlink\": {}, \"xattr\": {}",
         file.size,
         digest.sha256,
         file.mode,
@@ -424,6 +443,11 @@ fn push_file(out: &mut String, digest: &CorpusDigest) {
         file.nlink,
         file.has_xattr,
     );
+    if let Some(link_name) = &file.link_name {
+        out.push_str(", \"link_name\": ");
+        push_json_string(out, link_name);
+    }
+    out.push('}');
 }
 
 /// Emits every directory of `path` not yet in `dirs`. True when `path` itself was new.
