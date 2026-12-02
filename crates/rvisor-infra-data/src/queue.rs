@@ -168,8 +168,10 @@ impl QueueInner {
 
     #[inline]
     fn push_ready_front(&mut self, entry: QueueEntry) {
+        if self.front_unsorted > 0 || self.ready.front().is_some_and(|f| entry.seq >= f.seq) {
+            self.front_unsorted += 1;
+        }
         self.ready.push_front(entry);
-        self.front_unsorted += 1;
     }
 
     #[inline]
@@ -1126,7 +1128,9 @@ impl QueueObject {
                     let expires_at_ms = if fast_path {
                         0
                     } else {
-                        g.visibility_deadline_ms(clock.now_ms(), visibility_timeout_ms)
+                        let now_ms = clock.now_ms();
+                        g.maybe_drop_idle_peek_index(now_ms);
+                        g.visibility_deadline_ms(now_ms, visibility_timeout_ms)
                     };
                     let count = match &selection {
                         SelectedReady::Prefix(c) => *c,
@@ -1679,31 +1683,6 @@ impl QueueObject {
             }
 
             let eff_now = g.max_reaped_ms.max(now_ms);
-            let mut unswept_wait_expired = 0usize;
-            if !g.wait_expirations.is_empty() {
-                for (&(exp_ms, _seq), ()) in g.wait_expirations.range(..=(eff_now, u64::MAX)) {
-                    debug_assert!(exp_ms <= eff_now);
-                    unswept_wait_expired += 1;
-                }
-            }
-            let mut unswept_lease_requeued = 0usize;
-            let mut unswept_lease_expired = 0usize;
-            if !g.expirations.is_empty() {
-                for (&(exp_ms, did), ()) in g.expirations.range(..=(now_ms, u64::MAX)) {
-                    debug_assert!(exp_ms <= now_ms);
-                    if let Some(inf) = g.in_flight.get(&did) {
-                        if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
-                            unswept_lease_expired += 1;
-                        } else {
-                            unswept_lease_requeued += 1;
-                        }
-                    }
-                }
-            }
-            let queued =
-                (g.live_ready_len() - unswept_wait_expired + unswept_lease_requeued) as u64;
-            let in_flight =
-                (g.in_flight.len() - unswept_lease_requeued - unswept_lease_expired) as u64;
 
             let min_bound = match scan_after {
                 None => Bound::Unbounded,
@@ -1894,6 +1873,32 @@ impl QueueObject {
                 scan_after = Some(next_after);
                 continue;
             }
+
+            let mut unswept_wait_expired = 0usize;
+            if !g.wait_expirations.is_empty() {
+                for (&(exp_ms, _seq), ()) in g.wait_expirations.range(..=(eff_now, u64::MAX)) {
+                    debug_assert!(exp_ms <= eff_now);
+                    unswept_wait_expired += 1;
+                }
+            }
+            let mut unswept_lease_requeued = 0usize;
+            let mut unswept_lease_expired = 0usize;
+            if !g.expirations.is_empty() {
+                for (&(exp_ms, did), ()) in g.expirations.range(..=(now_ms, u64::MAX)) {
+                    debug_assert!(exp_ms <= now_ms);
+                    if let Some(inf) = g.in_flight.get(&did) {
+                        if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
+                            unswept_lease_expired += 1;
+                        } else {
+                            unswept_lease_requeued += 1;
+                        }
+                    }
+                }
+            }
+            let queued =
+                (g.live_ready_len() - unswept_wait_expired + unswept_lease_requeued) as u64;
+            let in_flight =
+                (g.in_flight.len() - unswept_lease_requeued - unswept_lease_expired) as u64;
             break (done, queued, in_flight, wire_bytes, selected);
         };
 
@@ -3536,7 +3541,10 @@ mod tests {
                                 &mut out,
                             )
                             .unwrap();
-                        queue.nack(&claimed, clock.now_ms());
+                        // Returned lowest seq first, so the front is out of order.
+                        for did in &claimed {
+                            queue.nack(std::slice::from_ref(did), clock.now_ms());
+                        }
                         // Put a long-lived head in front so middle tombstones trigger compaction.
                         queue.put_batch(vec![StoredValue::from_slice(b"cmp-guard")], 0, &clock);
                         {
@@ -3634,7 +3642,7 @@ mod tests {
                     .unwrap(),
             );
         }
-        // Nack 300 of them -> front_unsorted = 300, in_flight = 320 (> 256).
+        // Nack 300 of them, highest seq first, so `ready` stays ascending; in_flight = 320 (> 256).
         let to_nack: Vec<u64> = dids.drain(..300).collect();
         for chunk in to_nack.chunks(15).rev() {
             queue.nack(chunk, clock.now_ms());
@@ -3644,7 +3652,7 @@ mod tests {
         {
             let g = queue.inner.lock().unwrap();
             assert!(g.in_flight_by_seq.is_none());
-            assert_eq!(g.front_unsorted, 300);
+            assert_eq!(g.front_unsorted, 0);
             assert_eq!(g.in_flight.len(), 320);
         }
 
@@ -3881,6 +3889,146 @@ mod tests {
         assert!(has_index());
         queue.tick(100_000 + PEEK_INDEX_IDLE_MS);
         assert!(!has_index());
+    }
+
+    fn peek_fixture(puts: usize, gets: u32) -> (QueueObject, ManualClock, BlobSpiller, Vec<u64>) {
+        let spiller = BlobSpiller::new(Arc::new(MemoryStore::new()), 1 << 20);
+        let clock = ManualClock::new(100_000);
+        let queue = QueueObject::new(false, 600_000, 0);
+        let batch: Vec<StoredValue> = (0..puts)
+            .map(|i| StoredValue::from_owned(format!("m-{i}").into_bytes()))
+            .collect();
+        queue.put_batch(batch, 0, &clock);
+        let dids = peek_fixture_get(&queue, &clock, &spiller, gets);
+        (queue, clock, spiller, dids)
+    }
+
+    fn peek_fixture_get(
+        queue: &QueueObject,
+        clock: &ManualClock,
+        spiller: &BlobSpiller,
+        max_items: u32,
+    ) -> Vec<u64> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        queue
+            .get_into_writer(
+                "c",
+                max_items,
+                0,
+                600_000,
+                false,
+                clock,
+                spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut BinWriter::new(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn queue_peek_unindexed_in_flight_pages_are_done_only_on_the_last() {
+        let (queue, clock, spiller, _dids) = peek_fixture(10, 10);
+        let mut after = None;
+        let mut seqs = Vec::new();
+        let mut dones = Vec::new();
+        loop {
+            let mut out = BinWriter::new();
+            queue
+                .peek_into_writer(after, 3, 0, clock.now_ms(), &spiller, &mut out)
+                .unwrap();
+            let page = decode_peek_resp(out.as_slice());
+            assert_eq!((page.queued, page.in_flight), (0, 10));
+            seqs.extend(page.entries.iter().map(|e| e.seq));
+            dones.push(page.done);
+            after = page.entries.last().map(|e| e.seq);
+            if page.done {
+                break;
+            }
+        }
+        assert_eq!(seqs, (0..10).collect::<Vec<u64>>());
+        assert_eq!(dones, [false, false, false, true]);
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_none());
+    }
+
+    #[test]
+    fn queue_peek_restore_snapshot_drops_a_live_in_flight_index() {
+        let (queue, clock, spiller, _dids) = peek_fixture(300, 300);
+        walk_peek_all(&queue, clock.now_ms(), 50, 0, &spiller);
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
+
+        let mut snap = BinWriter::new();
+        queue.encode_snapshot(&spiller, &mut snap).unwrap();
+        queue
+            .restore_snapshot(
+                &spiller,
+                &mut BinReader::new(snap.as_slice()),
+                clock.now_ms(),
+            )
+            .unwrap();
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_none());
+
+        // Fewer claims than the index threshold: a page must not read a stale index.
+        peek_fixture_get(&queue, &clock, &spiller, 100);
+        let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), 37, 0, &spiller);
+        let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 0, &spiller);
+        assert_eq!((pq, pi), (eq, ei));
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 300);
+        assert_queue_invariants(&queue);
+    }
+
+    #[test]
+    fn queue_peek_idle_index_is_dropped_by_a_get_without_ticks() {
+        let (queue, clock, spiller, _dids) = peek_fixture(400, 300);
+        walk_peek_all(&queue, clock.now_ms(), 50, 0, &spiller);
+        let has_index = || queue.inner.lock().unwrap().in_flight_by_seq.is_some();
+        assert!(has_index());
+
+        clock.set_ms(100_000 + PEEK_INDEX_IDLE_MS - 1);
+        peek_fixture_get(&queue, &clock, &spiller, 1);
+        assert!(has_index());
+        assert_queue_invariants(&queue);
+
+        clock.set_ms(100_000 + PEEK_INDEX_IDLE_MS);
+        peek_fixture_get(&queue, &clock, &spiller, 1);
+        assert!(!has_index());
+        assert_queue_invariants(&queue);
+    }
+
+    #[test]
+    fn queue_peek_redelivery_below_the_front_keeps_ready_ascending() {
+        let (queue, clock, spiller, dids) = peek_fixture(10, 4);
+        let front_unsorted = || queue.inner.lock().unwrap().front_unsorted;
+        let now = clock.now_ms();
+
+        // seq 1 returns below the front (seq 4): still ascending.
+        queue.nack(&dids[1..2], now);
+        assert_eq!(front_unsorted(), 0);
+        // seq 3 returns above seq 1: one entry out of order.
+        queue.nack(&dids[3..4], now);
+        assert_eq!(front_unsorted(), 1);
+        // With an unsorted front, every entry pushed to the front counts.
+        queue.nack(&dids[0..1], now);
+        assert_eq!(front_unsorted(), 2);
+        assert_queue_invariants(&queue);
+
+        let (pq, pi, got) = walk_peek_all(&queue, now, 2, 0, &spiller);
+        let (eq, ei, want) = brute_force_peek(&queue, now, 0, &spiller);
+        assert_eq!((pq, pi), (eq, ei));
+        assert_eq!(got, want);
+        assert_eq!(
+            got.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            (0..10).collect::<Vec<u64>>()
+        );
+
+        // A whole batch returned at once goes back highest seq first and stays ascending.
+        let (queue, clock, _spiller, dids) = peek_fixture(10, 10);
+        queue.nack(&dids, clock.now_ms());
+        assert_eq!(queue.inner.lock().unwrap().front_unsorted, 0);
+        assert_queue_invariants(&queue);
     }
 
     #[test]

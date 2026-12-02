@@ -7184,3 +7184,13 @@ fn queue_peek_limits_frame_cap_spilled_range_and_errors() {
         .collect();
     assert_eq!(all_seqs, vec![0, 1, 2, 3, 4]);
 }
+
+#[test]
+fn page_reads_may_be_slow_and_are_not_run_inline() {
+    let svc = DataService::in_memory();
+    let payload = 1u64.to_le_bytes();
+    assert!(svc.may_block_or_slow_op(Opcode::QueuePeek, 0, &payload));
+    assert!(svc.may_block_or_slow_op(Opcode::DictScan, 0, &payload));
+    assert!(!svc.may_block_or_slow_op(Opcode::QueueStatsV2, 0, &payload));
+    assert!(!svc.may_block_or_slow_op(Opcode::DictLen, 0, &payload));
+}

@@ -890,7 +890,10 @@ impl DataService {
             | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::SyncDictDelta
-            | Opcode::SyncCounterDelta => return true,
+            | Opcode::SyncCounterDelta
+            // A page may build an index and read spilled bodies from the blob store.
+            | Opcode::QueuePeek
+            | Opcode::DictScan => return true,
             _ => {}
         }
         // Check Global remote-region forwarding or durable-default object writes ONLY when those

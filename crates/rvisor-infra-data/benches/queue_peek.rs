@@ -960,7 +960,7 @@ fn main() {
     let first_r_ns = t_first_r.elapsed().as_nanos() as u64;
     assert_eq!(first_r.queued as usize, cfg.num_msgs);
     println!(
-        "  mr_redelivered    first_page (direct front pass): {:7.3} ms",
+        "  mr_redelivered    first_page (redelivered in seq order): {:7.3} ms",
         fmt_ms(first_r_ns)
     );
     for (label, cur) in cursors {
