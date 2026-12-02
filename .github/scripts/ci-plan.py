@@ -21,7 +21,7 @@ Prints seven lines in $GITHUB_OUTPUT form:
   stack        true when the control-plane steps run (join scoreboard, Python SDK, local stack smoke)
   warden       true when the sandbox steps run (gate fixtures, Gate G1 suite, runtime scoreboard)
   gpu          true when the GPU E2E step runs (scripted driver & broker verification)
-  vivid        true when the x86-64 Vivid guest fixture step runs
+  vivid        true when the x86-64 Vivid guest fixture step and the emulated arm64 step run
 
 Whenever any workspace crate is selected, `tests` stays `--workspace` and `test_filter` narrows
 which tests nextest executes via `-E`. Keeping `--workspace` preserves Cargo's unified workspace

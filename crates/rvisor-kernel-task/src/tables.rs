@@ -1670,20 +1670,6 @@ impl TaskTables {
         self.task_private.get_claimed_mut(claim)
     }
 
-    /// Update a claimed task's blocked signal mask (keeps private and atomic
-    /// mirror synchronized and strips `SIGKILL`/`SIGSTOP`).
-    pub fn set_blocked_mask_claimed(
-        &self,
-        claim: &mut ClaimedPrivateGuard<'_, Task>,
-        mask: SigSet,
-    ) {
-        let clean = mask.without_uncatchable();
-        self.task_private.get_claimed_mut(claim).blocked_mask = clean.0;
-        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, claim.handle()) {
-            a.blocked_mask.store(clean.0, Ordering::Release);
-        }
-    }
-
     /// Drain the task's private table-backed [`DeferredList`] with zero kernel
     /// locks held (`held_lock_count() == 0`).
     ///
@@ -2021,18 +2007,27 @@ impl TaskTables {
             .tg_atomics
             .get_guarded(&self.thread_groups, tg)
             .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
-        let mut stranded = pending & newly_blocked;
+        let stranded = pending & newly_blocked;
         if stranded == 0 {
             return;
         }
-        let Some(tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
-            return;
-        };
+        if let Some(tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
+            self.offer_group_pending(&tg_guard, task, stranded);
+        }
+    }
+
+    /// Wake the group's other sleepers that take `stranded`, group signals `task` declines.
+    pub(crate) fn offer_group_pending(
+        &self,
+        tg_guard: &RowWriteGuard<'_, ThreadGroup>,
+        task: Handle<Task>,
+        mut stranded: u64,
+    ) {
         let mut cur = tg_guard.read(&self.tg_tasks).head;
         while cur.is_valid() && stranded != 0 {
             let next = self
                 .task_tg_links
-                .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
                 .map_or(Handle::INVALID, |l| l.next);
             let takes = self
                 .task_atomics
