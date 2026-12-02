@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use support::{MockApiServer, MockHttpResponse};
+use support::{DEFAULT_DIRECTORY_EPOCH, MockApiServer, MockHttpResponse};
 
 struct JoinGuard<T>(Option<JoinHandle<T>>);
 
@@ -329,7 +329,7 @@ impl MockDirectoryApi {
                         200,
                         "OK",
                         format!(
-                            r#"{{"auth_mode":"public","auth_required":false,"directory_version":{ver},"max_age_ms":60000,"service_id":"{}","tenant_id":{},"token_hash":"rvisor-service-token-v1","token_version":1,"tokens":[]}}"#,
+                            r#"{{"auth_mode":"public","auth_required":false,"directory_epoch":"{DEFAULT_DIRECTORY_EPOCH}","directory_version":{ver},"max_age_ms":60000,"service_id":"{}","tenant_id":{},"token_hash":"rvisor-service-token-v1","token_version":1,"tokens":[]}}"#,
                             st.service_id, st.tenant_id
                         ),
                     )
@@ -339,13 +339,12 @@ impl MockDirectoryApi {
                     let requested = req.query_param("host").unwrap_or_default();
                     let guard = st.snap.lock().unwrap();
                     if requested != st.host {
-                        return MockHttpResponse::json(
+                        return MockHttpResponse::api_error(
                             404,
                             "Not Found",
-                            format!(
-                                r#"{{"error":"not_found","directory_version":{}}}"#,
-                                guard.version
-                            ),
+                            "not_found",
+                            DEFAULT_DIRECTORY_EPOCH,
+                            guard.version,
                         );
                     }
                     let reps: Vec<String> = guard
@@ -363,6 +362,7 @@ impl MockDirectoryApi {
                         r#"{{
                         "routable": true,
                         "hostname": "{}",
+                        "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
                         "directory_version": {},
                         "tenant_id": {},
                         "domain_kind": "platform_wildcard",
@@ -396,11 +396,7 @@ impl MockDirectoryApi {
                 ("POST", "/v1/internal/ingress/wakeup") => {
                     st.wake_count.fetch_add(1, Ordering::AcqRel);
                     let ver = st.snap.lock().unwrap().version;
-                    MockHttpResponse::json(
-                        202,
-                        "Accepted",
-                        format!(r#"{{"directory_version":{ver}}}"#),
-                    )
+                    MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
                 }
                 ("GET", "/v1/internal/ingress/version") => {
                     st.version_poll_count.fetch_add(1, Ordering::AcqRel);
@@ -413,9 +409,15 @@ impl MockDirectoryApi {
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(1_000)
                         .min(5_000);
+                    let req_epoch = req.query_param("epoch");
                     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
                     let mut guard = st.snap.lock().unwrap();
-                    while !guard.stopped && guard.version <= after {
+                    while !guard.stopped
+                        && guard.version <= after
+                        && req_epoch
+                            .as_deref()
+                            .is_none_or(|e| e == DEFAULT_DIRECTORY_EPOCH)
+                    {
                         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                             break;
                         };
@@ -426,7 +428,7 @@ impl MockDirectoryApi {
                         guard = g;
                     }
                     let ver = guard.version;
-                    MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                    MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
                 }
                 _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
             }

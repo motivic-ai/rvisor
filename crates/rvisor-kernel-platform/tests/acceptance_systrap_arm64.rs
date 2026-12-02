@@ -2239,7 +2239,7 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         (
             220,
             "SYS_CLONE(CLONE_VCPU_FLAGS)",
-            Some((0x0008_0700u64, 0)),
+            Some((0x0008_0711u64, 0)),
             0,
         ),
         (167, "SYS_PRCTL(PR_SET_PDEATHSIG, SIGKILL)", Some((1, 9)), 0),
@@ -2934,17 +2934,17 @@ fn assert_vcpu_process(stub_pid: i32, tid: i32) {
     assert_eq!(filters(&st), filters(&sp) + 1, "no-clone filter stacked");
 }
 
-/// After the stub is reaped its vCPU processes are dead (gone, or a zombie awaiting the reaper).
+/// After the stub is reaped its vCPU processes are gone (auto-reaped by the stub, never zombies).
 fn assert_vcpu_process_gone(tid: i32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let st = fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
-        if st.is_empty() || status_field(&st, "State:").starts_with('Z') {
+        if st.is_empty() {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "vCPU process {tid} survived its stub:\n{st}"
+            "vCPU process {tid} survived or became a zombie after stub teardown:\n{st}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -4189,14 +4189,14 @@ fn children_of(parent: i32) -> Vec<i32> {
 
 /// Reap every child of this (subreaper) process, failing if one is still alive after 5 s.
 fn reap_all_children() -> Vec<i32> {
+    const WNOHANG: core::ffi::c_int = 1;
+    const __WALL: core::ffi::c_int = 0x4000_0000;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut reaped = Vec::new();
     loop {
         let mut status: core::ffi::c_int = 0;
-        // SAFETY: `waitpid(-1, WNOHANG)` reaps any exited child of this process.
-        let rc = unsafe {
-            waitpid(-1, &raw mut status, 1 /* WNOHANG */)
-        };
+        // SAFETY: `waitpid(-1, WNOHANG | __WALL)` reaps any exited child of this process.
+        let rc = unsafe { waitpid(-1, &raw mut status, WNOHANG | __WALL) };
         if rc > 0 {
             reaped.push(rc);
             continue;
@@ -4272,7 +4272,11 @@ fn pipelined_slot0_isolated_child() {
         plat.destroy_vcpu(v).expect("warm-up destroy_vcpu");
         plat.destroy_address_space(s).expect("warm-up destroy");
     }
-    reap_all_children();
+    let warm_reaped = reap_all_children();
+    assert!(
+        warm_reaped.is_empty(),
+        "warm-up cycle left reparented slot/orphan processes after drop: {warm_reaped:?}"
+    );
     let warm_deadline = Instant::now() + Duration::from_secs(2);
     while open_fds()
         .values()
@@ -4324,18 +4328,13 @@ fn pipelined_slot0_isolated_child() {
     for &pid in &stubs {
         assert_pid_fully_reaped(pid);
     }
-    let reaped = reap_all_children();
-    for tid in &parked_slot0 {
-        assert!(
-            reaped.contains(tid),
-            "parked slot 0 process {tid} was not reparented to this subreaper and reaped"
-        );
+    for &tid in &parked_slot0 {
+        assert_vcpu_process_gone(tid);
     }
+    let reaped = reap_all_children();
     assert!(
-        reaped.len() <= stubs.len(),
-        "more orphans ({}) than stubs ({})",
-        reaped.len(),
-        stubs.len()
+        reaped.is_empty(),
+        "platform left reparented slot/orphan processes after drop: {reaped:?}"
     );
     let settle_deadline = Instant::now() + Duration::from_secs(5);
     let mut fds_after = count_open_fds();
@@ -4433,8 +4432,8 @@ fn systrap_arm64_pipelined_slot0_external_kill_before_first_run_returns_esrch() 
         .expect("destroy_address_space");
     assert_pid_fully_reaped(stub_pid);
 
-    // Subcase 2: kill slot 0 directly while the stub stays alive so `try_pidfd_open(tid)`
-    // opens the zombie child; `pidfd_exited(&pidfd)` must reject adoption with `ESRCH`.
+    // Subcase 2: kill slot 0 directly while the stub stays alive so the stub auto-reaps
+    // slot 0 (`SIGCHLD = SIG_IGN`); `adopt_spawned` must reject adoption with `ESRCH`.
     {
         let s2 = plat.new_address_space().expect("space 2");
         let stub2 = plat.stub_pid(s2).expect("stub_pid 2");
@@ -4449,28 +4448,8 @@ fn systrap_arm64_pipelined_slot0_external_kill_before_first_run_returns_esrch() 
         std::thread::sleep(Duration::from_millis(2));
         // SAFETY: `tid2` is slot 0, a child of our stub `stub2`.
         assert_eq!(unsafe { kill(tid2, SIGKILL) }, 0);
-        // Wait until `tid2` transitions to zombie state (`Z`) under `stub2`.
-        let z_dl = Instant::now() + Duration::from_secs(2);
-        loop {
-            let is_zombie = fs::read_to_string(format!("/proc/{tid2}/stat"))
-                .ok()
-                .and_then(|s| {
-                    s.rsplit_once(')')?
-                        .1
-                        .split_whitespace()
-                        .next()
-                        .map(str::to_owned)
-                })
-                .is_none_or(|state| state == "Z");
-            if is_zombie {
-                break;
-            }
-            assert!(
-                Instant::now() < z_dl,
-                "slot 0 {tid2} did not exit after SIGKILL"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Wait until `tid2` is auto-reaped by `stub2` (gone completely, never a zombie).
+        assert_vcpu_process_gone(tid2);
 
         let v2 = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu 2");
         let mut r2 = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);

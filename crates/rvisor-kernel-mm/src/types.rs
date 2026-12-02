@@ -2,9 +2,11 @@
 
 //! Plain columnar row schemas and mapping descriptors for `rvisor-kernel-mm`.
 
+use std::sync::{Arc, OnceLock};
+
 use rvisor_kernel_abi::mm::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use rvisor_kernel_core::Prot;
-use rvisor_kernel_core::kind::{FileContent, Mapping};
+use rvisor_kernel_core::kind::{Dentry, FileContent, Mapping, Mount};
 use rvisor_kernel_table::{Handle, ListHead, define_plain};
 
 use crate::error::MmError;
@@ -179,6 +181,27 @@ impl MappingRow {
     }
 
     #[inline]
+    pub const fn new_with_offset(
+        start: u64,
+        len: u64,
+        prot: Prot,
+        kind: MappingKind,
+        flags: MappingFlags,
+        file_offset: u64,
+    ) -> Self {
+        Self {
+            start,
+            len,
+            file_offset,
+            file_content: Handle::INVALID,
+            prot: prot.0,
+            kind: kind as u8,
+            _pad: 0,
+            flags: flags.0,
+        }
+    }
+
+    #[inline]
     pub const fn new_file(
         start: u64,
         len: u64,
@@ -315,6 +338,58 @@ impl VmaInfo {
     pub const fn is_file_backed(self) -> bool {
         self.file_content.is_valid()
     }
+}
+
+/// Shared immutable identity of a named VMA for `/proc/<pid>/maps`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VmaOrigin {
+    pub path: Box<str>,
+    pub dev: u64,
+    pub ino: u64,
+    pub mount: Handle<Mount>,
+    pub dentry: Handle<Dentry>,
+    pub deleted: bool,
+}
+
+impl VmaOrigin {
+    pub fn new(
+        path: impl Into<Box<str>>,
+        dev: u64,
+        ino: u64,
+        mount: Handle<Mount>,
+        dentry: Handle<Dentry>,
+        deleted: bool,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            dev,
+            ino,
+            mount,
+            dentry,
+            deleted,
+        }
+    }
+
+    pub fn path_only(path: impl Into<Box<str>>) -> Self {
+        Self::new(path, 0, 0, Handle::INVALID, Handle::INVALID, false)
+    }
+
+    pub fn stack() -> Arc<Self> {
+        static STACK: OnceLock<Arc<VmaOrigin>> = OnceLock::new();
+        Arc::clone(STACK.get_or_init(|| Arc::new(Self::path_only("[stack]"))))
+    }
+
+    pub fn heap() -> Arc<Self> {
+        static HEAP: OnceLock<Arc<VmaOrigin>> = OnceLock::new();
+        Arc::clone(HEAP.get_or_init(|| Arc::new(Self::path_only("[heap]"))))
+    }
+}
+
+/// Read-only snapshot of a VMA together with its optional [`VmaOrigin`] for `/proc/<pid>/maps`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedVmaInfo {
+    pub vma: VmaInfo,
+    pub origin: Option<Arc<VmaOrigin>>,
 }
 
 /// Convert Linux UAPI `PROT_*` bits into a kernel [`Prot`], rejecting unknown bits.

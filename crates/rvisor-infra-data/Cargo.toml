@@ -24,6 +24,10 @@ signal-hook = { workspace = true }
 [dev-dependencies]
 rvisor-infra-registry = { workspace = true }
 
+[[bench]]
+name = "object_scan"
+harness = false
+
 [lints]
 workspace = true
 
