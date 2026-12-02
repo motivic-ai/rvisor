@@ -12,7 +12,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, kill_process_group, pidfd_open};
 use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
 
-use super::{AgentConfig, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_PATH, MAX_EXEC_TIMEOUT_MS};
+use super::{AgentConfig, DEFAULT_PATH};
 
 const READ_BATCH: usize = 16 * 1024;
 /// How long to keep polling open pipes after the child is reaped when a detached
@@ -165,12 +165,8 @@ pub(super) fn run_exec(
     config: &AgentConfig,
     active: &ActiveExecs,
 ) -> Option<WardenExecResult> {
-    let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
-    if timeout_ms == 0 || timeout_ms > MAX_EXEC_TIMEOUT_MS {
-        return Some(failed(
-            ERRNO_EINVAL,
-            format!("sandbox exec: timeout_ms {timeout_ms} outside 1..={MAX_EXEC_TIMEOUT_MS}"),
-        ));
+    if let Err(err) = req.validate() {
+        return Some(failed(ERRNO_EINVAL, format!("sandbox exec: {err}")));
     }
 
     let control = Arc::new(ExecControl {
@@ -228,7 +224,7 @@ pub(super) fn run_exec(
     let mut stderr = Vec::new();
     let mut exit_status: Option<ExitStatus> = None;
     let mut drain_deadline: Option<Instant> = None;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
     let mut tmp = [0u8; READ_BATCH];
 
     // Post-exit drain: once reaped, ignore the exec deadline and keep reading while
@@ -539,5 +535,24 @@ mod tests {
         assert!(guard.child.is_none());
         assert!(control.state.lock().unwrap().pgid.is_none());
         drop(guard);
+    }
+
+    #[test]
+    fn run_exec_rejects_invalid_requests_with_einval() {
+        let cfg = AgentConfig::default();
+        let active = ActiveExecs::new();
+        for bad_timeout in [0, rvisor_protocol::MAX_EXEC_TIMEOUT_MS + 1] {
+            let req = WardenExec {
+                argv: vec!["/bin/true".into()],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: bad_timeout,
+            };
+            let res = run_exec(req, &cfg, &active);
+            assert!(
+                matches!(res, Some(WardenExecResult::Failed { code, .. }) if code == ERRNO_EINVAL),
+                "expected -EINVAL for timeout_ms={bad_timeout}, got {res:?}"
+            );
+        }
     }
 }

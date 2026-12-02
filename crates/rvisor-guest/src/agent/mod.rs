@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rvisor_protocol::{
-    DEFAULT_FRAME_VERSION, EXEC_PROTOCOL_VERSION, FRAME_MAGIC, FrameHeader, MAX_EXEC_OUTPUT_BYTES,
-    MAX_FRAME_PAYLOAD_LEN, WardenControlMessage as Msg, WardenExecResult, WireError,
+    DEFAULT_FRAME_VERSION, FRAME_MAGIC, FrameHeader, MAX_EXEC_OUTPUT_BYTES, MAX_FRAME_PAYLOAD_LEN,
+    PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExecResult, WireError,
     negotiate_protocol_version,
 };
 
@@ -30,14 +30,6 @@ pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 
 /// Default maximum incoming frame payload length; mirrors `crates/rvisor-warden-control/src/frame.rs`.
 pub const DEFAULT_MAX_FRAME_PAYLOAD_LEN: usize = 2 * MAX_EXEC_OUTPUT_BYTES + 64;
-
-/// Default exec timeout when the request omits `timeout_ms` (60 s).
-/// Follows #1350; replace with the shared constant from `rvisor_protocol` once landed there.
-pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 60_000;
-
-/// Maximum permitted exec timeout (3600 s).
-/// Follows #1350; replace with the shared constant from `rvisor_protocol` once landed there.
-pub const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
 
 /// Control error code for malformed frames and payloads; mirrors `crates/rvisor-warden-control/src/error.rs`.
 pub const CONTROL_ERR_MALFORMED_FRAME: i32 = -1;
@@ -168,7 +160,7 @@ where
                     min_protocol_version,
                     max_protocol_version,
                 } => match negotiate_protocol_version(min_protocol_version, max_protocol_version)
-                    .filter(|&v| v >= EXEC_PROTOCOL_VERSION)
+                    .filter(|&v| v >= PROTOCOL_VERSION)
                 {
                     Some(v) => writer.send(
                         v,

@@ -22,11 +22,12 @@ use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process, setpgid, test
 use rvisor_guest::BINARY_VERSION_TAG;
 use rvisor_guest::agent::{
     AgentConfig, AgentError, CONTROL_ERR_MALFORMED_FRAME, CONTROL_ERR_PAYLOAD_TOO_LARGE,
-    CONTROL_ERR_UNEXPECTED_MESSAGE, MAX_EXEC_TIMEOUT_MS, serve,
+    CONTROL_ERR_UNEXPECTED_MESSAGE, serve,
 };
 use rvisor_protocol::{
-    EXEC_PROTOCOL_VERSION, FrameHeader, MAX_EXEC_OUTPUT_BYTES, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, WardenControlMessage, WardenExec, WardenExecResult,
+    DEFAULT_EXEC_TIMEOUT_MS, FrameHeader, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, WardenControlMessage, WardenExec,
+    WardenExecResult,
 };
 
 const LONG_TIMEOUT_MS: u64 = 30_000;
@@ -165,7 +166,7 @@ impl AgentSession {
                 negotiated_protocol_version,
             } => {
                 assert_eq!(hdr.version, negotiated_protocol_version);
-                assert!(negotiated_protocol_version >= EXEC_PROTOCOL_VERSION);
+                assert!(negotiated_protocol_version >= PROTOCOL_VERSION);
                 negotiated_protocol_version
             }
             other => panic!("expected HelloAck, got {other:?}"),
@@ -284,7 +285,7 @@ fn recv_frame<R: Read>(reader: &mut R) -> Option<(FrameHeader, WardenControlMess
     Some(WardenControlMessage::decode_frame(&full).expect("decode_frame"))
 }
 
-fn sh_exec(script: &str, timeout_ms: Option<u64>) -> WardenExec {
+fn sh_exec(script: &str, timeout_ms: u64) -> WardenExec {
     WardenExec {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: Vec::new(),
@@ -453,7 +454,7 @@ fn hello_negotiation_second_hello_and_unsupported_messages() {
 
     // Session is still healthy after all of the above.
     assert_eq!(
-        session.exec(ver, 8, sh_exec("printf ok", Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 8, sh_exec("printf ok", LONG_TIMEOUT_MS)),
         exited(0, b"ok", b"")
     );
     assert!(session.close_and_join().is_ok());
@@ -474,9 +475,9 @@ fn messages_before_hello_match_warden() {
     // Valid v3 Exec before Hello runs and keeps session open, matching warden where Hello is optional.
     assert_eq!(
         session.exec(
-            EXEC_PROTOCOL_VERSION,
+            PROTOCOL_VERSION,
             11,
-            sh_exec("printf pre-hello", Some(LONG_TIMEOUT_MS)),
+            sh_exec("printf pre-hello", LONG_TIMEOUT_MS),
         ),
         exited(0, b"pre-hello", b"")
     );
@@ -510,7 +511,7 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
     assert_eq!(session.recv_error_code(20), CONTROL_ERR_MALFORMED_FRAME);
 
     // 2. Valid Exec bytes plus trailing garbage bytes (fails decode with TrailingBytes).
-    let mut valid_frame = WardenControlMessage::Exec(sh_exec("true", Some(LONG_TIMEOUT_MS)))
+    let mut valid_frame = WardenControlMessage::Exec(sh_exec("true", LONG_TIMEOUT_MS))
         .encode_frame_with_version(ver, 21)
         .unwrap();
     let orig_len = u32::from_le_bytes(valid_frame[8..12].try_into().unwrap());
@@ -519,9 +520,20 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
     session.send_raw(&valid_frame);
     assert_eq!(session.recv_error_code(21), CONTROL_ERR_MALFORMED_FRAME);
 
-    // 3. Valid Exec on the same session succeeds.
+    // 3. Exec with timeout_ms == 0 or timeout_ms > MAX_EXEC_TIMEOUT_MS (fails WardenExec::decode).
+    for (corr, bad_timeout) in [(22u64, 0u64), (23u64, MAX_EXEC_TIMEOUT_MS + 1)] {
+        let mut frame = WardenControlMessage::Exec(sh_exec("true", LONG_TIMEOUT_MS))
+            .encode_frame_with_version(ver, corr)
+            .unwrap();
+        let start = frame.len() - 8;
+        frame[start..].copy_from_slice(&bad_timeout.to_le_bytes());
+        session.send_raw(&frame);
+        assert_eq!(session.recv_error_code(corr), CONTROL_ERR_MALFORMED_FRAME);
+    }
+
+    // 4. Valid Exec on the same session succeeds.
     assert_eq!(
-        session.exec(ver, 22, sh_exec("printf recovered", Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 24, sh_exec("printf recovered", LONG_TIMEOUT_MS)),
         exited(0, b"recovered", b"")
     );
     assert!(session.close_and_join().is_ok());
@@ -538,12 +550,12 @@ fn exec_below_exec_protocol_version_returns_malformed_and_keeps_session_open() {
 
     // Mirror WardenControlServer: a valid v2 frame header carrying msg_type 115 (Exec)
     // fails payload decoding with InvalidDiscriminant -> MALFORMED_FRAME, framing intact.
-    let v3_frame = WardenControlMessage::Exec(sh_exec("printf nope", Some(LONG_TIMEOUT_MS)))
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 40)
+    let v3_frame = WardenControlMessage::Exec(sh_exec("printf nope", LONG_TIMEOUT_MS))
+        .encode_frame_with_version(PROTOCOL_VERSION, 40)
         .unwrap();
     let payload = &v3_frame[FrameHeader::WIRE_LEN..];
     let mut v2_frame = FrameHeader {
-        version: EXEC_PROTOCOL_VERSION - 1,
+        version: PROTOCOL_VERSION - 1,
         msg_type: 115,
         payload_len: payload.len() as u32,
         correlation_id: 40,
@@ -556,7 +568,7 @@ fn exec_below_exec_protocol_version_returns_malformed_and_keeps_session_open() {
 
     // Session stays open and executes a subsequent v3 Exec normally.
     assert_eq!(
-        session.exec(ver, 41, sh_exec("printf still-open", Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 41, sh_exec("printf still-open", LONG_TIMEOUT_MS)),
         exited(0, b"still-open", b"")
     );
     assert!(session.close_and_join().is_ok());
@@ -658,14 +670,14 @@ fn separate_stdout_stderr_exit_signal_devnull_stdin_and_default_timeout() {
         session.exec(
             ver,
             7,
-            sh_exec("printf out; printf err >&2; exit 23", Some(LONG_TIMEOUT_MS)),
+            sh_exec("printf out; printf err >&2; exit 23", LONG_TIMEOUT_MS),
         ),
         exited(23, b"out", b"err")
     );
 
     // 2. Exit by signal returns 128 + signo (SIGKILL = 9 -> 137).
     assert_eq!(
-        session.exec(ver, 8, sh_exec("kill -9 $$", Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 8, sh_exec("kill -9 $$", LONG_TIMEOUT_MS)),
         exited(128 + 9, b"", b"")
     );
 
@@ -676,15 +688,19 @@ fn separate_stdout_stderr_exit_signal_devnull_stdin_and_default_timeout() {
             9,
             sh_exec(
                 "cat; if read _; then printf data; else printf eof; fi",
-                Some(LONG_TIMEOUT_MS),
+                LONG_TIMEOUT_MS,
             ),
         ),
         exited(0, b"eof", b"")
     );
 
-    // 4. timeout_ms absent (None) falls back to DEFAULT_EXEC_TIMEOUT_MS and succeeds.
+    // 4. Explicit DEFAULT_EXEC_TIMEOUT_MS from rvisor_protocol succeeds.
     assert_eq!(
-        session.exec(ver, 10, sh_exec("printf default-timeout", None)),
+        session.exec(
+            ver,
+            10,
+            sh_exec("printf default-timeout", DEFAULT_EXEC_TIMEOUT_MS),
+        ),
         exited(0, b"default-timeout", b"")
     );
 
@@ -742,20 +758,20 @@ fn workdir_env_overrides_and_failure_codes() {
                     ("EXTRA".into(), "space $ ;".into()),
                 ],
                 workdir: Some(workdir.to_str().unwrap().to_owned()),
-                timeout_ms: Some(LONG_TIMEOUT_MS),
+                timeout_ms: LONG_TIMEOUT_MS,
             },
         ),
         exited(0, expected.as_bytes(), b"")
     );
 
     // Missing workdir (-ENOENT), non-directory workdir (-ENOTDIR), missing program (-ENOENT),
-    // non-executable (-EACCES), bad executable format (-ENOEXEC), over-limit timeout (-EINVAL).
+    // non-executable (-EACCES), bad executable format (-ENOEXEC).
     let cases = [
         (
             3,
             WardenExec {
                 workdir: Some(tmp.path().join("does-not-exist").to_str().unwrap().into()),
-                ..sh_exec("true", Some(LONG_TIMEOUT_MS))
+                ..sh_exec("true", LONG_TIMEOUT_MS)
             },
             -2,
         ),
@@ -763,7 +779,7 @@ fn workdir_env_overrides_and_failure_codes() {
             4,
             WardenExec {
                 workdir: Some(regular_file.to_str().unwrap().into()),
-                ..sh_exec("true", Some(LONG_TIMEOUT_MS))
+                ..sh_exec("true", LONG_TIMEOUT_MS)
             },
             -20,
         ),
@@ -773,7 +789,7 @@ fn workdir_env_overrides_and_failure_codes() {
                 argv: vec![tmp.path().join("no-such-binary").to_str().unwrap().into()],
                 env: Vec::new(),
                 workdir: None,
-                timeout_ms: Some(LONG_TIMEOUT_MS),
+                timeout_ms: LONG_TIMEOUT_MS,
             },
             -2,
         ),
@@ -783,7 +799,7 @@ fn workdir_env_overrides_and_failure_codes() {
                 argv: vec![non_exec.to_str().unwrap().into()],
                 env: Vec::new(),
                 workdir: None,
-                timeout_ms: Some(LONG_TIMEOUT_MS),
+                timeout_ms: LONG_TIMEOUT_MS,
             },
             -13,
         ),
@@ -793,11 +809,10 @@ fn workdir_env_overrides_and_failure_codes() {
                 argv: vec![bad_elf.to_str().unwrap().into()],
                 env: Vec::new(),
                 workdir: None,
-                timeout_ms: Some(LONG_TIMEOUT_MS),
+                timeout_ms: LONG_TIMEOUT_MS,
             },
             -8,
         ),
-        (9, sh_exec("true", Some(MAX_EXEC_TIMEOUT_MS + 1)), -22),
     ];
     for (corr, req, code) in cases {
         assert_failed_code(session.exec(ver, corr, req), code);
@@ -812,7 +827,7 @@ fn workdir_env_overrides_and_failure_codes() {
                 argv: vec!["vivid-test-tool".into()],
                 env: vec![("PATH".into(), custom_bin.to_str().unwrap().into())],
                 workdir: None,
-                timeout_ms: Some(LONG_TIMEOUT_MS),
+                timeout_ms: LONG_TIMEOUT_MS,
             },
         ),
         exited(0, b"custom-path-ok", b"")
@@ -846,7 +861,7 @@ fn timeout_kills_command_and_all_descendants() {
         pid = pid_file.display(),
     );
     assert_failed_code(
-        session.exec(ver, 11, sh_exec(&script, Some(SHORT_TIMEOUT_MS))),
+        session.exec(ver, 11, sh_exec(&script, SHORT_TIMEOUT_MS)),
         -110,
     );
 
@@ -904,7 +919,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         session.send(
             ver,
             2,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
         // Track daemon PID before waiting for the reply so it is cleaned up if the test fails.
         let daemon_pid = parse_pid(&wait_for_file(&daemon_pid_file, WAIT_DEADLINE));
@@ -930,7 +945,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
 
         // Concurrency slot (limit 1) must be free immediately.
         assert_eq!(
-            session.exec(ver, 3, sh_exec("printf slot-free", Some(LONG_TIMEOUT_MS))),
+            session.exec(ver, 3, sh_exec("printf slot-free", LONG_TIMEOUT_MS)),
             exited(0, b"slot-free", b"")
         );
 
@@ -970,7 +985,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         session.send(
             ver,
             11,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(SHORT_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, SHORT_TIMEOUT_MS)),
         );
         // Track daemon PID before waiting for the timeout reply.
         let daemon_pid = parse_pid(&wait_for_file(&daemon_pid_file, WAIT_DEADLINE));
@@ -993,11 +1008,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
 
         // Concurrency slot (limit 1) must be free immediately.
         assert_eq!(
-            session.exec(
-                ver,
-                12,
-                sh_exec("printf slot-free-2", Some(LONG_TIMEOUT_MS))
-            ),
+            session.exec(ver, 12, sh_exec("printf slot-free-2", LONG_TIMEOUT_MS)),
             exited(0, b"slot-free-2", b"")
         );
 
@@ -1033,7 +1044,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         session.send(
             ver,
             21,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
 
         let parent_pid = parse_pid(&wait_for_file(&parent_pid_file, WAIT_DEADLINE));
@@ -1088,7 +1099,7 @@ fn post_exit_drain_returns_all_buffered_output_over_50_runs() {
             ],
             env: Vec::new(),
             workdir: None,
-            timeout_ms: Some(LONG_TIMEOUT_MS),
+            timeout_ms: LONG_TIMEOUT_MS,
         };
         match session.exec(ver, 100 + i as u64, req) {
             WardenExecResult::Exited {
@@ -1147,7 +1158,7 @@ fn normal_exit_long_after_closing_both_pipes() {
     session.send(
         ver,
         2,
-        &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+        &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
     );
 
     let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
@@ -1188,7 +1199,7 @@ fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
             "(dd if=/dev/zero bs=1024 count=1024 2>/dev/null) & \
              (dd if=/dev/zero bs=1024 count=1024 >&2 2>/dev/null) & \
              wait",
-            Some(LONG_TIMEOUT_MS),
+            LONG_TIMEOUT_MS,
         ),
     ) {
         WardenExecResult::Exited {
@@ -1213,7 +1224,7 @@ fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
         fifo = hold_fifo.display(),
     );
     assert_failed_code(
-        session.exec(ver, 2, sh_exec(&out_script, Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 2, sh_exec(&out_script, LONG_TIMEOUT_MS)),
         -7,
     );
     assert_pid_reaped_now(parse_pid(
@@ -1231,7 +1242,7 @@ fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
         fifo = hold_fifo.display(),
     );
     assert_failed_code(
-        session.exec(ver, 3, sh_exec(&err_script, Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 3, sh_exec(&err_script, LONG_TIMEOUT_MS)),
         -7,
     );
     assert_pid_reaped_now(parse_pid(
@@ -1278,7 +1289,7 @@ fn concurrency_limit_and_out_of_order_correlation_ids() {
         session.send(
             ver,
             101 + i as u64,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
     }
 
@@ -1288,7 +1299,7 @@ fn concurrency_limit_and_out_of_order_correlation_ids() {
 
     // All LIMIT slots are occupied: a 4th exec immediately fails with -EBUSY (-16).
     assert_failed_code(
-        session.exec(ver, 104, sh_exec("printf busy", Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 104, sh_exec("printf busy", LONG_TIMEOUT_MS)),
         -16,
     );
 
@@ -1307,7 +1318,7 @@ fn concurrency_limit_and_out_of_order_correlation_ids() {
 
     // Slots are released once commands finish.
     assert_eq!(
-        session.exec(ver, 105, sh_exec("printf after", Some(LONG_TIMEOUT_MS))),
+        session.exec(ver, 105, sh_exec("printf after", LONG_TIMEOUT_MS)),
         exited(0, b"after", b"")
     );
 
@@ -1340,7 +1351,7 @@ fn session_close_kills_and_reaps_running_command() {
     session.send(
         ver,
         42,
-        &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+        &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
     );
 
     let content = wait_for_file(&pid_file, WAIT_DEADLINE);
@@ -1514,7 +1525,7 @@ fn writer_failure_mid_frame_poisons_and_cancels_in_flight() {
             &mut client_writer,
             ver,
             corr,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
     }
 
@@ -1611,7 +1622,7 @@ fn binary_stdio_roundtrip_and_version_flag() {
         &mut stdin,
         ver,
         2,
-        &WardenControlMessage::Exec(sh_exec("printf hello-vivid; exit 5", Some(LONG_TIMEOUT_MS))),
+        &WardenControlMessage::Exec(sh_exec("printf hello-vivid; exit 5", LONG_TIMEOUT_MS)),
     );
     let (hdr, msg) = recv_frame(&mut stdout).expect("ExecResult from binary");
     assert_eq!(hdr.correlation_id, 2);
@@ -1732,7 +1743,7 @@ fn idle_exec_has_no_periodic_wakeups() {
     session.send(
         ver,
         CORR_ID,
-        &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+        &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
     );
     wait_for_file(&ready_file, WAIT_DEADLINE);
 
@@ -1812,7 +1823,7 @@ fn cancel_blocked_silent_child_without_timer() {
         session.send(
             ver,
             2,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(MAX_EXEC_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
         );
 
         let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
@@ -1842,7 +1853,7 @@ fn cancel_blocked_silent_child_without_timer() {
         session.send(
             ver,
             11,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(MAX_EXEC_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
         );
 
         let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
@@ -1880,7 +1891,7 @@ fn cancel_blocked_silent_child_without_timer() {
         session.send(
             ver,
             21,
-            &WardenControlMessage::Exec(sh_exec(&script, Some(MAX_EXEC_TIMEOUT_MS))),
+            &WardenControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
         );
 
         let parent_pid = parse_pid(&wait_for_file(&parent_pid_file, WAIT_DEADLINE));
@@ -1950,7 +1961,7 @@ fn cancel_child_in_different_process_group() {
             ),
         ],
         workdir: None,
-        timeout_ms: Some(MAX_EXEC_TIMEOUT_MS),
+        timeout_ms: MAX_EXEC_TIMEOUT_MS,
     };
     session.send(ver, 2, &WardenControlMessage::Exec(req));
 
