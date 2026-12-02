@@ -398,6 +398,8 @@ struct DirectoryCacheState {
     /// Persistent live pools keyed by `service_id` so refreshes reconcile in-place
     /// without resetting active `InFlightLease` counters.
     pools_by_service: HashMap<String, Arc<ServicePool>>,
+    /// Keys of `pools_by_service` whose pool is a `SingleJob` route's, not a replica pool's.
+    single_job_services: HashSet<String>,
     /// Highest `directory_version` applied to each service's live pool (`ReplicaPool` keyed by
     /// `service_id`, `SingleJob` keyed by `job:<shard>:<sequence>`). Cleared when `directory_epoch`
     /// changes.
@@ -486,6 +488,7 @@ impl ApiIngressDirectory {
             state: RwLock::new(DirectoryCacheState {
                 by_host: HashMap::new(),
                 pools_by_service: HashMap::new(),
+                single_job_services: HashSet::new(),
                 applied_version_by_service: HashMap::new(),
                 hostnames_by_service: HashMap::new(),
                 directory_epoch: None,
@@ -567,6 +570,21 @@ impl ApiIngressDirectory {
         st.restart_listeners.retain(|w| w.strong_count() > 0);
         st.restart_listeners.push(listener);
         st.directory_restarts_observed
+    }
+
+    /// Return the sorted `service_id`s of the replica pools in `pools_by_service`. The pools of
+    /// single-job routes are left out: the wake route knows no such service.
+    pub fn replica_pool_service_ids(&self) -> Vec<String> {
+        let st = self.state.read().unwrap();
+        let mut ids: Vec<String> = st
+            .pools_by_service
+            .keys()
+            .filter(|id| !st.single_job_services.contains(*id))
+            .cloned()
+            .collect();
+        drop(st);
+        ids.sort();
+        ids
     }
 
     /// Return the number of currently cached hostname entries (positive + negative).
@@ -970,9 +988,11 @@ impl ApiIngressDirectory {
                             target.max_held.map(|n| n as usize),
                         );
                         reconcile_replica_pool(&pool, target, now_ms);
+                        st.single_job_services.remove(&service_id);
                     }
                     ApiIngressTarget::SingleJob(target) => {
                         reconcile_single_job_pool(&pool, target);
+                        st.single_job_services.insert(service_id.clone());
                     }
                 }
                 st.applied_version_by_service
@@ -1262,6 +1282,9 @@ fn map_lookup_error(status: u16, code: &str) -> IngressResolveError {
 // ===========================================================================
 // 4. `DirectoryVersionWatcher` & `ApiReplicaWakeup`: Non-Blocking Wakeup
 // ===========================================================================
+
+/// Path of the control plane's non-blocking wakeup / load-report endpoint.
+pub(crate) const INGRESS_WAKEUP_PATH: &str = "/v1/internal/ingress/wakeup";
 
 /// Upper bound on how long a wake demand entry lives at the control plane
 /// (`rvisor-infra-api` clamps `timeout_ms` on `POST /v1/internal/ingress/wakeup` to 60 s).
@@ -1889,7 +1912,44 @@ fn service_has_ready_replica(directory: &ApiIngressDirectory, service_id: &str) 
         .is_some_and(|pool| pool.eligible_replica_count() > 0)
 }
 
-fn parse_wakeup_response(
+pub(crate) fn duration_to_ms_ceil(d: Duration) -> u64 {
+    if d.is_zero() {
+        0
+    } else {
+        d.as_nanos().div_ceil(1_000_000) as u64
+    }
+}
+
+/// Build the canonical JSON body for `POST /v1/internal/ingress/wakeup` shared by
+/// [`ApiReplicaWakeup::wakeup_service`] and [`crate::load_report::LoadReporter`].
+pub(crate) fn build_wakeup_body(
+    service_id: &str,
+    timeout_ms: u64,
+    queued: u64,
+    in_flight: u64,
+) -> String {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "service_id".to_owned(),
+        json::JsonValue::String(service_id.to_owned()),
+    );
+    obj.insert(
+        "timeout_ms".to_owned(),
+        json::JsonValue::Number(json::JsonNumber::Uint(timeout_ms)),
+    );
+    obj.insert(
+        "queued".to_owned(),
+        json::JsonValue::Number(json::JsonNumber::Uint(queued)),
+    );
+    obj.insert(
+        "in_flight".to_owned(),
+        json::JsonValue::Number(json::JsonNumber::Uint(in_flight)),
+    );
+    obj.insert("wait".to_owned(), json::JsonValue::Bool(false));
+    json::JsonValue::Object(obj).to_json_string()
+}
+
+pub(crate) fn parse_wakeup_response(
     resp: &HttpResponse,
     directory: &ApiIngressDirectory,
 ) -> Result<u64, ApiClientError> {
@@ -1977,30 +2037,16 @@ impl ApiReplicaWakeup {
             return Err(ApiClientError::InvalidInput("empty service_id".into()));
         }
         let wait = demand.wait.min(MAX_WAKE_DEMAND_TTL);
-        let timeout_ms = if wait.is_zero() {
-            0
-        } else {
-            wait.as_nanos().div_ceil(1_000_000) as u64
-        };
-        let mut obj = BTreeMap::new();
-        obj.insert(
-            "service_id".to_owned(),
-            json::JsonValue::String(service_id.to_owned()),
-        );
-        obj.insert(
-            "timeout_ms".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(timeout_ms)),
-        );
-        obj.insert(
-            "queued".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(demand.queued as u64)),
-        );
-        obj.insert("wait".to_owned(), json::JsonValue::Bool(false));
-        let body = json::JsonValue::Object(obj).to_json_string();
+        let timeout_ms = duration_to_ms_ceil(wait);
+        let in_flight = self
+            .directory
+            .get_service_pool(service_id)
+            .map_or(0, |pool| pool.total_in_flight());
+        let body = build_wakeup_body(service_id, timeout_ms, demand.queued as u64, in_flight);
 
         let resp = self.client.request(
             "POST",
-            "/v1/internal/ingress/wakeup",
+            INGRESS_WAKEUP_PATH,
             Some(body.as_bytes()),
             self.config.bearer_token.as_deref(),
             self.config.io_timeout,
@@ -3389,18 +3435,18 @@ fn current_unix_ms() -> u64 {
 // 8. Pure-Std HTTP/1.1 Transport
 // ===========================================================================
 
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
     retry_after_secs: Option<u64>,
 }
 
-struct HttpApiClient {
+pub(crate) struct HttpApiClient {
     config: ApiClientConfig,
 }
 
 impl HttpApiClient {
-    fn new(config: ApiClientConfig) -> Self {
+    pub(crate) fn new(config: ApiClientConfig) -> Self {
         Self { config }
     }
 
@@ -3528,6 +3574,60 @@ impl HttpApiClient {
         } else {
             write_http_request(&mut stream, &req_head, body).ok()?;
             read_http_response(&mut stream).ok()
+        }
+    }
+
+    /// Execute one HTTP request, letting `register_stream` record a clone of the live socket so
+    /// shutdown can abort it immediately; `clear_stream` always runs on return.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_abortable(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        auth_token: Option<&str>,
+        io_timeout: Duration,
+        register_stream: impl FnOnce(&TcpStream) -> bool,
+        clear_stream: impl FnOnce(),
+    ) -> Result<HttpResponse, ApiClientError> {
+        let req_head = self.build_request_head(method, path_and_query, body, auth_token)?;
+
+        let mut stream =
+            TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
+                .map_err(|e| {
+                    ApiClientError::Io(format!("connect {}: {e}", self.config.base_addr))
+                })?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_read_timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+
+        if !register_stream(&stream) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(ApiClientError::Io("request aborted".into()));
+        }
+        struct ClearGuard<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for ClearGuard<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+        let _clear = ClearGuard(Some(clear_stream));
+
+        if let Some(mtls) = &self.config.svid_mtls {
+            let (mut tls_stream, _peer_svid) = mtls.wrap_stream(stream).map_err(|e| {
+                ApiClientError::Io(format!("mTLS handshake {}: {e}", self.config.base_addr))
+            })?;
+            write_http_request(&mut tls_stream, &req_head, body)?;
+            read_http_response(&mut tls_stream)
+        } else {
+            write_http_request(&mut stream, &req_head, body)?;
+            read_http_response(&mut stream)
         }
     }
 }
@@ -4917,6 +5017,27 @@ mod tests {
                     .collect(),
             }),
         }
+    }
+
+    #[test]
+    fn replica_pool_service_ids_are_sorted_and_keep_any_adopted_name() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+        for id in ["svc-b", "job:runner", "svc-a"] {
+            let pool = Arc::new(ServicePool::new(
+                id.into(),
+                7,
+                10,
+                BalancingPolicy::RoundRobin,
+                false,
+            ));
+            dir.adopt_service_pool(pool).expect("adopt");
+        }
+        assert_eq!(
+            dir.replica_pool_service_ids(),
+            ["job:runner", "svc-a", "svc-b"]
+        );
     }
 
     #[test]

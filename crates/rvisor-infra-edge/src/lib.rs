@@ -9,6 +9,7 @@ pub mod attach_proxy;
 pub mod blackout;
 pub mod control_stream;
 pub mod crypto;
+pub mod load_report;
 pub mod packet;
 pub mod port_blocks;
 pub mod proxy_tier;
@@ -36,14 +37,18 @@ use crate::api_client::{
     AsyncRemoteSignerConfig, AsyncRemoteSignerPool, HttpRemoteSignBackend, ServiceAuthFeed,
     ServiceAuthFeedConfig, base64_decode,
 };
+use crate::load_report::{
+    DEFAULT_LOAD_REPORT_PERIOD, LoadReporter, LoadReporterConfig, MAX_LOAD_REPORT_PERIOD_MS,
+    MIN_LOAD_REPORT_PERIOD_MS,
+};
 use crate::packet::build_ipv4_tcp_packet;
 use crate::port_blocks::{
     BenchmarkProfile, Decision7BenchmarkReport, PoolConfig, PoolId, PortBlockAllocator,
     run_decision7_benchmark,
 };
 use crate::proxy_tier::{
-    BalancingPolicy, HashKeySource, IngressDirectory, ReplicaWakeup, ScaleFromZeroConfig,
-    ScaleFromZeroCoordinator, ServicePool,
+    BalancingPolicy, DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER, HashKeySource, IngressDirectory,
+    ReplicaWakeup, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool,
 };
 use crate::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, FastRouteOutcome, InMemoryDirectory, LookupResult,
@@ -551,12 +556,13 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let tls_remote_signer = args.iter().any(|a| a == "--tls-remote-signer");
     let auth_poll_ms = parse_u64_flag(args, "--auth-poll-ms").unwrap_or(1_000);
     let host_cache_ttl_ms = parse_u64_flag(args, "--host-cache-ttl-ms");
-    let max_cold_start_timeout_ms = u64::try_from(
+    let sfz_defaults = if scale_from_zero {
+        ScaleFromZeroConfig::with_load_reporter()
+    } else {
         ScaleFromZeroConfig::default()
-            .max_cold_start_timeout
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX);
+    };
+    let max_cold_start_timeout_ms =
+        u64::try_from(sfz_defaults.max_cold_start_timeout.as_millis()).unwrap_or(u64::MAX);
     let cold_start_timeout_ms = match parse_str_flag(args, "--cold-start-timeout-ms") {
         Some(raw) => {
             let ms: u64 = raw.parse().map_err(|e| {
@@ -565,13 +571,37 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 )
             })?;
             if ms == 0 || ms > max_cold_start_timeout_ms {
+                if scale_from_zero {
+                    return Err(format!(
+                        "--cold-start-timeout-ms {ms} is out of range (1..={max_cold_start_timeout_ms} ms)"
+                    ));
+                }
+                let with_reporter_ms =
+                    u64::try_from(DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER.as_millis())
+                        .unwrap_or(u64::MAX);
                 return Err(format!(
-                    "--cold-start-timeout-ms {ms} is out of range (1..={max_cold_start_timeout_ms} ms)"
+                    "--cold-start-timeout-ms {ms} is out of range (1..={max_cold_start_timeout_ms} ms without --scale-from-zero; up to {with_reporter_ms} ms with --scale-from-zero)"
                 ));
             }
             ms
         }
         None => 10_000,
+    };
+    let load_report_ms = match parse_str_flag(args, "--load-report-ms") {
+        Some(raw) => {
+            let ms: u64 = raw.parse().map_err(|e| {
+                format!(
+                    "invalid --load-report-ms `{raw}` (expected {MIN_LOAD_REPORT_PERIOD_MS}..={MAX_LOAD_REPORT_PERIOD_MS} ms): {e}"
+                )
+            })?;
+            if !(MIN_LOAD_REPORT_PERIOD_MS..=MAX_LOAD_REPORT_PERIOD_MS).contains(&ms) {
+                return Err(format!(
+                    "--load-report-ms {ms} is out of range ({MIN_LOAD_REPORT_PERIOD_MS}..={MAX_LOAD_REPORT_PERIOD_MS} ms)"
+                ));
+            }
+            ms
+        }
+        None => u64::try_from(DEFAULT_LOAD_REPORT_PERIOD.as_millis()).unwrap_or(5_000),
     };
     let run_ms = parse_u64_flag(args, "--run-ms");
 
@@ -749,7 +779,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         .as_ref()
         .map(|dir| Arc::clone(dir) as Arc<dyn IngressDirectory>);
 
-    let scale_from_zero_cfg = if scale_from_zero {
+    let (scale_from_zero_cfg, load_reporter) = if scale_from_zero {
         let dir = Arc::clone(
             api_directory
                 .as_ref()
@@ -764,19 +794,28 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_client_cfg present with --api")
         };
         let cold_start_timeout = Duration::from_millis(cold_start_timeout_ms);
-        let api_wakeup = Arc::new(ApiReplicaWakeup::new(wakeup_client, dir));
+        let api_wakeup = Arc::new(ApiReplicaWakeup::new(
+            wakeup_client.clone(),
+            Arc::clone(&dir),
+        ));
         let wakeup: Arc<dyn ReplicaWakeup> = Arc::clone(&api_wakeup) as Arc<dyn ReplicaWakeup>;
         let coord = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
                 cold_start_timeout,
-                ..ScaleFromZeroConfig::default()
+                ..ScaleFromZeroConfig::with_load_reporter()
             },
             Arc::clone(&wakeup),
         ));
         api_wakeup.attach_coordinator(Arc::clone(&coord));
-        Some((coord, wakeup))
+        let reporter_cfg = LoadReporterConfig::new(wakeup_client)
+            .with_period(Duration::from_millis(load_report_ms));
+        let reporter = Arc::new(
+            LoadReporter::start(reporter_cfg, &dir, Some(&coord))
+                .map_err(|e| format!("start load reporter: {e}"))?,
+        );
+        (Some((coord, wakeup)), Some(reporter))
     } else {
-        None
+        (None, None)
     };
 
     let tls = if tls_remote_signer {
@@ -843,6 +882,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         drain_timeout,
         upstream_h2_prior_knowledge: upstream_h2,
         scale_from_zero: scale_from_zero_cfg,
+        load_reporter,
         load_ttl: Duration::from_millis(load_ttl_ms),
         known_hosts,
         ..ServiceRouterConfig::default()
@@ -1053,8 +1093,8 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
-         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
-         \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused and --scale-from-zero enables the cold-start coordinator)\n\
+         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\

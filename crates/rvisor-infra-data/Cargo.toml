@@ -74,3 +74,7 @@ harness = false
 [[bench]]
 name = "shutdown"
 harness = false
+
+[[bench]]
+name = "queue_peek"
+harness = false

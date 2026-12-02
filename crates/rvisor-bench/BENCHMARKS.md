@@ -2,6 +2,118 @@
 
 This document records reproducible optimised (`--release`) baseline measurements for the scoreboards in `crates/rvisor-bench/` (`create`, `runtime`, `workloads`, `join --live`, and `drain --sim`). Every command below runs from a clean checkout via `cargo xtask bench ...`, which builds `rvisor-bench` with `--release`.
 
+## Linux runtime workloads, 2026-12-01
+
+Five rotating trials compared identical optimized binaries on a 96-vCPU Intel Xeon 6975P-C KVM host with 480 MiB shared L3, 743.8 GiB RAM, Ubuntu 24.04.5 x86-64 and Linux 7.0.0-1017-aws. The Mac SDK client ran Python 3.14.8 on Apple M5 arm64. Each workload had one CPU and 2 GiB memory. Native and runsc used `systemd-run --scope` limits. The rvisor job's host cgroup reported `cpu.max=100000 100000` and `memory.max=2147483648`. The published columns are the native, runsc and rvisor samples from the same sequential run. Every non-capability workload completed and verified its output in all five trials.
+
+The guest suite used 7-Zip 23.01, STREAM 5.10 and fio 3.39, compiled on Ubuntu x86-64 with GCC 13.3.0 (7-Zip is the official statically linked binary). The release rvisor stack used Rust 1.100.0, integrated tree `8e7ccc37fbec044044d789300bb130bd1803e417`, and the systrap backend. `runsc version release-20261123.2` used `--platform=systrap --network=none --overlay2=none`. Native wrote to a fresh directory on XFS over a three-NVMe RAID0 array. `runsc` used a fresh XFS bind mount on the same array. The SDK used a fresh directory under `/root` in a private rvisor ExtentFs overlay on the prewarmed Python 3.12 image (`sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`).
+
+The [workload guide](runtime_workloads/README.md) gives the exact tool build, runtime options, integrity checks and environment setup. Measurement code was at `7485e7f8`. With the prepared Linux root, its identical tool archive and local SDK credentials, the public reproduction command is
+
+```sh
+python3 crates/rvisor-bench/runtime_workloads/bench.py --host "$WORKER_HOST" \
+  --host-root "$HOST_WORK" --bundle "$TOOL_BUNDLE" --platforms native runsc rvisor \
+  --rvisor-image ubuntu --memory 2048 --runs 5 --out score.jsonl
+python3 crates/rvisor-bench/runtime_workloads/report.py score.jsonl
+```
+
+The report prints the median and full trial range. Each STREAM result is the best timed full-array kernel iteration within that trial and passed upstream array validation. The three 256 MiB arrays together exceed this host's shared L3. Each individual array is smaller than that cache. A formal STREAM main-memory submission requires larger individual arrays on this host. Fio performs CRC32C-verified reads of the full file following writes. POSIX uses an independent byte comparison on both 64 MiB passes.
+
+| Guest workload | native | runsc | rvisor |
+|---|---:|---:|---:|
+| 7-Zip compress (MIPS) | 7753.000 [7649.000–7753.000] | 8192.000 [8100.000–8251.000] | 7235.000 [6941.000–7276.000] |
+| 7-Zip decompress (MIPS) | 7209.000 [7195.000–7214.000] | 6992.000 [6969.000–7007.000] | 7105.000 [7077.000–7116.000] |
+| STREAM Copy (MB/s) | 25444.100 [24195.200–26245.100] | 29366.200 [26783.200–29802.700] | 24285.000 [23648.600–24696.200] |
+| STREAM Scale (MB/s) | 18408.800 [18320.100–19022.400] | 20474.800 [19911.400–20730.200] | 16915.700 [16725.500–17025.700] |
+| STREAM Add (MB/s) | 19195.100 [18752.100–19899.400] | 19839.100 [19616.800–20623.000] | 18274.600 [17694.000–18608.700] |
+| STREAM Triad (MB/s) | 19148.100 [18779.200–19892.500] | 20202.800 [19751.500–20846.700] | 18063.000 [17588.200–18491.100] |
+| fio buffered sequential write (MiB/s) | 2909.091 [2782.609–2909.091] | 1254.902 [1230.769–1280.000] | 1254.902 [1163.636–1333.333] |
+| fio buffered verification read (MiB/s) | 4923.077 [4923.077–4923.077] | 1000.000 [941.176–1103.448] | 2666.667 [1207.547–3047.619] |
+| fio 4 KiB random write (IOPS) | 29897.810 [29049.645–30117.647] | 13255.663 [12154.303–13342.020] | 195047.619 [163840.000–195047.619] |
+| fio 4 KiB verification read (IOPS) | 682666.667 [682666.667–682666.667] | 25440.994 [24824.242–35310.345] | 315076.923 [256000.000–341333.333] |
+| fio direct-requested sequential write (MiB/s) | 1142.857 [1103.448–1163.636] | alignment unverified | alignment unverified |
+| fio direct-requested verification read (MiB/s) | 771.084 [719.101–820.513] | alignment unverified | alignment unverified |
+| POSIX buffered write (MiB/s) | 7438.450 [7318.310–7618.640] | 6270.650 [5585.630–6748.200] | 2074.930 [2012.740–2103.080] |
+| POSIX warm verified read (MiB/s) | 9028.640 [8787.490–9431.970] | 3587.570 [1278.900–4591.540] | 3459.890 [3322.810–3482.400] |
+| POSIX 64 MiB warm read + verify (ms) | 7.089 [6.785–7.283] | 17.839 [13.939–50.043] | 18.498 [18.378–19.261] |
+| POSIX 64 MiB read + verify after DONTNEED (ms) | 12.124 [11.879–12.423] | 12.393 [12.088–13.781] | 34.754 [18.112–56.689] |
+| POSIX fdatasync (ms) | 4.363 [3.661–4.787] | 4.108 [3.729–4.985] | 0.008 [0.007–0.008] |
+
+The score uses fio’s built-in `select` helper timer on all platforms. The default Linux timerfd variant 5 times aborted during guest initialization on rvisor. The original binary completed on native and runsc. An aligned 4 KiB direct-requested write succeeded everywhere. Only native rejected the offset-1 negative control with `EINVAL`, so the sandbox direct-requested speeds remain out of the table.
+
+The warm 64 MiB files contained 16,384 4 KiB pages. After `POSIX_FADV_DONTNEED`, the exposed `mincore` residency was native 0 pages, runsc 16,384 pages, rvisor 16,384 pages. Native and the rvisor root have different sync semantics. The rvisor VFS acknowledges `fdatasync` on built-in image files in memory, and `fadvise64` accepts hints without evicting stored data. The recorded sandbox file rates measure guest-visible I/O on those backings. Crash durability and attached-volume performance require separate tests.
+
+A second pass at `203d9c8a` compared the host block counters for the 64 MiB POSIX operation on the same server. It writes, calls `fdatasync`, verifies the entire file twice (once after the eviction hint), and unlinks it. For native and runsc, `IOAccounting=yes` systemd scopes include process startup. Each of three trials captured the same XFS RAID device (`md0`) at return and one second later. Values below are device MiB from the corresponding scope; component NVMe devices are counted separately by the kernel and excluded from these totals.
+
+```sh
+python3 crates/rvisor-bench/runtime_workloads/bench.py --host "$WORKER_HOST" \
+  --host-root "$HOST_WORK" --bundle "$TOOL_BUNDLE" --platforms native runsc rvisor \
+  --rvisor-image ubuntu --memory 2048 --only posix_seq --runs 3 \
+  --io-scopes "$JOB_SCOPE_GLOBS_JSON" --out block-io.jsonl
+```
+
+| Scope | Verified trials | Block read after 1 s (MiB) | Block written after 1 s (MiB) |
+|---|---:|---:|---:|
+| Native systemd scope, `md0` | 3/3 | 64.000 each | 64.031 each |
+| runsc systemd scope, `md0` | 3/3 | 0 each | 64.031 each |
+| rvisor worker's exact sandbox cgroup | 3/3 | controller unavailable | controller unavailable |
+
+The default rvisor worker delegation enabled CPU, memory and PIDs. Host `/proc/PID/io` deltas for the two stable PIDs directly in its sandbox cgroup were zero for storage reads and writes in all three passes. The broader user slice also contains unrelated work. The two observations have different scope from a per-job `io.stat` reading.
+
+Raw guest scores below list each trial in its original order.
+
+```text
+native 7zip        compress_mips     7753.000, 7753.000, 7649.000, 7688.000, 7753.000
+native 7zip        decompress_mips   7210.000, 7204.000, 7195.000, 7209.000, 7214.000
+native stream      triad_mb_s        18779.200, 19410.100, 19107.100, 19148.100, 19892.500
+native fio_seq     write_mib_s       2909.091, 2782.609, 2782.609, 2909.091, 2909.091
+native fio_seq     read_mib_s        4923.077, 4923.077, 4923.077, 4923.077, 4923.077
+native fio_random  write_iops        29049.645, 30117.647, 29897.810, 29049.645, 30117.647
+native posix_seq   fdatasync_ms      4.787, 3.960, 4.477, 3.661, 4.363
+runsc  7zip        compress_mips     8211.000, 8192.000, 8155.000, 8251.000, 8100.000
+runsc  7zip        decompress_mips   6999.000, 6992.000, 7007.000, 6969.000, 6990.000
+runsc  stream      triad_mb_s        19751.500, 20846.700, 20202.800, 20798.100, 20015.200
+runsc  fio_seq     write_mib_s       1254.902, 1230.769, 1254.902, 1280.000, 1254.902
+runsc  fio_seq     read_mib_s        955.224, 1000.000, 1103.448, 941.176, 1103.448
+runsc  fio_random  write_iops        13342.020, 13255.663, 12154.303, 13003.175, 13255.663
+runsc  posix_seq   fdatasync_ms      4.985, 4.279, 4.108, 4.011, 3.729
+rvisor 7zip        compress_mips     7273.000, 7276.000, 7234.000, 7235.000, 6941.000
+rvisor 7zip        decompress_mips   7105.000, 7097.000, 7116.000, 7115.000, 7077.000
+rvisor stream      triad_mb_s        17588.200, 18063.000, 18230.700, 18491.100, 18038.100
+rvisor fio_seq     write_mib_s       1163.636, 1333.333, 1254.902, 1185.185, 1280.000
+rvisor fio_seq     read_mib_s        1207.547, 2666.667, 3047.619, 1939.394, 3047.619
+rvisor fio_random  write_iops        163840.000, 195047.619, 186181.818, 195047.619, 195047.619
+rvisor posix_seq   fdatasync_ms      0.008, 0.008, 0.008, 0.007, 0.008
+```
+
+### Deployed warden repeat
+
+The updated warden combines snapshot streaming (`32a942a8`) and the KVM clock-frequency change (`0f34a5d4`) at `775bfc2af99380a842b43a3fb53466dbfd65477c`. Both live warden processes in the measured job had SHA-256 `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34`. The job kept one CPU and 2 GiB. The same Mac client drove the same Linux host, release profile, systrap backends, SDK image and five SHA-verified guest binaries as the baseline above. The command and workload options above apply to this repeat, with measurement code at `e323aafd`. Each row gives the median and full range from five new trials. [Per-trial metrics and capability results](runtime_workloads/deployed-x86_64.jsonl)
+
+| Guest workload | native | runsc | rvisor |
+|---|---:|---:|---:|
+| 7-Zip compress (MIPS) | 7727.000 [6377.000–7853.000] | 8216.000 [8155.000–8349.000] | 7259.000 [6851.000–7370.000] |
+| 7-Zip decompress (MIPS) | 7207.000 [7174.000–7212.000] | 6981.000 [6973.000–6987.000] | 7085.000 [7071.000–7091.000] |
+| STREAM Copy (MB/s) | 26670.300 [24493.400–27531.800] | 29552.000 [26885.200–29728.700] | 24387.500 [23455.500–24891.900] |
+| STREAM Scale (MB/s) | 19094.200 [18479.000–19485.800] | 20646.600 [20273.900–20753.300] | 16963.200 [16610.000–17235.500] |
+| STREAM Add (MB/s) | 20030.500 [19281.400–20455.400] | 20475.600 [20118.500–20652.700] | 18307.800 [17621.200–18640.400] |
+| STREAM Triad (MB/s) | 20082.500 [19220.200–20564.500] | 20846.700 [20153.300–20883.400] | 18058.700 [17469.800–18423.900] |
+| fio buffered sequential write (MiB/s) | 2909.091 [2782.609–2909.091] | 1280.000 [1254.902–1280.000] | 1280.000 [1230.769–1280.000] |
+| fio buffered verification read (MiB/s) | 4923.077 [4571.429–4923.077] | 955.224 [914.286–2285.714] | 3047.619 [1729.730–3047.619] |
+| fio 4 KiB random write (IOPS) | 28054.795 [27306.667–28444.444] | 13385.621 [12760.125–13698.997] | 186181.818 [186181.818–195047.619] |
+| fio 4 KiB verification read (IOPS) | 682666.667 [682666.667–682666.667] | 34133.333 [25440.994–39766.990] | 315076.923 [315076.923–315076.923] |
+| fio direct-requested sequential write (MiB/s) | 1185.185 [969.697–1185.185] | alignment unverified | alignment unverified |
+| fio direct-requested verification read (MiB/s) | 790.123 [727.273–831.169] | alignment unverified | alignment unverified |
+| POSIX buffered write (MiB/s) | 7420.580 [7251.310–7465.640] | 6351.830 [6013.430–6552.660] | 2043.040 [1980.940–2087.940] |
+| POSIX warm verified read (MiB/s) | 9178.790 [9140.960–9297.290] | 4172.810 [1130.470–4899.680] | 3750.820 [3295.820–3848.140] |
+| POSIX 64 MiB warm read + verify (ms) | 6.973 [6.884–7.001] | 15.337 [13.062–56.614] | 17.063 [16.631–19.419] |
+| POSIX 64 MiB read + verify after DONTNEED (ms) | 11.920 [11.731–12.130] | 12.908 [12.334–58.959] | 29.379 [17.118–56.507] |
+| POSIX fdatasync (ms) | 4.181 [3.521–4.599] | 4.010 [3.934–4.489] | 0.008 [0.008–0.013] |
+
+Every standard CPU, STREAM and verified file workload passed five times on each platform. Rvisor's five stock fio invocations again exited 134 during timer initialization. The scored fio binary used the upstream `select` helper. Only native Linux returned `EINVAL` for the misaligned direct write. After the 64 MiB file eviction hint, the observed resident page count was zero on native and 16,384 on both runsc and rvisor.
+
+Three further 64 MiB POSIX samples per platform used the same host accounting command and one-second settle interval as the baseline. In each trial the native `md0` scope charged 64.000 MiB read and 64.031 MiB written, and the runsc `md0` scope charged 0.000 MiB read and 64.031 MiB written. The rvisor job's cgroup lacked `io.stat`, and both stable warden PIDs had zero changes to their read, write and cancelled-write storage-byte counters in every trial. These guest-visible filesystem rates apply to the backings described above.
+
 ## Environment & Metadata
 
 - **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
@@ -3016,6 +3128,81 @@ Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
 
 </details>
 
+## Serial SDK sandbox creates and idle memory
+
+Three repetitions each retained eight fresh rvisor sandboxes on one worker. Each PID 1 wrote a unique marker and then slept. The driver proved that each sandbox could return the marker, empty stderr and exit status 7 through a fresh exec. It terminated and waited for every sandbox before the next trial.
+
+The worker and local client ran on an Intel Xeon 6975P-C with 96 online CPUs and 743.8 GiB of memory, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws. The remote client ran on an Apple M5, macOS 26.5.1 arm64, using an SSH tunnel to that worker. Both clients used CPython 3.14.8. The stack used rustc 1.100.0 `--release`. To reproduce the runtime, merge `16adff54`, `b12c8e57` and `730803d6` onto `70d1e597` (tree `8e7ccc37fbec044044d789300bb130bd1803e417`). Each sandbox requested 1 CPU and 512 MiB. Its locally seeded warm image was built from `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`.
+
+Run the [SDK create benchmark command](serial_create/README.md) at harness revision `f6df5b1e` on each client. For the Mac, supply `--ssh "$WORKER_SSH"` on invocations that specify a runtime cgroup. The raw report below includes only rvisor rows. Each rate is eight creates divided by the timed wall interval. Each duration is the median of the three per-trial median call times.
+
+```text
+client  loop        endpoint        runs  ops/s p50 [min..max]  create p50 ms  proof p50 ms  cgroup slope MiB/job  PSS slope MiB/job
+darwin  create      rvisor-handle    3   54.78 [50.20..57.61]         15.51         45.89                11.64               7.39
+darwin  create      rvisor-ready     3   16.43 [13.98..16.78]         57.39         30.17                11.49               7.40
+darwin  responsive  rvisor-ready     3    9.99 [9.92..10.67]         54.85         30.40
+linux   create      rvisor-handle    3  623.20 [580.00..657.40]          1.35         37.35                11.76               7.40
+linux   create      rvisor-ready     3   23.38 [22.87..24.45]         41.28         15.91                11.68               7.40
+linux   responsive  rvisor-ready     3   20.01 [18.07..20.03]         40.69         10.37
+```
+
+The create loop issued serial batches of 1, 1, 2 and 4 creates. It paused between batches for guest checks and memory observations. A handle-only SDK return allows sandbox startup to overlap the following create. The ready return waits for the warden. The responsive loop required a verified guest response before issuing each subsequent create.
+
+The memory samples cover the worker's delegated cgroup and all sandbox descendants. Each slope is a least-squares fit with a free intercept across 0, 1, 2, 4 and 8 idle sandboxes. Brackets give the full range across three trials.
+
+| Client | Return | Cgroup MiB/retained sandbox | PSS MiB/retained sandbox | 0→8 cgroup MiB | Cgroup after–before MiB |
+|---|---|---:|---:|---:|---:|
+| Mac, SSH tunnel | rvisor-handle | 11.64 [11.52–11.64] | 7.39 [7.39–7.42] | 93.70 [92.88–93.84] | 3.34 [2.15–4.40] |
+| Mac, SSH tunnel | rvisor-ready | 11.49 [11.28–11.58] | 7.40 [7.40–7.41] | 91.17 [91.08–93.18] | 3.25 [1.65–4.20] |
+| Linux, same server | rvisor-handle | 11.76 [11.67–12.15] | 7.40 [7.38–7.41] | 94.74 [94.39–97.77] | 3.70 [2.10–4.51] |
+| Linux, same server | rvisor-ready | 11.68 [11.41–11.72] | 7.40 [7.39–7.41] | 94.12 [92.02–94.31] | 2.75 [2.51–4.31] |
+
+The same-host client observed 23.38 ready returns/s and 20.01 fully verified create-plus-command operations/s in these short trials. The idle cgroup charge grew by a median 94.12 MiB across eight ready-created sandboxes. Userspace proportional resident memory grew by 7.40 MiB per sandbox. File cache and kernel charges contribute to cgroup memory. These cohorts measure single-client operations and low-occupancy idle footprint. They do not establish a concurrent or fleet capacity ceiling.
+
+### Uninterrupted 32-sandbox creates and the KVM clock
+
+The second machine used an Intel Xeon 6975P-C with 192 online CPUs and 371.7 GiB RAM under Ubuntu 24.04.5 LTS, Linux 7.0.0-1017-aws x86-64. The local CPython 3.12.3 client kept all 32 sandboxes alive during each trial. Each sandbox requested 1 CPU and 512 MiB. The first worker inventory reported all 192 CPU cores and 380,643 MiB of allocation capacity available. The same seeded image and release stack were used on this machine. The clock candidate added `0f34a5d4` to the warden, leaving the API, scheduler and worker on the baseline build. Warden SHA-256 was `2c33c81eca03911664739edf4d769898d8d0bcc85943f7ce595eb16e2a1ba5e6` for the baseline and `c96eb2dcc9d07af87bdf8a2296c100e11fee9f4aa4f96d09bf54d4e8f5fe7b43` for the candidate.
+
+Run the [uninterrupted create command](serial_create/README.md) at harness revision `a6328dd0` for each return mode and warden. All timing starts at the first create. The first eight and final eight return rates use their summed SDK call durations. The driver immediately probed the last-created sandbox after all 32 returns, then executed the command in the other 31 sandboxes serially. The post-return probe duration is measured within each trial. The table gives the median and full range across three trials per configuration, with warden order alternating between repetitions.
+
+| Warden | Return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 115.27 [114.15–119.03] | 119.66 [106.88–127.27] | 121.18 [115.95–122.32] | 277.60 [268.83–280.32] | 327.25 [322.99–334.83] | 54.50 [45.40–58.42] | 833.07 [803.71–838.20] |
+| baseline | rvisor-ready | 18.01 [17.71–18.85] | 17.98 [17.36–19.10] | 18.81 [17.78–19.84] | 1776.50 [1697.76–1806.82] | 1783.47 [1712.79–1817.67] | 10.85 [6.98–15.03] | 2247.85 [2170.61–2354.39] |
+| clock | rvisor-ready | 25.39 [24.79–26.04] | 25.01 [24.69–26.27] | 26.25 [25.15–26.65] | 1260.25 [1229.01–1290.91] | 1268.39 [1243.63–1304.67] | 13.76 [8.13–14.62] | 1746.04 [1731.94–1819.15] |
+
+Using the KVM clock increased the median ready-return rate from 18.01 to 25.39 per second in this loop. Its last-created sandbox returned a verified command 1.268 s after the first create. All 288 guest proofs and all terminations completed.
+
+### Uninterrupted creates on the 96-CPU worker
+
+The original 96-CPU worker ran the uninterrupted 32-sandbox control at harness revision `a6328dd0`. Three repetitions per mode used its baseline warden, followed by three repetitions per mode on the combined release warden. These runs used the same worker, scheduler and API, the same warm image and the same resource requests. The local Linux client reached the API over a local route. Before and after the run, the worker reported zero active jobs, all 96,000 CPU-milliseconds and all 761,667 MiB available. The benchmark retained 32 live sandboxes during each trial. On top of the baseline tree, the combined build applied `32a942a8` (streamed checkpoints), `0f34a5d4` (KVM clock) and `d247d540` (test harness). The resulting tree was `710b2c02da70f487cb70d2d987fbfdecddab8b3a`. The deployed release warden had SHA-256 `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34`.
+
+| Warden | SDK return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 1583.15 [1466.63–1821.26] | 1030.91 [830.98–1240.17] | 2295.26 [1680.65–2325.83] | 20.21 [17.57–21.82] | 104.45 [90.71–104.77] | 82.95 [73.14–84.24] | 572.97 [547.25–584.21] |
+| baseline | rvisor-ready | 22.82 [22.70–23.23] | 23.31 [21.42–23.48] | 23.94 [22.71–24.60] | 1401.98 [1377.47–1409.42] | 1412.82 [1390.50–1422.51] | 13.03 [10.84–13.08] | 1906.22 [1849.90–1924.44] |
+| combined | rvisor-handle | 1960.49 [1653.79–2011.43] | 1358.13 [1021.08–1391.85] | 2363.45 [1968.35–2391.01] | 16.32 [15.91–19.35] | 81.16 [55.09–83.00] | 65.25 [35.74–66.68] | 516.76 [516.27–585.06] |
+| combined | rvisor-ready | 77.42 [74.84–78.81] | 63.35 [57.32–63.39] | 85.29 [68.99–86.84] | 413.35 [406.03–427.56] | 423.94 [413.58–434.48] | 7.56 [6.92–10.59] | 865.39 [859.30–900.37] |
+
+The uninterrupted baseline ready loop returned 22.82 sandboxes/s, close to the 23.38/s seen in the smaller batches on this machine. Handle-only calls returned faster in the last quarter of the burst. Output from the last-created sandbox reached the client a median 82.95 ms after the final handle returned. Each all-verified duration includes 32 separately issued guest exec calls. Cross-machine variation was substantial for handle-only calls. The two worker configurations are reported separately.
+
+On the combined release, all 32 ready returns took a median 413.35 ms and sandbox 32 returned its proof by 423.94 ms. The ready-return rate rose from 22.82/s to 77.42/s with the same retained cohort size and resource requests. For handle-only calls, the baseline and combined trial ranges overlap. All 192 guest checks and terminations succeeded on the combined release.
+
+### Counterbalanced warden comparison on the 96-CPU worker
+
+The same server hosted a disposable local stack to check whether benchmark order explained the ready-return difference. Each pair used one API, scheduler, worker and seeded image. The [counterbalanced benchmark command](serial_create/README.md) issued 32 serial ready creates before probing the last-created guest and the remaining 31 guests. The measurement checked the worker inventory before and after each batch. All batches had zero active jobs and all 96 CPUs and 761,667 MiB available at their boundaries. The warden SHA-256 values were `b7eecb229aeb983ee3a5b3ef61591be8c752d5d7c7dcbf263cf3f30331db976d` (baseline) and `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34` (combined). The client verified the selected binary before each batch. The guest workload, harness revision, SDK and optimized warden sources were the same as in the 96-CPU test above.
+
+| Pair | Warden | Ready returns/s | 32 returns ms | Last-created verified ms | All 32 verified ms |
+|---:|---|---:|---:|---:|---:|
+| 1 | baseline | 23.41 | 1367.06 | 1375.62 | 1815.68 |
+| 1 | combined | 87.58 | 365.38 | 380.02 | 850.22 |
+| 2 | combined | 71.14 | 449.84 | 459.44 | 963.83 |
+| 2 | baseline | 23.64 | 1353.45 | 1365.14 | 1835.60 |
+| 3 | baseline | 22.29 | 1435.34 | 1446.60 | 1913.80 |
+| 3 | combined | 81.83 | 391.05 | 404.08 | 957.27 |
+
+The median rates were 23.41 baseline and 81.83 combined ready returns/s. The paired saving across 32 creates was 1001.68 ms (range 903.61–1044.29 ms), or 31.30 ms per create. All 192 guest proofs and terminations completed. The measured change covers the full warden release and create path on this machine.
+
 ## Idle footprint including a Firecracker guest kernel
 
 Five rotated-order trials of one, four, and eight live guests on an Intel Xeon 6975P-C, 192 logical CPUs, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws, virtualized with KVM. Each runtime runs the same statically linked GCC 13.3.0 `-O2` C binary. It prints a ready marker and sleeps. Native Linux uses a process. Runsc release-20261123.2 and the release rvisor warden use systrap. Firecracker 1.18.0 boots one vCPU from a read-only ext4 disk using its CI Linux 6.1.188 x86-64 kernel and the probe as PID 1, with 128 or 512 MiB configured guest RAM. The runtime-only command bypasses scheduling and control services.
@@ -3838,6 +4025,289 @@ churn: intended=175.00/s (10500 events), achieved=139.17/s (8350 ok, 0 failed)
 exited_entries_first_list: 0
 violations: duplicate=0, missing=0
 cleanup: ok (terminated=14175/14175, remaining=0, in_doubt=0, errors=0)
+```
+
+</details>
+
+## Build-context upload: one tar stream against per-file digests, client and receiver on two machines (`context_upload/run.py`)
+
+What it costs to get a build context from a client to the content store, for the two transports #1581 asks about:
+one streamed tar (`PUT /v1/contexts/tar`, plain or zstd level 1 or 3) and per-file digests (`POST
+/v1/contexts/missing`, `PUT /v1/contexts/files`, `POST /v1/contexts/commit`, without and with a stat cache on the
+client). The receiver is storage's interim `serve-contexts` (`crates/rvisor-image/examples/serve-contexts/`) over
+plain HTTP/1.1 with a local-directory store. This is a transport-only record: no image build follows the upload.
+
+- **Command:** on the client machine, once per tree,
+  `python3 crates/rvisor-bench/context_upload/run.py --tree small --repeats 3 --remote-shell 'ssh -o BatchMode=yes
+  <receiver>' --remote-bin <path>/serve-contexts --remote-listen <the receiver's private address> --remote-dir <an
+  absolute directory on the receiver> --run-dir <directory> --out <directory>/results.json`, and the same with
+  `--tree mixed`, one after the other. Scale 1.0, seed 1. One invocation runs every variant on a fresh and on a
+  warmed connection through every scenario, three times, each `(variant, connection, repeat)` against its own new
+  receiver process and empty store, in an order that rotates between repeats; every upload is a new Python process.
+  The receiver was built with `cargo build --release -p rvisor-image --example serve-contexts`.
+- **Commit:** `3f9251f7` (`main`) for the harness and for the receiver.
+- **Toolchain & profile:** Python 3.14.10 (standard library only, its own `compression.zstd`); `rustc 1.100.0
+  (0ef1bc386 2026-11-09)`, release profile, for the receiver.
+- **Machines:** two shared x86-64 cloud virtual machines on one private network, both Ubuntu 24.04.5, Linux 7.0.0,
+  ext4 on NVMe. Client: 192 vCPUs (Intel Xeon 6975P-C, 2 threads per core), 371 GiB. Receiver: 96 vCPUs (the same
+  CPU model, 1 thread per core), 743 GiB; the store is a directory on its disk. Between them: 0.21 to 0.45 ms
+  round trip (five pings), and one TCP connection carries 4.96 Gbit/s (592 MiB/s; 2 GiB sent three times with a
+  few lines of Python that are not committed, so that figure is context and not a result). Other leads' work ran
+  on both: the client's 1-minute load average was 32 when the `small` run started, 30 when `mixed` started and 5
+  when it ended; the receiver's was between 5 and 14. Not bare metal and not idle; the range over the runs is part
+  of every figure.
+
+The trees (`README.md` has the generator): `small` is 20,000 compressible text files of 1 to 8 KiB (78 MiB);
+`mixed` is 40 incompressible files of 4 to 64 MiB and 2,000 text files (1.08 GiB). Scenarios run in this order on
+one store: `cold` (empty store), `unchanged`, `small_edit` (one small file changed), `mtimes` (every modification
+time changed, no content: what a fresh checkout looks like), and on `mixed` also `middle_edit` (bytes changed in
+the middle of one large file) and `front_grow` (bytes added at the front of one). The harness reads the whole
+tree once after generating it, after every mutation and after every restore, so no figure includes a cold page
+cache.
+
+### Wall, CPU and bytes per upload
+
+Median (minimum..maximum) over six uploads: three repeats on a fresh connection and three on a warmed one, which
+the raw output keeps apart. Wire bytes and store bytes were identical in all six in every cell. "Receiver CPU" is
+the receiver process's own CPU time across the upload. "New in store" is what the receiver wrote to the store.
+
+`small` tree, 120 uploads:
+
+| scenario | variant | wall ms | client CPU ms | receiver CPU ms | sent | new in store | requests | files sent / skipped |
+|---|---|---|---|---|---|---|---|---|
+| cold | tar/none | 954 (928..988) | 773 (758..789) | 282 (276..295) | 92.9 MiB | 80.3 MiB | 1 | 20000 / 0 |
+| unchanged | tar/none | 912 (904..937) | 772 (764..796) | 250 (236..257) | 92.9 MiB | 0 B | 1 | 20000 / 0 |
+| small_edit | tar/none | 908 (902..949) | 764 (760..779) | 244 (229..257) | 92.9 MiB | 10.2 MiB | 1 | 20000 / 0 |
+| mtimes | tar/none | 912 (903..928) | 770 (757..782) | 246 (237..257) | 92.9 MiB | 2.2 MiB | 1 | 20000 / 0 |
+| cold | tar/zstd-1 | 1034 (1014..1041) | 854 (841..866) | 284 (281..292) | 7.4 MiB | 80.3 MiB | 1 | 20000 / 0 |
+| unchanged | tar/zstd-1 | 1003 (984..1024) | 859 (846..866) | 253 (252..258) | 7.4 MiB | 0 B | 1 | 20000 / 0 |
+| small_edit | tar/zstd-1 | 1005 (979..1015) | 860 (840..872) | 250 (246..253) | 7.4 MiB | 10.2 MiB | 1 | 20000 / 0 |
+| mtimes | tar/zstd-1 | 1004 (988..1015) | 855 (846..874) | 251 (247..266) | 7.4 MiB | 2.2 MiB | 1 | 20000 / 0 |
+| cold | tar/zstd-3 | 1061 (1037..1136) | 887 (866..960) | 284 (279..290) | 7.1 MiB | 80.3 MiB | 1 | 20000 / 0 |
+| unchanged | tar/zstd-3 | 1022 (1004..1047) | 885 (867..905) | 253 (248..259) | 7.1 MiB | 0 B | 1 | 20000 / 0 |
+| small_edit | tar/zstd-3 | 1033 (1009..1038) | 885 (868..895) | 252 (246..257) | 7.1 MiB | 10.2 MiB | 1 | 20000 / 0 |
+| mtimes | tar/zstd-3 | 1029 (1020..1046) | 888 (875..906) | 250 (245..252) | 7.1 MiB | 2.2 MiB | 1 | 20000 / 0 |
+| cold | digests/nocache | 1581 (1512..1836) | 947 (934..987) | 866 (850..880) | 82.5 MiB | 158.3 MiB | 3 | 20000 / 0 |
+| unchanged | digests/nocache | 897 (863..904) | 634 (623..647) | 257 (231..267) | 4.4 MiB | 0 B | 2 | 0 / 20000 |
+| small_edit | digests/nocache | 888 (869..933) | 629 (625..644) | 254 (236..270) | 4.4 MiB | 10.2 MiB | 3 | 1 / 19999 |
+| mtimes | digests/nocache | 882 (866..904) | 625 (619..645) | 251 (243..264) | 4.4 MiB | 2.2 MiB | 2 | 0 / 20000 |
+| cold | digests/cache | 1656 (1533..1771) | 969 (944..1038) | 871 (852..958) | 82.5 MiB | 158.3 MiB | 3 | 20000 / 0 |
+| unchanged | digests/cache | 451 (443..461) | 199 (191..211) | 244 (234..262) | 4.4 MiB | 0 B | 2 | 0 / 20000 |
+| small_edit | digests/cache | 456 (443..580) | 196 (191..211) | 249 (241..259) | 4.4 MiB | 10.2 MiB | 3 | 1 / 19999 |
+| mtimes | digests/cache | 947 (927..1151) | 685 (682..895) | 249 (242..259) | 4.4 MiB | 2.2 MiB | 2 | 0 / 20000 |
+
+`mixed` tree, 180 uploads:
+
+| scenario | variant | wall ms | client CPU ms | receiver CPU ms | sent | new in store | requests | files sent / skipped |
+|---|---|---|---|---|---|---|---|---|
+| cold | tar/none | 1963 (1939..2201) | 582 (531..613) | 1163 (1099..1240) | 1.1 GiB | 1.1 GiB | 1 | 2040 / 0 |
+| unchanged | tar/none | 1934 (1932..2217) | 576 (506..637) | 664 (615..753) | 1.1 GiB | 0 B | 1 | 2040 / 0 |
+| small_edit | tar/none | 1939 (1937..1942) | 525 (503..550) | 675 (622..767) | 1.1 GiB | 8.1 MiB | 1 | 2040 / 0 |
+| mtimes | tar/none | 1940 (1933..1953) | 581 (499..617) | 709 (635..768) | 1.1 GiB | 238.5 KiB | 1 | 2040 / 0 |
+| middle_edit | tar/none | 1937 (1935..1950) | 545 (501..645) | 712 (635..797) | 1.1 GiB | 8.2 MiB | 1 | 2040 / 0 |
+| front_grow | tar/none | 1936 (1933..1943) | 568 (544..611) | 697 (638..719) | 1.1 GiB | 13.6 MiB | 1 | 2040 / 0 |
+| cold | tar/zstd-1 | 1954 (1943..1961) | 931 (865..1006) | 1214 (1112..1299) | 1.1 GiB | 1.1 GiB | 1 | 2040 / 0 |
+| unchanged | tar/zstd-1 | 1947 (1940..2127) | 922 (909..1028) | 731 (659..809) | 1.1 GiB | 0 B | 1 | 2040 / 0 |
+| small_edit | tar/zstd-1 | 1946 (1943..1949) | 927 (891..1021) | 734 (694..829) | 1.1 GiB | 8.1 MiB | 1 | 2040 / 0 |
+| mtimes | tar/zstd-1 | 1945 (1941..1948) | 954 (881..987) | 765 (668..851) | 1.1 GiB | 238.5 KiB | 1 | 2040 / 0 |
+| middle_edit | tar/zstd-1 | 1945 (1943..1951) | 908 (880..993) | 749 (662..880) | 1.1 GiB | 8.2 MiB | 1 | 2040 / 0 |
+| front_grow | tar/zstd-1 | 1943 (1941..1964) | 918 (889..941) | 762 (672..917) | 1.1 GiB | 13.6 MiB | 1 | 2040 / 0 |
+| cold | tar/zstd-3 | 1956 (1946..1961) | 1058 (1003..1284) | 1102 (1028..1270) | 1.1 GiB | 1.1 GiB | 1 | 2040 / 0 |
+| unchanged | tar/zstd-3 | 1946 (1944..1949) | 1120 (1057..1454) | 743 (682..818) | 1.1 GiB | 0 B | 1 | 2040 / 0 |
+| small_edit | tar/zstd-3 | 1952 (1948..1965) | 1144 (1064..1214) | 788 (700..834) | 1.1 GiB | 8.1 MiB | 1 | 2040 / 0 |
+| mtimes | tar/zstd-3 | 1949 (1947..1971) | 1094 (1073..1205) | 737 (684..853) | 1.1 GiB | 238.5 KiB | 1 | 2040 / 0 |
+| middle_edit | tar/zstd-3 | 1948 (1945..1952) | 1074 (1052..1373) | 735 (695..793) | 1.1 GiB | 8.2 MiB | 1 | 2040 / 0 |
+| front_grow | tar/zstd-3 | 1949 (1944..2117) | 1103 (1046..1296) | 751 (697..803) | 1.1 GiB | 13.6 MiB | 1 | 2040 / 0 |
+| cold | digests/nocache | 4220 (3969..4368) | 1436 (1391..1482) | 2479 (2346..2808) | 1.1 GiB | 2.1 GiB | 3 | 2040 / 0 |
+| unchanged | digests/nocache | 1436 (1403..1694) | 923 (906..930) | 507 (482..533) | 463.1 KiB | 0 B | 2 | 0 / 2040 |
+| small_edit | digests/nocache | 1439 (1399..1502) | 915 (897..933) | 509 (489..537) | 470.1 KiB | 8.1 MiB | 3 | 1 / 2039 |
+| mtimes | digests/nocache | 1415 (1400..1489) | 923 (897..930) | 501 (479..552) | 463.1 KiB | 238.5 KiB | 2 | 0 / 2040 |
+| middle_edit | digests/nocache | 1461 (1445..1777) | 925 (903..934) | 513 (499..542) | 13.6 MiB | 21.4 MiB | 3 | 1 / 2039 |
+| front_grow | digests/nocache | 1476 (1448..1708) | 921 (901..939) | 514 (504..567) | 13.9 MiB | 27.0 MiB | 3 | 1 / 2039 |
+| cold | digests/cache | 4088 (3984..5285) | 1445 (1424..1481) | 2401 (2340..3599) | 1.1 GiB | 2.1 GiB | 3 | 2040 / 0 |
+| unchanged | digests/cache | 542 (500..635) | 19 (18..19) | 521 (479..605) | 463.1 KiB | 0 B | 2 | 0 / 2040 |
+| small_edit | digests/cache | 537 (507..614) | 19 (19..19) | 517 (484..591) | 470.1 KiB | 8.1 MiB | 3 | 1 / 2039 |
+| mtimes | digests/cache | 1471 (1416..1599) | 923 (905..938) | 549 (477..652) | 463.1 KiB | 238.5 KiB | 2 | 0 / 2040 |
+| middle_edit | digests/cache | 548 (540..697) | 35 (34..35) | 506 (494..646) | 13.6 MiB | 21.4 MiB | 3 | 1 / 2039 |
+| front_grow | digests/cache | 559 (543..721) | 36 (35..38) | 498 (495..659) | 13.9 MiB | 27.0 MiB | 3 | 1 / 2039 |
+
+In all 300 uploads the listing fetched back from the receiver matched the tree's manifest, the context id was the
+same across variants for the same scenario, and no connection was re-opened.
+
+### What Is Decided vs Open
+
+Each comparison below is between variants inside one invocation, and "separate" means the six-run ranges of the
+two variants do not overlap.
+
+- **Supported: a repeat upload should use digests with the stat cache.** For an unchanged tree and for one small
+  file changed, it took 451 and 456 ms against 912 and 908 ms for plain tar on `small` (0.50 of tar, separate),
+  and 542 and 537 ms against 1,934 and 1,939 ms on `mixed` (0.28, separate). After an edit to one large file it
+  took 548 and 559 ms against 1,937 and 1,936 ms. It sent 4.4 MiB where tar sent 92.9 MiB, and 463 KiB to
+  13.9 MiB where tar sent 1.1 GiB.
+- **Supported on this link: on `small` the gain is the stat cache, not the bytes.** Digests without the cache took as long as
+  plain tar on `small` for every repeat scenario (0.97 to 0.98, ranges overlap) while sending 21 times fewer
+  bytes: on this link reading and hashing 20,000 files costs what sending them costs. On `mixed` it took 0.73 to
+  0.76 of tar (separate).
+- **Supported on this link and a local store: the first upload is cheaper as one tar stream, with the receiver
+  as it is.** Cold, digests took 1.66 to 1.74 times plain tar on `small` and 2.1 to 2.2 times on `mixed`
+  (separate), with about three and two times the receiver CPU and twice the bytes written to the store (158.3
+  against 80.3 MiB, 2.1 against 1.1 GiB).
+  The doubled store and the re-read in `commit` are storage's to change (#1804), and this row is the baseline for
+  that change.
+- **Supported: a repeat upload's floor is the receiver's `commit`, not the client.** With the cache and nothing
+  to send, the client used 19 ms of CPU on `mixed` and waited 524 ms (median, both requests together) for the
+  receiver, which used 521 ms of CPU; on `small` 245 ms of 451 ms was that wait. Also #1804.
+- **Supported: after a fresh checkout the stat cache gives nothing, and digests still send almost nothing.** With
+  every modification time changed the cached variant took 947 ms against 882 ms without the cache on `small`
+  (separate, the cache is slower) and 1,471 against 1,415 ms on `mixed` (overlap); both still sent 4.4 MiB and
+  463 KiB.
+- **On this link only: compression costs time and buys nothing.** zstd level 1 added 8 to 11% to tar's wall on
+  `small` in every scenario (separate) while cutting the bytes from 92.9 to 7.4 MiB; level 3 added 11 to 14%
+  over plain tar (separate) for 7.1 MiB, and its range overlaps level 1's in three of the four scenarios. On
+  `mixed` every tar upload took 1.93 to 1.96 s at the median whatever the compression: 1.1 GiB at the
+  rate one connection carries between these machines. Nothing here says what compression is worth on a slower
+  link, which is where a developer's first upload happens.
+- **Not visible here: a warmed connection.** The three fresh and the three warmed uploads overlap in 48 of the 50
+  pairs (the two that do not: `small` `mtimes` plain tar, 912..928 against 903..912 ms, apart by under a
+  millisecond; `mixed` `middle_edit` cached digests, 552..697 against 540..544 ms). With a third of a millisecond
+  between the machines and no TLS there is little to save.
+- **Open: the default for a first upload over a slow link.** Cold, the digest client sends the 78 MiB of text
+  uncompressed (82.5 MiB) where compressed tar sends 7.4 MiB. A rate-limited link in this harness would say
+  whether the digest client should compress file bodies or the first upload should be a tar. Devex's proposed
+  default for the SDK goes on #1366 with this record.
+- **Open: whether a tar upload leaves the per-file blobs a later digest upload would find.** Every variant here
+  has its own store, so the harness cannot tell; a first upload by tar followed by repeats by digests depends on
+  it.
+
+### Not Measured Here
+
+- An object store behind the receiver: there is no lasting bucket to measure against (asked on #1669). The store
+  was a local directory, as storage asked for the first record.
+- TLS, a slow or lossy link, a client on a laptop, arm64, Python before 3.14 (which has no zstd).
+- A build after the upload, a rebuild on another worker, and the check of the resulting image: the submit route
+  is not on `main`. #1581 asks for these and they are still owed.
+- A cold page cache on the client, more than three repeats, idle machines.
+
+<details>
+<summary>Raw `run.py` output, `--tree small` (harness and receiver 3f9251f7, click to expand)</summary>
+
+```text
+tree=small scale=1.0 seed=1 repeats=3 python=3.14.10 receiver=remote(non-loopback)
+scenario    variant          conn               wall(ms)           cli_cpu(ms)           srv_cpu(ms)                     wire_tx                      store_put  req  sent/skip  rss(MiB)    walk/read/hash/cmp/send/wait(ms)
+----------  ---------------  -----  --------------------  --------------------  --------------------  --------------------------  -----------------------------  ---  ---------  --------  ----------------------------------
+cold        tar/none         fresh  970.4 (934.0..988.1)  783.4 (762.4..789.0)  279.6 (276.3..291.7)  92.9MiB (92.9MiB..92.9MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      98.2   100.2/240.7/0.00/0.00/448.5/180.8
+cold        tar/none         warm   941.4 (927.7..966.9)  761.5 (758.4..782.6)  284.2 (276.4..295.4)  92.9MiB (92.9MiB..92.9MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      98.2   101.3/232.8/0.00/0.00/432.3/179.6
+cold        tar/zstd-1       fresh     1033 (1022..1041)  854.5 (854.4..857.2)  282.1 (280.9..292.5)     7.4MiB (7.4MiB..7.4MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      98.2    98.7/237.2/0.00/99.5/418.6/176.7
+cold        tar/zstd-1       warm      1035 (1014..1039)  845.7 (840.6..866.4)  285.3 (282.3..289.4)     7.4MiB (7.4MiB..7.4MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      90.9   100.5/236.0/0.00/98.5/413.1/172.5
+cold        tar/zstd-3       fresh     1069 (1037..1136)  894.6 (865.5..959.8)  285.0 (282.3..288.9)     7.1MiB (7.1MiB..7.1MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      93.2   99.6/246.4/0.00/114.9/433.0/173.3
+cold        tar/zstd-3       warm      1053 (1044..1081)  878.8 (878.1..909.2)  283.0 (279.4..289.9)     7.1MiB (7.1MiB..7.1MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      94.0  101.0/242.6/0.00/114.7/425.1/171.7
+cold        digests/nocache  fresh     1605 (1548..1836)  956.7 (934.2..986.6)  870.4 (858.1..875.0)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      94.8   300.5/392.3/93.7/0.00/454.6/332.9
+cold        digests/nocache  warm      1558 (1512..1764)  937.4 (935.0..959.2)  862.5 (850.4..879.8)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      95.3   305.1/380.3/93.6/0.00/478.8/298.7
+cold        digests/cache    fresh     1611 (1533..1717)   964.1 (944.4..1038)  862.2 (852.4..891.8)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      95.8   332.2/376.2/93.9/0.00/496.8/303.6
+cold        digests/cache    warm      1701 (1572..1771)  973.6 (963.7..996.6)  877.5 (865.0..957.9)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      98.2   328.0/380.0/92.8/0.00/575.9/327.7
+unchanged   tar/none         fresh  912.9 (910.8..916.0)  772.8 (771.1..775.1)  249.2 (235.6..257.3)  92.9MiB (92.9MiB..92.9MiB)                    0B (0B..0B)    1    20000/0      98.2   100.8/236.4/0.00/0.00/433.9/140.1
+unchanged   tar/none         warm   910.2 (904.1..937.1)  766.0 (764.0..795.6)  249.8 (249.5..251.6)  92.9MiB (92.9MiB..92.9MiB)                    0B (0B..0B)    1    20000/0      98.2   101.5/234.9/0.00/0.00/428.5/141.7
+unchanged   tar/zstd-1       fresh    1000 (983.7..1005)  857.3 (846.2..865.9)  252.1 (251.8..258.2)     7.4MiB (7.4MiB..7.4MiB)                    0B (0B..0B)    1    20000/0      98.2   100.2/240.1/0.00/98.7/418.7/138.8
+unchanged   tar/zstd-1       warm      1005 (1000..1024)  860.0 (857.9..866.2)  253.4 (253.2..256.9)     7.4MiB (7.4MiB..7.4MiB)                    0B (0B..0B)    1    20000/0      91.7    99.3/236.9/0.00/99.0/422.7/140.2
+unchanged   tar/zstd-3       fresh     1019 (1004..1026)  881.4 (867.0..888.6)  250.1 (248.0..251.3)     7.1MiB (7.1MiB..7.1MiB)                    0B (0B..0B)    1    20000/0      94.0   99.6/242.9/0.00/115.8/423.5/136.9
+unchanged   tar/zstd-3       warm      1033 (1016..1047)  895.7 (878.3..904.7)  254.6 (254.1..259.0)     7.1MiB (7.1MiB..7.1MiB)                    0B (0B..0B)    1    20000/0      94.8  101.0/246.4/0.00/115.3/432.6/137.5
+unchanged   digests/nocache  fresh  901.2 (863.4..904.3)  635.5 (627.4..638.9)  262.2 (231.3..262.8)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      95.3    289.6/220.3/94.4/0.00/34.0/262.1
+unchanged   digests/nocache  warm   892.5 (879.2..903.4)  631.5 (622.5..647.5)  252.7 (240.5..266.6)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      95.3    288.2/220.2/93.8/0.00/35.9/253.1
+unchanged   digests/cache    fresh  443.6 (442.8..459.2)  193.6 (191.2..205.6)  248.0 (234.1..262.0)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      97.2     166.4/0.00/0.00/0.00/31.5/246.9
+unchanged   digests/cache    warm   457.6 (445.1..460.9)  200.9 (196.3..210.6)  243.6 (240.8..245.0)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      98.2     171.4/0.00/0.00/0.00/38.3/245.2
+small_edit  tar/none         fresh  905.5 (901.6..922.6)  764.4 (760.3..779.4)  241.0 (229.1..245.1)  92.9MiB (92.9MiB..92.9MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      98.2    99.0/233.2/0.00/0.00/433.0/141.2
+small_edit  tar/none         warm   910.7 (902.3..948.8)  763.9 (763.0..766.6)  245.2 (242.8..256.8)  92.9MiB (92.9MiB..92.9MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      98.2    99.2/234.1/0.00/0.00/430.7/147.0
+small_edit  tar/zstd-1       fresh    1003 (978.7..1015)  857.6 (840.1..872.3)  249.6 (246.0..253.4)     7.4MiB (7.4MiB..7.4MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      98.2   102.1/237.9/0.00/99.2/418.9/141.5
+small_edit  tar/zstd-1       warm     1008 (993.7..1009)  863.2 (850.4..866.1)  250.6 (248.6..252.6)     7.4MiB (7.4MiB..7.4MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      91.7    99.7/241.4/0.00/98.9/422.8/143.3
+small_edit  tar/zstd-3       fresh     1033 (1013..1037)  884.0 (871.8..886.9)  254.1 (249.3..257.3)     7.1MiB (7.1MiB..7.1MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      94.0  100.4/241.7/0.00/115.1/425.4/149.0
+small_edit  tar/zstd-3       warm      1033 (1009..1038)  894.0 (868.4..894.8)  249.4 (245.7..254.3)     7.1MiB (7.1MiB..7.1MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      94.8  101.4/245.3/0.00/116.4/427.0/140.8
+small_edit  digests/nocache  fresh  886.8 (869.4..932.6)  626.8 (625.4..635.1)  255.1 (236.0..269.8)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      95.3    283.0/219.2/93.5/0.00/35.4/256.7
+small_edit  digests/nocache  warm   889.2 (884.4..926.0)  629.8 (628.7..643.6)  252.8 (238.7..263.1)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      95.3    287.9/218.8/93.8/0.00/38.9/255.5
+small_edit  digests/cache    fresh  464.1 (452.1..580.3)  194.2 (191.2..205.7)  255.1 (254.1..258.7)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      98.2     168.5/0.09/0.01/0.00/34.3/259.2
+small_edit  digests/cache    warm   443.2 (443.2..460.4)  198.6 (192.9..210.8)  243.7 (240.6..243.8)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      98.2     170.4/0.09/0.01/0.00/30.6/245.0
+mtimes      tar/none         fresh  915.0 (912.4..928.4)  773.6 (766.2..781.8)  246.7 (245.5..257.4)  92.9MiB (92.9MiB..92.9MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      98.2   100.1/238.8/0.00/0.00/435.2/145.8
+mtimes      tar/none         warm   906.2 (903.3..912.0)  766.4 (757.4..772.6)  241.2 (237.2..248.3)  92.9MiB (92.9MiB..92.9MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      98.2   100.1/237.4/0.00/0.00/428.2/140.0
+mtimes      tar/zstd-1       fresh   993.7 (988.4..1009)  850.6 (845.8..867.2)  250.2 (247.9..251.7)     7.4MiB (7.4MiB..7.4MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      98.2    98.6/237.4/0.00/97.8/418.1/142.6
+mtimes      tar/zstd-1       warm     1014 (998.3..1015)  856.7 (853.1..874.4)  256.0 (247.2..265.9)     7.4MiB (7.4MiB..7.4MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      91.7    99.3/239.7/0.00/98.3/419.6/145.3
+mtimes      tar/zstd-3       fresh     1025 (1022..1046)  881.7 (880.4..906.2)  248.5 (247.0..250.9)     7.1MiB (7.1MiB..7.1MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      94.0  100.4/242.9/0.00/115.0/424.7/142.0
+mtimes      tar/zstd-3       warm      1033 (1020..1043)  894.6 (874.9..903.1)  251.3 (244.6..251.9)     7.1MiB (7.1MiB..7.1MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      94.8  100.9/246.0/0.00/115.6/429.3/140.0
+mtimes      digests/nocache  fresh  885.2 (879.2..897.9)  626.5 (618.7..630.6)  251.6 (250.1..264.1)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      95.3    284.7/218.9/93.2/0.00/35.3/253.0
+mtimes      digests/nocache  warm   874.5 (866.3..904.3)  623.8 (619.7..644.5)  246.8 (242.7..256.8)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      95.3    282.7/218.1/93.5/0.00/34.2/248.2
+mtimes      digests/cache    fresh   944.7 (937.7..1151)  684.0 (682.2..895.4)  251.6 (248.9..259.1)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      98.2    342.1/219.4/93.1/0.00/33.7/251.9
+mtimes      digests/cache    warm   948.7 (927.1..964.9)  686.1 (681.7..702.7)  242.1 (241.5..248.2)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      98.2    353.7/219.7/93.3/0.00/35.8/244.3
+total_wall=314.23s  max_client_peak_rss=98.2 MiB  json=results.json
+```
+
+</details>
+
+<details>
+<summary>Raw `run.py` output, `--tree mixed` (harness and receiver 3f9251f7, click to expand)</summary>
+
+```text
+tree=mixed scale=1.0 seed=1 repeats=3 python=3.14.10 receiver=remote(non-loopback)
+scenario     variant          conn               wall(ms)           cli_cpu(ms)              srv_cpu(ms)                        wire_tx                      store_put  req  sent/skip  rss(MiB)  walk/read/hash/cmp/send/wait(ms)
+-----------  ---------------  -----  --------------------  --------------------  -----------------------  -----------------------------  -----------------------------  ---  ---------  --------  --------------------------------
+cold         tar/none         fresh     1948 (1939..2109)  552.2 (531.0..612.5)  1126.0 (1098.5..1155.9)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      33.2    9.23/203.8/0.00/0.00/1720/20.8
+cold         tar/none         warm      1973 (1953..2201)  589.5 (575.0..610.3)  1180.6 (1169.5..1240.1)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      33.2    9.62/221.4/0.00/0.00/1731/20.2
+cold         tar/zstd-1       fresh     1956 (1950..1961)   998.5 (865.0..1006)  1248.1 (1111.6..1299.4)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      34.7   9.35/235.1/0.00/361.4/1322/21.5
+cold         tar/zstd-1       warm      1953 (1943..1956)  917.9 (875.8..944.4)  1208.5 (1192.3..1219.6)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      34.6   8.76/220.6/0.00/339.4/1371/20.9
+cold         tar/zstd-3       fresh     1959 (1950..1961)     1054 (1011..1061)  1042.1 (1027.7..1270.2)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      36.1   9.07/213.3/0.00/457.1/1239/22.6
+cold         tar/zstd-3       warm      1953 (1946..1959)     1083 (1003..1284)  1127.5 (1075.9..1146.7)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      36.2   9.67/237.1/0.00/466.1/1219/21.3
+cold         digests/nocache  fresh     4249 (3988..4331)     1440 (1391..1482)  2509.0 (2408.9..2807.9)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  77.2/400.4/646.1/0.00/1976/919.9
+cold         digests/nocache  warm      4191 (3969..4368)     1432 (1416..1447)  2448.4 (2346.5..2518.0)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  77.1/436.3/646.6/0.00/2022/906.8
+cold         digests/cache    fresh     4124 (3986..4231)     1456 (1432..1481)  2400.0 (2339.7..2519.6)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  84.7/392.7/647.0/0.00/2112/883.8
+cold         digests/cache    warm      4051 (3984..5285)     1433 (1424..1472)  2401.7 (2362.4..3599.5)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  86.0/393.4/647.8/0.00/1950/992.1
+unchanged    tar/none         fresh     1933 (1932..2217)  539.5 (506.2..637.0)     652.9 (641.5..753.0)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      33.2    9.37/199.9/0.00/0.00/1708/14.8
+unchanged    tar/none         warm      1935 (1932..1951)  577.7 (574.3..592.9)     675.2 (615.2..677.1)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      33.2    9.70/212.8/0.00/0.00/1695/14.8
+unchanged    tar/zstd-1       fresh     1962 (1947..2127)  915.5 (913.8..999.4)     730.7 (701.7..808.7)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      34.6   9.58/217.6/0.00/315.6/1390/14.6
+unchanged    tar/zstd-1       warm      1943 (1940..1947)   928.3 (909.0..1028)     731.3 (658.8..760.9)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      34.7   9.13/213.8/0.00/329.5/1381/14.4
+unchanged    tar/zstd-3       fresh     1946 (1944..1949)     1097 (1057..1171)     740.1 (682.1..813.9)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      36.2   9.60/227.4/0.00/463.0/1223/14.4
+unchanged    tar/zstd-3       warm      1945 (1944..1946)     1123 (1116..1454)     745.5 (726.7..818.5)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      36.2   9.67/244.7/0.00/484.4/1203/14.8
+unchanged    digests/nocache  fresh     1417 (1403..1438)  919.6 (910.0..928.5)     483.4 (481.8..505.8)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2  76.8/204.5/646.7/0.00/3.38/485.0
+unchanged    digests/nocache  warm      1465 (1434..1694)  925.6 (906.2..929.8)     531.4 (507.3..532.7)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2  78.9/200.6/646.9/0.00/3.04/534.7
+unchanged    digests/cache    fresh  552.6 (499.7..561.9)     18.7 (18.0..18.9)     531.9 (479.2..534.4)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2    15.6/0.00/0.00/0.00/3.01/534.0
+unchanged    digests/cache    warm   531.9 (504.6..635.3)     18.5 (18.5..18.8)     509.7 (484.1..604.5)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2    15.8/0.00/0.00/0.00/2.59/513.2
+small_edit   tar/none         fresh     1938 (1937..1939)  523.3 (503.1..534.4)     643.6 (622.2..767.3)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      33.2    9.63/196.3/0.00/0.00/1716/18.0
+small_edit   tar/none         warm      1940 (1937..1942)  527.5 (515.2..550.0)     706.5 (624.8..749.2)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      33.2    9.68/196.4/0.00/0.00/1714/18.4
+small_edit   tar/zstd-1       fresh     1947 (1944..1949)   948.4 (890.9..1021)     733.5 (732.1..761.4)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      34.6   8.95/225.0/0.00/327.5/1369/18.2
+small_edit   tar/zstd-1       warm      1945 (1943..1947)  918.6 (895.5..935.5)     733.9 (694.1..829.1)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      34.6   8.83/217.8/0.00/319.5/1383/17.5
+small_edit   tar/zstd-3       fresh     1952 (1951..1956)     1184 (1092..1214)     759.0 (700.4..785.5)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      36.2   9.62/240.0/0.00/493.2/1179/17.8
+small_edit   tar/zstd-3       warm      1952 (1948..1965)     1109 (1064..1179)     829.3 (789.6..834.2)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      36.1   9.27/239.5/0.00/474.4/1208/17.1
+small_edit   digests/nocache  fresh     1418 (1399..1457)  913.3 (908.1..925.3)     502.3 (488.9..529.0)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2  76.4/186.3/646.6/0.00/3.63/504.0
+small_edit   digests/nocache  warm      1472 (1422..1502)  917.6 (896.6..933.4)     516.6 (500.5..536.9)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2  77.0/202.0/646.8/0.00/3.08/520.5
+small_edit   digests/cache    fresh  529.9 (506.7..545.1)     19.2 (19.2..19.3)     509.3 (483.5..523.8)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2    15.8/0.09/0.01/0.00/2.98/511.1
+small_edit   digests/cache    warm   571.0 (510.6..613.8)     19.2 (19.0..19.2)     549.1 (489.5..591.3)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2    15.7/0.08/0.02/0.00/2.76/552.4
+mtimes       tar/none         fresh     1938 (1937..1953)  584.6 (566.8..589.3)     728.5 (649.0..768.2)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      33.2    9.66/210.4/0.00/0.00/1701/16.1
+mtimes       tar/none         warm      1941 (1933..1946)  577.9 (499.0..617.1)     700.1 (635.2..718.8)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      33.2    9.77/210.3/0.00/0.00/1703/16.4
+mtimes       tar/zstd-1       fresh     1944 (1941..1945)  898.6 (881.3..949.6)     812.7 (792.6..851.0)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      34.6   9.10/209.8/0.00/318.4/1391/13.4
+mtimes       tar/zstd-1       warm      1945 (1944..1948)  963.4 (957.8..987.4)     686.8 (667.6..736.5)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      33.2   9.17/235.8/0.00/328.9/1357/14.8
+mtimes       tar/zstd-3       fresh     1957 (1948..1971)     1096 (1093..1118)     719.9 (713.9..754.9)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      36.1   9.66/227.7/0.00/466.6/1236/15.2
+mtimes       tar/zstd-3       warm      1949 (1947..1949)     1091 (1073..1205)     836.6 (683.5..853.4)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      36.2   8.74/235.0/0.00/466.6/1222/14.4
+mtimes       digests/nocache  fresh     1419 (1400..1489)  919.3 (909.4..929.7)     500.6 (479.1..551.8)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  76.6/193.2/647.5/0.00/3.21/503.2
+mtimes       digests/nocache  warm      1411 (1401..1465)  927.3 (896.7..929.4)     501.1 (481.6..532.9)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  78.0/198.4/647.4/0.00/2.96/503.6
+mtimes       digests/cache    fresh     1515 (1424..1599)  927.0 (907.2..938.2)     581.2 (484.8..652.2)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  88.3/188.0/649.0/0.00/3.42/583.4
+mtimes       digests/cache    warm      1426 (1416..1544)  918.9 (904.9..936.2)     517.1 (477.0..604.6)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  86.4/184.3/648.4/0.00/2.95/520.5
+middle_edit  tar/none         fresh     1943 (1935..1950)  567.8 (522.1..644.6)     707.2 (664.5..796.9)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      33.2    9.33/210.7/0.00/0.00/1703/15.7
+middle_edit  tar/none         warm      1936 (1936..1938)  517.4 (501.4..606.4)     716.2 (635.1..740.3)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      33.2    9.55/199.3/0.00/0.00/1711/15.8
+middle_edit  tar/zstd-1       fresh     1944 (1944..1946)  914.1 (880.4..992.7)     753.1 (718.9..880.5)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      34.6   8.75/212.9/0.00/324.0/1382/16.5
+middle_edit  tar/zstd-1       warm      1948 (1943..1951)  901.4 (894.2..953.5)     745.0 (661.7..785.2)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      34.7   9.42/215.1/0.00/320.2/1389/14.6
+middle_edit  tar/zstd-3       fresh     1946 (1945..1952)     1062 (1052..1373)     730.7 (706.2..792.7)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      36.2   9.49/219.6/0.00/474.6/1241/14.9
+middle_edit  tar/zstd-3       warm      1950 (1945..1951)     1078 (1069..1261)     739.6 (694.9..761.1)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      36.2   9.29/232.2/0.00/466.2/1227/14.9
+middle_edit  digests/nocache  fresh     1455 (1445..1777)  923.8 (919.2..930.6)     511.2 (508.5..528.1)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2  76.9/199.9/645.9/0.00/21.5/501.0
+middle_edit  digests/nocache  warm      1468 (1454..1481)  926.3 (902.7..934.4)     514.0 (499.3..541.6)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2  77.4/194.4/646.0/0.00/52.6/501.7
+middle_edit  digests/cache    fresh  567.2 (551.9..697.0)     35.1 (34.2..35.1)     525.6 (493.6..645.6)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2    16.6/3.57/7.69/0.00/29.4/518.8
+middle_edit  digests/cache    warm   541.0 (540.2..544.3)     34.8 (34.5..35.2)     501.5 (495.5..509.8)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2    16.3/3.57/7.66/0.00/22.4/492.7
+front_grow   tar/none         fresh     1937 (1935..1941)  576.8 (544.3..611.2)     717.8 (637.5..718.6)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      33.2    9.63/201.6/0.00/0.00/1710/15.5
+front_grow   tar/none         warm      1933 (1933..1943)  559.3 (556.7..591.0)     676.0 (662.5..719.1)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      33.2    9.80/204.7/0.00/0.00/1703/15.7
+front_grow   tar/zstd-1       fresh     1943 (1941..1945)  902.3 (896.5..933.7)     726.8 (685.6..917.2)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      34.6   9.42/212.3/0.00/324.2/1389/15.2
+front_grow   tar/zstd-1       warm      1944 (1942..1964)  937.3 (889.4..941.5)     796.3 (671.7..821.5)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      34.7   9.63/233.0/0.00/326.0/1360/14.7
+front_grow   tar/zstd-3       fresh     1950 (1949..1950)     1078 (1057..1296)     799.2 (736.6..803.4)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      36.1   9.51/222.5/0.00/466.9/1235/15.2
+front_grow   tar/zstd-3       warm      1945 (1944..2117)     1128 (1046..1139)     748.1 (696.7..753.2)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      36.2   9.40/240.5/0.00/470.6/1210/15.2
+front_grow   digests/nocache  fresh     1463 (1448..1708)  927.9 (914.7..930.9)     505.0 (503.7..523.0)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2  76.8/199.9/646.0/0.00/20.0/506.1
+front_grow   digests/nocache  warm      1490 (1453..1566)  914.2 (901.4..938.5)     539.1 (505.6..566.5)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2  75.8/186.2/646.7/0.00/21.5/539.0
+front_grow   digests/cache    fresh  637.5 (543.1..720.8)     36.4 (35.2..37.7)     563.2 (496.2..658.8)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2    16.5/4.13/7.83/0.00/21.4/559.1
+front_grow   digests/cache    warm   545.6 (542.9..573.3)     35.6 (34.9..36.2)     495.3 (494.9..500.1)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2    15.8/4.07/7.80/0.00/22.7/493.9
+total_wall=695.40s  max_client_peak_rss=36.2 MiB  json=results.json
 ```
 
 </details>
