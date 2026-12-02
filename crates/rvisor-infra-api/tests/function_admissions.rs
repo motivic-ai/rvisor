@@ -1377,3 +1377,84 @@ fn admission_hold_applies_to_current_revision_only() {
         "no new replica may be started for non-current rev 2 after deploying rev 3"
     );
 }
+
+#[test]
+fn queue_sample_staleness_uses_api_receipt_clock() {
+    let h = AdmissionHarness::start();
+    let addr = h.api.local_addr();
+    let stale_ms = u64::try_from(ADMISSION_SAMPLE_STALE.as_millis()).unwrap();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"clock-skew-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":921,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    // Warm up one ready replica.
+    let t0 = BASE_UNIX_MS;
+    h.set_now_ms(t0);
+    let (st, _) = h.admit("clock-skew-fn", &h.key_a, 1);
+    assert_eq!(st, 200);
+    let rep = h.log.list_jobs()[0].job_id;
+    h.place_and_ready(rep);
+
+    // 1. Sample whose `sampled_at_unix_ms` is far in the future (+1 hour):
+    //    status still shows the autoscaler's timestamp, and staleness expires 15 s after receipt.
+    let future_sampled_at = t0 + 3_600_000;
+    let (st, sc) = h.scale_with_sample(1, "clock-skew-fn", 1, 1, 5, future_sampled_at);
+    assert_eq!(st, 200, "body={sc}");
+
+    let (st, st_body) = h.status("clock-skew-fn", &h.key_a);
+    assert_eq!(st, 200, "body={st_body}");
+    assert_eq!(
+        extract_u64_field(status_revision_item(&st_body, 1), "sampled_at_unix_ms"),
+        future_sampled_at,
+        "status must report autoscaler's sampled_at_unix_ms verbatim"
+    );
+
+    h.set_now_ms(t0 + stale_ms - 1);
+    let (st, full) = h.admit("clock-skew-fn", &h.key_a, 1);
+    assert_eq!(st, 429, "sample should still be fresh before 15s: {full}");
+
+    h.set_now_ms(t0 + stale_ms);
+    let (st, ok_stale) = h.admit("clock-skew-fn", &h.key_a, 1);
+    assert_eq!(
+        st, 200,
+        "future-stamped sample must be stale 15s after API receipt: {ok_stale}"
+    );
+
+    // 2. Sample whose `sampled_at_unix_ms` is an hour old, but received just now:
+    //    status shows the hour-old timestamp, and the sample is fresh for 15 s after receipt.
+    let t1 = t0 + 60_000;
+    let past_sampled_at = t1 - 3_600_000;
+    h.set_now_ms(t1);
+    let (st, sc) = h.scale_with_sample(1, "clock-skew-fn", 1, 1, 5, past_sampled_at);
+    assert_eq!(st, 200, "body={sc}");
+
+    let (st, st_body) = h.status("clock-skew-fn", &h.key_a);
+    assert_eq!(st, 200, "body={st_body}");
+    assert_eq!(
+        extract_u64_field(status_revision_item(&st_body, 1), "sampled_at_unix_ms"),
+        past_sampled_at,
+        "status must still report autoscaler's hour-old sampled_at_unix_ms"
+    );
+
+    let (st, full_now) = h.admit("clock-skew-fn", &h.key_a, 1);
+    assert_eq!(
+        st, 429,
+        "hour-old sample received just now must be fresh: {full_now}"
+    );
+
+    h.set_now_ms(t1 + stale_ms - 1);
+    let (st, full_edge) = h.admit("clock-skew-fn", &h.key_a, 1);
+    assert_eq!(st, 429, "body={full_edge}");
+
+    h.set_now_ms(t1 + stale_ms);
+    let (st, ok_after) = h.admit("clock-skew-fn", &h.key_a, 1);
+    assert_eq!(st, 200, "body={ok_after}");
+}

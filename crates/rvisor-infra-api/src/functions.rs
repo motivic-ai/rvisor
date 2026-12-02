@@ -474,12 +474,21 @@ impl FunctionCache {
     }
 }
 
-/// Per-revision in-process queue depth state: the last autoscaler sample plus admitted counts
+/// Per-revision in-process queue depth state: the last autoscaler sample, the API's own
+/// receipt timestamp (`received_at_unix_ms`) used for staleness checks, and admitted counts
 /// accepted by this API process since that sample was stored.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct RevisionQueueState {
     sample: QueueSample,
+    received_at_unix_ms: u64,
     admitted_since_sample: u64,
+}
+
+impl RevisionQueueState {
+    fn fresh_queued(&self, now_ms: u64, stale_ms: u64) -> Option<u64> {
+        let age_ms = now_ms.saturating_sub(self.received_at_unix_ms);
+        (age_ms < stale_ms).then(|| self.sample.queued.saturating_add(self.admitted_since_sample))
+    }
 }
 
 /// Per-revision admission counters reported by `GET /v1/functions/<name>/status`.
@@ -1081,20 +1090,28 @@ impl FunctionPoolStore {
             .map(|state| state.sample)
     }
 
-    fn set_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64, sample: QueueSample) {
+    fn set_last_sample(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        sample: QueueSample,
+        received_at_unix_ms: u64,
+    ) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             (tenant_id, name.to_owned(), revision),
             RevisionQueueState {
                 sample,
+                received_at_unix_ms,
                 admitted_since_sample: 0,
             },
         );
     }
 
     /// Estimate queued depth (`last_sample.queued + admitted_since_sample`) when the revision has
-    /// a sample newer than `stale_ms`. Returns `None` when no fresh sample is available because
-    /// the API has no data client and will not guess.
+    /// a sample received within `stale_ms` on the API's clock. Returns `None` when no fresh
+    /// sample is available because the API has no data client and will not guess.
     fn fresh_estimated_queued(
         &self,
         tenant_id: TenantId,
@@ -1105,17 +1122,7 @@ impl FunctionPoolStore {
     ) -> Option<u64> {
         let guard = self.last_samples.read().unwrap_or_else(|e| e.into_inner());
         let state = guard.get(&(tenant_id, name.to_owned(), revision))?;
-        let age_ms = now_ms.saturating_sub(state.sample.sampled_at_unix_ms);
-        if age_ms < stale_ms {
-            Some(
-                state
-                    .sample
-                    .queued
-                    .saturating_add(state.admitted_since_sample),
-            )
-        } else {
-            None
-        }
+        state.fresh_queued(now_ms, stale_ms)
     }
 
     fn record_admitted_since_sample(
@@ -1149,19 +1156,13 @@ impl FunctionPoolStore {
         {
             let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = guard.get_mut(&key) {
-                if let Some(limit) = max_queued {
-                    let age_ms = now_ms.saturating_sub(state.sample.sampled_at_unix_ms);
-                    if age_ms < stale_ms {
-                        let queued = state
-                            .sample
-                            .queued
-                            .saturating_add(state.admitted_since_sample);
-                        if queued.saturating_add(count) > limit {
-                            drop(guard);
-                            self.record_rejected(tenant_id, name, revision, count);
-                            return Err(queued);
-                        }
-                    }
+                if let Some(limit) = max_queued
+                    && let Some(queued) = state.fresh_queued(now_ms, stale_ms)
+                    && queued.saturating_add(count) > limit
+                {
+                    drop(guard);
+                    self.record_rejected(tenant_id, name, revision, count);
+                    return Err(queued);
                 }
                 state.admitted_since_sample = state.admitted_since_sample.saturating_add(count);
             }
@@ -2611,9 +2612,13 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                         return Ok(HandlerStep::RetryCas);
                     }
                 }
-                state
-                    .functions
-                    .set_last_sample(tenant_id, name, revision, sample);
+                state.functions.set_last_sample(
+                    tenant_id,
+                    name,
+                    revision,
+                    sample,
+                    state.now_unix_ms(),
+                );
                 return Ok(HandlerStep::Done(scale_ok_response(
                     revision,
                     clamped_desired,
@@ -2656,9 +2661,13 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                 }
                 let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
                 if active_after == clamped_desired {
-                    state
-                        .functions
-                        .set_last_sample(tenant_id, name, revision, sample);
+                    state.functions.set_last_sample(
+                        tenant_id,
+                        name,
+                        revision,
+                        sample,
+                        state.now_unix_ms(),
+                    );
                     return Ok(HandlerStep::Done(scale_ok_response(
                         revision,
                         clamped_desired,
@@ -2723,9 +2732,13 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                             .collect()
                     })
                     .unwrap_or_default();
-                state
-                    .functions
-                    .set_last_sample(tenant_id, name, revision, sample);
+                state.functions.set_last_sample(
+                    tenant_id,
+                    name,
+                    revision,
+                    sample,
+                    state.now_unix_ms(),
+                );
                 Ok(HandlerStep::Done(scale_ok_response(
                     revision,
                     clamped_desired,
