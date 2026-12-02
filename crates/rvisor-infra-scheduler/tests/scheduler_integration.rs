@@ -4270,8 +4270,11 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
     };
     assert_eq!(item.job_id, job_id);
 
-    drop(w1);
+    // The scheduler goes first, as in a restart. A session that ends while its scheduler
+    // still runs unregisters the worker from the log, and the next scheduler would then give
+    // the same identity a new id, under which it could not report for the placement.
     drop(sched1);
+    drop(w1);
 
     let fail_queries = Arc::new(AtomicBool::new(fault == RestartFault::ListJobsAndQuery));
     let fail_queries_bg = Arc::clone(&fail_queries);
