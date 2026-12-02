@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -205,6 +205,9 @@ pub struct DataServiceConfig {
     /// is dropped by [`DataService::tick_reaper`]. Defaults to
     /// [`DEFAULT_DICT_SCAN_INDEX_IDLE_MS`] (60,000 ms).
     pub dict_scan_index_idle_ms: u64,
+    /// Sum what durable writes spend waiting for an object's gate and in the log's commit
+    /// ([`DataService::durable_timing`]). Off by default: two clock reads per gate and commit.
+    pub time_durable_writes: bool,
 }
 
 impl Default for DataServiceConfig {
@@ -223,6 +226,7 @@ impl Default for DataServiceConfig {
             raft_max_snapshot_bytes: DEFAULT_RAFT_MAX_SNAPSHOT_BYTES,
             blackout_failure_threshold: DEFAULT_BLACKOUT_FAILURE_THRESHOLD,
             dict_scan_index_idle_ms: DEFAULT_DICT_SCAN_INDEX_IDLE_MS,
+            time_durable_writes: false,
         }
     }
 }
@@ -583,8 +587,27 @@ struct RaftCompactionTracker {
 }
 
 /// Core multi-primitive data service.
+/// What durable writes spent waiting for an object's gate and in `DataLog::append` /
+/// `append_batch` (in Raft mode, the whole replicated commit), summed since start.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct DurableTiming {
+    pub gate_waits: u64,
+    pub gate_wait_ns: u64,
+    pub commits: u64,
+    pub commit_ns: u64,
+}
+
+#[derive(Default)]
+struct DurableTimingCounters {
+    gate_waits: AtomicU64,
+    gate_wait_ns: AtomicU64,
+    commits: AtomicU64,
+    commit_ns: AtomicU64,
+}
+
 pub struct DataService {
     cfg: DataServiceConfig,
+    durable_timing: DurableTimingCounters,
     log: Arc<dyn DataLog>,
     spiller: BlobSpiller,
     clock: Arc<dyn Clock>,
@@ -632,6 +655,7 @@ impl DataService {
 
         let svc = Self {
             cfg,
+            durable_timing: DurableTimingCounters::default(),
             log,
             spiller,
             clock,
@@ -1460,9 +1484,46 @@ impl DataService {
         self.log.is_replicated()
     }
 
+    fn durable_gate<'a>(&self, entry: &'a ObjectEntry) -> MutexGuard<'a, ()> {
+        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(started) = started {
+            let t = &self.durable_timing;
+            t.gate_waits.fetch_add(1, Ordering::Relaxed);
+            t.gate_wait_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        gate
+    }
+
+    fn timed_commit<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let res = commit();
+        if let Some(started) = started {
+            let t = &self.durable_timing;
+            t.commits.fetch_add(1, Ordering::Relaxed);
+            t.commit_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    pub fn durable_timing(&self) -> DurableTiming {
+        let t = &self.durable_timing;
+        DurableTiming {
+            gate_waits: t.gate_waits.load(Ordering::Relaxed),
+            gate_wait_ns: t.gate_wait_ns.load(Ordering::Relaxed),
+            commits: t.commits.load(Ordering::Relaxed),
+            commit_ns: t.commit_ns.load(Ordering::Relaxed),
+        }
+    }
+
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
         CONFIRMED.set(true);
-        let idx = self.log.append(wal_payload)?;
+        let idx = self.timed_commit(|| self.log.append(wal_payload))?;
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
             if idx > *applied {
@@ -1474,7 +1535,7 @@ impl DataService {
 
     fn commit_wal_batch(&self, wal_payloads: &[Vec<u8>]) -> Result<u64, DataError> {
         CONFIRMED.set(true);
-        let indices = self.log.append_batch(wal_payloads)?;
+        let indices = self.timed_commit(|| self.log.append_batch(wal_payloads))?;
         let last_idx = indices.last().copied().unwrap_or(0);
         if self.log.is_replicated() && last_idx > 0 {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -1492,7 +1553,7 @@ impl DataService {
             return;
         }
         loop {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(entry);
             entry.pending_applies.wait_empty();
             let seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
             if seqs.is_empty() {
@@ -1529,7 +1590,7 @@ impl DataService {
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, DataError> {
         if self.log.is_replicated() {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(entry);
             entry.pending_applies.wait_empty();
             self.ensure_object_logged(entry)?;
             if wal_prefix.is_empty() {
@@ -1551,7 +1612,7 @@ impl DataService {
         //   `fdatasync`, then drain ALL synced slots in one shot via `drain_synced`!
         let result_cell: Arc<(AtomicBool, Mutex<Option<R>>)>;
         let (wal_idx, sync_tok) = {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(entry);
             self.ensure_object_logged(entry)?;
             let (idx, tok) = if wal_prefix.is_empty() {
                 self.log.append_enqueue(wal_payload)?
@@ -2550,7 +2611,7 @@ impl DataService {
         // `durable_gate` so concurrent burst threads don't serialize on encoding/allocation.
         let needs_gate_for_encode = entry.meta.kind == ObjectKind::Queue;
         let maybe_gate = if needs_gate_for_encode {
-            Some(entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner()))
+            Some(self.durable_gate(&entry))
         } else {
             None
         };
@@ -2733,7 +2794,7 @@ impl DataService {
 
         let _gate = match maybe_gate {
             Some(g) => g,
-            None => entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner()),
+            None => self.durable_gate(&entry),
         };
         if let Err(err) = self.ensure_object_logged(&entry) {
             drop(_gate);
@@ -4170,7 +4231,7 @@ impl DataService {
         };
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable && !stored.is_empty() {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             if let Err(err) = self.ensure_object_logged(&entry) {
                 return (Err(err), recycled);
@@ -4279,7 +4340,7 @@ impl DataService {
             };
             loop {
                 {
-                    let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    let _gate = self.durable_gate(&entry);
                     entry.pending_applies.wait_empty();
                     out.clear();
                     let fast_pin = queue.peek_fast_path_into_writer(
@@ -4384,7 +4445,7 @@ impl DataService {
         };
         let durable = durable_flag || entry.meta.durable_default;
         let acked = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             let ack_pin = queue.peek_ack_seqs(&dids);
             if !ack_pin.is_empty() {
@@ -4786,7 +4847,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
                 DictCasPreview::Mismatch { version, current } => crate::proto::DictCasResp {
@@ -5007,7 +5068,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let new_version = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             dict.validate_tx(&read_checks)?;
             self.ensure_object_logged(&entry)?;
@@ -5094,7 +5155,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let (cleared, version) = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             if dict.is_empty() {
                 (0, dict.version())
@@ -5163,7 +5224,7 @@ impl DataService {
                     c.add(delta)
                 })??
             } else {
-                let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let _gate = self.durable_gate(&entry);
                 entry.pending_applies.wait_empty();
                 counter.validate_add(delta)?;
                 self.ensure_object_logged(&entry)?;
@@ -5239,7 +5300,7 @@ impl DataService {
 
         let durable = durable_flag || entry.meta.durable_default;
         let (prev, val) = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             counter.validate_set(value)?;
             self.ensure_object_logged(&entry)?;
@@ -5289,7 +5350,7 @@ impl DataService {
 
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             match counter.preview_cas(expected, new_value)? {
                 CounterCasPreview::Mismatch(cur) => crate::proto::CounterCasResp {
@@ -5388,7 +5449,7 @@ impl DataService {
                     .unwrap_or_else(|e| e.into_inner())
                     .validate_active_session(sid, self.clock.now_ms())?;
             }
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             let _commit_guard = lock.begin_commit_guard();
             match lock.preview_acquire(
                 holder_id,
@@ -5485,7 +5546,7 @@ impl DataService {
                 .unwrap_or_else(|e| e.into_inner())
                 .validate_active_session(sid, self.clock.now_ms())?;
         }
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         let _commit_guard = lock.begin_commit_guard();
         let now_ms = self.clock.now_ms();
         let _ = lock.preview_release(holder_id, fencing_token, now_ms)?;
@@ -5548,7 +5609,7 @@ impl DataService {
                 .unwrap_or_else(|e| e.into_inner())
                 .validate_active_session(sid, self.clock.now_ms())?;
         }
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         let _commit_guard = lock.begin_commit_guard();
         let plan = lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
 
@@ -5636,7 +5697,7 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         // Validate token & unresolved state BEFORE spilling blob or mutating/waking waiters!
         fut.validate_resolve(write_token)?;
         let stored = self.spiller.store_slice(val_slice)?;
@@ -5741,7 +5802,7 @@ impl DataService {
         // Persist new subscriber registrations BEFORE mutating `subscribers`, then release
         // `durable_gate` BEFORE blocking in `wait_delivery` so `FutureResolve` never deadlocks!
         let (delivery_id, already_acked) = {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             match fut.plan_subscriber(read_token, subscriber_id)? {
                 FutureSubscribePlan::Existing { delivery_id, acked } => (delivery_id, acked),
                 FutureSubscribePlan::New { delivery_id } => {
@@ -5818,7 +5879,7 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         let acked = if fut.can_ack_notification(delivery_id) {
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24);
@@ -5903,7 +5964,7 @@ impl DataService {
         };
 
         let merged = if entry.meta.durable_default {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             if dict.would_merge_any(&deltas) {
                 self.ensure_object_logged(&entry)?;
@@ -5984,7 +6045,7 @@ impl DataService {
         };
 
         let merged_value = if entry.meta.durable_default && !slots.is_empty() {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24 + slots.len() * 20);

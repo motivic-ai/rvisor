@@ -1071,6 +1071,7 @@ impl<P: Platform> MmManager<P> {
         as_handle: Handle<AddressSpace>,
     ) -> Result<(), MmError> {
         let slot = self.get_slot(as_handle)?;
+        self.platform_agrees(&slot)?;
 
         // Step 1: Under AddressSpaceMapping (40, read), collect all distinct mapped FileContents.
         let mapped_fcs: BTreeSet<Handle<FileContent>> = {
@@ -2919,11 +2920,12 @@ impl<P: Platform> MmManager<P> {
                     && let Err(e) = self
                         .platform
                         .unmap(as_slot.platform_space, run.guest_range())
-                    && first_err.is_none()
                 {
-                    first_err = Some(MmError::from(e));
+                    first_err.get_or_insert(MmError::from(e));
+                    as_slot.hold_unconfirmed(run.slice);
+                } else {
+                    slices_to_release.push(run.slice);
                 }
-                slices_to_release.push(run.slice);
             }
             drop(active_w);
         }

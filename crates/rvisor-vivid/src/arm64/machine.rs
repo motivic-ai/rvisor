@@ -19,7 +19,9 @@ use crate::mem::{GuestAddress, GuestMemory};
 use crate::output::lock_unpoison;
 use crate::serial::Serial8250;
 
-pub use crate::machine::{ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit};
+pub use crate::machine::{
+    AgentChannelConfig, ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit,
+};
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 
 /// A validated, loaded arm64 Vivid machine whose vCPUs have not yet been started.
@@ -372,6 +374,7 @@ mod tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );
@@ -389,6 +392,7 @@ mod tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );

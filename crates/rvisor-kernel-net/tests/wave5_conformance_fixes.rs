@@ -16,7 +16,7 @@ use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_UNSPEC, DeferredActions, IPPROTO_TCP, MsgFlags, SOCK_DGRAM, SOL_SOCKET,
     WaitToken, net_errno,
 };
-use rvisor_kernel_net::addr::{SandboxId, SandboxNetworkIdentity};
+use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::iface::{DEFAULT_ETH0_MTU, InterfaceTable};
 use rvisor_kernel_net::netlink::wire::{
     FR_ACT_TO_TBL, IfInfoMsg, NETLINK_ROUTE, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REQUEST, NLMSG_DONE,
@@ -30,7 +30,7 @@ use rvisor_kernel_net::tcp::{TCP_LINGER2, TCP_QUICKACK};
 use rvisor_kernel_net::vfs_seam::NetlinkTable;
 
 fn test_ifaces() -> InterfaceTable {
-    let ident = SandboxNetworkIdentity::new_default(SandboxId::new(1, 42));
+    let ident = SandboxNetworkIdentity::new_default(JobId::new(1, 42));
     InterfaceTable::new_sandbox_default(ident, DEFAULT_ETH0_MTU)
 }
 
@@ -259,7 +259,7 @@ fn netlink_getrule_dump_and_multicast_enobufs() {
 
 #[test]
 fn tcp_linger2_and_small_buffer_getsockopt_truncation() {
-    let stack = NetStack::new_default(SandboxId::new(1, 55));
+    let stack = NetStack::new_default(JobId::new(1, 55));
     let sock = stack.tcp_socket(AF_INET).unwrap();
 
     // Default TCP_LINGER2 is 60s.
