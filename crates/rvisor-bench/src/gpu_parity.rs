@@ -28,8 +28,8 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1651,11 +1651,82 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
 }
 
 /// The clone phase orders the source's launches, the clone's and the harness's own readings by
-/// the wall clock, as the rest of the scoreboard does. The row fails when a stream sees realtime
-/// move against its monotonic clock between two of its stamps, or when the harness reads a line
-/// at a wall-clock time that disagrees with the line's own. A step that falls between all the
-/// stamps of every stream, or is smaller than this, is not seen.
+/// the wall clock, as the rest of the scoreboard does. The row fails when the host's wall clock
+/// moves by more than this against its monotonic clock between two samples of a `ClockWatch`
+/// that runs from before the source starts, when a probe's realtime moves by more than this
+/// against its monotonic clock between two of its stamps, or when the harness reads a line at a
+/// wall-clock time further than this from the line's own. A step no larger than this, one that
+/// comes and goes between two samples, and a probe clock that is wrong by the time its line
+/// spent on the way are not seen.
 const CLOCK_STEP_LIMIT: Duration = Duration::from_millis(100);
+
+/// The lowest and highest wall-clock minus monotonic reading of the host, sampled every 10 ms
+/// until dropped.
+struct ClockWatch {
+    stop: Arc<AtomicBool>,
+    range: Arc<Mutex<Option<(i128, i128)>>>,
+    t0: Instant,
+}
+
+impl ClockWatch {
+    fn start() -> Self {
+        let watch = Self {
+            stop: Arc::default(),
+            range: Arc::default(),
+            t0: Instant::now(),
+        };
+        let (stop, range, t0) = (Arc::clone(&watch.stop), Arc::clone(&watch.range), watch.t0);
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                sample_clock(t0, &range);
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        watch
+    }
+
+    fn check(&self) -> Result<(), String> {
+        sample_clock(self.t0, &self.range);
+        check_clock_range(*self.range.lock().map_err(|_| "clock watch lock poisoned")?)
+    }
+}
+
+impl Drop for ClockWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A sample whose two monotonic readings are more than a millisecond apart is left out.
+fn sample_clock(t0: Instant, range: &Mutex<Option<(i128, i128)>>) {
+    let (before, real_ns, after) = (t0.elapsed(), realtime_ns(), t0.elapsed());
+    if after - before > Duration::from_millis(1) {
+        return;
+    }
+    if let Ok(mut range) = range.lock() {
+        *range = Some(widen(
+            *range,
+            i128::from(real_ns) - before.as_nanos() as i128,
+        ));
+    }
+}
+
+fn widen(range: Option<(i128, i128)>, offset: i128) -> (i128, i128) {
+    range.map_or((offset, offset), |(lo, hi)| {
+        (lo.min(offset), hi.max(offset))
+    })
+}
+
+fn check_clock_range(range: Option<(i128, i128)>) -> Result<(), String> {
+    match range {
+        None => Err("the host's clocks were not sampled during the row".to_owned()),
+        Some((lo, hi)) if (hi - lo).unsigned_abs() > CLOCK_STEP_LIMIT.as_nanos() => Err(format!(
+            "the host's wall clock moved by {} ns against its monotonic clock during the row",
+            hi - lo
+        )),
+        Some(_) => Ok(()),
+    }
+}
 
 fn check_steady_clock(
     what: &str,
@@ -1667,7 +1738,7 @@ fn check_steady_clock(
         let step = offset - *first.get_or_insert(offset);
         if step.unsigned_abs() > CLOCK_STEP_LIMIT.as_nanos() {
             return Err(format!(
-                "realtime moved by {step} ns against the monotonic clock on {what} during the clone"
+                "realtime less monotonic changed by {step} ns on {what} during the clone"
             ));
         }
     }
@@ -1779,6 +1850,7 @@ enum RestoreTarget<'a> {
     Clone {
         row: &'a mut RunRow,
         source: &'a StampedLog,
+        clock: &'a ClockWatch,
     },
 }
 
@@ -1828,7 +1900,7 @@ fn restore_warden(
     let dest = session.pid();
     let disk_read_bytes = tree_sum(dest, "io", "read_bytes:");
     match target {
-        RestoreTarget::Clone { row, source } => {
+        RestoreTarget::Clone { row, source, clock } => {
             row.set("clone_to_ready_ms", ready_ms);
             row.set("clone_to_verified_ms", ms_between(request, verified));
             row.set("clone_helper_resume_ms", helper_ms);
@@ -1857,22 +1929,13 @@ fn restore_warden(
                 "clone_device_used_bytes",
                 device_used_bytes(ctx.gpu_uuid, Duration::from_secs(10))? as f64,
             );
-            let sampled = (t0.elapsed(), realtime_ns());
             wait_clone_launch(
                 &log,
                 log_len(&log),
-                sampled.1,
+                realtime_ns(),
                 "a clone launch after the device memory sample",
             )?;
-            let harness = [
-                (Duration::ZERO, request),
-                sampled,
-                (t0.elapsed(), realtime_ns()),
-            ];
-            check_steady_clock(
-                "the harness",
-                harness.map(|(mono, real)| (mono.as_nanos() as u64, real)),
-            )?;
+            clock.check()?;
             let lines = log.lock().map_err(|_| "probe log lock poisoned")?;
             check_clocks("the clone", &lines)?;
         }
@@ -2104,6 +2167,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         })
         .map_err(|e| format!("put cold boot spec: {e}"))?;
 
+    let clock = ctx.config.clone_live.then(ClockWatch::start);
     let (mut broker1, mut s1) = spawn_warden(ctx, tmp.path(), 1)?;
     s1.send(
         &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
@@ -2141,7 +2205,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
             Ok(0.0)
         }
     };
-    if ctx.config.clone_live {
+    if let Some(clock) = &clock {
         let (used, total) = device_used_and_total_bytes(ctx.gpu_uuid)?;
         if clone_fits(row, used, device_bytes, total) {
             drop_caches()?;
@@ -2152,7 +2216,11 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
                 JobId::new(22, 200 + run as u64),
                 live_committed.manifest,
                 last_seq_before(&log_snapshot(&log1), live.request)?,
-                RestoreTarget::Clone { row, source: &log1 },
+                RestoreTarget::Clone {
+                    row,
+                    source: &log1,
+                    clock,
+                },
             )
             .map_err(|e| format!("live snapshot clone: {e}"))?;
         }
@@ -2902,6 +2970,19 @@ mod tests {
         );
         assert!(check_steady_clock("x", [(5, 1_000), (9, 1_005 + limit)]).is_err());
         assert!(check_steady_clock("x", [(5, 1_000 + limit), (9, 1_003)]).is_err());
+
+        // The host's own samples: the spread between any two, in either order.
+        let range = [7, 7 + i128::from(limit), 9]
+            .into_iter()
+            .fold(None, |range, offset| Some(widen(range, offset)));
+        assert_eq!(check_clock_range(range), Ok(()));
+        let error = check_clock_range(Some(widen(range, 6))).unwrap_err();
+        assert!(error.contains("the host's wall clock moved by"), "{error}");
+        assert!(check_clock_range(Some(widen(range, 8 + i128::from(limit)))).is_err());
+        assert!(check_clock_range(None).is_err());
+        let watch = ClockWatch::start();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(watch.check(), Ok(()));
 
         // The clone's check is stamped 12 s back; its next launch is not.
         let clone = [
