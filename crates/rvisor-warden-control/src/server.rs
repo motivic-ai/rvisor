@@ -217,7 +217,7 @@ impl ControlHandle {
 
             let mut targets = Vec::with_capacity(state.clients.len());
             for entry in state.clients.values_mut() {
-                if !entry.guest_ready_sent && entry.negotiated_version.is_some_and(|v| v >= 2) {
+                if !entry.guest_ready_sent && entry.negotiated_version.is_some() {
                     entry.guest_ready_sent = true;
                     targets.push(Arc::clone(&entry.conn));
                 }
@@ -1012,8 +1012,8 @@ fn handle_client_message(
                 let can_replay =
                     matches!(state.lifecycle, LifecycleState::Running) && state.guest_ready;
                 let guest_ready_frame = if let Some(entry) = state.clients.get_mut(&client_id) {
-                    let version = *entry.negotiated_version.get_or_insert(header.version);
-                    if can_replay && !entry.guest_ready_sent && version >= 2 {
+                    entry.negotiated_version.get_or_insert(header.version);
+                    if can_replay && !entry.guest_ready_sent {
                         entry.guest_ready_sent = true;
                         WardenControlMessage::GuestReady.encode_frame(0).ok()
                     } else {
@@ -1151,9 +1151,8 @@ fn handle_client_message(
                 }
                 let guest_ready_frame = {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let can_replay = negotiated_protocol_version >= 2
-                        && matches!(state.lifecycle, LifecycleState::Running)
-                        && state.guest_ready;
+                    let can_replay =
+                        matches!(state.lifecycle, LifecycleState::Running) && state.guest_ready;
                     if let Some(entry) = state.clients.get_mut(&client_id) {
                         entry.negotiated_version = Some(negotiated_protocol_version);
                         if can_replay && !entry.guest_ready_sent {

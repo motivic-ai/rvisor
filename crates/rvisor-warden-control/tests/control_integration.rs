@@ -1805,8 +1805,8 @@ fn wait_connected_clients(server: &WardenControlServer, expected: usize) {
 }
 
 #[test]
-fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_v2_hello() {
-    let tmp = TempDir::new("rvisor-wc-guest-ready-idle-v2");
+fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
+    let tmp = TempDir::new("rvisor-wc-guest-ready-idle-hello");
     for iter in 0..10u64 {
         let sock_path = tmp.0.join(format!("warden-{iter}.sock"));
         let server = WardenControlServer::bind(&sock_path).unwrap();
@@ -1839,20 +1839,21 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_v2_hello() 
             (2, WardenControlMessage::Status(WardenStatus::Running))
         );
 
-        let hello = WardenControlMessage::Hello {
-            min_protocol_version: 1,
-            max_protocol_version: 2,
-        }
-        .encode_frame_with_version(1, 10)
+        write_frame(
+            &mut idle,
+            10,
+            &WardenControlMessage::Hello {
+                min_protocol_version: PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
+            },
+        )
         .unwrap();
-        idle.write_all(&hello).unwrap();
-
         assert_eq!(
             recv_msg(&mut idle),
             (
                 10,
                 WardenControlMessage::HelloAck {
-                    negotiated_protocol_version: 2,
+                    negotiated_protocol_version: PROTOCOL_VERSION,
                 }
             ),
             "iter {iter}"
@@ -1878,81 +1879,11 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_v2_hello() 
     }
 }
 
+/// A client that has sent a frame is in the broadcast. One that has sent nothing gets
+/// `GuestReady` once, after the answer to its first frame.
 #[test]
-fn guest_ready_idle_client_negotiating_v1_never_receives_guest_ready() {
-    let tmp = TempDir::new("rvisor-wc-guest-ready-idle-v1");
-    for iter in 0..10u64 {
-        let sock_path = tmp.0.join(format!("warden-{iter}.sock"));
-        let server = WardenControlServer::bind(&sock_path).unwrap();
-
-        let mut starter = connect_client(&sock_path);
-        write_frame(
-            &mut starter,
-            1,
-            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
-        )
-        .unwrap();
-        let _ = server
-            .recv_command_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
-        server.notify_ready().unwrap();
-        assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
-
-        let mut idle_v1 = connect_client(&sock_path);
-        wait_connected_clients(&server, 2);
-
-        server.notify_guest_ready().unwrap();
-        assert_eq!(
-            recv_msg(&mut starter),
-            (0, WardenControlMessage::GuestReady)
-        );
-        write_frame(&mut starter, 2, &WardenControlMessage::QueryStatus).unwrap();
-        assert_eq!(
-            recv_msg(&mut starter),
-            (2, WardenControlMessage::Status(WardenStatus::Running))
-        );
-
-        let v1_hello = WardenControlMessage::Hello {
-            min_protocol_version: 1,
-            max_protocol_version: 1,
-        }
-        .encode_frame_with_version(1, 20)
-        .unwrap();
-        idle_v1.write_all(&v1_hello).unwrap();
-        assert_eq!(
-            recv_msg(&mut idle_v1),
-            (
-                20,
-                WardenControlMessage::HelloAck {
-                    negotiated_protocol_version: 1,
-                }
-            ),
-            "iter {iter}"
-        );
-
-        let v1_query = WardenControlMessage::QueryStatus
-            .encode_frame_with_version(1, 21)
-            .unwrap();
-        idle_v1.write_all(&v1_query).unwrap();
-        assert_eq!(
-            recv_msg(&mut idle_v1),
-            (21, WardenControlMessage::Status(WardenStatus::Running)),
-            "iter {iter}"
-        );
-
-        write_frame(&mut idle_v1, 22, &WardenControlMessage::QueryStatus).unwrap();
-        assert_eq!(
-            recv_msg(&mut idle_v1),
-            (22, WardenControlMessage::Status(WardenStatus::Running)),
-            "iter {iter}"
-        );
-    }
-}
-
-#[test]
-fn guest_ready_query_status_without_hello_respects_frame_version() {
-    let tmp = TempDir::new("rvisor-wc-guest-ready-query-only");
+fn guest_ready_reaches_a_client_only_after_its_first_frame() {
+    let tmp = TempDir::new("rvisor-wc-guest-ready-first-frame");
     let sock_path = tmp.0.join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
@@ -1970,105 +1901,36 @@ fn guest_ready_query_status_without_hello_respects_frame_version() {
     server.notify_ready().unwrap();
     assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
 
-    let mut early_v1 = connect_client(&sock_path);
-    early_v1
-        .write_all(
-            &WardenControlMessage::QueryStatus
-                .encode_frame_with_version(1, 30)
-                .unwrap(),
-        )
-        .unwrap();
+    let mut early = connect_client(&sock_path);
+    write_frame(&mut early, 30, &WardenControlMessage::QueryStatus).unwrap();
     assert_eq!(
-        recv_msg(&mut early_v1),
+        recv_msg(&mut early),
         (30, WardenControlMessage::Status(WardenStatus::Running))
     );
-
-    let mut idle_v1 = connect_client(&sock_path);
-    let mut idle_v2 = connect_client(&sock_path);
-    wait_connected_clients(&server, 4);
+    let mut idle = connect_client(&sock_path);
+    wait_connected_clients(&server, 3);
 
     server.notify_guest_ready().unwrap();
     assert_eq!(
         recv_msg(&mut starter),
         (0, WardenControlMessage::GuestReady)
     );
-    write_frame(&mut starter, 2, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(recv_msg(&mut early), (0, WardenControlMessage::GuestReady));
+    write_frame(&mut early, 31, &WardenControlMessage::QueryStatus).unwrap();
     assert_eq!(
-        recv_msg(&mut starter),
-        (2, WardenControlMessage::Status(WardenStatus::Running))
-    );
-
-    early_v1
-        .write_all(
-            &WardenControlMessage::QueryStatus
-                .encode_frame_with_version(1, 31)
-                .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(
-        recv_msg(&mut early_v1),
+        recv_msg(&mut early),
         (31, WardenControlMessage::Status(WardenStatus::Running))
     );
 
-    idle_v1
-        .write_all(
-            &WardenControlMessage::QueryStatus
-                .encode_frame_with_version(1, 40)
-                .unwrap(),
-        )
-        .unwrap();
+    write_frame(&mut idle, 60, &WardenControlMessage::QueryStatus).unwrap();
     assert_eq!(
-        recv_msg(&mut idle_v1),
-        (40, WardenControlMessage::Status(WardenStatus::Running))
-    );
-    idle_v1
-        .write_all(
-            &WardenControlMessage::QueryStatus
-                .encode_frame_with_version(1, 41)
-                .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(
-        recv_msg(&mut idle_v1),
-        (41, WardenControlMessage::Status(WardenStatus::Running))
-    );
-
-    let mut late_v1 = connect_client(&sock_path);
-    late_v1
-        .write_all(
-            &WardenControlMessage::QueryStatus
-                .encode_frame_with_version(1, 50)
-                .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(
-        recv_msg(&mut late_v1),
-        (50, WardenControlMessage::Status(WardenStatus::Running))
-    );
-    late_v1
-        .write_all(
-            &WardenControlMessage::QueryStatus
-                .encode_frame_with_version(1, 51)
-                .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(
-        recv_msg(&mut late_v1),
-        (51, WardenControlMessage::Status(WardenStatus::Running))
-    );
-
-    write_frame(&mut idle_v2, 60, &WardenControlMessage::QueryStatus).unwrap();
-    assert_eq!(
-        recv_msg(&mut idle_v2),
+        recv_msg(&mut idle),
         (60, WardenControlMessage::Status(WardenStatus::Running))
     );
+    assert_eq!(recv_msg(&mut idle), (0, WardenControlMessage::GuestReady));
+    write_frame(&mut idle, 61, &WardenControlMessage::QueryStatus).unwrap();
     assert_eq!(
-        recv_msg(&mut idle_v2),
-        (0, WardenControlMessage::GuestReady)
-    );
-    write_frame(&mut idle_v2, 61, &WardenControlMessage::QueryStatus).unwrap();
-    assert_eq!(
-        recv_msg(&mut idle_v2),
+        recv_msg(&mut idle),
         (61, WardenControlMessage::Status(WardenStatus::Running))
     );
 }
