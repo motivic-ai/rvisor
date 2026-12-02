@@ -47,9 +47,9 @@ use crate::directory::{DirectoryError, normalize_dns_label};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TENANT_ID, SnapshotOpError, TerminateOpError, execute_snapshot, execute_terminate,
-    extract_placement_ids, format_job_id, generate_request_id, job_tier_str, manifest_allowed,
-    manifest_not_found, now_unix_ms, resume_target,
+    DEFAULT_TENANT_ID, NotResumable, SnapshotOpError, TerminateOpError, execute_snapshot,
+    execute_terminate, extract_placement_ids, format_job_id, generate_request_id, job_tier_str,
+    manifest_allowed, manifest_not_found, now_unix_ms, resume_target,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -243,9 +243,12 @@ impl ApiRpcHandler {
                         format!("sandbox {} not found", format_job_id(req.job_id)),
                     )
                 })?;
-            target
-                .resumable()
-                .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
+            target.resumable().map_err(|refusal| match refusal {
+                NotResumable::NoSnapshot(msg) => RpcError::new(StatusCode::InvalidArgument, msg),
+                NotResumable::UnsupportedRuntime(msg) => {
+                    RpcError::new(StatusCode::Unimplemented, msg)
+                }
+            })?;
             job_req = target.apply(job_req);
         }
         if !manifest_allowed(&self.state, &job_req)

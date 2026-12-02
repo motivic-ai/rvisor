@@ -3933,6 +3933,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(elf),
         )
@@ -4016,6 +4017,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut kernel,
             )
@@ -4067,6 +4069,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut kernel,
             )
@@ -4126,6 +4129,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -4191,6 +4195,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4231,6 +4236,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4277,6 +4283,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4309,6 +4316,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4347,6 +4355,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4710,6 +4719,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(elf),
         )
@@ -4960,6 +4970,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(spin_elf.clone()),
             )
@@ -4995,6 +5006,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(spin_elf),
             )
@@ -5264,6 +5276,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -5338,6 +5351,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -5497,6 +5511,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -5706,6 +5721,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             }
         };
 
@@ -6570,6 +6586,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(make_block(&guest.disk, true, 64)),
                 output_capacity: 8192,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf.clone()),
         )
@@ -6597,6 +6614,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 64)),
             output_capacity: 8192,
+            agent_channel: None,
         };
 
         let check_refused = |cfg: MachineConfig, blob: &[u8], expected_field: &'static str| {
@@ -6687,6 +6705,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(spin_elf),
         )
@@ -6820,6 +6839,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(make_block(&guest.disk, true, 16)),
                 output_capacity: 8192,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -6855,6 +6875,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 8192,
+            agent_channel: None,
         };
 
         // 2a. Every truncation length 0..state.len() is refused without panic.
@@ -6991,6 +7012,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 1024 * 1024,
+            agent_channel: None,
         };
 
         let mut all_console_bytes: Vec<u8> = Vec::new();
@@ -7457,6 +7479,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 4096,
+            agent_channel: None,
         };
 
         let mut machine = X86_64Machine::start(make_cfg(), &mut Cursor::new(guest.elf))
@@ -7774,6 +7797,7 @@ mod mapped_restore_tests {
             },
             root_disk: None,
             output_capacity: 4096,
+            agent_channel: None,
         }
     }
 
@@ -8729,6 +8753,7 @@ mod serial_restore_test {
             },
             root_disk: None,
             output_capacity: 4096,
+            agent_channel: None,
         };
 
         let mut machine = MachineGuard::new(
