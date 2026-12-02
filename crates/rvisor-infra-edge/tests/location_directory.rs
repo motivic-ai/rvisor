@@ -358,6 +358,31 @@ fn a_full_cache_evicts_a_remembered_404_before_an_older_location() {
 }
 
 #[test]
+fn a_full_cache_evicts_an_expired_404_before_a_stale_location_in_backoff() {
+    let h = Harness::configured(
+        LocationDirectoryConfig {
+            max_entries: 2,
+            ..Default::default()
+        },
+        WAIT,
+    );
+    h.place(1, 1);
+    h.advance(1);
+    h.unplaced(2);
+    h.advance(59_999);
+    assert_eq!(h.lookup(1), LookupResult::Pending);
+    h.request(1)
+        .send(MockHttpResponse::json(500, "Internal Server Error", "{}"))
+        .unwrap();
+    h.settled(|s| s.fetches_failed == 1);
+    h.place(3, 3);
+    assert_eq!(h.dir.stats().entries_held, 2);
+    assert_eq!(h.lookup(1), LookupResult::NotFound);
+    assert_eq!(h.lookup(3), found(3, 3));
+    assert_eq!(h.dir.stats().misses_queued, 4);
+}
+
+#[test]
 fn limits_that_could_never_answer_are_refused() {
     let zero = Duration::ZERO;
     let base = LocationDirectoryConfig::default;
@@ -455,10 +480,11 @@ fn silent_server_times_out_as_a_failed_fetch() {
     assert_eq!(h.lookup(1), LookupResult::NotFound);
 }
 
-// The I/O timeout and the mock's own give-up are both far beyond `WAIT`, so only the
-// shutdown of the registered socket can let the drop return in time.
+// The I/O timeout (60 s) and the mock's own give-up (30 s) are both beyond the 20 s this
+// test may take from its start, so only the shutdown of the registered socket lets it pass.
 #[test]
 fn drop_cancels_a_fetch_blocked_on_a_silent_server_and_joins_its_workers() {
+    let began = Instant::now();
     let h = Harness::configured(LocationDirectoryConfig::default(), Duration::from_secs(60));
     assert_eq!(h.lookup(2), LookupResult::Pending);
     let silent = h.request(2);
@@ -473,6 +499,7 @@ fn drop_cancels_a_fetch_blocked_on_a_silent_server_and_joins_its_workers() {
         joined
             .recv_timeout(WAIT)
             .expect("drop must join with the request still unanswered");
+        assert!(began.elapsed() < Duration::from_secs(20));
         assert!(workers_clock.upgrade().is_none());
         drop(silent);
     });

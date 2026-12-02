@@ -4619,6 +4619,25 @@ mod tests {
     }
 
     #[test]
+    fn error_envelope_is_read_beside_a_number_out_of_range() {
+        let stamped = br#"{"error":"domain_revoked","extra":1e400,"directory_version":7,"directory_epoch":"0123456789abcdef"}"#;
+        assert_eq!(
+            parse_error_envelope(stamped).unwrap(),
+            (
+                "domain_revoked".to_owned(),
+                Some((0x0123_4567_89ab_cdef, 7))
+            )
+        );
+        assert_eq!(
+            parse_error_envelope(br#"{"error":1e400}"#).unwrap(),
+            ("unknown_error".to_owned(), None)
+        );
+        let bad_stamp =
+            br#"{"error":"x","directory_version":1e400,"directory_epoch":"0123456789abcdef"}"#;
+        assert!(parse_error_envelope(bad_stamp).is_err());
+    }
+
+    #[test]
     fn base64_rfc4648_vectors_and_strict_rejection() {
         let vectors: &[(&[u8], &str)] = &[
             (b"", ""),
