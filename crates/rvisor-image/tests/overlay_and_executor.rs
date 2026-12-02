@@ -10,14 +10,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rvisor_blob::{BlobId, BlobStore, FamilyArenaStore, FamilyId, LocalDirStore, hash_index};
+use rvisor_blob::{
+    BlobId, BlobStore, FamilyArenaStore, FamilyId, LocalDirStore, hash_data, hash_index,
+};
 use rvisor_image::{
-    AddArchiveBudgets, BaseImageResolver, BuildIndex, CommandForm, ImageBuildBase,
-    ImageBuildExecutor, ImageBuildSpec, ImageConfig, ImageError, ImageInode, ImageOverlay,
-    ImageReader, IngestOptions, InodeKind, OverlayExtentPatch, OverlayMetadataPatch,
-    OverlayNodeMeta, OverlayPatchData, ResolvedBaseImage, RunStepContext, RunStepOutput,
-    StepRunner, TargetPlatform, apply_overlay_to_image, ingest_build_context, ingest_dir,
-    ingest_single_binary,
+    AddArchiveBudgets, BaseImageResolver, BuildIndex, BuildOptions, BuildPlan, CommandForm,
+    CopySourceFs, Dockerfile, ImageBuildBase, ImageBuildExecutor, ImageBuildSpec, ImageConfig,
+    ImageError, ImageInode, ImageOverlay, ImageReader, IngestOptions, InodeKind,
+    OverlayExtentPatch, OverlayMetadataPatch, OverlayNodeMeta, OverlayPatchData, ResolvedBaseImage,
+    RunStepContext, RunStepOutput, STEP_CACHE_KEY_DOMAIN, StepCacheKey, StepParent, StepRunner,
+    TargetPlatform, apply_overlay_to_image, compute_step_cache_key, ingest_build_context,
+    ingest_dir, ingest_single_binary,
 };
 
 struct TempDir(PathBuf);
@@ -2179,9 +2182,9 @@ fn r2_p2_deep_context_copy_runs_on_a_small_stack() {
 }
 
 #[test]
-fn r2_p3_copy_cache_key_includes_source_mtime() {
+fn r2_p3_copy_cache_key_ignores_source_mtime() {
     let mem = MemoryStore::new();
-    let ctx = |mtime_sec| {
+    let run = |mtime_sec, cache| {
         let mut ov = ImageOverlay::new();
         let meta = OverlayNodeMeta {
             mtime_sec,
@@ -2189,12 +2192,41 @@ fn r2_p3_copy_cache_key_includes_source_mtime() {
         };
         ov.write_file_with_meta("/f", meta, b"same".to_vec())
             .unwrap();
-        ov
+        ov.write_file("/Dockerfile", "FROM scratch\nCOPY f /f\n")
+            .unwrap();
+        let ctx = apply_overlay_to_image(&mem, None, &ov, &IngestOptions::default()).unwrap();
+        let mut spec = ImageBuildSpec::new(ctx.image_id);
+        if let Some(id) = cache {
+            spec = spec.with_cache_index(id);
+        }
+        let res = ImageBuildExecutor::new(&mem)
+            .with_step_runner(&RecordingRunner::default())
+            .execute_spec(&spec)
+            .unwrap();
+        let reader = ImageReader::load(&mem, &res.final_image_id).unwrap();
+        (res, reader)
     };
-    let dockerfile = "FROM scratch\nCOPY f /f\n";
-    let (_, index) = build_cached(&mem, dockerfile, ctx(1), None).expect("build 1");
-    let (r, _) = build_cached(&mem, dockerfile, ctx(2), Some(index)).expect("build 2");
-    assert_eq!(attr(&r, "/f").mtime_sec, 2);
+    let (res1, r1) = run(1, None);
+    assert_eq!(res1.cache_hits, 0);
+    assert_eq!(res1.cache_misses, 1);
+    assert_eq!(attr(&r1, "/f").mtime_sec, 1);
+
+    // Same content, different mtime: SAME cache key, cache hit reusing cached timestamp.
+    let (res2, r2) = run(2, Some(res1.build_index_id));
+    assert_eq!(
+        res2.step_records[0].cache_key,
+        res1.step_records[0].cache_key
+    );
+    assert_eq!(res2.cache_hits, 1);
+    assert_eq!(res2.cache_misses, 0);
+    assert_eq!(res2.final_image_id, res1.final_image_id);
+    assert_eq!(attr(&r2, "/f").mtime_sec, 1);
+
+    // On a cold miss, incoming file mtime is preserved in the new layer.
+    let (res3, r3) = run(2, None);
+    assert_eq!(res3.cache_hits, 0);
+    assert_eq!(res3.cache_misses, 1);
+    assert_eq!(attr(&r3, "/f").mtime_sec, 2);
 }
 
 struct OutOfBoundsCommittedRunner;
@@ -2464,18 +2496,12 @@ fn logical_dump(reader: &ImageReader, store: &MemoryStore) -> String {
             _ => String::new(),
         };
         let inode_of = first_path.entry(ino).or_insert_with(|| path.clone());
+        // COPY/ADD cache keys intentionally exclude source mtimes (issue #1661), so two steps
+        // sharing a key may differ only in file timestamps; every other inode property must match.
         writeln!(
             out,
-            "{path} {:?} {:o} {}:{} mtime={}.{} nlink={} rdev={}:{} inode={inode_of} {body}",
-            i.kind,
-            i.mode,
-            i.uid,
-            i.gid,
-            i.mtime_sec,
-            i.mtime_nsec,
-            i.nlink,
-            i.rdev_major,
-            i.rdev_minor
+            "{path} {:?} {:o} {}:{} nlink={} rdev={}:{} inode={inode_of} {body}",
+            i.kind, i.mode, i.uid, i.gid, i.nlink, i.rdev_major, i.rdev_minor
         )
         .unwrap();
         if i.kind.is_dir() {
@@ -3733,4 +3759,603 @@ fn overlay_many_small_patches_scaling_buffered_and_base_extents() {
         assert_eq!(got, want, "untouched tail extent must be reused verbatim");
     }
     assert_eq!(res_b.reader.read_file(&mem_b, ino_b).unwrap(), expected);
+}
+
+#[test]
+fn copy_and_add_cache_key_sensitivity_and_mtime_invariance() {
+    let mem = MemoryStore::new();
+    let opts = IngestOptions::default();
+    let plat = TargetPlatform::host_linux();
+
+    let base_dir_meta = OverlayNodeMeta {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        mtime_sec: 1_700_000_000,
+        mtime_nsec: 111_000,
+    };
+    let sub_dir_meta = OverlayNodeMeta {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        mtime_sec: 1_700_000_001,
+        mtime_nsec: 222_000,
+    };
+    let file_meta = OverlayNodeMeta {
+        mode: 0o644,
+        uid: 100,
+        gid: 200,
+        mtime_sec: 1_700_000_002,
+        mtime_nsec: 333_000,
+    };
+    let link_meta = OverlayNodeMeta {
+        mode: 0o777,
+        uid: 0,
+        gid: 0,
+        mtime_sec: 1_700_000_003,
+        mtime_nsec: 444_000,
+    };
+
+    let make_base = || {
+        let mut ov = ImageOverlay::new();
+        ov.mkdir("/src", base_dir_meta).unwrap();
+        ov.mkdir("/src/sub", sub_dir_meta).unwrap();
+        ov.write_file_with_meta("/src/file.txt", file_meta, b"hello".to_vec())
+            .unwrap();
+        ov.symlink_with_meta("/src/link", link_meta, b"file.txt".to_vec())
+            .unwrap();
+        ov
+    };
+
+    type Mutation = (&'static str, bool, Box<dyn Fn(&mut ImageOverlay)>);
+    let cases: Vec<Mutation> = vec![
+        // Cases that MUST produce a DIFFERENT cache key (`expect_same = false`).
+        (
+            "content-1-byte",
+            false,
+            Box::new(move |ov| {
+                ov.write_file_with_meta("/src/file.txt", file_meta, b"hellO".to_vec())
+                    .unwrap();
+            }),
+        ),
+        (
+            "file-size",
+            false,
+            Box::new(move |ov| {
+                ov.write_file_with_meta("/src/file.txt", file_meta, b"hello!".to_vec())
+                    .unwrap();
+            }),
+        ),
+        (
+            "mode",
+            false,
+            Box::new(move |ov| {
+                ov.write_file_with_meta(
+                    "/src/file.txt",
+                    OverlayNodeMeta {
+                        mode: 0o755,
+                        ..file_meta
+                    },
+                    b"hello".to_vec(),
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "dir-mode",
+            false,
+            Box::new(move |ov| {
+                ov.patch_metadata(
+                    "/src/sub",
+                    OverlayMetadataPatch {
+                        mode: Some(0o700),
+                        ..OverlayMetadataPatch::default()
+                    },
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "uid",
+            false,
+            Box::new(move |ov| {
+                ov.write_file_with_meta(
+                    "/src/file.txt",
+                    OverlayNodeMeta {
+                        uid: 101,
+                        ..file_meta
+                    },
+                    b"hello".to_vec(),
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "gid",
+            false,
+            Box::new(move |ov| {
+                ov.write_file_with_meta(
+                    "/src/file.txt",
+                    OverlayNodeMeta {
+                        gid: 201,
+                        ..file_meta
+                    },
+                    b"hello".to_vec(),
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "symlink-target",
+            false,
+            Box::new(move |ov| {
+                ov.symlink_with_meta("/src/link", link_meta, b"other.txt".to_vec())
+                    .unwrap();
+            }),
+        ),
+        (
+            "file-added",
+            false,
+            Box::new(move |ov| {
+                ov.write_file_with_meta("/src/extra.txt", file_meta, b"extra".to_vec())
+                    .unwrap();
+            }),
+        ),
+        (
+            "file-removed",
+            false,
+            Box::new(|ov| {
+                ov.whiteout("/src/file.txt").unwrap();
+            }),
+        ),
+        (
+            "file-renamed",
+            false,
+            Box::new(move |ov| {
+                ov.whiteout("/src/file.txt").unwrap();
+                ov.write_file_with_meta("/src/renamed.txt", file_meta, b"hello".to_vec())
+                    .unwrap();
+            }),
+        ),
+        // Mtime-only mutations MUST produce the EXACT SAME cache key (`expect_same = true`).
+        (
+            "file-mtime-sec",
+            true,
+            Box::new(move |ov| {
+                ov.write_file_with_meta(
+                    "/src/file.txt",
+                    OverlayNodeMeta {
+                        mtime_sec: 1_800_000_000,
+                        ..file_meta
+                    },
+                    b"hello".to_vec(),
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "file-mtime-nsec",
+            true,
+            Box::new(move |ov| {
+                ov.write_file_with_meta(
+                    "/src/file.txt",
+                    OverlayNodeMeta {
+                        mtime_nsec: 999_999_999,
+                        ..file_meta
+                    },
+                    b"hello".to_vec(),
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "dir-mtime-sec",
+            true,
+            Box::new(move |ov| {
+                ov.patch_metadata(
+                    "/src/sub",
+                    OverlayMetadataPatch {
+                        mtime_sec: Some(1_800_000_000),
+                        ..OverlayMetadataPatch::default()
+                    },
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "dir-mtime-nsec",
+            true,
+            Box::new(move |ov| {
+                ov.patch_metadata(
+                    "/src/sub",
+                    OverlayMetadataPatch {
+                        mtime_nsec: Some(888_888_888),
+                        ..OverlayMetadataPatch::default()
+                    },
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "symlink-mtime-sec",
+            true,
+            Box::new(move |ov| {
+                ov.symlink_with_meta(
+                    "/src/link",
+                    OverlayNodeMeta {
+                        mtime_sec: 1_800_000_000,
+                        ..link_meta
+                    },
+                    b"file.txt".to_vec(),
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "symlink-mtime-nsec",
+            true,
+            Box::new(move |ov| {
+                ov.symlink_with_meta(
+                    "/src/link",
+                    OverlayNodeMeta {
+                        mtime_nsec: 777_777_777,
+                        ..link_meta
+                    },
+                    b"file.txt".to_vec(),
+                )
+                .unwrap();
+            }),
+        ),
+    ];
+
+    let base_img = apply_overlay_to_image(&mem, None, &make_base(), &opts).unwrap();
+    let df = Dockerfile::parse("FROM scratch\nCOPY src /app/\nADD src /app/\n").unwrap();
+    let plan = BuildPlan::compile(&df, &BuildOptions::default()).unwrap();
+
+    for (label, step) in [
+        ("COPY", &plan.stages[0].steps[0]),
+        ("ADD", &plan.stages[0].steps[1]),
+    ] {
+        let base_key = compute_step_cache_key(
+            &StepParent::Scratch,
+            &plat,
+            step,
+            Some(CopySourceFs {
+                reader: &base_img.reader,
+                store: &mem,
+            }),
+        )
+        .unwrap();
+
+        for (name, expect_same, mutate) in &cases {
+            let mut ov = ImageOverlay::new();
+            mutate(&mut ov);
+            let mutated = apply_overlay_to_image(&mem, Some(&base_img.reader), &ov, &opts).unwrap();
+            let key = compute_step_cache_key(
+                &StepParent::Scratch,
+                &plat,
+                step,
+                Some(CopySourceFs {
+                    reader: &mutated.reader,
+                    store: &mem,
+                }),
+            )
+            .unwrap();
+            if *expect_same {
+                assert_eq!(
+                    key, base_key,
+                    "{label} case {name:?} (mtime-only) must keep the SAME cache key"
+                );
+            } else {
+                assert_ne!(
+                    key, base_key,
+                    "{label} case {name:?} must produce a DIFFERENT cache key"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fresh_checkout_different_mtimes_hits_cache_end_to_end() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let tmp = TempDir::new("fresh-checkout");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let dir_a = tmp.path().join("checkout-a");
+    let dir_b = tmp.path().join("checkout-b");
+
+    let dockerfile = "FROM scratch\nCOPY . /app\nRUN build-step\n";
+    let mtime_a_sec = 1_700_000_100i64;
+    let mtime_b_sec = 1_750_000_200i64;
+    let mtime_b_mod_sec = 1_760_000_300i64;
+
+    let set_file_mtime = |path: &Path, sec: i64| {
+        let ts = UNIX_EPOCH + Duration::from_secs(sec as u64);
+        File::options()
+            .write(true)
+            .open(path)
+            .expect("open file for set_times")
+            .set_times(FileTimes::new().set_modified(ts))
+            .expect("set file mtime");
+    };
+    let set_dir_mtime = |path: &Path, sec: i64| {
+        let ts = UNIX_EPOCH + Duration::from_secs(sec as u64);
+        File::open(path)
+            .expect("open dir for set_times")
+            .set_times(FileTimes::new().set_modified(ts))
+            .expect("set dir mtime");
+    };
+
+    let populate = |root: &Path, sec: i64| {
+        fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+        let df_path = root.join("Dockerfile");
+        let hello_path = root.join("hello.txt");
+        let data_path = root.join("sub/data.txt");
+        fs::write(&df_path, dockerfile).expect("write Dockerfile");
+        fs::write(&hello_path, b"hello world\n").expect("write hello.txt");
+        fs::write(&data_path, b"nested content\n").expect("write sub/data.txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&df_path, &hello_path, &data_path] {
+                fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            for d in [root.join("sub"), root.to_path_buf()] {
+                fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        set_file_mtime(&df_path, sec);
+        set_file_mtime(&hello_path, sec);
+        set_file_mtime(&data_path, sec);
+        // Set directory mtimes after writing children so child creation does not overwrite them.
+        set_dir_mtime(&root.join("sub"), sec);
+        set_dir_mtime(root, sec);
+    };
+
+    populate(&dir_a, mtime_a_sec);
+    populate(&dir_b, mtime_b_sec);
+
+    struct CountingBuildRunner {
+        runs: AtomicUsize,
+    }
+    impl StepRunner for CountingBuildRunner {
+        fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let ino = ctx
+                .base_reader
+                .resolve_path("/app/hello.txt")?
+                .expect("/app/hello.txt present before RUN");
+            let hello = ctx.base_reader.read_file(ctx.store, ino)?;
+            let mut ov = ImageOverlay::new();
+            ov.write_file("/app/built.txt", hello)?;
+            Ok(RunStepOutput::Overlay(ov))
+        }
+    }
+
+    let opts = IngestOptions::default();
+    let ctx_a = ingest_build_context(&store, &dir_a, &opts).expect("ingest checkout A");
+    let ctx_b = ingest_build_context(&store, &dir_b, &opts).expect("ingest checkout B");
+    assert_ne!(
+        ctx_a.image_id, ctx_b.image_id,
+        "context images preserve host mtimes and must have distinct BlobIds"
+    );
+
+    // 1. Cold build from checkout A.
+    let runner_a = CountingBuildRunner {
+        runs: AtomicUsize::new(0),
+    };
+    let res_a = ImageBuildExecutor::new(&store)
+        .with_step_runner(&runner_a)
+        .execute_spec(&ImageBuildSpec::new(ctx_a.image_id))
+        .expect("build A");
+    assert_eq!(runner_a.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(res_a.cache_hits, 0);
+    assert_eq!(res_a.cache_misses, 2);
+    let img_a = ImageReader::load(&store, &res_a.final_image_id).unwrap();
+    assert_eq!(attr(&img_a, "/app/hello.txt").mtime_sec, mtime_a_sec);
+    assert_eq!(attr(&img_a, "/app/sub/data.txt").mtime_sec, mtime_a_sec);
+    assert_eq!(attr(&img_a, "/app/sub").mtime_sec, mtime_a_sec);
+
+    // 2. Warm build from fresh checkout B (same files, different mtimes on every file & dir).
+    let runner_b = CountingBuildRunner {
+        runs: AtomicUsize::new(0),
+    };
+    let spec_b = ImageBuildSpec::new(ctx_b.image_id).with_cache_index(res_a.build_index_id);
+    let res_b = ImageBuildExecutor::new(&store)
+        .with_step_runner(&runner_b)
+        .execute_spec(&spec_b)
+        .expect("build B");
+    assert_eq!(
+        runner_b.runs.load(Ordering::SeqCst),
+        0,
+        "fresh checkout with different mtimes must not execute RUN"
+    );
+    assert_eq!(res_b.cache_hits, 2);
+    assert_eq!(res_b.cache_misses, 0);
+    assert_eq!(res_b.step_snapshots_written, 0);
+    assert_eq!(res_b.final_image_id, res_a.final_image_id);
+    let img_b = ImageReader::load(&store, &res_b.final_image_id).unwrap();
+    assert_eq!(attr(&img_b, "/app/hello.txt").mtime_sec, mtime_a_sec);
+    assert_eq!(attr(&img_b, "/app/sub/data.txt").mtime_sec, mtime_a_sec);
+    assert_eq!(attr(&img_b, "/app/sub").mtime_sec, mtime_a_sec);
+
+    // 3. Change one file's content in B -> COPY and RUN miss, and new layer carries B's mtimes.
+    let hello_b = dir_b.join("hello.txt");
+    fs::write(&hello_b, b"hello modified\n").expect("modify hello.txt in B");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hello_b, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    set_file_mtime(&hello_b, mtime_b_mod_sec);
+    set_dir_mtime(&dir_b, mtime_b_sec);
+
+    let ctx_b2 = ingest_build_context(&store, &dir_b, &opts).expect("re-ingest checkout B");
+    let runner_b2 = CountingBuildRunner {
+        runs: AtomicUsize::new(0),
+    };
+    let spec_b2 = ImageBuildSpec::new(ctx_b2.image_id).with_cache_index(res_b.build_index_id);
+    let res_b2 = ImageBuildExecutor::new(&store)
+        .with_step_runner(&runner_b2)
+        .execute_spec(&spec_b2)
+        .expect("build B after content change");
+    assert_eq!(runner_b2.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(res_b2.cache_hits, 0);
+    assert_eq!(res_b2.cache_misses, 2);
+    assert_ne!(res_b2.final_image_id, res_a.final_image_id);
+    let img_b2 = ImageReader::load(&store, &res_b2.final_image_id).unwrap();
+    let hello_ino = img_b2.resolve_path("/app/hello.txt").unwrap().unwrap();
+    assert_eq!(
+        img_b2.read_file(&store, hello_ino).unwrap(),
+        b"hello modified\n"
+    );
+    assert_eq!(attr(&img_b2, "/app/hello.txt").mtime_sec, mtime_b_mod_sec);
+    assert_eq!(attr(&img_b2, "/app/sub/data.txt").mtime_sec, mtime_b_sec);
+    let built_ino = img_b2.resolve_path("/app/built.txt").unwrap().unwrap();
+    assert_eq!(
+        img_b2.read_file(&store, built_ino).unwrap(),
+        b"hello modified\n"
+    );
+}
+
+#[test]
+fn old_v1_domain_cache_entries_are_not_consulted() {
+    use sha2::{Digest as _, Sha256};
+
+    let mem = MemoryStore::new();
+    let opts = IngestOptions::default();
+    let payload = b"payload";
+    let mtime_sec = 1_700_000_000i64;
+    let mtime_nsec = 123u32;
+
+    let mut ctx_ov = ImageOverlay::new();
+    ctx_ov
+        .write_file("/Dockerfile", "FROM scratch\nCOPY f /f\n")
+        .unwrap();
+    ctx_ov
+        .write_file_with_meta(
+            "/f",
+            OverlayNodeMeta {
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime_sec,
+                mtime_nsec,
+            },
+            payload.to_vec(),
+        )
+        .unwrap();
+    let ctx = apply_overlay_to_image(&mem, None, &ctx_ov, &opts).unwrap();
+
+    // Hand-construct the exact v1 StepCacheKey for `FROM scratch\nCOPY f /f\n` on host_linux().
+    let plat = TargetPlatform::host_linux();
+    let hash_str = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let hash_opt_str = |h: &mut Sha256, s: Option<&str>| match s {
+        None => h.update([0u8]),
+        Some(v) => {
+            h.update([1u8]);
+            hash_str(h, v);
+        }
+    };
+    let mut h = Sha256::new();
+    h.update(b"rvisor-build-step-v1\0");
+    h.update([0u8]); // StepParent::Scratch
+    hash_str(&mut h, &plat.os);
+    hash_str(&mut h, &plat.arch);
+    hash_opt_str(&mut h, plat.variant.as_deref());
+    hash_str(&mut h, "/"); // effective workdir
+    hash_str(&mut h, ""); // user
+    h.update(2u32.to_le_bytes()); // shell = ["/bin/sh", "-c"]
+    hash_str(&mut h, "/bin/sh");
+    hash_str(&mut h, "-c");
+    h.update(0u32.to_le_bytes()); // env
+    h.update(0u32.to_le_bytes()); // args
+    h.update([2u8]); // BuildStepKind::Copy
+    h.update([0u8]); // CopyFrom::Context
+    h.update([0u8]); // chown = None
+    h.update([0u8]); // chmod = None
+    h.update([0u8, 0u8]); // link = false, parents = false
+    h.update(0u32.to_le_bytes()); // exclude = []
+    hash_str(&mut h, "/f"); // plan.abs_dest
+    h.update([0u8]); // plan.dest_is_dir = false
+    h.update(1u32.to_le_bytes()); // entries.len() = 1
+    hash_str(&mut h, "/f"); // dest_path
+    h.update([2u8, 0u8, InodeKind::Regular as u8]); // Source, is_add && named = false, Regular
+    h.update([0u8]); // link_to = None
+    h.update(0o644u32.to_le_bytes()); // mode
+    h.update(0u32.to_le_bytes()); // uid
+    h.update(0u32.to_le_bytes()); // gid
+    h.update((payload.len() as u64).to_le_bytes()); // size
+    h.update(0u32.to_le_bytes()); // rdev_major
+    h.update(0u32.to_le_bytes()); // rdev_minor
+    h.update(mtime_sec.to_le_bytes()); // v1 hashed mtime_sec
+    h.update(mtime_nsec.to_le_bytes()); // v1 hashed mtime_nsec
+    h.update(1u32.to_le_bytes()); // extents.len() = 1
+    h.update(0u64.to_le_bytes()); // file_offset = 0
+    h.update((payload.len() as u32).to_le_bytes()); // extent len
+    h.update(hash_data(payload).to_bytes()); // canonical extent BlobId
+    let v1_key = StepCacheKey(h.finalize().into());
+
+    // Populate a warm BuildIndex with a sentinel image under the old v1 key.
+    let mut sentinel_ov = ImageOverlay::new();
+    sentinel_ov
+        .write_file("/sentinel", b"stale-v1-cache")
+        .unwrap();
+    let sentinel = apply_overlay_to_image(&mem, None, &sentinel_ov, &opts).unwrap();
+    let mut v1_index = BuildIndex::new();
+    v1_index.insert_step(v1_key, sentinel.image_id);
+    // Also populate a v1 key for a non-COPY step (`WORKDIR /app`), whose preimage differs from v2
+    // ONLY in `STEP_CACHE_KEY_DOMAIN`.
+    let mut h_wd = Sha256::new();
+    h_wd.update(b"rvisor-build-step-v1\0");
+    h_wd.update([0u8]); // StepParent::Scratch
+    hash_str(&mut h_wd, &plat.os);
+    hash_str(&mut h_wd, &plat.arch);
+    hash_opt_str(&mut h_wd, plat.variant.as_deref());
+    hash_str(&mut h_wd, "/"); // effective workdir
+    hash_str(&mut h_wd, ""); // user
+    h_wd.update(2u32.to_le_bytes()); // shell
+    hash_str(&mut h_wd, "/bin/sh");
+    hash_str(&mut h_wd, "-c");
+    h_wd.update(0u32.to_le_bytes()); // env
+    h_wd.update(0u32.to_le_bytes()); // args
+    h_wd.update([6u8]); // BuildStepKind::Workdir
+    hash_str(&mut h_wd, "/app");
+    let v1_workdir_key = StepCacheKey(h_wd.finalize().into());
+    v1_index.insert_step(v1_workdir_key, sentinel.image_id);
+    let v1_index_id = v1_index.store(&mem).unwrap();
+
+    let spec = ImageBuildSpec::new(ctx.image_id).with_cache_index(v1_index_id);
+    let res = ImageBuildExecutor::new(&mem)
+        .execute_spec(&spec)
+        .expect("build against v1 cache");
+    assert_eq!(res.cache_hits, 0, "v1 cache entry must not be consulted");
+    assert_eq!(res.cache_misses, 1);
+    assert_ne!(res.step_records[0].cache_key, v1_key);
+    assert_ne!(res.final_image_id, sentinel.image_id);
+    assert_eq!(STEP_CACHE_KEY_DOMAIN, b"rvisor-build-step-v2\0");
+    let out = ImageReader::load(&mem, &res.final_image_id).unwrap();
+    assert!(out.resolve_path("/sentinel").unwrap().is_none());
+    assert_eq!(read_path(&out, &mem, "/f"), payload);
+    assert_eq!(attr(&out, "/f").mtime_sec, mtime_sec);
+    assert_eq!(attr(&out, "/f").mtime_nsec, mtime_nsec);
+
+    // Non-COPY step against the same v1-populated BuildIndex also misses due to domain bump.
+    let mut wd_ctx_ov = ImageOverlay::new();
+    wd_ctx_ov
+        .write_file("/Dockerfile", "FROM scratch\nWORKDIR /app\n")
+        .unwrap();
+    let wd_ctx = apply_overlay_to_image(&mem, None, &wd_ctx_ov, &opts).unwrap();
+    let wd_res = ImageBuildExecutor::new(&mem)
+        .execute_spec(&ImageBuildSpec::new(wd_ctx.image_id).with_cache_index(v1_index_id))
+        .expect("WORKDIR build against v1 cache");
+    assert_eq!(wd_res.cache_hits, 0);
+    assert_eq!(wd_res.cache_misses, 1);
+    assert_ne!(wd_res.step_records[0].cache_key, v1_workdir_key);
+    assert_ne!(wd_res.final_image_id, sentinel.image_id);
 }
