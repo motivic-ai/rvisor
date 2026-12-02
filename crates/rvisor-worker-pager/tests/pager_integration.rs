@@ -21,10 +21,10 @@ use rvisor_ring::{
     DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingPair, RingPairConfig, SpinPolicy,
 };
 use rvisor_worker_pager::{
-    ExternalRangeStoreFetcher, PAGER_CLIENT_SPIN_BUDGET, PagerBlobStore, PagerCacheBlobStore,
-    PagerClient, PagerConfig, PagerDaemon, PagerError, PrefetchRange, SandboxRegistration,
-    VerifyMode, VolumeRelayBackend, WorkingSetList, WorkingSetRecorder, apply_working_set_prefetch,
-    default_pager_ring_config, file_charge, run_pager_main,
+    ExternalRangeStoreFetcher, PAGER_CLIENT_SPIN_BUDGET, PAGER_PROTO_VERSION, PagerBlobStore,
+    PagerCacheBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PrefetchRange,
+    SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList, WorkingSetRecorder,
+    apply_working_set_prefetch, default_pager_ring_config, file_charge, run_pager_main,
 };
 
 // ---------------------------------------------------------------------------
@@ -270,7 +270,7 @@ fn demo_1_and_2_cold_lazy_fetch_and_shared_host_inode() {
 
     let mut client_a = PagerClient::connect_unix(job_a, &sock_path).unwrap();
     let mut client_b = PagerClient::connect_unix(job_b, &sock_path).unwrap();
-    assert_eq!(client_a.negotiated_version(), 1);
+    assert_eq!(client_a.negotiated_version(), PAGER_PROTO_VERSION);
 
     // Sandbox A faults a single 4 KiB page inside unit 3 (offset 768 KiB + 4 KiB).
     let fault_off = 3 * 256 * 1024 + 4096;
