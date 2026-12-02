@@ -139,27 +139,17 @@ impl BrokerChild {
     /// The broker's connection threads: one for each connection whose handler has not returned.
     fn conn_threads(&self) -> usize {
         let pid = self.child.as_ref().expect("child still tracked").id();
-        fs::read_dir(format!("/proc/{pid}/task"))
-            .expect("list broker threads")
-            .filter(|task| {
-                let comm = task
-                    .as_ref()
-                    .expect("broker thread entry")
-                    .path()
-                    .join("comm");
-                match fs::read_to_string(comm) {
-                    Ok(comm) => comm.starts_with("gpuio-conn-"),
-                    // The thread ended between the listing and the read.
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            || e.raw_os_error() == Some(libc::ESRCH) =>
-                    {
-                        false
-                    }
-                    Err(e) => panic!("read broker thread name: {e}"),
-                }
-            })
-            .count()
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(count) = scan_conn_threads(pid) {
+                return count;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the broker's threads kept changing"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn socket_path(&self) -> &Path {
@@ -195,6 +185,26 @@ impl Drop for BrokerChild {
             let _ = child.wait();
         }
     }
+}
+
+/// `None` when a thread's name could not be read because the thread was gone: the listing is
+/// then not a count of anything.
+fn scan_conn_threads(pid: u32) -> Option<usize> {
+    let mut count = 0;
+    for task in fs::read_dir(format!("/proc/{pid}/task")).expect("list broker threads") {
+        let comm = task.expect("broker thread entry").path().join("comm");
+        match fs::read_to_string(comm) {
+            Ok(comm) => count += usize::from(comm.starts_with("gpuio-conn-")),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return None;
+            }
+            Err(e) => panic!("read broker thread name: {e}"),
+        }
+    }
+    Some(count)
 }
 
 fn create_pipe() -> (OwnedFd, OwnedFd) {
