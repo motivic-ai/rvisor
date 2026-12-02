@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
-use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
+use rvisor_kernel_abi::signal::{SIGKILL, SIGSEGV, SigInfo, SigSet};
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
 use rvisor_kernel_arch::x86_64::is_guest_user_addr;
@@ -2049,32 +2049,20 @@ fn execve_inner(
         }
     };
 
-    // Linux `unshare_files`: a table shared with another process is copied before anything is
-    // given up, so a copy that is refused fails the exec with the task untouched.
-    let me = ctx.owner.handle();
-    let new_ft = match ctx.fd_table {
-        Some(ft) if kernel.files_shared(me) && Arc::strong_count(ft) > 1 => {
-            Some(vfs.clone_fd_table(ctx.thread, ft).inspect_err(|_| {
-                let _ = ctx.mm.put_address_space(ctx.thread, new_as);
-            })?)
-        }
-        _ => None,
-    };
-
     // Kill sibling threads and wait for them to leave. A sibling that is
     // exec'ing too wins or loses here; the loser exits from the run loop.
+    let me = ctx.owner.handle();
     let tg = ctx.thread_group;
     let tasks = ctx.tasks;
     if !kernel.begin_exec(me, tg) {
-        if let Some(ft) = new_ft {
-            vfs.close_all_fds(ctx.thread, &ft);
-        }
         let _ = ctx.mm.put_address_space(ctx.thread, new_as);
         return Err(Errno::EINTR);
     }
+    let mut zapped_sibling = false;
     for t in tasks.thread_group_tasks(tg).unwrap_or_default() {
         if t != me {
             kernel.zap(t, ctx.thread);
+            zapped_sibling = true;
         }
     }
     let waited = tasks.wait_for_group_threads_exit(ctx.owner, 1, ctx.thread);
@@ -2083,13 +2071,27 @@ fn execve_inner(
         // so the process cannot continue (Linux's `de_thread` failure is fatal too).
         tasks.initiate_group_exit(tg, crate::signal::encode_signal_exit_status(SIGKILL, false));
         kernel.end_exec(tg);
-        if let Some(ft) = new_ft {
-            vfs.close_all_fds(ctx.thread, &ft);
-        }
         let _ = ctx.mm.put_address_space(ctx.thread, new_as);
         return Err(Errno::EAGAIN);
     }
     kernel.end_exec(tg);
+
+    // Unshare after siblings exit so their references and the sharers' last fd changes
+    // are accounted for. Do it before the image switch so refusal keeps the old image.
+    let new_ft = match ctx.fd_table {
+        Some(ft) if kernel.files_shared(me) && Arc::strong_count(ft) > 1 => {
+            Some(vfs.clone_fd_table(ctx.thread, ft).inspect_err(|_| {
+                if zapped_sibling {
+                    tasks.initiate_group_exit(
+                        tg,
+                        crate::signal::encode_signal_exit_status(SIGSEGV, false),
+                    );
+                }
+                let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+            })?)
+        }
+        _ => None,
+    };
 
     let old_as = tasks
         .swap_address_space(me, new_as)

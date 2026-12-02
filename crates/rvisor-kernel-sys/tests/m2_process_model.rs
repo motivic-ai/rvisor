@@ -1283,6 +1283,179 @@ fn execve_preserves_shared_files_and_image_at_external_pin_limit() {
     }
 }
 
+fn execve_with_sibling(
+    env: &mut Env,
+    task: &mut NewTask,
+    before_sibling_exit: impl FnOnce() -> Result<(), Errno> + Send,
+) -> SyscallOutcome {
+    let page = env.mmap(task.address_space, PAGE, MAP_PRIVATE);
+    env.write(task.address_space, page, b"/prog\0");
+    let flags = CLONE_FILES | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND;
+    ret(env.clone(task, flags, page + 0x800, 0, 0, 0));
+    let sibling = env.take_spawned();
+    let kernel = Arc::clone(env.kernel());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let tasks = kernel.tasks();
+            let thread = tasks.quiescence().register();
+            let until = Instant::now() + Duration::from_secs(20);
+            let zapped = loop {
+                if tasks
+                    .pending_signals(&sibling.owner, &thread)
+                    .contains(SIGKILL)
+                {
+                    break true;
+                }
+                if Instant::now() >= until {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            let result = before_sibling_exit();
+            kernel.finish_task(
+                sibling.owner,
+                sibling.thread_group,
+                TaskExit::Exited(0),
+                sibling.files,
+                sibling.fs_ctx,
+                &thread,
+            );
+            assert!(zapped, "exec did not queue the sibling's SIGKILL");
+            result.unwrap();
+        });
+        env.sys(task, "execve", [page, 0, 0, 0, 0, 0])
+    })
+}
+
+#[test]
+fn execve_observes_cloexec_set_before_sibling_exit() {
+    for arch in ARCHES {
+        let (mut env, mut parent) = Env::new(arch);
+        env.put_file(&parent, b"/prog", &proc_model_fixture(arch));
+        let fd = env.open(&parent, b"/prog", OpenFlags::RDONLY) as u32;
+        let pid = ret(env.clone(&mut parent, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        let shared = parent.files.as_ref().unwrap();
+        assert_eq!(
+            execve_with_sibling(&mut env, &mut child, || shared
+                .set_fd_flags(fd, rvisor_kernel_fs::FD_CLOEXEC)),
+            SyscallOutcome::NoWriteReturn
+        );
+        assert_eq!(shared.get_fd_flags(fd), Ok(rvisor_kernel_fs::FD_CLOEXEC));
+        assert_eq!(
+            env.vfs.proc_files(pid as u32).unwrap().get_fd_flags(fd),
+            Err(Errno::EBADF)
+        );
+        env.exit(child, TaskExit::Exited(0));
+        env.teardown(parent);
+    }
+}
+
+#[test]
+fn execve_keeps_posix_lock_owner_after_last_sharing_sibling_exits() {
+    use rvisor_kernel_fs::lock::{F_GETLK, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, Flock};
+
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/prog", &proc_model_fixture(arch));
+        let fd = env.open(&init, b"/prog", OpenFlags::RDONLY) as u32;
+        ret(env.clone(&mut init, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        env.exit(env.take_spawned(), TaskExit::Exited(0));
+
+        let pid = env.tid(&init);
+        let files = init.files.as_ref().unwrap();
+        env.vfs.register_proc_files(pid, files);
+        let mut lock = Flock {
+            l_type: F_RDLCK,
+            l_len: 10,
+            ..Default::default()
+        };
+        env.vfs
+            .fcntl_lock(
+                files,
+                fd,
+                F_SETLK,
+                &mut lock,
+                pid as i32,
+                &init.owner,
+                &mut env.thread,
+            )
+            .unwrap();
+        assert_eq!(
+            execve_with_sibling(&mut env, &mut init, || Ok(())),
+            SyscallOutcome::NoWriteReturn
+        );
+        lock.l_type = F_WRLCK;
+        env.vfs
+            .fcntl_lock(
+                &env.vfs.proc_files(pid).unwrap(),
+                fd,
+                F_GETLK,
+                &mut lock,
+                pid as i32,
+                &init.owner,
+                &mut env.thread,
+            )
+            .unwrap();
+        assert_eq!(lock.l_type, F_UNLCK);
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn execve_pin_refusal_after_sibling_exit_terminates_group() {
+    for arch in ARCHES {
+        let (mut env, mut parent) = Env::new(arch);
+        env.put_file(&parent, b"/prog", &proc_model_fixture(arch));
+        let fd = env.open(&parent, b"/prog", OpenFlags::CLOEXEC) as u32;
+        let pid = ret(env.clone(&mut parent, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        let old_as = child.address_space;
+        let spaces = env.mm.as_table().stats().live_rows;
+        let shared = parent.files.as_ref().unwrap();
+        let before = shared.list_open_fds();
+        let pinned = shared
+            .get_and_pin(&env.thread, env.vfs.file_table(), fd)
+            .unwrap();
+        env.vfs.file_table().set_external_pins_for_test(
+            &env.thread.pin(),
+            pinned.handle(),
+            (1 << 31) - 1,
+        );
+        let result = execve_with_sibling(&mut env, &mut child, || Ok(()));
+        env.vfs
+            .file_table()
+            .set_external_pins_for_test(&env.thread.pin(), pinned.handle(), 2);
+        env.vfs.unpin_file(&env.thread, pinned);
+
+        assert_eq!(result, SyscallOutcome::Error(Errno::EMFILE));
+        assert!(env.tasks.is_group_exiting(child.thread_group));
+        assert_eq!(child.address_space, old_as);
+        assert_eq!(
+            env.tasks
+                .task_handles(&env.thread, child.owner.handle())
+                .unwrap()
+                .address_space,
+            old_as
+        );
+        assert_eq!(env.mm.as_table().stats().live_rows, spaces);
+        assert_eq!(shared.list_open_fds(), before);
+        assert_eq!(shared.get_fd_flags(fd), Ok(rvisor_kernel_fs::FD_CLOEXEC));
+
+        env.exit(child, TaskExit::Exited(0));
+        let status = env.mmap(parent.address_space, PAGE, MAP_PRIVATE);
+        assert_eq!(
+            ret(env.sys(&mut parent, "wait4", [pid, status, 0, 0, 0, 0])),
+            pid
+        );
+        assert_eq!(
+            env.read_u32(parent.address_space, status),
+            rvisor_kernel_abi::signal::SIGSEGV as u32
+        );
+        env.teardown(parent);
+    }
+}
+
 /// A forked child, a thread and an exec'd image all map the one `vvar` page and the
 /// vDSO image, and `execve` announces the vDSO in the new image's auxv.
 #[test]
