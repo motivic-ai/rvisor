@@ -5,20 +5,22 @@ use rvisor_protocol::{
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
     DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
     HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
-    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
-    MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
-    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
-    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
-    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage, deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
-    negotiate_protocol_version,
+    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT,
+    MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason,
+    SPAWN_BARE_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
+    TerminateRequest, TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
+    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
+    WardenTerminate, WireError, WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id,
+    is_supported_record_version, is_supported_version, negotiate_protocol_version,
+    validate_mesh_ids,
 };
 
 #[test]
-fn create_record_fixed_192_bytes_and_flags() {
-    assert_eq!(JobCreateRequest::WIRE_LEN, 192);
+fn create_record_fixed_256_bytes_and_flags() {
+    assert_eq!(JobCreateRequest::WIRE_LEN, 256);
+    assert_eq!(MAX_MESH_MEMBERSHIPS, 4);
     assert!(is_supported_version(PROTOCOL_VERSION));
     assert!(!is_supported_version(0));
     assert!(!is_supported_version(PROTOCOL_VERSION + 1));
@@ -58,10 +60,13 @@ fn create_record_fixed_192_bytes_and_flags() {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 17,
+        mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
+        attribution_id: [0xCD; 16],
     };
 
     let bytes = req.encode().unwrap();
-    assert_eq!(bytes.len(), 192);
+    assert_eq!(bytes.len(), 256);
     assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
 
     // The on-demand tier keeps discriminant 0 and stays the default.
@@ -168,18 +173,15 @@ fn create_record_fixed_192_bytes_and_flags() {
     ));
 
     // Reserved bytes must be zero.
-    let mut dirty = rbytes;
-    dirty[147] = 1;
-    assert_eq!(
-        JobCreateRequest::decode(&dirty),
-        Err(WireError::NonZeroReserved("create_record.reserved"))
-    );
-    let mut dirty = rbytes;
-    dirty[191] = 1;
-    assert_eq!(
-        JobCreateRequest::decode(&dirty),
-        Err(WireError::NonZeroReserved("create_record.reserved"))
-    );
+    for idx in [147usize, 151, 172, 175, 224, 255] {
+        let mut dirty = rbytes;
+        dirty[idx] = 1;
+        assert_eq!(
+            JobCreateRequest::decode(&dirty),
+            Err(WireError::NonZeroReserved("create_record.reserved")),
+            "reserved byte {idx}"
+        );
+    }
 }
 
 #[test]
@@ -208,6 +210,9 @@ fn bare_runtime_requires_terminate_preemption_outcome() {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
 
     // Bare + Terminate round-trips cleanly across tiers.
@@ -287,6 +292,9 @@ fn compute_request(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -338,7 +346,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     assert!(
         bytes[147..152]
             .iter()
-            .chain(&bytes[160..192])
+            .chain(&bytes[160..256])
             .all(|&b| b == 0)
     );
     let decoded = JobCreateRequest::decode(&bytes).unwrap();
@@ -382,7 +390,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     );
 
     // The bytes around the field stay reserved.
-    for i in [147usize, 151, 168, 191] {
+    for i in [147usize, 151, 172, 175, 224, 255] {
         let mut b = bytes;
         b[i] = 1;
         assert_eq!(
@@ -393,27 +401,60 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
 }
 
 #[test]
-fn v1_records_written_before_the_batch_field_still_decode() {
-    // A record from an older build: every byte from 147 on is zero, record version 1.
-    let req = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
-    let mut old = [0u8; JobCreateRequest::WIRE_LEN];
-    old[0..2].copy_from_slice(&1u16.to_le_bytes());
-    old[2] = req.blob_tag.0;
-    old[3] = 0;
-    old[4..8].copy_from_slice(&req.shape_class.to_le_bytes());
-    old[8..16].copy_from_slice(&req.tenant_id.to_le_bytes());
-    old[16..32].copy_from_slice(&req.request_id);
-    old[32..64].copy_from_slice(&req.manifest_digest);
-    old[64..96].copy_from_slice(&req.spec_digest);
-    old[96..100].copy_from_slice(&req.cpu_millis.to_le_bytes());
-    old[100..104].copy_from_slice(&req.memory_mib.to_le_bytes());
-    old[104..112].copy_from_slice(&req.deadline_unix_ms.to_le_bytes());
-    old[112..116].copy_from_slice(&req.flags.raw().to_le_bytes());
-    old[116..120].copy_from_slice(&req.policy_id.to_le_bytes());
-    old[120..136].copy_from_slice(&req.affinity_hint.to_le_bytes());
-    assert_eq!(RECORD_VERSION, 1);
-    assert_eq!(JobCreateRequest::decode(&old).unwrap(), req);
-    assert_eq!(req.encode().unwrap(), old);
+fn version_1_records_are_refused_for_every_record_kind() {
+    assert_eq!(RECORD_VERSION, 2);
+    assert_eq!(MIN_SUPPORTED_RECORD_VERSION, 2);
+    assert!(!is_supported_record_version(1));
+
+    let mut create = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
+    let mut create_bytes = create.encode().unwrap();
+    create_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        JobCreateRequest::decode(&create_bytes),
+        Err(WireError::UnsupportedVersion(1))
+    );
+    create.record_version = 1;
+    assert_eq!(create.validate(), Err(WireError::UnsupportedVersion(1)));
+    assert_eq!(create.encode(), Err(WireError::UnsupportedVersion(1)));
+
+    let mut placement = PlacementRecord::assigned(
+        JobId::new(1, 2),
+        10,
+        Attempt(1),
+        PlacementEpoch(1),
+        0,
+        0,
+        1_800_000_000_000,
+    );
+    let mut placement_bytes = placement.encode().unwrap();
+    placement_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        PlacementRecord::decode(&placement_bytes),
+        Err(WireError::UnsupportedVersion(1))
+    );
+    placement.record_version = 1;
+    assert_eq!(placement.encode(), Err(WireError::UnsupportedVersion(1)));
+
+    let mut exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(1, 2),
+        reason: ExitReason::Exited,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 1_800_000_005_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    let mut exit_bytes = exit.encode().unwrap();
+    exit_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        ExitRecord::decode(&exit_bytes),
+        Err(WireError::UnsupportedVersion(1))
+    );
+    exit.record_version = 1;
+    assert_eq!(exit.encode(), Err(WireError::UnsupportedVersion(1)));
 }
 
 #[test]
@@ -459,6 +500,7 @@ fn placement_and_exit_records_fixed_64_bytes() {
         network_id: 0xDEAD_BEEF,
         egress_block: 0xCAFE_BABE,
         attempt: Attempt(2),
+        placed_at_unix_ms: 1_800_000_001_234,
     };
     let p_bytes = p.encode().unwrap();
     assert_eq!(PlacementRecord::decode(&p_bytes).unwrap(), p);
@@ -472,6 +514,8 @@ fn placement_and_exit_records_fixed_64_bytes() {
         attempt: p.attempt,
         exit_code: 0,
         exited_at_unix_ms: 1_800_000_005_000,
+        cpu_usec_total: 123_456,
+        mem_byte_ms_total: 789_012_345,
     };
     let e_bytes = e.encode().unwrap();
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
@@ -536,6 +580,8 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -594,6 +640,8 @@ fn spawn_source_image_build_has_its_own_wire_tag() {
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 7,
+        environment_id: 3,
+        mesh_ids: [MESH_ID_BIT | 0x10, 0, 0, 0],
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -654,6 +702,8 @@ fn exit_report_result_wire_layout() {
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 1_900_000_010_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let expected_payload_len = 8 + ExitRecord::WIRE_LEN + BlobId::WIRE_LEN;
 
@@ -722,7 +772,13 @@ fn exit_report_result_wire_layout() {
 }
 
 #[test]
-fn spawn_item_tenant_is_on_the_wire_from_version_3() {
+fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
+    let mesh_ids = [
+        MESH_ID_BIT | 0x10,
+        MESH_ID_BIT | 0x20,
+        MESH_ID_BIT | 0x30,
+        MESH_ID_BIT | 0x40,
+    ];
     let item = SpawnItem {
         request_id: [4; 16],
         job_id: JobId::new(1, 2),
@@ -733,29 +789,70 @@ fn spawn_item_tenant_is_on_the_wire_from_version_3() {
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0x0123_4567_89AB_CDEF,
+        environment_id: 0x1122_3344,
+        mesh_ids,
     };
-    let batch = |tenant_id| {
+    let batch = |tenant_id, environment_id, mesh_ids| {
         WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
-            items: vec![SpawnItem { tenant_id, ..item }],
+            items: vec![SpawnItem {
+                tenant_id,
+                environment_id,
+                mesh_ids,
+                ..item
+            }],
         })
     };
     assert_eq!(SPAWN_TENANT_PROTOCOL_VERSION, 3);
-    let v3 = batch(item.tenant_id)
+    let v3 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
         .encode_frame_with_version(3, 1)
         .unwrap();
-    let v2 = batch(item.tenant_id)
+    let v2 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
         .encode_frame_with_version(2, 1)
         .unwrap();
-    assert_eq!(v3.len(), v2.len() + 8);
-    assert_eq!(&v3[v3.len() - 8..], &item.tenant_id.to_le_bytes());
+    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes.
+    assert_eq!(v3.len(), v2.len() + 44);
+    let tail = &v3[v3.len() - 44..];
+    assert_eq!(&tail[0..8], &item.tenant_id.to_le_bytes());
+    assert_eq!(&tail[8..12], &item.environment_id.to_le_bytes());
+    for (i, m) in mesh_ids.iter().enumerate() {
+        assert_eq!(&tail[12 + i * 8..20 + i * 8], &m.to_le_bytes());
+    }
     assert_eq!(
         WorkerMessage::decode_frame(&v3).unwrap().1,
-        batch(item.tenant_id)
+        batch(item.tenant_id, item.environment_id, item.mesh_ids)
     );
-    // A version 2 frame has no tenant: it decodes as tenant 0, byte for byte as before.
-    assert_eq!(WorkerMessage::decode_frame(&v2).unwrap().1, batch(0));
+    // A version 2 frame has no tenant/environment/mesh tail: decodes as zeros.
+    assert_eq!(
+        WorkerMessage::decode_frame(&v2).unwrap().1,
+        batch(0, 0, [0; 4])
+    );
+
+    // Non-canonical mesh_ids in SpawnItem are refused on both encode and decode.
+    let bad_forms = [
+        [1, 0, 0, 0],
+        [0, MESH_ID_BIT | 1, 0, 0],
+        [MESH_ID_BIT | 2, MESH_ID_BIT | 1, 0, 0],
+        [MESH_ID_BIT | 1, MESH_ID_BIT | 1, 0, 0],
+        [MESH_ID_BIT | 1, 0, MESH_ID_BIT | 2, 0],
+    ];
+    for bad_meshes in bad_forms {
+        let bad_batch = batch(item.tenant_id, item.environment_id, bad_meshes);
+        assert!(matches!(
+            bad_batch.encode_frame_with_version(3, 1),
+            Err(WireError::InvalidField(_))
+        ));
+        let mut mutated = v3.clone();
+        let mesh_start = mutated.len() - 32;
+        for (i, m) in bad_meshes.iter().enumerate() {
+            mutated[mesh_start + i * 8..mesh_start + (i + 1) * 8].copy_from_slice(&m.to_le_bytes());
+        }
+        assert!(matches!(
+            WorkerMessage::decode_frame(&mutated),
+            Err(WireError::InvalidField(_))
+        ));
+    }
 }
 
 #[test]
@@ -814,6 +911,8 @@ fn worker_and_warden_messages_roundtrip() {
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 0x0123_4567_89AB_CDEF,
+                    environment_id: 5,
+                    mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
                 },
                 SpawnItem {
                     request_id: [2; 16],
@@ -831,6 +930,8 @@ fn worker_and_warden_messages_roundtrip() {
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 0,
+                    environment_id: 0,
+                    mesh_ids: [0; 4],
                 },
                 SpawnItem {
                     request_id: [3; 16],
@@ -847,6 +948,8 @@ fn worker_and_warden_messages_roundtrip() {
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 9,
+                    environment_id: 0,
+                    mesh_ids: [0; 4],
                 },
                 SpawnItem {
                     request_id: [4; 16],
@@ -863,6 +966,8 @@ fn worker_and_warden_messages_roundtrip() {
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 9,
+                    environment_id: 0,
+                    mesh_ids: [0; 4],
                 },
             ],
         }),
@@ -941,6 +1046,8 @@ fn worker_and_warden_messages_roundtrip() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_900_000_010_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -955,6 +1062,8 @@ fn worker_and_warden_messages_roundtrip() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_900_000_020_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::new(idx_tag, [0xFE; 32]),
         }),
@@ -1011,6 +1120,8 @@ fn worker_and_warden_messages_roundtrip() {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 1_900_000_010_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }),
         WardenControlMessage::Error {
             code: -1,
@@ -1104,6 +1215,9 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     assert!(matches!(
         bad_tag_req.encode(),
@@ -1947,4 +2061,410 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
             "decode must reject reserved bit {bit}"
         );
     }
+}
+
+#[test]
+fn canonical_mesh_ids_helper_sorts_dedups_and_rejects_invalid() {
+    assert_eq!(MAX_MESH_MEMBERSHIPS, 4);
+    assert_eq!(MESH_ID_BIT, 1u64 << 63);
+
+    // Empty slice -> all zeros.
+    assert_eq!(canonical_mesh_ids(&[]), Ok([0; 4]));
+
+    let m1 = MESH_ID_BIT | 0x0010;
+    let m2 = MESH_ID_BIT | 0x0020;
+    let m3 = MESH_ID_BIT | 0x0030;
+    let m4 = MESH_ID_BIT | 0x0040;
+    let m5 = MESH_ID_BIT | 0x0050;
+
+    // Single, unsorted, and deduplicated inputs.
+    assert_eq!(canonical_mesh_ids(&[m3]), Ok([m3, 0, 0, 0]));
+    assert_eq!(canonical_mesh_ids(&[m4, m1, m3, m2]), Ok([m1, m2, m3, m4]));
+    assert_eq!(
+        canonical_mesh_ids(&[m3, m1, m3, m2, m1]),
+        Ok([m1, m2, m3, 0])
+    );
+    // 5 inputs collapsing to 4 unique IDs succeeds.
+    assert_eq!(
+        canonical_mesh_ids(&[m4, m2, m4, m1, m3]),
+        Ok([m1, m2, m3, m4])
+    );
+
+    // More than 4 distinct IDs refused.
+    assert!(matches!(
+        canonical_mesh_ids(&[m1, m2, m3, m4, m5]),
+        Err(WireError::InvalidField(_))
+    ));
+
+    // Zero or any ID without bit 63 set refused.
+    for bad in [0u64, 1, 0x7FFF_FFFF_FFFF_FFFF] {
+        assert!(matches!(
+            canonical_mesh_ids(&[bad]),
+            Err(WireError::InvalidField(_))
+        ));
+        assert!(matches!(
+            canonical_mesh_ids(&[m1, bad]),
+            Err(WireError::InvalidField(_))
+        ));
+    }
+}
+
+#[test]
+fn create_record_mesh_ids_non_canonical_forms_refused() {
+    let m1 = MESH_ID_BIT | 1;
+    let m2 = MESH_ID_BIT | 2;
+    let m3 = MESH_ID_BIT | 3;
+
+    let valid_forms = [
+        [0, 0, 0, 0],
+        [m1, 0, 0, 0],
+        [m1, m2, 0, 0],
+        [m1, m2, m3, 0],
+        [m1, m2, m3, MESH_ID_BIT | 4],
+    ];
+    for meshes in valid_forms {
+        assert_eq!(validate_mesh_ids(&meshes), Ok(()));
+        let mut req = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0);
+        req.mesh_ids = meshes;
+        assert_eq!(req.validate(), Ok(()));
+        let wire = req.encode().unwrap();
+        assert_eq!(JobCreateRequest::decode(&wire).unwrap(), req);
+    }
+
+    let invalid_forms = [
+        // Duplicate IDs.
+        [m1, m1, 0, 0],
+        [m1, m2, m2, 0],
+        [m1, m2, m3, m3],
+        // Unsorted / descending.
+        [m2, m1, 0, 0],
+        [m1, m3, m2, 0],
+        // Zero before or between used IDs.
+        [0, m1, 0, 0],
+        [m1, 0, m2, 0],
+        [0, 0, 0, m1],
+        // Missing bit 63.
+        [1, 0, 0, 0],
+        [m1, 2, 0, 0],
+        [m1, m2, 0x7FFF_FFFF_FFFF_FFFF, 0],
+    ];
+    let base_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
+        .encode()
+        .unwrap();
+    for bad in invalid_forms {
+        assert!(
+            matches!(validate_mesh_ids(&bad), Err(WireError::InvalidField(_))),
+            "validate_mesh_ids must reject {bad:#x?}"
+        );
+        let mut req = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0);
+        req.mesh_ids = bad;
+        assert!(
+            matches!(req.validate(), Err(WireError::InvalidField(_))),
+            "validate must reject {bad:#x?}"
+        );
+        assert!(
+            matches!(req.encode(), Err(WireError::InvalidField(_))),
+            "encode must reject {bad:#x?}"
+        );
+        let mut wire = base_wire;
+        for (i, id) in bad.iter().enumerate() {
+            let start = 176 + i * 8;
+            wire[start..start + 8].copy_from_slice(&id.to_le_bytes());
+        }
+        assert!(
+            matches!(
+                JobCreateRequest::decode(&wire),
+                Err(WireError::InvalidField(_))
+            ),
+            "decode must reject {bad:#x?}"
+        );
+    }
+}
+
+#[test]
+fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_byte() {
+    let create = JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 1,
+        tenant_id: 9,
+        request_id: [0x11; 16],
+        manifest_digest: [0x22; 32],
+        spec_digest: [0x33; 32],
+        cpu_millis: 1000,
+        memory_mib: 512,
+        deadline_unix_ms: 1_900_000_000_000,
+        flags: CreateFlags::new(
+            CreateMode::Create,
+            JobTier::Spot,
+            PreemptionOutcome::Move,
+            false,
+        ),
+        policy_id: 2,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
+        environment_id: 42,
+        mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 9, 0, 0],
+        attribution_id: [0x77; 16],
+    };
+    let create_wire = create.encode().unwrap();
+    for len in 0..JobCreateRequest::WIRE_LEN {
+        assert_eq!(
+            JobCreateRequest::decode(&create_wire[..len]),
+            Err(WireError::BufferTooShort {
+                expected: JobCreateRequest::WIRE_LEN,
+                actual: len,
+            }),
+            "create truncation at {len}"
+        );
+    }
+    for extra in [1usize, 4] {
+        let mut extended = create_wire.to_vec();
+        extended.resize(JobCreateRequest::WIRE_LEN + extra, 0);
+        assert_eq!(
+            JobCreateRequest::decode(&extended),
+            Err(WireError::TrailingBytes(extra)),
+            "create trailing {extra}"
+        );
+    }
+    for idx in (147..152).chain(172..176).chain(224..256) {
+        let mut dirty = create_wire;
+        dirty[idx] = 0x80;
+        assert_eq!(
+            JobCreateRequest::decode(&dirty),
+            Err(WireError::NonZeroReserved("create_record.reserved")),
+            "create reserved byte {idx}"
+        );
+    }
+
+    let placement = PlacementRecord::assigned(
+        JobId::new(1, 2),
+        10,
+        Attempt(1),
+        PlacementEpoch(3),
+        4,
+        5,
+        1_900_000_000_123,
+    );
+    let placement_wire = placement.encode().unwrap();
+    for len in 0..PlacementRecord::WIRE_LEN {
+        assert_eq!(
+            PlacementRecord::decode(&placement_wire[..len]),
+            Err(WireError::BufferTooShort {
+                expected: PlacementRecord::WIRE_LEN,
+                actual: len,
+            }),
+            "placement truncation at {len}"
+        );
+    }
+    for extra in [1usize, 4] {
+        let mut extended = placement_wire.to_vec();
+        extended.resize(PlacementRecord::WIRE_LEN + extra, 0);
+        assert_eq!(
+            PlacementRecord::decode(&extended),
+            Err(WireError::TrailingBytes(extra)),
+            "placement trailing {extra}"
+        );
+    }
+    for idx in (5..8).chain(60..64) {
+        let mut dirty = placement_wire;
+        dirty[idx] = 0x01;
+        assert_eq!(
+            PlacementRecord::decode(&dirty),
+            Err(WireError::NonZeroReserved("placement_record.reserved")),
+            "placement reserved byte {idx}"
+        );
+    }
+
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(1, 2),
+        reason: ExitReason::Exited,
+        worker_id: 10,
+        epoch: PlacementEpoch(3),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 1_900_000_001_000,
+        cpu_usec_total: 42_000,
+        mem_byte_ms_total: 99_000_000,
+    };
+    let exit_wire = exit.encode().unwrap();
+    for len in 0..ExitRecord::WIRE_LEN {
+        assert_eq!(
+            ExitRecord::decode(&exit_wire[..len]),
+            Err(WireError::BufferTooShort {
+                expected: ExitRecord::WIRE_LEN,
+                actual: len,
+            }),
+            "exit truncation at {len}"
+        );
+    }
+    for extra in [1usize, 4] {
+        let mut extended = exit_wire.to_vec();
+        extended.resize(ExitRecord::WIRE_LEN + extra, 0);
+        assert_eq!(
+            ExitRecord::decode(&extended),
+            Err(WireError::TrailingBytes(extra)),
+            "exit trailing {extra}"
+        );
+    }
+    for idx in 5..8 {
+        let mut dirty = exit_wire;
+        dirty[idx] = 0x01;
+        assert_eq!(
+            ExitRecord::decode(&dirty),
+            Err(WireError::NonZeroReserved("exit_record.reserved")),
+            "exit reserved byte {idx}"
+        );
+    }
+}
+
+#[test]
+fn golden_bytes_for_fully_populated_v2_records() {
+    let create = JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Function,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 0x0102_0304,
+        tenant_id: 0x0102_0304_0506_0708,
+        request_id: [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+            0x1E, 0x1F,
+        ],
+        manifest_digest: [
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
+            0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B,
+            0x3C, 0x3D, 0x3E, 0x3F,
+        ],
+        spec_digest: [
+            0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D,
+            0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B,
+            0x5C, 0x5D, 0x5E, 0x5F,
+        ],
+        cpu_millis: 2000,
+        memory_mib: 1024,
+        deadline_unix_ms: 0x0000_01A2_B3C4_D5E6,
+        flags: CreateFlags::new(
+            CreateMode::Resume,
+            JobTier::Batch,
+            PreemptionOutcome::Stop,
+            true,
+        )
+        .with_sensitive(true)
+        .with_resume_require_stopped(true),
+        policy_id: 0x1122_3344,
+        affinity_hint: AffinityHint {
+            worker_id: 0x0102_0304_0506_0708,
+            az_id: 0x0A0B_0C0D,
+            region_id: 0x0E0F,
+            flags: 0x0001,
+        },
+        job_id: JobId::new(0x0102, 0x0807_0605_0403_0201),
+        batch_start_deadline_unix_ms: 0x0000_01A2_B3C4_0001,
+        expected_incarnation: 9,
+        environment_id: 0xAABB_CCDD,
+        mesh_ids: [
+            MESH_ID_BIT | 1,
+            MESH_ID_BIT | 2,
+            MESH_ID_BIT | 3,
+            MESH_ID_BIT | 4,
+        ],
+        attribution_id: [
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD,
+            0xAE, 0xAF,
+        ],
+    };
+    let expected_create: [u8; 256] = [
+        // 0..16: version(2), blob_tag(1), kind(1), shape_class(4), tenant_id(8)
+        0x02, 0x00, 0x81, 0x02, 0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02,
+        0x01, // 16..32: request_id
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
+        0x1F, // 32..64: manifest_digest
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E,
+        0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
+        0x3E, 0x3F, // 64..96: spec_digest
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E,
+        0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D,
+        0x5E, 0x5F, // 96..112: cpu_millis(4), memory_mib(4), deadline_unix_ms(8)
+        0xD0, 0x07, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0xE6, 0xD5, 0xC4, 0xB3, 0xA2, 0x01, 0x00,
+        0x00, // 112..120: flags(4), policy_id(4)
+        0x0F, 0x02, 0x01, 0x00, 0x44, 0x33, 0x22, 0x11, // 120..136: affinity_hint(16)
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x0D, 0x0C, 0x0B, 0x0A, 0x0F, 0x0E, 0x01,
+        0x00, // 136..152: job_id(10), runtime(1), reserved(5)
+        0x02, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // 152..168: batch_start_deadline_unix_ms(8), expected_incarnation(8)
+        0x01, 0x00, 0xC4, 0xB3, 0xA2, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // 168..176: environment_id(4), reserved(4)
+        0xDD, 0xCC, 0xBB, 0xAA, 0x00, 0x00, 0x00, 0x00, // 176..208: mesh_ids(32)
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x80, // 208..224: attribution_id(16)
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
+        0xAF, // 224..256: reserved(32)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    assert_eq!(create.encode().unwrap(), expected_create);
+    assert_eq!(JobCreateRequest::decode(&expected_create).unwrap(), create);
+
+    let placement = PlacementRecord {
+        record_version: RECORD_VERSION,
+        kind: PlacementKind::MoveIntent,
+        job_id: JobId::new(0x0304, 0x0102_0304_0506_0708),
+        worker_id: 0x1112_1314_1516_1718,
+        epoch: PlacementEpoch(0x2122_2324_2526_2728),
+        network_id: 0x3132_3334_3536_3738,
+        egress_block: 0x4142_4344_4546_4748,
+        attempt: Attempt(0x5152_5354),
+        placed_at_unix_ms: 0x6162_6364_6566_6768,
+    };
+    let expected_placement: [u8; 64] = [
+        // 0..8: version(2), shard(2), kind(1), reserved(3)
+        0x02, 0x00, 0x04, 0x03, 0x01, 0x00, 0x00, 0x00, // 8..16: sequence
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // 16..24: worker_id
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 24..32: epoch
+        0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // 32..40: network_id
+        0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, // 40..48: egress_block
+        0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42,
+        0x41, // 48..64: attempt(4), placed_at_unix_ms(8), reserved(4)
+        0x54, 0x53, 0x52, 0x51, 0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+    assert_eq!(placement.encode().unwrap(), expected_placement);
+    assert_eq!(
+        PlacementRecord::decode(&expected_placement).unwrap(),
+        placement
+    );
+
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(0x0506, 0x0102_0304_0506_0708),
+        reason: ExitReason::Signaled,
+        worker_id: 0x1112_1314_1516_1718,
+        epoch: PlacementEpoch(0x2122_2324_2526_2728),
+        attempt: Attempt(0x3132_3334),
+        exit_code: -9,
+        exited_at_unix_ms: 0x4142_4344_4546_4748,
+        cpu_usec_total: 0x5152_5354_5556_5758,
+        mem_byte_ms_total: 0x6162_6364_6566_6768,
+    };
+    let expected_exit: [u8; 64] = [
+        // 0..8: version(2), shard(2), reason(1), reserved(3)
+        0x02, 0x00, 0x06, 0x05, 0x01, 0x00, 0x00, 0x00, // 8..16: sequence
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // 16..24: worker_id
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 24..32: epoch
+        0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // 32..40: attempt(4), exit_code(4)
+        0x34, 0x33, 0x32, 0x31, 0xF7, 0xFF, 0xFF, 0xFF, // 40..48: exited_at_unix_ms
+        0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41, // 48..56: cpu_usec_total
+        0x58, 0x57, 0x56, 0x55, 0x54, 0x53, 0x52, 0x51, // 56..64: mem_byte_ms_total
+        0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61,
+    ];
+    assert_eq!(exit.encode().unwrap(), expected_exit);
+    assert_eq!(ExitRecord::decode(&expected_exit).unwrap(), exit);
 }

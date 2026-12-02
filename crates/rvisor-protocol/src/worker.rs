@@ -6,7 +6,7 @@ use crate::ids::{
     TenantId, WorkerId,
 };
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
-use crate::records::ExitRecord;
+use crate::records::{ExitRecord, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
 use crate::{
     CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, JOIN_GPU_CLASSES_VERSION,
     MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SPAWN_BARE_PROTOCOL_VERSION,
@@ -224,6 +224,14 @@ pub struct SpawnItem {
     /// wire from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`, which
     /// therefore means "not named" there (it is also the operator tenant of bare jobs).
     pub tenant_id: TenantId,
+    /// Environment inside the project (`JobCreateRequest::environment_id`); `0` is the
+    /// project's default environment. Encoded after `tenant_id` from
+    /// [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`.
+    pub environment_id: u32,
+    /// Mesh memberships (`JobCreateRequest::mesh_ids`) in canonical form. Encoded after
+    /// `environment_id` from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as
+    /// all zeros.
+    pub mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
 }
 
 /// Batched spawn push from a shard leader to a worker.
@@ -821,7 +829,12 @@ impl WorkerMessage {
                     put_u32(&mut payload, item.limits.memory_mib);
                     put_u64(&mut payload, item.deadline_unix_ms);
                     if version >= SPAWN_TENANT_PROTOCOL_VERSION {
+                        validate_mesh_ids(&item.mesh_ids)?;
                         put_u64(&mut payload, item.tenant_id);
+                        put_u32(&mut payload, item.environment_id);
+                        for mesh_id in item.mesh_ids {
+                            put_u64(&mut payload, mesh_id);
+                        }
                     }
                 }
                 Self::MSG_SPAWN_BATCH
@@ -1254,11 +1267,19 @@ impl WorkerMessage {
                         memory_mib: cur.get_u32()?,
                     };
                     let deadline_unix_ms = cur.get_u64()?;
-                    let tenant_id = if version >= SPAWN_TENANT_PROTOCOL_VERSION {
-                        cur.get_u64()?
-                    } else {
-                        0
-                    };
+                    let (tenant_id, environment_id, mesh_ids) =
+                        if version >= SPAWN_TENANT_PROTOCOL_VERSION {
+                            let tenant_id = cur.get_u64()?;
+                            let environment_id = cur.get_u32()?;
+                            let mut mesh_ids = [0u64; MAX_MESH_MEMBERSHIPS];
+                            for slot in &mut mesh_ids {
+                                *slot = cur.get_u64()?;
+                            }
+                            validate_mesh_ids(&mesh_ids)?;
+                            (tenant_id, environment_id, mesh_ids)
+                        } else {
+                            (0, 0, [0u64; MAX_MESH_MEMBERSHIPS])
+                        };
                     items.push(SpawnItem {
                         request_id,
                         job_id,
@@ -1269,6 +1290,8 @@ impl WorkerMessage {
                         limits,
                         deadline_unix_ms,
                         tenant_id,
+                        environment_id,
+                        mesh_ids,
                     });
                 }
                 Self::SpawnBatch(SpawnBatch {

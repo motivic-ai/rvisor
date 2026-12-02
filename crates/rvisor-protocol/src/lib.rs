@@ -37,7 +37,8 @@ pub use ids::{
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
-    JobRuntime, JobTier, PlacementKind, PlacementRecord, PreemptionOutcome,
+    JobRuntime, JobTier, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, PlacementKind, PlacementRecord,
+    PreemptionOutcome, canonical_mesh_ids, validate_mesh_ids,
 };
 pub use warden::{
     WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
@@ -87,8 +88,10 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
 ///
-/// [`SpawnSource::ImageBuild`] (source tag 3) and [`ExitReport::result`] are part of the current
-/// layout with no version of their own; worker and control plane are updated together.
+/// [`SpawnSource::ImageBuild`] (source tag 3), [`ExitReport::result`], and `SpawnItem`'s
+/// `environment_id` and `mesh_ids` (encoded after `tenant_id` from
+/// [`SPAWN_TENANT_PROTOCOL_VERSION`]) are part of the current layout with no version of their
+/// own; scheduler and workers deploy together.
 ///
 /// Guest exec messages (`WorkerMessage::Exec*` and `WardenControlMessage::Exec*`) travel under
 /// `PROTOCOL_VERSION`: API, workers and wardens deploy together; there is no gate for a warden
@@ -140,13 +143,13 @@ pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 pub const JOIN_GPU_CLASSES_VERSION: u16 = 4;
 
 /// Current fixed-layout persisted log record version.
-pub const RECORD_VERSION: u16 = 1;
+pub const RECORD_VERSION: u16 = 2;
 
 /// Oldest persisted log record version readable by this build.
 ///
-/// Kept independent from [`MIN_SUPPORTED_PROTOCOL_VERSION`] so advancing wire
-/// protocols never breaks decoding of historical persisted log records.
-pub const MIN_SUPPORTED_RECORD_VERSION: u16 = 1;
+/// Only the current record encoding ([`RECORD_VERSION`]) is accepted; older
+/// record versions (including version 1) are refused on decode and validation.
+pub const MIN_SUPPORTED_RECORD_VERSION: u16 = 2;
 
 /// Maximum permitted wire frame payload size (16 MiB), guarding decoders
 /// against unbounded allocations on untrusted or corrupt headers.

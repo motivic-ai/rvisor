@@ -59,6 +59,8 @@ fn exit_record() -> ExitRecord {
         attempt: Attempt(1),
         exit_code: 3,
         exited_at_unix_ms: 1_900_000_010_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -100,6 +102,8 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                         },
                         deadline_unix_ms: 1_900_000_000_000,
                         tenant_id: 9,
+                        environment_id: 0,
+                        mesh_ids: [0; 4],
                     },
                     SpawnItem {
                         request_id: [2; 16],
@@ -117,6 +121,8 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                         },
                         deadline_unix_ms: 1_900_000_000_000,
                         tenant_id: 9,
+                        environment_id: 0,
+                        mesh_ids: [0; 4],
                     },
                 ],
             }),
