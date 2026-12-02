@@ -351,17 +351,26 @@ struct CachedLocation {
 /// Per-switch location cache with monotonic `PlacementEpoch` enforcement,
 /// immediate eviction on worker departure (`on_worker_departed`), and a
 /// configurable TTL backstop.
+///
+/// An expired entry is the same as no entry, for every method. Expired entries are dropped as
+/// new ones are stored, so the cache holds at most twice its unexpired entries, or
+/// [`LocationCache::SWEEP_FLOOR`] if that is more.
 pub struct LocationCache {
     entries: HashMap<JobId, CachedLocation>,
     ttl_ms: u64,
+    sweep_at: usize,
 }
 
 impl LocationCache {
+    /// Stored entries below which no sweep for expired ones runs.
+    pub const SWEEP_FLOOR: usize = 1024;
+
     /// Create a cache with the given TTL backstop in milliseconds.
     pub fn new(ttl_ms: u64) -> Self {
         Self {
             entries: HashMap::new(),
             ttl_ms,
+            sweep_at: Self::SWEEP_FLOOR,
         }
     }
 
@@ -379,7 +388,8 @@ impl LocationCache {
         Some(&cached.entry)
     }
 
-    /// Insert or update an entry if its `PlacementEpoch` is `>=` the cached epoch.
+    /// Insert or update an entry if its `PlacementEpoch` is `>=` the epoch of an unexpired
+    /// cached entry.
     ///
     /// Returns `true` if the cache was updated, or `false` if dropped as stale.
     pub fn upsert(&mut self, entry: LocationEntry, now_ms: u64) -> bool {
@@ -398,6 +408,7 @@ impl LocationCache {
             return false;
         }
         if let Some(existing) = self.entries.get(&entry.job_id)
+            && now_ms < existing.expires_at_ms
             && entry.epoch < existing.entry.epoch
         {
             return false;
@@ -410,6 +421,10 @@ impl LocationCache {
                 expires_at_ms: now_ms.saturating_add(ttl),
             },
         );
+        if self.entries.len() >= self.sweep_at {
+            self.entries.retain(|_, c| now_ms < c.expires_at_ms);
+            self.sweep_at = (self.entries.len() * 2).max(Self::SWEEP_FLOOR);
+        }
         true
     }
 
@@ -433,7 +448,8 @@ impl LocationCache {
     /// Only advances the cached entry if `new_epoch > existing.epoch` (preventing
     /// routing loops from stale replies). Preserves the cached `tenant_id`,
     /// `environment_id`, `network_id`, and `mesh_ids` if already known; if absent
-    /// from the cache, drops/defers so a fresh lookup fetches the authoritative record.
+    /// from the cache or expired, drops/defers so a fresh lookup fetches the authoritative
+    /// record.
     /// Renews the entry, so a sender keeps the new location for a full TTL even while the
     /// directory still has the old one. The cached memberships are renewed with it and can be
     /// older than one TTL after a move; the destination re-checks the mesh id on every frame.
@@ -449,7 +465,7 @@ impl LocationCache {
         let Some(existing) = self.entries.get_mut(&job_id) else {
             return false;
         };
-        if new_epoch <= existing.entry.epoch {
+        if now_ms >= existing.expires_at_ms || new_epoch <= existing.entry.epoch {
             return false;
         }
         existing.entry.worker_id = new_worker_id;
@@ -473,7 +489,7 @@ impl LocationCache {
         self.entries.remove(&job_id).map(|c| c.entry)
     }
 
-    /// Number of entries currently stored in the cache.
+    /// Number of entries currently stored in the cache, expired ones not yet dropped included.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -571,6 +587,76 @@ mod tests {
         assert_eq!(moved.network_id, initial.network_id);
         assert_eq!(moved.mesh_ids, initial.mesh_ids);
         assert!(cache.get(id, 16_000).is_none());
+    }
+
+    fn entry_at(job_id: JobId, worker_id: WorkerId, epoch: u64) -> LocationEntry {
+        LocationEntry {
+            job_id,
+            worker_id,
+            worker_addr: "127.0.0.1:4200".parse().unwrap(),
+            region_id: 1,
+            epoch: PlacementEpoch(epoch),
+            tenant_id: 7,
+            environment_id: 13,
+            network_id: 77,
+            mesh_ids: MeshSet::EMPTY,
+        }
+    }
+
+    #[test]
+    fn an_expired_entry_is_absent_for_upsert_and_for_moved() {
+        let mut cache = LocationCache::new(10_000);
+        let id = JobId::new(2, 10);
+        let addr: SocketAddr = "127.0.0.1:4201".parse().unwrap();
+        assert!(cache.upsert(entry_at(id, 20, 3), 0));
+
+        assert!(!cache.upsert(entry_at(id, 10, 2), 9_999));
+        assert_eq!(cache.get(id, 9_999).unwrap().worker_id, 20);
+
+        assert!(!cache.apply_moved(id, 30, addr, 1, PlacementEpoch(4), 10_000));
+        assert!(cache.get(id, 10_000).is_none());
+
+        assert!(cache.upsert(entry_at(id, 10, 2), 10_000));
+        let held = cache.get(id, 10_001).unwrap();
+        assert_eq!((held.worker_id, held.epoch), (10, PlacementEpoch(2)));
+
+        assert!(cache.apply_moved(id, 20, addr, 1, PlacementEpoch(3), 10_002));
+        assert_eq!(cache.get(id, 10_003).unwrap().worker_id, 20);
+    }
+
+    #[test]
+    fn expired_entries_are_dropped_as_new_ones_are_stored() {
+        const TTL: u64 = 1_000;
+        let mut cache = LocationCache::new(TTL);
+        for i in 0..100_000u64 {
+            assert!(cache.upsert(entry_at(JobId::new(1, i), 10, 1), i));
+            assert!(
+                cache.len() <= 2 * TTL as usize,
+                "{} stored at {i}",
+                cache.len()
+            );
+        }
+        for i in 99_001..100_000u64 {
+            assert!(cache.get(JobId::new(1, i), 100_000).is_some(), "{i}");
+        }
+        assert_eq!(cache.export_fresh(100_000).len(), 999);
+    }
+
+    #[test]
+    fn unexpired_entries_survive_a_sweep() {
+        let mut cache = LocationCache::new(10_000);
+        let n = 4 * LocationCache::SWEEP_FLOOR as u64 + 7;
+        for i in 0..n {
+            assert!(cache.upsert(entry_at(JobId::new(1, i), 10, 1), 5));
+        }
+        assert_eq!(cache.len() as u64, n);
+        assert_eq!(cache.export_fresh(9_999).len() as u64, n);
+
+        for i in n..3 * n {
+            assert!(cache.upsert(entry_at(JobId::new(1, i), 10, 1), 10_005));
+        }
+        assert_eq!(cache.len() as u64, 2 * n);
+        assert!(cache.get(JobId::new(1, 0), 10_005).is_none());
     }
 
     #[test]
