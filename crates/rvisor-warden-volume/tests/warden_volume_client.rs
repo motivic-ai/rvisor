@@ -14972,29 +14972,6 @@ fn published_root_getattr_ignores_pending_children() {
 }
 
 #[test]
-fn lookup_of_a_directory_published_with_its_child_stays_local() {
-    let srv = MockVolumeServer::new(1);
-    let blobs = MockBlobStore::new();
-    let mount = SharedVolumeMount::mount(
-        MountConfig::new(1, JobId::new(1, 1), PlacementEpoch(1)),
-        srv.clone(),
-        blobs.clone(),
-        blobs,
-    )
-    .unwrap();
-    mount.acquire_dir_lease(ROOT_INODE).unwrap();
-    let parent = mount.mkdir(ROOT_INODE, "parent", 0o755, 0, 0).unwrap();
-    mount.mkdir(parent.inode, "child", 0o755, 0, 0).unwrap();
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap().nlink, 3);
-    assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 2);
-
-    let calls = srv.rpc_count();
-    let after = mount.lookup(ROOT_INODE, "parent").unwrap();
-    assert_eq!(srv.rpc_count(), calls);
-    assert_eq!(after.nlink, 3);
-}
-
-#[test]
 fn published_root_getattr_accepts_reply_overlapping_flush() {
     let srv = MockVolumeServer::new(1);
     let blobs = MockBlobStore::new();

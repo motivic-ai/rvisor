@@ -1158,118 +1158,75 @@ fn bucket_import_recalls_parent_of_an_empty_directory_pending_removal() {
     import_empty_key(&stack, "a/b").unwrap();
 }
 
-fn service_getattr(mount: &FullStackMount, inode: u64) -> rvisor_warden_volume::InodeAttr {
-    use rvisor_warden_volume::{VolumeRequest, VolumeResponse};
-    let VolumeResponse::Getattr { attr, .. } = mount
-        .session()
-        .call(VolumeRequest::Getattr { inode })
-        .unwrap()
-    else {
-        panic!("expected Getattr")
-    };
-    attr
-}
-
 #[test]
-fn leased_parent_lookup_keeps_published_link_count() {
-    let stack = TestVolumeStack::new("lookup-dir", VolumeServiceConfig::default());
-    stack.create_volume(1);
-    let mount = stack.mount(1, JobId::new(1, 1), PlacementEpoch(1));
-    mount.acquire_dir_lease(ROOT_INODE).unwrap();
-    let parent = mount.mkdir(ROOT_INODE, "parent", 0o755, 0, 0).unwrap();
-    mount.mkdir(parent.inode, "child", 0o755, 0, 0).unwrap();
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap().nlink, 3);
-    mount.flush_dir_batch(ROOT_INODE).unwrap();
-    let after = mount.lookup(ROOT_INODE, "parent").unwrap();
-    assert_eq!(after.nlink, 3);
-    assert_eq!(after, service_getattr(&mount, parent.inode));
-}
+fn a_directory_created_under_a_lease_reports_its_creation_attributes_until_revalidated() {
+    use std::sync::mpsc;
 
-#[test]
-fn leased_parent_attributes_follow_children_across_resume_and_publication() {
+    use rvisor_warden_volume::{RelayVolumeTransport, VolumeRequest, VolumeRequestEnvelope};
+
     let stack = TestVolumeStack::new("dir-attr", VolumeServiceConfig::default());
     stack.create_volume(1);
-    let mount = stack.mount(1, JobId::new(1, 1), PlacementEpoch(1));
+    let job = JobId::new(1, 1);
+    let epoch = PlacementEpoch(1);
+    let backend = SocketVolumeRelayBackend::parse(&stack.addr).unwrap();
+    let (entered, publishing) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let timeout = Duration::from_secs(10);
+    let requests = AtomicU64::new(0);
+    let relay = RelayVolumeTransport::new(1, |volume, seq, frame| {
+        if matches!(
+            VolumeMessage::decode_frame(frame)?.1,
+            VolumeMessage::Request(VolumeRequestEnvelope {
+                request: VolumeRequest::PublishDirBatch { .. },
+                ..
+            })
+        ) {
+            entered.send(()).unwrap();
+            released.lock().unwrap().recv_timeout(timeout).unwrap();
+        }
+        requests.fetch_add(1, Ordering::Relaxed);
+        backend
+            .forward(job, 1, epoch, volume, seq, frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    });
+    relay.handshake().unwrap();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(1, job, epoch),
+        relay,
+        stack.blobs.clone(),
+        stack.blobs.clone(),
+    )
+    .unwrap();
     mount.acquire_dir_lease(ROOT_INODE).unwrap();
-    let root = service_getattr(&mount, ROOT_INODE);
-    let parent = mount.mkdir(ROOT_INODE, "parent", 0o755, 0, 0).unwrap();
-    thread::sleep(Duration::from_millis(5));
-    let child = mount.mkdir(parent.inode, "child", 0o755, 0, 0).unwrap();
-    let check_children = |mount: &FullStackMount| {
-        let attr = mount.getattr(parent.inode).unwrap();
-        assert_eq!(attr.nlink, 3);
-        assert_eq!(attr.mtime_unix_ms, child.mtime_unix_ms);
-        assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap(), attr);
-        assert_eq!(mount.getattr(ROOT_INODE).unwrap(), root);
-    };
-    check_children(&mount);
-    let resume = |mount: FullStackMount, epoch| {
-        let snapshot =
-            VolumeMountSnapshot::decode(&mount.export_mount_state().encode().unwrap()).unwrap();
-        drop(mount);
-        let (mount, revoked) = stack
-            .restore_resume(&snapshot, PlacementEpoch(epoch))
-            .unwrap();
-        assert!(revoked.is_empty());
-        mount
-    };
-    let mount = resume(mount, 2);
-    check_children(&mount);
-    mount.unlink(parent.inode, "child", true).unwrap();
-    let removed = mount.lookup(ROOT_INODE, "parent").unwrap();
-    assert_eq!(
-        (removed.nlink, removed.mtime_unix_ms),
-        (2, child.mtime_unix_ms)
-    );
-    assert_eq!(mount.getattr(parent.inode).unwrap(), removed);
-    let mount = resume(mount, 3);
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap(), removed);
-    assert_eq!(mount.getattr(parent.inode).unwrap(), removed);
-    for link in [false, true] {
-        thread::sleep(Duration::from_millis(5));
-        let attr = if link {
-            mount
-                .symlink(parent.inode, "link", b"s", 0o777, 0, 0)
-                .unwrap()
-        } else {
-            mount.create(parent.inode, "file", 0o644, 0, 0).unwrap()
-        };
-        let stat = mount.getattr(parent.inode).unwrap();
-        assert_eq!((stat.nlink, stat.mtime_unix_ms), (2, attr.mtime_unix_ms));
-    }
-    let dirty = mount.create(parent.inode, "dirty", 0o644, 0, 0).unwrap();
-    let h = mount.open(dirty.inode, OpenFlags::WRITE_ONLY).unwrap();
-    thread::sleep(Duration::from_millis(5));
-    mount.write(h, 0, b"x").unwrap();
-    assert_eq!(
-        mount.getattr(parent.inode).unwrap().mtime_unix_ms,
-        mount.getattr(dirty.inode).unwrap().mtime_unix_ms
-    );
-    let before = mount.getattr(parent.inode).unwrap();
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap(), before);
-    mount.unlink(parent.inode, "file", false).unwrap();
-    assert_eq!(mount.getattr(parent.inode).unwrap(), before);
-    thread::sleep(Duration::from_millis(5));
-    assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 7);
-    let published = service_getattr(&mount, parent.inode);
-    assert_eq!(published.nlink, before.nlink);
-    assert!(published.mtime_unix_ms > before.mtime_unix_ms);
-    // The removal's time is the service's: a lookup has it once a getattr has fetched it.
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap(), before);
-    assert_eq!(mount.getattr(parent.inode).unwrap(), published);
-    mount.close(h).unwrap();
+    let p = mount.mkdir(ROOT_INODE, "p", 0o755, 0, 0).unwrap();
+    mount.mkdir(p.inode, "a", 0o755, 0, 0).unwrap();
+    let calls = || requests.load(Ordering::Relaxed);
+    let before = calls();
+    assert_eq!(p.nlink, 2);
+    assert_eq!(mount.lookup(ROOT_INODE, "p").unwrap(), p);
+    assert_eq!(mount.getattr(p.inode).unwrap(), p);
+    assert_eq!(calls(), before);
 
-    let child = mount.mkdir(parent.inode, "second", 0o755, 0, 0).unwrap();
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap(), published);
-    assert_eq!(mount.getattr(parent.inode).unwrap(), published);
-    mount.flush_dir_batch(ROOT_INODE).unwrap();
-    let after = service_getattr(&mount, parent.inode);
-    assert_eq!((after.nlink, after.mtime_unix_ms), (3, child.mtime_unix_ms));
-    // As before this change: a lookup has a published directory's later child once a getattr
-    // has fetched it.
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap(), published);
-    assert_eq!(mount.getattr(parent.inode).unwrap(), after);
-    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap(), after);
+    thread::scope(|scope| {
+        let flush = scope.spawn(|| mount.flush_dir_batch(ROOT_INODE).unwrap());
+        publishing.recv_timeout(timeout).unwrap();
+        let lookup = scope.spawn(|| mount.lookup(ROOT_INODE, "p").unwrap());
+        let getattr = scope.spawn(|| mount.getattr(p.inode).unwrap());
+        assert_eq!(lookup.join().unwrap(), p);
+        assert_eq!(getattr.join().unwrap(), p);
+        assert_eq!(calls(), before);
+        release.send(()).unwrap();
+        assert_eq!(flush.join().unwrap(), 2);
+    });
+
+    assert_eq!(mount.lookup(ROOT_INODE, "p").unwrap(), p);
+    assert_eq!(calls(), before + 1);
+    let published = mount.getattr(p.inode).unwrap();
+    assert_eq!(published.nlink, 3);
+    assert_eq!(calls(), before + 2);
+    assert_eq!(mount.lookup(ROOT_INODE, "p").unwrap(), published);
+    assert_eq!(calls(), before + 2);
 }
 
 #[test]

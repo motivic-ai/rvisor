@@ -3609,7 +3609,8 @@ fn validate_import<'a>(
     paths: impl Iterator<Item = (&'a [String], u64)>,
 ) -> Result<(), VolumeError> {
     vol.config.ownership.map_to_canonical(0, 0)?;
-    let mut overlay = BTreeMap::new();
+    let mut created_names = BTreeMap::new();
+    let mut changed_inodes = BTreeMap::new();
     let mut inodes = vol.used_inodes;
     let mut bytes = vol.used_bytes;
     let mut next_inode = vol.next_inode;
@@ -3618,11 +3619,16 @@ fn validate_import<'a>(
         let mut parent = target_dir;
         for (i, name) in path.iter().enumerate() {
             let key = (parent, name.as_str());
-            let existing = overlay.get(&key).copied().or_else(|| {
-                let id = vol.inodes.get(&parent)?.entries.get(name)?;
-                let attr = &vol.inodes[id].attr;
-                Some((*id, attr.kind, attr.size))
-            });
+            let existing = created_names
+                .get(&key)
+                .or_else(|| vol.inodes.get(&parent)?.entries.get(name))
+                .map(|&inode| {
+                    let (kind, size) = changed_inodes.get(&inode).copied().unwrap_or_else(|| {
+                        let attr = &vol.inodes[&inode].attr;
+                        (attr.kind, attr.size)
+                    });
+                    (inode, kind, size)
+                });
             let last = i + 1 == path.len();
             let (inode, old_size) = match existing {
                 Some((inode, FileKind::Directory, _)) if !last => {
@@ -3637,6 +3643,7 @@ fn validate_import<'a>(
                 Some((inode, FileKind::Regular, old)) => (inode, old),
                 None => {
                     let id = alloc_import_inode(&mut next_inode)?;
+                    created_names.insert(key, id);
                     inodes =
                         checked_quota_usage(QuotaKind::Inodes, inodes, 1, vol.config.max_inodes)?;
                     (id, 0)
@@ -3659,7 +3666,7 @@ fn validate_import<'a>(
                     .checked_sub(old_size - new_size)
                     .ok_or_else(|| VolumeError::CorruptLog("byte quota underflow".into()))?
             };
-            overlay.insert(key, (inode, kind, new_size));
+            changed_inodes.insert(inode, (kind, new_size));
             parent = inode;
         }
         imported = imported.checked_add(size).ok_or_else(|| {
@@ -6531,6 +6538,21 @@ mod tests {
             empty.next_inode = next_inode;
             assert_eq!(compare(&empty, &keys).is_ok(), succeeds);
         }
+
+        let mut aliased = VolumeState::new(
+            VolumeConfig {
+                max_bytes: 1,
+                ..Default::default()
+            },
+            1,
+            CowVolumeTree::default(),
+        );
+        apply_import(&mut aliased, ROOT_INODE, 1, &[file("a", 1), file("c", 0)]).unwrap();
+        let root = aliased.inodes.get_mut(&ROOT_INODE).unwrap();
+        root.entries.insert("b".into(), root.entries["a"]);
+        assert!(compare(&aliased, &[("a", 0), ("c", 1), ("b", 1)]).is_err());
+        apply_import(&mut aliased, ROOT_INODE, 1, &[file("a", 0)]).unwrap();
+        assert!(compare(&aliased, &[("a", 1), ("b", 1)]).is_ok());
     }
 
     struct ToggleLeaderLog {

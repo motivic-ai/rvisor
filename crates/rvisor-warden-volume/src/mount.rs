@@ -683,11 +683,6 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     pub fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr, VolumeClientError> {
         match self.dir_leases.lookup_local(parent, name) {
             LocalLookupResult::Hit(mut attr) => {
-                if attr.kind == FileKind::Directory
-                    && self.dir_leases.is_unpublished_dir(attr.inode)
-                {
-                    return self.getattr(attr.inode);
-                }
                 let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = cache.inodes.get(&attr.inode) {
                     attr = entry.attr.clone();
@@ -734,13 +729,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// Retrieve inode attributes, serving locally when holding an exclusive lease or for
     /// locally created unpublished files, and revalidating from the service otherwise.
     pub fn getattr(&self, inode: InodeId) -> Result<InodeAttr, VolumeClientError> {
-        if let Some(attr) = self.dir_leases.unpublished_dir_attr(inode, &self.cache) {
-            return Ok(attr);
-        }
+        let unpublished_dir = self.dir_leases.is_unpublished_dir(inode);
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get(&inode)
-                && (entry.has_active_exclusive_lease() || entry.created_under_dir_lease.is_some())
+                && (unpublished_dir
+                    || entry.has_active_exclusive_lease()
+                    || entry.created_under_dir_lease.is_some())
             {
                 let mut attr = entry.attr.clone();
                 attr.size = entry.local_size;
@@ -1221,17 +1216,6 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         for uf in uploaded_files {
                             if let Some(entry) = cache.inodes.get_mut(&uf.inode) {
                                 entry.mark_published(uf.committed, uf.new_size, uf.mtime_unix_ms);
-                            }
-                        }
-                        // A directory this batch publishes is cached as created: give it the
-                        // children published with it, which a lookup reads without a request.
-                        for op in &batch.ops {
-                            if let DirBatchOp::Mkdir { inode, .. } = op
-                                && let Some(mut attr) =
-                                    cache.inodes.get(inode).map(|e| e.attr.clone())
-                            {
-                                crate::dir_lease::apply_child_ops(&mut attr, &batch.ops, &cache);
-                                cache.inodes.get_mut(inode).unwrap().attr = attr;
                             }
                         }
                     }

@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::cache::VolumeCacheState;
 use crate::error::VolumeClientError;
 use crate::proto::{
     DirBatchOp, DirEntry, DirLeaseEpoch, FileKind, InodeAttr, InodeId, OwnershipMap,
@@ -261,51 +260,6 @@ pub struct DirLeaseManager {
     flush_cv: Condvar,
 }
 
-/// Apply to `dir`'s attributes what `ops` do to it as their parent: a child directory is a
-/// link, and a created child sets the time.
-pub(crate) fn apply_child_ops(dir: &mut InodeAttr, ops: &[DirBatchOp], cache: &VolumeCacheState) {
-    for op in ops {
-        match op {
-            DirBatchOp::Mkdir {
-                parent,
-                mtime_unix_ms,
-                ..
-            } if *parent == dir.inode => {
-                dir.nlink = dir.nlink.saturating_add(1);
-                dir.mtime_unix_ms = *mtime_unix_ms;
-            }
-            DirBatchOp::Symlink {
-                parent,
-                mtime_unix_ms,
-                ..
-            } if *parent == dir.inode => {
-                dir.mtime_unix_ms = *mtime_unix_ms;
-            }
-            DirBatchOp::CreateFile {
-                parent,
-                inode: child,
-                mtime_unix_ms,
-                ..
-            } if *parent == dir.inode => {
-                dir.mtime_unix_ms = cache
-                    .inodes
-                    .get(child)
-                    .filter(|e| !e.unlinked || !e.is_unreferenced())
-                    .and_then(|e| e.dirty_mtime_unix_ms)
-                    .unwrap_or(*mtime_unix_ms);
-            }
-            DirBatchOp::Unlink {
-                parent,
-                is_dir: true,
-                ..
-            } if *parent == dir.inode => {
-                dir.nlink = dir.nlink.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-}
-
 impl DirLeaseManager {
     /// Construct a new directory lease manager with `config`.
     pub fn new(config: DirLeaseConfig) -> Self {
@@ -372,31 +326,6 @@ impl DirLeaseManager {
     pub fn is_unpublished_dir(&self, dir_inode: InodeId) -> bool {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.unpublished_dirs.contains(&dir_inode)
-    }
-
-    pub(crate) fn unpublished_dir_attr(
-        &self,
-        inode: InodeId,
-        cache: &Mutex<VolumeCacheState>,
-    ) -> Option<InodeAttr> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // A flush owns the drained prefix until it publishes it or puts it back.
-        let st = self
-            .flush_cv
-            .wait_while(st, |st| {
-                st.unpublished_dirs.contains(&inode)
-                    && st.flushing_roots.contains(&st.dir_to_root[&inode])
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        if st.unpublished_dirs.contains(&inode) {
-            let lease = &st.leases[&st.dir_to_root[&inode]];
-            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-            let mut attr = cache.inodes.get(&inode)?.attr.clone();
-            apply_child_ops(&mut attr, &lease.pending_ops, &cache);
-            Some(attr)
-        } else {
-            None
-        }
     }
 
     /// Number of currently queued pending mutations for `root_dir`.
