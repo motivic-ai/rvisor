@@ -2,7 +2,7 @@
 
 Python standard-library benchmark harness (Python 3.10+) comparing streamed tar upload (`PUT /v1/contexts/tar`, plain or `zstd` levels 1 and 3) against per-file content-addressed upload (`POST /v1/contexts/missing`, `PUT /v1/contexts/files`, `POST /v1/contexts/commit`, with and without an on-disk stat cache) for issue #1581.
 
-No benchmark decision or result is recorded here yet.
+The first record (client and receiver on two machines, a local-directory store) is in [`../BENCHMARKS.md`](../BENCHMARKS.md) under "Build-context upload".
 
 ## Receiver Note
 
