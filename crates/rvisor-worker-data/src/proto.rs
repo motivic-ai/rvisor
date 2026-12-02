@@ -16,6 +16,7 @@
 //! directly on caller-owned reusable `Vec<u8>` scratch buffers so steady-state RPCs perform zero
 //! per-frame heap allocations on the transport path.
 
+use rvisor_protocol::JobId;
 use rvisor_ring::{RingConfig, RingPairConfig};
 
 use crate::error::{StatusCode, WorkerDataError};
@@ -24,10 +25,10 @@ use crate::error::{StatusCode, WorkerDataError};
 pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
 
 /// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 1;
+pub const WORKER_DATA_PROTO_VERSION: u16 = 2;
 
-/// Oldest `RVDR` wire protocol version supported (`N` / `N-1`).
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 1;
+/// Oldest `RVDR` wire protocol version supported.
+pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 2;
 
 /// Fixed byte length of the `RVDR` frame header.
 pub const RVDR_HEADER_LEN: usize = 20;
@@ -249,7 +250,7 @@ pub enum RequestView<'a> {
     Hello {
         min_version: u16,
         max_version: u16,
-        sandbox_id: u64,
+        job_id: JobId,
     },
     Ping,
     RingCreateOrOpen {
@@ -436,6 +437,14 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
+    pub fn get_job_id(&mut self) -> Result<JobId, WorkerDataError> {
+        let b = self.take(JobId::WIRE_LEN)?;
+        Ok(JobId::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+        ]))
+    }
+
+    #[inline]
     pub fn get_str(&mut self, max_len: usize) -> Result<&'a str, WorkerDataError> {
         let len = self.get_u32()? as usize;
         if len > max_len {
@@ -554,12 +563,20 @@ pub fn decode_request_view(frame: &[u8]) -> Result<RequestFrameView<'_>, WorkerD
         OP_HELLO => {
             let min_version = r.get_u16()?;
             let max_version = r.get_u16()?;
-            let sandbox_id = r.get_u64()?;
+            // Reject unsupported version ranges before decoding the v2 10-byte JobId so an older
+            // v1 peer (12-byte Hello body) gets UnsupportedVersion rather than a truncation error.
+            let _ = negotiate_version(min_version, max_version)?;
+            let job_id = r.get_job_id()?;
             r.expect_eof()?;
+            if job_id.is_zero() {
+                return Err(WorkerDataError::InvalidRequest(
+                    "Hello job_id must not be zero".into(),
+                ));
+            }
             RequestView::Hello {
                 min_version,
                 max_version,
-                sandbox_id,
+                job_id,
             }
         }
         OP_PING => {
