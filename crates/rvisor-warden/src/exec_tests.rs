@@ -178,6 +178,26 @@ fn exec_watch_cancellation_reaps_command() {
 }
 
 #[test]
+fn exec_watch_cancelled_on_entry_starts_nothing() {
+    let Some((sandbox, _root)) = sandbox("exec sleep 60") else {
+        return;
+    };
+    let mut missing = cmd("", 10_000);
+    missing.argv = vec!["/no/such/command".into()];
+    let result = sandbox.executor.exec_watched(
+        missing,
+        &ExecWatch {
+            progress: &|| 0,
+            cancelled: &|| true,
+        },
+    );
+    assert!(
+        matches!(result, WardenExecResult::Failed { code: -125, .. }),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn exec_watch_plain_exec_keeps_fixed_deadline() {
     let Some((sandbox, _root)) = sandbox("while :; do echo x >> /progress; sleep 0.05; done")
     else {
