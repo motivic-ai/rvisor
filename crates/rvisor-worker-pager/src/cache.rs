@@ -2219,6 +2219,7 @@ impl PagerCache {
                 let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
                 if prefix.starts_with(&FRAMED_MAGIC)
                     && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                    && header.manifest.verify_id(&blob_id).is_ok()
                 {
                     return Ok(BlobMetadata {
                         total_len: header.manifest.raw_len,
@@ -2259,8 +2260,8 @@ impl PagerCache {
         }
 
         // 2. No sidecar: check head and probe for an `RVFB` framed header via ranged read.
-        //    If a raw blob merely starts with the ASCII bytes `b"RVFB"` without a valid RVFB
-        //    header, fall through cleanly to Step 3 (raw verification).
+        //    Raw content may begin with `b"RVFB"`, or be a whole frame of other bytes: only a
+        //    header whose manifest gives this id is this blob's. Anything else is Step 3's.
         let head = self
             .store
             .head(&blob_id)?
@@ -2270,11 +2271,8 @@ impl PagerCache {
             let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
             if prefix.starts_with(&FRAMED_MAGIC)
                 && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                && header.manifest.verify_id(&blob_id).is_ok()
             {
-                if let Err(err) = header.manifest.verify_id(&blob_id) {
-                    self.verify_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(PagerError::VerificationFailed(err.to_string()));
-                }
                 let _ = write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
                 return Ok(BlobMetadata {
                     total_len: header.manifest.raw_len,

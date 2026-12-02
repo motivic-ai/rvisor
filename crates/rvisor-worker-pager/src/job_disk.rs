@@ -597,11 +597,12 @@ impl BaseDiskCache {
         &self.dir
     }
 
-    /// Return the canonical file path for a materialised base disk with root `root_id`.
-    pub fn path_for(&self, root_id: BlobId) -> Result<PathBuf, PagerError> {
+    /// Return the canonical file path for a materialised base disk with root `root_id` and
+    /// length `len`. A root does not fix the length: trailing zero pages leave it unchanged.
+    pub fn path_for(&self, root_id: BlobId, len: u64) -> Result<PathBuf, PagerError> {
         Ok(self
             .dir
-            .join(format!("{}.img", format_blob_filename(&root_id)?)))
+            .join(format!("{}-{len}.img", format_blob_filename(&root_id)?)))
     }
 
     /// Return an open read-only [`File`] for the base disk identified by `root_id`, materialising
@@ -622,7 +623,7 @@ impl BaseDiskCache {
                 tree.root_blob()
             )));
         }
-        let path = self.path_for(root_id)?;
+        let path = self.path_for(root_id, tree.total_size())?;
         match File::open(&path) {
             Ok(file) => {
                 let actual_len = file.metadata()?.len();
