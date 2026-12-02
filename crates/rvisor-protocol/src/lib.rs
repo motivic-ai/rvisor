@@ -39,10 +39,11 @@ pub use exec::{
     MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
 };
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, IdTextError,
     JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
     LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID, PlacementEpoch, PolicyId, RequestId,
-    ShapeClassId, ShardId, TenantId, WorkerId, deterministic_cron_firing_id, pack_shard_id,
+    ShapeClassId, ShardId, TenantId, WORKER_ID_TEXT_LEN, WORKER_ID_TEXT_PREFIX, WorkerId,
+    WorkerIdText, deterministic_cron_firing_id, format_worker_id, pack_shard_id, parse_worker_id,
     shard_local_id, shard_region_id,
 };
 pub use records::{

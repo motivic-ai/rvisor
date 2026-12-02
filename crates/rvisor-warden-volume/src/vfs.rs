@@ -49,10 +49,10 @@ use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Dentry, FileContent, FsContext, Inode, Mount};
 use rvisor_kernel_fs::abi::{is_dir, is_reg, is_symlink};
 use rvisor_kernel_fs::{
-    BackingEntry, BackingMetaExtra, BackingSetattr, CreateInodeSpec, DT_DIR, DT_LNK, DT_REG,
-    Dirent, FileKind as FsFileKind, FileOpContext, FileOps, Filesystem, FilesystemConfig,
+    BackingAttrs, BackingEntry, BackingMetaExtra, BackingSetattr, CreateInodeSpec, DT_DIR, DT_LNK,
+    DT_REG, Dirent, FileKind as FsFileKind, FileOpContext, FileOps, Filesystem, FilesystemConfig,
     FsBacking, InodeMeta, MountFlags, OpenFlags as FsOpenFlags, PollEvents, RENAME_EXCHANGE,
-    RENAME_NOREPLACE, S_IFDIR, S_IFLNK, S_IFREG, SeekFrom, Stat, UtimeSpec, Vfs,
+    RENAME_NOREPLACE, Revalidated, S_IFDIR, S_IFLNK, S_IFREG, SeekFrom, Stat, UtimeSpec, Vfs,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
@@ -1241,33 +1241,68 @@ impl FsBacking for VolumeFsBacking {
         self.state.config.revalidate_dentries
     }
 
-    fn revalidate(&self, _thread: &RegisteredThread, ino: u64) -> bool {
+    fn revalidate(&self, _thread: &RegisteredThread, ino: u64) -> Revalidated {
         if ino == ROOT_INODE {
-            return true;
+            return Revalidated::Valid;
         }
         let cached = {
             let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
             if guard.local_symlinks.contains(&ino) {
-                return true;
+                return Revalidated::Valid;
             }
             guard.entry_meta.get(&ino).cloned()
         };
         let Some(cached) = cached else {
-            return false;
+            return Revalidated::Stale;
         };
-        match self.state.mount.lookup(cached.parent_vol_ino, &cached.name) {
-            Ok(raw_fresh) => {
-                let fresh = self.state.mount.effective_attr(raw_fresh);
-                fresh.inode == cached.vol_ino
-                    && fresh.kind == cached.attr.kind
-                    && fresh.size == cached.attr.size
-                    && fresh.mtime_unix_ms == cached.attr.mtime_unix_ms
-                    && fresh.mode == cached.attr.mode
-                    && fresh.uid == cached.attr.uid
-                    && fresh.gid == cached.attr.gid
-                    && fresh.nlink == cached.attr.nlink
+        let Ok(raw_fresh) = self.state.mount.lookup(cached.parent_vol_ino, &cached.name) else {
+            return Revalidated::Stale;
+        };
+        let fresh = self.state.mount.effective_attr(raw_fresh);
+        if fresh.inode != cached.vol_ino || fresh.kind != cached.attr.kind {
+            return Revalidated::Stale;
+        }
+        if fresh.size == cached.attr.size
+            && fresh.mtime_unix_ms == cached.attr.mtime_unix_ms
+            && fresh.nlink == cached.attr.nlink
+            && fresh.mode == cached.attr.mode
+            && fresh.uid == cached.attr.uid
+            && fresh.gid == cached.attr.gid
+        {
+            return Revalidated::Valid;
+        }
+        if fresh.kind != VolFileKind::Directory {
+            return Revalidated::Stale;
+        }
+        // A directory's attributes change whenever an entry under it does, the mount's own
+        // included. It is still the same directory and what is cached under it still holds,
+        // so the kernel keeps it and takes the new attributes.
+        let mtime_ns = ms_to_ns(fresh.mtime_unix_ms);
+        let attrs = BackingAttrs {
+            mode: fresh.mode,
+            uid: fresh.uid,
+            gid: fresh.gid,
+            nlink: fresh.nlink,
+            size: fresh.size,
+            atime_ns: Some(ms_to_ns(fresh.atime_unix_ms)),
+            mtime_ns: Some(mtime_ns),
+            ctime_ns: Some(mtime_ns),
+        };
+        // A record that changed while the request was out was written by something newer than
+        // this answer (the mount's own `chmod`), and the kernel already has those values.
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        match guard.entry_meta.get_mut(&ino) {
+            Some(meta)
+                if meta.vol_ino == cached.vol_ino
+                    && meta.parent_vol_ino == cached.parent_vol_ino
+                    && meta.name == cached.name
+                    && meta.attr == cached.attr =>
+            {
+                meta.attr = fresh;
+                Revalidated::Fresh(attrs)
             }
-            Err(_) => false,
+            Some(_) => Revalidated::Valid,
+            None => Revalidated::Stale,
         }
     }
 
@@ -2716,10 +2751,12 @@ mod tests {
         clock_ms: u64,
         publish_dir_batch_calls: usize,
         inodes: HashMap<InodeId, UnitServerInode>,
+        fail_lookup_once: HashSet<InodeId>,
     }
 
     struct UnitMockTransport {
         state: Mutex<UnitMockServerState>,
+        after_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl UnitMockTransport {
@@ -2750,8 +2787,10 @@ mod tests {
                     next_epoch: 1,
                     clock_ms: 100,
                     publish_dir_batch_calls: 0,
+                    fail_lookup_once: HashSet::new(),
                     inodes,
                 }),
+                after_lookup: Mutex::new(None),
             })
         }
 
@@ -2763,6 +2802,17 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             let node = st.inodes.get_mut(&ino).expect("inode exists on server");
             f(&mut node.attr);
+        }
+
+        /// The next lookup that resolves to `ino` fails, as one does when the service cannot
+        /// be reached: the only way a directory that is still the same one goes stale.
+        fn fail_next_lookup_of(&self, ino: InodeId) {
+            self.state.lock().unwrap().fail_lookup_once.insert(ino);
+        }
+
+        /// Runs `f` once, after the next lookup has its answer and before the caller sees it.
+        fn after_next_lookup(&self, f: impl FnOnce() + Send + 'static) {
+            *self.after_lookup.lock().unwrap() = Some(Box::new(f));
         }
     }
 
@@ -2985,12 +3035,19 @@ mod tests {
                         .get(&parent)
                         .and_then(|d| d.children.get(&name))
                         .ok_or_else(|| VolumeClientError::NotFound(name.clone()))?;
+                    if st.fail_lookup_once.remove(&child_ino) {
+                        return Err(VolumeClientError::NotFound(name));
+                    }
                     let attr = st
                         .inodes
                         .get(&child_ino)
                         .ok_or(VolumeClientError::NotFound(name))?
                         .attr
                         .clone();
+                    drop(st);
+                    if let Some(f) = self.after_lookup.lock().unwrap().take() {
+                        f();
+                    }
                     Ok(VolumeResponse::Attr { attr })
                 }
                 VolumeRequest::Rename {
@@ -3586,7 +3643,7 @@ mod tests {
             a.size = 64;
             a.mtime_unix_ms += 10;
         });
-        assert!(!backing.revalidate(&thread, entry.ino));
+        assert_eq!(backing.revalidate(&thread, entry.ino), Revalidated::Stale);
 
         // Kernel purges the dentry while `h_old` is still held open, then re-looks up
         // and materializes `h_new`.
@@ -3635,7 +3692,7 @@ mod tests {
                 Some(&entry.backend_id)
             );
         }
-        assert!(backing.revalidate(&thread, entry.ino));
+        assert_ne!(backing.revalidate(&thread, entry.ino), Revalidated::Stale);
 
         // Freeing `h_new` cleans everything up.
         backing.on_inode_free_with_thread(
@@ -3728,7 +3785,7 @@ mod tests {
             assert!(guard.pending_lookups.is_empty());
         }
         assert!(
-            !backing.revalidate(&thread, entry.ino),
+            backing.revalidate(&thread, entry.ino) == Revalidated::Stale,
             "revalidate must still return false after a discarded lookup with changed attrs"
         );
 
@@ -3747,7 +3804,7 @@ mod tests {
             assert_eq!(meta.attr.mode, 0o600);
             assert!(guard.pending_lookups.is_empty());
         }
-        assert!(backing.revalidate(&thread, entry.ino));
+        assert_ne!(backing.revalidate(&thread, entry.ino), Revalidated::Stale);
 
         backing.on_inode_free_with_thread(
             &thread,
@@ -3814,7 +3871,7 @@ mod tests {
             a.size = 64;
             a.mtime_unix_ms += 10;
         });
-        assert!(!backing.revalidate(&thread, entry.ino));
+        assert_eq!(backing.revalidate(&thread, entry.ino), Revalidated::Stale);
 
         // Kernel purges the stale dentry (`h_old` stays pinned), performs the backing
         // lookup, then `h_old`'s last pin drops BEFORE `register_or_get_inode(h_new)`.
@@ -3865,7 +3922,7 @@ mod tests {
             );
         }
         assert_eq!(state.resolve_backend_id(looked.backend_id), Some(entry.ino));
-        assert!(backing.revalidate(&thread, entry.ino));
+        assert_ne!(backing.revalidate(&thread, entry.ino), Revalidated::Stale);
 
         backing.on_inode_free_with_thread(
             &thread,
@@ -3876,6 +3933,54 @@ mod tests {
             1,
         );
         assert_no_bookkeeping_for(&state, entry.ino, entry.ino, looked.backend_id);
+    }
+
+    #[test]
+    fn revalidate_does_not_answer_fresh_over_a_record_changed_while_its_lookup_was_out() {
+        let UnitBackingFixture {
+            transport,
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let entry = create_live_dir(
+            &backing,
+            &thread,
+            b"d",
+            Handle::<Inode>::from_raw_parts(100, 1),
+        );
+        let ino = entry.ino;
+        let record = |state: &VolumeFsState| {
+            let guard = state.table.read().unwrap();
+            guard.entry_meta.get(&ino).unwrap().attr.clone()
+        };
+
+        // Another mount changed the directory, so the lookup's answer differs from the record;
+        // while that answer is on its way, this mount's own `chmod 700` completes.
+        transport.mutate_attr(ino, |a| a.mtime_unix_ms += 10);
+        let (server, mount_state) = (Arc::clone(&transport), Arc::clone(&state));
+        transport.after_next_lookup(move || {
+            let mut chmodded = None;
+            server.mutate_attr(ino, |a| {
+                a.mode = 0o700;
+                a.mtime_unix_ms += 1;
+                chmodded = Some(a.clone());
+            });
+            mount_state.update_cached_attr_for_vol_ino(ino, &chmodded.unwrap());
+        });
+        assert_eq!(backing.revalidate(&thread, ino), Revalidated::Valid);
+        assert_eq!(record(&state).mode, 0o700);
+        assert_eq!(backing.revalidate(&thread, ino), Revalidated::Valid);
+
+        // Removed while the lookup was out: there is nothing left to keep.
+        transport.mutate_attr(ino, |a| a.mtime_unix_ms += 10);
+        let mount_state = Arc::clone(&state);
+        transport.after_next_lookup(move || {
+            mount_state.table.write().unwrap().entry_meta.remove(&ino);
+        });
+        assert_eq!(backing.revalidate(&thread, ino), Revalidated::Stale);
     }
 
     #[test]
@@ -3893,11 +3998,21 @@ mod tests {
 
         let entry = create_live_dir(&backing, &thread, b"reval_dir", h_old);
 
+        // An attribute change does not make a directory stale: the kernel gets the new values.
         transport.mutate_attr(entry.ino, |a| {
             a.mtime_unix_ms += 10;
             a.nlink += 1;
+            a.mode = 0o700;
         });
-        assert!(!backing.revalidate(&thread, entry.ino));
+        let Revalidated::Fresh(attrs) = backing.revalidate(&thread, entry.ino) else {
+            panic!("a directory whose attributes changed must come back fresh");
+        };
+        assert_eq!((attrs.mode, attrs.nlink), (0o700, 3));
+        assert_eq!(attrs.mtime_ns, attrs.ctime_ns);
+        assert_eq!(backing.revalidate(&thread, entry.ino), Revalidated::Valid);
+        // A lookup that fails does.
+        transport.fail_next_lookup_of(entry.ino);
+        assert_eq!(backing.revalidate(&thread, entry.ino), Revalidated::Stale);
 
         let (looked, _) = backing
             .lookup_with_thread(&thread, ROOT_INODE, b"reval_dir")
@@ -3927,7 +4042,7 @@ mod tests {
             assert_eq!(live.len(), 1);
             assert!(live.contains_key(&h_new));
         }
-        assert!(backing.revalidate(&thread, entry.ino));
+        assert_ne!(backing.revalidate(&thread, entry.ino), Revalidated::Stale);
 
         backing.on_inode_free_with_thread(&thread, entry.ino, h_new, FsFileKind::DIRECTORY, 0, 2);
         assert_no_bookkeeping_for(&state, entry.ino, entry.ino, 0);
@@ -4256,7 +4371,8 @@ mod tests {
             .unwrap();
         let dir_ino = sb_a.vfs.fstat(&thread_a, &sb_a.fds, dir_fd).unwrap().ino;
 
-        // Mount B creates a file under `/vol/dir`, bumping `/vol/dir`'s mtime.
+        // Mount B creates a file under `/vol/dir`, and mount A's next lookup of the directory
+        // fails once; the failed lookup is what makes mount A's cached `/vol/dir` stale.
         let rfd = sb_b
             .vfs
             .open(
@@ -4269,6 +4385,7 @@ mod tests {
             )
             .unwrap();
         sb_b.vfs.close(&thread_b, &sb_b.fds, rfd).unwrap();
+        transport.fail_next_lookup_of(dir_ino);
 
         let hit_between = UnitLatch::new();
         let release_walker = UnitLatch::new();
@@ -4891,7 +5008,7 @@ mod tests {
         // 6. Local symlink under the moved directory survives the next lookup (`revalidate`
         //    must succeed so `d_old` is not purged with its local symlink child).
         assert!(
-            backing.revalidate(&thread, dir_ino),
+            backing.revalidate(&thread, dir_ino) != Revalidated::Stale,
             "moved directory must still revalidate true after h_new free"
         );
         let sym_st = mnt

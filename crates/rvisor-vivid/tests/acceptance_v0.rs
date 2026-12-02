@@ -4141,13 +4141,15 @@ mod x86_64_machine_tests {
         let saw_smp = machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
         let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
         let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
-        if !saw_smp || !saw_ready || exit != Some(MachineExit::Reset) {
+        // Without it the guest has no kvm-clock and calibrates against the PIT.
+        let saw_kvm = machine.wait_serial(b"Hypervisor detected: KVM", Instant::now());
+        if !saw_smp || !saw_ready || !saw_kvm || exit != Some(MachineExit::Reset) {
             let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
             let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
             let _ = machine.stop();
             panic!(
                 "4-vCPU guest check failed (saw_smp={saw_smp}, saw_ready={saw_ready}, \
-                 exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                 saw_kvm={saw_kvm}, exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
             );
         }
         let counters = machine.exit_counters();
@@ -5484,6 +5486,181 @@ mod x86_64_machine_tests {
         }
     }
 
+    fn guest_failure(mut machine: X86_64Machine, what: &str) -> ! {
+        let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+        let exit = machine.stop();
+        panic!("{what} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}");
+    }
+
+    /// Boots the Linux fixture on `rootfs_file` with a shell on `hvc0`, types `script`, waits
+    /// for `done` in the shell's output, reboots, and returns everything the console printed.
+    fn run_guest_script(
+        vmlinux_path: &Path,
+        rootfs_file: File,
+        extra_cmdline: &str,
+        script: &str,
+        done: &[u8],
+    ) -> String {
+        let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+        let block =
+            Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
+        let mut kernel = File::open(vmlinux_path).expect("open vmlinux");
+
+        let t0 = Instant::now();
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: GUEST_RAM_BYTES,
+                vcpus: 1,
+                extra_cmdline: format!("init=/sbin/vivid-init {extra_cmdline}"),
+                console: ConsoleConfig {
+                    output_capacity: 64 * 1024,
+                    input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                },
+                root_disk: Some(block),
+                output_capacity: 0,
+                agent_channel: None,
+            },
+            &mut kernel,
+        )
+        .expect("X86_64Machine::start (guest script)");
+
+        if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE) {
+            guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+        }
+        let deadline = Instant::now() + BOOT_DEADLINE;
+        if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+            guest_failure(machine, "guest shell prompt did not appear");
+        }
+        write_all_console_input(&machine, script.as_bytes(), deadline);
+        if !machine.wait_console(done, deadline) {
+            guest_failure(machine, "guest script did not finish");
+        }
+        let reset_deadline = Instant::now() + RESET_DEADLINE;
+        write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+        if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
+            guest_failure(machine, "reboot -f did not reset the machine");
+        }
+        let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        machine.stop();
+        text
+    }
+
+    fn find_tune2fs() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("RVISOR_VIVID_TUNE2FS") {
+            return Some(PathBuf::from(path));
+        }
+        ["/usr/sbin/tune2fs", "/sbin/tune2fs", "/usr/bin/tune2fs"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    }
+
+    /// The read-only-compatible feature word of an ext4 image's superblock.
+    fn ext4_ro_compat_features(image: &Path) -> u32 {
+        let mut word = [0u8; 4];
+        let mut file = File::open(image).expect("open ext4 image");
+        file.seek(SeekFrom::Start(1024 + 0x64))
+            .expect("seek to the superblock");
+        file.read_exact(&mut word).expect("read the feature word");
+        u32::from_le_bytes(word)
+    }
+
+    pub(super) fn run_linux_root_is_writable_on_plain_and_quota_images() {
+        const EXT4_RO_COMPAT_QUOTA: u32 = 0x0100;
+        const EXT4_RO_COMPAT_PROJECT: u32 = 0x2000;
+        // The shell echoes what is typed; the quotes keep the end marker out of that echo.
+        const SCRIPT: &str = "while read d m f o r; do [ \"$m\" = / ] && echo \"WP-MOUNT=$o\"; \
+            done < /proc/mounts; echo wp-data-$((6*7)) | dd of=/wprobe conv=fsync 2>/dev/null; \
+            echo \"WP-DD=$?\"; echo \"WP-READ=$(cat /wprobe)\"; echo WP\"\"-DONE\n";
+
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let check = |what: &str, text: &str| {
+            for needle in ["WP-MOUNT=rw", "WP-DD=0", "WP-READ=wp-data-42"] {
+                assert!(
+                    text.contains(needle),
+                    "{what}: the guest did not print {needle}\n--- hvc0 ---\n{text}"
+                );
+            }
+        };
+
+        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-plain");
+        let text = run_guest_script(&vmlinux_path, rootfs_file, "", SCRIPT, b"WP-DONE");
+        check("plain image", &text);
+
+        let Some(tune2fs) = find_tune2fs() else {
+            eprintln!(
+                "skipping the quota half of the writable-root test: no tune2fs found \
+                 (set RVISOR_VIVID_TUNE2FS)"
+            );
+            return;
+        };
+        let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-quota");
+        let image = tmp.path().join("rootfs.ext4");
+        let out = std::process::Command::new(&tune2fs)
+            .args(["-O", "quota,project"])
+            .arg(&image)
+            .output()
+            .expect("run tune2fs");
+        assert!(
+            out.status.success(),
+            "tune2fs -O quota,project failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let features = ext4_ro_compat_features(&image);
+        assert_eq!(
+            features & (EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT),
+            EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT,
+            "the image does not have the quota and project features ({features:#x})"
+        );
+        let text = run_guest_script(&vmlinux_path, rootfs_file, "", SCRIPT, b"WP-DONE");
+        check("image with the quota and project features", &text);
+    }
+
+    pub(super) fn run_linux_guest_has_overlayfs_and_erofs() {
+        // An overlay of a tmpfs upper over a directory of the root: a file is read through it,
+        // a write to it lands in the upper, and the lower keeps its last line. EROFS has no
+        // image here to mount, so the check is that the guest kernel registered it.
+        const SCRIPT: &str = "mkdir /tmp/u /tmp/w /tmp/m; \
+            mount -t overlay overlay -o lowerdir=/sbin,upperdir=/tmp/u,workdir=/tmp/w /tmp/m; \
+            echo \"OV-MNT=$?\"; echo \"OV-LOWER=$(head -n 1 /tmp/m/vivid-init)\"; \
+            echo ov-data-$((6*7)) >> /tmp/m/vivid-init; \
+            echo \"OV-UPPER=$(tail -n 1 /tmp/u/vivid-init)\"; \
+            echo \"OV-ROOT=$(tail -n 1 /sbin/vivid-init)\"; \
+            while read a b; do [ \"$a\" = erofs ] && echo \"FS-BLOCK=$a\"; done < /proc/filesystems; \
+            echo OV\"\"-DONE\n";
+
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "overlay");
+        let text = run_guest_script(&vmlinux_path, rootfs_file, "", SCRIPT, b"OV-DONE");
+        for needle in [
+            "OV-MNT=0",
+            "OV-LOWER=#!/bin/sh",
+            "OV-UPPER=ov-data-42",
+            "OV-ROOT=exec /bin/sh",
+            "FS-BLOCK=erofs",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+            );
+        }
+    }
+
     pub(super) fn run_linux_console_input_runs_shell_commands_and_reboots() {
         if !kvm_available() {
             return;
@@ -5745,9 +5922,9 @@ mod x86_64_machine_tests {
 
         // Store a value in shell memory, open a 36-byte file on fd 3, read its first 12 bytes
         // via a child `dd` so offset 12 lives in the kernel open file description, and capture
-        // the pre-snapshot uptime. Until Linux has refined the TSC frequency, about a second into
-        // boot, it runs on `refined-jiffies` and then `tsc-early`; the guest waits for one of the
-        // two clocksources it may keep.
+        // the pre-snapshot uptime. A guest without `kvm-clock` runs on `tsc-early` until Linux has
+        // refined the TSC frequency, about a second into boot; the guest waits that one state out.
+        // Any other name is where it stays, and the assertion on `cs0` reports it.
         write_console_with_tail(
             &mut machine,
             b"MEM_VAL=vivid_mem_7391_keep\n\
@@ -5757,7 +5934,7 @@ mod x86_64_machine_tests {
               N=0\n\
               while [ $N -lt 10 ] \
               && read -r CS < /sys/devices/system/clocksource/clocksource0/current_clocksource \
-              && [ \"$CS\" != tsc ] && [ \"$CS\" != kvm-clock ]; do sleep 1; N=$((N+1)); done\n\
+              && [ \"$CS\" = tsc-early ]; do sleep 1; N=$((N+1)); done\n\
               read -r UP0 _ < /proc/uptime\n\
               CS0=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
               echo \"PR\"\"EP:P1=$P1:UP0=$UP0:CS0=$CS0:END\"\n",
@@ -6392,6 +6569,15 @@ mod x86_64_machine_tests {
 
         // Enable interrupts: pending vector 0x40 from before the pause delivers immediately.
         code.push(&[0xfb]); // sti
+
+        // Wait for the block ISR to have run once before any new request can raise the vector
+        // again, so that an interrupt lost across the save leaves the guest here.
+        let wait_saved_irq = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+        code.mov_rax_imm64(BLK_IRQ_COUNT_ADDR);
+        code.cmp_m16_rax_imm8(0);
+        code.je_back(wait_saved_irq);
 
         // Phase 2: continuous loop (IF=1) reading sectors, verifying disk bytes, and writing
         // self-describing 16-byte console records `XXXXXXXX:SSCCCC\n`.
@@ -7064,6 +7250,18 @@ mod x86_64_machine_tests {
         );
         // Release the guest's RX poll so it executes `sti`; pending vector 0x40 must deliver.
         assert_eq!(machine.write_console_input(b"G"), 1);
+        // The guest issues no new block request until its block ISR has run, so this count can
+        // only leave zero through the interrupt that was pending at the save.
+        while read_guest_u64(&machine, guest.blk_irq_count_addr) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the block interrupt pending in the local APIC at the save was not delivered \
+                 after the restore (blk_reads={}, bsp={})",
+                read_guest_u64(&machine, guest.blk_reads_done_addr),
+                read_guest_u64(&machine, guest.bsp_counter_addr),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         while read_guest_u64(&machine, guest.blk_irq_count_addr) == 0
             || read_guest_u64(&machine, guest.con_irq_count_addr) == 0
             || read_guest_u64(&machine, guest.blk_reads_done_addr) < 2
@@ -7647,6 +7845,26 @@ fn console_input_waits_while_paused_and_delivers_on_resume() {
     eprintln!("skipping x86-64 Vivid paused console-input test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     x86_64_machine_tests::run_console_input_waits_while_paused_and_delivers_on_resume();
+}
+
+/// The Linux guest's root is mounted read-write and a file created there is written, synced and
+/// read back, on the fixture's image and on a copy given the ext4 quota and project features.
+#[test]
+fn linux_root_is_writable_on_plain_and_quota_images() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid writable-root test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_linux_root_is_writable_on_plain_and_quota_images();
+}
+
+/// The Linux guest mounts an overlay whose writes land in the upper and leave the lower alone,
+/// and has EROFS among its filesystems.
+#[test]
+fn linux_guest_has_overlayfs_and_erofs() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid overlayfs test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_linux_guest_has_overlayfs_and_erofs();
 }
 
 /// Typing commands into `hvc0` on the Linux fixture executes them in the guest shell and reboots

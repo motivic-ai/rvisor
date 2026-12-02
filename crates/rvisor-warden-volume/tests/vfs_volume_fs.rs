@@ -530,11 +530,9 @@ impl SharedMockVolumeServer {
                         children: BTreeMap::new(),
                     },
                 );
-                st.inodes
-                    .get_mut(&parent)
-                    .unwrap()
-                    .children
-                    .insert(name, ino);
+                let p = st.inodes.get_mut(&parent).unwrap();
+                p.children.insert(name, ino);
+                p.attr.mtime_unix_ms = now;
                 Ok(VolumeResponse::Attr { attr })
             }
 
@@ -581,6 +579,7 @@ impl SharedMockVolumeServer {
                 let p = st.inodes.get_mut(&parent).unwrap();
                 p.children.insert(name, ino);
                 p.attr.nlink += 1;
+                p.attr.mtime_unix_ms = now;
                 Ok(VolumeResponse::Attr { attr })
             }
 
@@ -610,11 +609,13 @@ impl SharedMockVolumeServer {
                 } else if child.attr.kind == FileKind::Directory {
                     return Err(VolumeClientError::IsDir(child_ino));
                 }
-                st.inodes.get_mut(&parent).unwrap().children.remove(&name);
+                let now = st.next_time_ms();
+                let p = st.inodes.get_mut(&parent).unwrap();
+                p.children.remove(&name);
                 if is_dir {
-                    let p = st.inodes.get_mut(&parent).unwrap();
                     p.attr.nlink = p.attr.nlink.saturating_sub(1);
                 }
+                p.attr.mtime_unix_ms = now;
                 st.inodes.remove(&child_ino);
                 st.file_leases.remove(&child_ino);
                 Ok(VolumeResponse::Unit)
@@ -648,22 +649,27 @@ impl SharedMockVolumeServer {
                 {
                     return Err(VolumeClientError::NotEmpty(r_ino));
                 }
-                st.inodes
-                    .get_mut(&old_parent)
-                    .unwrap()
-                    .children
-                    .remove(&old_name);
+                let now = st.next_time_ms();
+                let moves_dir = old_parent != new_parent
+                    && st.inodes[&src_ino].attr.kind == FileKind::Directory;
+                let op = st.inodes.get_mut(&old_parent).unwrap();
+                op.children.remove(&old_name);
+                if moves_dir {
+                    op.attr.nlink = op.attr.nlink.saturating_sub(1);
+                }
+                op.attr.mtime_unix_ms = now;
                 if let Some(r_ino) = replaced
                     && r_ino != src_ino
                 {
                     st.inodes.remove(&r_ino);
                     st.file_leases.remove(&r_ino);
                 }
-                st.inodes
-                    .get_mut(&new_parent)
-                    .unwrap()
-                    .children
-                    .insert(new_name, src_ino);
+                let np = st.inodes.get_mut(&new_parent).unwrap();
+                np.children.insert(new_name, src_ino);
+                if moves_dir && replaced.is_none() {
+                    np.attr.nlink += 1;
+                }
+                np.attr.mtime_unix_ms = now;
                 let src = st.inodes.get_mut(&src_ino).unwrap();
                 src.attr.parent = new_parent;
                 Ok(VolumeResponse::Attr {
@@ -3536,6 +3542,163 @@ fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
         "local symlink lifecycle must not emit mutating volume RPCs: {rpcs:?}"
     );
     assert!(handle.take_last_error().is_none());
+}
+
+#[test]
+fn local_symlink_survives_the_mounts_own_changes_in_its_directory() {
+    let server = SharedMockVolumeServer::new(1652);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1652, JobId::new(16, 53));
+
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol/d", 0o755).unwrap();
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/d/sym")
+        .unwrap();
+    let sym_is_there = |after: &str| {
+        assert_eq!(
+            sb.vfs
+                .readlink(&sb.thread, sb.ctx, b"/vol/d/sym")
+                .unwrap_or_else(|e| panic!("local symlink lost after {after}: {e:?}")),
+            b"target.txt"
+        );
+    };
+
+    // Each of these changes the directory's link count or mtime at the service.
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/d/x", 0o755)
+        .unwrap();
+    sym_is_there("mkdir");
+
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/d/f",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sym_is_there("create");
+    sb.vfs.write(&sb.thread, &sb.fds, fd, b"data").unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    sym_is_there("write and close");
+
+    sb.vfs
+        .rename(&sb.thread, sb.ctx, b"/vol/d/f", b"/vol/d/g", 0)
+        .unwrap();
+    sym_is_there("rename");
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/d/g").unwrap();
+    sym_is_there("unlink");
+    sb.vfs.rmdir(&sb.thread, sb.ctx, b"/vol/d/x").unwrap();
+    sym_is_there("rmdir");
+}
+
+#[test]
+fn working_directory_survives_changes_under_it_by_this_mount_and_another() {
+    let server = SharedMockVolumeServer::new(1654);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1654, JobId::new(16, 56));
+    let other = SharedVolumeMount::mount(
+        MountConfig::new(1654, JobId::new(16, 57), PlacementEpoch(1)),
+        MockTransport {
+            server: Arc::clone(&server),
+        },
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let lstat = |path: &[u8]| sb.vfs.lstat(&sb.thread, sb.ctx, path);
+    let mkdir = |path: &[u8]| sb.vfs.mkdir(&sb.thread, sb.ctx, path, 0o755);
+    // `stat` of the directory by path shows the link count and mtime the service has.
+    let stat_is_the_services = |path: &[u8], name: &str, nlink: u32| {
+        let stat = lstat(path).unwrap();
+        let attr = other.lookup(ROOT_INODE, name).unwrap();
+        assert_eq!(attr.nlink, nlink, "{name} at the service");
+        assert_eq!(
+            (stat.nlink, stat.mtime_ns),
+            (attr.nlink, attr.mtime_unix_ms * 1_000_000),
+            "stat of {name}"
+        );
+    };
+
+    // The mount's own change, then a walk through the directory by its absolute path.
+    mkdir(b"/vol/d").unwrap();
+    sb.vfs.chdir(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+    mkdir(b"x").unwrap();
+    lstat(b"/vol/d/x").unwrap();
+    lstat(b"x").expect("working directory lost after the mount's own mkdir");
+    mkdir(b"y").expect("working directory lost after the mount's own mkdir");
+    stat_is_the_services(b"/vol/d", "d", 4);
+
+    // Another mount's change, with entries cached under the directory.
+    let d = other.lookup(ROOT_INODE, "d").unwrap();
+    other.mkdir(d.inode, "remote", 0o755, 0, 0).unwrap();
+    stat_is_the_services(b"/vol/d", "d", 5);
+    lstat(b"remote").expect("working directory lost after another mount's mkdir");
+    mkdir(b"z").expect("working directory lost after another mount's mkdir");
+    stat_is_the_services(b"/vol/d", "d", 6);
+
+    // The same with nothing cached under the directory.
+    mkdir(b"/vol/e").unwrap();
+    sb.vfs.chdir(&sb.thread, sb.ctx, b"/vol/e").unwrap();
+    let e = other.lookup(ROOT_INODE, "e").unwrap();
+    other.mkdir(e.inode, "remote", 0o755, 0, 0).unwrap();
+    stat_is_the_services(b"/vol/e", "e", 3);
+    lstat(b"remote").expect("working directory with nothing cached lost");
+    mkdir(b"z").expect("working directory with nothing cached lost");
+    stat_is_the_services(b"/vol/e", "e", 4);
+}
+
+#[test]
+fn directory_takes_another_mounts_chmod_in_place_and_is_replaced_when_its_name_is_another_inode() {
+    let server = SharedMockVolumeServer::new(1653);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1653, JobId::new(16, 54));
+    let other = SharedVolumeMount::mount(
+        MountConfig::new(1653, JobId::new(16, 55), PlacementEpoch(1)),
+        MockTransport {
+            server: Arc::clone(&server),
+        },
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol/d", 0o755).unwrap();
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/d/sym")
+        .unwrap();
+    let first = sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+
+    // Another mount changes the mode: the directory is kept, with the new permission bits.
+    let d = other.lookup(ROOT_INODE, "d").unwrap();
+    other
+        .setattr(d.inode, Some(0o700), None, None, None, None, None)
+        .unwrap();
+    let chmodded = sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+    assert_eq!(chmodded.ino, first.ino);
+    assert_eq!(chmodded.mode & 0o777, 0o700);
+    assert_eq!(
+        sb.vfs
+            .readlink(&sb.thread, sb.ctx, b"/vol/d/sym")
+            .expect("a chmod by another mount dropped what was cached under the directory"),
+        b"target.txt"
+    );
+    // Nothing stays cached under the directory: until #1984 the kernel does not detach a
+    // stale directory that has a cached child.
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/d/sym").unwrap();
+
+    // Another mount replaces the directory with a new one under the same name.
+    other.unlink(ROOT_INODE, "d", true).unwrap();
+    let replacement = other.mkdir(ROOT_INODE, "d", 0o755, 0, 0).unwrap();
+    let replaced = sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+    assert_eq!(replaced.ino, replacement.inode);
+    assert_ne!(replaced.ino, first.ino);
 }
 
 #[test]

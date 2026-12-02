@@ -6,7 +6,7 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{AF_INET, net_errno};
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::stack::{NetStack, TX_QUEUE_MAX_FRAMES, TwoNodeLink};
 use rvisor_kernel_net::tcp::{SocketAddr, TcpConfig};
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
@@ -25,7 +25,7 @@ fn eth0_tx_drops(stack: &NetStack) -> u64 {
 
 #[test]
 fn undrained_frames_stop_at_the_bound_and_count_as_drops() {
-    let stack = NetStack::new_default(SandboxId::new(1, 1));
+    let stack = NetStack::new_default(JobId::new(1, 1));
     let sock = stack.udp_socket(AF_INET).unwrap();
     let dest = SocketAddr::v4(10, 1, 2, 3, 53);
     let sends = TX_QUEUE_MAX_FRAMES + 1000;
@@ -43,7 +43,7 @@ fn undrained_frames_stop_at_the_bound_and_count_as_drops() {
 
 #[test]
 fn without_eth0_routes_off_box_destinations_are_unreachable() {
-    let stack = NetStack::new_default(SandboxId::new(1, 2));
+    let stack = NetStack::new_default(JobId::new(1, 2));
     stack.remove_eth0_routes();
     let udp = stack.udp_socket(AF_INET).unwrap();
     let off_box = SocketAddr::v4(10, 1, 2, 3, 53);

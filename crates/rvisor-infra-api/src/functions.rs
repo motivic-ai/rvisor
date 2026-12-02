@@ -49,7 +49,7 @@
 //!     replica list is already at `MAX_ENCODED_REPLICAS_PER_REVISION`), where there is nowhere
 //!     to record the stop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
@@ -64,7 +64,7 @@ use rvisor_protocol::{
 };
 
 use crate::function_store::{
-    FUNCTION_CACHE_AGE_HEADER, FunctionBackingError, FunctionStoreBacking,
+    EntryCodecError, FUNCTION_CACHE_AGE_HEADER, FunctionBackingError, FunctionStoreBacking,
     MAX_ENCODED_REPLICAS_PER_REVISION, MAX_ENCODED_STRING_LEN, MAX_FUNCTION_CAS_RETRIES,
     MemoryFunctionBacking, decode_entry, encode_entry, function_store_key,
     parse_function_store_key,
@@ -96,6 +96,31 @@ pub const DEFAULT_BUFFER_REPLICAS: u32 = 0;
 pub const DEFAULT_SCALEUP_WINDOW_MS: u64 = 0;
 pub const DEFAULT_SCALEDOWN_WINDOW_MS: u64 = 60_000;
 pub const DEFAULT_STALE_AFTER_MS: u64 = 10_000;
+
+/// Hold duration keeping a revision's desired count at least 1 after an admission so the
+/// autoscaler does not scale it back to zero before the caller pushes its input.
+///
+/// Warm admissions only refresh the stored hold when it would advance by more than a quarter
+/// of the configured hold (`hold / 4`), so the hold a scale call sees can be up to a quarter
+/// of the hold shorter than `ADMISSION_HOLD` after the last admission (and never longer).
+pub const ADMISSION_HOLD: Duration = Duration::from_secs(30);
+/// Fraction divisor of the configured admission hold below which a warm admission skips
+/// refreshing the stored hold deadline (`hold / 4`).
+const ADMISSION_HOLD_REFRESH_DIVISOR: u64 = 4;
+/// Warm admission validity window in milliseconds returned when at least one replica is ready.
+pub const ADMISSION_VALID: u64 = 2_000;
+/// Maximum age of the last autoscaler queue sample used to enforce `max_queued` backpressure.
+/// When no sample newer than this bound is present, admissions are not refused on depth because
+/// the API has no data client and will not guess.
+///
+/// The sample and admitted-since-sample counter are kept in memory per API process: with
+/// several API processes `max_queued` can be exceeded by what the other processes admitted
+/// between samples, and an admission racing a newly posted sample may not be counted against it.
+pub const ADMISSION_SAMPLE_STALE: Duration = Duration::from_secs(15);
+/// Maximum `count` accepted in a single `POST /v1/functions/<name>/admissions` request.
+pub const MAX_ADMISSION_COUNT: u64 = 10_000;
+/// Maximum allowed value for the optional per-pool `max_queued` backpressure cap.
+pub const MAX_FUNCTION_MAX_QUEUED: u64 = 10_000_000;
 
 /// Last queue sample posted to `POST /v1/internal/functions/scale` for one revision.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -139,6 +164,7 @@ pub struct FunctionPoolRecord {
     pub scaledown_window_ms: u64,
     pub stale_after_ms: u64,
     pub queue_age_target_ms: Option<u64>,
+    pub max_queued: Option<u64>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
 }
@@ -168,6 +194,7 @@ impl FunctionPoolRecord {
             scaledown_window_ms: DEFAULT_SCALEDOWN_WINDOW_MS,
             stale_after_ms: DEFAULT_STALE_AFTER_MS,
             queue_age_target_ms: None,
+            max_queued: None,
             created_at_unix_ms: 0,
             updated_at_unix_ms: 0,
         }
@@ -262,6 +289,13 @@ impl FunctionPoolRecord {
                 "`queue_age_target_ms` must be > 0 when set".to_owned(),
             ));
         }
+        if let Some(max_queued) = self.max_queued
+            && (max_queued == 0 || max_queued > MAX_FUNCTION_MAX_QUEUED)
+        {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "`max_queued` must be in 1..={MAX_FUNCTION_MAX_QUEUED} when set"
+            )));
+        }
         Ok(())
     }
 }
@@ -286,6 +320,7 @@ pub struct FunctionPoolUpdate {
     pub scaledown_window_ms: Option<u64>,
     pub stale_after_ms: Option<u64>,
     pub queue_age_target_ms: Option<Option<u64>>,
+    pub max_queued: Option<Option<u64>>,
 }
 
 /// Errors returned by [`FunctionPoolStore`].
@@ -305,7 +340,7 @@ pub enum FunctionPoolError {
     Unavailable(String),
     /// Compare-and-set retries were exhausted under concurrent writes.
     Conflict(String),
-    /// Internal encoding or invariant failure (non-retryable `500`).
+    /// Internal encoding, decoding, or invariant failure (non-retryable `500`).
     Internal(String),
 }
 
@@ -350,6 +385,13 @@ const REPLICA_REQ_ID_DOMAIN: &[u8] = b"rvisor-fn-replica-slot-v1\0";
 /// Extra iterations per spawn call for skipping exited-dedup or expired slots.
 const MAX_REPLICA_SLOT_SKIPS: u32 = 8;
 
+/// Stored per-revision state persisted in the function store entry.
+///
+/// `admission_hold_until_unix_ms` is stored as a wall-clock Unix millisecond timestamp inside
+/// the entry so multiple API fronts agree when backed by `rvisor-infra-data` (and survive API
+/// restarts); under the default in-memory backing it lives for the API process lifetime. Where
+/// it is read, the effective hold is bounded to `min(stored, now + ADMISSION_HOLD)` so a clock
+/// stepped backwards cannot extend it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StoredRevision {
     pub(crate) meta: FunctionRevision,
@@ -357,6 +399,7 @@ pub(crate) struct StoredRevision {
     pub(crate) pending_slots: Vec<u64>,
     pub(crate) desired_replicas: u32,
     pub(crate) next_replica_slot: u64,
+    pub(crate) admission_hold_until_unix_ms: u64,
 }
 
 impl StoredRevision {
@@ -367,6 +410,7 @@ impl StoredRevision {
             pending_slots: Vec::new(),
             desired_replicas: 0,
             next_replica_slot: 0,
+            admission_hold_until_unix_ms: 0,
         }
     }
 
@@ -397,9 +441,16 @@ impl FunctionPoolEntry {
 }
 
 type FunctionOpLockMap = BTreeMap<(TenantId, String), Weak<Mutex<()>>>;
+type RevisionKey = (TenantId, String, u64);
+type RevisionSampleMap = BTreeMap<RevisionKey, RevisionQueueState>;
+type RevisionCounterMap = BTreeMap<RevisionKey, RevisionAdmissionCounters>;
 
 struct FunctionCache {
     entries: BTreeMap<(TenantId, String), FunctionPoolEntry>,
+    undecodable: BTreeMap<(TenantId, String), String>,
+    logged_undecodable: BTreeSet<(TenantId, String)>,
+    #[cfg(test)]
+    undecodable_log_lines: usize,
     write_epoch: u64,
     key_epochs: BTreeMap<(TenantId, String), u64>,
     last_full_sync_epoch: u64,
@@ -411,6 +462,10 @@ impl FunctionCache {
     fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            undecodable: BTreeMap::new(),
+            logged_undecodable: BTreeSet::new(),
+            #[cfg(test)]
+            undecodable_log_lines: 0,
             write_epoch: 0,
             key_epochs: BTreeMap::new(),
             last_full_sync_epoch: 0,
@@ -430,6 +485,8 @@ impl FunctionCache {
         self.write_epoch = self.write_epoch.saturating_add(1);
         let epoch = self.write_epoch;
         self.key_epochs.insert(key.clone(), epoch);
+        self.undecodable.remove(&key);
+        self.logged_undecodable.remove(&key);
         match entry {
             Some(e) => {
                 self.entries.insert(key, e.clone());
@@ -439,14 +496,94 @@ impl FunctionCache {
             }
         }
     }
+
+    fn record_undecodable_locked(&mut self, key: (TenantId, String), raw_key: &str, cause: String) {
+        self.entries.remove(&key);
+        self.undecodable.insert(key.clone(), cause.clone());
+        if self.logged_undecodable.insert(key) {
+            eprintln!(
+                "rvisor-infra-api: skipping undecodable function store key `{raw_key}`: {cause}"
+            );
+            #[cfg(test)]
+            {
+                self.undecodable_log_lines += 1;
+            }
+        }
+    }
+}
+
+enum CachedEntryLookup {
+    Found(Box<FunctionPoolEntry>),
+    Missing,
+    Undecodable(String),
+}
+
+enum WarmAdmissionOutcome {
+    Admitted,
+    QueueFull(u64),
+    Stale,
+}
+
+/// Per-revision in-process queue depth state: the last autoscaler sample, the API's own
+/// receipt timestamp (`received_at_unix_ms`) used for staleness checks, and admitted counts
+/// accepted by this API process since that sample was stored.
+///
+/// Both the sample and `admitted_since_sample` are per API process (not shared through the
+/// backing store), so with several API processes `max_queued` can be exceeded by what the
+/// other processes admitted between samples, and an admission racing a newly posted sample
+/// may not be counted against it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct RevisionQueueState {
+    sample: QueueSample,
+    received_at_unix_ms: u64,
+    admitted_since_sample: u64,
+}
+
+impl RevisionQueueState {
+    fn fresh_queued(&self, now_ms: u64, stale_ms: u64) -> Option<u64> {
+        let age_ms = now_ms.saturating_sub(self.received_at_unix_ms);
+        (age_ms < stale_ms).then(|| {
+            self.sample
+                .queued
+                .saturating_add(self.admitted_since_sample)
+        })
+    }
+}
+
+/// Per-revision admission counters reported by `GET /v1/functions/<name>/status`.
+///
+/// Counts of this API process since it started; with several API processes each reports its own.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct RevisionAdmissionCounters {
+    accepted: u64,
+    rejected: u64,
 }
 
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
+///
+/// Lock order when multiple locks on this store are held together:
+/// `cache` -> `last_samples` -> `admission_counters`.
 pub struct FunctionPoolStore {
     backing: Arc<dyn FunctionStoreBacking>,
     cache: Arc<RwLock<FunctionCache>>,
-    last_samples: RwLock<BTreeMap<(TenantId, String, u64), QueueSample>>,
+    /// Per-`(tenant, name, revision)` in-process queue depth state.
+    ///
+    /// Bounded by the live functions and retained revisions (`MAX_FUNCTION_REVISIONS` per
+    /// function) in `cache`: entries are removed on local delete, revision retirement,
+    /// `create_entry`, and whenever a single-key read or write installs another incarnation
+    /// (`cache_apply_if_unmodified`), and pruned to live cache keys after every full
+    /// non-degraded sync from the backing (`sync_cache_from_backing`).
+    last_samples: Arc<RwLock<RevisionSampleMap>>,
+    /// Per-`(tenant, name, revision)` admission counters of this API process since it started;
+    /// with several API processes each reports its own.
+    ///
+    /// Bounded by the live functions and retained revisions (`MAX_FUNCTION_REVISIONS` per
+    /// function) in `cache`: entries are removed on local delete, revision retirement,
+    /// `create_entry`, and whenever a single-key read or write installs another incarnation
+    /// (`cache_apply_if_unmodified`), and pruned to live cache keys after every full
+    /// non-degraded sync from the backing (`sync_cache_from_backing`).
+    admission_counters: Arc<RwLock<RevisionCounterMap>>,
     op_locks: Mutex<FunctionOpLockMap>,
     #[cfg(test)]
     slot_seed: RequestId,
@@ -499,19 +636,38 @@ enum CasModifyAction<T, E> {
     Abort(E),
 }
 
-fn decode_loaded_entry(raw: Vec<u8>) -> Result<LoadedEntry, String> {
-    let entry = decode_entry(&raw).map_err(|err| format!("corrupt function entry: {err}"))?;
+fn format_undecodable_entry_error(raw_key: &str, err: &EntryCodecError) -> String {
+    format!(
+        "function store key `{raw_key}` cannot be decoded ({err}); the function store must be recreated"
+    )
+}
+
+fn decode_loaded_entry(raw_key: &str, raw: Vec<u8>) -> Result<LoadedEntry, String> {
+    let entry = decode_entry(&raw).map_err(|err| format_undecodable_entry_error(raw_key, &err))?;
     Ok(LoadedEntry { entry, raw })
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SyncMode {
+    /// Initial load at startup: fail on any reachable undecodable entry.
+    Initial,
+    /// Periodic or manual sync after startup: skip undecodable entries (logging once per key)
+    /// while loading every other entry.
+    Refresh,
 }
 
 fn sync_cache_from_backing(
     backing: &dyn FunctionStoreBacking,
     cache: &RwLock<FunctionCache>,
-) -> Option<Vec<(TenantId, String)>> {
+    last_samples: &RwLock<RevisionSampleMap>,
+    admission_counters: &RwLock<RevisionCounterMap>,
+    mode: SyncMode,
+) -> Result<Option<Vec<(TenantId, String)>>, String> {
     let start_epoch = cache.read().unwrap_or_else(|e| e.into_inner()).write_epoch;
     match backing.load_all() {
         Ok(items) => {
             let mut loaded = BTreeMap::new();
+            let mut bad_entries: BTreeMap<(TenantId, String), (String, String)> = BTreeMap::new();
             for (raw_key, raw_bytes) in items {
                 let Some((tid, name)) = parse_function_store_key(&raw_key) else {
                     continue;
@@ -520,10 +676,12 @@ fn sync_cache_from_backing(
                     Ok(entry) => {
                         loaded.insert((tid, name), entry);
                     }
-                    Err(_) => {
-                        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-                        guard.degraded = true;
-                        return None;
+                    Err(err) => {
+                        let cause = format_undecodable_entry_error(&raw_key, &err);
+                        if mode == SyncMode::Initial {
+                            return Err(cause);
+                        }
+                        bad_entries.insert((tid, name), (raw_key, cause));
                     }
                 }
             }
@@ -535,6 +693,7 @@ fn sync_cache_from_backing(
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in newer_keys {
+                bad_entries.remove(&k);
                 match guard.entries.get(&k).cloned() {
                     Some(local_entry) => {
                         loaded.insert(k, local_entry);
@@ -549,19 +708,58 @@ fn sync_cache_from_backing(
                 .filter(|(_, entry)| entry.has_unresolved_intents())
                 .map(|(k, _)| k.clone())
                 .collect();
+            for (key, (raw_key, cause)) in &bad_entries {
+                if guard.logged_undecodable.insert(key.clone()) {
+                    eprintln!(
+                        "rvisor-infra-api: skipping undecodable function store key `{raw_key}`: {cause}"
+                    );
+                    #[cfg(test)]
+                    {
+                        guard.undecodable_log_lines += 1;
+                    }
+                }
+            }
+            guard
+                .logged_undecodable
+                .retain(|k| bad_entries.contains_key(k));
+            guard.undecodable = bad_entries
+                .into_iter()
+                .map(|(k, (_, cause))| (k, cause))
+                .collect();
             guard.write_epoch = guard.write_epoch.saturating_add(1);
             let sync_epoch = guard.write_epoch;
-            guard.entries = loaded;
+            let prev_entries = std::mem::replace(&mut guard.entries, loaded);
             guard.last_full_sync_epoch = sync_epoch;
             guard.key_epochs.retain(|_, epoch| *epoch > start_epoch);
             guard.last_sync_ok = Instant::now();
             guard.degraded = false;
-            Some(pending_keys)
+
+            // Prune process-local maps to live (tenant, name, revision) keys in strict lock
+            // order: `cache` (already write-locked) -> `last_samples` -> `admission_counters`.
+            let is_live_rev = |tid: TenantId, name: &str, rev: u64| -> bool {
+                let key = (tid, name.to_owned());
+                let Some(entry) = guard.entries.get(&key) else {
+                    return false;
+                };
+                if !entry.revisions.contains_key(&rev) {
+                    return false;
+                }
+                prev_entries.get(&key).is_none_or(|prev| {
+                    prev.generation == entry.generation && prev.slot_seed == entry.slot_seed
+                })
+            };
+            let mut samples_guard = last_samples.write().unwrap_or_else(|e| e.into_inner());
+            samples_guard.retain(|(tid, name, rev), _| is_live_rev(*tid, name, *rev));
+            let mut counters_guard = admission_counters
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            counters_guard.retain(|(tid, name, rev), _| is_live_rev(*tid, name, *rev));
+            Ok(Some(pending_keys))
         }
         Err(_) => {
             let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
             guard.degraded = true;
-            None
+            Ok(None)
         }
     }
 }
@@ -647,6 +845,9 @@ fn apply_update_to_entry(
     }
     if let Some(v) = patch.queue_age_target_ms {
         candidate.queue_age_target_ms = v;
+    }
+    if let Some(v) = patch.max_queued {
+        candidate.max_queued = v;
     }
 
     candidate.validate()?;
@@ -765,17 +966,30 @@ impl FunctionPoolStore {
     }
 
     /// Construct a store backed by `backing`, optionally polling `load_all` on `poll_interval`.
-    pub(crate) fn with_backing(
+    ///
+    /// Returns `Err` if `backing` is reachable at startup and holds an entry that cannot be
+    /// decoded (for example an incompatible older version). When `backing` is unreachable,
+    /// startup succeeds with a degraded cache as before.
+    pub(crate) fn try_with_backing(
         backing: Arc<dyn FunctionStoreBacking>,
         poll_interval: Option<Duration>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let cache = Arc::new(RwLock::new(FunctionCache::new()));
-        let _ = sync_cache_from_backing(backing.as_ref(), &cache);
+        let last_samples = Arc::new(RwLock::new(BTreeMap::new()));
+        let admission_counters = Arc::new(RwLock::new(BTreeMap::new()));
+        let _ = sync_cache_from_backing(
+            backing.as_ref(),
+            &cache,
+            &last_samples,
+            &admission_counters,
+            SyncMode::Initial,
+        )?;
 
         let store = Self {
             backing,
             cache,
-            last_samples: RwLock::new(BTreeMap::new()),
+            last_samples,
+            admission_counters,
             op_locks: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             slot_seed: generate_request_id(),
@@ -786,7 +1000,15 @@ impl FunctionPoolStore {
         if let Some(interval) = poll_interval {
             store.start_poll_loop(None, interval);
         }
-        store
+        Ok(store)
+    }
+
+    /// Construct a store backed by `backing`, optionally polling `load_all` on `poll_interval`.
+    pub(crate) fn with_backing(
+        backing: Arc<dyn FunctionStoreBacking>,
+        poll_interval: Option<Duration>,
+    ) -> Self {
+        Self::try_with_backing(backing, poll_interval).expect("initial function store load failed")
     }
 
     /// Start the background cache refresh and intent-resolution loop on `interval`.
@@ -799,6 +1021,8 @@ impl FunctionPoolStore {
         }
         let backing = Arc::clone(&self.backing);
         let cache = Arc::clone(&self.cache);
+        let last_samples = Arc::clone(&self.last_samples);
+        let admission_counters = Arc::clone(&self.admission_counters);
         let stop = Arc::clone(&self.poll_stop);
         *slot = thread::Builder::new()
             .name("rvisor-fn-store-poll".to_owned())
@@ -814,8 +1038,13 @@ impl FunctionPoolStore {
                         break;
                     }
                     drop(stopped);
-                    if let Some(pending_keys) = sync_cache_from_backing(backing.as_ref(), &cache)
-                        && let Some(api_state) = state.as_ref().and_then(Weak::upgrade)
+                    if let Ok(Some(pending_keys)) = sync_cache_from_backing(
+                        backing.as_ref(),
+                        &cache,
+                        &last_samples,
+                        &admission_counters,
+                        SyncMode::Refresh,
+                    ) && let Some(api_state) = state.as_ref().and_then(Weak::upgrade)
                     {
                         for (tenant_id, name) in pending_keys {
                             if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -858,7 +1087,59 @@ impl FunctionPoolStore {
     /// Refresh the in-process cache from the backing immediately.
     #[cfg(test)]
     pub(crate) fn poll_now(&self) -> bool {
-        sync_cache_from_backing(self.backing.as_ref(), &self.cache).is_some()
+        matches!(
+            sync_cache_from_backing(
+                self.backing.as_ref(),
+                &self.cache,
+                &self.last_samples,
+                &self.admission_counters,
+                SyncMode::Refresh,
+            ),
+            Ok(Some(_))
+        )
+    }
+
+    /// Number of undecodable-key log lines emitted by this store (test helper).
+    #[cfg(test)]
+    pub(crate) fn undecodable_log_count(&self) -> usize {
+        self.cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .undecodable_log_lines
+    }
+
+    #[cfg(test)]
+    fn has_admission_counter(&self, tenant_id: TenantId, name: &str, revision: u64) -> bool {
+        self.admission_counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(tenant_id, name.to_owned(), revision))
+    }
+
+    #[cfg(test)]
+    fn has_any_admission_counter(&self, tenant_id: TenantId, name: &str) -> bool {
+        self.admission_counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|(tid, n, _)| *tid == tenant_id && n == name)
+    }
+
+    #[cfg(test)]
+    fn has_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) -> bool {
+        self.last_samples
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(tenant_id, name.to_owned(), revision))
+    }
+
+    #[cfg(test)]
+    fn has_any_last_sample(&self, tenant_id: TenantId, name: &str) -> bool {
+        self.last_samples
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|(tid, n, _)| *tid == tenant_id && n == name)
     }
 
     /// Cache age in milliseconds when the backing store is unreachable/degraded, else `None`.
@@ -878,6 +1159,10 @@ impl FunctionPoolStore {
 
     /// Apply a backing read or write result to the cache only if no write or full sync has
     /// updated `(tenant_id, name)` since `read_epoch` was captured before the backing call.
+    ///
+    /// When the applied entry is a different incarnation of the function (another generation or
+    /// slot seed, or the function appearing or disappearing), its samples and counters are
+    /// dropped under the same cache write lock.
     fn cache_apply_if_unmodified(
         &self,
         tenant_id: TenantId,
@@ -886,16 +1171,60 @@ impl FunctionPoolStore {
         entry: Option<&FunctionPoolEntry>,
     ) {
         let key = (tenant_id, name.to_owned());
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if guard.effective_key_epoch(&key) != read_epoch {
+                return;
+            }
+            if !guard.undecodable.contains_key(&key)
+                && !guard.logged_undecodable.contains(&key)
+                && guard.entries.get(&key) == entry
+            {
+                return;
+            }
+        }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if guard.effective_key_epoch(&key) != read_epoch {
             return;
         }
+        if !guard.undecodable.contains_key(&key)
+            && !guard.logged_undecodable.contains(&key)
+            && guard.entries.get(&key) == entry
+        {
+            return;
+        }
+        let same_incarnation = match (guard.entries.get(&key), entry) {
+            (Some(prev), Some(next)) => {
+                prev.generation == next.generation && prev.slot_seed == next.slot_seed
+            }
+            (None, None) => true,
+            _ => false,
+        };
         guard.apply_locked(key, entry);
+        if same_incarnation {
+            return;
+        }
+        // Samples and counters belong to the incarnation that just left the cache. Same lock
+        // order as the full sync: `cache` (write-locked) -> `last_samples` -> `admission_counters`.
+        let other_function = |(tid, n, _): &RevisionKey| !(*tid == tenant_id && n == name);
+        self.last_samples
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| other_function(k));
+        self.admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| other_function(k));
     }
 
     fn mark_degraded(&self) {
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.degraded = true;
+    }
+
+    fn record_undecodable(&self, tenant_id: TenantId, name: &str, raw_key: &str, cause: String) {
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.record_undecodable_locked((tenant_id, name.to_owned()), raw_key, cause);
     }
 
     fn load_entry_fresh(
@@ -906,11 +1235,21 @@ impl FunctionPoolStore {
         let read_epoch = self.cache_key_epoch(tenant_id, name);
         let raw_key = function_store_key(tenant_id, name);
         match self.backing.get(&raw_key) {
-            Ok(Some(raw)) => {
-                let loaded = decode_loaded_entry(raw).map_err(FunctionPoolError::Unavailable)?;
-                self.cache_apply_if_unmodified(tenant_id, name, read_epoch, Some(&loaded.entry));
-                Ok(Some(loaded))
-            }
+            Ok(Some(raw)) => match decode_loaded_entry(&raw_key, raw) {
+                Ok(loaded) => {
+                    self.cache_apply_if_unmodified(
+                        tenant_id,
+                        name,
+                        read_epoch,
+                        Some(&loaded.entry),
+                    );
+                    Ok(Some(loaded))
+                }
+                Err(msg) => {
+                    self.record_undecodable(tenant_id, name, &raw_key, msg.clone());
+                    Err(FunctionPoolError::Internal(msg))
+                }
+            },
             Ok(None) => {
                 self.cache_apply_if_unmodified(tenant_id, name, read_epoch, None);
                 Ok(None)
@@ -948,10 +1287,13 @@ impl FunctionPoolStore {
             }
             Err(FunctionBackingError::CasMismatch { current }) => {
                 let decoded = match current {
-                    Some(raw) => Some(decode_loaded_entry(raw).map_err(|msg| {
-                        self.mark_degraded();
-                        CasEntryError::Unavailable(msg)
-                    })?),
+                    Some(raw) => match decode_loaded_entry(&raw_key, raw) {
+                        Ok(loaded) => Some(loaded),
+                        Err(msg) => {
+                            self.record_undecodable(tenant_id, name, &raw_key, msg.clone());
+                            return Err(CasEntryError::Encode(msg));
+                        }
+                    },
                     None => None,
                 };
                 self.cache_apply_if_unmodified(
@@ -1019,22 +1361,219 @@ impl FunctionPoolStore {
         revision: u64,
     ) -> Option<QueueSample> {
         let guard = self.last_samples.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(&(tenant_id, name.to_owned(), revision)).copied()
+        guard
+            .get(&(tenant_id, name.to_owned(), revision))
+            .map(|state| state.sample)
     }
 
-    fn set_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64, sample: QueueSample) {
+    fn set_last_sample(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        sample: QueueSample,
+        received_at_unix_ms: u64,
+    ) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert((tenant_id, name.to_owned(), revision), sample);
+        guard.insert(
+            (tenant_id, name.to_owned(), revision),
+            RevisionQueueState {
+                sample,
+                received_at_unix_ms,
+                admitted_since_sample: 0,
+            },
+        );
+    }
+
+    /// Estimate queued depth (`last_sample.queued + admitted_since_sample`) when the revision has
+    /// a sample received within `stale_ms` on the API's clock. Returns `None` when no fresh
+    /// sample is available because the API has no data client and will not guess.
+    ///
+    /// Both the sample and `admitted_since_sample` live in memory per API process: with several
+    /// API processes, `max_queued` can be exceeded by what the others admitted between samples,
+    /// and an admission racing a new sample (`set_last_sample`) may not be counted against it.
+    fn fresh_estimated_queued(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        now_ms: u64,
+        stale_ms: u64,
+    ) -> Option<u64> {
+        let guard = self.last_samples.read().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get(&(tenant_id, name.to_owned(), revision))?;
+        state.fresh_queued(now_ms, stale_ms)
+    }
+
+    fn record_admitted_since_sample(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        count: u64,
+    ) {
+        let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&(tenant_id, name.to_owned(), revision)) {
+            state.admitted_since_sample = state.admitted_since_sample.saturating_add(count);
+        }
+    }
+
+    /// Re-validate the warm fast-path snapshot against this process's cache, verify `max_queued`
+    /// against any fresh sample, and record `count` as admitted (or `rejected` on `429`).
+    ///
+    /// Lock order: `cache` (read) -> `last_samples` (write) -> `admission_counters` (write).
+    /// Returns `Stale` without recording anything when the cached function is absent, changed
+    /// generation/slot seed or current revision, or any counted active replica is no longer
+    /// tracked or has been marked `stopping`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_record_warm_admission(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        generation: u64,
+        slot_seed: RequestId,
+        revision: u64,
+        counted_replicas: &[JobId],
+        max_queued: Option<u64>,
+        count: u64,
+        now_ms: u64,
+        stale_ms: u64,
+    ) -> WarmAdmissionOutcome {
+        let cache_key = (tenant_id, name.to_owned());
+        let cache_guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let valid = cache_guard.entries.get(&cache_key).is_some_and(|cached| {
+            cached.generation == generation
+                && cached.slot_seed == slot_seed
+                && cached.current.revision == revision
+                && cached.revisions.get(&revision).is_some_and(|cached_rev| {
+                    !counted_replicas.is_empty()
+                        && counted_replicas.iter().all(|&job_id| {
+                            cached_rev
+                                .replicas
+                                .iter()
+                                .any(|r| r.job_id == job_id && !r.stopping)
+                        })
+                })
+        });
+        if !valid {
+            return WarmAdmissionOutcome::Stale;
+        }
+
+        let rev_key = (tenant_id, name.to_owned(), revision);
+        let mut samples_guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+        let mut rejected_queued = None;
+        if let Some(state) = samples_guard.get_mut(&rev_key) {
+            if let Some(limit) = max_queued
+                && let Some(queued) = state.fresh_queued(now_ms, stale_ms)
+                && queued.saturating_add(count) > limit
+            {
+                rejected_queued = Some(queued);
+            } else {
+                state.admitted_since_sample = state.admitted_since_sample.saturating_add(count);
+            }
+        }
+        let mut counters_guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = counters_guard.entry(rev_key).or_default();
+        if let Some(queued) = rejected_queued {
+            entry.rejected = entry.rejected.saturating_add(count);
+            return WarmAdmissionOutcome::QueueFull(queued);
+        }
+        entry.accepted = entry.accepted.saturating_add(count);
+        WarmAdmissionOutcome::Admitted
+    }
+
+    /// Re-validate against this process's cache and record `count` in `rejected` on the
+    /// lock-free `429 queue_full` fast path.
+    ///
+    /// Lock order: `cache` (read) -> `admission_counters` (write). Returns `false` without
+    /// recording anything when the function is no longer present in the cache with the same
+    /// generation/slot seed and current revision.
+    fn try_record_fast_rejected(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        generation: u64,
+        slot_seed: RequestId,
+        revision: u64,
+        count: u64,
+    ) -> bool {
+        let cache_key = (tenant_id, name.to_owned());
+        let cache_guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let valid = cache_guard.entries.get(&cache_key).is_some_and(|cached| {
+            cached.generation == generation
+                && cached.slot_seed == slot_seed
+                && cached.current.revision == revision
+                && cached.revisions.contains_key(&revision)
+        });
+        if !valid {
+            return false;
+        }
+        let mut counters_guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = counters_guard
+            .entry((tenant_id, name.to_owned(), revision))
+            .or_default();
+        entry.rejected = entry.rejected.saturating_add(count);
+        true
+    }
+
+    fn get_admission_counters(&self, tenant_id: TenantId, name: &str, revision: u64) -> (u64, u64) {
+        let guard = self
+            .admission_counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&(tenant_id, name.to_owned(), revision))
+            .map_or((0, 0), |c| (c.accepted, c.rejected))
+    }
+
+    fn record_accepted(&self, tenant_id: TenantId, name: &str, revision: u64, count: u64) {
+        let mut guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry((tenant_id, name.to_owned(), revision))
+            .or_default();
+        entry.accepted = entry.accepted.saturating_add(count);
+    }
+
+    fn record_rejected(&self, tenant_id: TenantId, name: &str, revision: u64, count: u64) {
+        let mut guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry((tenant_id, name.to_owned(), revision))
+            .or_default();
+        entry.rejected = entry.rejected.saturating_add(count);
     }
 
     fn remove_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&(tenant_id, name.to_owned(), revision));
+        drop(guard);
+        let mut cguard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cguard.remove(&(tenant_id, name.to_owned(), revision));
     }
 
     fn remove_all_last_samples(&self, tenant_id: TenantId, name: &str) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|(tid, n, _), _| !(*tid == tenant_id && n == name));
+        drop(guard);
+        let mut cguard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cguard.retain(|(tid, n, _), _| !(*tid == tenant_id && n == name));
     }
 
     /// Validate and insert a new function pool record for `(record.tenant_id, record.name)`.
@@ -1081,7 +1620,10 @@ impl FunctionPoolStore {
 
         for _ in 0..MAX_FUNCTION_CAS_RETRIES {
             match self.cas_entry(tenant_id, &name, None, Some(&entry)) {
-                Ok(_) => return Ok(entry),
+                Ok(_) => {
+                    self.remove_all_last_samples(tenant_id, &name);
+                    return Ok(entry);
+                }
                 Err(CasEntryError::CasMismatch { current: Some(_) }) => {
                     return Err(FunctionPoolError::AlreadyExists { tenant_id, name });
                 }
@@ -1101,20 +1643,30 @@ impl FunctionPoolStore {
 
     /// Look up one function pool owned by `tenant_id`.
     pub fn get(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolRecord> {
-        self.get_entry_cached(tenant_id, name).0.map(|e| e.current)
+        match self.get_entry_cached(tenant_id, name).0 {
+            CachedEntryLookup::Found(e) => Some(e.current),
+            CachedEntryLookup::Missing | CachedEntryLookup::Undecodable(_) => None,
+        }
     }
 
     fn get_entry_cached(
         &self,
         tenant_id: TenantId,
         name: &str,
-    ) -> (Option<FunctionPoolEntry>, Option<u64>) {
+    ) -> (CachedEntryLookup, Option<u64>) {
         let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         let age = guard
             .degraded
             .then(|| guard.last_sync_ok.elapsed().as_millis() as u64);
-        let entry = guard.entries.get(&(tenant_id, name.to_owned())).cloned();
-        (entry, age)
+        let key = (tenant_id, name.to_owned());
+        let lookup = if let Some(entry) = guard.entries.get(&key) {
+            CachedEntryLookup::Found(Box::new(entry.clone()))
+        } else if let Some(cause) = guard.undecodable.get(&key) {
+            CachedEntryLookup::Undecodable(cause.clone())
+        } else {
+            CachedEntryLookup::Missing
+        };
+        (lookup, age)
     }
 
     /// Return all retained revisions for `(tenant_id, name)` sorted ascending by revision number.
@@ -1525,6 +2077,17 @@ pub(crate) fn dispatch_functions(
         },
         [name, "rollback"] => match req.method.as_str() {
             "POST" => handle_rollback_function(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: POST",
+            )
+            .with_header("Allow", "POST"),
+        },
+        [name, "admissions"] => match req.method.as_str() {
+            "POST" => handle_admit_function(req, auth, state, name),
             _ => HttpResponse::error(
                 true,
                 405,
@@ -2266,7 +2829,7 @@ where
     let active_after = done_entry.revisions.get(&revision).map_or(0, |r| {
         r.replicas.iter().filter(|x| !x.stopping).count() as u32
     });
-    let (final_entry, finished) = if *skipped_slots <= MAX_REPLICA_SLOT_SKIPS {
+    let (mut final_entry, finished) = if *skipped_slots <= MAX_REPLICA_SLOT_SKIPS {
         match finalize(&done_entry, active_after)? {
             Some(e) => (e, true),
             None => (done_entry, false),
@@ -2274,6 +2837,14 @@ where
     } else {
         (done_entry, false)
     };
+    if !finished
+        && restore_desired_on_error
+        && batch.created.is_empty()
+        && let Some(rev_mut) = final_entry.revisions.get_mut(&revision)
+        && rev_mut.pending_slots.is_empty()
+    {
+        rev_mut.desired_replicas = orig_desired;
+    }
 
     if let StepCas::Mismatch(fresh) =
         try_cas_step(state, tenant_id, name, &intent_raw, Some(&final_entry))?
@@ -2304,6 +2875,12 @@ where
             .collect(),
         finished,
     }))
+}
+
+/// Bound a stored wall-clock hold deadline to at most `now_ms + hold_ms` so a clock stepped
+/// backwards cannot extend an admission hold beyond the configured duration.
+fn effective_admission_hold_until(stored_until: u64, now_ms: u64, hold_ms: u64) -> u64 {
+    stored_until.min(now_ms.saturating_add(hold_ms))
 }
 
 /// Admin-only `POST /v1/internal/functions/scale` handler for `rvisor-infra-autoscaler`.
@@ -2377,17 +2954,36 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             } else {
                 0
             };
-            let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+            let base_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+            let now_ms = state.now_unix_ms();
+            let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
+            let effective_hold_until = effective_admission_hold_until(
+                stored_rev.admission_hold_until_unix_ms,
+                now_ms,
+                hold_ms,
+            );
+            let needs_hold_clamp = effective_hold_until < stored_rev.admission_hold_until_unix_ms;
+            let admission_held = pool.revision == revision
+                && now_ms < effective_hold_until
+                && base_desired < 1
+                && pool.max_replicas >= 1;
+            let clamped_desired = if admission_held { 1 } else { base_desired };
 
             let (mut live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
             let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
 
             if active_count == clamped_desired {
-                if !exited.is_empty() || stored_rev.desired_replicas != clamped_desired {
+                if !exited.is_empty()
+                    || stored_rev.desired_replicas != clamped_desired
+                    || needs_hold_clamp
+                {
                     let mut candidate = entry.clone();
                     if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
                         rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
                         rev_mut.desired_replicas = clamped_desired;
+                        if needs_hold_clamp {
+                            rev_mut.admission_hold_until_unix_ms = effective_hold_until;
+                        }
                     }
                     if matches!(
                         try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
@@ -2396,13 +2992,18 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                         return Ok(HandlerStep::RetryCas);
                     }
                 }
-                state
-                    .functions
-                    .set_last_sample(tenant_id, name, revision, sample);
+                state.functions.set_last_sample(
+                    tenant_id,
+                    name,
+                    revision,
+                    sample,
+                    state.now_unix_ms(),
+                );
                 return Ok(HandlerStep::Done(scale_ok_response(
                     revision,
                     clamped_desired,
                     &live,
+                    admission_held,
                 )));
             }
 
@@ -2421,7 +3022,19 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     needed,
                     spec_digest,
                     &mut skipped_slots,
-                    |_, _| Ok(None),
+                    |done_entry, _| {
+                        if needs_hold_clamp {
+                            let mut clamped = done_entry.clone();
+                            if let Some(rev_mut) = clamped.revisions.get_mut(&revision) {
+                                rev_mut.admission_hold_until_unix_ms = rev_mut
+                                    .admission_hold_until_unix_ms
+                                    .min(effective_hold_until);
+                            }
+                            Ok(Some(clamped))
+                        } else {
+                            Ok(None)
+                        }
+                    },
                 )?
                 else {
                     return Ok(HandlerStep::RetryCas);
@@ -2440,13 +3053,18 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                 }
                 let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
                 if active_after == clamped_desired {
-                    state
-                        .functions
-                        .set_last_sample(tenant_id, name, revision, sample);
+                    state.functions.set_last_sample(
+                        tenant_id,
+                        name,
+                        revision,
+                        sample,
+                        state.now_unix_ms(),
+                    );
                     return Ok(HandlerStep::Done(scale_ok_response(
                         revision,
                         clamped_desired,
                         &live,
+                        admission_held,
                     )));
                 }
                 Ok(HandlerStep::Continue)
@@ -2459,6 +3077,9 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                 if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
                     rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
                     rev_mut.desired_replicas = clamped_desired;
+                    if needs_hold_clamp {
+                        rev_mut.admission_hold_until_unix_ms = effective_hold_until;
+                    }
                     let mut remaining = drop_count;
                     for rep in rev_mut.replicas.iter_mut().rev() {
                         if !rep.stopping && remaining > 0 {
@@ -2506,20 +3127,30 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                             .collect()
                     })
                     .unwrap_or_default();
-                state
-                    .functions
-                    .set_last_sample(tenant_id, name, revision, sample);
+                state.functions.set_last_sample(
+                    tenant_id,
+                    name,
+                    revision,
+                    sample,
+                    state.now_unix_ms(),
+                );
                 Ok(HandlerStep::Done(scale_ok_response(
                     revision,
                     clamped_desired,
                     &final_live,
+                    admission_held,
                 )))
             }
         },
     )
 }
 
-fn scale_ok_response(revision: u64, clamped_desired: u32, live: &[LiveReplica]) -> HttpResponse {
+fn scale_ok_response(
+    revision: u64,
+    clamped_desired: u32,
+    live: &[LiveReplica],
+    admission_held: bool,
+) -> HttpResponse {
     let (starting, ready, stopping) = count_replica_states(live);
     let mut resp = JsonObject::new();
     resp.insert("revision".into(), JsonValue::from(revision));
@@ -2527,6 +3158,351 @@ fn scale_ok_response(revision: u64, clamped_desired: u32, live: &[LiveReplica]) 
     resp.insert("starting".into(), JsonValue::from(starting));
     resp.insert("ready".into(), JsonValue::from(ready));
     resp.insert("stopping".into(), JsonValue::from(stopping));
+    resp.insert("admission_held".into(), JsonValue::from(admission_held));
+    HttpResponse::json(200, "OK", &JsonValue::Object(resp))
+}
+
+/// `POST /v1/functions/<name>/admissions`: admit `count` inputs against the current revision,
+/// enforcing `max_queued` backpressure when a fresh autoscaler queue sample is present (when no
+/// sample newer than `admission_sample_stale` exists, nothing is refused on depth because the API
+/// has no data client and will not guess), starting a first replica directly when cold, and
+/// refreshing the per-revision admission hold.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FastAdmissionHookPoint {
+    BeforeFastReject,
+    BeforeWarmRevalidate,
+}
+
+#[cfg(test)]
+type FastAdmissionHook = Box<dyn FnMut(FastAdmissionHookPoint)>;
+
+#[cfg(test)]
+thread_local! {
+    static FAST_ADMISSION_HOOK: std::cell::RefCell<Option<FastAdmissionHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_fast_admission_hook(point: FastAdmissionHookPoint) {
+    let hook = FAST_ADMISSION_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook(point);
+        FAST_ADMISSION_HOOK.with(|slot| {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = Some(hook);
+            }
+        });
+    }
+}
+
+fn handle_admit_function(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+    for key in obj.keys() {
+        if key != "count" {
+            return bad_request(&format!("unknown field `{key}`"));
+        }
+    }
+    let Some(count) = obj.get("count").and_then(JsonValue::as_u64) else {
+        return bad_request("`count` is required and must be a positive integer");
+    };
+    if count == 0 || count > MAX_ADMISSION_COUNT {
+        return bad_request(&format!("`count` must be in 1..={MAX_ADMISSION_COUNT}"));
+    }
+
+    let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
+    let refresh_step_ms = hold_ms / ADMISSION_HOLD_REFRESH_DIVISOR;
+    let stale_ms = u64::try_from(state.admission_sample_stale.as_millis()).unwrap_or(u64::MAX);
+
+    // Lock-free fast path for `429 queue_full` and warm no-write admissions:
+    // load the entry, check `max_queued`, and if warm with no exited replicas and no hold
+    // refresh needed (> hold / 4), re-validate against this process's cache and answer
+    // without taking `_op_guard` or writing the store.
+    'fast_path: {
+        let loaded = match state.functions.load_entry_fresh(tenant_id, name) {
+            Ok(Some(l)) => l,
+            Ok(None) => return not_found("function pool not found"),
+            Err(err) => return map_store_error(err),
+        };
+        let entry = &loaded.entry;
+        let revision = entry.current.revision;
+        let Some(stored_rev) = entry.revisions.get(&revision) else {
+            return not_found("function revision not found");
+        };
+        let pool = &entry.current;
+        let now_ms = state.now_unix_ms();
+
+        if let Some(max_queued) = pool.max_queued
+            && let Some(queued) = state
+                .functions
+                .fresh_estimated_queued(tenant_id, name, revision, now_ms, stale_ms)
+            && queued.saturating_add(count) > max_queued
+        {
+            #[cfg(test)]
+            run_fast_admission_hook(FastAdmissionHookPoint::BeforeFastReject);
+            if state.functions.try_record_fast_rejected(
+                tenant_id,
+                name,
+                entry.generation,
+                entry.slot_seed,
+                revision,
+                count,
+            ) {
+                return queue_full_response(queued, max_queued, count);
+            }
+            break 'fast_path;
+        }
+
+        let desired_hold = now_ms.saturating_add(hold_ms);
+        let effective_stored_hold = effective_admission_hold_until(
+            stored_rev.admission_hold_until_unix_ms,
+            now_ms,
+            hold_ms,
+        );
+        let hold_needs_clamp = effective_stored_hold < stored_rev.admission_hold_until_unix_ms;
+        let hold_needs_refresh =
+            hold_ms > 0 && desired_hold.saturating_sub(effective_stored_hold) > refresh_step_ms;
+        let hold_needs_write = hold_needs_clamp || hold_needs_refresh;
+
+        if !entry.has_unresolved_intents() && !hold_needs_write && !stored_rev.replicas.is_empty() {
+            let (live, exited) = match query_live_replicas(state, &stored_rev.replicas) {
+                Ok(res) => res,
+                Err(resp) => return resp,
+            };
+            let (starting, ready, _stopping) = count_replica_states(&live);
+            if starting.saturating_add(ready) > 0 && exited.is_empty() {
+                let counted_replicas: Vec<JobId> = live
+                    .iter()
+                    .filter(|(rep, _)| !rep.stopping)
+                    .map(|(rep, _)| rep.job_id)
+                    .collect();
+                #[cfg(test)]
+                run_fast_admission_hook(FastAdmissionHookPoint::BeforeWarmRevalidate);
+                match state.functions.try_record_warm_admission(
+                    tenant_id,
+                    name,
+                    entry.generation,
+                    entry.slot_seed,
+                    revision,
+                    &counted_replicas,
+                    pool.max_queued,
+                    count,
+                    now_ms,
+                    stale_ms,
+                ) {
+                    WarmAdmissionOutcome::Admitted => {
+                        return admit_ok_response(
+                            revision,
+                            stored_rev.meta.queue_object_id,
+                            ready,
+                            starting,
+                            state.admission_valid_ms,
+                        );
+                    }
+                    WarmAdmissionOutcome::QueueFull(queued) => {
+                        return queue_full_response(queued, pool.max_queued.unwrap_or(0), count);
+                    }
+                    WarmAdmissionOutcome::Stale => {}
+                }
+            }
+        }
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut skipped_slots: u32 = 0;
+
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        "exhausted compare-and-set retries admitting function work",
+        |loaded| {
+            let entry = &loaded.entry;
+            let revision = entry.current.revision;
+            let Some(stored_rev) = entry.revisions.get(&revision) else {
+                return Err(not_found("function revision not found"));
+            };
+            let pool = &entry.current;
+            let now_ms = state.now_unix_ms();
+
+            if let Some(max_queued) = pool.max_queued
+                && let Some(queued) = state
+                    .functions
+                    .fresh_estimated_queued(tenant_id, name, revision, now_ms, stale_ms)
+                && queued.saturating_add(count) > max_queued
+            {
+                state
+                    .functions
+                    .record_rejected(tenant_id, name, revision, count);
+                return Ok(HandlerStep::Done(queue_full_response(
+                    queued, max_queued, count,
+                )));
+            }
+
+            let desired_hold = now_ms.saturating_add(hold_ms);
+            let effective_stored_hold = effective_admission_hold_until(
+                stored_rev.admission_hold_until_unix_ms,
+                now_ms,
+                hold_ms,
+            );
+            let hold_needs_clamp = effective_stored_hold < stored_rev.admission_hold_until_unix_ms;
+            let hold_needs_refresh =
+                hold_ms > 0 && desired_hold.saturating_sub(effective_stored_hold) > refresh_step_ms;
+            let hold_needs_write = hold_needs_clamp || hold_needs_refresh;
+
+            let (mut live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
+            let (starting, ready, _stopping) = count_replica_states(&live);
+            let active_count = starting.saturating_add(ready);
+
+            if active_count > 0 {
+                if hold_needs_write || !exited.is_empty() {
+                    let mut candidate = entry.clone();
+                    if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                        rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                        rev_mut.admission_hold_until_unix_ms = desired_hold;
+                    }
+                    if matches!(
+                        try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                        StepCas::Mismatch(_)
+                    ) {
+                        return Ok(HandlerStep::RetryCas);
+                    }
+                }
+                state
+                    .functions
+                    .record_accepted(tenant_id, name, revision, count);
+                state
+                    .functions
+                    .record_admitted_since_sample(tenant_id, name, revision, count);
+                return Ok(HandlerStep::Done(admit_ok_response(
+                    revision,
+                    stored_rev.meta.queue_object_id,
+                    ready,
+                    starting,
+                    state.admission_valid_ms,
+                )));
+            }
+
+            if pool.max_replicas == 0 {
+                return Err(HttpResponse::error(
+                    true,
+                    409,
+                    "Conflict",
+                    "max_replicas_zero",
+                    "function pool has `max_replicas` 0; cannot start replicas",
+                ));
+            }
+
+            let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+            let target_desired = stored_rev.desired_replicas.max(1).min(pool.max_replicas);
+            let Some(outcome) = reserve_and_spawn_slots(
+                state,
+                tenant_id,
+                name,
+                revision,
+                &loaded,
+                live.iter().map(|(r, _)| *r).collect(),
+                target_desired,
+                true,
+                1,
+                spec_digest,
+                &mut skipped_slots,
+                |done_entry, active_after| {
+                    if active_after >= 1 {
+                        let mut final_entry = done_entry.clone();
+                        if let Some(rev_mut) = final_entry.revisions.get_mut(&revision) {
+                            rev_mut.admission_hold_until_unix_ms = desired_hold;
+                        }
+                        Ok(Some(final_entry))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )?
+            else {
+                return Ok(HandlerStep::RetryCas);
+            };
+
+            if !outcome.finished {
+                return Ok(HandlerStep::Continue);
+            }
+            state
+                .functions
+                .record_accepted(tenant_id, name, revision, count);
+            state
+                .functions
+                .record_admitted_since_sample(tenant_id, name, revision, count);
+            for (job_id, is_ready) in outcome.created {
+                if !live.iter().any(|(r, _)| r.job_id == job_id) {
+                    live.push((
+                        TrackedReplica {
+                            job_id,
+                            stopping: false,
+                            terminate_delivered: false,
+                        },
+                        Some(is_ready),
+                    ));
+                }
+            }
+            let (starting_after, ready_after, _stopping_after) = count_replica_states(&live);
+            Ok(HandlerStep::Done(admit_ok_response(
+                revision,
+                stored_rev.meta.queue_object_id,
+                ready_after,
+                starting_after,
+                state.admission_valid_ms,
+            )))
+        },
+    )
+}
+
+fn queue_full_response(queued: u64, max_queued: u64, count: u64) -> HttpResponse {
+    let msg =
+        format!("function queue depth {queued} plus {count} exceeds `max_queued` {max_queued}");
+    let mut obj = JsonObject::new();
+    obj.insert("error".into(), JsonValue::from("queue_full"));
+    obj.insert("message".into(), JsonValue::from(msg));
+    obj.insert("queued".into(), JsonValue::from(queued));
+    obj.insert("max_queued".into(), JsonValue::from(max_queued));
+    HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(obj))
+}
+
+fn admit_ok_response(
+    revision: u64,
+    queue_object_id: u64,
+    ready_replicas: u32,
+    starting_replicas: u32,
+    admission_valid_ms: u64,
+) -> HttpResponse {
+    let valid_for_ms = if ready_replicas > 0 {
+        admission_valid_ms
+    } else {
+        0
+    };
+    let mut resp = JsonObject::new();
+    resp.insert("revision".into(), JsonValue::from(revision));
+    resp.insert("queue_object_id".into(), JsonValue::from(queue_object_id));
+    resp.insert("ready_replicas".into(), JsonValue::from(ready_replicas));
+    resp.insert(
+        "starting_replicas".into(),
+        JsonValue::from(starting_replicas),
+    );
+    resp.insert("valid_for_ms".into(), JsonValue::from(valid_for_ms));
     HttpResponse::json(200, "OK", &JsonValue::Object(resp))
 }
 
@@ -2806,6 +3782,12 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         };
         rec.queue_age_target_ms = Some(n);
     }
+    if let Some(v) = get_non_null(&obj, "max_queued") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`max_queued` must be a positive integer");
+        };
+        rec.max_queued = Some(n);
+    }
 
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2855,10 +3837,11 @@ fn handle_get_function(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let (entry_opt, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
-    let resp = match entry_opt {
-        Some(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
-        None => not_found("function pool not found"),
+    let (lookup, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let resp = match lookup {
+        CachedEntryLookup::Found(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
+        CachedEntryLookup::Missing => not_found("function pool not found"),
+        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
     };
     attach_cache_age(resp, cache_age_ms)
 }
@@ -2873,9 +3856,13 @@ fn handle_get_function_status(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let (entry_opt, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
-    let Some(mut entry) = entry_opt else {
-        return attach_cache_age(not_found("function pool not found"), cache_age_ms);
+    let (lookup, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let mut entry = match lookup {
+        CachedEntryLookup::Found(entry) => *entry,
+        CachedEntryLookup::Missing => {
+            return attach_cache_age(not_found("function pool not found"), cache_age_ms);
+        }
+        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
     };
 
     if cache_age_ms.is_none() && entry.has_unresolved_intents() {
@@ -2922,6 +3909,12 @@ fn handle_get_function_status(
         item.insert("starting".into(), JsonValue::from(starting));
         item.insert("ready".into(), JsonValue::from(ready));
         item.insert("stopping".into(), JsonValue::from(stopping));
+        let (accepted, rejected) =
+            state
+                .functions
+                .get_admission_counters(tenant_id, name, rev.meta.revision);
+        item.insert("accepted".into(), JsonValue::from(accepted));
+        item.insert("rejected".into(), JsonValue::from(rejected));
         match state
             .functions
             .get_last_sample(tenant_id, name, rev.meta.revision)
@@ -3097,6 +4090,15 @@ fn handle_patch_function(
             patch.queue_age_target_ms = Some(Some(n));
         } else {
             return bad_request("`queue_age_target_ms` must be a positive integer or null");
+        }
+    }
+    if let Some(v) = obj.get("max_queued") {
+        if v.is_null() {
+            patch.max_queued = Some(None);
+        } else if let Some(n) = v.as_u64() {
+            patch.max_queued = Some(Some(n));
+        } else {
+            return bad_request("`max_queued` must be a positive integer or null");
         }
     }
 
@@ -3540,6 +4542,9 @@ fn record_fields_to_json(rec: &FunctionPoolRecord) -> JsonObject {
     obj.insert("stale_after_ms".into(), JsonValue::from(rec.stale_after_ms));
     if let Some(ms) = rec.queue_age_target_ms {
         obj.insert("queue_age_target_ms".into(), JsonValue::from(ms));
+    }
+    if let Some(mq) = rec.max_queued {
+        obj.insert("max_queued".into(), JsonValue::from(mq));
     }
     obj.insert(
         "created_at_unix_ms".into(),
@@ -4172,6 +5177,10 @@ mod tests {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            admission_hold: ADMISSION_HOLD,
+            admission_valid_ms: ADMISSION_VALID,
+            admission_sample_stale: ADMISSION_SAMPLE_STALE,
+            clock: None,
         })
     }
 
@@ -4217,6 +5226,7 @@ mod tests {
             },
             desired_replicas: desired,
             next_replica_slot: 1,
+            admission_hold_until_unix_ms: 0,
             replicas: Vec::new(),
             pending_slots: vec![0],
         };
@@ -6373,5 +7383,1372 @@ mod tests {
                 "rollback must persist pending_slots via CAS before creating log job"
             );
         }
+    }
+
+    #[test]
+    fn admission_hot_path_avoids_store_writes_and_op_lock_on_warm_and_429() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingBacking {
+            inner: MemoryFunctionBacking,
+            cas_writes: Arc<AtomicUsize>,
+        }
+
+        impl FunctionStoreBacking for CountingBacking {
+            fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
+                self.inner.load_all()
+            }
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+                self.inner.get(key)
+            }
+            fn cas(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new_value: Option<&[u8]>,
+            ) -> Result<(), FunctionBackingError> {
+                self.cas_writes.fetch_add(1, Ordering::AcqRel);
+                self.inner.cas(key, expected, new_value)
+            }
+        }
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), false);
+        let cas_writes = Arc::new(AtomicUsize::new(0));
+        let backing = Arc::new(CountingBacking {
+            inner: MemoryFunctionBacking::new(),
+            cas_writes: Arc::clone(&cas_writes),
+        });
+
+        let base_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        let clock_fn = Arc::clone(&clock);
+        let mut state = Arc::try_unwrap(make_test_api_state(log.clone(), backing))
+            .ok()
+            .expect("unique test ApiState");
+        state.admission_hold = Duration::from_secs(20); // hold / 4 = 5_000 ms
+        state.clock = Some(Arc::new(move || clock_fn.load(Ordering::Acquire)));
+        let state = Arc::new(state);
+
+        let create_body = format!(
+            r#"{{"name":"hot-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":951,"min_replicas":0,"max_replicas":4,"max_queued":20}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &create_body),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            201
+        );
+
+        // Scale to 1 ready replica and seed a fresh sample (queued = 4).
+        let scale_body = format!(
+            r#"{{"tenant_id":1,"name":"hot-fn","revision":1,"desired_replicas":1,"sample":{{"queued":4,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{base_ms}}}}}"#
+        );
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_body),
+                &state,
+            )
+            .status,
+            200
+        );
+        let rep = live_fn_jobs(&log)[0];
+        InProcessWorker::place_now(&log, rep);
+
+        // Reset write counter and run warm admissions inside hold / 4 (5_000 ms):
+        // first warm admission writes the hold; the rest inside hold / 4 make 0 writes.
+        cas_writes.store(0, Ordering::Release);
+        for step in 0..=10u64 {
+            clock.store(base_ms + step * 500, Ordering::Release);
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert_eq!(resp.status, 200);
+        }
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            1,
+            "11 warm admissions inside hold/4 must perform exactly 1 store write"
+        );
+
+        // 429 queue_full leaves the store write count unchanged (0 writes).
+        // Estimated depth is 4 + 11 = 15, max_queued = 20 -> count 6 exceeds cap.
+        let writes_before_429 = cas_writes.load(Ordering::Acquire);
+        let refused = dispatch_functions(
+            &test_http_req(
+                "POST",
+                "/v1/functions/hot-fn/admissions",
+                None,
+                r#"{"count":6}"#,
+            ),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(refused.status, 429);
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            writes_before_429,
+            "429 queue_full must perform 0 store writes"
+        );
+
+        // Once the hold would advance by more than hold / 4 (> 5_000 ms), one write refreshes it.
+        clock.store(base_ms + 5_001, Ordering::Release);
+        let refreshed = dispatch_functions(
+            &test_http_req(
+                "POST",
+                "/v1/functions/hot-fn/admissions",
+                None,
+                r#"{"count":1}"#,
+            ),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(refreshed.status, 200);
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            writes_before_429 + 1,
+            "warm admission past hold/4 must refresh the hold with 1 write"
+        );
+
+        // Another warm admission inside hold/4 of the refreshed hold writes nothing, and neither
+        // warm no-write nor 429 acquires the per-function op lock.
+        clock.store(base_ms + 7_000, Ordering::Release);
+        let writes_before_lock_test = cas_writes.load(Ordering::Acquire);
+        let op_lock = state.functions.lock_function(1, "hot-fn");
+        let _held_guard = op_lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state_bg = Arc::clone(&state);
+        let bg = thread::spawn(move || {
+            let ok = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state_bg,
+            );
+            let full = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":10}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state_bg,
+            );
+            let _ = tx.send((ok.status, full.status));
+        });
+        let (ok_st, full_st) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("warm no-write and 429 admissions must not block on per-function op lock");
+        drop(_held_guard);
+        bg.join().unwrap();
+        assert_eq!(ok_st, 200);
+        assert_eq!(full_st, 429);
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            writes_before_lock_test,
+            "lock-free warm no-write and 429 must perform 0 store writes"
+        );
+
+        // Deploy rev 2, reject on rev 2, roll back to rev 1: per-process counters remain in status.
+        let patch_body = format!(
+            r#"{{"spec_digest":"{}","queue_object_id":952}}"#,
+            "cc".repeat(32)
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("PATCH", "/v1/functions/hot-fn", None, &patch_body),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            200
+        );
+        let scale_v2 = format!(
+            r#"{{"tenant_id":1,"name":"hot-fn","revision":2,"desired_replicas":0,"sample":{{"queued":20,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{}}}}}"#,
+            base_ms + 7_000
+        );
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_v2),
+                &state,
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":3}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            429
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/rollback",
+                    None,
+                    r#"{"revision":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            200
+        );
+
+        let st_resp = dispatch_functions(
+            &test_http_req("GET", "/v1/functions/hot-fn/status", None, ""),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(st_resp.status, 200);
+        let st_json = crate::json::parse_json(std::str::from_utf8(&st_resp.body).unwrap()).unwrap();
+        let revs = st_json
+            .as_object()
+            .unwrap()
+            .get("revisions")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let rev1 = revs
+            .iter()
+            .find(|r| {
+                r.as_object()
+                    .unwrap()
+                    .get("revision")
+                    .and_then(JsonValue::as_u64)
+                    == Some(1)
+            })
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let rev2 = revs
+            .iter()
+            .find(|r| {
+                r.as_object()
+                    .unwrap()
+                    .get("revision")
+                    .and_then(JsonValue::as_u64)
+                    == Some(2)
+            })
+            .unwrap()
+            .as_object()
+            .unwrap();
+        // rev1: 11 + 1 + 1 = 13 accepted; 6 + 10 = 16 rejected. rev2: 0 accepted; 3 rejected.
+        assert_eq!(rev1.get("accepted").and_then(JsonValue::as_u64), Some(13));
+        assert_eq!(rev1.get("rejected").and_then(JsonValue::as_u64), Some(16));
+        assert_eq!(rev2.get("accepted").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(rev2.get("rejected").and_then(JsonValue::as_u64), Some(3));
+    }
+
+    #[test]
+    fn later_sync_skips_undecodable_v1_entry_logs_once_loads_others_and_answers_non_retryable_error()
+     {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let backing = Arc::new(MemoryFunctionBacking::new());
+        let state = make_test_api_state(log, backing.clone());
+
+        // Create one valid function first.
+        let create_good = format!(
+            r#"{{"name":"good-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":961}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &create_good),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            201
+        );
+
+        // Inject a forged v1 entry alongside a second valid v2 entry directly into the backing.
+        let good_raw = backing.get("1/good-fn").unwrap().unwrap();
+        let mut v1_raw = good_raw.clone();
+        v1_raw[4..6].copy_from_slice(&1u16.to_le_bytes());
+        backing
+            .cas("1/bad-v1-fn", None, Some(&v1_raw))
+            .expect("insert v1 entry");
+
+        let mut good2_entry = decode_entry(&good_raw).unwrap();
+        good2_entry.current.name = "good-fn-2".to_owned();
+        good2_entry.current.queue_object_id = 962;
+        good2_entry
+            .revisions
+            .get_mut(&1)
+            .unwrap()
+            .meta
+            .queue_object_id = 962;
+        let good2_raw = encode_entry(&good2_entry).unwrap();
+        backing
+            .cas("1/good-fn-2", None, Some(&good2_raw))
+            .expect("insert second v2 entry");
+
+        // Poll multiple times: sync must succeed (not degraded), skip the v1 key, log once, and load others.
+        for _ in 0..3 {
+            assert!(
+                state.functions.poll_now(),
+                "later sync with an undecodable entry must still succeed for other entries"
+            );
+        }
+        assert_eq!(
+            state.functions.undecodable_log_count(),
+            1,
+            "undecodable entry must be logged once per key, not once per sync"
+        );
+        assert!(
+            state.functions.stale_cache_age_ms().is_none(),
+            "reachable store with an undecodable entry must not degrade the cache"
+        );
+
+        // Other entries load and serve 200 without cache-age header.
+        let get_good2 = dispatch_functions(
+            &test_http_req("GET", "/v1/functions/good-fn-2", None, ""),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(get_good2.status, 200);
+        assert!(
+            !get_good2
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(FUNCTION_CACHE_AGE_HEADER)),
+            "healthy cache must not attach cache-age header"
+        );
+
+        // Every request for the undecodable function answers a non-retryable 500 naming the cause
+        // (not 503 function_store_unavailable, no Retry-After header).
+        let responses = [
+            (
+                "GET",
+                dispatch_functions(
+                    &test_http_req("GET", "/v1/functions/bad-v1-fn", None, ""),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "GET /status",
+                dispatch_functions(
+                    &test_http_req("GET", "/v1/functions/bad-v1-fn/status", None, ""),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "POST /admissions",
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        "/v1/functions/bad-v1-fn/admissions",
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "PATCH",
+                dispatch_functions(
+                    &test_http_req(
+                        "PATCH",
+                        "/v1/functions/bad-v1-fn",
+                        None,
+                        r#"{"min_replicas":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "POST /scale",
+                handle_internal_scale_function(
+                    &test_http_req(
+                        "POST",
+                        "/v1/internal/functions/scale",
+                        None,
+                        r#"{"tenant_id":1,"name":"bad-v1-fn","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#,
+                    ),
+                    &state,
+                ),
+            ),
+        ];
+        for (label, resp) in responses {
+            let body = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status, 500,
+                "{label} on undecodable v1 entry must return non-retryable 500, got {}: {body}",
+                resp.status
+            );
+            assert!(
+                !resp
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("retry-after")),
+                "{label} must not attach Retry-After on non-retryable decode error"
+            );
+            assert!(
+                !body.contains("function_store_unavailable"),
+                "{label} must not report function_store_unavailable: {body}"
+            );
+            assert!(
+                body.contains("1/bad-v1-fn"),
+                "{label} must name undecodable key `1/bad-v1-fn`: {body}"
+            );
+            assert!(
+                body.contains("version 1"),
+                "{label} must name version found (1): {body}"
+            );
+        }
+        assert!(state.functions.poll_now());
+        assert_eq!(
+            state.functions.undecodable_log_count(),
+            1,
+            "repeated requests and syncs must keep a single log line per undecodable key"
+        );
+
+        // Cross-tenant lookup still returns 404 (no existence oracle).
+        let other_tenant = dispatch_functions(
+            &test_http_req("GET", "/v1/functions/bad-v1-fn", None, ""),
+            AuthIdentity::Tenant(2),
+            &state,
+        );
+        assert_eq!(other_tenant.status, 404);
+    }
+
+    struct FastAdmissionHookGuard;
+
+    impl FastAdmissionHookGuard {
+        fn install(hook: FastAdmissionHook) -> Self {
+            FAST_ADMISSION_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(hook);
+            });
+            Self
+        }
+    }
+
+    impl Drop for FastAdmissionHookGuard {
+        fn drop(&mut self) {
+            FAST_ADMISSION_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[test]
+    fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let worker = InProcessWorker::start(log.clone(), false);
+        let backing = Arc::new(MemoryFunctionBacking::new());
+        let base_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        let clock_fn = Arc::clone(&clock);
+        let mut state = Arc::try_unwrap(make_test_api_state(log.clone(), backing))
+            .ok()
+            .expect("unique test ApiState");
+        state.admission_hold = Duration::from_secs(20); // hold / 4 = 5_000 ms
+        state.clock = Some(Arc::new(move || clock_fn.load(Ordering::Acquire)));
+        let state = Arc::new(state);
+
+        // Helper: create a function, scale rev 1 to 1 ready replica, and run one warm admission
+        // to populate the hold so the next admission inside hold/4 hits the lock-free warm path.
+        let setup_warm_fn = |name: &str, queue_id: u64| {
+            let create_body = format!(
+                r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4}}"#
+            );
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req("POST", "/v1/functions", None, &create_body),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                )
+                .status,
+                201
+            );
+            let before_jobs: BTreeSet<JobId> = live_fn_jobs(&log).into_iter().collect();
+            let scale_body = format!(
+                r#"{{"tenant_id":1,"name":"{name}","revision":1,"desired_replicas":1,"sample":{{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{base_ms}}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_body),
+                    &state,
+                )
+                .status,
+                200
+            );
+            let new_job = live_fn_jobs(&log)
+                .into_iter()
+                .find(|id| !before_jobs.contains(id))
+                .expect("spawned replica");
+            InProcessWorker::place_now(&log, new_job);
+            clock.store(base_ms, Ordering::Release);
+            let warm_seed = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    &format!("/v1/functions/{name}/admissions"),
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert_eq!(warm_seed.status, 200);
+            assert!(state.functions.has_admission_counter(1, name, 1));
+            new_job
+        };
+
+        // Case 1: DELETE /v1/functions/<name> completes between replica query and warm re-validation.
+        setup_warm_fn("race-del", 971);
+        clock.store(base_ms + 500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    let del = dispatch_functions(
+                        &test_http_req("DELETE", "/v1/functions/race-del", None, ""),
+                        AuthIdentity::Tenant(1),
+                        &state_c,
+                    );
+                    assert_eq!(del.status, 200);
+                    assert!(!state_c.functions.has_any_admission_counter(1, "race-del"));
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-del/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "warm hook must run");
+            assert_eq!(
+                resp.status,
+                404,
+                "warm admission racing delete must answer 404, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        assert!(
+            !state.functions.has_any_admission_counter(1, "race-del"),
+            "deleted function must not have resurrected admission counters"
+        );
+        assert!(
+            !state.functions.has_any_last_sample(1, "race-del"),
+            "deleted function must not retain last_samples"
+        );
+
+        // Case 2: PATCH to rev 2 + DELETE /revisions/1 completes between replica query and re-validation.
+        setup_warm_fn("race-retire", 972);
+        clock.store(base_ms + 500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    let patch_body = format!(
+                        r#"{{"spec_digest":"{}","queue_object_id":973}}"#,
+                        "dd".repeat(32)
+                    );
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req(
+                                "PATCH",
+                                "/v1/functions/race-retire",
+                                None,
+                                &patch_body,
+                            ),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req(
+                                "DELETE",
+                                "/v1/functions/race-retire/revisions/1",
+                                None,
+                                "",
+                            ),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                    assert!(!state_c.functions.has_admission_counter(1, "race-retire", 1));
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-retire/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "warm hook must run");
+            assert_eq!(resp.status, 200);
+            let json = crate::json::parse_json(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let obj = json.as_object().unwrap();
+            assert_eq!(
+                obj.get("revision").and_then(JsonValue::as_u64),
+                Some(2),
+                "admission racing rev-1 retirement must fall through to current rev 2: {:?}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert_eq!(
+                obj.get("queue_object_id").and_then(JsonValue::as_u64),
+                Some(973)
+            );
+            assert_eq!(
+                obj.get("ready_replicas").and_then(JsonValue::as_u64),
+                Some(0)
+            );
+            assert_eq!(
+                obj.get("starting_replicas").and_then(JsonValue::as_u64),
+                Some(1)
+            );
+        }
+        assert!(
+            !state.functions.has_admission_counter(1, "race-retire", 1),
+            "retired revision 1 must not have resurrected admission counters"
+        );
+        assert_eq!(
+            state.functions.get_admission_counters(1, "race-retire", 2),
+            (1, 0)
+        );
+
+        // Case 3: Fast-path 429 racing local DELETE must not record `rejected` or answer 429.
+        let create_429 = format!(
+            r#"{{"name":"race-429","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":974,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &create_429),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            201
+        );
+        clock.store(base_ms, Ordering::Release);
+        let scale_429 = format!(
+            r#"{{"tenant_id":1,"name":"race-429","revision":1,"desired_replicas":0,"sample":{{"queued":5,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{base_ms}}}}}"#
+        );
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_429),
+                &state,
+            )
+            .status,
+            200
+        );
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeFastReject {
+                    hook_ran_c.store(true, Ordering::Release);
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req("DELETE", "/v1/functions/race-429", None, ""),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-429/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "fast-429 hook must run");
+            assert_eq!(
+                resp.status,
+                404,
+                "fast-path 429 racing delete must answer 404, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        assert!(
+            !state.functions.has_any_admission_counter(1, "race-429"),
+            "fast-path 429 for deleted function must record nothing in rejected"
+        );
+
+        // Case 4: DELETE + re-CREATE of the same name (new generation) between query and re-validation.
+        setup_warm_fn("race-recreate", 975);
+        clock.store(base_ms + 500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req("DELETE", "/v1/functions/race-recreate", None, ""),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                    let recreate = format!(
+                        r#"{{"name":"race-recreate","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":976,"min_replicas":0,"max_replicas":4}}"#
+                    );
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req("POST", "/v1/functions", None, &recreate),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        201
+                    );
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-recreate/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "recreate hook must run");
+            assert_eq!(resp.status, 200);
+            let json = crate::json::parse_json(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let obj = json.as_object().unwrap();
+            assert_eq!(
+                obj.get("queue_object_id").and_then(JsonValue::as_u64),
+                Some(976),
+                "admission racing delete+recreate must serve the new generation"
+            );
+            assert_eq!(
+                obj.get("ready_replicas").and_then(JsonValue::as_u64),
+                Some(0)
+            );
+            assert_eq!(
+                obj.get("starting_replicas").and_then(JsonValue::as_u64),
+                Some(1)
+            );
+        }
+
+        // Case 5: Replica marked stopping (still running on log) between query and re-validation.
+        setup_warm_fn("race-stopping", 977);
+        // Step past hold expiry so scale(desired=0) marks the replica stopping.
+        // Fail the first terminate so the replica remains tracked with stopping=true and still live on log.
+        clock.store(base_ms + 30_000, Ordering::Release);
+        // First refresh hold via warm admission at t = base_ms + 30_000, then test stopping with
+        // a second admission at base_ms + 30_500 where the hook advances clock past hold and scales to 0.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-stopping/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            200
+        );
+        clock.store(base_ms + 30_500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let clock_c = Arc::clone(&clock);
+            let fail_next = Arc::clone(&worker.fail_next_terminates);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    // Advance past hold so scale(desired=0) is not held and marks replica stopping.
+                    clock_c.store(base_ms + 60_000, Ordering::Release);
+                    fail_next.store(1, Ordering::Release);
+                    let scale_down = format!(
+                        r#"{{"tenant_id":1,"name":"race-stopping","revision":1,"desired_replicas":0,"sample":{{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{}}}}}"#,
+                        base_ms + 60_000
+                    );
+                    let sc = handle_internal_scale_function(
+                        &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_down),
+                        &state_c,
+                    );
+                    // Terminate delivery failed once (502), leaving the replica marked stopping=true in cache.
+                    assert_eq!(sc.status, 502);
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-stopping/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "stopping hook must run");
+            assert_eq!(resp.status, 200);
+            let json = crate::json::parse_json(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let obj = json.as_object().unwrap();
+            assert_eq!(
+                obj.get("ready_replicas").and_then(JsonValue::as_u64),
+                Some(0),
+                "admission must not report a stopping replica as ready"
+            );
+            assert_eq!(
+                obj.get("starting_replicas").and_then(JsonValue::as_u64),
+                Some(1),
+                "admission must fall through and start a replacement replica"
+            );
+        }
+    }
+
+    #[test]
+    fn in_memory_maps_prune_on_sync_after_remote_delete_and_retire() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ToggleLoadBacking {
+            inner: Arc<MemoryFunctionBacking>,
+            fail_load_all: Arc<AtomicBool>,
+        }
+
+        impl FunctionStoreBacking for ToggleLoadBacking {
+            fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
+                if self.fail_load_all.load(Ordering::Acquire) {
+                    return Err(FunctionBackingError::Unavailable("injected outage".into()));
+                }
+                self.inner.load_all()
+            }
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+                self.inner.get(key)
+            }
+            fn cas(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new_value: Option<&[u8]>,
+            ) -> Result<(), FunctionBackingError> {
+                self.inner.cas(key, expected, new_value)
+            }
+        }
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), false);
+        let shared = Arc::new(MemoryFunctionBacking::new());
+        let fail_load_a = Arc::new(AtomicBool::new(false));
+        let backing_a = Arc::new(ToggleLoadBacking {
+            inner: Arc::clone(&shared),
+            fail_load_all: Arc::clone(&fail_load_a),
+        });
+        let front_a = make_test_api_state(log.clone(), backing_a);
+        let front_b = make_test_api_state(log.clone(), shared);
+
+        // Create two functions on front A, scale + admit both so front A populates
+        // `last_samples` and `admission_counters`.
+        for (name, queue_id) in [("gone-fn", 981u64), ("keep-fn", 982u64)] {
+            let create = format!(
+                r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4}}"#
+            );
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req("POST", "/v1/functions", None, &create),
+                    AuthIdentity::Tenant(1),
+                    &front_a,
+                )
+                .status,
+                201
+            );
+            let before_jobs: BTreeSet<JobId> = live_fn_jobs(&log).into_iter().collect();
+            let scale = format!(
+                r#"{{"tenant_id":1,"name":"{name}","revision":1,"desired_replicas":1,"sample":{{"queued":2,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1000}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale),
+                    &front_a,
+                )
+                .status,
+                200
+            );
+            let job = live_fn_jobs(&log)
+                .into_iter()
+                .find(|id| !before_jobs.contains(id))
+                .expect("spawned replica");
+            InProcessWorker::place_now(&log, job);
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        &format!("/v1/functions/{name}/admissions"),
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    &front_a,
+                )
+                .status,
+                200
+            );
+            assert!(front_a.functions.has_admission_counter(1, name, 1));
+            assert!(front_a.functions.has_last_sample(1, name, 1));
+        }
+
+        // Delete `gone-fn` on front B, then sync front A: front A drops `gone-fn` from both maps
+        // while keeping `keep-fn`.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/gone-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        assert!(front_a.functions.poll_now());
+        assert!(
+            !front_a.functions.has_any_admission_counter(1, "gone-fn"),
+            "sync after remote delete must prune admission_counters"
+        );
+        assert!(
+            !front_a.functions.has_any_last_sample(1, "gone-fn"),
+            "sync after remote delete must prune last_samples"
+        );
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 1));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 1));
+
+        // Deploy rev 2 on front B, record sample + admission on rev 2 on front A, then retire
+        // rev 1 on front B and sync front A: rev 1 is pruned while rev 2 stays.
+        let patch_v2 = format!(
+            r#"{{"spec_digest":"{}","queue_object_id":983}}"#,
+            "ee".repeat(32)
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("PATCH", "/v1/functions/keep-fn", None, &patch_v2),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        let scale_v2 = r#"{"tenant_id":1,"name":"keep-fn","revision":2,"desired_replicas":0,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":5,"sampled_at_unix_ms":2000}}"#;
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, scale_v2),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/keep-fn/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 2));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 2));
+
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/keep-fn/revisions/1", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        assert!(front_a.functions.poll_now());
+        assert!(
+            !front_a.functions.has_admission_counter(1, "keep-fn", 1),
+            "sync after remote retire must prune retired revision's admission_counters"
+        );
+        assert!(
+            !front_a.functions.has_last_sample(1, "keep-fn", 1),
+            "sync after remote retire must prune retired revision's last_samples"
+        );
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 2));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 2));
+
+        // A degraded sync (backing unreachable) must NOT prune live entries.
+        fail_load_a.store(true, Ordering::Release);
+        assert!(!front_a.functions.poll_now());
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 2));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 2));
+    }
+
+    #[test]
+    fn recreating_deleted_function_starts_with_zero_counters_and_no_sample() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), false);
+        let shared = Arc::new(MemoryFunctionBacking::new());
+        let base_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(base_ms));
+
+        let make_front = || {
+            let clock_fn = Arc::clone(&clock);
+            let mut st = Arc::try_unwrap(make_test_api_state(log.clone(), shared.clone()))
+                .ok()
+                .expect("unique test ApiState");
+            st.clock = Some(Arc::new(move || clock_fn.load(Ordering::Acquire)));
+            Arc::new(st)
+        };
+        let front_a = make_front();
+        let front_b = make_front();
+
+        let seed_counters_and_sample = |front: &ApiState, queue_id: u64| {
+            let create = format!(
+                r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+            );
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req("POST", "/v1/functions", None, &create),
+                    AuthIdentity::Tenant(1),
+                    front,
+                )
+                .status,
+                201
+            );
+            let scale_full = format!(
+                r#"{{"tenant_id":1,"name":"reborn-fn","revision":1,"desired_replicas":0,"sample":{{"queued":5,"in_flight":1,"oldest_queued_age_ms":50,"sampled_at_unix_ms":{base_ms}}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_full),
+                    front,
+                )
+                .status,
+                200
+            );
+            // Trigger 1 rejection (429), then lower sample and trigger 1 acceptance (200).
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        "/v1/functions/reborn-fn/admissions",
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    front,
+                )
+                .status,
+                429
+            );
+            let scale_room = format!(
+                r#"{{"tenant_id":1,"name":"reborn-fn","revision":1,"desired_replicas":0,"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":{base_ms}}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_room),
+                    front,
+                )
+                .status,
+                200
+            );
+            let before_jobs: BTreeSet<JobId> = live_fn_jobs(&log).into_iter().collect();
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        "/v1/functions/reborn-fn/admissions",
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    front,
+                )
+                .status,
+                200
+            );
+            let job = live_fn_jobs(&log)
+                .into_iter()
+                .find(|id| !before_jobs.contains(id))
+                .expect("spawned replica");
+            InProcessWorker::place_now(&log, job);
+            assert_eq!(
+                front.functions.get_admission_counters(1, "reborn-fn", 1),
+                (1, 1)
+            );
+            assert!(front.functions.has_last_sample(1, "reborn-fn", 1));
+        };
+
+        let assert_status_clean = |front: &ApiState, label: &str| {
+            let st_resp = dispatch_functions(
+                &test_http_req("GET", "/v1/functions/reborn-fn/status", None, ""),
+                AuthIdentity::Tenant(1),
+                front,
+            );
+            assert_eq!(st_resp.status, 200, "{label}: status must succeed");
+            let json =
+                crate::json::parse_json(std::str::from_utf8(&st_resp.body).unwrap()).unwrap();
+            let rev1 = json
+                .as_object()
+                .unwrap()
+                .get("revisions")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                rev1.get("accepted").and_then(JsonValue::as_u64),
+                Some(0),
+                "{label}: recreated function must start with accepted=0"
+            );
+            assert_eq!(
+                rev1.get("rejected").and_then(JsonValue::as_u64),
+                Some(0),
+                "{label}: recreated function must start with rejected=0"
+            );
+            assert_eq!(
+                rev1.get("queued"),
+                Some(&JsonValue::Null),
+                "{label}: recreated function must start with no sample"
+            );
+            assert_eq!(rev1.get("sampled_at_unix_ms"), Some(&JsonValue::Null));
+            assert!(!front.functions.has_any_admission_counter(1, "reborn-fn"));
+            assert!(!front.functions.has_any_last_sample(1, "reborn-fn"));
+        };
+
+        // Case 1: Deleted on front B, recreated with same name on front A without syncing A first.
+        seed_counters_and_sample(&front_a, 984);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        // Front A has not synced yet, so stale entries are still in memory until `create_entry`.
+        assert!(front_a.functions.has_any_admission_counter(1, "reborn-fn"));
+        assert!(front_a.functions.has_any_last_sample(1, "reborn-fn"));
+        let recreate_a = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":985,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_a),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            201
+        );
+        assert_status_clean(&front_a, "remote delete + local recreate");
+
+        // Case 2: Deleted on front A and recreated on front A.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        seed_counters_and_sample(&front_a, 986);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        let recreate_local = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":987,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_local),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            201
+        );
+        assert_status_clean(&front_a, "local delete + local recreate");
+
+        // Case 3: Deleted and recreated on front B between two syncs of front A.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        seed_counters_and_sample(&front_a, 988);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        let recreate_b = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":989,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_b),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            201
+        );
+        assert!(front_a.functions.poll_now());
+        assert_status_clean(&front_a, "remote delete + remote recreate + sync");
+
+        // Case 4: Deleted and recreated on front B; front A's first sight of the new function is
+        // an admission's single-key read, before any full sync. The old queue's sample (depth 2
+        // against `max_queued` 5) must not be held against the new, empty queue.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        seed_counters_and_sample(&front_a, 990);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        let recreate_b = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":991,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_b),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            201
+        );
+        let admit = |front: &ApiState| {
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/reborn-fn/admissions",
+                    None,
+                    r#"{"count":5}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                front,
+            )
+        };
+        let resp = admit(&front_a);
+        assert_eq!(
+            resp.status,
+            200,
+            "first admission on the recreated function: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(
+            front_a.functions.get_admission_counters(1, "reborn-fn", 1),
+            (5, 0)
+        );
+        assert!(!front_a.functions.has_any_last_sample(1, "reborn-fn"));
+        // The full sync sees the same incarnation on both sides and keeps its counters.
+        assert!(front_a.functions.poll_now());
+        assert_eq!(
+            front_a.functions.get_admission_counters(1, "reborn-fn", 1),
+            (5, 0)
+        );
     }
 }

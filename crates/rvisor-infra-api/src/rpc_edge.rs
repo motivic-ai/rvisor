@@ -1403,6 +1403,10 @@ mod tests {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            admission_hold: crate::functions::ADMISSION_HOLD,
+            admission_valid_ms: crate::functions::ADMISSION_VALID,
+            admission_sample_stale: crate::functions::ADMISSION_SAMPLE_STALE,
+            clock: None,
         }
     }
 

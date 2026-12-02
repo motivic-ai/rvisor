@@ -2024,7 +2024,7 @@ impl SchedulerServer {
                     .map_err(|e| io::Error::other(format!("failed to open shard log: {e}")))?;
                 let shared_log = SharedShardLog::new(shard_log);
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::EmbeddedInMemory {
                 shard_id,
@@ -2033,15 +2033,15 @@ impl SchedulerServer {
                 let shard_log = ShardLog::in_memory(shard_id, leader_term);
                 let shared_log = SharedShardLog::new(shard_log);
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::EmbeddedShared(shared_log) => {
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::Remote { addr } => {
                 let (remote, (sid, term, _)) = RemoteLogHandle::connect(&addr)?;
-                (LogHandle::Remote(remote), sid, term)
+                (LogHandle::remote(remote), sid, term)
             }
         };
 
@@ -5181,10 +5181,7 @@ mod tests {
                 telemetry_interval_ms: 1_000,
                 max_connections: 16,
                 tunnel_key: [0x55; 32],
-                log: LogHandle::ShortPlacementBatch {
-                    inner: log,
-                    max_results,
-                },
+                log: LogHandle::short_placement_batch(log, max_results),
                 plugin_host,
                 state: Mutex::new(state),
                 placement_cv: Condvar::new(),

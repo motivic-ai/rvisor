@@ -2,6 +2,94 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::time::{Duration, Instant};
+
+/// Default minimum interval between emitted slow-write diagnostic lines.
+pub const SLOW_WRITE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Decision returned by [`SlowWriteGate::check`] when a diagnostic line should be emitted.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SlowWriteEmit {
+    /// Number of slow events suppressed since the previous emitted line.
+    pub suppressed: u64,
+}
+
+/// Pure rate-limiting gate for slow-write diagnostic lines.
+///
+/// Emits at most one line per `interval` (default [`SLOW_WRITE_LOG_INTERVAL`]),
+/// counting slow events suppressed in the meantime so the next emitted line
+/// reports how many were omitted.
+#[derive(Clone, Debug)]
+pub struct SlowWriteGate {
+    bound: Duration,
+    interval: Duration,
+    last_emitted: Option<Instant>,
+    suppressed: u64,
+}
+
+impl SlowWriteGate {
+    /// Construct a gate with the given slowness `bound` and the default 1 s interval.
+    pub const fn new(bound: Duration) -> Self {
+        Self::with_interval(bound, SLOW_WRITE_LOG_INTERVAL)
+    }
+
+    /// Construct a gate with custom `bound` and rate-limit `interval`.
+    pub const fn with_interval(bound: Duration, interval: Duration) -> Self {
+        Self {
+            bound,
+            interval,
+            last_emitted: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Configured slowness bound.
+    pub const fn bound(&self) -> Duration {
+        self.bound
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bound(&mut self, bound: Duration) {
+        self.bound = bound;
+    }
+
+    /// Evaluate an event that took `elapsed` and finished at `now`.
+    ///
+    /// Returns `Some(SlowWriteEmit { suppressed })` if a diagnostic line should
+    /// be printed now, or `None` if `elapsed <= bound` or the event was
+    /// suppressed by the rate limit.
+    pub fn check(&mut self, elapsed: Duration, now: Instant) -> Option<SlowWriteEmit> {
+        if elapsed <= self.bound {
+            return None;
+        }
+        if let Some(last) = self.last_emitted
+            && now.saturating_duration_since(last) < self.interval
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        let suppressed = self.suppressed;
+        self.suppressed = 0;
+        self.last_emitted = Some(now);
+        Some(SlowWriteEmit { suppressed })
+    }
+}
+
+/// Format a slow log-write diagnostic line for a log client (`rvisor-infra-scheduler`
+/// or `rvisor-infra-api`).
+pub fn format_slow_log_call_line(
+    prefix: &str,
+    call: &str,
+    elapsed: Duration,
+    suppressed: u64,
+) -> String {
+    let ms = elapsed.as_millis();
+    if suppressed == 0 {
+        format!("{prefix}: slow log write {call}: {ms} ms")
+    } else {
+        format!("{prefix}: slow log write {call}: {ms} ms (suppressed={suppressed})")
+    }
+}
 
 /// Slice-by-8 IEEE 802.3 CRC-32 lookup tables (polynomial `0xEDB8_8320`).
 const CRC32_TABLES: [[u32; 256]; 8] = {
@@ -254,6 +342,72 @@ mod tests {
         assert_ne!(
             bh1.hash_one(K1.to_le_bytes()),
             bh2.hash_one(K1.to_le_bytes())
+        );
+    }
+
+    #[test]
+    fn slow_write_gate_rate_limits_and_counts_suppressed() {
+        let mut gate = SlowWriteGate::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+
+        // Fast event (including exact bound) never prints.
+        assert_eq!(gate.check(Duration::from_millis(50), t0), None);
+        assert_eq!(gate.check(Duration::from_millis(100), t0), None);
+
+        // First slow event prints with suppressed == 0.
+        assert_eq!(
+            gate.check(Duration::from_millis(101), t0),
+            Some(SlowWriteEmit { suppressed: 0 })
+        );
+
+        // Second and third slow events within 1 s are suppressed and counted.
+        assert_eq!(
+            gate.check(Duration::from_millis(200), t0 + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(
+            gate.check(Duration::from_millis(250), t0 + Duration::from_millis(999)),
+            None
+        );
+
+        // A fast event after the interval never prints and preserves suppressed count.
+        assert_eq!(
+            gate.check(Duration::from_millis(10), t0 + Duration::from_millis(1100)),
+            None
+        );
+
+        // Next slow event after >= 1 s prints with the exact suppressed count and resets it.
+        assert_eq!(
+            gate.check(Duration::from_millis(180), t0 + Duration::from_millis(1200)),
+            Some(SlowWriteEmit { suppressed: 2 })
+        );
+
+        // Next slow event after another >= 1 s prints with suppressed == 0.
+        assert_eq!(
+            gate.check(Duration::from_millis(150), t0 + Duration::from_millis(2200)),
+            Some(SlowWriteEmit { suppressed: 0 })
+        );
+    }
+
+    #[test]
+    fn format_slow_log_call_line_handles_suppressed_count() {
+        assert_eq!(
+            format_slow_log_call_line(
+                "rvisor-infra-api",
+                "append_create",
+                Duration::from_millis(312),
+                0
+            ),
+            "rvisor-infra-api: slow log write append_create: 312 ms"
+        );
+        assert_eq!(
+            format_slow_log_call_line(
+                "rvisor-infra-scheduler",
+                "append_placements",
+                Duration::from_millis(450),
+                3
+            ),
+            "rvisor-infra-scheduler: slow log write append_placements: 450 ms (suppressed=3)"
         );
     }
 }

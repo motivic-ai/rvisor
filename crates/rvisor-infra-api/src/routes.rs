@@ -119,6 +119,23 @@ pub(crate) struct ApiState {
     pub(crate) attach_ticket_ttl_ms: u64,
     /// Optional edge address advertised in issued attach tickets.
     pub(crate) attach_ticket_edge_addr: Option<String>,
+    /// Hold duration keeping a revision's desired count at least 1 after an admission.
+    pub(crate) admission_hold: Duration,
+    /// Warm admission validity window (`valid_for_ms`) returned when at least one replica is ready.
+    pub(crate) admission_valid_ms: u64,
+    /// Maximum age of an autoscaler queue sample before depth checks stop refusing admissions.
+    pub(crate) admission_sample_stale: Duration,
+    /// Optional wall-clock override (Unix ms) for deterministic admission hold/staleness tests.
+    pub(crate) clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
+}
+
+impl ApiState {
+    pub(crate) fn now_unix_ms(&self) -> u64 {
+        match &self.clock {
+            Some(clock) => clock(),
+            None => now_unix_ms(),
+        }
+    }
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
