@@ -6060,7 +6060,7 @@ mod x86_64_machine_tests {
         let image = open_disk(&image_path, false);
         let resolve = {
             let asked = Arc::clone(&asked);
-            move |memory: &MappedMemory<'_>, offset: u64, fault_len: u64| {
+            move |memory: &MappedMemory, offset: u64, fault_len: u64| {
                 asked.lock().expect("asked").push((offset, fault_len));
                 let unit = offset - offset % UNIT;
                 if (unit / UNIT).is_multiple_of(2) {
@@ -6160,7 +6160,7 @@ mod x86_64_machine_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let resolve = {
             let calls = Arc::clone(&calls);
-            move |_: &MappedMemory<'_>, _: u64, _: u64| {
+            move |_: &MappedMemory, _: u64, _: u64| {
                 calls.fetch_add(1, Ordering::AcqRel);
                 Err(PlatformError::Backend(5))
             }
@@ -6204,6 +6204,209 @@ mod x86_64_machine_tests {
         );
         assert!(calls.load(Ordering::Acquire) >= 1);
         machine.stop();
+    }
+
+    pub(super) fn run_mapped_memory_is_supplied_ahead_of_the_guest() {
+        // Three mapped devices. The first, an ext4 image, is supplied whole before the machine
+        // starts, from another thread: its resolver is never called. The second is left to its
+        // resolver until the guest has read its first line, then supplied whole from another
+        // thread while the guest runs: its resolver is not called again. The third is a file
+        // and has nothing to supply.
+        const UNIT: u64 = 64 * 1024;
+        const FIRST: &str = "echo \"AH-HOST=$(head -n 1 /dev/pmem1)\"; echo AH\"\"-FIRST\n";
+        const SCRIPT: &str = "mkdir /tmp/pm; mount -t ext4 -o dax /dev/pmem0 /tmp/pm; \
+            echo \"AH-MNT=$?\"; echo \"AH-EXEC=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\"; \
+            echo ah-data-$((6*7)) > /tmp/pm/ah-file; sync; \
+            echo \"AH-READ=$(cat /tmp/pm/ah-file)\"; \
+            dd if=/dev/pmem1 of=/dev/null bs=1M 2>/dev/null; echo \"AH-DD=$?\"; \
+            echo \"AH-END=$(dd if=/dev/pmem1 bs=512 skip=8191 count=1 2>/dev/null | head -n 1)\"; \
+            echo guest-pmem1-0 > /dev/pmem1; sync; \
+            echo \"AH-GUEST=$(head -n 1 /dev/pmem1)\"; echo AH\"\"-DONE\n";
+
+        if !kvm_available() || !missing_watch_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-ahead");
+        let image_path = tmp.path().join("image.ext4");
+        fs::copy(&rootfs_path, &image_path).expect("copy the image");
+        let len = fs::metadata(&image_path)
+            .expect("image")
+            .len()
+            .next_multiple_of(PMEM_ALIGN);
+        open_disk(&image_path, true)
+            .set_len(len)
+            .expect("pad the image");
+        let image = fs::read(&image_path).expect("read the image");
+        let second_path = tmp.path().join("second.img");
+        let second_len = 2 * PMEM_ALIGN;
+        create_marked_disk(
+            &second_path,
+            second_len / 512,
+            &[(0, "host-pmem1-0\n"), (8191, "host-pmem1-end\n")],
+        );
+        let second = fs::read(&second_path).expect("read the second device's file");
+        let small_path = tmp.path().join("small.img");
+        create_marked_disk(&small_path, PMEM_ALIGN / 512, &[(0, "host-pmem2-0\n")]);
+
+        // Each resolver maps 64 KiB of its file around the touch and counts its calls.
+        let lazy = |path: &Path, len: u64, calls: &Arc<AtomicUsize>| {
+            let (file, calls) = (open_disk(path, false), Arc::clone(calls));
+            Mapped::Lazy(LazyMapped {
+                len,
+                resolve: Box::new(move |memory, offset, _| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let unit = offset - offset % UNIT;
+                    memory.map_piece(unit, file.as_fd(), unit, UNIT)
+                }),
+            })
+        };
+        let (image_calls, second_calls) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let cfg = mapped_machine_cfg(
+            rootfs_file,
+            vec![
+                lazy(&image_path, len, &image_calls),
+                lazy(&second_path, second_len, &second_calls),
+                open_disk(&small_path, false).into(),
+            ],
+        );
+        let lens = [len, second_len, PMEM_ALIGN];
+
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+        let prepared = X86_64Machine::build(cfg, &mut kernel).expect("X86_64Machine::build");
+        let image_memory = prepared
+            .mapped_memory(0)
+            .expect("the first device's memory");
+        let second_memory = prepared
+            .mapped_memory(1)
+            .expect("the second device's memory");
+        assert!(
+            prepared.mapped_memory(2).is_none(),
+            "a device given as a file has memory to supply"
+        );
+        assert!(prepared.mapped_memory(3).is_none());
+
+        let supply_whole = |memory: &MappedMemory, path: &Path, len: u64| {
+            let (memory, file) = (memory.clone(), open_disk(path, false));
+            thread::spawn(move || memory.map_piece(0, file.as_fd(), 0, len))
+                .join()
+                .expect("supplying thread")
+        };
+        assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
+
+        let t0 = Instant::now();
+        let mut machine = prepared.start().expect("PreparedMachine::start");
+        assert!(machine.mapped_memory(2).is_none());
+        if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE) {
+            guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+        }
+        let deadline = Instant::now() + BOOT_DEADLINE;
+        if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+            guest_failure(machine, "guest shell prompt did not appear");
+        }
+        write_all_console_input(&machine, FIRST.as_bytes(), deadline);
+        if !machine.wait_console(b"AH-FIRST", deadline) {
+            guest_failure(machine, "guest did not read the second device");
+        }
+        let calls_before = second_calls.load(Ordering::Acquire);
+        assert!(
+            calls_before >= 1,
+            "the second device's resolver was never called"
+        );
+
+        // The handle the running machine gives is the same memory. Some of it is there already.
+        let running_memory = machine
+            .mapped_memory(1)
+            .expect("the second device's memory");
+        assert_eq!(
+            supply_whole(&running_memory, &second_path, second_len),
+            Ok(())
+        );
+        write_all_console_input(&machine, SCRIPT.as_bytes(), deadline);
+        if !machine.wait_console(b"AH-DONE", deadline) {
+            guest_failure(machine, "guest script did not finish");
+        }
+        let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        for needle in [
+            "AH-HOST=host-pmem1-0",
+            "AH-MNT=0",
+            "AH-EXEC=ran-42",
+            "AH-READ=ah-data-42",
+            "AH-DD=0",
+            "AH-END=host-pmem1-end",
+            "AH-GUEST=guest-pmem1-0",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+            );
+        }
+        assert_eq!(
+            image_calls.load(Ordering::Acquire),
+            0,
+            "the resolver of memory supplied before the start was called"
+        );
+        assert_eq!(
+            second_calls.load(Ordering::Acquire),
+            calls_before,
+            "the resolver was called for memory that had been supplied"
+        );
+
+        // Supplying again, by a mapping or by a copy, leaves what the guest wrote.
+        machine.pause().expect("pause");
+        let image_now = read_mapped(&machine, &lens, 0);
+        let second_now = read_mapped(&machine, &lens, 1);
+        assert!(image_now != image, "the guest wrote nothing to the image");
+        assert!(second_now.starts_with(b"guest-pmem1-0\n"));
+        assert!(second_now[14..] == second[14..]);
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        // The guest read all of the second device. What was supplied ahead of it is still the
+        // file's: the machine's own pages are the one the guest wrote and one for each call
+        // of the resolver, at most.
+        let kept: u64 = capture_mapped(&machine, 1, second_len)
+            .iter()
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum();
+        assert!(
+            kept >= page && kept <= (calls_before as u64 + 1) * page,
+            "{kept} bytes of the second device are the machine's own after {calls_before} calls"
+        );
+        assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
+        assert_eq!(
+            supply_whole(&second_memory, &second_path, second_len),
+            Ok(())
+        );
+        assert_eq!(second_memory.fill(0, &vec![0xaa; page as usize]), Ok(()));
+        assert!(read_mapped(&machine, &lens, 0) == image_now);
+        assert!(read_mapped(&machine, &lens, 1) == second_now);
+        machine.resume();
+
+        let reset_deadline = Instant::now() + RESET_DEADLINE;
+        write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+        if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
+            guest_failure(machine, "reboot -f did not reset the machine");
+        }
+        machine.stop();
+        drop(machine);
+
+        // A handle does not outlive the machine's memory.
+        assert_eq!(
+            supply_whole(&image_memory, &image_path, len),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            second_memory.fill(0, &vec![0u8; page as usize]),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert!(
+            fs::read(&image_path).expect("read the image") == image,
+            "the guest's writes reached the image"
+        );
+        assert!(fs::read(&second_path).expect("read the second device's file") == second);
     }
 
     /// What `save_mapped` handed over for one device, in the order given.
@@ -9062,6 +9265,17 @@ fn linux_guest_uses_lazily_supplied_mapped_memory() {
     eprintln!("skipping x86-64 Vivid lazy mapped memory test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     x86_64_machine_tests::run_linux_guest_uses_lazily_supplied_mapped_memory();
+}
+
+/// Mapped memory can be supplied ahead of the guest from any thread, before the machine starts
+/// and while it runs: the resolver is not called for what is there, and supplying again leaves
+/// what the guest wrote.
+#[test]
+fn mapped_memory_is_supplied_ahead_of_the_guest() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid supply-ahead test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_mapped_memory_is_supplied_ahead_of_the_guest();
 }
 
 /// A resolver that fails leaves its page inaccessible: the vCPU that touches it ends the machine
