@@ -102,8 +102,9 @@ cargo test -p "$package" --target "$target" --no-run --message-format=json "$@" 
     python3 -c '
 import json, shutil, sys
 for line in sys.stdin:
-    exe = json.loads(line).get("executable") if line.startswith("{") else None
-    if exe:
+    message = json.loads(line) if line.startswith("{") else {}
+    exe = message.get("executable")
+    if exe and message.get("profile", {}).get("test"):
         shutil.copy(exe, sys.argv[1])
 ' "$root/tests"
 {
