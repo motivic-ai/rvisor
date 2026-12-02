@@ -493,17 +493,14 @@ exec /sbin/vivid-init
                  dd if=/dev/zero of=/corpus/big bs=65536 count=32 2>/dev/null && \
                  mkdir -p /lower /upper /newroot /mnt; rc=$?; \
                  n=$(ls /corpus/d$((d-1)) | wc -l); \
-                 t=0; odd=0; for x in /corpus/d*; do set -- $x/f*; t=$((t+$#)); \
-                 [ $# -eq {CORPUS_FILES_A_DIR} ] || odd=$((odd+1)); done; \
                  k=$(df -k / | tail -1 | while read fs blocks used rest; do echo $used; done); \
-                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n files=$t odd_dirs=$odd image_used_kib=$k rc=$rc\""
+                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n image_used_kib=$k rc=$rc\""
             ),
         );
         let line = wait_line(m, "CORPUS dirs=");
         assert!(
             field(&line, "dirs") == CORPUS_DIRS as f64
-                && field(&line, "files") == (CORPUS_DIRS * CORPUS_FILES_A_DIR) as f64
-                && field(&line, "odd_dirs") == 0.0
+                && field(&line, "files_a_dir") == CORPUS_FILES_A_DIR as f64
                 && field(&line, "rc") == 0.0,
             "{line}"
         );
@@ -516,15 +513,25 @@ exec /sbin/vivid-init
         } else {
             ""
         };
+        // Every directory is counted only now: read while the image is writable, a directory
+        // has its access time set, and the measured ext4 guest no longer sets it on its walk.
         type_line(
             m,
             &format!(
-                "chmod 0755 /sbin/vivid-overlay-init && sync && mount -o remount,ro /{export}; echo EX\"\"PORTED rc=$?"
+                "chmod 0755 /sbin/vivid-overlay-init && sync && mount -o remount,ro /{export}; rc=$?; \
+                 t=0; odd=0; for x in /corpus/d*; do set -- $x/f*; t=$((t+$#)); \
+                 [ $# -eq {CORPUS_FILES_A_DIR} ] || odd=$((odd+1)); done; \
+                 echo EX\"\"PORTED rc=$rc files=$t odd_dirs=$odd"
             ),
         );
         let exported = wait_line(m, "EXPORTED rc=");
-        assert_eq!(field(&exported, "rc"), 0.0, "{exported}");
-        line
+        assert!(
+            field(&exported, "rc") == 0.0
+                && field(&exported, "files") == (CORPUS_DIRS * CORPUS_FILES_A_DIR) as f64
+                && field(&exported, "odd_dirs") == 0.0,
+            "{line} {exported}"
+        );
+        format!("{line} files={}", field(&exported, "files"))
     }
 
     struct Images {
