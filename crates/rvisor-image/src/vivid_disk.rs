@@ -395,11 +395,12 @@ fn build<S: BlobStore + ?Sized>(
     let disk_key = root_disk_key(image_id, opts);
     let Some(tools) = tools else {
         let tmp_out = unique_sibling_tmp_path(out)?;
-        let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&tmp_out)?;
+        // Armed once the file is this build's: a name somebody else holds is left alone.
+        let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
         file.set_len(opts.size_bytes)?;
         let start = Instant::now();
         let written = write_ext4(
@@ -538,8 +539,12 @@ pub struct RootLowerStats {
     pub inode_count: u64,
     /// Total logical regular-file bytes.
     pub file_bytes: u64,
-    /// Total extended attributes.
+    /// Extended attributes written to the image.
     pub xattr_count: u64,
+    /// Extended attributes left out because EROFS has no name index for them (a name outside
+    /// `user.`, `trusted.`, `security.` and the two POSIX ACLs), so no guest could read them:
+    /// what unpacking an image onto a file system that cannot hold an attribute does.
+    pub skipped_xattr_count: u64,
     /// Total special inodes (`CharDevice`, `BlockDevice`, `Fifo`).
     pub special_inode_count: u64,
 }
@@ -558,7 +563,10 @@ pub fn root_lower_key(image_id: &BlobId, overlay: &[RootDiskOverlayEntry]) -> Di
 ///
 /// One file serves every job of the image. It is uncompressed, with all metadata first and each
 /// regular file contiguous, and its length is a multiple of [`ROOT_LOWER_ALIGN`], so a guest can
-/// mount it from a block device or map it (DAX). Two builds under one key are the same bytes. The tree passes the checks a root disk's does, so what one accepts the other does.
+/// mount it from a block device or map it (DAX). Two builds under one key are the same bytes.
+/// The tree passes the path, name and device-number checks a root disk's does, and the limits
+/// of the EROFS layout; the inode-count and staged-byte budgets of [`build_root_disk`] do not
+/// apply.
 pub fn build_root_lower<S: BlobStore + ?Sized>(
     store: &S,
     image_id: &BlobId,
@@ -572,11 +580,11 @@ pub fn build_root_lower<S: BlobStore + ?Sized>(
     let lower_key = root_lower_key(image_id, overlay);
 
     let tmp_out = unique_sibling_tmp_path(out)?;
-    let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
     let file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&tmp_out)?;
+    let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
     let written = write_erofs(
         store,
         image,
@@ -590,16 +598,20 @@ pub fn build_root_lower<S: BlobStore + ?Sized>(
     let size_bytes = written.size_bytes.next_multiple_of(ROOT_LOWER_ALIGN);
     file.set_len(size_bytes)?;
     drop(file);
+    // Read under the temporary name, which is this build's alone: after the rename another
+    // build's file may have the output's.
+    let allocated_bytes = allocated_file_bytes(&tmp_out)?;
     fs::rename(&tmp_out, out)?;
     tmp_out_guard.disarm();
     Ok(RootLowerStats {
         lower_key,
         size_bytes,
-        allocated_bytes: allocated_file_bytes(out)?,
+        allocated_bytes,
         meta_bytes: written.meta_bytes,
         inode_count: written.inodes,
         file_bytes: summary.logical_bytes,
         xattr_count: written.xattrs,
+        skipped_xattr_count: written.skipped_xattrs,
         special_inode_count: written.special_inodes,
     })
 }
@@ -651,11 +663,11 @@ pub fn build_root_upper(size_bytes: u64, out: &Path) -> Result<(), ImageError> {
     let key: Digest = h.finalize().into();
 
     let tmp_out = unique_sibling_tmp_path(out)?;
-    let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
     let file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&tmp_out)?;
+    let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
     file.set_len(size_bytes)?;
     write_ext4(
         &store,
@@ -767,6 +779,12 @@ impl MergedTree {
                 InodeKind::Symlink => {
                     let start = inode.data_start as usize;
                     let target = image.string_pool[start..start + inode.data_len as usize].to_vec();
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "image symlink (inode {}) has empty target or embedded NUL byte",
+                            inode.id.0
+                        )));
+                    }
                     NodePayload::Symlink(target)
                 }
                 InodeKind::CharDevice => NodePayload::CharDevice {

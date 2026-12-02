@@ -3,8 +3,8 @@
 //!
 //! Layout, front to back: the superblock's block; every inode in directory order, each followed
 //! by its attributes and, where they fit the block, a directory's last block or a symlink's
-//! target; the other blocks of directories; file data in inode order. Everything before the file
-//! data is metadata, in one run. A regular file is uncompressed and contiguous (`FLAT_PLAIN`),
+//! target; the other blocks of directories and symlinks; file data in inode order. Everything
+//! before the file data is metadata, in one run. A regular file is uncompressed and contiguous (`FLAT_PLAIN`),
 //! which is also what a DAX mount maps. Nothing is compressed, shared between inodes or chunked,
 //! and an aligned all-zero 4 KiB of a file is left a hole in the output file.
 
@@ -48,7 +48,10 @@ pub(crate) struct ErofsStats {
     /// The bytes before the first block of file data.
     pub meta_bytes: u64,
     pub inodes: u64,
+    /// Attributes written to the image.
     pub xattrs: u64,
+    /// Attributes left out: EROFS has no name index for them, so no guest could read them.
+    pub skipped_xattrs: u64,
     pub special_inodes: u64,
 }
 
@@ -132,11 +135,17 @@ fn dir_blocks(name_lens: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
     blocks
 }
 
-/// The size of a directory with these blocks, and how much of it is its last, partial block.
-fn dir_size(blocks: &[(usize, usize)]) -> (u64, usize) {
+fn dir_size(blocks: &[(usize, usize)], name: &[u8]) -> Result<u64, ImageError> {
     let last = blocks.last().map_or(0, |&(_, used)| used);
-    let tail = if last == BS { 0 } else { last };
-    (((blocks.len() - 1) * BS + last) as u64, tail)
+    let size = (blocks.len() - 1) as u64 * BLOCK + last as u64;
+    // Linux 6.1 erofs_readdir takes the remaining directory size as an unsigned int.
+    if size > u64::from(u32::MAX) {
+        return Err(invalid(format!(
+            "directory {:?} is {size} bytes, more than Linux can enumerate",
+            String::from_utf8_lossy(name)
+        )));
+    }
+    Ok(size)
 }
 
 fn dir_bytes(entries: &[(&[u8], usize)], kinds: &[InodeKind], nid_of: &[u64]) -> Vec<u8> {
@@ -166,32 +175,30 @@ fn dir_bytes(entries: &[(&[u8], usize)], kinds: &[InodeKind], nid_of: &[u64]) ->
 // Extended attributes
 // ---------------------------------------------------------------------------
 
-/// The name index EROFS stores for a prefix, and the rest of the name. A name of no known
-/// prefix is kept whole under index 0, which no kernel lists or returns.
-fn xattr_index(name: &[u8]) -> (u8, &[u8]) {
+/// The name index EROFS stores for a prefix, and the rest of the name; none for a name of no
+/// prefix Linux reads from EROFS.
+fn xattr_index(name: &[u8]) -> Option<(u8, &[u8])> {
     const WHOLE: [(&[u8], u8); 2] = [
         (b"system.posix_acl_access", 2),
         (b"system.posix_acl_default", 3),
     ];
     const PREFIX: [(&[u8], u8); 3] = [(b"user.", 1), (b"trusted.", 4), (b"security.", 6)];
     if let Some(&(_, index)) = WHOLE.iter().find(|(whole, _)| name == *whole) {
-        return (index, b"");
+        return Some((index, b""));
     }
     PREFIX
         .iter()
         .find_map(|&(prefix, index)| Some((index, name.strip_prefix(prefix)?)))
-        .unwrap_or((0, name))
 }
 
 /// An inode's attributes as they follow it: a header, then each entry on a 4-byte boundary.
-/// Empty when there are none.
+/// Empty when none has a name index.
 fn encode_xattrs(xattrs: &[ImageXattr]) -> Result<Vec<u8>, ImageError> {
-    if xattrs.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut out = vec![0u8; XATTR_HEADER];
     for xattr in xattrs {
-        let (index, name) = xattr_index(&xattr.name);
+        let Some((index, name)) = xattr_index(&xattr.name) else {
+            continue;
+        };
         let (Ok(name_len), Ok(value_len)) =
             (u8::try_from(name.len()), u16::try_from(xattr.value.len()))
         else {
@@ -206,6 +213,9 @@ fn encode_xattrs(xattrs: &[ImageXattr]) -> Result<Vec<u8>, ImageError> {
         out.extend_from_slice(name);
         out.extend_from_slice(&xattr.value);
         out.resize(out.len().next_multiple_of(4), 0);
+    }
+    if out.len() == XATTR_HEADER {
+        return Ok(Vec::new());
     }
     if xattr_icount(out.len()) > usize::from(u16::MAX) {
         return Err(invalid(format!(
@@ -273,20 +283,31 @@ struct Plan {
     blocks: u64,
 }
 
+fn add_name(count: u32) -> Result<u32, ImageError> {
+    count
+        .checked_add(1)
+        .ok_or_else(|| invalid("an inode has more names than EROFS counts".into()))
+}
+
 impl Plan {
     fn new(tree: &MergedTree) -> Result<Self, ImageError> {
         let n = tree.nodes.len();
         let (mut names, mut parent, mut seen) = (vec![0u32; n], vec![0usize; n], vec![false; n]);
+        // By node, for directories: the size, which is refused here before anything is laid out.
+        let mut dir_sizes = vec![0u64; n];
         let mut order = vec![0usize];
         seen[0] = true;
-        let mut stack = vec![0usize];
-        while let Some(dir) = stack.pop() {
+        let mut stack = vec![(0usize, b"/".as_slice())];
+        while let Some((dir, name)) = stack.pop() {
             let NodePayload::Directory(children) = &tree.nodes[dir].payload else {
                 unreachable!("only directories are stacked");
             };
+            let entries = dir_entries(children, dir, parent[dir]);
+            let blocks = dir_blocks(entries.iter().map(|(name, _)| name.len()));
+            dir_sizes[dir] = dir_size(&blocks, name)?;
             let first = stack.len();
             for (name, &child) in children {
-                names[child] += 1;
+                names[child] = add_name(names[child])?;
                 let is_dir = tree.nodes[child].kind == InodeKind::Directory;
                 if seen[child] {
                     if is_dir {
@@ -301,7 +322,7 @@ impl Plan {
                 order.push(child);
                 if is_dir {
                     parent[child] = dir;
-                    stack.push(child);
+                    stack.push((child, name));
                 }
             }
             stack[first..].reverse();
@@ -314,14 +335,12 @@ impl Plan {
             let disk_node = &tree.nodes[node];
             let (size, tail, blocks, links) = match &disk_node.payload {
                 NodePayload::Directory(children) => {
-                    let entries = dir_entries(children, node, parent[node]);
-                    let blocks = dir_blocks(entries.iter().map(|(name, _)| name.len()));
-                    let (size, tail) = dir_size(&blocks);
+                    let size = dir_sizes[node];
                     let subdirs = children
                         .values()
                         .filter(|&&c| tree.nodes[c].kind == InodeKind::Directory)
                         .count();
-                    (size, tail as u64, size / BLOCK, 2 + subdirs as u64)
+                    (size, size % BLOCK, size / BLOCK, 2 + subdirs as u64)
                 }
                 NodePayload::Symlink(target) if target.len() >= BS => {
                     return Err(invalid(format!(
@@ -362,18 +381,20 @@ impl Plan {
             });
         }
 
-        // Directories first: everything before the file data is metadata.
         let mut next = pos.div_ceil(BLOCK);
         let mut meta_blocks = next;
-        for directories in [true, false] {
+        for metadata in [true, false] {
             for p in &mut placed {
-                let is_dir = tree.nodes[p.node].kind == InodeKind::Directory;
-                if is_dir == directories && p.blocks > 0 {
+                let is_metadata = matches!(
+                    tree.nodes[p.node].kind,
+                    InodeKind::Directory | InodeKind::Symlink
+                );
+                if is_metadata == metadata && p.blocks > 0 {
                     p.blkaddr = u32::try_from(next).unwrap_or(NO_BLOCKS);
                     next += u64::from(p.blocks);
                 }
             }
-            if directories {
+            if metadata {
                 meta_blocks = next;
             }
         }
@@ -432,6 +453,7 @@ pub(crate) fn write_erofs<S: BlobStore + ?Sized>(
         meta_bytes: plan.meta_blocks * BLOCK,
         inodes: plan.placed.len() as u64,
         xattrs: 0,
+        skipped_xattrs: 0,
         special_inodes: 0,
     };
     let mut disk = Out {
@@ -442,7 +464,13 @@ pub(crate) fn write_erofs<S: BlobStore + ?Sized>(
 
     for (i, p) in plan.placed.iter().enumerate() {
         let node = &tree.nodes[p.node];
-        stats.xattrs += node.xattrs.len() as u64;
+        let stored = node
+            .xattrs
+            .iter()
+            .filter(|x| xattr_index(&x.name).is_some());
+        let stored = stored.count() as u64;
+        stats.xattrs += stored;
+        stats.skipped_xattrs += node.xattrs.len() as u64 - stored;
         stats.special_inodes += u64::from(node.is_special());
         let xattrs = encode_xattrs(&node.xattrs)?;
         let data = match &node.payload {
@@ -564,17 +592,37 @@ mod tests {
         // a block.
         let lens = |n: usize| [1usize, 2].into_iter().chain(std::iter::repeat_n(8, n));
         assert_eq!(dir_blocks(lens(0)), [(2, 28)]);
-        assert_eq!(dir_size(&dir_blocks(lens(0))), (28, 28));
+        assert_eq!(dir_size(&dir_blocks(lens(0)), b"/").unwrap(), 28);
         assert_eq!(dir_blocks(lens(203)), [(205, 4088)]);
         assert_eq!(dir_blocks(lens(204)), [(205, 4087), (1, 21)]);
-        assert_eq!(dir_size(&dir_blocks(lens(204))), (4096 + 21, 21));
+        assert_eq!(dir_size(&dir_blocks(lens(204)), b"/").unwrap(), 4096 + 21);
         // A last block that is exactly full has no room for the zero and needs none.
         let full = [1usize, 2, 17]
             .into_iter()
             .chain(std::iter::repeat_n(8, 202));
         let blocks = dir_blocks(full);
         assert_eq!(blocks, [(205, 4096)]);
-        assert_eq!(dir_size(&blocks), (4096, 0));
+        assert_eq!(dir_size(&blocks, b"/").unwrap(), 4096);
+    }
+
+    #[test]
+    fn directory_packing_stops_at_the_kernels_32_bit_size_limit() {
+        // Sixteen 244-byte names fill a block. Vary only the last name in the last block.
+        let pack = |last| {
+            let lens = std::iter::repeat_n(244, (1 << 24) - 1).chain([last]);
+            dir_size(&dir_blocks(lens), b"many")
+        };
+        assert_eq!(pack(242).unwrap(), u64::from(u32::MAX));
+        assert!(matches!(pack(243), Err(ImageError::InvalidFormat(m)) if m.contains("many")));
+    }
+
+    #[test]
+    fn a_name_count_past_u32_is_refused() {
+        assert_eq!(add_name(u32::MAX - 1).unwrap(), u32::MAX);
+        assert!(matches!(
+            add_name(u32::MAX),
+            Err(ImageError::InvalidFormat(_))
+        ));
     }
 
     #[test]
@@ -621,15 +669,21 @@ mod tests {
 
     #[test]
     fn attributes_take_a_prefix_index_and_align_to_four_bytes() {
-        assert_eq!(xattr_index(b"user.a"), (1, &b"a"[..]));
-        assert_eq!(xattr_index(b"system.posix_acl_access"), (2, &b""[..]));
-        assert_eq!(xattr_index(b"system.posix_acl_default"), (3, &b""[..]));
+        assert_eq!(xattr_index(b"user.a"), Some((1, &b"a"[..])));
+        assert_eq!(xattr_index(b"system.posix_acl_access"), Some((2, &b""[..])));
+        assert_eq!(
+            xattr_index(b"system.posix_acl_default"),
+            Some((3, &b""[..]))
+        );
         assert_eq!(
             xattr_index(b"trusted.overlay.opaque"),
-            (4, &b"overlay.opaque"[..])
+            Some((4, &b"overlay.opaque"[..]))
         );
-        assert_eq!(xattr_index(b"security.capability"), (6, &b"capability"[..]));
-        assert_eq!(xattr_index(b"system.other"), (0, &b"system.other"[..]));
+        assert_eq!(
+            xattr_index(b"security.capability"),
+            Some((6, &b"capability"[..]))
+        );
+        assert_eq!(xattr_index(b"system.other"), None);
 
         assert!(encode_xattrs(&[]).unwrap().is_empty());
         let body = encode_xattrs(&[

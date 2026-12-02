@@ -912,6 +912,7 @@ fn determinism_and_root_disk_key_with(writer: RootDiskWriter) {
     let out_b = tmp.path.join("b.ext4");
     build_root_disk(&store, &image_id, &opts_a, &out_a).expect("build a");
     build_root_disk(&store, &image_id, &opts_b, &out_b).expect("build b");
+    run_e2fsck(&out_a);
 
     let bytes_a = fs::read(&out_a).expect("read a");
     let bytes_b = fs::read(&out_b).expect("read b");
@@ -1870,9 +1871,9 @@ fn native_files_with_many_runs_and_a_disk_of_many_groups() {
     );
     let (image_id, _) = b.finish(&store);
 
-    // 2 GiB: sixteen groups, and a 128 MiB journal that runs from the first into the second,
+    // 16 GiB: 128 groups, and a 128 MiB journal that runs from the first into the second,
     // over the copy of the superblock there.
-    let out = native_disk(&tmp, &store, &image_id, 2 << 30, "files.ext4");
+    let out = native_disk(&tmp, &store, &image_id, 16 << 30, "files.ext4");
     for (name, bytes, sectors) in &expected {
         let path = format!("/{name}");
         let st = debugfs_stat(&out, path.as_bytes(), &scratch);
@@ -1893,8 +1894,27 @@ fn native_files_with_many_runs_and_a_disk_of_many_groups() {
     assert_eq!(debugfs_stat(&out, b"/joined", &scratch).blockcount, 16);
     let journal = String::from_utf8_lossy(&run_debugfs_r(&out, "stat <8>")).into_owned();
     assert!(journal.contains("Size: 134217728"), "{journal}");
+    // The journal is the size mke2fs gives the same disk.
+    let two = native_disk(&tmp, &store, &image_id, 2 << 30, "two.ext4");
+    let tools = tmp.path.join("two-tools.ext4");
+    let opts = options(RootDiskWriter::Tools, 2 << 30, tmp.path.join("work-tools"));
+    build_root_disk(&store, &image_id, &opts, &tools).expect("tool build");
+    let journal_size = |img: &Path| {
+        let stat = String::from_utf8_lossy(&run_debugfs_r(img, "stat <8>")).into_owned();
+        let size = stat
+            .split("Size: ")
+            .nth(1)
+            .expect("size")
+            .split_whitespace()
+            .next();
+        size.expect("number").parse::<u64>().expect("number")
+    };
+    assert_eq!(
+        (journal_size(&two), journal_size(&tools)),
+        (64 << 20, 64 << 20)
+    );
 
-    // 64 GiB: 512 groups, a 1 GiB journal of more extents than its inode holds, and nothing
+    // 64 GiB: 512 groups, a 512 MiB journal of more extents than its inode holds, and nothing
     // written but the metadata.
     let big = native_disk(&tmp, &store, &image_id, 64 << 30, "big.ext4");
     assert!(fs::metadata(&big).unwrap().blocks() * 512 < 64 << 20);
@@ -2106,6 +2126,215 @@ fn native_lost_and_found_is_the_images_when_it_has_one() {
     )
     .expect_err("a file named lost+found");
     assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+
+    // The same when the name is a second one of a file the walk has met already.
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let a = b.add_file(&store, &[b"a"], b"a", NodeSpec::file(0o644));
+    b.add_hardlink(&[b"lost+found"], a);
+    let (linked, _) = b.finish(&store);
+    let out = tmp.path.join("linked.ext4");
+    let err = build_root_disk(
+        &store,
+        &linked,
+        &options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work")),
+        &out,
+    )
+    .expect_err("a second name lost+found");
+    assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn symlink_targets_a_guest_cannot_read_back_are_refused_by_both_writers() {
+    let tmp = TempDir::new("symlink-targets");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    for (target, name) in [(b"ok\0tail".as_slice(), "nul"), (b"", "empty")] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        b.add_symlink(&[b"s"], target, NodeSpec::symlink());
+        let (image_id, _) = b.finish(&store);
+        for writer in [RootDiskWriter::Tools, RootDiskWriter::Native] {
+            let out = tmp.path.join(format!("{name}.ext4"));
+            let opts = options(writer, 64 << 20, tmp.path.join("work"));
+            let err = build_root_disk(&store, &image_id, &opts, &out).expect_err(name);
+            assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+            assert_eq!(
+                dir_entry_count(&tmp.path),
+                1,
+                "{name}: only the store is left"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_refuses_a_file_longer_than_ext4_maps_and_takes_the_longest() {
+    let tmp = TempDir::new("native-longest");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    // The longest file of 4 KiB blocks Linux reads: one block short of 2^32.
+    let longest = u64::from(u32::MAX) * 4096;
+    let build = |size: u64, name: &str| {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        // One byte in the last block, and a hole before it.
+        b.add_sparse_file(
+            &store,
+            &[b"long"],
+            size,
+            &[(size - 1, b"x".as_slice())],
+            NodeSpec::file(0o644),
+        );
+        let (image_id, _) = b.finish(&store);
+        let out = tmp.path.join(name);
+        let mut opts = options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work"));
+        opts.max_staged_bytes = u64::MAX;
+        (build_root_disk(&store, &image_id, &opts, &out), out)
+    };
+
+    let (built, out) = build(longest, "longest.ext4");
+    built.expect("the longest file");
+    run_e2fsck(&out);
+    let st = debugfs_stat(&out, b"/long", &scratch);
+    assert_eq!((st.size, st.blockcount), (longest, 8));
+
+    let (built, out) = build(longest + 1, "longer.ext4");
+    let err = built.expect_err("one byte more");
+    assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn native_symlink_lengths_device_numbers_zero_blocks_and_a_run_past_one_extent() {
+    let tmp = TempDir::new("native-edges");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    // 59 bytes stay in the inode; 60 take a block.
+    let (in_inode, in_block) = ("i".repeat(59), "b".repeat(60));
+    b.add_symlink(&[b"l59"], in_inode.as_bytes(), NodeSpec::symlink());
+    b.add_symlink(&[b"l60"], in_block.as_bytes(), NodeSpec::symlink());
+    // A major or a minor past eight bits takes the wide encoding.
+    b.add_char_device(&[b"c259"], 259, 3, NodeSpec::file(0o600));
+    b.add_block_device(&[b"b8"], 8, 300, NodeSpec::file(0o600));
+    // A block of zeros the image stores is a hole on the disk.
+    let zeros = [vec![1u8; 4096], vec![0u8; 4096], vec![2u8; 4096]].concat();
+    b.add_file(&store, &[b"zeros"], &zeros, NodeSpec::file(0o644));
+    // Longer than the free blocks that follow one another in two groups, so that a run on the
+    // disk is longer than one extent holds.
+    let piece = vec![3u8; 4 << 20];
+    let pieces: Vec<(u64, &[u8])> = (0..96).map(|i| (i << 22, piece.as_slice())).collect();
+    b.add_sparse_file(&store, &[b"run"], 96 << 22, &pieces, NodeSpec::file(0o644));
+    let (image_id, _) = b.finish(&store);
+    let out = native_disk(&tmp, &store, &image_id, 1 << 30, "edges.ext4");
+
+    let l59 = debugfs_stat(&out, b"/l59", &scratch);
+    assert_eq!(
+        (l59.fast_link_dest.as_deref(), l59.blockcount),
+        (Some(in_inode.as_str()), 0)
+    );
+    let l60 = debugfs_stat(&out, b"/l60", &scratch);
+    assert_eq!((l60.size, l60.blockcount), (60, 8));
+    assert_eq!(debugfs_dump(&out, b"/l60", &scratch), in_block.as_bytes());
+
+    let c259 = debugfs_stat(&out, b"/c259", &scratch);
+    assert_eq!(c259.device_maj_min, Some((259, 3)));
+    let b8 = debugfs_stat(&out, b"/b8", &scratch);
+    assert_eq!(b8.device_maj_min, Some((8, 300)));
+
+    assert_eq!(debugfs_stat(&out, b"/zeros", &scratch).blockcount, 16);
+    assert!(debugfs_dump(&out, b"/zeros", &scratch) == zeros);
+
+    // No extent is longer than 32,768 blocks (one more would read as unwritten), one is that
+    // long, and together they are the file.
+    let run = String::from_utf8_lossy(&run_debugfs_r(&out, "stat /run")).into_owned();
+    let extents = run.split("EXTENTS:").nth(1).expect("extents").trim();
+    let lengths: Vec<u64> = extents
+        .split(", ")
+        .map(|e| {
+            let range = e.split(':').next().expect("range");
+            let range = range.trim_matches(|c| c == '(' || c == ')');
+            let (from, to) = range.split_once('-').unwrap_or((range, range));
+            to.parse::<u64>().expect("to") - from.parse::<u64>().expect("from") + 1
+        })
+        .collect();
+    assert_eq!(lengths.iter().max(), Some(&32768), "{run}");
+    assert_eq!(lengths.iter().sum::<u64>(), 96 << 10, "{run}");
+    let read = debugfs_dump(&out, b"/run", &scratch);
+    assert!(read.len() == 96 << 22 && read.iter().all(|&b| b == 3));
+
+    // The copy of the superblock and the descriptors in the second group opens the disk too.
+    let backup = Command::new(find_e2fsck())
+        .args(["-fn", "-b", "32768", "-B", "4096"])
+        .arg(&out)
+        .output()
+        .expect("spawn e2fsck");
+    assert!(
+        backup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&backup.stdout)
+    );
+
+    // The superblock's copy of the journal's map ends with the journal's size: 8,192 blocks.
+    let disk = fs::read(&out).expect("read disk");
+    let word = |at: usize| u32::from_le_bytes(disk[at..at + 4].try_into().unwrap());
+    let journal_backup = 1024 + 0x10C;
+    assert_eq!(
+        (word(journal_backup + 15 * 4), word(journal_backup + 16 * 4)),
+        (0, 8192 * 4096)
+    );
+}
+
+#[test]
+fn native_directory_link_counts_stop_at_65000() {
+    let tmp = TempDir::new("native-nlink");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    // 64,998 subdirectories make 65,000 links, the last count ext4 keeps; one more is 1.
+    for (subdirs, links) in [(64_998u32, 65_000), (64_999, 1)] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        b.add_dir(&[b"d"], NodeSpec::dir(0o755));
+        for i in 0..subdirs {
+            let name = format!("{i:05}");
+            b.add_dir(&[b"d", name.as_bytes()], NodeSpec::dir(0o755));
+        }
+        let (image_id, _) = b.finish(&store);
+        let out = native_disk(&tmp, &store, &image_id, 1 << 30, &format!("{subdirs}.ext4"));
+        assert_eq!(
+            debugfs_stat(&out, b"/d", &scratch).links,
+            links,
+            "{subdirs}"
+        );
+        fs::remove_file(&out).unwrap();
+    }
+}
+
+#[test]
+fn native_leaves_a_file_that_has_its_temporary_name_alone() {
+    let tmp = TempDir::new("native-tmp-name");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let (image_id, _) = b.finish(&store);
+    // The temporary sibling is named by a counter of the process; hold every name it can reach.
+    let held = tmp.path.join("held");
+    fs::create_dir(&held).unwrap();
+    let pid = std::process::id();
+    for seq in 0..4096 {
+        fs::write(held.join(format!(".out.ext4.tmp-{pid}-{seq}")), b"theirs").unwrap();
+    }
+    let out = held.join("out.ext4");
+    let opts = options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work"));
+    let err = build_root_disk(&store, &image_id, &opts, &out).expect_err("the name is taken");
+    assert!(matches!(err, ImageError::Io(_)), "{err}");
+    assert_eq!(dir_entry_count(&held), 4096);
 }
 
 #[test]

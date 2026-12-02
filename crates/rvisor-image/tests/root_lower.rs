@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -53,7 +53,7 @@ impl Drop for TempDir {
 // ---------------------------------------------------------------------------
 
 struct Erofs {
-    img: Vec<u8>,
+    img: fs::File,
     root: u64,
     inodes: u64,
     blocks: u64,
@@ -89,8 +89,10 @@ fn le64(b: &[u8], at: usize) -> u64 {
 impl Erofs {
     /// `erofs_read_superblock`.
     fn open(path: &Path) -> Self {
-        let img = fs::read(path).expect("read image");
-        let sb = &img[1024..BS];
+        let img = fs::File::open(path).expect("open image");
+        let mut block = [0; BS];
+        img.read_exact_at(&mut block, 0).unwrap();
+        let sb = &block[1024..];
         assert_eq!(le32(sb, 0), 0xE0F5_E1E2, "magic");
         let mut zeroed = sb.to_vec();
         zeroed[4..8].fill(0);
@@ -98,9 +100,12 @@ impl Erofs {
         assert_eq!(le32(sb, 8), 0x3, "sb_chksum and mtime");
         assert_eq!((sb[12], sb[13]), (12, 0), "4 KiB blocks, no extra slots");
         // The file ends at the next 2 MiB after the file system's last block.
-        let used = le32(sb, 36) as usize * BS;
-        assert_eq!(used.next_multiple_of(2 << 20), img.len(), "blocks");
-        assert!(img[used..].iter().all(|&b| b == 0));
+        let used = u64::from(le32(sb, 36)) * BS as u64;
+        let len = img.metadata().unwrap().len();
+        assert_eq!(used.next_multiple_of(2 << 20), len, "blocks");
+        let mut padding = vec![0; (len - used) as usize];
+        img.read_exact_at(&mut padding, used).unwrap();
+        assert!(padding.iter().all(|&b| b == 0));
         assert_eq!((le32(sb, 40), le32(sb, 44)), (0, 0), "meta and xattr start");
         assert_eq!(le32(sb, 80), 0, "no incompatible feature");
         assert!(sb[84..128].iter().all(|&b| b == 0));
@@ -116,7 +121,9 @@ impl Erofs {
     fn inode(&self, nid: u64) -> Inode {
         let at = nid as usize * 32;
         assert!(at % BS + 64 <= BS, "inode {nid} crosses a block");
-        let b = &self.img[at..at + 64];
+        let mut bytes = [0; 64];
+        self.img.read_exact_at(&mut bytes, at as u64).unwrap();
+        let b = &bytes;
         let format = le16(b, 0);
         assert_eq!(format & 1, 1, "extended inode");
         assert_eq!(format >> 4, 0, "unknown format bits");
@@ -156,61 +163,61 @@ impl Erofs {
         at
     }
 
+    fn block(&self, inode: &Inode, block: usize) -> [u8; BS] {
+        let mut bytes = [0; BS];
+        let len = (inode.size as usize - block * BS).min(BS);
+        self.img
+            .read_exact_at(&mut bytes[..len], self.block_at(inode, block) as u64)
+            .unwrap();
+        bytes
+    }
+
     fn data(&self, inode: &Inode) -> Vec<u8> {
         let mut out = Vec::with_capacity(inode.size as usize);
         for block in 0..(inode.size as usize).div_ceil(BS) {
-            let at = self.block_at(inode, block);
             let len = (inode.size as usize - block * BS).min(BS);
-            out.extend_from_slice(&self.img[at..at + len]);
+            out.extend_from_slice(&self.block(inode, block)[..len]);
         }
         out
     }
 
-    /// `erofs_dirnamecmp`: the name on disk ends at `end` or at a zero byte before it.
-    fn name_cmp(&self, name: &[u8], at: usize, end: usize) -> Ordering {
-        let mut i = 0;
-        while at + i < end && self.img[at + i] != 0 {
-            let ours = name.get(i).copied().unwrap_or(0);
-            if ours != self.img[at + i] {
-                return ours.cmp(&self.img[at + i]);
-            }
-            i += 1;
-        }
-        if i == name.len() {
-            Ordering::Equal
-        } else {
-            Ordering::Greater
-        }
+    /// `erofs_dirnamecmp`: the name on disk ends at the next offset or the first zero.
+    fn name_cmp(name: &[u8], on_disk: &[u8]) -> Ordering {
+        let end = on_disk
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(on_disk.len());
+        name.cmp(&on_disk[..end])
     }
 
-    fn dirent(&self, block: usize, i: usize) -> (u64, usize, u8) {
-        let at = block + i * 12;
+    fn dirent(block: &[u8], i: usize) -> (u64, usize, u8) {
+        let at = i * 12;
         (
-            le64(&self.img, at),
-            usize::from(le16(&self.img, at + 8)) & (BS - 1),
-            self.img[at + 10],
+            le64(block, at),
+            usize::from(le16(block, at + 8)),
+            block[at + 10],
         )
     }
 
     /// `erofs_namei`: `erofs_find_target_block`, then `find_target_dirent`.
     fn lookup(&self, dir: &Inode, name: &[u8]) -> Option<(u64, u8)> {
+        let entry = |block: &[u8], i| {
+            let (nid, off, kind) = Self::dirent(block, i);
+            (nid, off & (BS - 1), kind)
+        };
         let (mut head, mut back) = (0isize, (dir.size as usize).div_ceil(BS) as isize - 1);
         let mut candidate = None;
         while head <= back {
             let mid = head + (back - head) / 2;
-            let block = self.block_at(dir, mid as usize);
-            let nameoff = self.dirent(block, 0).1;
+            let block = self.block(dir, mid as usize);
+            let nameoff = entry(&block, 0).1;
             let count = nameoff / 12;
             assert!(count > 0, "corrupted dir block");
-            let end = if count == 1 {
-                block + BS
-            } else {
-                block + self.dirent(block, 1).1
-            };
-            match self.name_cmp(name, block + nameoff, end) {
+            let end = if count == 1 { BS } else { entry(&block, 1).1 };
+            match Self::name_cmp(name, &block[nameoff..end]) {
                 Ordering::Less => back = mid - 1,
                 Ordering::Equal => {
-                    let (nid, _, kind) = self.dirent(block, 0);
+                    let (nid, _, kind) = entry(&block, 0);
                     return Some((nid, kind));
                 }
                 Ordering::Greater => {
@@ -223,13 +230,13 @@ impl Erofs {
         let (mut head, mut back) = (1isize, count as isize - 1);
         while head <= back {
             let mid = (head + (back - head) / 2) as usize;
-            let (nid, nameoff, kind) = self.dirent(block, mid);
+            let (nid, nameoff, kind) = entry(&block, mid);
             let end = if mid >= count - 1 {
-                block + BS
+                BS
             } else {
-                block + self.dirent(block, mid + 1).1
+                entry(&block, mid + 1).1
             };
-            match self.name_cmp(name, block + nameoff, end) {
+            match Self::name_cmp(name, &block[nameoff..end]) {
                 Ordering::Equal => return Some((nid, kind)),
                 Ordering::Greater => head = mid as isize + 1,
                 Ordering::Less => back = mid as isize - 1,
@@ -242,29 +249,28 @@ impl Erofs {
     fn readdir(&self, dir: &Inode) -> Vec<(Vec<u8>, u64, u8)> {
         let mut out = Vec::new();
         for i in 0..(dir.size as usize).div_ceil(BS) {
-            let block = self.block_at(dir, i);
-            let maxsize = (dir.size as usize - i * BS).min(BS);
-            let first = usize::from(le16(&self.img, block + 8));
+            let block = self.block(dir, i);
+            let maxsize = ((dir.size - (i * BS) as u64) as u32).min(BS as u32) as usize;
+            let first = Self::dirent(&block, 0).1;
             assert!(
                 first != 0 && first < BS && first.is_multiple_of(12),
                 "de[0].nameoff"
             );
             let count = first / 12;
             for k in 0..count {
-                let (nid, nameoff, kind) = self.dirent(block, k);
+                let (nid, nameoff, kind) = Self::dirent(&block, k);
                 let len = if k + 1 < count {
-                    self.dirent(block, k + 1).1 - nameoff
+                    Self::dirent(&block, k + 1).1 - nameoff
                 } else {
                     assert!(maxsize > nameoff, "bogus dirent");
-                    let rest = &self.img[block + nameoff..block + maxsize];
+                    let rest = &block[nameoff..maxsize];
                     rest.iter().position(|&b| b == 0).unwrap_or(rest.len())
                 };
-                assert!((1..=255).contains(&len) && nameoff + len <= maxsize);
-                out.push((
-                    self.img[block + nameoff..block + nameoff + len].to_vec(),
-                    nid,
-                    kind,
-                ));
+                assert!(
+                    (1..=255).contains(&len) && nameoff + len <= maxsize,
+                    "bogus dirent"
+                );
+                out.push((block[nameoff..nameoff + len].to_vec(), nid, kind));
             }
         }
         out
@@ -277,12 +283,13 @@ impl Erofs {
         }
         assert!(inode.xattr_len > 12, "a header and nothing else");
         let start = inode.nid as usize * 32 + 64;
-        let body = &self.img[start..start + inode.xattr_len];
+        let mut body = vec![0; inode.xattr_len];
+        self.img.read_exact_at(&mut body, start as u64).unwrap();
         assert!(body[..12].iter().all(|&b| b == 0), "no shared attributes");
         let (mut at, mut out) = (12, Vec::new());
         while at < body.len() {
             let (name_len, index) = (usize::from(body[at]), body[at + 1]);
-            let value_len = usize::from(le16(body, at + 2));
+            let value_len = usize::from(le16(&body, at + 2));
             let name = body[at + 4..at + 4 + name_len].to_vec();
             let value = body[at + 4 + name_len..at + 4 + name_len + value_len].to_vec();
             out.push((index, name, value));
@@ -690,11 +697,151 @@ fn holes_stay_holes_and_a_block_that_starts_with_zeros_keeps_its_bytes() {
 }
 
 #[test]
+fn a_sparse_file_keeps_its_size_and_data_past_four_gib() {
+    let tmp = TempDir::new("four-gib");
+    let last = 1u64 << 32;
+    let (out, stats) = lower_of(&tmp, |store, b| {
+        b.add_sparse_file(
+            store,
+            &[b"large"],
+            last + 1,
+            &[(last, b"Z")],
+            NodeSpec::file(0o644),
+        );
+    });
+    let fs_ = Erofs::open(&out);
+    let file = fs_.at("/large");
+    assert_eq!(file.size, last + 1);
+    let last_block = last as usize / BS;
+    assert_eq!(fs_.block(&file, 0)[0], 0);
+    assert_eq!(fs_.block(&file, last_block - 1)[BS - 1], 0);
+    assert_eq!(fs_.block(&file, last_block)[0], b'Z');
+    assert!(
+        stats.allocated_bytes <= 4 * BS as u64,
+        "{}",
+        stats.allocated_bytes
+    );
+}
+
+#[test]
+fn the_lower_accepts_a_tree_over_the_root_disk_budgets() {
+    use rvisor_image::{RootDiskOptions, RootDiskWriter, build_root_disk};
+
+    let tmp = TempDir::new("budgets");
+    let store = LocalDirStore::open(tmp.path.join("store")).unwrap();
+    let mut opts = RootDiskOptions::new(64 << 20, tmp.path.join("work"));
+    opts.writer = RootDiskWriter::Native;
+    let size = opts.max_staged_bytes + 1;
+    let mut b = ImageTreeBuilder::new();
+    b.add_sparse_file(&store, &[b"large"], size, &[], NodeSpec::file(0o644));
+    let (id, _) = b.finish(&store);
+    for (inodes, expected) in [(1, "max_inodes"), (2, "max_staged_bytes")] {
+        opts.max_inodes = inodes;
+        let err = build_root_disk(&store, &id, &opts, &tmp.path.join("disk")).unwrap_err();
+        assert!(
+            matches!(err, ImageError::RootDiskBudgetExceeded { budget, .. } if budget == expected)
+        );
+    }
+    let stats = build_root_lower(&store, &id, &[], &tmp.path.join("lower")).unwrap();
+    assert_eq!((stats.inode_count, stats.file_bytes), (2, size));
+}
+
+#[test]
+fn inline_and_external_symlinks_end_before_regular_file_data() {
+    let tmp = TempDir::new("symlinks");
+    let target = vec![b'z'; BS - 1];
+    let (out, stats) = lower_of(&tmp, |store, b| {
+        b.add_file(store, &[b"a"], b"A", NodeSpec::file(0o644));
+        b.add_symlink(&[b"short"], b"a", NodeSpec::symlink());
+        b.add_symlink(&[b"z"], &target, NodeSpec::symlink());
+    });
+    let fs_ = Erofs::open(&out);
+    let short = fs_.at("/short");
+    assert_eq!(short.layout, 2);
+    assert_eq!(fs_.data(&short), b"a");
+    assert!(fs_.block_at(&short, 0) as u64 + short.size <= stats.meta_bytes);
+    let long = fs_.at("/z");
+    assert_eq!(long.layout, 0);
+    assert_eq!(fs_.data(&long), target);
+    assert!((fs_.block_at(&long, 0) + BS) as u64 <= stats.meta_bytes);
+    let file = fs_.at("/a");
+    assert!(fs_.block_at(&file, 0) as u64 >= stats.meta_bytes);
+    assert_eq!(fs_.data(&file), b"A");
+}
+
+#[test]
+fn empty_or_nul_image_symlinks_leave_no_lower_or_temporary_file() {
+    let tmp = TempDir::new("invalid-link");
+    let store = LocalDirStore::open(tmp.path.join("store")).unwrap();
+    let out = tmp.path.join("lower.erofs");
+    for target in [&b""[..], b"a\0b"] {
+        let mut b = ImageTreeBuilder::new();
+        b.add_symlink(&[b"link"], target, NodeSpec::symlink());
+        let (image_id, _) = b.finish(&store);
+        let err = build_root_lower(&store, &image_id, &[], &out).unwrap_err();
+        assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+        assert!(!out.exists());
+        assert_eq!(
+            fs::read_dir(&tmp.path).unwrap().count(),
+            1,
+            "only the store"
+        );
+    }
+}
+
+#[test]
+fn lookup_zero_fills_the_last_directory_block_after_its_logical_end() {
+    let tmp = TempDir::new("dir-tail");
+    let (out, _) = lower_of(&tmp, |store, b| {
+        b.add_file(store, &[b"last"], b"", NodeSpec::file(0o644));
+    });
+    let fs_ = Erofs::open(&out);
+    let mut dir = fs_.inode(fs_.root);
+    assert_eq!(dir.layout, 2);
+    // Remove the counted zero and put a nonzero byte directly after the directory's EOF.
+    dir.size -= 1;
+    let image = fs::OpenOptions::new().write(true).open(&out).unwrap();
+    image
+        .write_all_at(&dir.size.to_le_bytes(), dir.nid * 32 + 8)
+        .unwrap();
+    image
+        .write_all_at(b"X", fs_.block_at(&dir, 0) as u64 + dir.size)
+        .unwrap();
+    let dir = fs_.inode(fs_.root);
+    assert!(fs_.lookup(&dir, b"last").is_some());
+    assert!(fs_.lookup(&dir, b"lastX").is_none());
+    assert_eq!(fs_.readdir(&dir).last().unwrap().0, b"last");
+}
+
+#[test]
+#[should_panic(expected = "bogus dirent")]
+fn readdir_rejects_a_name_offset_that_lookup_masks() {
+    let tmp = TempDir::new("dir-offset");
+    let (out, _) = lower_of(&tmp, |store, b| {
+        b.add_file(store, &[b"a"], b"", NodeSpec::file(0o644));
+    });
+    let fs_ = Erofs::open(&out);
+    let dir = fs_.inode(fs_.root);
+    let at = 2 * 12 + 8;
+    let offset = le16(&fs_.block(&dir, 0), at) | (BS as u16);
+    let image = fs::OpenOptions::new().write(true).open(&out).unwrap();
+    image
+        .write_all_at(&offset.to_le_bytes(), (fs_.block_at(&dir, 0) + at) as u64)
+        .unwrap();
+    assert!(fs_.lookup(&dir, b"a").is_some());
+    fs_.readdir(&dir);
+}
+
+#[test]
 fn attributes_of_any_size_keep_the_data_after_them_in_one_block() {
     let tmp = TempDir::new("xattr");
     let sizes = [0usize, 1, 3, 900, 3900, 4000, 4096, 9000, 60_000];
-    let (out, _) = lower_of(&tmp, |_, b| {
-        b.root_spec(NodeSpec::dir(0o755));
+    let (out, stats) = lower_of(&tmp, |_, b| {
+        b.root_spec(
+            NodeSpec::dir(0o755)
+                .xattr(b"com.apple.provenance", b"unused")
+                .xattr(b"unknown.big", vec![0; 65_536]),
+        );
         for (i, &size) in sizes.iter().enumerate() {
             let value = vec![b'a' + i as u8; size];
             let target = vec![b't'; 1 + i * 500];
@@ -702,7 +849,7 @@ fn attributes_of_any_size_keep_the_data_after_them_in_one_block() {
                 s.xattr(b"user.big".to_vec(), value.clone())
                     .xattr(b"trusted.overlay.opaque".to_vec(), b"y".to_vec())
                     .xattr(b"system.posix_acl_default".to_vec(), b"\x02\0\0\0".to_vec())
-                    .xattr(b"system.other".to_vec(), b"kept".to_vec())
+                    .xattr(b"system.other".to_vec(), b"skipped".to_vec())
             };
             b.add_symlink(
                 &[format!("l{i}").as_bytes()],
@@ -718,9 +865,11 @@ fn attributes_of_any_size_keep_the_data_after_them_in_one_block() {
     });
     fsck(&out);
     let fs_ = Erofs::open(&out);
+    assert_eq!(stats.xattr_count, 6 * sizes.len() as u64);
+    assert_eq!(stats.skipped_xattr_count, 2 * sizes.len() as u64 + 2);
+    assert_eq!(fs_.inode(fs_.root).xattr_len, 0);
     for (i, &size) in sizes.iter().enumerate() {
         let expected = [
-            (0, b"system.other".to_vec(), b"kept".to_vec()),
             (3, Vec::new(), b"\x02\0\0\0".to_vec()),
             (4, b"overlay.opaque".to_vec(), b"y".to_vec()),
             (1, b"big".to_vec(), vec![b'a' + i as u8; size]),
@@ -861,6 +1010,31 @@ fn what_dump_erofs_reports_is_what_was_asked_for() {
     let dev = squeezed(&run(&["--path=/dev", "--ls"]));
     for entry in ["2 .", "2 ..", "4 loop0", "3 null", "5 pipe_a", "5 pipe_b"] {
         assert!(dev.contains(entry), "{entry}: {dev}");
+    }
+}
+
+#[test]
+fn lower_and_upper_leave_an_existing_temporary_sibling_alone() {
+    let tmp = TempDir::new("held");
+    let store = LocalDirStore::open(tmp.path.join("store")).unwrap();
+    let (image_id, _) = ImageTreeBuilder::new().finish(&store);
+    let held = tmp.path.join("held");
+    fs::create_dir(&held).unwrap();
+    let out = held.join("out");
+    let pid = std::process::id();
+    for seq in 0..4096 {
+        fs::write(held.join(format!(".out.tmp-{pid}-{seq}")), b"theirs").unwrap();
+    }
+    for err in [
+        build_root_lower(&store, &image_id, &[], &out).unwrap_err(),
+        build_root_upper(2 << 20, &out).unwrap_err(),
+    ] {
+        assert!(matches!(err, ImageError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
+    }
+    assert!(!out.exists());
+    assert_eq!(fs::read_dir(&held).unwrap().count(), 4096);
+    for entry in fs::read_dir(held).unwrap() {
+        assert_eq!(fs::read(entry.unwrap().path()).unwrap(), b"theirs");
     }
 }
 
