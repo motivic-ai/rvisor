@@ -46,6 +46,8 @@ pub struct VolumeServiceConfig {
     pub max_dir_batch_ops: usize,
     /// Maximum cached applied-sequence replies retained per active session.
     pub max_session_dedup_entries: usize,
+    /// Maximum inode ids one [`VolumeRequest::AcquireDirLease`] may reserve.
+    pub max_dir_lease_inodes: u32,
 }
 
 impl Default for VolumeServiceConfig {
@@ -55,6 +57,7 @@ impl Default for VolumeServiceConfig {
             leader_grace_ms: 10_000,
             max_dir_batch_ops: 1024,
             max_session_dedup_entries: 1024,
+            max_dir_lease_inodes: 65_536,
         }
     }
 }
@@ -256,7 +259,10 @@ impl VolumeState {
         let used_inodes = self.check_inode_quota(1)?;
         let used_bytes = self.check_byte_quota(size)?;
         let (mapped_uid, mapped_gid) = self.config.ownership.map_to_canonical(uid, gid)?;
-        let ino = reserved_inode.unwrap_or_else(|| self.alloc_inode());
+        let ino = match reserved_inode {
+            Some(ino) => ino,
+            None => take_inode(&mut self.next_inode)?,
+        };
         let attr = InodeAttr {
             symlink_target: target.map(<[u8]>::to_vec),
             inode: ino,
@@ -293,12 +299,6 @@ impl VolumeState {
         self.mark_dirty_inode(parent);
         self.mark_dirty_inode(ino);
         Ok(attr)
-    }
-
-    fn alloc_inode(&mut self) -> InodeId {
-        let id = self.next_inode;
-        self.next_inode = self.next_inode.saturating_add(1);
-        id
     }
 
     fn alloc_lease_epoch(&mut self) -> LeaseEpoch {
@@ -3603,7 +3603,7 @@ fn validate_mutating_request(
 // Deterministic state-machine application (live + WAL replay)
 // ---------------------------------------------------------------------------
 
-fn alloc_import_inode(next: &mut InodeId) -> Result<InodeId, VolumeError> {
+fn take_inode(next: &mut InodeId) -> Result<InodeId, VolumeError> {
     let inode = *next;
     *next = inode
         .checked_add(1)
@@ -3652,7 +3652,7 @@ fn validate_import<'a>(
                 }
                 Some((inode, FileKind::Regular, old)) => (inode, old),
                 None => {
-                    let id = alloc_import_inode(&mut next_inode)?;
+                    let id = take_inode(&mut next_inode)?;
                     created_names.insert(key, id);
                     inodes =
                         checked_quota_usage(QuotaKind::Inodes, inodes, 1, vol.config.max_inodes)?;
@@ -3715,7 +3715,7 @@ fn apply_import(
                 }
                 cur_dir = child_ino;
             } else {
-                let inode = alloc_import_inode(&mut vol.next_inode)?;
+                let inode = take_inode(&mut vol.next_inode)?;
                 cur_dir = vol
                     .create_directory_or_symlink(
                         cur_dir,
@@ -3768,7 +3768,7 @@ fn apply_import(
             }
             vol.mark_dirty_inode(old_ino);
         } else {
-            let new_ino = alloc_import_inode(&mut vol.next_inode)?;
+            let new_ino = take_inode(&mut vol.next_inode)?;
             vol.check_inode_quota(1)?;
             vol.check_byte_quota(file.size)?;
             let mut extents = BTreeMap::new();
@@ -4403,7 +4403,7 @@ fn apply_volume_mutation(
 
             vol.check_inode_quota(1)?;
             let (mapped_uid, mapped_gid) = vol.config.ownership.map_to_canonical(*uid, *gid)?;
-            let ino = vol.alloc_inode();
+            let ino = take_inode(&mut vol.next_inode)?;
             let attr = InodeAttr {
                 symlink_target: None,
                 inode: ino,
@@ -5012,6 +5012,12 @@ fn apply_volume_mutation(
                 return Err(VolumeError::InvalidArgument(
                     "reserved_ino_count must be > 0".into(),
                 ));
+            }
+            if *reserved_ino_count > config.max_dir_lease_inodes {
+                return Err(VolumeError::InvalidArgument(format!(
+                    "reserved_ino_count {reserved_ino_count} exceeds {}",
+                    config.max_dir_lease_inodes
+                )));
             }
 
             // If caller already holds a dir lease on `dir_inode`, return it idempotently.
@@ -6724,6 +6730,138 @@ mod tests {
         let state = reopened.state.lock().unwrap();
         assert_eq!(state.volumes[&1].next_inode, u64::MAX);
         assert!(state.volumes[&1].inodes[&ROOT_INODE].entries.is_empty());
+    }
+
+    #[test]
+    fn creates_at_the_end_of_the_inode_space_are_refused_before_appending() {
+        let log = Arc::new(ToggleLeaderLog::new());
+        let svc = VolumeService::open(
+            Arc::new(MemoryStore::new()),
+            log.clone(),
+            Arc::new(ManualClock::new(1)),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        let (session_id, _, _) = svc
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .unwrap();
+        let seq = std::cell::Cell::new(0);
+        let call = |request| {
+            seq.set(seq.get() + 1);
+            svc.execute(VolumeRequestEnvelope {
+                session_id,
+                seq: seq.get(),
+                request,
+            })
+        };
+        let create = |name: &str| VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: name.into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        };
+        svc.state
+            .lock()
+            .unwrap()
+            .volumes
+            .get_mut(&1)
+            .unwrap()
+            .next_inode = u64::MAX - 1;
+        let VolumeResponse::Attr { attr } = call(create("last")).unwrap() else {
+            panic!("expected attr")
+        };
+        assert_eq!(attr.inode, u64::MAX - 1);
+
+        let before = log.last_index();
+        let used = svc.state.lock().unwrap().volumes[&1].used_inodes;
+        for request in [
+            create("file"),
+            VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "dir".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+            VolumeRequest::Symlink {
+                parent: ROOT_INODE,
+                name: "link".into(),
+                target: b"last".to_vec(),
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+            },
+        ] {
+            let result = call(request);
+            assert!(
+                matches!(result, Err(VolumeError::InvalidArgument(ref msg)) if msg == "inode space exhausted"),
+                "{result:?}"
+            );
+        }
+        assert_eq!(log.last_index(), before);
+        let state = svc.state.lock().unwrap();
+        let vol = &state.volumes[&1];
+        assert_eq!(vol.next_inode, u64::MAX);
+        assert_eq!(vol.used_inodes, used);
+        let entries = &vol.inodes[&ROOT_INODE].entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries["last"], u64::MAX - 1);
+    }
+
+    #[test]
+    fn a_dir_lease_reserves_at_most_the_configured_inode_count() {
+        let log = Arc::new(ToggleLeaderLog::new());
+        let svc = VolumeService::open(
+            Arc::new(MemoryStore::new()),
+            log.clone(),
+            Arc::new(ManualClock::new(1)),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        let (session_id, _, _) = svc
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .unwrap();
+        let cap = svc.config().max_dir_lease_inodes;
+        let acquire = |seq, reserved_ino_count| {
+            svc.execute(VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request: VolumeRequest::AcquireDirLease {
+                    dir_inode: ROOT_INODE,
+                    reserved_ino_count,
+                },
+            })
+        };
+        let before = log.last_index();
+        let next = svc.state.lock().unwrap().volumes[&1].next_inode;
+
+        let result = acquire(1, cap + 1);
+        assert!(
+            matches!(result, Err(VolumeError::InvalidArgument(_))),
+            "{result:?}"
+        );
+        assert_eq!(log.last_index(), before);
+        assert_eq!(svc.state.lock().unwrap().volumes[&1].next_inode, next);
+
+        let VolumeResponse::DirLeaseGranted {
+            ino_start,
+            ino_count,
+            ..
+        } = acquire(2, cap).unwrap()
+        else {
+            panic!("expected reservation")
+        };
+        assert_eq!((ino_start, ino_count), (next, cap));
+        assert_eq!(
+            svc.state.lock().unwrap().volumes[&1].next_inode,
+            next + u64::from(cap)
+        );
     }
 
     #[test]
