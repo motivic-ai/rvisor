@@ -477,10 +477,15 @@ fn a_new_stream_attaches_to_the_session_and_the_agent_introduces_itself_once() {
     let session = Session::start("attach", FakeGuest::default());
     drop(session.hello());
 
-    // What a monitor does with the socket a restored machine hands out. The introduction
-    // the first client never read is still on the stream.
-    let mut again = Client::attach(session.stream(), session.stream(), PROTOCOL_VERSION);
-    again.notify(LifecycleEvent::Resumed, 1, WALL).unwrap();
+    // What a monitor does with the socket a restored machine hands out: no hello, the
+    // restore's news first. The introduction the first client never read is still on the
+    // stream.
+    let restore = 0x5eed_0000_0000_0001;
+    let stream = session.stream();
+    let mut again = Client::attach(stream, session.stream(), PROTOCOL_VERSION, restore);
+    again
+        .notify(LifecycleEvent::Resumed, restore, WALL)
+        .unwrap();
     assert!(again.agent_info().is_some());
     assert_eq!(again.exec(sh("printf same")).unwrap(), said("same"));
 
@@ -493,6 +498,30 @@ fn a_new_stream_attaches_to_the_session_and_the_agent_introduces_itself_once() {
     assert!(matches!(again.recv().unwrap(), (got, Msg::HelloAck { .. }) if got == id));
     let id = again.send(&Msg::Exec(sh("printf next"))).unwrap();
     assert_eq!(again.recv().unwrap(), (id, Msg::ExecResult(said("next"))));
+}
+
+#[test]
+fn a_command_from_before_the_save_answers_on_the_new_stream_and_is_passed_over() {
+    let session = Session::start("before", FakeGuest::default());
+    let mut before = session.hello();
+    // Running when the machine is saved with no quiesce. Its answer comes after the restore,
+    // under an id the new host's client never issued.
+    let old = before
+        .send(&Msg::Exec(sh("sleep 0.3; printf late")))
+        .unwrap();
+    drop(before);
+
+    let restore = 0x5eed_0000_0000_0002;
+    let stream = session.stream();
+    let mut after = Client::attach(stream, session.stream(), PROTOCOL_VERSION, restore);
+    after
+        .notify(LifecycleEvent::Resumed, restore, WALL)
+        .unwrap();
+    // The old command's answer is on the stream before this one's.
+    let now = after.send(&Msg::Exec(sh("sleep 1; printf now"))).unwrap();
+    assert_eq!(after.recv().unwrap(), (old, Msg::ExecResult(said("late"))));
+    assert_eq!(after.recv().unwrap(), (now, Msg::ExecResult(said("now"))));
+    assert_eq!(after.exec(sh("printf own")).unwrap(), said("own"));
 }
 
 /// A peer that reads one frame per scripted answer and writes that answer's bytes.
@@ -612,14 +641,14 @@ fn hello_takes_only_this_builds_version_and_keeps_an_introduction_when_one_comes
     assert!(protocol(vec![other_version]).contains("expected HelloAck at this build's version"));
     // The introduction is unsolicited: one that claims to answer the hello is not it.
     assert!(protocol(vec![about(1)]).contains("got AgentInfo"));
-    assert!(protocol(vec![frame(2, &Msg::GuestReady)]).contains("arrived under 2"));
-    assert!(protocol(vec![frame(0, &Msg::GuestReady)]).contains("arrived under 0"));
     assert!(matches!(
         hello_with(vec![refused]),
         Err(ClientError::Refused { code: -3, .. })
     ));
-    // The peer introduces itself and goes away, and goes away without a word.
-    for answers in [vec![about(0)], vec![Vec::new()]] {
+    // The peer goes away after its introduction, after frames that answer something else,
+    // and without a word.
+    let not_the_answer = [frame(2, &Msg::GuestReady), frame(0, &Msg::GuestReady)].concat();
+    for answers in [vec![about(0)], vec![not_the_answer], vec![Vec::new()]] {
         match hello_with(answers) {
             Err(ClientError::Io(e)) => assert_eq!(e.kind(), ErrorKind::UnexpectedEof),
             other => panic!("expected end of stream, got {:?}", other.map(drop)),
@@ -628,27 +657,30 @@ fn hello_takes_only_this_builds_version_and_keeps_an_introduction_when_one_comes
 }
 
 #[test]
-fn an_answer_of_the_wrong_kind_or_under_a_later_request_is_a_protocol_error() {
+fn an_answer_of_the_wrong_kind_is_a_protocol_error_and_a_frame_that_is_no_answer_is_passed_over() {
     let (host, served) = scripted(vec![
-        frame(1, &Msg::LifecycleAck),
-        frame(2, &Msg::Quiesced),
-        frame(9, &Msg::LifecycleAck),
-        // The answer to a request given up on, and then this request's own.
-        [frame(1, &Msg::Quiesced), frame(4, &Msg::LifecycleAck)].concat(),
+        frame(7, &Msg::LifecycleAck),
+        frame(8, &Msg::Quiesced),
+        // An answer to a request this client never made, one to a request it gave up on,
+        // something unasked, and then this request's own.
+        [
+            frame(2, &Msg::ExecResult(said("before the save"))),
+            frame(7, &Msg::Quiesced),
+            frame(0, &Msg::GuestReady),
+            frame(9, &Msg::LifecycleAck),
+        ]
+        .concat(),
         b"not a frame header, twenty-four bytes".to_vec(),
     ]);
-    let mut client = Client::attach(host.try_clone().expect("clone"), host, PROTOCOL_VERSION);
+    let stream = host.try_clone().expect("clone");
+    let mut client = Client::attach(stream, host, PROTOCOL_VERSION, 7);
     let protocol = |result: Result<(), ClientError>| match result {
         Err(ClientError::Protocol(why)) => why,
         other => panic!("expected a protocol error, got {other:?}"),
     };
     assert!(protocol(client.quiesce(1, SOON)).contains("expected Quiesced, got LifecycleAck"));
     assert!(protocol(client.release(1)).contains("expected LifecycleAck, got Quiesced"));
-    assert!(
-        protocol(client.notify(LifecycleEvent::Cloned, 2, WALL))
-            .contains("answer to request 3 arrived under 9")
-    );
-    client.release(1).unwrap();
+    client.notify(LifecycleEvent::Cloned, 2, WALL).unwrap();
     assert!(protocol(client.exec(sh("true")).map(drop)).contains("invalid frame header"));
     let (reader, _writer) = client.into_parts();
     drop(reader);

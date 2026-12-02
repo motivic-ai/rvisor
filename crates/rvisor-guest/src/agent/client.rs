@@ -64,8 +64,9 @@ impl From<io::Error> for ClientError {
 /// [`notify`](Self::notify) each send one request and read its answer, so they need the stream
 /// to themselves; [`send`](Self::send) and [`recv`](Self::recv) are the frames underneath for
 /// a caller that keeps several execs in flight. A read waits as long as the stream does:
-/// bound it with the stream's own timeout. A request that timed out may be followed by
-/// another: its answer, if it comes after all, is passed over.
+/// bound it with the stream's own timeout. A call passes over every frame that is not its
+/// answer: the late answer to a request that timed out, and, on the stream of a restored
+/// machine, the answers to requests made before it was saved.
 pub struct Client<R, W> {
     reader: R,
     writer: W,
@@ -79,7 +80,7 @@ impl<R: Read, W: Write> Client<R, W> {
     /// acknowledgement and does not wait for the agent to say what it is: see
     /// [`agent_info`](Self::agent_info).
     pub fn hello(reader: R, writer: W) -> Result<Self, ClientError> {
-        let mut client = Self::attach(reader, writer, PROTOCOL_VERSION);
+        let mut client = Self::attach(reader, writer, PROTOCOL_VERSION, 1);
         let ack = client.request(&Msg::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
@@ -94,12 +95,17 @@ impl<R: Read, W: Write> Client<R, W> {
 
     /// A client for a session whose agent has already answered `hello`: the new stream of a
     /// restored or cloned machine. The agent does not introduce itself twice.
-    pub fn attach(reader: R, writer: W, protocol_version: u16) -> Self {
+    ///
+    /// `first_id` is the correlation id of this client's first request, and must not be zero.
+    /// The host before the save may have left requests unanswered, and their answers arrive
+    /// on this stream under its ids: pass an id it cannot have used, such as the restore's
+    /// operation id, or one of them is taken for the answer to a request of this client's.
+    pub fn attach(reader: R, writer: W, protocol_version: u16, first_id: u64) -> Self {
         Self {
             reader,
             writer,
             version: protocol_version,
-            next_id: 1,
+            next_id: first_id,
             agent_info: None,
         }
     }
@@ -114,7 +120,8 @@ impl<R: Read, W: Write> Client<R, W> {
     /// Send one frame under a new correlation id and return the id.
     pub fn send(&mut self, msg: &Msg) -> Result<u64, ClientError> {
         let id = self.next_id;
-        self.next_id += 1;
+        // Zero is the agent's, for what it sends unasked.
+        self.next_id = id.wrapping_add(1).max(1);
         let frame = msg
             .encode_frame_with_version(self.version, id)
             .map_err(|e| ClientError::Protocol(format!("request does not encode: {e}")))?;
@@ -226,14 +233,9 @@ impl<R: Read, W: Write> Client<R, W> {
                     return Err(ClientError::Refused { code, message });
                 }
                 (got, reply) if got == id => return Ok(reply),
-                // The late answer to a request this client gave up on.
-                (got, _) if (1..id).contains(&got) => {}
-                (got, reply) => {
-                    return Err(ClientError::Protocol(format!(
-                        "answer to request {id} arrived under {got}: {}",
-                        name(&reply)
-                    )));
-                }
+                // Not this request's: the late answer to one this client gave up on, or to
+                // one the host asked before the machine was saved, which this client never saw.
+                _ => {}
             }
         }
     }
