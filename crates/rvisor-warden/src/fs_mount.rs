@@ -81,7 +81,7 @@ impl fmt::Debug for WardenDataFile {
             Self::WorkerRelay(file) => f
                 .debug_struct("WardenDataFile::WorkerRelay")
                 .field("relay_socket", &file.relay_socket_path())
-                .field("sandbox_id", &file.sandbox_id())
+                .field("job_id", &file.job_id())
                 .field("namespace", &file.namespace())
                 .field("open_count", &file.open_count())
                 .finish(),
@@ -128,7 +128,7 @@ impl WardenDataFile {
     pub fn clone_for_new_sandbox(
         &self,
         vfs: &Vfs,
-        new_sandbox_id: u64,
+        new_job_id: JobId,
         new_scope: Option<DataScope>,
         new_namespace: Option<String>,
     ) -> io::Result<Self> {
@@ -139,11 +139,9 @@ impl WardenDataFile {
             }
             Self::WorkerRelay(f) => {
                 let ns = new_namespace.or_else(|| new_scope.map(|s| s.namespace));
-                Ok(Self::WorkerRelay(f.clone_for_new_sandbox(
-                    vfs,
-                    new_sandbox_id,
-                    ns,
-                )))
+                Ok(Self::WorkerRelay(
+                    f.clone_for_new_sandbox(vfs, new_job_id, ns),
+                ))
             }
         }
     }
@@ -178,12 +176,6 @@ impl WardenDataFile {
             Self::WorkerRelay(f) => Arc::clone(f) as Arc<dyn FileOps>,
         }
     }
-}
-
-/// Derive a deterministic per-sandbox `u64` identifier from a [`JobId`] for `WorkerRelayDataFile`.
-pub fn sandbox_id_from_job(job_id: JobId) -> u64 {
-    let id = (u64::from(job_id.shard) << 48) ^ job_id.sequence;
-    if id == 0 { 1 } else { id }
 }
 
 /// Where a sandbox's `/` comes from.
@@ -568,11 +560,10 @@ impl SandboxFs {
             })?;
             Some(WardenDataFile::Direct(file))
         } else if let Some(ref worker_sock) = config.data_worker_socket {
-            let sandbox_id = sandbox_id_from_job(config.guest.job_id);
             let file = WorkerRelayDataFile::new(
                 &sandbox.vfs,
                 worker_sock.clone(),
-                sandbox_id,
+                config.guest.job_id,
                 validated_namespace,
             );
             Some(WardenDataFile::WorkerRelay(file))
@@ -1072,11 +1063,10 @@ impl SandboxFs {
             })?;
             Some(WardenDataFile::Direct(file))
         } else if let Some(ref worker_sock) = config.data_worker_socket {
-            let sandbox_id = sandbox_id_from_job(config.guest.job_id);
             let file = WorkerRelayDataFile::new(
                 &sandbox.vfs,
                 worker_sock.clone(),
-                sandbox_id,
+                config.guest.job_id,
                 validated_namespace,
             );
             Some(WardenDataFile::WorkerRelay(file))

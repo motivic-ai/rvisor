@@ -14,11 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_protocol::JobId;
 use rvisor_ring::{RingConfig, RingEndpoint, RingPair, RingPairConfig};
 use rvisor_warden_data::{
     DATA_SNAPSHOT_MAGIC, DataSessionSnapshot, DeadlineBreachEvent, FencingToken, HeldLeaseRecord,
     LeaseGuardian, LeaseKind, LocalLeaseStatus, RestoreMode, SeekTarget, SnapshotQueueClaim,
-    SnapshotRingCursor, WARDEN_DATA_SNAPSHOT_VERSION, WardenDataClient, WardenDataError,
+    SnapshotRingCursor, WARDEN_DATA_SNAPSHOT_VERSION, WORKER_DATA_PROTO_VERSION, WardenDataClient,
+    WardenDataError,
 };
 
 // ===========================================================================
@@ -502,7 +504,12 @@ fn snapshot_encode_decode_resume_verification_and_clone_strips_all_locks_and_cla
         },
     ];
 
-    let snap = DataSessionSnapshot::capture(777, cursors.clone(), &parent_guardian, claims.clone());
+    let snap = DataSessionSnapshot::capture(
+        JobId::new(0, 777),
+        cursors.clone(),
+        &parent_guardian,
+        claims.clone(),
+    );
     assert_eq!(snap.version, WARDEN_DATA_SNAPSHOT_VERSION);
     assert_eq!(snap.held_leases.len(), 3);
     assert_eq!(snap.in_flight_claims.len(), 2);
@@ -519,7 +526,7 @@ fn snapshot_encode_decode_resume_verification_and_clone_strips_all_locks_and_cla
     let t_resume = Instant::now();
     let resumed = decoded.restore_resume(&resume_guardian, t_resume).unwrap();
     assert_eq!(resumed.mode, RestoreMode::Resume);
-    assert_eq!(resumed.sandbox_id, 777);
+    assert_eq!(resumed.job_id, JobId::new(0, 777));
     assert_eq!(resumed.ring_cursors, cursors);
     assert_eq!(resumed.leases_requiring_verification.len(), 3);
     assert_eq!(resumed.in_flight_claims, claims);
@@ -592,16 +599,16 @@ fn snapshot_encode_decode_resume_verification_and_clone_strips_all_locks_and_cla
         ))
         .unwrap();
 
-    let clone_a = decoded.restore_clone(888, &clone_guardian_a);
+    let clone_a = decoded.restore_clone(JobId::new(0, 888), &clone_guardian_a);
     let clone_guardian_b = LeaseGuardian::new();
-    let clone_b = decoded.restore_clone(889, &clone_guardian_b);
+    let clone_b = decoded.restore_clone(JobId::new(0, 889), &clone_guardian_b);
 
     for (clone_sess, g, expected_id) in [
-        (&clone_a, &clone_guardian_a, 888u64),
-        (&clone_b, &clone_guardian_b, 889u64),
+        (&clone_a, &clone_guardian_a, JobId::new(0, 888)),
+        (&clone_b, &clone_guardian_b, JobId::new(0, 889)),
     ] {
         assert_eq!(clone_sess.mode, RestoreMode::Clone);
-        assert_eq!(clone_sess.sandbox_id, expected_id);
+        assert_eq!(clone_sess.job_id, expected_id);
         assert_eq!(clone_sess.ring_cursors, cursors);
         assert!(clone_sess.leases_requiring_verification.is_empty());
         assert!(clone_sess.in_flight_claims.is_empty());
@@ -624,21 +631,47 @@ fn snapshot_encode_decode_resume_verification_and_clone_strips_all_locks_and_cla
 #[test]
 fn snapshot_decode_rejects_corrupt_magic_version_and_truncation() {
     assert!(matches!(
-        DataSessionSnapshot::decode(b"XXXX\x01\x00"),
+        DataSessionSnapshot::decode(b"XXXX\x02\x00"),
         Err(WardenDataError::Snapshot(_))
     ));
-    let mut bad_ver = Vec::new();
-    bad_ver.extend_from_slice(&DATA_SNAPSHOT_MAGIC);
-    bad_ver.extend_from_slice(&99u16.to_le_bytes());
-    bad_ver.extend_from_slice(&0u64.to_le_bytes());
+    for unsupported_ver in [1u16, 99u16] {
+        let mut bad_ver = Vec::new();
+        bad_ver.extend_from_slice(&DATA_SNAPSHOT_MAGIC);
+        bad_ver.extend_from_slice(&unsupported_ver.to_le_bytes());
+        bad_ver.extend_from_slice(&JobId::new(0, 1).to_le_bytes());
+        assert!(matches!(
+            DataSessionSnapshot::decode(&bad_ver),
+            Err(WardenDataError::UnsupportedVersion { found, .. }) if found == unsupported_ver
+        ));
+    }
+
+    // Zero JobId is rejected in both encode and decode.
+    let zero_snap =
+        DataSessionSnapshot::capture(JobId::ZERO, Vec::new(), &LeaseGuardian::new(), Vec::new());
     assert!(matches!(
-        DataSessionSnapshot::decode(&bad_ver),
-        Err(WardenDataError::UnsupportedVersion { found: 99, .. })
+        zero_snap.encode(),
+        Err(WardenDataError::Snapshot(_))
+    ));
+    let mut raw_zero_id = Vec::new();
+    raw_zero_id.extend_from_slice(&DATA_SNAPSHOT_MAGIC);
+    raw_zero_id.extend_from_slice(&WARDEN_DATA_SNAPSHOT_VERSION.to_le_bytes());
+    raw_zero_id.extend_from_slice(&JobId::ZERO.to_le_bytes());
+    raw_zero_id.extend_from_slice(&0u32.to_le_bytes());
+    raw_zero_id.extend_from_slice(&0u32.to_le_bytes());
+    raw_zero_id.extend_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        DataSessionSnapshot::decode(&raw_zero_id),
+        Err(WardenDataError::Snapshot(_))
     ));
 
-    let valid = DataSessionSnapshot::capture(1, Vec::new(), &LeaseGuardian::new(), Vec::new())
-        .encode()
-        .unwrap();
+    let valid = DataSessionSnapshot::capture(
+        JobId::new(0, 1),
+        Vec::new(),
+        &LeaseGuardian::new(),
+        Vec::new(),
+    )
+    .encode()
+    .unwrap();
     assert!(matches!(
         DataSessionSnapshot::decode(&valid[..valid.len() - 1]),
         Err(WardenDataError::Snapshot(_))
@@ -658,7 +691,7 @@ fn snapshot_decode_rejects_corrupt_magic_version_and_truncation() {
 fn write_rvdr_resp(out: &mut Vec<u8>, op: u8, req_id: u64, body: &[u8]) {
     out.clear();
     out.extend_from_slice(b"RVDR");
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
     out.push(2); // response
     out.push(op);
     out.extend_from_slice(&req_id.to_le_bytes());
@@ -682,9 +715,9 @@ fn warden_client_rvdr_framing_over_ringpair() {
             let req_id = u64::from_le_bytes(rx[8..16].try_into().unwrap());
             match op {
                 0x01 => {
-                    // Hello -> HelloAck(ver=1, max_msg=16384)
+                    // Hello -> HelloAck(ver=WORKER_DATA_PROTO_VERSION, max_msg=16384)
                     let mut body = Vec::new();
-                    body.extend_from_slice(&1u16.to_le_bytes());
+                    body.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
                     body.extend_from_slice(&16_384u32.to_le_bytes());
                     write_rvdr_resp(&mut tx, 0x81, req_id, &body);
                 }
@@ -717,8 +750,8 @@ fn warden_client_rvdr_framing_over_ringpair() {
         }
     });
 
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 123).unwrap();
-    assert_eq!(client.negotiated_version(), 1);
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 123)).unwrap();
+    assert_eq!(client.negotiated_version(), WORKER_DATA_PROTO_VERSION);
     assert_eq!(client.worker_max_msg_len(), 16_384);
     client.ping().unwrap();
 
@@ -855,7 +888,7 @@ fn b6_client_in_flight_claims_isolated_across_queues_with_colliding_delivery_ids
             match op {
                 0x01 => {
                     let mut b = Vec::new();
-                    b.extend_from_slice(&1u16.to_le_bytes());
+                    b.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
                     b.extend_from_slice(&16_384u32.to_le_bytes());
                     write_rvdr_resp(&mut tx, 0x81, req_id, &b);
                 }
@@ -895,7 +928,7 @@ fn b6_client_in_flight_claims_isolated_across_queues_with_colliding_delivery_ids
         }
     });
 
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 5).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 5)).unwrap();
     let qa = client
         .queue_create_or_open("alpha", 8, Duration::from_secs(5))
         .unwrap();
@@ -968,7 +1001,7 @@ fn m3_client_wire_validation_version_pong_eof_and_atomic_batch_decode() {
             match op {
                 0x01 => {
                     let mut b = Vec::new();
-                    b.extend_from_slice(&1u16.to_le_bytes());
+                    b.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
                     b.extend_from_slice(&16_384u32.to_le_bytes());
                     write_rvdr_resp(&mut tx, 0x81, req_id, &b);
                 }
@@ -1029,7 +1062,7 @@ fn m3_client_wire_validation_version_pong_eof_and_atomic_batch_decode() {
         }
     });
 
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 1).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 1)).unwrap();
 
     // 1) OP_PONG trailing byte rejected.
     assert!(matches!(client.ping(), Err(WardenDataError::Protocol(_))));
@@ -1186,7 +1219,7 @@ fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
     ));
 
     // 4) Sub-ms non-zero safety_margin ceils to 1 ms on snapshot serialization!
-    let snap = DataSessionSnapshot::capture(1, Vec::new(), &guardian, Vec::new());
+    let snap = DataSessionSnapshot::capture(JobId::new(0, 1), Vec::new(), &guardian, Vec::new());
     let sub_ms = snap
         .held_leases
         .iter()
@@ -1201,7 +1234,7 @@ fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
     //    decode, AND atomically in restore_resume without wiping existing leases!
     let bad_zero_snap = DataSessionSnapshot {
         version: WARDEN_DATA_SNAPSHOT_VERSION,
-        sandbox_id: 1,
+        job_id: JobId::new(0, 1),
         ring_cursors: Vec::new(),
         held_leases: vec![SnapshotHeldLease {
             object_id: 1,
@@ -1231,7 +1264,7 @@ fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
 
     let dup_snap = DataSessionSnapshot {
         version: WARDEN_DATA_SNAPSHOT_VERSION,
-        sandbox_id: 1,
+        job_id: JobId::new(0, 1),
         ring_cursors: Vec::new(),
         held_leases: vec![
             SnapshotHeldLease {
@@ -1268,8 +1301,8 @@ fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
     // Also craft raw wire bytes for both zero safety_margin_ms and duplicate lease to test decode!
     let mut raw_zero = Vec::new();
     raw_zero.extend_from_slice(&DATA_SNAPSHOT_MAGIC);
-    raw_zero.extend_from_slice(&1u16.to_le_bytes());
-    raw_zero.extend_from_slice(&1u64.to_le_bytes()); // sandbox_id
+    raw_zero.extend_from_slice(&WARDEN_DATA_SNAPSHOT_VERSION.to_le_bytes());
+    raw_zero.extend_from_slice(&JobId::new(0, 1).to_le_bytes()); // job_id
     raw_zero.extend_from_slice(&0u32.to_le_bytes()); // 0 ring cursors
     raw_zero.extend_from_slice(&1u32.to_le_bytes()); // 1 held lease
     raw_zero.extend_from_slice(&1u64.to_le_bytes()); // object_id
@@ -1288,8 +1321,8 @@ fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
 
     let mut raw_dup = Vec::new();
     raw_dup.extend_from_slice(&DATA_SNAPSHOT_MAGIC);
-    raw_dup.extend_from_slice(&1u16.to_le_bytes());
-    raw_dup.extend_from_slice(&1u64.to_le_bytes());
+    raw_dup.extend_from_slice(&WARDEN_DATA_SNAPSHOT_VERSION.to_le_bytes());
+    raw_dup.extend_from_slice(&JobId::new(0, 1).to_le_bytes());
     raw_dup.extend_from_slice(&0u32.to_le_bytes()); // 0 ring cursors
     raw_dup.extend_from_slice(&2u32.to_le_bytes()); // 2 duplicate leases
     for _ in 0..2 {
@@ -1326,7 +1359,7 @@ fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
             match op {
                 0x01 => {
                     let mut b = Vec::new();
-                    b.extend_from_slice(&1u16.to_le_bytes());
+                    b.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
                     b.extend_from_slice(&16_384u32.to_le_bytes());
                     write_rvdr_resp(&mut tx, 0x81, req_id, &b);
                 }
@@ -1350,7 +1383,7 @@ fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
                 .unwrap();
         }
     });
-    let mut client = WardenDataClient::connect_endpoint(client_ep, 1).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 1)).unwrap();
     let q = client
         .queue_create_or_open("subms", 8, Duration::from_micros(500))
         .unwrap();
@@ -1433,7 +1466,7 @@ fn m6_effective_fence_deadline_fails_closed_when_unverified_leases_exist() {
             Duration::from_millis(500),
         ))
         .unwrap();
-    let snap = DataSessionSnapshot::capture(1, Vec::new(), &parent, Vec::new());
+    let snap = DataSessionSnapshot::capture(JobId::new(0, 1), Vec::new(), &parent, Vec::new());
 
     let resumed = LeaseGuardian::new();
     let t_res = Instant::now();

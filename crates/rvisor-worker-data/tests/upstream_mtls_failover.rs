@@ -41,6 +41,7 @@ use rvisor_infra_svid::{
     ParsedCert, PeerPolicy, RotatingSvidStore, SvidClientCertVerifier, SvidId, SvidRole,
     SvidRoleKind, TwoLoopAuthority, build_mtls_server_config, now_unix_secs,
 };
+use rvisor_protocol::JobId;
 use rvisor_worker_data::{
     CliParseOutcome, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME,
     DEFAULT_SVID_RELOAD_INTERVAL_MS, RVDT_FLAG_RESPONSE, RVDT_HEADER_LEN, RVDT_MAGIC,
@@ -750,7 +751,8 @@ fn upstream_relay_3node_mtls_raft_redirect_and_leader_failover() {
         .with_upstream_relay(Arc::clone(&relay) as Arc<dyn UpstreamDataRelay>);
     let daemon_handle = daemon.start_unix(&sock_path).expect("start_unix");
 
-    let mut client = WardenDataClient::connect_unix(&sock_path, 42).expect("connect_unix");
+    let mut client =
+        WardenDataClient::connect_unix(&sock_path, JobId::new(0, 42)).expect("connect_unix");
 
     // 1. Hello over mTLS 1.3 via WorkerDataDaemon -> SocketDataUpstreamRelay.
     let hello_reply = client
@@ -953,7 +955,7 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
                 .with_failover_timeout(Duration::from_millis(300))
                 .with_tls_config(Arc::clone(&client_tls), sni.clone())
                 .unwrap();
-        let res = relay.forward(1, 0, &build_ping_frame(1, 99));
+        let res = relay.forward(JobId::new(0, 1), 0, &build_ping_frame(1, 99));
         assert!(
             matches!(res, Err(WorkerDataError::UpstreamUnavailable(_))),
             "wrong shard must be rejected, got {res:?}"
@@ -977,7 +979,7 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
                 .with_failover_timeout(Duration::from_millis(300))
                 .with_tls_config(Arc::clone(&client_tls), sni.clone())
                 .unwrap();
-        let res = relay.forward(1, 0, &build_ping_frame(2, 100));
+        let res = relay.forward(JobId::new(0, 1), 0, &build_ping_frame(2, 100));
         assert!(
             matches!(res, Err(WorkerDataError::UpstreamUnavailable(_))),
             "untrusted CA must be rejected, got {res:?}"
@@ -1000,7 +1002,7 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
                 .with_failover_timeout(Duration::from_millis(300))
                 .with_tls_config(Arc::clone(&client_tls), sni)
                 .unwrap();
-        let res = relay.forward(1, 0, &build_ping_frame(3, 101));
+        let res = relay.forward(JobId::new(0, 1), 0, &build_ping_frame(3, 101));
         assert!(
             matches!(res, Err(WorkerDataError::UpstreamUnavailable(_))),
             "wrong region must be rejected, got {res:?}"
@@ -1053,7 +1055,7 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
         .with_failover_timeout(Duration::from_millis(250));
 
         let reply = relay
-            .forward(1, 0, &build_ping_frame(4, 123))
+            .forward(JobId::new(0, 1), 0, &build_ping_frame(4, 123))
             .expect("returns NotLeader reply after exhausting hops without dialing canary");
         let (hdr, _) = decode_rvdt_response(&reply);
         assert_eq!(hdr.status, RVDT_STATUS_NOT_LEADER);
@@ -1127,7 +1129,8 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
             UpstreamEndpoint::Tcp(backup_addr.to_string()),
         ])
         .unwrap();
-        let write_res = write_relay.forward(1, 7, &build_counter_add_frame(10, 7, 1));
+        let write_res =
+            write_relay.forward(JobId::new(0, 1), 7, &build_counter_add_frame(10, 7, 1));
         assert!(
             matches!(write_res, Err(WorkerDataError::UpstreamUnavailable(_))),
             "non-idempotent CounterAdd must fail immediately after post-write drop, got {write_res:?}"
@@ -1145,7 +1148,7 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
         ])
         .unwrap();
         let ping_reply = ping_relay
-            .forward(1, 0, &build_ping_frame(11, 42))
+            .forward(JobId::new(0, 1), 0, &build_ping_frame(11, 42))
             .expect("idempotent Ping should fail over to backup");
         let (hdr, body) = decode_rvdt_response(&ping_reply);
         assert_eq!(hdr.status, 0);
@@ -1158,7 +1161,7 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
         ])
         .unwrap();
         let get_reply = dict_get_relay
-            .forward(1, 7, &build_dict_get_frame(12, 7, b"k"))
+            .forward(JobId::new(0, 1), 7, &build_dict_get_frame(12, 7, b"k"))
             .expect("idempotent DictGet should fail over to backup");
         let (hdr, body) = decode_rvdt_response(&get_reply);
         assert_eq!(hdr.status, 0);
@@ -1401,15 +1404,11 @@ impl Drop for ChildGuard {
     }
 }
 
-fn connect_unix_with_retry(
-    sock_path: &Path,
-    sandbox_id: u64,
-    timeout: Duration,
-) -> WardenDataClient {
+fn connect_unix_with_retry(sock_path: &Path, job_id: JobId, timeout: Duration) -> WardenDataClient {
     let deadline = Instant::now() + timeout;
     let mut last_err = None;
     while Instant::now() < deadline {
-        match WardenDataClient::connect_unix(sock_path, sandbox_id) {
+        match WardenDataClient::connect_unix(sock_path, job_id) {
             Ok(client) => return client,
             Err(err) => {
                 last_err = Some(err);
@@ -1441,7 +1440,7 @@ fn svid_rotation_presents_new_leaf_and_evicts_idle_pool() {
     let (relay, reloader) = build_reloading_relay(addr, &paths);
 
     let reply_a = relay
-        .forward(1, 0, &build_ping_frame(1, 10))
+        .forward(JobId::new(0, 1), 0, &build_ping_frame(1, 10))
         .expect("ping A");
     assert_eq!(
         decode_rvdt_response(&reply_a).0.status,
@@ -1460,7 +1459,7 @@ fn svid_rotation_presents_new_leaf_and_evicts_idle_pool() {
     relay.evict_idle_connections();
 
     let reply_b1 = relay
-        .forward(1, 0, &build_ping_frame(2, 20))
+        .forward(JobId::new(0, 1), 0, &build_ping_frame(2, 20))
         .expect("ping B1");
     assert_eq!(
         decode_rvdt_response(&reply_b1).0.status,
@@ -1473,7 +1472,7 @@ fn svid_rotation_presents_new_leaf_and_evicts_idle_pool() {
     }
 
     let reply_b2 = relay
-        .forward(1, 0, &build_ping_frame(3, 30))
+        .forward(JobId::new(0, 1), 0, &build_ping_frame(3, 30))
         .expect("ping B2");
     assert_eq!(
         decode_rvdt_response(&reply_b2).0.status,
@@ -1501,7 +1500,7 @@ fn svid_trust_bundle_rotation_fails_closed() {
 
     let create_reply = relay
         .forward(
-            1,
+            JobId::new(0, 1),
             0,
             &build_create_object_frame(1, ObjectKind::Counter, "guard"),
         )
@@ -1511,7 +1510,11 @@ fn svid_trust_bundle_rotation_fails_closed() {
     let counter_id = BinReader::new(body).read_u64().expect("counter_id");
 
     let add_reply = relay
-        .forward(1, counter_id, &build_counter_add_frame(2, counter_id, 7))
+        .forward(
+            JobId::new(0, 1),
+            counter_id,
+            &build_counter_add_frame(2, counter_id, 7),
+        )
         .expect("initial CounterAdd");
     let (hdr, body) = decode_rvdt_response(&add_reply);
     assert_eq!(hdr.status, DataStatusCode::Ok as u16);
@@ -1522,7 +1525,11 @@ fn svid_trust_bundle_rotation_fails_closed() {
     reloader.reload_now().expect("reload CA B bundle");
     relay.evict_idle_connections();
 
-    let failed = relay.forward(1, counter_id, &build_counter_add_frame(3, counter_id, 100));
+    let failed = relay.forward(
+        JobId::new(0, 1),
+        counter_id,
+        &build_counter_add_frame(3, counter_id, 100),
+    );
     match failed {
         Err(WorkerDataError::UpstreamUnavailable(msg)) => {
             assert!(
@@ -1538,7 +1545,11 @@ fn svid_trust_bundle_rotation_fails_closed() {
     write_svid_pem_files(&checker_paths, &leaf_a, &bundle_a).expect("write checker PEMs");
     let (checker_relay, _) = build_reloading_relay(addr, &checker_paths);
     let get_reply = checker_relay
-        .forward(1, counter_id, &build_counter_get_frame(4, counter_id))
+        .forward(
+            JobId::new(0, 1),
+            counter_id,
+            &build_counter_get_frame(4, counter_id),
+        )
         .expect("check counter via trusted client");
     let (hdr, body) = decode_rvdt_response(&get_reply);
     assert_eq!(hdr.status, DataStatusCode::Ok as u16);
@@ -1563,7 +1574,7 @@ fn svid_failed_reload_preserves_active_identity() {
     let (relay, reloader) = build_reloading_relay(addr, &paths);
 
     let reply_1 = relay
-        .forward(1, 0, &build_ping_frame(1, 1))
+        .forward(JobId::new(0, 1), 0, &build_ping_frame(1, 1))
         .expect("ping 1");
     assert_eq!(
         decode_rvdt_response(&reply_1).0.status,
@@ -1593,7 +1604,7 @@ fn svid_failed_reload_preserves_active_identity() {
 
     relay.evict_idle_connections();
     let reply_2 = relay
-        .forward(1, 0, &build_ping_frame(2, 2))
+        .forward(JobId::new(0, 1), 0, &build_ping_frame(2, 2))
         .expect("ping 2 on old leaf");
     assert_eq!(
         decode_rvdt_response(&reply_2).0.status,
@@ -1625,7 +1636,8 @@ fn svid_rotation_counter_add_exactly_once() {
         .expect("WorkerDataDaemon::new")
         .with_upstream_relay(Arc::clone(&relay) as Arc<dyn UpstreamDataRelay>);
     let daemon_handle = daemon.start_unix(&sock_path).expect("start_unix");
-    let mut client = WardenDataClient::connect_unix(&sock_path, 7).expect("connect_unix");
+    let mut client =
+        WardenDataClient::connect_unix(&sock_path, JobId::new(0, 7)).expect("connect_unix");
 
     let create_reply = client
         .upstream_relay(
@@ -1699,7 +1711,7 @@ fn cli_binary_sighup_hot_rotates_client_svid() {
     let sock_path = dir.path().join("relay.sock");
     let stderr_path = dir.path().join("relay-stderr.log");
     let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 0, stderr_path);
-    let mut client = connect_unix_with_retry(&sock_path, 9, Duration::from_secs(10));
+    let mut client = connect_unix_with_retry(&sock_path, JobId::new(0, 9), Duration::from_secs(10));
 
     let reply_a = client
         .upstream_relay(0, &build_ping_frame(1, 100))
@@ -1770,7 +1782,8 @@ fn cli_binary_interval_hot_rotates_client_svid() {
     let sock_path = dir.path().join("relay.sock");
     let stderr_path = dir.path().join("relay-stderr.log");
     let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 50, stderr_path);
-    let mut client = connect_unix_with_retry(&sock_path, 11, Duration::from_secs(10));
+    let mut client =
+        connect_unix_with_retry(&sock_path, JobId::new(0, 11), Duration::from_secs(10));
 
     let reply_a = client
         .upstream_relay(0, &build_ping_frame(1, 200))
@@ -1833,7 +1846,8 @@ fn cli_binary_sighup_unchanged_reloads_and_long_interval_exits_promptly() {
     let sock_path = dir.path().join("relay.sock");
     let stderr_path = dir.path().join("relay-stderr.log");
     let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 60_000, stderr_path);
-    let mut client = connect_unix_with_retry(&sock_path, 13, Duration::from_secs(10));
+    let mut client =
+        connect_unix_with_retry(&sock_path, JobId::new(0, 13), Duration::from_secs(10));
 
     let reply_1 = client
         .upstream_relay(0, &build_ping_frame(1, 300))

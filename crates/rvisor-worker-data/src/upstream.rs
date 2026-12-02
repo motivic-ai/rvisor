@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
 
+use rvisor_protocol::JobId;
+
 use crate::daemon::UpstreamDataRelay;
 use crate::error::WorkerDataError;
 
@@ -519,7 +521,7 @@ impl SocketDataUpstreamRelay {
 impl UpstreamDataRelay for SocketDataUpstreamRelay {
     fn forward(
         &self,
-        _sandbox_id: u64,
+        _job_id: JobId,
         _object_id: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, WorkerDataError> {
