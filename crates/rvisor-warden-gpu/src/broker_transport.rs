@@ -808,7 +808,7 @@ fn map_alloc_error(
     }
 }
 
-/// An attach refused with `Busy` waits on a pending commit or on fenced ioctls, not on the arena.
+/// `Busy` on an attach means a commit is pending or fenced ioctls still run, not a full arena.
 fn map_attach_error(err: BrokerError) -> PassthroughError {
     match err {
         BrokerError::Busy => PassthroughError::BrokerErrno {

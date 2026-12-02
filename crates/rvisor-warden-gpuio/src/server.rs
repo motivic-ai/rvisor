@@ -202,7 +202,7 @@ struct RoleState {
     demoted: HashSet<ConnId>,
     commit_pending: bool,
     /// Every live client socket (including pre-`Attach`) so teardown unblocks all readers.
-    streams: HashMap<ConnId, UnixStream>,
+    streams: HashMap<ConnId, Arc<UnixStream>>,
 }
 
 impl RoleState {
@@ -368,13 +368,26 @@ impl WorkerHub {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for a stale-reply thread that cannot start: this runs in its place.
+    static STALE_SPAWN_FAILS_AFTER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Hands the `NotActive` replies of fenced jobs to a thread of their own, so that a peer that
 /// does not read holds up no caller. Nothing joins the thread; it ends when its writes do.
 /// Returns false when it could not be started: the jobs are then dropped unanswered, and the
-/// caller closes their connection.
+/// caller shuts their connection down, through a handle it took in the critical section that
+/// fenced them.
 fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) -> bool {
     if stale.is_empty() {
         return true;
+    }
+    #[cfg(test)]
+    if let Some(before_failing) = STALE_SPAWN_FAILS_AFTER.take() {
+        before_failing();
+        return false;
     }
     thread::Builder::new()
         .name("gpuio-stale-replies".into())
@@ -406,17 +419,39 @@ struct BrokerShared {
 }
 
 impl BrokerShared {
+    fn new(config: BrokerConfig, executor: Arc<dyn IoctlExecutor>) -> Result<Self> {
+        Ok(Self {
+            arena: SharedArena::create(config.arena_base, config.arena_size)?,
+            control_gate: RwLock::new(()),
+            fds: RwLock::new(HashMap::new()),
+            mappings: Mutex::new(HashMap::new()),
+            next_mapping_id: AtomicU64::new(1),
+            next_conn_id: AtomicU64::new(1),
+            roles: Mutex::new(RoleState {
+                has_ever_attached: false,
+                epoch: 0,
+                active: None,
+                standby: None,
+                demoted: HashSet::new(),
+                commit_pending: false,
+                streams: HashMap::new(),
+            }),
+            poll: PollMonitor::start()?,
+            workers: WorkerHub::new(config.workers),
+            executor,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_fd: Arc::new(sys::create_eventfd()?),
+            config,
+        })
+    }
+
     fn trigger_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         let stale = self.workers.fence(true);
         sys::signal_eventfd(self.shutdown_fd.as_raw_fd());
-        let streams: Vec<UnixStream> = {
+        let streams: Vec<Arc<UnixStream>> = {
             let guard = self.roles.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .streams
-                .values()
-                .filter_map(|s| s.try_clone().ok())
-                .collect()
+            guard.streams.values().cloned().collect()
         };
         reject_stale_uds_jobs(stale);
         for s in streams {
@@ -896,7 +931,7 @@ impl BrokerShared {
         conn_id: ConnId,
         notifier: Option<Arc<OwnedFd>>,
     ) -> Result<(CommitReply, Arc<IoctlRing>)> {
-        let (stale, old_active) = {
+        let (stale, old_peer) = {
             let _gate = self.control_gate.write().unwrap_or_else(|e| e.into_inner());
             let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
             if roles.standby != Some(conn_id) {
@@ -908,15 +943,13 @@ impl BrokerShared {
                 roles.demoted.insert(old_active);
             }
             self.poll.set_notifier(None);
-            (self.workers.fence(false), old_active)
+            let old_peer = old_active.and_then(|id| roles.streams.get(&id).cloned());
+            (self.workers.fence(false), old_peer)
         };
         if !reject_stale_uds_jobs(stale)
-            && let Some(old_active) = old_active
+            && let Some(peer) = old_peer
         {
-            let roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(peer) = roles.streams.get(&old_active) {
-                let _ = peer.shutdown(Shutdown::Both);
-            }
+            let _ = peer.shutdown(Shutdown::Both);
         }
         self.workers
             .wait_for_idle(self.config.commit_drain_timeout)?;
@@ -1010,50 +1043,22 @@ impl BrokerServer {
             ));
         }
 
-        let arena = SharedArena::create(config.arena_base, config.arena_size)?;
-        let poll = PollMonitor::start()?;
-        let shutdown_fd = Arc::new(sys::create_eventfd()?);
-        let shutdown = Arc::new(AtomicBool::new(false));
-
-        let listener = UnixListener::bind(&config.socket_path).map_err(|e| {
+        let shared = Arc::new(BrokerShared::new(config, executor)?);
+        let socket_path = &shared.config.socket_path;
+        let listener = UnixListener::bind(socket_path).map_err(|e| {
             let errno = e.raw_os_error().unwrap_or(libc::EIO);
             BrokerError::from_errno(errno, "UnixListener::bind")
         })?;
         // Restrict listening socket permissions to owner-only (`0o600`).
-        if let Err(e) = fs::set_permissions(&config.socket_path, Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&config.socket_path);
+        if let Err(e) = fs::set_permissions(socket_path, Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(socket_path);
             let errno = e.raw_os_error().unwrap_or(libc::EIO);
             return Err(BrokerError::from_errno(errno, "chmod(socket)"));
         }
         if let Err(e) = listener.set_nonblocking(true) {
-            let _ = fs::remove_file(&config.socket_path);
+            let _ = fs::remove_file(socket_path);
             return Err(e.into());
         }
-
-        let workers = WorkerHub::new(config.workers);
-        let shared = Arc::new(BrokerShared {
-            config,
-            arena,
-            control_gate: RwLock::new(()),
-            fds: RwLock::new(HashMap::new()),
-            mappings: Mutex::new(HashMap::new()),
-            next_mapping_id: AtomicU64::new(1),
-            next_conn_id: AtomicU64::new(1),
-            roles: Mutex::new(RoleState {
-                has_ever_attached: false,
-                epoch: 0,
-                active: None,
-                standby: None,
-                demoted: HashSet::new(),
-                commit_pending: false,
-                streams: HashMap::new(),
-            }),
-            poll,
-            workers,
-            executor,
-            shutdown,
-            shutdown_fd,
-        });
 
         let mut worker_handles = Vec::with_capacity(shared.config.workers);
         for idx in 0..shared.config.workers {
@@ -1289,7 +1294,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        roles.streams.insert(conn_id, stream_for_shutdown);
+        roles.streams.insert(conn_id, Arc::new(stream_for_shutdown));
     }
     let _conn_guard = ConnGuard {
         shared: Arc::clone(&shared),
@@ -1805,5 +1810,42 @@ mod tests {
             .ok_or(BrokerError::NotActive);
         claim.complete(result);
         assert_eq!(submitter.join().unwrap(), Err(BrokerError::NotActive));
+    }
+
+    #[test]
+    fn a_fenced_job_whose_reply_thread_cannot_start_ends_its_connection() {
+        let mut config = BrokerConfig::new("unused");
+        config.arena_base = 0x0000_3300_0000_0000;
+        let shared = Arc::new(BrokerShared::new(config, Arc::new(RealIoctlExecutor)).unwrap());
+        let (mut blue_peer, blue) = UnixStream::pair().unwrap();
+        let held_by_a_worker = Arc::new(Mutex::new(blue.try_clone().unwrap()));
+        {
+            let mut roles = shared.roles.lock().unwrap();
+            roles.streams.insert(ConnId(1), Arc::new(blue));
+            shared.activate(&mut roles, ConnId(1)).unwrap();
+            roles.standby = Some(ConnId(2));
+        }
+        shared
+            .workers
+            .enqueue_uds_job(UdsIoctlJob {
+                epoch: 1,
+                req: IoctlJobRequest::plain(BrokerFd(1), 1, 0, 0),
+                correlation_id: 7,
+                writer: Arc::clone(&held_by_a_worker),
+            })
+            .unwrap();
+
+        let blue_handler_ends = Arc::clone(&shared);
+        STALE_SPAWN_FAILS_AFTER.set(Some(Box::new(move || {
+            blue_handler_ends.detach_connection(ConnId(1))
+        })));
+        let (reply, _ring) = shared.commit_active(ConnId(2), None).unwrap();
+        assert_eq!(reply.epoch, 2);
+
+        blue_peer
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(io::Read::read(&mut blue_peer, &mut [0u8; 1]).unwrap(), 0);
+        drop(held_by_a_worker);
     }
 }

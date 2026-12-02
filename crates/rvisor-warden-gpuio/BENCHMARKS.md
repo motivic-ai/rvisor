@@ -5340,9 +5340,10 @@ has to sit.
   Linux `7.0.0-1017-aws`, shared with other work: the 1-minute load average read before each invocation and at
   the end was 6.6 to 8.0 in run 1 and 5.3 to 10.9 in run 2.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
-- **Benchmark:** `examples/patch_bench` (real `BrokerServer` child, `BrokerClient`, no-op executor; 16,000 timed
-  ioctls per cell after 500 warm-up calls per thread). `C` is the number of submitting threads; they share one
-  attached client.
+- **Benchmark:** `examples/patch_bench` (real `BrokerServer` child, `BrokerClient`, and an executor that makes no
+  driver call: it checks the patched fd, follows the relocated pointer in the fd-and-pointer mode and changes one
+  word of the payload; 16,000 timed ioctls per cell after 500 warm-up calls per thread). `C` is the number of
+  submitting threads; they share one attached client.
 - **Sides**, commits of the branch `gpu/broker-commit-waits-for-old-epoch`. They are three commits because the
   alternatives are changes to the broker's source; the benchmark's own source is the same in all three:
   - base, `8198b680`: the failing test only; `src/` as on `main` at `2bab6dd0`, with no count.
@@ -5391,8 +5392,9 @@ Run 1 (p50 µs: median, and min–max, across its 6 invocations):
 ### Decision
 
 **Interim choice: the gate sits on cache lines of its own (padded).** It is interim because, by this
-repository's rule for a shared host, a spread wider than the gap decides nothing, and that is the case here in
-two of the three cells that show a gap.
+repository's rule for a shared host, a spread wider than the gap decides nothing, and in each of the three 64 B
+cells with one submitting thread, where the gap is largest, the unpadded spread is wider than the gap (figures in
+the first bullet).
 
 - **At 64 B with one submitting thread** the padded p50 is below the unpadded one in each of the 8 turns of
   run 2, in all three cells. The run-2 medians are 0.52, 0.53 and 0.48 µs padded against 0.93, 0.95 and 0.92 µs
@@ -5403,7 +5405,8 @@ two of the three cells that show a gap.
 - **Against base**, in both runs the lowest unpadded p50 of each of these cells (0.58 to 0.61 µs) is above the
   base median of that cell (0.47 to 0.52 µs); the unpadded medians are 0.60 to 0.62 µs in run 1. Each side has
   invocations where such a cell reads 0.7 to 1.32 µs (in run 2 two or three of eight for base, none or one of
-  eight for padded, four of eight for unpadded), so the ranges of base and unpadded overlap at their upper ends.
+  eight for padded, four of eight for unpadded), so the ranges of base and unpadded overlap: for `ring_fd` in
+  run 2 between 0.61 and 1.01 µs.
 - **At 16 KiB with one submitting thread** run 2 has the same order (padded medians 0.01 to 0.03 µs above base,
   unpadded 0.11 to 0.17 µs above base); in run 1 the two `ring_fd` cells of base read about 1.05 µs in three
   invocations and about 1.40 µs in the other three, and the base medians of all three cells are above the
