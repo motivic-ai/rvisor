@@ -1742,13 +1742,18 @@ fn run_extent_alloc_calibration(size_mib: usize) -> RestoreBenchRow {
     }
 }
 
-fn run_shared_anon_never_restored_delta(size_mib: usize, sparse: bool) -> DeltaBenchRow {
+fn run_shared_anon_never_restored_delta(
+    size_mib: usize,
+    sparse: bool,
+) -> (DeltaBenchRow, DeltaBenchRow, DeltaBenchRow) {
     let total_pages = (size_mib * 1024 * 1024) / PAGE_SIZE;
     let va = 0x1000_0000u64;
     let step = if sparse { 100usize } else { 1usize };
     let resident_pages: Vec<u64> = (0..total_pages as u64).step_by(step).collect();
+    let rewritten_pages: Vec<u64> = resident_pages.iter().copied().step_by(100).collect();
     let density = if sparse { "sparse" } else { "dense " };
-    let label = format!("{size_mib:>4} MiB {density} shared-anon (live)");
+    let live_label = format!("{size_mib:>4} MiB {density} shared-anon (live)");
+    let stop_label = format!("{size_mib:>4} MiB {density} shared-anon (stop)");
 
     let _tmp = TempDirGuard::new("shared-anon-live");
     let counting = Arc::new(CountingBlobStore::new(
@@ -1756,88 +1761,262 @@ fn run_shared_anon_never_restored_delta(size_mib: usize, sparse: bool) -> DeltaB
     ));
     let store: Arc<dyn BlobStore> = counting.clone();
 
-    let mut stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
-    let mut commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
-    let mut read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
-    let mut write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d0_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d0_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d0_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d0_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
 
-    for _ in 0..SHARED_ANON_TRIALS {
-        let q = QuiescenceDomain::new();
-        let ts = TableSet::new(Arc::clone(&q));
-        let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
-        let stw = StopTheWorldCoordinator::new();
-        let pool = Arc::new(ExtentPool::new());
-        let mm = MmManager::new(
-            &ts,
-            Arc::clone(&pool),
-            BenchPlatform::new(),
-            MmConfig::default(),
-        )
-        .unwrap();
-        let reg = q.register();
-        let as_h = mm.create_address_space(&reg).unwrap();
-        populate_space_for_shared_anon_bench(
-            &mm,
-            &reg,
-            as_h,
-            va,
-            total_pages,
-            &resident_pages,
-            MappingKindBench::SharedAnon,
-        );
+    let mut d1_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d1_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d1_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d1_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
 
-        let input = CaptureInput {
-            tasks: &tasks,
-            stw: &stw,
-            quiescence: &q,
-            clock_rebase: None,
-            mm: Some(&mm),
-            address_spaces: &[(1, as_h)],
-            file_contents: &[],
-            tables: &[],
-            secrets_provider: None,
-        };
-        let mut lineage = SnapshotLineage::new();
-        let _full = SnapshotEngine::capture_snapshot(
-            &input,
-            &store,
-            CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
-            &mut lineage,
-            |_| {},
-        )
-        .unwrap();
+    let mut stop_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut stop_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut stop_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut stop_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
 
-        counting.reset();
-        let mut d_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
-        d_opts.filter_false_dirty = true;
-        let d =
-            SnapshotEngine::capture_snapshot(&input, &store, d_opts, &mut lineage, |_| {}).unwrap();
-        let (read_b, write_b) = counting.snapshot();
-        if d.stats.memory_data_bytes_written != 0 {
-            eprintln!(
-                "verify failed: live empty delta wrote {} memory bytes in {label}",
-                d.stats.memory_data_bytes_written
+    let mut rewrite_buf = [0u8; PAGE_SIZE];
+
+    for trial in 0..SHARED_ANON_TRIALS {
+        // 1. Live delta: nothing written after fresh Full.
+        {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+            let stw = StopTheWorldCoordinator::new();
+            let pool = Arc::new(ExtentPool::new());
+            let mm = MmManager::new(
+                &ts,
+                Arc::clone(&pool),
+                BenchPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap();
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            populate_space_for_shared_anon_bench(
+                &mm,
+                &reg,
+                as_h,
+                va,
+                total_pages,
+                &resident_pages,
+                MappingKindBench::SharedAnon,
             );
-            std::process::exit(1);
+
+            let input = CaptureInput {
+                tasks: &tasks,
+                stw: &stw,
+                quiescence: &q,
+                clock_rebase: None,
+                mm: Some(&mm),
+                address_spaces: &[(1, as_h)],
+                file_contents: &[],
+                tables: &[],
+                secrets_provider: None,
+            };
+            let mut lineage = SnapshotLineage::new();
+            let _full = SnapshotEngine::capture_snapshot(
+                &input,
+                &store,
+                CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+                &mut lineage,
+                |_| {},
+            )
+            .unwrap();
+
+            counting.reset();
+            let mut d_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
+            d_opts.filter_false_dirty = true;
+            let d = SnapshotEngine::capture_snapshot(&input, &store, d_opts, &mut lineage, |_| {})
+                .unwrap();
+            let (read_b, write_b) = counting.snapshot();
+            if d.stats.memory_data_bytes_written != 0 {
+                eprintln!(
+                    "verify failed: live empty delta wrote {} memory bytes in {live_label}",
+                    d.stats.memory_data_bytes_written
+                );
+                std::process::exit(1);
+            }
+            d0_stw_list.push((d.stats.stw_pause_ns as f64) / 1_000_000.0);
+            d0_commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
+            d0_read_list.push(read_b);
+            d0_write_list.push(write_b);
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
+            drop(mm);
+            assert_eq!(pool.live_frames(), 0);
         }
-        stw_list.push((d.stats.stw_pause_ns as f64) / 1_000_000.0);
-        commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
-        read_list.push(read_b);
-        write_list.push(write_b);
 
-        mm.destroy_address_space(&reg, as_h).unwrap();
-        drop(mm);
-        assert_eq!(pool.live_frames(), 0);
+        // 2. Live delta: 1% rewritten after fresh Full.
+        {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+            let stw = StopTheWorldCoordinator::new();
+            let pool = Arc::new(ExtentPool::new());
+            let mm = MmManager::new(
+                &ts,
+                Arc::clone(&pool),
+                BenchPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap();
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            populate_space_for_shared_anon_bench(
+                &mm,
+                &reg,
+                as_h,
+                va,
+                total_pages,
+                &resident_pages,
+                MappingKindBench::SharedAnon,
+            );
+
+            let input = CaptureInput {
+                tasks: &tasks,
+                stw: &stw,
+                quiescence: &q,
+                clock_rebase: None,
+                mm: Some(&mm),
+                address_spaces: &[(1, as_h)],
+                file_contents: &[],
+                tables: &[],
+                secrets_provider: None,
+            };
+            let mut lineage = SnapshotLineage::new();
+            let _full = SnapshotEngine::capture_snapshot(
+                &input,
+                &store,
+                CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+                &mut lineage,
+                |_| {},
+            )
+            .unwrap();
+
+            for &p in &rewritten_pages {
+                fill_page(2000 + trial as u64, p, &mut rewrite_buf);
+                mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &rewrite_buf)
+                    .unwrap();
+            }
+            let expected_mem_written = (rewritten_pages.len() as u64) * PAGE_SIZE_U64;
+
+            counting.reset();
+            let mut d_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
+            d_opts.filter_false_dirty = true;
+            let d = SnapshotEngine::capture_snapshot(&input, &store, d_opts, &mut lineage, |_| {})
+                .unwrap();
+            let (read_b, write_b) = counting.snapshot();
+            if d.stats.memory_data_bytes_written != expected_mem_written {
+                eprintln!(
+                    "verify failed: live 1% delta wrote {} memory bytes, expected {expected_mem_written} in {live_label}",
+                    d.stats.memory_data_bytes_written
+                );
+                std::process::exit(1);
+            }
+            d1_stw_list.push((d.stats.stw_pause_ns as f64) / 1_000_000.0);
+            d1_commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
+            d1_read_list.push(read_b);
+            d1_write_list.push(write_b);
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
+            drop(mm);
+            assert_eq!(pool.live_frames(), 0);
+        }
+
+        // 3. Stop-style Full capture (world stays stopped through commit).
+        {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+            let stw = StopTheWorldCoordinator::new();
+            let pool = Arc::new(ExtentPool::new());
+            let mm = MmManager::new(
+                &ts,
+                Arc::clone(&pool),
+                BenchPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap();
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            populate_space_for_shared_anon_bench(
+                &mm,
+                &reg,
+                as_h,
+                va,
+                total_pages,
+                &resident_pages,
+                MappingKindBench::SharedAnon,
+            );
+
+            let input = CaptureInput {
+                tasks: &tasks,
+                stw: &stw,
+                quiescence: &q,
+                clock_rebase: None,
+                mm: Some(&mm),
+                address_spaces: &[(1, as_h)],
+                file_contents: &[],
+                tables: &[],
+                secrets_provider: None,
+            };
+            let lineage = SnapshotLineage::new();
+            let mut stop_opts = CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64);
+            stop_opts.world_stays_stopped_through_commit = true;
+
+            counting.reset();
+            let (frozen, stopped) = SnapshotEngine::prepare_snapshot_stopped(
+                &input,
+                stop_opts,
+                &lineage,
+                |_| {},
+                || Ok(()),
+            )
+            .unwrap();
+            let d = frozen.commit_to_store(&store).unwrap();
+            let _ = stopped.resume();
+            let (read_b, write_b) = counting.snapshot();
+
+            stop_stw_list.push((d.stats.stw_pause_ns as f64) / 1_000_000.0);
+            stop_commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
+            stop_read_list.push(read_b);
+            stop_write_list.push(write_b);
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
+            drop(mm);
+            assert_eq!(pool.live_frames(), 0);
+        }
     }
 
-    DeltaBenchRow {
-        label,
-        workload: "nothing written",
-        stw_ms: median_f64(&mut stw_list),
-        commit_ms: median_f64(&mut commit_list),
-        read_b: median_u64(&mut read_list),
-        write_b: median_u64(&mut write_list),
-    }
+    (
+        DeltaBenchRow {
+            label: live_label.clone(),
+            workload: "nothing written",
+            stw_ms: median_f64(&mut d0_stw_list),
+            commit_ms: median_f64(&mut d0_commit_list),
+            read_b: median_u64(&mut d0_read_list),
+            write_b: median_u64(&mut d0_write_list),
+        },
+        DeltaBenchRow {
+            label: live_label,
+            workload: "1% rewritten",
+            stw_ms: median_f64(&mut d1_stw_list),
+            commit_ms: median_f64(&mut d1_commit_list),
+            read_b: median_u64(&mut d1_read_list),
+            write_b: median_u64(&mut d1_write_list),
+        },
+        DeltaBenchRow {
+            label: stop_label,
+            workload: "full (stop)",
+            stw_ms: median_f64(&mut stop_stw_list),
+            commit_ms: median_f64(&mut stop_commit_list),
+            read_b: median_u64(&mut stop_read_list),
+            write_b: median_u64(&mut stop_write_list),
+        },
+    )
 }
 
 fn run_shared_anon_section() {
@@ -1851,7 +2030,7 @@ fn run_shared_anon_section() {
                 run_shared_anon_case(size_mib, sparse, MappingKindBench::SharedAnon);
             let (r_priv, d0_priv, d1_priv, _) =
                 run_shared_anon_case(size_mib, sparse, MappingKindBench::PrivateAnon);
-            let d0_live = run_shared_anon_never_restored_delta(size_mib, sparse);
+            let (d0_live, d1_live, d_stop) = run_shared_anon_never_restored_delta(size_mib, sparse);
             restore_rows.push(r_shared);
             restore_rows.push(r_priv);
             delta_rows.push(d0_shared);
@@ -1859,6 +2038,8 @@ fn run_shared_anon_section() {
             delta_rows.push(d0_priv);
             delta_rows.push(d1_priv);
             delta_rows.push(d0_live);
+            delta_rows.push(d1_live);
+            delta_rows.push(d_stop);
             if sparse && matches!(size_mib, 16 | 256) {
                 let (r_unforked, d0_unforked, d1_unforked, m_stats) =
                     run_shared_anon_case(size_mib, true, MappingKindBench::SharedAnonUnforked);

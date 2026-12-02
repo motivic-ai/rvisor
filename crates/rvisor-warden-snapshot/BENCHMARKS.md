@@ -1815,3 +1815,8 @@ EXIT=0
 - Warm-cache restores (`BlobProfile` preload), multi-step delta chains beyond the first delta after restore, and `filter_false_dirty = false`.
 - An unloaded or dedicated bare-metal Linux host (all six runs ran on a shared KVM guest under load `4.50`–`14.65`), `arm64` Linux, or any comparator (`runsc` / native Linux).
 
+## Shared anonymous memory STW copy avoidance (#1744) — PLACEHOLDER
+
+> **Placeholder:** to be populated by the kernel lead after committing this branch and re-running `cargo bench -p rvisor-warden-snapshot --bench snapshot_delta_bench -- shared-anon` against `main` (`43a734de`) in three alternating rounds on the committed tree. No uncommitted measurements are recorded here.
+
+

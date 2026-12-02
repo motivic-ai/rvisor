@@ -2004,3 +2004,203 @@ fn live_x86_64_snapshot_restore_preserves_guest_cpu_and_rejects_incompatible() {
         "expected cross-arch restore rejection, got {err:?}"
     );
 }
+
+fn build_shared_anon_fork_delta_guest_elf(num_pages: u64, sleep_ms: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let child_lbl = a.new_label();
+    let fail_mmap = a.new_label();
+    let fail_clone = a.new_label();
+    let fail_wait = a.new_label();
+    let fail_child_status = a.new_label();
+    let fail_child_v0 = a.new_label();
+    let fail_child_v1 = a.new_label();
+    let fail_parent_v0 = a.new_label();
+    let fail_parent_v1 = a.new_label();
+
+    // mmap(NULL, num_pages * 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) -> r12
+    a.mov_r64_imm64(0, 9); // SYS_mmap
+    a.mov_r64_imm64(7, 0); // rdi = NULL
+    a.mov_r64_imm64(6, num_pages * (PAGE_SIZE as u64)); // rsi = len
+    a.mov_r64_imm64(2, 3); // rdx = PROT_READ | PROT_WRITE
+    a.mov_r64_imm64(10, 0x21); // r10 = MAP_SHARED | MAP_ANONYMOUS
+    a.mov_r64_imm64(8, u64::MAX); // r8 = -1
+    a.mov_r64_imm64(9, 0); // r9 = 0
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x88, fail_mmap); // js fail_mmap
+    a.emit(&[0x49, 0x89, 0xC4]); // mov r12, rax
+
+    // Initialize every page with SALT_V0 before fork.
+    a.emit_fill_pages(0, num_pages, SALT_V0);
+
+    // clone(SIGCHLD, 0, 0, 0, 0)
+    a.mov_r64_imm64(0, 56); // SYS_clone
+    a.mov_r64_imm64(7, 17); // rdi = SIGCHLD
+    a.mov_r64_imm64(6, 0); // rsi = 0
+    a.mov_r64_imm64(2, 0); // rdx = 0
+    a.mov_r64_imm64(10, 0); // r10 = 0
+    a.mov_r64_imm64(8, 0); // r8 = 0
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x88, fail_clone); // js fail_clone
+    a.jcc_rel32(0x84, child_lbl); // jz child
+
+    // Parent: save child pid in r13, announce readiness, block in wait4 until child exits.
+    a.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax
+    a.emit_write_stdout(b"PARENT_P0\n");
+    a.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+    a.emit(&[0x31, 0xC0, 0x48, 0x89, 0x04, 0x24]); // xor eax, eax; mov [rsp], rax
+    a.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+    a.emit(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.emit(&[0x31, 0xD2]); // xor edx, edx
+    a.emit(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    a.mov_r64_imm64(0, 61); // SYS_wait4
+    a.syscall();
+    a.emit(&[0x4C, 0x39, 0xE8]); // cmp rax, r13
+    a.jcc_rel32(0x85, fail_wait); // jne fail_wait
+    a.emit(&[0x8B, 0x04, 0x24]); // mov eax, [rsp]
+    a.emit(&[0x85, 0xC0]); // test eax, eax
+    a.jcc_rel32(0x85, fail_child_status); // jnz fail_child_status
+    a.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+
+    // Parent verifies page 3 has the child's write (SALT_V1) and all other pages keep SALT_V0.
+    a.emit_verify_pages(0, 3, SALT_V0, fail_parent_v0);
+    a.emit_verify_pages(3, 4, SALT_V1, fail_parent_v1);
+    a.emit_verify_pages(4, num_pages, SALT_V0, fail_parent_v0);
+    a.emit_write_stdout(b"PARENT_OK\n");
+    a.emit_exit_group(0);
+
+    // Child: pause for snap 1, write page 3, pause for snap 2, verify all pages, exit 0.
+    a.bind_label(child_lbl);
+    a.emit_write_stdout(b"CHILD_P0\n");
+    a.emit_nanosleep_ms(sleep_ms);
+    a.emit_fill_pages(3, 4, SALT_V1);
+    a.emit_write_stdout(b"CHILD_P1\n");
+    a.emit_nanosleep_ms(sleep_ms);
+    a.emit_verify_pages(0, 3, SALT_V0, fail_child_v0);
+    a.emit_verify_pages(3, 4, SALT_V1, fail_child_v1);
+    a.emit_verify_pages(4, num_pages, SALT_V0, fail_child_v0);
+    a.emit_write_stdout(b"CHILD_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(fail_mmap);
+    a.emit_exit_group(10);
+    a.bind_label(fail_clone);
+    a.emit_exit_group(11);
+    a.bind_label(fail_wait);
+    a.emit_exit_group(12);
+    a.bind_label(fail_child_status);
+    a.emit_exit_group(13);
+    a.bind_label(fail_child_v0);
+    a.emit_exit_group(20);
+    a.bind_label(fail_child_v1);
+    a.emit_exit_group(21);
+    a.bind_label(fail_parent_v0);
+    a.emit_exit_group(30);
+    a.bind_label(fail_parent_v1);
+    a.emit_exit_group(31);
+
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-shared-anon-fork");
+    let blob_dir = dir.path().join("blobs");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(&blob_dir).expect("open LocalDirStore"));
+
+    let mut backends = vec![PlatformBackend::SeccompTrap, PlatformBackend::Ptrace];
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+    {
+        backends.push(PlatformBackend::Kvm);
+    }
+
+    const NUM_PAGES: u64 = 16;
+    let elf = build_shared_anon_fork_delta_guest_elf(NUM_PAGES, 600);
+
+    for (b_idx, &backend) in backends.iter().enumerate() {
+        console.capture.clear();
+        let mut orig = RunningSandbox::launch_on_backend(backend, boot_from_elf(elf.clone()))
+            .unwrap_or_else(|e| panic!("launch {backend:?}: {e}"));
+        assert!(
+            console
+                .capture
+                .wait_for("PARENT_P0\n", Duration::from_secs(5))
+                && console
+                    .capture
+                    .wait_for("CHILD_P0\n", Duration::from_secs(5)),
+            "{backend:?} missing P0 markers: {:?}",
+            console.capture.text()
+        );
+
+        let _snap1 = orig
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_full(
+                    JobId::new(91, b_idx as u64 * 10 + 1),
+                    HostArch::X86_64,
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} snap1 failed: {e}"));
+
+        assert!(
+            console
+                .capture
+                .wait_for("CHILD_P1\n", Duration::from_secs(5)),
+            "{backend:?} missing CHILD_P1: {:?}",
+            console.capture.text()
+        );
+
+        let snap2 = orig
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_delta(
+                    JobId::new(91, b_idx as u64 * 10 + 2),
+                    HostArch::X86_64,
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} snap2 failed: {e}"));
+        assert!(
+            snap2.stats.clean_pages_reused >= NUM_PAGES - 1,
+            "{backend:?} expected at least {} clean pages reused in snap2, got {:?}",
+            NUM_PAGES - 1,
+            snap2.stats
+        );
+
+        let _ = orig.send_sigkill();
+        let orig_comp = orig
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("orig exit");
+        assert_eq!(orig_comp.live_frames_after_teardown, 0);
+        drop(orig);
+
+        console.capture.clear();
+        let (mut restored, _) = RunningSandbox::restore_on_backend(
+            backend,
+            &store,
+            &snap2.manifest_id,
+            RestoreOptions::resume(1),
+        )
+        .unwrap_or_else(|e| panic!("{backend:?} restore failed: {e}"));
+        let comp = restored
+            .recv_completion_timeout(Duration::from_secs(10))
+            .expect("restored exit");
+        let output = console.capture.text();
+        assert_eq!(
+            comp.result,
+            Ok(TaskExit::GroupExited(0)),
+            "{backend:?} restored guest failed (output={output:?})"
+        );
+        assert!(
+            output.contains("CHILD_OK\n") && output.contains("PARENT_OK\n"),
+            "{backend:?} missing CHILD_OK/PARENT_OK in {output:?}"
+        );
+        assert_eq!(comp.live_frames_after_teardown, 0);
+    }
+}

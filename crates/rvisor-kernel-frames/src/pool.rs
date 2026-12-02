@@ -862,6 +862,32 @@ impl ExtentPool {
         Ok(())
     }
 
+    /// Clears software dirty bits for every 4 KiB page covered by `slice`.
+    pub fn clear_slice_dirty(&self, slice: ExtentSlice) -> Result<(), FrameError> {
+        if slice.page_count == 0 {
+            return Ok(());
+        }
+        let state = self.state.read().expect("ExtentPool lock poisoned");
+        let entry = state
+            .extents
+            .get(&slice.extent)
+            .ok_or(FrameError::NotResident)?;
+        if !entry
+            .refs
+            .is_range_resident(slice.start_page, slice.page_count)
+        {
+            return Err(FrameError::NotResident);
+        }
+        let region = state
+            .regions
+            .get(&entry.region_id)
+            .ok_or(FrameError::NotResident)?;
+        let abs_start = entry.region_base_page + slice.start_page;
+        let abs_end = abs_start + slice.page_count;
+        region.clear_pages_dirty(abs_start, abs_end);
+        Ok(())
+    }
+
     /// Non-destructive check of whether `(extent, rel_page)` is currently marked dirty
     /// in the software dirty set.
     pub fn is_page_dirty(&self, extent: ExtentId, rel_page: u32) -> bool {
@@ -1593,6 +1619,45 @@ mod tests {
             );
 
             // Clean up remaining resident pages.
+            pool.release_range(ext.subrange(0, 2).unwrap()).unwrap();
+            pool.release_range(ext.subrange(4, 2).unwrap()).unwrap();
+            assert_eq!(pool.live_frames(), 0);
+        });
+    }
+
+    #[test]
+    fn clear_slice_dirty_clears_exact_subrange_and_rejects_nonresident() {
+        with_scoped_host(unit_host(), || {
+            let pool = ExtentPool::with_min_slab_pages(8);
+            let ext = pool.alloc_extent(6).unwrap();
+
+            pool.mark_slice_dirty(ext).unwrap();
+            pool.clear_slice_dirty(ExtentSlice::new(ext.extent, 0, 0))
+                .unwrap();
+            pool.clear_slice_dirty(ext.subrange(2, 3).unwrap()).unwrap();
+
+            for p in 0..6u32 {
+                assert_eq!(pool.is_page_dirty(ext.extent, p), !(2..5).contains(&p));
+            }
+            let drained = pool.drain_dirty();
+            assert_eq!(drained.len(), 3);
+            for p in [0u32, 1, 5] {
+                assert!(drained.contains(pool.dirty_page_for(ext.extent, p).unwrap()));
+            }
+            for p in 2..5u32 {
+                assert!(!drained.contains(pool.dirty_page_for(ext.extent, p).unwrap()));
+            }
+
+            pool.release_range(ext.subrange(2, 2).unwrap()).unwrap();
+            assert_eq!(
+                pool.clear_slice_dirty(ext.subrange(1, 2).unwrap()),
+                Err(FrameError::NotResident)
+            );
+            assert_eq!(
+                pool.clear_slice_dirty(ExtentSlice::new(ExtentId(999_999), 0, 1)),
+                Err(FrameError::NotResident)
+            );
+
             pool.release_range(ext.subrange(0, 2).unwrap()).unwrap();
             pool.release_range(ext.subrange(4, 2).unwrap()).unwrap();
             assert_eq!(pool.live_frames(), 0);
