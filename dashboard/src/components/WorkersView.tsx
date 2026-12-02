@@ -61,7 +61,7 @@ export function WorkersView({ visible, data, forbidden }: WorkersViewProps) {
                 <td>{w.arch || '—'}</td>
                 {hasMembershipCols && <td>{loc}</td>}
                 <td className="num">{w.endpoint || '—'}</td>
-                <td className="num">{fmtNum(w.active_sandboxes)}</td>
+                <td className="num">{fmtNum(w.active_jobs)}</td>
                 <td className="num">
                   {`${fmtNum(w.cpu_millis_available)} / ${fmtNum(w.cpu_millis_total)}`}
                 </td>

@@ -9,9 +9,9 @@ use rvisor_kernel_arch::{arm64, x86_64};
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     ARM64_CPU_FEATURES_WIRE_LEN, GUEST_CPU_TAG_ARM64, GUEST_CPU_TAG_X86_64, GuestCpuFeatures,
-    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotError, SnapshotManifest, SnapshotMode,
-    SnapshotParts, X86_64_CPU_FEATURES_WIRE_LEN, validate_capture_pac_policy,
-    validate_pac_capture_allowed, validate_restore_cpu_compat,
+    SavedClocks, SnapshotError, SnapshotManifest, SnapshotMode, SnapshotParts,
+    X86_64_CPU_FEATURES_WIRE_LEN, validate_capture_pac_policy, validate_pac_capture_allowed,
+    validate_restore_cpu_compat,
 };
 
 fn sample_arm64_features() -> arm64::CpuFeatures {
@@ -56,7 +56,7 @@ fn sample_x86_64_features() -> x86_64::CpuFeatures {
 
 fn base_manifest(arch: HostArch, guest_cpu: Option<GuestCpuFeatures>) -> SnapshotManifest {
     SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch,
@@ -82,6 +82,7 @@ fn base_manifest(arch: HostArch, guest_cpu: Option<GuestCpuFeatures>) -> Snapsho
         live_tasks: Vec::new(),
         guest_cpu,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     }
 }
 

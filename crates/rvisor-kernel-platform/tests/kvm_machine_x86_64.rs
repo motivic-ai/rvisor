@@ -4987,6 +4987,143 @@ fn machine_x86_64_two_vcpus_dirty_concurrently_and_both_fill_their_rings() {
 }
 
 #[test]
+fn machine_x86_64_dirty_tracks_guest_writes_on_privately_mapped_piece() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("create backing file and reserved GuestRam".into());
+        let tmp = TempDir::new("kvm-dirty-map-piece");
+        let img_path = tmp.path().join("ram.img");
+        let mut original = vec![0u8; 12 * PAGE];
+        for p in 0..12usize {
+            original[p * PAGE..(p + 1) * PAGE].fill(0x40u8 + p as u8);
+        }
+        fs::write(&img_path, &original).expect("write backing file");
+        let file = File::open(&img_path).expect("open backing file");
+
+        let ram = GuestRam::reserve((16 * PAGE) as u64).expect("GuestRam::reserve");
+        ram.map_piece((2 * PAGE) as u64, file.as_fd(), 0, (12 * PAGE) as u64)
+            .expect("GuestRam::map_piece");
+        // Pre-populate pages 5 (read-only by guest) and 7 (written by guest) so
+        // both cold-PTE and pre-populated-PTE private file pages are tested.
+        ram.populate_read((5 * PAGE) as u64, PAGE as u64)
+            .expect("populate_read page 5");
+        ram.populate_read((7 * PAGE) as u64, PAGE as u64)
+            .expect("populate_read page 7");
+
+        let code: &[u8] = &[
+            0xa0, 0x00, 0x40, // mov al, [0x4000]  (read unpopulated page 4)
+            0xe6, 0x81, // out 0x81, al
+            0xa0, 0x00, 0x50, // mov al, [0x5000]  (read populated page 5)
+            0xe6, 0x82, // out 0x82, al
+            0xc6, 0x06, 0x00, 0x60, 0xaa, // mov byte ptr [0x6000], 0xaa (write page 6)
+            0xc6, 0x06, 0x00, 0x70, 0xbb, // mov byte ptr [0x7000], 0xbb (write page 7)
+            0xb0, 0x01, // mov al, 0x01
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        ram.write(0x1000, code).expect("ram.write code");
+
+        let machine =
+            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        machine
+            .vm
+            .set_ram(0, 0, &ram, false)
+            .expect("vm.set_ram reserved");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: None,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("start dirty tracking and run".into());
+        machine
+            .start_dirty_tracking()
+            .expect("start_dirty_tracking");
+
+        assert_eq!(
+            machine.vcpus[0].run().expect("run read page 4"),
+            VmExit::Pio {
+                port: 0x81,
+                size: 1,
+                write: true,
+                data: [0x42, 0, 0, 0],
+            }
+        );
+        assert_eq!(
+            machine.vcpus[0].run().expect("run read page 5"),
+            VmExit::Pio {
+                port: 0x82,
+                size: 1,
+                write: true,
+                data: [0x43, 0, 0, 0],
+            }
+        );
+        assert_eq!(
+            machine.vcpus[0].run().expect("run done"),
+            VmExit::Pio {
+                port: 0x80,
+                size: 1,
+                write: true,
+                data: [0x01, 0, 0, 0],
+            }
+        );
+
+        let mut dirty = Vec::new();
+        machine.take_dirty(&mut dirty).expect("take_dirty 1");
+        let required: BTreeSet<DirtyPage> = [6u64, 7]
+            .into_iter()
+            .map(|page| DirtyPage { slot: 0, page })
+            .collect();
+        let allowed_extra: BTreeSet<DirtyPage> = [DirtyPage { slot: 0, page: 1 }].into();
+        assert_dirty_set(&dirty, &required, &allowed_extra);
+        assert!(!dirty.contains(&DirtyPage { slot: 0, page: 4 }));
+        assert!(!dirty.contains(&DirtyPage { slot: 0, page: 5 }));
+        assert!(!dirty.contains(&DirtyPage { slot: 0, page: 8 }));
+
+        let mut dirty2 = Vec::new();
+        machine.take_dirty(&mut dirty2).expect("take_dirty 2");
+        assert!(
+            dirty2.is_empty(),
+            "expected empty second take, got {dirty2:?}"
+        );
+
+        note("monitor write to mapped page is also reported".into());
+        ram.write((8 * PAGE) as u64, &[0xcc])
+            .expect("monitor write page 8");
+        let mut mon_dirty = Vec::new();
+        machine
+            .take_dirty(&mut mon_dirty)
+            .expect("take_dirty after monitor write");
+        assert_eq!(mon_dirty, vec![DirtyPage { slot: 0, page: 8 }]);
+
+        let mut check = [0u8; 1];
+        ram.read(0x4000, &mut check).expect("read page 4");
+        assert_eq!(check, [0x42]);
+        ram.read(0x6000, &mut check).expect("read page 6");
+        assert_eq!(check, [0xaa]);
+        ram.read(0x7000, &mut check).expect("read page 7");
+        assert_eq!(check, [0xbb]);
+        ram.read(0x8000, &mut check).expect("read page 8");
+        assert_eq!(check, [0xcc]);
+
+        drop(machine);
+        drop(ram);
+        drop(file);
+        assert_eq!(
+            fs::read(&img_path).expect("read backing file"),
+            original,
+            "guest and monitor writes must not modify the backing file"
+        );
+    });
+}
+
+#[test]
 fn vm_set_ram_rejects_slot_above_u16_max() {
     let Some(kvm) = try_kvm() else {
         return;

@@ -333,7 +333,7 @@ class SyntheticDataset:
                     "cpu_millis_available": total_cpu_millis // 2,
                     "memory_mib_total": total_mem_mib,
                     "memory_mib_available": total_mem_mib // 2,
-                    "active_sandboxes": 0,
+                    "active_jobs": 0,
                 }
             )
         return workers
@@ -594,7 +594,7 @@ class SyntheticDataset:
                         assigned += active_total % max(1, n_workers - (1 if n_workers >= 4 else 0))
                 if w["reclaimable"]:
                     reclaimable += 1
-                w["active_sandboxes"] = assigned
+                w["active_jobs"] = assigned
                 used_cpu = min(int(w["cpu_millis_total"]), assigned * 250)
                 used_mem = min(int(w["memory_mib_total"]), assigned * 128)
                 w["cpu_millis_available"] = max(0, int(w["cpu_millis_total"]) - used_cpu)
