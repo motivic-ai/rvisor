@@ -4123,10 +4123,13 @@ fn signalfd_mask_update_wakes_a_reader_with_its_own_pending_signal() {
 
 mod signalfd_mask_update {
     use super::*;
-    use rvisor_kernel_abi::signal::{SIGUSR1, SIGUSR2, SigInfo, SigSet};
-    use rvisor_kernel_fs::{EPOLL_CTL_ADD, EPOLLET, EPOLLIN, EpollEvent, EpollWaitOutcome};
+    use rvisor_kernel_abi::signal::{KernelSigAction, SIGUSR1, SIGUSR2, SigInfo, SigSet};
+    use rvisor_kernel_fs::{
+        EPOLL_CTL_ADD, EPOLLET, EPOLLIN, EpollEvent, EpollWaitOutcome, PollFd, PollOutcome,
+    };
     use rvisor_kernel_table::RegisteredThread;
     use rvisor_kernel_task::{ClockId, ForkOptions, SpawnedTask, TaskHandleSet};
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
     fn both() -> SigSet {
         SigSet(SigSet::of(SIGUSR1).0 | SigSet::of(SIGUSR2).0)
@@ -4364,7 +4367,6 @@ mod signalfd_mask_update {
 
     #[test]
     fn repeated_mask_updates_do_not_carry_a_poll_past_its_deadline() {
-        use rvisor_kernel_fs::{PollFd, PollOutcome};
         let (domain, vfs, _root, reg, _ctx) = setup_vfs();
         let tasks = vfs.tasks();
         let (parent, fds, fd) = descriptor(&vfs, &reg);
@@ -4408,6 +4410,107 @@ mod signalfd_mask_update {
         assert_eq!(got, Ok(Ok(PollOutcome::TimedOut)));
         vfs.close(&reg, &fds, fd).unwrap();
         tasks.exit_task(parent.owner, 0, &reg);
+    }
+
+    struct Gate {
+        visits: AtomicUsize,
+        scanning: Sender<()>,
+        resume: Mutex<Receiver<()>>,
+    }
+
+    impl FileOps for Gate {
+        fn read(&self, _: &FileOpContext<'_>, _: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::EINVAL)
+        }
+        fn write(&self, _: &FileOpContext<'_>, _: &[u8]) -> Result<usize, Errno> {
+            Err(Errno::EINVAL)
+        }
+        fn poll_readiness(&self, _: &FileOpContext<'_>) -> PollEvents {
+            if self.visits.fetch_add(1, Ordering::Relaxed) == 1 {
+                self.scanning.send(()).unwrap();
+                let resume = self.resume.lock().unwrap();
+                resume.recv_timeout(Duration::from_secs(4)).unwrap();
+            }
+            PollEvents::EMPTY
+        }
+    }
+
+    /// Polls the signalfd and a second descriptor. `signal` is queued while the first rescan
+    /// is past the signalfd, and that scan ends only after the deadline.
+    fn poll_scan_straddles_deadline(signal: i32) -> (PollOutcome, u16) {
+        let (domain, vfs, _root, mut reg, _ctx) = setup_vfs();
+        let tasks = vfs.tasks();
+        let (mut task, fds, fd) = descriptor(&vfs, &reg);
+        if signal == SIGUSR2 {
+            tasks.set_blocked_mask(&mut task.owner, SigSet::of(SIGUSR1));
+            let caught = KernelSigAction {
+                handler: 0x401000,
+                ..Default::default()
+            };
+            tasks
+                .sigaction(task.thread_group, SIGUSR2, Some(caught), &reg)
+                .unwrap();
+        }
+        let (begin, scanning) = channel();
+        let (resume, paused) = channel();
+        let kind = FileKind::from_raw(FileKind::CUSTOM_BASE + 1);
+        vfs.register_file_ops(
+            kind,
+            Arc::new(Gate {
+                visits: AtomicUsize::new(0),
+                scanning: begin,
+                resume: Mutex::new(paused),
+            }),
+        );
+        let gate = vfs
+            .create_anon_fd(&reg, &fds, kind, OpenFlags::RDWR, 0, 0)
+            .unwrap();
+        let mut slots = [fd, gate].map(|fd| PollFd {
+            fd: fd as i32,
+            events: EPOLLIN as u16,
+            revents: 0,
+        });
+        let deadline = tasks
+            .clock_rebase()
+            .deadline_after(ClockId::Monotonic, 400_000_000);
+        let producer = thread::spawn({
+            let (tasks, target) = (tasks.clone(), task.task);
+            move || {
+                let reg = domain.register();
+                scanning.recv_timeout(Duration::from_secs(4)).unwrap();
+                tasks
+                    .queue_task_signal(target, signal, SigInfo::default(), &reg)
+                    .unwrap();
+                let left = tasks.clock_rebase().remaining_nanos(deadline);
+                thread::sleep(Duration::from_nanos(left) + Duration::from_millis(10));
+                resume.send(()).unwrap();
+                left
+            }
+        });
+        let outcome = vfs
+            .poll_fds(&fds, &mut slots, Some(deadline), &task.owner, &mut reg)
+            .unwrap();
+        assert!(producer.join().unwrap() > 0, "queued after the deadline");
+        vfs.close(&reg, &fds, gate).unwrap();
+        vfs.close(&reg, &fds, fd).unwrap();
+        tasks.exit_task(task.owner, 0, &reg);
+        (outcome, slots[0].revents)
+    }
+
+    #[test]
+    fn poll_reports_a_descriptor_that_became_ready_before_the_deadline() {
+        assert_eq!(
+            poll_scan_straddles_deadline(SIGUSR1),
+            (PollOutcome::Ready(1), EPOLLIN as u16)
+        );
+    }
+
+    #[test]
+    fn poll_is_interrupted_by_a_signal_caught_before_the_deadline() {
+        assert_eq!(
+            poll_scan_straddles_deadline(SIGUSR2),
+            (PollOutcome::InterruptedBySignal, 0)
+        );
     }
 }
 

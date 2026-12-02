@@ -338,6 +338,7 @@ pub fn poll_fds(
         }
     }
 
+    let mut expired = false;
     let outcome = loop {
         let ticket = tasks.prepare_wait(task);
         let mut ready_count = 0usize;
@@ -363,35 +364,17 @@ pub fn poll_fds(
         if ready_count > 0 {
             break PollOutcome::Ready(ready_count);
         }
-        // A wake-up that changed nothing must not carry the wait past its deadline.
-        if deadline.is_some_and(|dl| tasks.clock_rebase().is_expired(dl)) {
+        // One scan runs after the deadline: readiness that raced with expiry is reported,
+        // and wake-ups that change nothing cannot carry the wait further.
+        if expired {
             break PollOutcome::TimedOut;
         }
 
         match tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, deadline) {
-            WaitResult::Woken => continue,
-            WaitResult::TimedOut => {
-                // Final readiness pass in case wakeup raced with expiry.
-                let mut final_ready = 0usize;
-                for (entry, fh_opt) in entries.iter_mut().zip(slot_files.iter()) {
-                    entry.revents = 0;
-                    if let Some(fh) = *fh_opt {
-                        let raw = vfs
-                            .epoll_registry()
-                            .poll_file_readiness(vfs, thread, fh, 0, caller);
-                        let rev = (raw.bits() as u16) & (entry.events | always_mask);
-                        entry.revents = rev;
-                        if rev != 0 {
-                            final_ready += 1;
-                        }
-                    }
-                }
-                break if final_ready > 0 {
-                    PollOutcome::Ready(final_ready)
-                } else {
-                    PollOutcome::TimedOut
-                };
+            WaitResult::Woken => {
+                expired = deadline.is_some_and(|dl| tasks.clock_rebase().is_expired(dl));
             }
+            WaitResult::TimedOut => expired = true,
             WaitResult::InterruptedBySignal => break PollOutcome::InterruptedBySignal,
             WaitResult::InterruptedByStop => break PollOutcome::InterruptedByStop,
         }
