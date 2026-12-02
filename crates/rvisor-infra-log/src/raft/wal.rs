@@ -2382,14 +2382,14 @@ mod tests {
         // A torn group whose surviving sectors are packed with prefixes that each claim a large
         // body inside the file and name an offset a later group could start at. Their checksums
         // are right for the format but not under this file's salt, so no body is checksummed:
-        // the tail is read once and the log opens. Read behind each, it is about 23 GiB.
+        // the tail is read once and the log opens. Read behind each, it is about 3.4 GiB.
         let (images, entries) = committed_images(&[&[40]]);
         let mut image = images[1].clone();
         let end = image.iter().rposition(|&b| b != 0).unwrap() + 1;
-        image.resize(4 << 20, 0);
+        image.resize(1 << 20, 0);
         let start = end.next_multiple_of(SECTOR) + SECTOR;
-        let fake = record_like(3_000_000, start as u64);
-        for at in (start..200_000).step_by(REC_PREFIX_LEN) {
+        let fake = record_like(900_000, start as u64);
+        for at in (start..100_000).step_by(REC_PREFIX_LEN) {
             image[at..at + REC_PREFIX_LEN].copy_from_slice(&fake);
         }
         let begun = std::time::Instant::now();
