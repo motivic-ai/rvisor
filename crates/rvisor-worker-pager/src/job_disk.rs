@@ -20,9 +20,9 @@
 //!
 //! # Not Implemented Yet
 //!
-//! - **No write layer over a lazily fetched base:** each job currently receives a private local
-//!   copy of the materialised base disk. A per-job write layer over a shared lazily fetched base
-//!   is the stated next step, to be decided from the benchmark numbers.
+//! - **[`JobDisk`] copies the base for every job.** [`LazyJobDisk`](crate::LazyJobDisk) is the
+//!   write layer over a lazily fetched base; which of the two a job gets is decided from the
+//!   benchmark numbers.
 //! - **No eviction in [`BaseDiskCache`]:** materialised base files accumulate under `dir` until
 //!   an external cleanup or future eviction policy removes them.
 //! - **No encryption at rest** beyond whatever the underlying blob store provides.
@@ -124,7 +124,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn validate_disk_len(len: u64, context: &str) -> Result<(), PagerError> {
+pub(crate) fn validate_disk_len(len: u64, context: &str) -> Result<(), PagerError> {
     if !len.is_multiple_of(EXTENT_PAGE_SIZE) {
         return Err(PagerError::InvalidRequest(format!(
             "{context} length {len} is not a multiple of {EXTENT_PAGE_SIZE} bytes (4 KiB)"
@@ -154,7 +154,7 @@ fn validate_write_options(options: DiskTreeWriteOptions) -> Result<(), PagerErro
     Ok(())
 }
 
-fn validate_no_peer_runs(runs: &[ExtentRun]) -> Result<(), PagerError> {
+pub(crate) fn validate_no_peer_runs(runs: &[ExtentRun]) -> Result<(), PagerError> {
     for run in runs {
         if let ExtentSource::Peer {
             worker_id,
@@ -644,6 +644,197 @@ impl BaseDiskCache {
     }
 }
 
+/// One bit per 4 KiB page of a disk: set without a lock, never cleared.
+#[derive(Debug)]
+pub(crate) struct PageBitmap {
+    words: Box<[AtomicU64]>,
+    page_count: u64,
+}
+
+impl PageBitmap {
+    pub(crate) fn new(page_count: u64) -> Result<Self, PagerError> {
+        let word_count = usize::try_from(page_count.div_ceil(64)).map_err(|_| {
+            PagerError::InvalidRequest("disk page bitmap exceeds platform usize".into())
+        })?;
+        Ok(Self {
+            words: (0..word_count).map(|_| AtomicU64::new(0)).collect(),
+            page_count,
+        })
+    }
+
+    /// The number of set pages.
+    pub(crate) fn count(&self) -> u64 {
+        self.words
+            .iter()
+            .map(|w| u64::from(w.load(Ordering::Acquire).count_ones()))
+            .sum()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, page: u64) -> bool {
+        self.words[(page / 64) as usize].load(Ordering::Acquire) & (1 << (page % 64)) != 0
+    }
+
+    /// The first page after `page`, at most `limit`, whose bit is not `set`.
+    pub(crate) fn run_end(&self, page: u64, set: bool, limit: u64) -> u64 {
+        let mut next = page + 1;
+        while next < limit {
+            let word = self.words[(next / 64) as usize].load(Ordering::Acquire);
+            // The bits that are not `set`, from `next` up.
+            let differ = (if set { !word } else { word }) >> (next % 64);
+            if differ != 0 {
+                return (next + u64::from(differ.trailing_zeros())).min(limit);
+            }
+            next = (next / 64 + 1) * 64;
+        }
+        limit
+    }
+
+    /// Whether every page of `first_page..=last_page` is set.
+    pub(crate) fn all_set(&self, first_page: u64, last_page: u64) -> bool {
+        self.get(first_page) && self.run_end(first_page, true, last_page + 1) > last_page
+    }
+
+    /// Set the bits of pages `first_page..=last_page`.
+    #[inline]
+    pub(crate) fn set(&self, first_page: u64, last_page: u64) {
+        let first_word = (first_page / 64) as usize;
+        let last_word = (last_page / 64) as usize;
+        let first_bit = (first_page % 64) as u32;
+        let last_bit = (last_page % 64) as u32;
+
+        if first_word == last_word {
+            let span = last_bit - first_bit;
+            let mask = (!0u64 >> (63 - span)) << first_bit;
+            let word = &self.words[first_word];
+            if (word.load(Ordering::Relaxed) & mask) != mask {
+                word.fetch_or(mask, Ordering::Release);
+            }
+            return;
+        }
+
+        let head_mask = !0u64 << first_bit;
+        let head = &self.words[first_word];
+        if (head.load(Ordering::Relaxed) & head_mask) != head_mask {
+            head.fetch_or(head_mask, Ordering::Release);
+        }
+
+        for word in &self.words[first_word + 1..last_word] {
+            if word.load(Ordering::Relaxed) != !0u64 {
+                word.store(!0u64, Ordering::Release);
+            }
+        }
+
+        let tail_mask = !0u64 >> (63 - last_bit);
+        let tail = &self.words[last_word];
+        if (tail.load(Ordering::Relaxed) & tail_mask) != tail_mask {
+            tail.fetch_or(tail_mask, Ordering::Release);
+        }
+    }
+
+    /// The set pages as ascending half-open `(start_page, end_page)` ranges.
+    pub(crate) fn ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut cur_start: Option<u64> = None;
+        let mut cur_end: u64 = 0;
+
+        for (word_idx, atom) in self.words.iter().enumerate() {
+            let mut bits = atom.load(Ordering::Acquire);
+            if bits == 0 {
+                if let Some(s) = cur_start.take() {
+                    ranges.push((s, cur_end));
+                }
+                continue;
+            }
+            let base_page = (word_idx as u64) * 64;
+            if bits == !0u64 {
+                let run_end = (base_page + 64).min(self.page_count);
+                match cur_start {
+                    Some(_) if cur_end == base_page => cur_end = run_end,
+                    Some(s) => {
+                        ranges.push((s, cur_end));
+                        cur_start = Some(base_page);
+                        cur_end = run_end;
+                    }
+                    None => {
+                        cur_start = Some(base_page);
+                        cur_end = run_end;
+                    }
+                }
+                continue;
+            }
+            while bits != 0 {
+                let tz = u64::from(bits.trailing_zeros());
+                let ones = u64::from((bits >> tz).trailing_ones());
+                let page_start = base_page + tz;
+                let page_end = (page_start + ones).min(self.page_count);
+                if page_start < page_end {
+                    match cur_start {
+                        Some(_) if cur_end == page_start => cur_end = page_end,
+                        Some(s) => {
+                            ranges.push((s, cur_end));
+                            cur_start = Some(page_start);
+                            cur_end = page_end;
+                        }
+                        None => {
+                            cur_start = Some(page_start);
+                            cur_end = page_end;
+                        }
+                    }
+                }
+                if tz + ones >= 64 {
+                    break;
+                }
+                bits &= !((!0u64 >> (64 - ones)) << tz);
+            }
+        }
+        if let Some(s) = cur_start {
+            ranges.push((s, cur_end));
+        }
+        ranges
+    }
+}
+
+/// Store the pages set in `pages`, read from `file`, as a tree sharing every other run with
+/// `base_tree`.
+pub(crate) fn capture_pages<S: BlobStore + ?Sized>(
+    base_tree: &ExtentTree,
+    pages: &PageBitmap,
+    file: &File,
+    store: &S,
+    options: DiskTreeWriteOptions,
+) -> Result<(ExtentTree, ExtentWriteStats), PagerError> {
+    validate_write_options(options)?;
+    let dirty_ranges = pages.ranges();
+    if dirty_ranges.is_empty() {
+        return Ok((
+            base_tree.clone(),
+            ExtentWriteStats {
+                subtrees_reused: base_tree.leaf_count(),
+                ..ExtentWriteStats::default()
+            },
+        ));
+    }
+
+    let mut writer = base_tree.delta_writer(store, options.blob_cap)?;
+    let mut buf: Vec<u8> = Vec::new();
+    for (start_page, end_page) in dirty_ranges {
+        let mut pos = start_page * EXTENT_PAGE_SIZE;
+        let range_end = end_page * EXTENT_PAGE_SIZE;
+        while pos < range_end {
+            let chunk = usize::try_from((range_end - pos).min(options.window_bytes as u64))
+                .expect("chunk fits in usize");
+            if buf.len() < chunk {
+                buf.resize(chunk, 0);
+            }
+            file.read_exact_at(&mut buf[..chunk], pos)?;
+            writer.write_range(pos, &buf[..chunk])?;
+            pos += chunk as u64;
+        }
+    }
+    Ok(writer.finish()?)
+}
+
 /// One Vivid job's private, writable disk image.
 ///
 /// Created as a private copy of a materialised base file (via `FICLONE` reflink where supported,
@@ -657,11 +848,10 @@ impl BaseDiskCache {
 pub struct JobDisk {
     file: File,
     len: u64,
-    page_count: u64,
     path: PathBuf,
     keep_on_drop: AtomicBool,
     base_tree: ExtentTree,
-    dirty_bitmap: Box<[AtomicU64]>,
+    dirty: PageBitmap,
     reflinked: bool,
 }
 
@@ -721,21 +911,16 @@ impl JobDisk {
             false
         };
 
-        let page_count = total_size / EXTENT_PAGE_SIZE;
-        let word_count = usize::try_from(page_count.div_ceil(64)).map_err(|_| {
-            PagerError::InvalidRequest("disk page bitmap exceeds platform usize".into())
-        })?;
-        let dirty_bitmap: Box<[AtomicU64]> = (0..word_count).map(|_| AtomicU64::new(0)).collect();
+        let dirty = PageBitmap::new(total_size / EXTENT_PAGE_SIZE)?;
 
         guard.disarm();
         Ok(Self {
             file: dst_file,
             len: total_size,
-            page_count,
             path,
             keep_on_drop: AtomicBool::new(false),
             base_tree,
-            dirty_bitmap,
+            dirty,
             reflinked,
         })
     }
@@ -772,10 +957,7 @@ impl JobDisk {
 
     /// Return the number of distinct 4 KiB pages written since creation.
     pub fn dirty_page_count(&self) -> u64 {
-        self.dirty_bitmap
-            .iter()
-            .map(|w| u64::from(w.load(Ordering::Acquire).count_ones()))
-            .sum()
+        self.dirty.count()
     }
 
     /// Prevent [`Drop`] from unlinking the private disk file at [`Self::path`].
@@ -805,103 +987,6 @@ impl JobDisk {
         Ok(end)
     }
 
-    #[inline]
-    fn mark_pages_dirty(&self, first_page: u64, last_page: u64) {
-        let first_word = (first_page / 64) as usize;
-        let last_word = (last_page / 64) as usize;
-        let first_bit = (first_page % 64) as u32;
-        let last_bit = (last_page % 64) as u32;
-
-        if first_word == last_word {
-            let span = last_bit - first_bit;
-            let mask = (!0u64 >> (63 - span)) << first_bit;
-            let word = &self.dirty_bitmap[first_word];
-            if (word.load(Ordering::Relaxed) & mask) != mask {
-                word.fetch_or(mask, Ordering::Release);
-            }
-            return;
-        }
-
-        let head_mask = !0u64 << first_bit;
-        let head = &self.dirty_bitmap[first_word];
-        if (head.load(Ordering::Relaxed) & head_mask) != head_mask {
-            head.fetch_or(head_mask, Ordering::Release);
-        }
-
-        for word in &self.dirty_bitmap[first_word + 1..last_word] {
-            if word.load(Ordering::Relaxed) != !0u64 {
-                word.store(!0u64, Ordering::Release);
-            }
-        }
-
-        let tail_mask = !0u64 >> (63 - last_bit);
-        let tail = &self.dirty_bitmap[last_word];
-        if (tail.load(Ordering::Relaxed) & tail_mask) != tail_mask {
-            tail.fetch_or(tail_mask, Ordering::Release);
-        }
-    }
-
-    fn dirty_page_ranges(&self) -> Vec<(u64, u64)> {
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        let mut cur_start: Option<u64> = None;
-        let mut cur_end: u64 = 0;
-
-        for (word_idx, atom) in self.dirty_bitmap.iter().enumerate() {
-            let mut bits = atom.load(Ordering::Acquire);
-            if bits == 0 {
-                if let Some(s) = cur_start.take() {
-                    ranges.push((s, cur_end));
-                }
-                continue;
-            }
-            let base_page = (word_idx as u64) * 64;
-            if bits == !0u64 {
-                let run_end = (base_page + 64).min(self.page_count);
-                match cur_start {
-                    Some(_) if cur_end == base_page => cur_end = run_end,
-                    Some(s) => {
-                        ranges.push((s, cur_end));
-                        cur_start = Some(base_page);
-                        cur_end = run_end;
-                    }
-                    None => {
-                        cur_start = Some(base_page);
-                        cur_end = run_end;
-                    }
-                }
-                continue;
-            }
-            while bits != 0 {
-                let tz = u64::from(bits.trailing_zeros());
-                let ones = u64::from((bits >> tz).trailing_ones());
-                let page_start = base_page + tz;
-                let page_end = (page_start + ones).min(self.page_count);
-                if page_start < page_end {
-                    match cur_start {
-                        Some(_) if cur_end == page_start => cur_end = page_end,
-                        Some(s) => {
-                            ranges.push((s, cur_end));
-                            cur_start = Some(page_start);
-                            cur_end = page_end;
-                        }
-                        None => {
-                            cur_start = Some(page_start);
-                            cur_end = page_end;
-                        }
-                    }
-                }
-                if tz + ones >= 64 {
-                    break;
-                }
-                bits &= !((!0u64 >> (64 - ones)) << tz);
-            }
-        }
-        if let Some(s) = cur_start {
-            ranges.push((s, cur_end));
-        }
-        ranges
-    }
-
     /// Read `buf.len()` bytes starting at byte `offset` (`BlockBackend::read_at` contract).
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let _end = self.check_bounds(offset, buf.len())?;
@@ -925,7 +1010,7 @@ impl JobDisk {
         let res = self.file.write_all_at(buf, offset);
         // Mark touched pages even on a partial I/O failure so a subsequent capture cannot miss
         // bytes that already landed on disk; bounds errors returned above leave the bitmap clean.
-        self.mark_pages_dirty(first_page, last_page);
+        self.dirty.set(first_page, last_page);
         res
     }
 
@@ -953,35 +1038,7 @@ impl JobDisk {
         store: &S,
         options: DiskTreeWriteOptions,
     ) -> Result<(ExtentTree, ExtentWriteStats), PagerError> {
-        validate_write_options(options)?;
-        let dirty_ranges = self.dirty_page_ranges();
-        if dirty_ranges.is_empty() {
-            return Ok((
-                self.base_tree.clone(),
-                ExtentWriteStats {
-                    subtrees_reused: self.base_tree.leaf_count(),
-                    ..ExtentWriteStats::default()
-                },
-            ));
-        }
-
-        let mut writer = self.base_tree.delta_writer(store, options.blob_cap)?;
-        let mut buf: Vec<u8> = Vec::new();
-        for (start_page, end_page) in dirty_ranges {
-            let mut pos = start_page * EXTENT_PAGE_SIZE;
-            let range_end = end_page * EXTENT_PAGE_SIZE;
-            while pos < range_end {
-                let chunk = usize::try_from((range_end - pos).min(options.window_bytes as u64))
-                    .expect("chunk fits in usize");
-                if buf.len() < chunk {
-                    buf.resize(chunk, 0);
-                }
-                self.file.read_exact_at(&mut buf[..chunk], pos)?;
-                writer.write_range(pos, &buf[..chunk])?;
-                pos += chunk as u64;
-            }
-        }
-        Ok(writer.finish()?)
+        capture_pages(&self.base_tree, &self.dirty, &self.file, store, options)
     }
 }
 
@@ -1100,7 +1157,7 @@ mod tests {
 
         let disk = JobDisk::create(&f, tree, tmp.path().join("job.img")).unwrap();
         assert_eq!(disk.dirty_page_count(), 0);
-        assert!(disk.dirty_page_ranges().is_empty());
+        assert!(disk.dirty.ranges().is_empty());
 
         // Single byte in page 0 and single byte straddling page 63 -> 64.
         disk.write_at(10, &[1]).unwrap();
@@ -1115,7 +1172,7 @@ mod tests {
         disk.write_at(20, &[9]).unwrap();
 
         assert_eq!(
-            disk.dirty_page_ranges(),
+            disk.dirty.ranges(),
             vec![(0, 1), (63, 65), (70, 196), (199, 200)]
         );
         assert_eq!(disk.dirty_page_count(), 1 + 2 + 126 + 1);
