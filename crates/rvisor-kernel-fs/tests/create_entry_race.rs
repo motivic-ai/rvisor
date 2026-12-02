@@ -13,9 +13,10 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FsContext, Inode};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
-    BackingEntry, BackingMetaExtra, CreateInodeSpec, FdTable, FileKind, FileOpContext, FileOps,
-    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, RENAME_EXCHANGE,
-    RENAME_NOREPLACE, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, TmpFs, TmpFsConfig, Vfs,
+    BackingAttrs, BackingEntry, BackingMetaExtra, CreateInodeSpec, FdTable, FileKind,
+    FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags,
+    RENAME_EXCHANGE, RENAME_NOREPLACE, Revalidated, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, TmpFs,
+    TmpFsConfig, Vfs,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -139,6 +140,7 @@ struct BackingState {
     known_inos: HashMap<u64, u64>,
     local_symlinks: HashSet<u64>,
     local_symlink_names: HashMap<(u64, Vec<u8>), u64>,
+    fresh_attrs: HashMap<u64, BackingAttrs>,
     created_calls: Vec<(u64, Vec<u8>, u64)>,
     materialized_calls: Vec<(u64, Handle<Inode>)>,
     recorded_errors: Vec<String>,
@@ -260,6 +262,16 @@ impl FsBacking for RaceBacking {
         Self::fire_hook(&self.before_revalidate_hook);
         let st = self.state.lock().unwrap();
         cached.is_some_and(|key| st.entries.get(&key).is_some_and(|e| e.ino == ino))
+    }
+
+    fn revalidate_with_attrs(&self, thread: &RegisteredThread, ino: u64) -> Revalidated {
+        if !self.revalidate(thread, ino) {
+            return Revalidated::Stale;
+        }
+        match self.state.lock().unwrap().fresh_attrs.get(&ino) {
+            Some(attrs) => Revalidated::Fresh(*attrs),
+            None => Revalidated::Valid,
+        }
     }
 
     fn lookup_with_thread(
@@ -1617,6 +1629,79 @@ fn rename_race_exchange_marks_same_dir_and_releases_count() {
     );
     assert_eq!(a_ino, 5001);
     assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn fresh_attributes_update_a_kept_directory_and_keep_what_is_cached_under_it() {
+    let env = TestEnv::new(true);
+    let (vfs, t, ctx) = (&env.vfs, &env.thread, env.fs_ctx);
+    vfs.mkdir(t, ctx, b"/vol/d", 0o755).unwrap();
+    vfs.symlink(t, ctx, b"target", b"/vol/d/sym").unwrap();
+    let fd = env.open_excl(b"/vol/d/f").unwrap();
+    env.close(fd);
+    let before = vfs.stat(t, ctx, b"/vol/d").unwrap();
+    let file_ino = env.stat_ino(b"/vol/d/f").unwrap();
+    let dentry = env.lookup_dir_dentry(b"d");
+    let materialized = env.materialized_count();
+
+    // The file type bits are deliberately wrong: only the permission bits are taken.
+    let fresh = BackingAttrs {
+        mode: S_IFREG | 0o700,
+        uid: 7,
+        gid: 8,
+        nlink: 5,
+        size: 12288,
+        atime_ns: None,
+        mtime_ns: Some(1_800_000_000_000_000_123),
+        ctime_ns: Some(1_800_000_000_000_000_456),
+    };
+    env.backing
+        .state
+        .lock()
+        .unwrap()
+        .fresh_attrs
+        .insert(before.ino, fresh);
+
+    let after = vfs.stat(t, ctx, b"/vol/d").unwrap();
+    assert_eq!(after.ino, before.ino);
+    assert_eq!(after.mode, S_IFDIR | 0o700);
+    assert_eq!((after.uid, after.gid, after.nlink), (7, 8, 5));
+    assert_eq!(after.size, 12288);
+    assert_eq!(after.atime_ns, before.atime_ns);
+    assert_eq!(after.mtime_ns, 1_800_000_000_000_000_123);
+    assert_eq!(after.ctime_ns, 1_800_000_000_000_000_456);
+
+    assert_eq!(env.lookup_dir_dentry(b"d"), dentry);
+    assert_eq!(vfs.readlink(t, ctx, b"/vol/d/sym").unwrap(), b"target");
+    assert_eq!(env.stat_ino(b"/vol/d/f").unwrap(), file_ino);
+    assert_eq!(env.materialized_count(), materialized);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn fresh_attributes_leave_a_regular_files_size_alone() {
+    let env = TestEnv::new(true);
+    let (vfs, t, ctx) = (&env.vfs, &env.thread, env.fs_ctx);
+    let fd = env.open_excl(b"/vol/f").unwrap();
+    env.close(fd);
+    let before = vfs.stat(t, ctx, b"/vol/f").unwrap();
+    env.backing.state.lock().unwrap().fresh_attrs.insert(
+        before.ino,
+        BackingAttrs {
+            mode: 0o600,
+            uid: before.uid,
+            gid: before.gid,
+            nlink: 1,
+            size: before.size + 4096,
+            ..BackingAttrs::default()
+        },
+    );
+
+    let after = vfs.stat(t, ctx, b"/vol/f").unwrap();
+    assert_eq!(after.ino, before.ino);
+    assert_eq!(after.mode, S_IFREG | 0o600);
+    assert_eq!(after.size, before.size);
+    assert_eq!(after.mtime_ns, before.mtime_ns);
 }
 
 #[test]

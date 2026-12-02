@@ -199,6 +199,38 @@ pub struct BackingMetaExtra {
     pub evictable: Option<bool>,
 }
 
+/// What a backing holds now for an entry it still considers the same
+/// ([`Revalidated::Fresh`]).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct BackingAttrs {
+    /// Permission bits; the file type is kept from the cached inode.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    /// Applied to a directory only: a regular file whose size changed is `Stale`.
+    pub size: u64,
+    pub atime_ns: Option<u64>,
+    pub mtime_ns: Option<u64>,
+    pub ctime_ns: Option<u64>,
+}
+
+/// Answer of [`FsBacking::revalidate_with_attrs`] for a cached entry.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Revalidated {
+    Valid,
+    /// The cached dentry subtree is purged and the name is looked up again.
+    Stale,
+    /// Same inode number and file type; the cached inode takes these attributes.
+    Fresh(BackingAttrs),
+}
+
+impl From<bool> for Revalidated {
+    fn from(valid: bool) -> Self {
+        if valid { Self::Valid } else { Self::Stale }
+    }
+}
+
 /// Target of a magic link.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MagicLink {
@@ -296,6 +328,14 @@ pub trait FsBacking: Send + Sync {
     /// Returning `false` invalidates and removes the stale dentry subtree.
     fn revalidate(&self, _thread: &RegisteredThread, _ino: u64) -> bool {
         true
+    }
+
+    /// [`Self::revalidate`] for a backing that can also say what the entry's attributes
+    /// are now (invoked with zero kernel locks held; this is the call a lookup makes).
+    /// The kernel applies a `Fresh` answer after the call returns, in the order calls
+    /// return: a backing that must order it against its own `setattr` does so itself.
+    fn revalidate_with_attrs(&self, thread: &RegisteredThread, ino: u64) -> Revalidated {
+        self.revalidate(thread, ino).into()
     }
 
     /// Returns `true` if symlink targets may be resolved dynamically via [`Self::dynamic_readlink`]
@@ -2159,6 +2199,27 @@ impl Filesystem {
         Ok(*guard.read(&self.inode_meta))
     }
 
+    fn apply_backing_attrs(&self, inode: Handle<Inode>, attrs: BackingAttrs) {
+        let _ = self.update_inode_meta(inode, |m| {
+            m.mode = (m.mode & S_IFMT) | (attrs.mode & !S_IFMT);
+            m.uid = attrs.uid;
+            m.gid = attrs.gid;
+            m.nlink = attrs.nlink;
+            if (m.mode & S_IFMT) == S_IFDIR {
+                m.size = attrs.size;
+            }
+            if let Some(ts) = attrs.atime_ns {
+                m.atime_ns = ts;
+            }
+            if let Some(ts) = attrs.mtime_ns {
+                m.mtime_ns = ts;
+            }
+            if let Some(ts) = attrs.ctime_ns {
+                m.ctime_ns = ts;
+            }
+        });
+    }
+
     /// Mutate `InodeMeta` under `LockLevel::FileContent` and synchronize atomic fast columns.
     pub fn update_inode_meta<R>(
         &self,
@@ -2373,8 +2434,16 @@ impl Filesystem {
 
             if let Some((child, child_inode, child_seq)) = cached_hit {
                 let valid = if let Some(backing) = &self.backing {
-                    self.read_inode_meta(child_inode)
-                        .is_ok_and(|m| backing.revalidate(thread, m.ino))
+                    self.read_inode_meta(child_inode).is_ok_and(|m| {
+                        match backing.revalidate_with_attrs(thread, m.ino) {
+                            Revalidated::Valid => true,
+                            Revalidated::Stale => false,
+                            Revalidated::Fresh(attrs) => {
+                                self.apply_backing_attrs(child_inode, attrs);
+                                true
+                            }
+                        }
+                    })
                 } else {
                     true
                 };
