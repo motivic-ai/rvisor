@@ -3162,7 +3162,15 @@ impl VolumeService {
 
             let mut node = dir;
             for (i, segment) in rel_path.iter().enumerate() {
-                let child = node.entries.get(segment).map(|id| &vol.inodes[id]);
+                let child = node
+                    .entries
+                    .get(segment)
+                    .map(|id| {
+                        vol.inodes
+                            .get(id)
+                            .ok_or_else(|| VolumeError::NotFound(format!("inode {id}")))
+                    })
+                    .transpose()?;
                 let last = i + 1 == rel_path.len();
                 // A batched rmdir can remove an existing empty directory. A nonempty
                 // directory can only be emptied under a lease covering the child itself.
@@ -3622,13 +3630,15 @@ fn validate_import<'a>(
             let existing = created_names
                 .get(&key)
                 .or_else(|| vol.inodes.get(&parent)?.entries.get(name))
-                .map(|&inode| {
-                    let (kind, size) = changed_inodes.get(&inode).copied().unwrap_or_else(|| {
-                        let attr = &vol.inodes[&inode].attr;
-                        (attr.kind, attr.size)
-                    });
-                    (inode, kind, size)
-                });
+                .map(|&inode| match changed_inodes.get(&inode) {
+                    Some(&(kind, size)) => Ok((inode, kind, size)),
+                    None => vol
+                        .inodes
+                        .get(&inode)
+                        .map(|node| (inode, node.attr.kind, node.attr.size))
+                        .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}"))),
+                })
+                .transpose()?;
             let last = i + 1 == path.len();
             let (inode, old_size) = match existing {
                 Some((inode, FileKind::Directory, _)) if !last => {
@@ -3729,7 +3739,10 @@ fn apply_import(
             .and_then(|d| d.entries.get(file_name).copied());
 
         if let Some(old_ino) = existing {
-            let existing = &vol.inodes[&old_ino];
+            let existing = vol
+                .inodes
+                .get(&old_ino)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {old_ino}")))?;
             if existing.attr.kind == FileKind::Symlink {
                 return Err(VolumeError::AlreadyExists(format!("{cur_dir}/{file_name}")));
             }
@@ -6553,6 +6566,14 @@ mod tests {
         assert!(compare(&aliased, &[("a", 0), ("c", 1), ("b", 1)]).is_err());
         apply_import(&mut aliased, ROOT_INODE, 1, &[file("a", 0)]).unwrap();
         assert!(compare(&aliased, &[("a", 1), ("b", 1)]).is_ok());
+
+        let mut dangling = VolumeState::new(VolumeConfig::default(), 1, CowVolumeTree::default());
+        let root = dangling.inodes.get_mut(&ROOT_INODE).unwrap();
+        root.entries.insert("b".into(), u64::MAX);
+        let missing = VolumeError::NotFound(format!("inode {}", u64::MAX)).to_string();
+        for key in ["b", "b/child"] {
+            assert_eq!(compare(&dangling, &[(key, 0)]), Err(missing.clone()));
+        }
     }
 
     struct ToggleLeaderLog {
@@ -6703,6 +6724,52 @@ mod tests {
         let state = reopened.state.lock().unwrap();
         assert_eq!(state.volumes[&1].next_inode, u64::MAX);
         assert!(state.volumes[&1].inodes[&ROOT_INODE].entries.is_empty());
+    }
+
+    #[test]
+    fn import_through_an_entry_whose_inode_is_missing_is_refused_before_appending() {
+        let log = Arc::new(LocalWalVolumeLog::in_memory());
+        let svc = VolumeService::open(
+            Arc::new(MemoryStore::new()),
+            log.clone(),
+            Arc::new(ManualClock::new(1)),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        {
+            let mut state = svc.state.lock().unwrap();
+            let vol = state.volumes.get_mut(&1).unwrap();
+            let root = vol.inodes.get_mut(&ROOT_INODE).unwrap();
+            root.entries.insert("b".into(), u64::MAX);
+        }
+        let before = log.last_index();
+        for key in ["b/child", "b"] {
+            let result = svc.execute(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 0,
+                request: VolumeRequest::ImportBucketPrefix {
+                    volume_id: 1,
+                    grant_id: 1,
+                    bucket: "b".into(),
+                    prefix: String::new(),
+                    target_dir: ROOT_INODE,
+                    eager: false,
+                    objects: vec![ImportedBucketObject {
+                        key: key.into(),
+                        size: 0,
+                        pin: crate::proto::ExternalPin::ETag("empty".into()),
+                        mtime_unix_ms: 1,
+                    }],
+                },
+            });
+            assert!(
+                matches!(result, Err(VolumeError::NotFound(ref msg)) if *msg == format!("inode {}", u64::MAX)),
+                "{key}"
+            );
+            assert_eq!(log.last_index(), before);
+        }
     }
 
     #[test]
