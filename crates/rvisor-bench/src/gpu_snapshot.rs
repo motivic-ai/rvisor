@@ -2387,6 +2387,10 @@ impl ControlWardenSession {
         self.child.inner_mut().id()
     }
 
+    pub(crate) fn set_read_timeout(&mut self, timeout: Duration) {
+        let _ = self.conn.set_read_timeout(Some(timeout));
+    }
+
     pub(crate) fn stderr_summary(&self) -> String {
         self.stderr_lines
             .lock()

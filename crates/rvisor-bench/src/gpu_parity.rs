@@ -1216,7 +1216,7 @@ fn spawn_warden(
 ) -> Result<(ChildGuard, ControlWardenSession), String> {
     let broker_sock = tmp.join(format!("gpuio-{n}.sock"));
     let broker = spawn_gpuio_broker(ctx.broker, &broker_sock)?;
-    let session = ControlWardenSession::spawn(
+    let mut session = ControlWardenSession::spawn(
         ctx.warden,
         &tmp.join(format!("control-{n}.sock")),
         &ctx.image.blob_dir,
@@ -1225,6 +1225,8 @@ fn spawn_warden(
         ctx.driver,
         ctx.gpu_spec,
     )?;
+    // Longer than the warden's own limits, so that a refusal arrives as the warden's message.
+    session.set_read_timeout(STEP_TIMEOUT);
     Ok((broker, session))
 }
 
