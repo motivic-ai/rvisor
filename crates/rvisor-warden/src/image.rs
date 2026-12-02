@@ -60,12 +60,11 @@ pub fn resolve_cold_boot_from_store(
         cwd,
         user,
         export_root,
-        net_policy,
+        net_policy: _,
         volume_mounts,
     } = spec.options;
     let refused: Vec<&str> = [
         (user.is_some(), "user"),
-        (net_policy.is_some(), "net_policy"),
         (!volume_mounts.is_empty(), "volume_mounts"),
     ]
     .into_iter()
@@ -444,9 +443,32 @@ mod tests {
             panic!("a spec with options must be refused");
         };
         assert!(
-            message.ends_with("cannot apply: user, net_policy, volume_mounts"),
+            message.ends_with("cannot apply: user, volume_mounts"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn accepts_a_spec_that_sets_net_policy() {
+        let tmp = TempDir::new("net-policy");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
+
+        let (elf_id, _) = store.put_data(b"\x7fELF-raw-payload").unwrap();
+        let spec = ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/spinloop".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                net_policy: Some(vec![1, 2, 3]),
+                ..Default::default()
+            },
+        };
+        let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+
+        let (resolved, _) = resolve_cold_boot_from_store(&store, &spec_id)
+            .expect("a spec setting net_policy must be accepted by the warden");
+        assert_eq!(resolved.argv, vec![b"/bin/spinloop".to_vec()]);
     }
 
     #[test]
