@@ -23,7 +23,7 @@ use rvisor_kernel_core::kind::{Dentry, FileContent};
 use rvisor_kernel_core::{Host, HostError, HostRegion, LockLevel, RegionId, init_host};
 use rvisor_kernel_fs::{
     AttrContext, AttrNotifier, AttrReadMode, AttrTree, BackingEntry, CreateInodeSpec,
-    EventCounterAttr, FD_CLOEXEC, FdTable, FileDescDropAction, FileDescSpec, FileKind,
+    EventCounterAttr, ExternalPin, FD_CLOEXEC, FdTable, FileDescDropAction, FileDescSpec, FileKind,
     FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking, FsBudget, GcCandidateHook,
     GcKill, LookupFlags, MemFs, MountFlags, NAME_MAX, O_CLOEXEC, OpenFlags, PollEvents, PollPin,
     RENAME_NOREPLACE, ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFDIR, S_IFLNK, S_IFMT,
@@ -2486,7 +2486,10 @@ fn try_pin_external_nonzero_fails_at_zero_external_pins_while_try_pin_external_s
     {
         let pin = thread.pin();
         // While externally rooted (`ext == 1`), `try_pin_external_nonzero` succeeds (`1 -> 2`).
-        assert!(vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert_eq!(
+            vfs.file_table().try_pin_external_nonzero(&pin, h),
+            ExternalPin::Pinned
+        );
         let c = vfs.file_table().pin_counts(&pin, h).unwrap();
         assert_eq!((c.external_pins, c.inflight_count), (2, 0));
         assert_eq!(
@@ -2505,7 +2508,10 @@ fn try_pin_external_nonzero_fails_at_zero_external_pins_while_try_pin_external_s
         assert_eq!((c.external_pins, c.inflight_count, c.dead), (0, 1, false));
 
         // With `external_pins == 0` and `inflight_count == 1`, `try_pin_external_nonzero` MUST fail.
-        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert_eq!(
+            vfs.file_table().try_pin_external_nonzero(&pin, h),
+            ExternalPin::Gone
+        );
         let c_after = vfs.file_table().pin_counts(&pin, h).unwrap();
         assert_eq!(c_after.external_pins, 0);
 
@@ -2515,7 +2521,10 @@ fn try_pin_external_nonzero_fails_at_zero_external_pins_while_try_pin_external_s
         assert_eq!((c_pinned.external_pins, c_pinned.inflight_count), (1, 1));
 
         // Once back at `external_pins == 1`, `try_pin_external_nonzero` succeeds again.
-        assert!(vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert_eq!(
+            vfs.file_table().try_pin_external_nonzero(&pin, h),
+            ExternalPin::Pinned
+        );
         assert_eq!(
             vfs.file_table().unpin_external(&pin, h),
             FileDescDropAction::Alive
@@ -2530,11 +2539,76 @@ fn try_pin_external_nonzero_fails_at_zero_external_pins_while_try_pin_external_s
             vfs.file_table().remove_inflight(&pin, h),
             FileDescDropAction::ReleaseNow
         );
-        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert_eq!(
+            vfs.file_table().try_pin_external_nonzero(&pin, h),
+            ExternalPin::Gone
+        );
         assert!(!vfs.file_table().try_pin_external(&pin, h));
     }
     vfs.file_table()
         .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+/// At the maximum external pin count every increment refuses and changes nothing:
+/// lookups and `dup` answer `EMFILE`, and a table clone rolls back what it had pinned.
+#[test]
+fn external_pin_count_refuses_at_its_maximum() {
+    const MAX: u32 = (1 << 31) - 1;
+    let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
+    let fds = FdTable::with_default_limit();
+    let anon = |id| {
+        vfs.create_anon_fd(&thread, &fds, FileKind::UNIX_SOCKET, OpenFlags::RDWR, id, 0)
+            .unwrap()
+    };
+    let (other_fd, fd, spare_fd) = (anon(1), anon(2), anon(3));
+    let handle = |fd| {
+        let pinned = fds.get_and_pin(&thread, vfs.file_table(), fd).unwrap();
+        let h = pinned.handle();
+        vfs.unpin_file(&thread, pinned);
+        h
+    };
+    let (other, h, spare) = (handle(other_fd), handle(fd), handle(spare_fd));
+    let external = |h| {
+        let pin = thread.pin();
+        vfs.file_table().pin_counts(&pin, h).unwrap().external_pins
+    };
+
+    {
+        let pin = thread.pin();
+        let files = vfs.file_table();
+        files.set_external_pins_for_test(&pin, h, MAX - 1);
+        assert_eq!(files.try_pin_external_nonzero(&pin, h), ExternalPin::Pinned);
+        assert_eq!(files.try_pin_external_nonzero(&pin, h), ExternalPin::Full);
+        assert!(!files.try_pin_external(&pin, h));
+        assert!(files.add_inflight(&pin, h));
+        assert!(!files.transfer_inflight_to_external(&pin, h));
+        assert_eq!(files.remove_inflight(&pin, h), FileDescDropAction::Alive);
+    }
+    assert_eq!(external(h), MAX);
+
+    assert_eq!(
+        fds.get_and_pin(&thread, vfs.file_table(), fd).err(),
+        Some(Errno::EMFILE)
+    );
+    assert_eq!(vfs.dup(&thread, &fds, fd), Err(Errno::EMFILE));
+    assert_eq!(vfs.dup2(&thread, &fds, fd, spare_fd), Err(Errno::EMFILE));
+    assert_eq!(vfs.dup3(&thread, &fds, fd, spare_fd, 0), Err(Errno::EMFILE));
+    assert_eq!(handle(spare_fd), spare, "dup2 left its target in place");
+    assert_eq!(
+        fds.clone_table(&thread, vfs.file_table()).err(),
+        Some(Errno::EMFILE)
+    );
+    assert_eq!((external(other), external(h), external(spare)), (1, MAX, 1));
+
+    {
+        let pin = thread.pin();
+        vfs.file_table().set_external_pins_for_test(&pin, h, 1);
+    }
+    let child = fds.clone_table(&thread, vfs.file_table()).unwrap();
+    assert_eq!((external(other), external(h), external(spare)), (2, 2, 2));
+    vfs.close_all_fds(&thread, &child);
+    vfs.close_all_fds(&thread, &fds);
     vfs.unpin_fs_context(&thread, ctx);
 }
 
@@ -2581,7 +2655,10 @@ fn get_and_pin_refuses_a_slot_whose_description_has_no_external_pin() {
     {
         let pin = thread.pin();
         assert_eq!(vfs.file_table().try_pin_poll(&pin, h), PollPin::Pinned);
-        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert_eq!(
+            vfs.file_table().try_pin_external_nonzero(&pin, h),
+            ExternalPin::Gone
+        );
     }
     assert_eq!(
         fds.get_and_pin(&thread, vfs.file_table(), fd).err(),
@@ -2674,7 +2751,10 @@ fn poll_pins_are_counted_apart_and_the_description_is_released_exactly_once() {
     assert_eq!(released(), 0);
     {
         let pin = thread.pin();
-        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert_eq!(
+            vfs.file_table().try_pin_external_nonzero(&pin, h),
+            ExternalPin::Gone
+        );
     }
     vfs.unpin_file_poll(&thread, h);
     assert_eq!(released(), 1);

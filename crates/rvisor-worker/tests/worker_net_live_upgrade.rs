@@ -39,11 +39,14 @@ use rvisor_worker::live_upgrade::{
     WorkerUpgradeCoordinator, WorkerUpgradeState, recv_handover_ack, send_handover_ack,
     send_handover_request,
 };
-use rvisor_worker::net::{EgressUplinkMode, NetConfig, WorkerNet};
+use rvisor_worker::net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
 use rvisor_worker_switch::{
-    CidrProto, CidrRule, EgressPolicy, IpCidr, NetPolicySpec, NonceGenerator, PortRange,
-    RuleAction, ShmNicError, SwitchUpgradeError, TunnelCrypto, TunnelHeader, WardenNicDriver,
-    WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, encode_tunnel_datagram,
+    CidrProto, CidrRule, EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
+    ManualClock, MockUpstreamResolver, NetPolicySpec, NicFrame, NonceGenerator, PortRange,
+    RateLimits, RuleAction, SandboxRegistration, SharedMemNicPort, ShmNicError, Switch,
+    SwitchConfig, SwitchUpgradeError, TunnelCrypto, TunnelHeader, UdpTunnelTransport,
+    WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump,
+    build_ipv6_udp_packet, derive_subkey, encode_tunnel_datagram,
 };
 
 struct TempDirGuard {
@@ -158,6 +161,10 @@ struct AttachedSandbox {
     pump: WardenShmNicPump,
 }
 
+/// Every sandbox of these tests is in one mesh: a job's home network is its own, so two of
+/// them reach each other only through a mesh both are in.
+const TEST_MESH: u64 = rvisor_protocol::MESH_ID_BIT | 1;
+
 fn attach_live_sandbox(
     net: &WorkerNet,
     tmp: &Path,
@@ -178,6 +185,8 @@ fn attach_live_sandbox(
     net.attach(
         job_id,
         None,
+        0,
+        [TEST_MESH, 0, 0, 0],
         epoch,
         lease_deadline,
         &sock_path,
@@ -829,6 +838,84 @@ fn fail_closed_on_mismatched_tunnel_key_rolls_back_cleanly() {
     drop(sb_a);
     drop(sb_b);
     active_net.stop();
+}
+
+#[test]
+fn standby_refuses_legacy_tenant_network_and_active_keeps_forwarding() {
+    let tenant_id = 9;
+    let job_id = JobId::new(0, 8);
+    // A future job (0, 9) in another tenant would share the legacy home network.
+    assert_eq!(JobId::new(0, 9).private_network_id(), Some(tenant_id));
+
+    let cfg = NetConfig::default();
+    let worker_id = 79;
+    let region_id = 3;
+    let tunnel_key = [0x55; 32];
+    for network_id in [tenant_id, job_id.private_network_id().unwrap()] {
+        let active = Switch::new(
+            SwitchConfig::new(
+                worker_id,
+                region_id,
+                tunnel_key,
+                derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
+            ),
+            Arc::new(UdpTunnelTransport::bind(cfg.tunnel_bind).unwrap()),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            Arc::new(ManualClock::new(0)),
+            None,
+        )
+        .unwrap();
+        let (port, mut warden) = SharedMemNicPort::pair().unwrap();
+        let ip = active
+            .register_sandbox(SandboxRegistration {
+                job_id,
+                tenant_id,
+                network_id,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: 60_000,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port),
+                imported_state: None,
+            })
+            .unwrap();
+        let (tx, rx) = UnixStream::pair().unwrap();
+        active.send_upgrade_prepare(&tx).unwrap();
+        let prepared =
+            StandbyWorkerNet::prepare_from_peer(&cfg, worker_id, region_id, tunnel_key, &rx);
+
+        if network_id == tenant_id {
+            let err = prepared
+                .err()
+                .expect("standby accepted the legacy tenant network");
+            assert!(
+                matches!(
+                    err,
+                    SwitchUpgradeError::HomeNetworkMismatch { job_id: id, network_id: n }
+                        if id == job_id && n == tenant_id
+                ),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("home network 9"), "{err}");
+            assert_eq!(active.registered_sandbox_count(), 1);
+            let frame =
+                NicFrame::new_ip(build_ipv6_udp_packet(ip, ip, 4000, 5000, b"after refusal"));
+            warden.tx_send(&frame).unwrap();
+            active.poll_once();
+            assert_eq!(warden.try_recv().unwrap().payload, frame.payload);
+        } else {
+            assert_eq!(
+                prepared
+                    .expect("standby accepts the job's private network")
+                    .shm_port_count(),
+                1
+            );
+        }
+    }
 }
 
 fn assert_switch_timeout_error(err: UpgradeError) {

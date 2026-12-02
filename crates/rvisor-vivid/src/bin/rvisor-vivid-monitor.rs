@@ -21,6 +21,7 @@ fn main() -> ExitCode {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64_linux {
     use std::ffi::OsString;
+    use std::fmt::Write;
     use std::path::PathBuf;
     use std::process::ExitCode;
 
@@ -71,7 +72,7 @@ mod x86_64_linux {
                         "rvisor-vivid-monitor: userfaultfd: could not open kernel-mode userfaultfd: {err}"
                     );
                 }
-                print!("{}", probe_line(kvm.is_ok(), userfaultfd.is_ok()));
+                print!("{}", probe_line(kvm.ok(), userfaultfd.is_ok()));
                 ExitCode::SUCCESS
             }
             Ok(Action::Run(config)) => match run_monitor(&config) {
@@ -88,12 +89,20 @@ mod x86_64_linux {
         }
     }
 
-    fn probe_line(kvm: bool, userfaultfd: bool) -> String {
-        format!(
-            "kvm={} userfaultfd={} arch=x86_64\n",
-            u8::from(kvm),
+    fn probe_line(view: Option<[u8; 32]>, userfaultfd: bool) -> String {
+        let mut line = format!(
+            "kvm={} userfaultfd={} arch=x86_64",
+            u8::from(view.is_some()),
             u8::from(userfaultfd)
-        )
+        );
+        if let Some(digest) = view {
+            line.push_str(" view=");
+            for byte in digest {
+                write!(line, "{byte:02x}").expect("write to string");
+            }
+        }
+        line.push('\n');
+        line
     }
 
     fn usage_text() -> &'static str {
@@ -108,6 +117,7 @@ Required (unless --job-dir supplies socket and journal defaults):
 Optional:
   --job-dir <dir>           Default --control-socket to <dir>/warden.sock and
                             --exit-journal to <dir>/exit.journal
+  --initrd <path>           Uncompressed cpio initial RAM disk
   --root-disk <path>        Writable root disk image (opened read-write, never created)
   --vcpus <n>               Number of vCPUs (default: 1, range: 1..=254)
   --memory-mib <n>          Guest RAM in MiB (default: 256, min: 32, even)
@@ -136,6 +146,7 @@ Optional:
         let mut control_socket: Option<PathBuf> = None;
         let mut exit_journal: Option<PathBuf> = None;
         let mut kernel: Option<PathBuf> = None;
+        let mut initrd: Option<PathBuf> = None;
         let mut root_disk: Option<PathBuf> = None;
         let mut vcpus: Option<u8> = None;
         let mut memory_mib: Option<u64> = None;
@@ -177,6 +188,10 @@ Optional:
                 "--kernel" => {
                     let val = take_path(flag, inline_val, &mut iter)?;
                     set_once(&mut kernel, val, flag)?;
+                }
+                "--initrd" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut initrd, val, flag)?;
                 }
                 "--root-disk" => {
                     let val = take_path(flag, inline_val, &mut iter)?;
@@ -249,6 +264,7 @@ Optional:
             control_socket,
             exit_journal,
             kernel,
+            initrd,
             root_disk,
             vcpus: vcpus.unwrap_or(DEFAULT_VCPUS),
             memory_mib: memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
@@ -317,13 +333,18 @@ Optional:
 
         #[test]
         fn probe_formats_each_capability_independently() {
-            for (kvm, userfaultfd, line) in [
-                (false, false, "kvm=0 userfaultfd=0 arch=x86_64\n"),
-                (false, true, "kvm=0 userfaultfd=1 arch=x86_64\n"),
-                (true, false, "kvm=1 userfaultfd=0 arch=x86_64\n"),
-                (true, true, "kvm=1 userfaultfd=1 arch=x86_64\n"),
-            ] {
-                assert_eq!(probe_line(kvm, userfaultfd), line);
+            let digest = std::array::from_fn(|i| i as u8);
+            let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+            for userfaultfd in [false, true] {
+                let uffd = u8::from(userfaultfd);
+                assert_eq!(
+                    probe_line(None, userfaultfd),
+                    format!("kvm=0 userfaultfd={uffd} arch=x86_64\n")
+                );
+                assert_eq!(
+                    probe_line(Some(digest), userfaultfd),
+                    format!("kvm=1 userfaultfd={uffd} arch=x86_64 view={hex}\n")
+                );
             }
         }
 
@@ -336,6 +357,8 @@ Optional:
                 "/tmp/s.exit",
                 "--kernel",
                 "/tmp/vmlinux",
+                "--initrd",
+                "boot.cpio",
                 "--root-disk=/tmp/rootfs.ext4",
                 "--vcpus",
                 "2",
@@ -352,6 +375,7 @@ Optional:
             assert_eq!(cfg.control_socket, PathBuf::from("/tmp/s.sock"));
             assert_eq!(cfg.exit_journal, PathBuf::from("/tmp/s.exit"));
             assert_eq!(cfg.kernel, PathBuf::from("/tmp/vmlinux"));
+            assert_eq!(cfg.initrd, Some(PathBuf::from("boot.cpio")));
             assert_eq!(cfg.root_disk, Some(PathBuf::from("/tmp/rootfs.ext4")));
             assert_eq!(cfg.vcpus, 2);
             assert_eq!(cfg.memory_mib, 128);
@@ -367,12 +391,21 @@ Optional:
             };
             assert_eq!(cfg.control_socket, PathBuf::from("/run/job1/warden.sock"));
             assert_eq!(cfg.exit_journal, PathBuf::from("/run/job1/exit.journal"));
+            assert_eq!(cfg.initrd, None);
             assert_eq!(cfg.vcpus, DEFAULT_VCPUS);
             assert_eq!(cfg.memory_mib, DEFAULT_MEMORY_MIB);
         }
 
         #[test]
         fn rejects_bad_flags() {
+            for flags in [
+                &["--initrd"][..],
+                &["--initrd="],
+                &["--initrd=a", "--initrd=b"],
+            ] {
+                let err = parse_args(args(flags)).err().unwrap();
+                assert!(err.contains("--initrd"));
+            }
             let err = parse_args(args(&["--blob-dir", "/tmp"])).err().unwrap();
             assert!(err.contains("--blob-dir"));
 
