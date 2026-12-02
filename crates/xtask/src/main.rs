@@ -1515,7 +1515,8 @@ fn download_pinned_within(
     dst: &Path,
     limits: &[&str],
 ) -> Result<(), String> {
-    if has_digest(dst, sha256)? {
+    // Only a hit counts here: a file that another run removes under this read is settled below.
+    if matches!(has_digest(dst, sha256), Ok(true)) {
         return Ok(());
     }
     if let Some(dir) = dst.parent() {
@@ -3135,14 +3136,21 @@ mod tests {
         download_pinned_from(&[&url("missing")], sha256, &dst).unwrap();
 
         use std::os::unix::fs::PermissionsExt;
+        struct Writable<'a>(&'a Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
         let seeded = dir.join("seeded");
         fs::create_dir(&seeded).unwrap();
         let cached = seeded.join("cached");
         fs::write(&cached, b"hello\n").unwrap();
-        let mode = |m| fs::set_permissions(&seeded, fs::Permissions::from_mode(m)).unwrap();
-        mode(0o555);
-        let reused = download_pinned_from(&[&url("missing")], sha256, &cached);
-        mode(0o755);
+        let reused = {
+            let _writable_again = Writable(&seeded);
+            fs::set_permissions(&seeded, fs::Permissions::from_mode(0o555)).unwrap();
+            download_pinned_from(&[&url("missing")], sha256, &cached)
+        };
         reused.unwrap();
         assert!(!download_lock_path(&cached).exists());
 
