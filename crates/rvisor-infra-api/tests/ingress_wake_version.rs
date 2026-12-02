@@ -550,13 +550,32 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
     assert_eq!(json_u64(&l_set.body, "hold_timeout_ms"), Some(12_500));
     assert_eq!(json_u64(&l_set.body, "max_held"), Some(32));
 
-    // 3. Updating via PUT with only one setting keeps that one and omits the other.
-    let r_one = http_req(
+    // 3. Updating via PUT with an omitted optional field inherits it; explicit `null` clears it.
+    let r_inherit = http_req(
         addr,
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
         r#"{"hostname":"held.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-held","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":7500,"replicas":[]}}"#,
+    );
+    assert_eq!(r_inherit.status, 201, "body={}", r_inherit.body);
+    let l_inherit = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(l_inherit.status, 200, "body={}", l_inherit.body);
+    assert_eq!(json_u64(&l_inherit.body, "hold_timeout_ms"), Some(7_500));
+    assert_eq!(json_u64(&l_inherit.body, "max_held"), Some(32));
+
+    let r_one = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"held.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-held","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":7500,"max_held":null,"replicas":[]}}"#,
     );
     assert_eq!(r_one.status, 201, "body={}", r_one.body);
     let l_one = http_req(
@@ -1625,4 +1644,336 @@ fn version_long_poll_mismatched_epoch_succeeds_when_waiter_limit_exhausted() {
     let r2 = w2.join().expect("w2");
     assert_eq!(r1.status, 200, "r1={}", r1.body);
     assert_eq!(r2.status, 200, "r2={}", r2.body);
+}
+
+// ============================================================================
+// 5. Service-scoped replica pool state across multiple hostnames (Issue #1750)
+// ============================================================================
+
+#[test]
+fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delete_resets() {
+    let tenants = TenantRegistry::new();
+    for (tid, name) in [(10u64, "tenant-a"), (20u64, "tenant-b")] {
+        tenants
+            .create_tenant(TenantRecord::new(tid, name, TenantQuotaMode::HomeShard))
+            .unwrap();
+    }
+    let key_a = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let key_b = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
+
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants)
+    .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap());
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    // 1. Create hostname A with full non-default pool settings and one replica.
+    let create_a = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-shared","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19301","state":"ready","reported_load_score":3}]}}"#,
+    );
+    assert_eq!(create_a.status, 201, "body={}", create_a.body);
+
+    // 2. Add second hostname B omitting every optional pool field: must inherit all members and settings.
+    let create_b = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-shared"}}"#,
+    );
+    assert_eq!(create_b.status, 201, "body={}", create_b.body);
+    let v_b = json_u64(&create_b.body, "directory_version").unwrap();
+
+    let lookup = |host: &str| {
+        http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!("/v1/ingress/lookup?host={host}"),
+            "",
+        )
+    };
+    let la = lookup("a.apps.rvisor.local");
+    let lb = lookup("b.apps.rvisor.local");
+    assert_eq!(la.status, 200, "la={}", la.body);
+    assert_eq!(lb.status, 200, "lb={}", lb.body);
+    assert_eq!(json_u64(&la.body, "directory_version"), Some(v_b));
+    assert_eq!(json_u64(&lb.body, "directory_version"), Some(v_b));
+    for resp in [&la.body, &lb.body] {
+        assert!(resp.contains(r#""endpoint":"127.0.0.1:19301""#), "{resp}");
+        assert!(resp.contains(r#""kind":"least_in_flight""#), "{resp}");
+        assert!(resp.contains(r#""scale_from_zero":true"#), "{resp}");
+        assert_eq!(json_u64(resp, "drain_timeout_ms"), Some(12345));
+        assert_eq!(json_u64(resp, "hold_timeout_ms"), Some(9000));
+        assert_eq!(json_u64(resp, "max_held"), Some(24));
+        assert_eq!(json_str(resp, "auth_mode").as_deref(), Some("public"));
+    }
+
+    // 3. Upsert through B with [r1, r2]: one version bump updates both A and B.
+    let up_b = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-shared","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19301","state":"ready"},{"job_id":"0:2","endpoint":"127.0.0.1:19302","state":"ready"}]}}"#,
+    );
+    assert_eq!(up_b.status, 201, "body={}", up_b.body);
+    let v_up = json_u64(&up_b.body, "directory_version").unwrap();
+    assert_eq!(v_up, v_b + 1);
+    let la2 = lookup("a.apps.rvisor.local");
+    let lb2 = lookup("b.apps.rvisor.local");
+    assert_eq!(json_u64(&la2.body, "directory_version"), Some(v_up));
+    assert_eq!(json_u64(&lb2.body, "directory_version"), Some(v_up));
+    for resp in [&la2.body, &lb2.body] {
+        assert!(resp.contains(r#""endpoint":"127.0.0.1:19301""#), "{resp}");
+        assert!(resp.contains(r#""endpoint":"127.0.0.1:19302""#), "{resp}");
+        assert!(resp.contains(r#""kind":"least_in_flight""#), "{resp}");
+        assert_eq!(json_u64(resp, "hold_timeout_ms"), Some(9000));
+        assert_eq!(json_u64(resp, "max_held"), Some(24));
+        assert_eq!(json_str(resp, "auth_mode").as_deref(), Some("public"));
+    }
+
+    // 4. Changing each pool field through one hostname is visible through the other.
+    let patch_via = |host: &str, extra: &str| {
+        let body = format!(
+            r#"{{"hostname":"{host}","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-shared",{extra}}}}}"#
+        );
+        let r = http_req(addr, Some(ADMIN_KEY), "PUT", "/v1/ingress/routes", &body);
+        assert_eq!(r.status, 201, "host={host} extra={extra} body={}", r.body);
+    };
+    patch_via(
+        "a.apps.rvisor.local",
+        r#""balancing_policy":{"kind":"bounded_consistent_hash","key":"hdr","load_bound":140}"#,
+    );
+    assert!(
+        lookup("b.apps.rvisor.local")
+            .body
+            .contains(r#""key":"hdr""#)
+    );
+    patch_via("b.apps.rvisor.local", r#""scale_from_zero":false"#);
+    assert!(
+        lookup("a.apps.rvisor.local")
+            .body
+            .contains(r#""scale_from_zero":false"#)
+    );
+    patch_via("a.apps.rvisor.local", r#""drain_timeout_ms":7777"#);
+    assert_eq!(
+        json_u64(&lookup("b.apps.rvisor.local").body, "drain_timeout_ms"),
+        Some(7777)
+    );
+    patch_via("b.apps.rvisor.local", r#""hold_timeout_ms":4500"#);
+    assert_eq!(
+        json_u64(&lookup("a.apps.rvisor.local").body, "hold_timeout_ms"),
+        Some(4500)
+    );
+    patch_via("a.apps.rvisor.local", r#""max_held":12"#);
+    assert_eq!(
+        json_u64(&lookup("b.apps.rvisor.local").body, "max_held"),
+        Some(12)
+    );
+    patch_via("b.apps.rvisor.local", r#""auth_mode":"bearer_token""#);
+    assert_eq!(
+        json_str(&lookup("a.apps.rvisor.local").body, "auth_mode").as_deref(),
+        Some("bearer_token")
+    );
+    patch_via("a.apps.rvisor.local", r#""network_id":77"#);
+    assert_eq!(
+        json_u64(&lookup("b.apps.rvisor.local").body, "network_id"),
+        Some(77)
+    );
+
+    // 5. Explicit `"replicas": []` empties both hostnames (also works for tenant caller
+    //    omitting `network_id`).
+    let empty_resp = http_req(
+        addr,
+        Some(&key_a),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-shared","replicas":[]}}"#,
+    );
+    assert_eq!(empty_resp.status, 201, "body={}", empty_resp.body);
+    for host in ["a.apps.rvisor.local", "b.apps.rvisor.local"] {
+        let resp = lookup(host);
+        assert!(
+            resp.body.contains(r#""replicas":[]"#),
+            "host={host} {}",
+            resp.body
+        );
+    }
+
+    // 6. Another tenant still cannot use `svc-shared` (with omitted or explicit fields).
+    let hijack = http_req(
+        addr,
+        Some(&key_b),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"evil.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-shared"}}"#,
+    );
+    assert_eq!(hijack.status, 403, "body={}", hijack.body);
+
+    // 7. Deleting one hostname keeps the other with the same pool state.
+    let del_a = http_req(
+        addr,
+        Some(&key_a),
+        "DELETE",
+        "/v1/ingress/routes?host=a.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(del_a.status, 200, "body={}", del_a.body);
+    assert_eq!(lookup("a.apps.rvisor.local").status, 404);
+    let lb_after_del = lookup("b.apps.rvisor.local");
+    assert_eq!(lb_after_del.status, 200, "body={}", lb_after_del.body);
+    assert_eq!(json_u64(&lb_after_del.body, "drain_timeout_ms"), Some(7777));
+    assert_eq!(json_u64(&lb_after_del.body, "hold_timeout_ms"), Some(4500));
+    assert_eq!(json_u64(&lb_after_del.body, "max_held"), Some(12));
+
+    // 8. Deleting the last hostname removes the service's state; re-creating starts from defaults.
+    let del_b = http_req(
+        addr,
+        Some(&key_a),
+        "DELETE",
+        "/v1/ingress/routes?host=b.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(del_b.status, 200, "body={}", del_b.body);
+    assert_eq!(lookup("b.apps.rvisor.local").status, 404);
+
+    let recreate = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"c.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-shared"}}"#,
+    );
+    assert_eq!(recreate.status, 201, "body={}", recreate.body);
+    let lc = lookup("c.apps.rvisor.local");
+    assert_eq!(lc.status, 200, "body={}", lc.body);
+    assert!(lc.body.contains(r#""kind":"round_robin""#), "{}", lc.body);
+    assert!(
+        lc.body.contains(r#""scale_from_zero":false"#),
+        "{}",
+        lc.body
+    );
+    assert_eq!(json_u64(&lc.body, "drain_timeout_ms"), Some(10_000));
+    assert!(!lc.body.contains("hold_timeout_ms"), "{}", lc.body);
+    assert!(!lc.body.contains("max_held"), "{}", lc.body);
+    assert!(lc.body.contains(r#""replicas":[]"#), "{}", lc.body);
+    assert_eq!(
+        json_str(&lc.body, "auth_mode").as_deref(),
+        Some("bearer_token")
+    );
+    assert_eq!(json_u64(&lc.body, "network_id"), Some(10));
+}
+
+#[test]
+fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
+    let (api, _) = start_api(None);
+    let addr = api.local_addr();
+
+    // Register cold service on A, then attach B omitting pool fields.
+    let r_a = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","scale_from_zero":true,"replicas":[]}}"#,
+    );
+    assert_eq!(r_a.status, 201, "body={}", r_a.body);
+    let r_b = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake"}}"#,
+    );
+    assert_eq!(r_b.status, 201, "body={}", r_b.body);
+
+    // Park a blocking wakeup naming hostname A, then write a ready replica through hostname B.
+    let wake_stream = connect_and_send_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-multi-wake","hostname":"wake-a.apps.rvisor.local","timeout_ms":2000,"wait":true}"#,
+        Duration::from_secs(5),
+    );
+    let wake_handle = thread::spawn(move || read_http_resp(wake_stream));
+    wait_for_wake_demand(&api, "svc-multi-wake", Duration::from_secs(5));
+
+    let write_b = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"0:41","endpoint":"127.0.0.1:19401","state":"ready"}]}}"#,
+    );
+    assert_eq!(write_b.status, 201, "body={}", write_b.body);
+
+    let wake_a = wake_handle.join().unwrap();
+    assert_eq!(wake_a.status, 200, "wake via A failed: {}", wake_a.body);
+    assert!(
+        wake_a.body.contains(r#""endpoint":"127.0.0.1:19401""#),
+        "body={}",
+        wake_a.body
+    );
+
+    // Immediate wake via either hostname sees the same member.
+    for host in ["wake-a.apps.rvisor.local", "wake-b.apps.rvisor.local"] {
+        let w = http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            &format!(
+                r#"{{"service_id":"svc-multi-wake","hostname":"{host}","timeout_ms":500,"wait":true}}"#
+            ),
+        );
+        assert_eq!(w.status, 200, "host={host} body={}", w.body);
+        assert!(
+            w.body.contains(r#""endpoint":"127.0.0.1:19401""#),
+            "host={host} body={}",
+            w.body
+        );
+    }
+
+    // Empty via A, then write a new ready member via A and verify wake via B finds it.
+    let empty_a = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[]}}"#,
+    );
+    assert_eq!(empty_a.status, 201, "body={}", empty_a.body);
+
+    let write_a = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"0:42","endpoint":"127.0.0.1:19402","state":"ready"}]}}"#,
+    );
+    assert_eq!(write_a.status, 201, "body={}", write_a.body);
+
+    let wake_b = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-multi-wake","hostname":"wake-b.apps.rvisor.local","timeout_ms":500,"wait":true}"#,
+    );
+    assert_eq!(wake_b.status, 200, "wake via B failed: {}", wake_b.body);
+    assert!(
+        wake_b.body.contains(r#""endpoint":"127.0.0.1:19402""#),
+        "body={}",
+        wake_b.body
+    );
 }
