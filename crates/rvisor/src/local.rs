@@ -407,11 +407,20 @@ impl ChildGuard {
         keep_stdin_open: bool,
     ) -> Result<Self, String> {
         let label = label.into();
-        let (out_log, err_log) = match log_dir {
-            Some(dir) => {
-                let (out, err) = open_child_logs(dir, &label)?;
-                (Some(out), Some(err))
-            }
+        let logs = log_dir
+            .map(|dir| open_child_logs(dir, &label))
+            .transpose()?;
+        Self::spawn_with_logs(cmd, label, logs, keep_stdin_open)
+    }
+
+    fn spawn_with_logs(
+        cmd: &mut Command,
+        label: String,
+        logs: Option<(fs::File, fs::File)>,
+        keep_stdin_open: bool,
+    ) -> Result<Self, String> {
+        let (out_log, err_log) = match logs {
+            Some((out, err)) => (Some(out), Some(err)),
             None => (None, None),
         };
         #[cfg(unix)]
@@ -536,24 +545,31 @@ fn open_child_logs(dir: &Path, label: &str) -> Result<(fs::File, fs::File), Stri
     Ok((open("out")?, open("err")?))
 }
 
+const DRAIN_CHUNK_BYTES: usize = 64 * 1024;
+const TAIL_MAX_BYTES: usize = 32 * 1024;
+const TAIL_KEEP_BYTES: usize = 16 * 1024;
+
 fn drain_pipe<R: Read>(pipe: R, sink: Arc<Mutex<String>>, mut log: Option<fs::File>) {
     let mut reader = BufReader::new(pipe);
     let mut raw = Vec::new();
     loop {
         raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
+        match (&mut reader)
+            .take(DRAIN_CHUNK_BYTES as u64)
+            .read_until(b'\n', &mut raw)
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 if let Some(file) = log.as_mut() {
                     let _ = file.write_all(&raw);
                 }
-                let line = String::from_utf8_lossy(&raw);
+                let chunk = String::from_utf8_lossy(&raw);
                 let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.len() > 32 * 1024 {
-                    let cut = guard.ceil_char_boundary(guard.len() - 16 * 1024);
+                guard.push_str(&chunk);
+                if guard.len() > TAIL_MAX_BYTES {
+                    let cut = guard.ceil_char_boundary(guard.len() - TAIL_KEEP_BYTES);
                     guard.drain(..cut);
                 }
-                guard.push_str(&line);
             }
         }
     }
@@ -2406,11 +2422,17 @@ fn start_data_service(
         .arg(&data_addr_file);
 
     // A log file that cannot be opened is an error even when the data service is optional.
-    if let Some(dir) = opts.log_dir.as_deref() {
-        open_child_logs(dir, "rvisor-infra-data")?;
-    }
-    let mut child = match ChildGuard::spawn(&mut cmd, "rvisor-infra-data", opts.log_dir.as_deref())
-    {
+    let logs = opts
+        .log_dir
+        .as_deref()
+        .map(|dir| open_child_logs(dir, "rvisor-infra-data"))
+        .transpose()?;
+    let mut child = match ChildGuard::spawn_with_logs(
+        &mut cmd,
+        "rvisor-infra-data".into(),
+        logs,
+        false,
+    ) {
         Ok(c) => c,
         Err(reason) => {
             if required {
@@ -3411,6 +3433,98 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "true"]);
         assert!(ChildGuard::spawn(&mut cmd, "child", Some(&not_a_dir)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_long_line_without_newline_is_written_in_full_and_tail_stays_bounded() {
+        const ONE_MIB: usize = 1024 * 1024;
+        let tmp = TempDirGuard::new("rvisor-log-dir-long-line").expect("temp dir");
+        let logs = tmp.path().join("logs");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=65536 count=16 2>/dev/null | tr '\\0' 'a'",
+        ]);
+        let mut child = ChildGuard::spawn(&mut cmd, "longline", Some(&logs)).expect("spawn");
+
+        let out_path = logs.join("longline.out");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            if exited && size == ONE_MIB as u64 && !child.stdout_snapshot().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let file_bytes = fs::read(&out_path).expect("read longline.out");
+        assert_eq!(file_bytes.len(), ONE_MIB);
+        assert!(file_bytes.iter().all(|&b| b == b'a'));
+
+        let tail = child.stdout_snapshot();
+        assert!(!tail.is_empty());
+        assert!(
+            tail.len() <= TAIL_MAX_BYTES,
+            "tail exceeded bound: {} > {}",
+            tail.len(),
+            TAIL_MAX_BYTES
+        );
+        assert!(tail.bytes().all(|b| b == b'a'));
+
+        // Verify a >64 KiB line without a newline reaches both file and tail before EOF.
+        struct ChunkedReader {
+            delivered: usize,
+            total: usize,
+            sink: Arc<Mutex<String>>,
+            log_path: PathBuf,
+            saw_mid_flush: bool,
+        }
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.delivered == DRAIN_CHUNK_BYTES {
+                    let file_len = fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
+                    let tail_len = self.sink.lock().unwrap().len();
+                    if file_len == DRAIN_CHUNK_BYTES as u64
+                        && tail_len > 0
+                        && tail_len <= TAIL_MAX_BYTES
+                    {
+                        self.saw_mid_flush = true;
+                    }
+                }
+                if self.delivered >= self.total {
+                    return Ok(0);
+                }
+                let n = buf.len().min(8 * 1024).min(self.total - self.delivered);
+                buf[..n].fill(b'b');
+                self.delivered += n;
+                Ok(n)
+            }
+        }
+
+        let stream_path = tmp.path().join("stream.out");
+        let stream_file = fs::File::create(&stream_path).expect("create stream.out");
+        let sink = Arc::new(Mutex::new(String::new()));
+        let mut reader = ChunkedReader {
+            delivered: 0,
+            total: DRAIN_CHUNK_BYTES * 2,
+            sink: Arc::clone(&sink),
+            log_path: stream_path.clone(),
+            saw_mid_flush: false,
+        };
+        drain_pipe(&mut reader, Arc::clone(&sink), Some(stream_file));
+        assert!(
+            reader.saw_mid_flush,
+            "expected first 64 KiB chunk to flush to file and bounded tail before EOF"
+        );
+        assert_eq!(
+            fs::read(&stream_path).expect("read stream.out").len(),
+            DRAIN_CHUNK_BYTES * 2
+        );
+        let stream_tail = sink.lock().unwrap();
+        assert!(!stream_tail.is_empty());
+        assert!(stream_tail.len() <= TAIL_MAX_BYTES);
     }
 
     #[test]

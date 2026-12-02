@@ -304,7 +304,9 @@ class ChatterChecker:
                         limit=MAX_CARRY_BYTES,
                         line=preview.decode("latin1"),
                     )
-                    self.discarded_partial_bytes += len(self._carry) + rem
+                    abandoned = len(self._carry) + rem
+                    self.discarded_partial_bytes += abandoned
+                    self._discarded_tail = abandoned
                     self._carry.clear()
                     self._carry_start = None
                     self._discarding_partial = True

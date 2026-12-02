@@ -225,6 +225,8 @@ fn platform_is_object_safe_and_uses_region_ids() {
     dyn_plat.get_fp_state(vcpu, &mut fp_buf).unwrap();
     dyn_plat.set_fp_state(vcpu, &fp_buf).unwrap();
 
+    assert_eq!(dyn_plat.reset_vcpu(vcpu), Err(PlatformError::Unsupported));
+
     dyn_plat.set_dirty_tracking(true).unwrap();
     let dirty = dyn_plat.take_dirty().expect("dirty ranges");
     assert_eq!(
