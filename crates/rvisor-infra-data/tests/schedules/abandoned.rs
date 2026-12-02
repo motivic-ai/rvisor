@@ -662,7 +662,9 @@ fn fenced_session_survives_restart_after_delete_sync_failure() {
     restart_before_close_retry(true, true);
 }
 
-fn serve_without_reaper(service: DataService) -> (crate::DataServerHandle, crate::DataClient) {
+pub(super) fn serve_without_reaper(
+    service: DataService,
+) -> (crate::DataServerHandle, crate::DataClient) {
     let server = crate::DataServer::bind(
         crate::ListenEndpoint::Tcp("127.0.0.1:0".into()),
         Arc::new(service),
@@ -718,8 +720,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[test]
-fn publisher_reports_timeout_when_a_helper_logged_its_create() {
+pub(super) fn three_voters() -> (Vec<Arc<RaftNode<DataRaftStateMachine>>>, usize) {
     use rvisor_infra_log::raft::BoundRaftNode;
 
     let voters: Vec<_> = (1..=3)
@@ -740,12 +741,19 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         .collect();
     let deadline = Instant::now() + Duration::from_secs(15);
     let leader = loop {
-        if let Some(node) = nodes.iter().find(|n| n.is_leader()) {
+        if let Some(node) = nodes.iter().position(|n| n.is_leader()) {
             break node;
         }
         assert!(Instant::now() < deadline, "no elected leader");
         std::thread::sleep(Duration::from_millis(10));
     };
+    (nodes, leader)
+}
+
+#[test]
+fn publisher_reports_timeout_when_a_helper_logged_its_create() {
+    let (nodes, leader) = three_voters();
+    let leader = &nodes[leader];
     let service = DataService::with_raft_log(
         DataServiceConfig::default(),
         Arc::new(

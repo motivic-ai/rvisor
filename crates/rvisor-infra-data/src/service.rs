@@ -465,7 +465,8 @@ impl DurableApplyQueue {
     fn drain_front(&self, guard: &mut ApplyQueueInner, synced_tok: u64) {
         let mut drained = 0usize;
         while let Some(front) = guard.slots.front_mut() {
-            if front.status == ApplySlotStatus::Parked {
+            let was_parked = front.status == ApplySlotStatus::Parked;
+            if was_parked {
                 let outcome = front
                     .parked
                     .as_ref()
@@ -489,7 +490,15 @@ impl DurableApplyQueue {
             if item.status != ApplySlotStatus::Failed
                 && let Some(apply_fn) = item.apply.take()
             {
+                let registry = was_parked.then(|| self.registry.upgrade()).flatten();
+                if let Some(registry) = &registry {
+                    registry.parked_apply_started();
+                }
                 self.apply(apply_fn);
+                // Not a drop guard: an apply that unwinds stays counted until the abort.
+                if let Some(registry) = &registry {
+                    registry.parked_apply_finished();
+                }
             }
         }
         if drained > 0 {
@@ -707,9 +716,39 @@ struct ApplyQueues {
     // independently of catalog membership for forced sync and shutdown.
     live: Mutex<HashMap<u64, Weak<ObjectEntry>>>,
     queues: Mutex<HashMap<usize, Arc<DurableApplyQueue>>>,
+    /// Applies of writes that were parked: the number running in the low half, the number ever
+    /// started above it. Drains on different objects can overlap.
+    parked_applies: AtomicU64,
 }
 
+const PARKED_APPLY_STARTED: u64 = 1 << 32;
+
 impl ApplyQueues {
+    /// `None` while a parked write is being applied. An export is whole if it read this before
+    /// and reads the same value after.
+    fn parked_apply_mark(&self) -> Option<u64> {
+        let mark = self.parked_applies.load(Ordering::Acquire);
+        mark.is_multiple_of(PARKED_APPLY_STARTED).then_some(mark)
+    }
+
+    fn parked_apply_started(&self) {
+        self.parked_applies
+            .fetch_add(PARKED_APPLY_STARTED | 1, Ordering::AcqRel);
+    }
+
+    fn parked_apply_finished(&self) {
+        self.parked_applies.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// As `parked_apply_mark`, and refused while any write is parked: its entry may be below the
+    /// index the image is labelled with.
+    fn snapshot_mark(&self) -> Result<u64, DataError> {
+        let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        self.parked_apply_mark()
+            .filter(|_| queues.is_empty())
+            .ok_or_else(|| DataError::Timeout("snapshot deferred for a parked write".into()))
+    }
+
     fn live_entries(&self) -> Vec<Arc<ObjectEntry>> {
         self.live
             .lock()
@@ -922,6 +961,10 @@ impl OwnedExpireFlushGuard {
             unreachable!();
         };
         queue.commit_expire_seqs_and_unclaim(&self.seqs);
+        #[cfg(test)]
+        if let Some(pause) = parked_export::AFTER_EXPIRY.take() {
+            pause();
+        }
     }
 }
 
@@ -2390,137 +2433,104 @@ impl DataService {
         let mut peer_had_sync: HashSet<String> = HashSet::new();
         let mut peer_failed: HashSet<String> = HashSet::new();
         let mut synced_ops = 0usize;
+        // An object read across the apply of a parked write is left for the next round.
+        let mut deferred = false;
 
         for entry in snapshot {
+            let Some(mark) = self.apply_queues.parked_apply_mark() else {
+                deferred = true;
+                continue;
+            };
+            let whole = || {
+                #[cfg(test)]
+                if let Some(pause) = parked_export::AFTER_COLLECT.take() {
+                    pause();
+                }
+                self.apply_queues.parked_apply_mark() == Some(mark)
+            };
+            let mut all_ok = !any_blackout;
+            let mut send = |recovering: bool, to_region: &dyn Fn(&str) -> bool| {
+                for region in &active_peers {
+                    if recovering_peers.contains(region) != recovering {
+                        continue;
+                    }
+                    peer_had_sync.insert(region.clone());
+                    if to_region(region) {
+                        synced_ops += 1;
+                    } else {
+                        all_ok = false;
+                        peer_failed.insert(region.clone());
+                    }
+                }
+            };
             match &entry.body {
                 PrimitiveBody::Dict(dict) => {
-                    // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers.
-                    let mut all_ok = !any_blackout;
-                    let mut dirty_gen: Option<u64> = None;
-                    if dict.has_dirty_deltas()
-                        && let Ok((snap_gen, deltas)) =
-                            dict.export_dirty_deltas_with_gen(&self.spiller)
-                        && !deltas.is_empty()
-                    {
-                        dirty_gen = Some(snap_gen);
-                        for region in &active_peers {
-                            if recovering_peers.contains(region) {
-                                continue;
-                            }
-                            peer_had_sync.insert(region.clone());
-                            if self
-                                .remote_regions
-                                .send_dict_delta(
-                                    region,
-                                    &entry.meta.namespace,
-                                    &entry.meta.name,
-                                    self.cfg.region_id,
-                                    &deltas,
-                                )
-                                .is_ok()
-                            {
-                                synced_ops += 1;
-                            } else {
-                                all_ok = false;
-                                peer_failed.insert(region.clone());
-                            }
-                        }
+                    // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers,
+                    // and the full anti-entropy set for any `Recovering` peers.
+                    let dirty = dict
+                        .has_dirty_deltas()
+                        .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
+                        .flatten()
+                        .filter(|(_, deltas)| !deltas.is_empty());
+                    let full = (!recovering_peers.is_empty())
+                        .then(|| dict.export_deltas(true, false, &self.spiller).ok())
+                        .flatten()
+                        .filter(|deltas| !deltas.is_empty());
+                    if (dirty.is_some() || full.is_some()) && !whole() {
+                        deferred = true;
+                        continue;
                     }
-
-                    // Full anti-entropy delta push for any `Recovering` peers.
-                    if !recovering_peers.is_empty()
-                        && let Ok(all_deltas) = dict.export_deltas(true, false, &self.spiller)
-                        && !all_deltas.is_empty()
-                    {
-                        for region in &active_peers {
-                            if !recovering_peers.contains(region) {
-                                continue;
-                            }
-                            peer_had_sync.insert(region.clone());
-                            if self
-                                .remote_regions
-                                .send_dict_delta(
-                                    region,
-                                    &entry.meta.namespace,
-                                    &entry.meta.name,
-                                    self.cfg.region_id,
-                                    &all_deltas,
-                                )
-                                .is_ok()
-                            {
-                                synced_ops += 1;
-                            } else {
-                                all_ok = false;
-                                peer_failed.insert(region.clone());
-                            }
-                        }
+                    let send_dict = |region: &str, deltas: &[DictDeltaEntry]| {
+                        self.remote_regions
+                            .send_dict_delta(
+                                region,
+                                &entry.meta.namespace,
+                                &entry.meta.name,
+                                self.cfg.region_id,
+                                deltas,
+                            )
+                            .is_ok()
+                    };
+                    if let Some((_, deltas)) = &dirty {
+                        send(false, &|region| send_dict(region, deltas));
                     }
-
-                    if all_ok && let Some(snap_gen) = dirty_gen {
+                    if let Some(deltas) = &full {
+                        send(true, &|region| send_dict(region, deltas));
+                    }
+                    if all_ok && let Some((snap_gen, _)) = dirty {
                         dict.clear_dirty_up_to(snap_gen);
                     }
                 }
                 PrimitiveBody::Counter(counter) => {
-                    let mut all_ok = !any_blackout;
-                    let mut dirty_gen: Option<u64> = None;
-                    if counter.is_dirty() {
-                        let (snap_gen, slots) = counter.export_delta_with_gen();
-                        if !slots.is_empty() {
-                            dirty_gen = Some(snap_gen);
-                            for region in &active_peers {
-                                if recovering_peers.contains(region) {
-                                    continue;
-                                }
-                                peer_had_sync.insert(region.clone());
-                                if self
-                                    .remote_regions
-                                    .send_counter_delta(
-                                        region,
-                                        &entry.meta.namespace,
-                                        &entry.meta.name,
-                                        self.cfg.region_id,
-                                        &slots,
-                                    )
-                                    .is_ok()
-                                {
-                                    synced_ops += 1;
-                                } else {
-                                    all_ok = false;
-                                    peer_failed.insert(region.clone());
-                                }
-                            }
-                        }
+                    let dirty = counter
+                        .is_dirty()
+                        .then(|| counter.export_delta_with_gen())
+                        .filter(|(_, slots)| !slots.is_empty());
+                    let full = (!recovering_peers.is_empty())
+                        .then(|| counter.export_delta(false))
+                        .filter(|slots| !slots.is_empty());
+                    if (dirty.is_some() || full.is_some()) && !whole() {
+                        deferred = true;
+                        continue;
                     }
-
-                    if !recovering_peers.is_empty() {
-                        let slots = counter.export_delta(false);
-                        if !slots.is_empty() {
-                            for region in &active_peers {
-                                if !recovering_peers.contains(region) {
-                                    continue;
-                                }
-                                peer_had_sync.insert(region.clone());
-                                if self
-                                    .remote_regions
-                                    .send_counter_delta(
-                                        region,
-                                        &entry.meta.namespace,
-                                        &entry.meta.name,
-                                        self.cfg.region_id,
-                                        &slots,
-                                    )
-                                    .is_ok()
-                                {
-                                    synced_ops += 1;
-                                } else {
-                                    all_ok = false;
-                                    peer_failed.insert(region.clone());
-                                }
-                            }
-                        }
+                    let send_counter = |region: &str, slots: &[CounterDeltaSlot]| {
+                        self.remote_regions
+                            .send_counter_delta(
+                                region,
+                                &entry.meta.namespace,
+                                &entry.meta.name,
+                                self.cfg.region_id,
+                                slots,
+                            )
+                            .is_ok()
+                    };
+                    if let Some((_, slots)) = &dirty {
+                        send(false, &|region| send_counter(region, slots));
                     }
-
-                    if all_ok && let Some(snap_gen) = dirty_gen {
+                    if let Some(slots) = &full {
+                        send(true, &|region| send_counter(region, slots));
+                    }
+                    if all_ok && let Some((snap_gen, _)) = dirty {
                         counter.clear_dirty_up_to(snap_gen);
                     }
                 }
@@ -2540,7 +2550,8 @@ impl DataService {
         // Phase 3: Promote `Recovering` (or `Degraded`) peers that completed this full sync pass
         // with zero failures back to `Healthy`.
         for region in &active_peers {
-            if !peer_failed.contains(region) {
+            // A recovering peer has not had the full set of a deferred object.
+            if !peer_failed.contains(region) && !(deferred && recovering_peers.contains(region)) {
                 self.remote_regions.complete_region_recovery(region);
             }
         }
@@ -7970,6 +7981,7 @@ impl DataService {
         last_applied_index: u64,
         last_applied_term: LeaderTerm,
     ) -> Result<FrozenDataSnapshot, DataError> {
+        let mark = self.apply_queues.snapshot_mark()?;
         let (next_object_id, live_entries): (u64, Vec<Arc<ObjectEntry>>) = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             let list = cat
@@ -8027,6 +8039,10 @@ impl DataService {
                 session_id: entry.meta.session_id,
                 standalone_expires_at_ms: entry.meta.standalone_expires_at_ms.unwrap_or(0),
             });
+            #[cfg(test)]
+            if let Some(pause) = parked_export::AFTER_CAPTURE_ENTRY.take() {
+                pause();
+            }
         }
 
         let sessions = {
@@ -8060,6 +8076,11 @@ impl DataService {
             }
         };
 
+        if self.apply_queues.snapshot_mark()? != mark {
+            return Err(DataError::Timeout(
+                "parked write applied during snapshot capture".into(),
+            ));
+        }
         Ok(FrozenDataSnapshot {
             last_applied_index,
             last_applied_term,
@@ -9193,6 +9214,10 @@ fn effective_raft_compact_bytes(
 #[cfg(test)]
 #[path = "../tests/schedules/abandoned.rs"]
 mod abandoned;
+
+#[cfg(test)]
+#[path = "../tests/schedules/parked_export.rs"]
+pub(crate) mod parked_export;
 
 #[cfg(test)]
 #[path = "../tests/schedules/zero_wait.rs"]

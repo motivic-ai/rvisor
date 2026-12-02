@@ -191,7 +191,7 @@ On single-node local WAL (`!self.log.is_replicated()`), no other replica can obs
 
 ## 5. The Reaper and Expiry
 
-`tick_reaper` polls parked queues on every node. In a replicated service, only a synced leader flushes durable expirations. The reaper sleeps for 25 ms after its work and any cross-region synchronization.
+`tick_reaper` polls parked queues on every node. In a replicated service, only a synced leader flushes durable expirations. A serving snapshot returns `Timeout` while the registry contains a parked write or if a parked apply overlaps capture. The cross-region sync collects an object's deltas, and sends them only if no parked apply was running before the collection or began during it; otherwise it leaves the object's dirty marks for the next round and does not complete a recovering peer's recovery. An apply that unwinds stays counted until the process aborts, so neither exporter carries part of its record. The reaper sleeps for 25 ms after its work and any cross-region synchronization.
 
 On local WAL, close and expiry keep the session in its table until they have deleted its attached objects. For each object the service waits under its gate, persists DELETE if the object was logged, retires the entry, then unlinks and detaches it. A gate timeout leaves that object attached. A retry or later expiry tick continues with the remaining objects. If a deletion or the session CLOSE fails after an earlier deletion succeeded, close returns `Timeout` because part of the request was applied. A local fenced session also persists CLOSE before its table entry and lock ownership are removed. Ordinary local sessions have no WAL open record. In Raft mode the single CLOSE record covers the objects.
 
