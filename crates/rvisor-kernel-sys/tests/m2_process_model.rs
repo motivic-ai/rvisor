@@ -1078,6 +1078,43 @@ fn wait_selects_children_by_exit_signal_thread_and_state() {
 }
 
 #[test]
+fn task_fd_table_after_exec_unshares_files() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/prog", &proc_model_fixture(arch));
+        env.open(&init, b"/prog", OpenFlags::CLOEXEC);
+        let closed = env.open(&init, b"/prog", OpenFlags::CLOEXEC) as u32;
+        let shared = init.files.as_ref().unwrap().list_open_fds();
+        let pid = ret(env.clone(&mut init, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        assert_eq!(
+            env.execveat(&mut child, AT_FDCWD, b"/prog", &[b"/prog"], 0),
+            SyscallOutcome::NoWriteReturn
+        );
+        child.files = env.vfs.proc_files(pid as u32);
+        let opened = env.open(&child, b"/prog", OpenFlags::RDONLY) as u32;
+        {
+            let table = env
+                .kernel()
+                .task_fd_table(child.owner.handle())
+                .expect("post-exec table");
+            assert_eq!(table.get_fd_flags(closed), Err(Errno::EBADF));
+            assert_eq!(table.get_fd_flags(opened), Ok(0));
+            assert_eq!(
+                table.list_open_fds(),
+                child.files.as_ref().unwrap().list_open_fds()
+            );
+        }
+        let parent = init.files.as_ref().unwrap();
+        assert_eq!(parent.list_open_fds(), shared);
+        assert_ne!(parent.get_fd_flags(opened).unwrap(), 0);
+        assert_ne!(parent.get_fd_flags(closed).unwrap(), 0);
+        env.exit(child, TaskExit::GroupExited(0));
+        env.teardown(init);
+    }
+}
+
+#[test]
 fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
     for arch in ARCHES {
         let (mut env, mut init) = Env::new(arch);
