@@ -6282,9 +6282,9 @@ mod x86_64_machine_tests {
 
         // Store a value in shell memory, open a 36-byte file on fd 3, read its first 12 bytes
         // via a child `dd` so offset 12 lives in the kernel open file description, and capture
-        // the pre-snapshot uptime. Until Linux has refined the TSC frequency, about a second into
-        // boot, it runs on `refined-jiffies` and then `tsc-early`; the guest waits for one of the
-        // two clocksources it may keep.
+        // the pre-snapshot uptime. A guest without `kvm-clock` runs on `tsc-early` until Linux has
+        // refined the TSC frequency, about a second into boot; the guest waits that one state out.
+        // Any other name is where it stays, and the assertion on `cs0` reports it.
         write_console_with_tail(
             &mut machine,
             b"MEM_VAL=vivid_mem_7391_keep\n\
@@ -6294,7 +6294,7 @@ mod x86_64_machine_tests {
               N=0\n\
               while [ $N -lt 10 ] \
               && read -r CS < /sys/devices/system/clocksource/clocksource0/current_clocksource \
-              && [ \"$CS\" != tsc ] && [ \"$CS\" != kvm-clock ]; do sleep 1; N=$((N+1)); done\n\
+              && [ \"$CS\" = tsc-early ]; do sleep 1; N=$((N+1)); done\n\
               read -r UP0 _ < /proc/uptime\n\
               CS0=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
               echo \"PR\"\"EP:P1=$P1:UP0=$UP0:CS0=$CS0:END\"\n",
@@ -6929,6 +6929,15 @@ mod x86_64_machine_tests {
 
         // Enable interrupts: pending vector 0x40 from before the pause delivers immediately.
         code.push(&[0xfb]); // sti
+
+        // Wait for the block ISR to have run once before any new request can raise the vector
+        // again, so that an interrupt lost across the save leaves the guest here.
+        let wait_saved_irq = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+        code.mov_rax_imm64(BLK_IRQ_COUNT_ADDR);
+        code.cmp_m16_rax_imm8(0);
+        code.je_back(wait_saved_irq);
 
         // Phase 2: continuous loop (IF=1) reading sectors, verifying disk bytes, and writing
         // self-describing 16-byte console records `XXXXXXXX:SSCCCC\n`.
@@ -7607,6 +7616,18 @@ mod x86_64_machine_tests {
         );
         // Release the guest's RX poll so it executes `sti`; pending vector 0x40 must deliver.
         assert_eq!(machine.write_console_input(b"G"), 1);
+        // The guest issues no new block request until its block ISR has run, so this count can
+        // only leave zero through the interrupt that was pending at the save.
+        while read_guest_u64(&machine, guest.blk_irq_count_addr) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the block interrupt pending in the local APIC at the save was not delivered \
+                 after the restore (blk_reads={}, bsp={})",
+                read_guest_u64(&machine, guest.blk_reads_done_addr),
+                read_guest_u64(&machine, guest.bsp_counter_addr),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         while read_guest_u64(&machine, guest.blk_irq_count_addr) == 0
             || read_guest_u64(&machine, guest.con_irq_count_addr) == 0
             || read_guest_u64(&machine, guest.blk_reads_done_addr) < 2

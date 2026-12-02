@@ -77,7 +77,7 @@ pub fn poll_fds(fds: &mut [PollFd<'_>]) -> Result<usize, PlatformError> {
     loop {
         // SAFETY: `PollFd` is `#[repr(C)]` with the exact size and alignment of `struct pollfd`
         // (`RawPollFd`), every `BorrowedFd` remains valid for the call, and `fds` has `nfds`
-        // writable elements.
+        // writable elements, of which the kernel writes only `revents`, never a descriptor.
         let rc = unsafe { poll(fds.as_mut_ptr().cast::<RawPollFd>(), nfds, -1) };
         if rc >= 0 {
             return Ok(rc as usize);
