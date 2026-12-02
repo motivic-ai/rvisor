@@ -5888,9 +5888,14 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
 
         let kicker = machine.vcpus[0].kicker();
         let kick_delay = Duration::from_millis(20);
-        let exit = std::thread::scope(|s| {
+        let returned_at = std::sync::OnceLock::<Instant>::new();
+        let (kicked_at, exit) = std::thread::scope(|s| {
             note("spawn faulting vcpu".into());
-            let runner = s.spawn(|| machine.vcpus[0].run());
+            let runner = s.spawn(|| {
+                let exit = machine.vcpus[0].run();
+                let _ = returned_at.set(Instant::now());
+                exit
+            });
             let _kick_guard = KickOnDrop(kicker.clone());
 
             let start_deadline = Instant::now() + Duration::from_secs(5);
@@ -5903,16 +5908,22 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
             std::thread::sleep(kick_delay);
 
             note("kick faulting vcpu".into());
+            let kicked_at = Instant::now();
             kicker.kick();
-            runner.join().expect("vcpu thread panicked")
+            (kicked_at, runner.join().expect("vcpu thread panicked"))
         });
-        // Coming back at all is what is tested: a vCPU that KVM keeps in the kernel on page
-        // tables it cannot walk must end on the kick. Some hosts' KVM gives such a vCPU back on
-        // its own after a while, with nothing left to kick; what it returns then is the host's.
-        if exit != Ok(VmExit::Interrupted) {
-            eprintln!("faulting vcpu left KVM_RUN on its own: {exit:?}");
-        }
-        assert_ne!(exit, Ok(VmExit::Halt), "the guest must not reach its hlt");
+        let returned_at = *returned_at
+            .get()
+            .expect("the vcpu thread records when run returned");
+        // Whether KVM keeps a vCPU in the kernel on page tables it cannot walk, or gives it back
+        // to the monitor, is the host's. No outcome of the second kind is accepted yet: this fails
+        // with what the host returned, so that it can be listed here.
+        assert!(
+            returned_at >= kicked_at,
+            "the vcpu left KVM_RUN {:?} before the kick, with {exit:?}",
+            kicked_at - returned_at
+        );
+        assert_eq!(exit, Ok(VmExit::Interrupted));
 
         drop(machine);
         drop(ram);
