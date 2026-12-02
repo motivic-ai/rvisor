@@ -1731,8 +1731,14 @@ impl EdgeRouter {
                     }
                     let expected_src = derive_sandbox_ipv6(self.config.data_prefix_48, hdr.job_id);
                     return match parsed {
-                        ParsedPacket::Ipv6 { src_ip, dst_ip, .. }
-                            if src_ip == expected_src && dst_ip == ingress_addr =>
+                        ParsedPacket::Ipv6 {
+                            src_ip,
+                            dst_ip,
+                            transport,
+                            ..
+                        } if src_ip == expected_src
+                            && dst_ip == ingress_addr
+                            && transport.is_edge_ingress_reply() =>
                         {
                             self.metrics.edge_ingress_replies_accepted += 1;
                             WorkerControlAction::EmitEdgeIngressReply {
@@ -4164,12 +4170,11 @@ mod tests {
         };
 
         // 1. Right job_id, right inner source, right inner destination, EDGE_INGRESS set -> accepted.
-        let good_inner = crate::packet::build_ipv6_packet(
-            ip_a,
-            ingress_addr,
-            crate::packet::IPPROTO_TCP,
-            &[0u8; 20],
-        );
+        use rvisor_worker_switch::{build_ipv6_tcp_packet, tcp_flags};
+        let tcp = |src, dst, flags, data: &[u8]| {
+            build_ipv6_tcp_packet(src, dst, 80, 40000, 1, 2, flags, 1024, data)
+        };
+        let good_inner = tcp(ip_a, ingress_addr, tcp_flags::ACK, b"reply");
         let good_frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &good_inner);
         assert_eq!(
             router.handle_worker_frame(&good_frame, now),
@@ -4189,12 +4194,7 @@ mod tests {
         assert_eq!(router.metrics().edge_ingress_reply_drops, 1);
 
         // 3. Wrong inner source (ip_b under job_a) -> dropped.
-        let wrong_src_inner = crate::packet::build_ipv6_packet(
-            ip_b,
-            ingress_addr,
-            crate::packet::IPPROTO_TCP,
-            &[0u8; 20],
-        );
+        let wrong_src_inner = tcp(ip_b, ingress_addr, tcp_flags::ACK, b"reply");
         let wrong_src = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &wrong_src_inner);
         assert_eq!(
             router.handle_worker_frame(&wrong_src, now),
@@ -4203,12 +4203,7 @@ mod tests {
         assert_eq!(router.metrics().edge_ingress_reply_drops, 2);
 
         // 4. Wrong inner destination (another edge's address) -> dropped.
-        let wrong_dst_inner = crate::packet::build_ipv6_packet(
-            ip_a,
-            other_edge,
-            crate::packet::IPPROTO_TCP,
-            &[0u8; 20],
-        );
+        let wrong_dst_inner = tcp(ip_a, other_edge, tcp_flags::ACK, b"reply");
         let wrong_dst = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &wrong_dst_inner);
         assert_eq!(
             router.handle_worker_frame(&wrong_dst, now),
@@ -4251,6 +4246,85 @@ mod tests {
             ),
             "unflagged private-IPv6 reply must still be rejected by outbound ownership check"
         );
+
+        let invoking_packet = tcp(ingress_addr, ip_a, tcp_flags::ACK, b"request");
+        let mut wrong_version = invoking_packet.clone();
+        wrong_version[0] = 0x40;
+        let unrelated = tcp(other_edge, ip_b, tcp_flags::ACK, b"request");
+        let quoted_icmp = |kind| {
+            crate::packet::build_ipv6_packet(
+                ingress_addr,
+                ip_a,
+                crate::packet::IPPROTO_ICMPV6,
+                &[kind, 0, 0, 0, 0, 0, 0, 0],
+            )
+        };
+        let icmp = |kind, quote: &[u8], len| {
+            use rvisor_kernel_net::wire::{icmpv6_checksum, ip::IpAddrBytes};
+
+            let mut msg = vec![kind, 0, 0, 0, 0, 0, 0, 0];
+            if kind == 2 {
+                msg[4..8].copy_from_slice(&1280u32.to_be_bytes());
+            }
+            msg.extend_from_slice(quote);
+            msg.truncate(len);
+            let sum = icmpv6_checksum(
+                &IpAddrBytes::from_v6(ip_a),
+                &IpAddrBytes::from_v6(ingress_addr),
+                &msg,
+            );
+            msg[2..4].copy_from_slice(&sum.to_be_bytes());
+            crate::packet::build_ipv6_packet(
+                ip_a,
+                ingress_addr,
+                crate::packet::IPPROTO_ICMPV6,
+                &msg,
+            )
+        };
+        for inner in [
+            tcp(ip_a, ingress_addr, tcp_flags::SYN, &[]),
+            rvisor_worker_switch::build_ipv6_udp_packet(ip_a, ingress_addr, 80, 40000, b"udp"),
+            icmp(128, &[], 8),
+            icmp(129, &[], 8),
+            icmp(2, &[], 4),
+            icmp(2, &[], 5),
+            icmp(2, &[], 6),
+            icmp(2, &[], 7),
+            icmp(2, &[], 8),
+            icmp(2, &invoking_packet, 8 + 39),
+            icmp(2, &wrong_version, 8 + 40),
+            icmp(2, &unrelated, 8 + 60),
+            icmp(2, &tcp(other_edge, ip_a, tcp_flags::ACK, &[]), 8 + 40),
+            icmp(2, &tcp(ingress_addr, ip_b, tcp_flags::ACK, &[]), 8 + 40),
+            icmp(2, &quoted_icmp(1), 8 + 41),
+            icmp(2, &quoted_icmp(137), 8 + 41),
+        ] {
+            let before = router.metrics().edge_ingress_reply_drops;
+            let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
+            assert_eq!(
+                router.handle_worker_frame(&frame, now),
+                WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+            );
+            assert_eq!(router.metrics().edge_ingress_reply_drops, before + 1);
+        }
+        for inner in [
+            tcp(ip_a, ingress_addr, tcp_flags::SYN | tcp_flags::ACK, &[]),
+            tcp(ip_a, ingress_addr, tcp_flags::FIN, &[]),
+            tcp(ip_a, ingress_addr, tcp_flags::RST, &[]),
+            icmp(1, &invoking_packet, 8 + 40),
+            icmp(2, &invoking_packet, 8 + 40),
+            icmp(2, &invoking_packet, 8 + invoking_packet.len()),
+            icmp(2, &quoted_icmp(1), 8 + 40),
+            icmp(2, &quoted_icmp(128), 8 + 41),
+            icmp(3, &invoking_packet, 8 + 40),
+            icmp(4, &invoking_packet, 8 + 40),
+        ] {
+            let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
+            assert_eq!(
+                router.handle_worker_frame(&frame, now),
+                WorkerControlAction::EmitEdgeIngressReply { payload: inner }
+            );
+        }
 
         // 7. edge_ingress_addr: None -> EDGE_INGRESS reply is dropped and counted.
         let mut disabled = EdgeRouter::new(
