@@ -240,7 +240,6 @@ fn replica_pool_lookup_json(
                 "kind": "replica_pool",
                 "service_id": "{service_id}",
                 "tenant_id": 100,
-                "network_id": 100,
                 "balancing_policy": {{ "kind": "least_in_flight" }},
                 "scale_from_zero": true,
                 "drain_timeout_ms": 5000,
@@ -317,7 +316,6 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
                         "target": {{
                             "kind": "single_job",
                             "job_id": "job-0010000000000033",
-                            "network_id": 101,
                             "port": 443,
                             "tls_mode": "passthrough",
                             "endpoint": "127.0.0.1:19443"
@@ -375,7 +373,6 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
         .expect("single_job resolves");
     assert_eq!(r1.service_id, "job:job-000g00000000001a");
     assert_eq!(r1.tenant_id, 100);
-    assert_eq!(r1.network_id, 100);
     assert_eq!(r1.exposure, ExposureMode::SharedProxy);
     assert!(!r1.is_custom_domain);
     assert_eq!(dir.directory_version(), 42);
@@ -549,7 +546,6 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                     "kind": "replica_pool",
                     "service_id": "svc-a",
                     "tenant_id": 100,
-                    "network_id": 200,
                     "balancing_policy": { "kind": "least_loaded_reported" },
                     "scale_from_zero": false,
                     "drain_timeout_ms": 5000,
@@ -576,7 +572,6 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                     "kind": "replica_pool",
                     "service_id": "svc-a",
                     "tenant_id": 100,
-                    "network_id": 200,
                     "balancing_policy": { "kind": "least_loaded_reported" },
                     "scale_from_zero": false,
                     "drain_timeout_ms": 5000,
@@ -604,7 +599,6 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                     "kind": "replica_pool",
                     "service_id": "svc-a",
                     "tenant_id": 100,
-                    "network_id": 200,
                     "balancing_policy": { "kind": "bounded_consistent_hash", "key": "header", "load_bound": 125 },
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
@@ -2259,7 +2253,6 @@ fn api_ingress_directory_reconciles_and_clears_pool_hold_settings() {
                     "kind": "replica_pool",
                     "service_id": "svc-hold-reconcile",
                     "tenant_id": 100,
-                    "network_id": 200,
                     "balancing_policy": "least_in_flight",
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
@@ -2383,7 +2376,6 @@ fn api_ingress_directory_invalid_hold_settings_does_not_poison_pool_or_cache() {
                     "kind": "replica_pool",
                     "service_id": "svc-hold-iso",
                     "tenant_id": 100,
-                    "network_id": 200,
                     "balancing_policy": "least_in_flight",
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
@@ -2922,7 +2914,6 @@ fn replica_pool_lookup_json_with_settings(
                 "kind": "replica_pool",
                 "service_id": "{service_id}",
                 "tenant_id": 100,
-                "network_id": 7,
                 "balancing_policy": "{policy}",
                 "scale_from_zero": true,
                 "drain_timeout_ms": 5000,
@@ -4759,7 +4750,6 @@ fn replica_pool_lookup_json_with_epoch_and_job(
                 "kind": "replica_pool",
                 "service_id": "{service_id}",
                 "tenant_id": 100,
-                "network_id": 7,
                 "balancing_policy": "least_in_flight",
                 "scale_from_zero": true,
                 "drain_timeout_ms": 5000,
@@ -5445,7 +5435,6 @@ fn single_job_lookup_json(
             "target": {{
                 "kind": "single_job",
                 "job_id": "{job_id}",
-                "network_id": 7,
                 "port": 8080,
                 "tls_mode": "terminate",
                 "endpoint": "{endpoint}"
@@ -5479,7 +5468,6 @@ fn replica_pool_service_ids_leave_out_a_resolved_single_job_route() {
     dir.adopt_service_pool(Arc::new(ServicePool::new(
         "job:runner".into(),
         100,
-        7,
         BalancingPolicy::RoundRobin,
         false,
     )))
@@ -5631,7 +5619,6 @@ fn stale_non_routable_lookup_after_newer_routable_is_not_cached() {
                     "kind": "replica_pool",
                     "service_id": "svc-neg-gate",
                     "tenant_id": 100,
-                    "network_id": 7,
                     "balancing_policy": "least_in_flight",
                     "scale_from_zero": false,
                     "drain_timeout_ms": 5000,
@@ -6012,7 +5999,6 @@ fn missing_and_malformed_directory_epoch_rejected_at_every_site() {
                     "kind": "replica_pool",
                     "service_id": "svc-bad-lookup",
                     "tenant_id": 100,
-                    "network_id": 7,
                     "balancing_policy": "least_in_flight",
                     "scale_from_zero": false,
                     "drain_timeout_ms": 5000,
