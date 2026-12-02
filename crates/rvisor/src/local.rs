@@ -3111,6 +3111,18 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
 mod tests {
     use super::*;
 
+    /// Written by a child: a file this process wrote can still be open for writing in another
+    /// test's forked child when it is executed, which fails with `ETXTBSY`.
+    fn write_script(path: &Path, text: &str) {
+        let status = Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .arg(text)
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "write {}", path.display());
+    }
+
     #[test]
     fn client_url_keeps_an_unspecified_bind_unspecified() {
         let bound = SocketAddr::from(([127, 0, 0, 1], 7411));
@@ -3218,8 +3230,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn local_stack_starts_and_stops_data_service_when_present() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDirGuard::new("rvisor-data-local-test").expect("temp dir");
         let bin_dir = tmp.path().join("bin");
         let state_dir = tmp.path().join("state");
@@ -3244,10 +3254,7 @@ mod tests {
              exec python3 -c \"import socket, sys, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{{h}}:{{p}}\\n'); time.sleep(60)\" \"$addr_file\"\n",
             argv_file.display()
         );
-        fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
-        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+        write_script(&fake_data, &script);
 
         let opts = LocalUpOptions {
             mode: LocalMode::Sim,
@@ -3323,8 +3330,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn local_stack_writes_and_removes_pid_file() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDirGuard::new("rvisor-pid-file-test").expect("temp dir");
         let bin_dir = tmp.path().join("bin");
         let state_dir = tmp.path().join("state");
@@ -3347,10 +3352,7 @@ mod tests {
              exec python3 -c \"import os, socket, sys, time; open(sys.argv[2], 'w').write(str(os.getpid())); s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{{h}}:{{p}}\\n'); time.sleep(60)\" \"$addr_file\" \"{}\"\n",
             child_pid_file.display()
         );
-        fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
-        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+        write_script(&fake_data, &script);
 
         let opts = LocalUpOptions {
             mode: LocalMode::Sim,
@@ -3614,8 +3616,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn local_stack_continues_when_data_binary_missing_or_skeleton() {
-        use std::os::unix::fs::PermissionsExt;
-
         // 1. Missing binary in bin_dir.
         let tmp_empty = TempDirGuard::new("rvisor-data-missing").expect("temp dir");
         let opts_missing = LocalUpOptions {
@@ -3632,14 +3632,10 @@ mod tests {
         // 2. Skeleton binary that exits 0 immediately without writing addr-file.
         let tmp_skel = TempDirGuard::new("rvisor-data-skel").expect("temp dir");
         let skel = tmp_skel.path().join("rvisor-infra-data");
-        fs::write(
+        write_script(
             &skel,
             "#!/bin/sh\necho 'rvisor-infra-data skeleton' >&2\nexit 0\n",
-        )
-        .expect("write skeleton");
-        let mut perms = fs::metadata(&skel).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&skel, perms).expect("chmod skeleton");
+        );
 
         let opts_skel = LocalUpOptions {
             mode: LocalMode::Sim,
@@ -3655,8 +3651,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn try_start_data_service_aborts_immediately_when_shutdown_already_set() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDirGuard::new("rvisor-data-shutdown").expect("temp dir");
         let bin_dir = tmp.path().join("bin");
         let state_dir = tmp.path().join("state");
@@ -3664,14 +3658,10 @@ mod tests {
         fs::create_dir_all(&bin_dir).expect("create bin_dir");
 
         let fake_data = bin_dir.join("rvisor-infra-data");
-        fs::write(
+        write_script(
             &fake_data,
-            format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
-        )
-        .expect("write fake rvisor-infra-data");
-        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+            &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+        );
 
         let opts = LocalUpOptions {
             mode: LocalMode::Sim,
@@ -3898,8 +3888,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn try_start_data_service_removes_stale_data_addr_before_spawn() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDirGuard::new("rvisor-data-stale-addr").expect("temp dir");
         let bin_dir = tmp.path().join("bin");
         let state_dir = tmp.path().join("state");
@@ -3912,10 +3900,7 @@ mod tests {
 
         // Skeleton binary exits immediately without writing a new data.addr.
         let fake_data = bin_dir.join("rvisor-infra-data");
-        fs::write(&fake_data, "#!/bin/sh\nexit 0\n").expect("write fake data bin");
-        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_data, perms).expect("chmod fake data bin");
+        write_script(&fake_data, "#!/bin/sh\nexit 0\n");
 
         let opts = LocalUpOptions {
             mode: LocalMode::Sim,

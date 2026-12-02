@@ -13,7 +13,6 @@ mod unix_tests {
     use std::fs;
     use std::io::{BufRead, BufReader};
     use std::net::{SocketAddr, TcpStream};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,11 +124,16 @@ mod unix_tests {
         assert!(status.success(), "kill {sig} {pid} failed: {status}");
     }
 
+    /// Written by a child: a file this process wrote can still be open for writing in another
+    /// test's forked child when it is executed, which fails with `ETXTBSY`.
     fn write_executable(path: &Path, content: &str) {
-        fs::write(path, content).expect("write mock executable");
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
+        let status = Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .arg(content)
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "write {}", path.display());
     }
 
     /// Create self-contained Python mock daemons in `bin_dir` that mimic the CLI

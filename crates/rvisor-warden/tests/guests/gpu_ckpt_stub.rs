@@ -25,6 +25,18 @@ fn run_helper(sub: &str, args: &[String]) -> ! {
 
     let cfg_path = format!("/etc/ckpt-{sub}");
     let text = fs::read_to_string(&cfg_path).unwrap_or_else(|_| "0\nok: default".into());
+    match text.trim() {
+        "hang" => loop {
+            thread::sleep(Duration::from_secs(1));
+        },
+        "page-in" => {
+            while !Path::new("/tmp/page-in-done").exists() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            process::exit(0);
+        }
+        _ => {}
+    }
     let mut lines = text.lines();
     let code: i32 = lines
         .next()
@@ -69,8 +81,33 @@ fn run_init(mode: &str) -> ! {
         None
     };
 
+    // Each byte lies in a separate snapshot fetch unit in the saved init address space.
+    const STRIDE: usize = 512 * 1024;
+    let mut checkpoint = Vec::new();
+    if mode == "page-in" {
+        checkpoint.resize(16 * STRIDE, 0u8);
+        for (i, byte) in checkpoint.iter_mut().step_by(STRIDE).enumerate() {
+            *byte = (i + 1) as u8;
+        }
+    }
+
     println!("READY");
     let _ = io::stdout().flush();
+
+    if mode == "page-in" {
+        while !Path::new(RESUME_STARTED_PATH).exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        for (i, byte) in std::hint::black_box(&checkpoint)
+            .iter()
+            .step_by(STRIDE)
+            .enumerate()
+        {
+            assert_eq!(*byte, (i + 1) as u8);
+            thread::sleep(Duration::from_millis(80));
+        }
+        fs::write("/tmp/page-in-done", b"1").unwrap();
+    }
 
     if mode == "churn-gpu-fd" {
         use std::sync::Arc;
