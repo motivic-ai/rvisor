@@ -2187,8 +2187,8 @@ mod tests {
 
     #[test]
     fn stale_reply_arrives_before_stderr_and_clean_exit_reports_its_total() {
-        // Allow the join line through. Every subsequent write waits for the peer
-        // to receive its reply and release stderr.
+        // The join line passes. Every later write waits until the peer has read its
+        // reply and let go of the gate, or has gone.
         struct GatedStderr {
             bytes: Vec<u8>,
             release: Option<mpsc::Receiver<()>>,
@@ -2199,7 +2199,7 @@ mod tests {
                 if self.bytes.ends_with(b"\n")
                     && let Some(release) = self.release.take()
                 {
-                    release.recv().unwrap();
+                    let _ = release.recv();
                 }
                 self.bytes.write(buf)
             }
@@ -2209,57 +2209,83 @@ mod tests {
             }
         }
 
-        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = cp.local_addr().unwrap();
-        let (release, gate) = mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, gate) = mpsc::channel::<()>();
         let worker = thread::spawn(move || {
             let mut stderr = GatedStderr {
                 bytes: Vec::new(),
                 release: Some(gate),
             };
-            run_null_worker_with_stderr(
+            let result = run_null_worker_with_stderr(
                 NullWorkerConfig {
                     control_plane: addr.to_string(),
                     ..NullWorkerConfig::default()
                 },
                 &mut stderr,
+            );
+            (result, String::from_utf8(stderr.bytes).unwrap())
+        });
+        let peer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut cp = loop {
+                match listener.accept() {
+                    Ok((cp, _)) => break cp,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        assert!(
+                            !worker.is_finished(),
+                            "the worker ended before it connected"
+                        );
+                        assert!(Instant::now() < deadline, "the worker did not connect");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            cp.set_nonblocking(false).unwrap();
+            cp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (join, _) = read_frame_or_eof(&mut cp).unwrap().unwrap();
+            write_frame(
+                &mut cp,
+                join.correlation_id,
+                &WorkerMessage::JoinResponse(JoinResponse {
+                    negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                    worker_id: 7,
+                    lease_term: LeaseTerm(3),
+                    lease_duration_ms: 60_000,
+                    fence_margin_ms: 500,
+                    tunnel_key: [0; 32],
+                    telemetry_interval_ms: 500,
+                }),
             )
             .unwrap();
-            String::from_utf8(stderr.bytes).unwrap()
+            write_frame(
+                &mut cp,
+                42,
+                &WorkerMessage::TerminateRequest(TerminateRequest {
+                    job_id: JobId::new(0, 1),
+                    epoch: PlacementEpoch(1),
+                    lease_term: LeaseTerm(2),
+                    leader_term: LeaderTerm(1),
+                    grace_ms: 0,
+                }),
+            )
+            .unwrap();
+            (read_frame_or_eof(&mut cp), cp)
+        }));
+        // However the peer fared, the gate opens, the connection ends and the worker is joined.
+        drop(release);
+        drop(listener);
+        let reply = peer.map(|(reply, cp)| {
+            let _ = cp.shutdown(Shutdown::Write);
+            (reply, cp)
         });
-        let (mut cp, _) = cp.accept().unwrap();
-        cp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let (join, _) = read_frame_or_eof(&mut cp).unwrap().unwrap();
-        write_frame(
-            &mut cp,
-            join.correlation_id,
-            &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
-                worker_id: 7,
-                lease_term: LeaseTerm(3),
-                lease_duration_ms: 60_000,
-                fence_margin_ms: 500,
-                tunnel_key: [0; 32],
-                telemetry_interval_ms: 500,
-            }),
-        )
-        .unwrap();
-        write_frame(
-            &mut cp,
-            42,
-            &WorkerMessage::TerminateRequest(TerminateRequest {
-                job_id: JobId::new(0, 1),
-                epoch: PlacementEpoch(1),
-                lease_term: LeaseTerm(2),
-                leader_term: LeaderTerm(1),
-                grace_ms: 0,
-            }),
-        )
-        .unwrap();
-        let reply = read_frame_or_eof(&mut cp);
-        release.send(()).unwrap();
-        cp.shutdown(Shutdown::Write).unwrap();
-        let stderr = worker.join().unwrap();
+        let (result, stderr) = worker.join().unwrap();
+        let (reply, _cp) = reply.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        result.unwrap();
+        let first = stderr.lines().next().unwrap();
+        assert!(first.contains(" join lease_term=3 "), "{first}");
         let (header, message) = reply.unwrap().unwrap();
         assert_eq!(header.correlation_id, 42);
         assert!(
