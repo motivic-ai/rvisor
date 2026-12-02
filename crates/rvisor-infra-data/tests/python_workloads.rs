@@ -21,8 +21,9 @@ const LEADER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PRE_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 const WORKLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-const ALL_WORKLOADS: [&str; 6] = [
+const ALL_WORKLOADS: [&str; 7] = [
     "dict_rw",
+    "dict_hot",
     "queue_mpmc",
     "queue_revisions",
     "counter_contend",
@@ -521,6 +522,207 @@ fn python_workloads_three_node_raft_leader_kill() {
     let ring_row = &rows["ring_fanout"];
     let ring_redelivered = field_u64(ring_row, "ring_redelivered", "ring_fanout");
     eprintln!("python_workloads: ring_fanout ring_redelivered={ring_redelivered}");
+}
+
+#[test]
+fn python_workloads_single_node_dict_hot_and_queue_ack_modes() {
+    require_python3();
+
+    let dir = TempDir::new("single-node");
+    let addr_file = dir.path().join("node-1.addr");
+    let mut srv_cmd = Command::new(BIN);
+    srv_cmd
+        .args(["--node-id", "1"])
+        .arg("--state-dir")
+        .arg(dir.path().join("state-1"))
+        .args(["--durability", "buffered", "--region", "us-east"])
+        .arg("--addr-file")
+        .arg(&addr_file);
+    let mut server = ChildGuard::spawn_server(srv_cmd, dir.path().join("node-1.stderr"));
+    let addr = published_addr(&mut server, &addr_file)
+        .unwrap_or_else(|| panic!("single node exited early: {}", server.stderr()));
+
+    let py_path = env::join_paths([workloads_dir(), repo_root().join("python").join("src")])
+        .expect("join PYTHONPATH");
+
+    let cases: [(&str, &str, &[&str], &str); 4] = [
+        ("dict-hot-1", "dict_hot", &["--hot-keys", "1"], "claim_ack"),
+        ("dict-hot-4", "dict_hot", &["--hot-keys", "4"], "claim_ack"),
+        (
+            "queue-explicit",
+            "queue_mpmc",
+            &["--queue-ack", "explicit"],
+            "claim_ack",
+        ),
+        (
+            "queue-auto",
+            "queue_mpmc",
+            &["--queue-ack", "auto"],
+            "one_call",
+        ),
+    ];
+
+    for (label, wl, extra_args, expected_removal) in cases {
+        let out_dir = dir.path().join(format!("out-{label}"));
+        fs::create_dir_all(&out_dir).expect("create case out dir");
+        let mut cmd = python3_cmd();
+        cmd.env("PYTHONPATH", &py_path)
+            .args(["-m", "data_workloads", "run"])
+            .args(["--adapter", "rvisor"])
+            .args(["--urls", &addr])
+            .args(["--workloads", wl])
+            .args(["--clients", "4"])
+            .args(["--ops", "30"])
+            .args(["--payload-bytes", "64"])
+            .args(["--queue-visibility-timeout", "2"])
+            .args(["--timeout", "10"])
+            .args(["--open-timeout", "30"])
+            .args(extra_args)
+            .arg("--out-dir")
+            .arg(&out_dir);
+
+        let mut py_proc = ChildGuard::spawn_logged(
+            cmd,
+            dir.path().join(format!("{label}.stdout")),
+            dir.path().join(format!("{label}.stderr")),
+        );
+        let status = py_proc.wait_exit(WORKLOAD_WAIT_TIMEOUT).unwrap_or_else(|| {
+            panic!(
+                "single-node case {label} timed out:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- server ---\n{}",
+                py_proc.stdout(),
+                py_proc.stderr(),
+                server.stderr(),
+            )
+        });
+        let py_stdout = py_proc.stdout();
+        let py_stderr = py_proc.stderr();
+        assert!(
+            status.success(),
+            "single-node case {label} failed (status={status}):\n--- stdout ---\n{py_stdout}\n--- stderr ---\n{py_stderr}\n--- server ---\n{}",
+            server.stderr(),
+        );
+        let rows = parse_result_lines(&py_stdout);
+        let row = rows
+            .get(wl)
+            .unwrap_or_else(|| panic!("missing RESULT line for {wl} in {label}:\n{py_stdout}"));
+        assert_eq!(row.get("runtime").map(String::as_str), Some("rvisor"));
+        assert_eq!(
+            row.get("queue_removal").map(String::as_str),
+            Some(expected_removal),
+            "case {label} unexpected queue_removal:\n{py_stdout}"
+        );
+        assert_eq!(field_u64(row, "violations", wl), 0, "{py_stdout}");
+        assert_eq!(field_u64(row, "incomplete", wl), 0, "{py_stdout}");
+        assert!(field_u64(row, "ok", wl) > 0, "{py_stdout}");
+    }
+}
+
+#[test]
+fn python_workloads_three_node_raft_queue_auto_ack_leader_kill() {
+    require_python3();
+
+    let mut cluster = RaftCluster::start("raft-auto-ack");
+    let addrs = cluster.client_addrs();
+    let initial_leader = find_leader(&addrs, LEADER_WAIT_TIMEOUT);
+    eprintln!(
+        "python_workloads(auto-ack): initial leader is node {} ({})",
+        cluster.members[initial_leader].id, addrs[initial_leader]
+    );
+
+    let run_dir = TempDir::new("run-auto-ack");
+    let out_dir = run_dir.path().join("out");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+    let mark_file = run_dir.path().join("kill.mark");
+
+    let py_path = env::join_paths([workloads_dir(), repo_root().join("python").join("src")])
+        .expect("join PYTHONPATH");
+    let urls_csv = addrs.join(",");
+
+    let mut cmd = python3_cmd();
+    cmd.env("PYTHONPATH", &py_path)
+        .args(["-m", "data_workloads", "run"])
+        .args(["--adapter", "rvisor"])
+        .args(["--urls", &urls_csv])
+        .args(["--workloads", "queue_mpmc"])
+        .args(["--queue-ack", "auto"])
+        .args(["--clients", "4"])
+        .args(["--duration", "60"])
+        .args(["--post-mark-duration", "10"])
+        .args(["--queue-visibility-timeout", "2"])
+        .args(["--payload-bytes", "64"])
+        .args(["--timeout", "10"])
+        .args(["--open-timeout", "30"])
+        .arg("--mark-file")
+        .arg(&mark_file)
+        .arg("--out-dir")
+        .arg(&out_dir);
+
+    let mut py_proc = ChildGuard::spawn_logged(
+        cmd,
+        run_dir.path().join("python.stdout"),
+        run_dir.path().join("python.stderr"),
+    );
+
+    let pre_kill = wait_for(
+        "pre-kill acknowledged queue_mpmc ops (auto-ack)",
+        PRE_KILL_WAIT_TIMEOUT,
+        || {
+            if let Some(status) = py_proc.exited() {
+                panic!(
+                    "queue_mpmc auto-ack runner exited before leader kill (status={status}):\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- cluster ---\n{}",
+                    py_proc.stdout(),
+                    py_proc.stderr(),
+                    cluster.stderr_dump(),
+                );
+            }
+            let c = count_acked_lines(&out_dir.join("queue_mpmc.jsonl"));
+            (c >= 2).then_some(c)
+        },
+    );
+
+    let leader_idx = find_leader(&addrs, LEADER_WAIT_TIMEOUT);
+    eprintln!(
+        "python_workloads(auto-ack): killing leader node {} ({}) after pre_kill={pre_kill}",
+        cluster.members[leader_idx].id, addrs[leader_idx]
+    );
+    cluster.members[leader_idx].proc.kill_and_reap();
+    fs::write(&mark_file, "kill\n").expect("write kill mark file");
+
+    let status = py_proc.wait_exit(WORKLOAD_WAIT_TIMEOUT).unwrap_or_else(|| {
+        panic!(
+            "queue_mpmc auto-ack runner did not finish within {WORKLOAD_WAIT_TIMEOUT:?}:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- cluster ---\n{}",
+            py_proc.stdout(),
+            py_proc.stderr(),
+            cluster.stderr_dump(),
+        )
+    });
+
+    let py_stdout = py_proc.stdout();
+    let py_stderr = py_proc.stderr();
+    assert!(
+        status.success(),
+        "queue_mpmc auto-ack runner/checker failed (status={status}):\n--- stdout ---\n{py_stdout}\n--- stderr ---\n{py_stderr}\n--- cluster ---\n{}",
+        cluster.stderr_dump(),
+    );
+
+    let rows = parse_result_lines(&py_stdout);
+    let row = rows
+        .get("queue_mpmc")
+        .unwrap_or_else(|| panic!("missing RESULT line for queue_mpmc:\n{py_stdout}"));
+    assert_eq!(row.get("runtime").map(String::as_str), Some("rvisor"));
+    assert_eq!(
+        row.get("queue_removal").map(String::as_str),
+        Some("one_call"),
+        "expected queue_removal=one_call:\n{py_stdout}"
+    );
+    assert_eq!(field_u64(row, "violations", "queue_mpmc"), 0, "{py_stdout}");
+    assert_eq!(field_u64(row, "incomplete", "queue_mpmc"), 0, "{py_stdout}");
+    let before = field_u64(row, "ok_before_mark", "queue_mpmc");
+    let after = field_u64(row, "ok_after_mark", "queue_mpmc");
+    assert!(
+        before > 0 && after > 0,
+        "queue_mpmc(auto-ack) did not span leader kill (before_mark={before}, after_mark={after}):\n{py_stdout}"
+    );
 }
 
 // ---------------------------------------------------------------------------
