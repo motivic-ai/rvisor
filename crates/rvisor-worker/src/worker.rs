@@ -1397,8 +1397,9 @@ impl WorkerShared {
                             duration_ms: u64::try_from(exec.elapsed.as_millis())
                                 .unwrap_or(u64::MAX),
                         };
+                        let stopping = item.control.begin_stop(exec.manifest);
                         invoke_snapshot_committed_hook(self, event);
-                        let _ = item.control.stop_after_snapshot(exec.manifest);
+                        let _ = stopping && item.control.finish_stop();
                         report.checkpointed += 1;
                     } else {
                         let _ = item.control.request_terminate(grace_ms);
@@ -1790,6 +1791,7 @@ impl WorkerShared {
         socket_path: &Path,
         exit_journal_path: &Path,
     ) -> ExitReason {
+        control.wait_stop_published();
         // The exit is reported only once the output is drained, so whoever sees the job
         // exited can read all of it.
         let console = {
@@ -4425,8 +4427,10 @@ fn execute_snapshot_fenced(
                     // off-loop snapshot worker thread (never holding state mutex or blocking
                     // the control-plane read loop), BEFORE terminating a `Stop` sandbox or
                     // sending `SnapshotResponse` so downstream registries observe the commit
-                    // before the job can exit or callers act on the manifest. Guarded with
-                    // `catch_unwind` so a panicking hook never skips `Stop` termination.
+                    // before the job's exit is recorded or callers act on the manifest. The
+                    // warden ends a stopped sandbox by itself after its hold, so the manifest
+                    // is attached to the exit first and the record waits for the hook. Guarded
+                    // with `catch_unwind` so a panicking hook never skips `Stop` termination.
                     let event = SnapshotCommitEvent {
                         job_id: req.job_id,
                         snapshot_id: shared.next_snapshot_id(),
@@ -4436,9 +4440,11 @@ fn execute_snapshot_fenced(
                         captured_parts: exec.captured_parts,
                         duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
                     };
+                    let stop = matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move);
+                    let stopping = stop && control.begin_stop(exec.manifest);
                     invoke_snapshot_committed_hook(shared, event);
-                    if matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move) {
-                        let exit = if control.stop_after_snapshot(exec.manifest) {
+                    if stop {
+                        let exit = if stopping && control.finish_stop() {
                             control
                                 .wait_exited(STOP_EXIT_WAIT)
                                 .or_else(|| control.abandon_stop(STOP_EXIT_WAIT))

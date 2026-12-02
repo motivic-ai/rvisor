@@ -1,0 +1,529 @@
+//! Warden-control lifecycle supervisor for a Vivid virtual machine.
+//!
+//! Binds one Unix control socket (`WardenControlServer`), starts an x86-64 Vivid
+//! machine on `StartColdBoot`, enforces the monotonic `LeaseFence`, writes an
+//! atomic `ExitJournal` before broadcasting `Exited`, and refuses unsupported
+//! requests without ending a running machine.
+
+use core::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rvisor_kernel_core::PlatformError;
+use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult};
+use rvisor_warden_control::{ControlCommand, ControlError, ExitJournal, WardenControlServer};
+
+use crate::block::{Block, BlockBackend, FileBlockBackend};
+use crate::console;
+use crate::error::Error;
+use crate::machine::{ConsoleConfig, ExtraDevices, MachineConfig, MachineExit};
+use crate::x86_64::X86_64Machine;
+
+/// Default vCPU count when `--vcpus` is omitted.
+pub const DEFAULT_VCPUS: u8 = 1;
+
+/// Default guest RAM size in MiB when `--memory-mib` is omitted.
+pub const DEFAULT_MEMORY_MIB: u64 = 256;
+
+const BLOCK_QUEUE_SIZE: u16 = 256;
+const CONSOLE_OUTPUT_RING_BYTES: usize = 64 * 1024;
+const CONSOLE_INPUT_RING_BYTES: usize = 4096;
+const CAPTURED_OUTPUT_BYTES: usize = 4096;
+
+const IDLE_RECV_TIMEOUT: Duration = Duration::from_millis(50);
+const SUPERVISE_SLICE: Duration = Duration::from_millis(10);
+const START_FAILED_FLUSH_WAIT: Duration = Duration::from_millis(50);
+const EXITED_FLUSH_WAIT: Duration = Duration::from_millis(500);
+const FLUSH_POLL: Duration = Duration::from_millis(2);
+const SIGKILL: i32 = 9;
+
+/// Structured negative error codes reported on the warden control protocol.
+///
+/// Reuses `rvisor-warden`'s `-11..=-16` codes (disjoint from
+/// `rvisor_warden_control::error_codes` `-1..=-6`) and Linux `-EOPNOTSUPP` (`-95`).
+pub mod error_codes {
+    /// Kernel or root-disk file could not be opened.
+    pub const IMAGE_RESOLVE_FAILED: i32 = -11;
+    /// Host KVM backend is unavailable.
+    pub const UNSUPPORTED_PLATFORM: i32 = -12;
+    /// Kernel ELF image, load bounds, or command line was invalid.
+    pub const ELF_LOAD_FAILED: i32 = -13;
+    /// KVM, guest RAM, vCPU, or virtio device initialization failed.
+    pub const RUNTIME_INIT_FAILED: i32 = -14;
+    /// Internal monitor or thread-spawn failure.
+    pub const INTERNAL_ERROR: i32 = -15;
+    /// Snapshot or restore operation failed.
+    pub const SNAPSHOT_FAILED: i32 = -16;
+    /// Operation is not supported (`-EOPNOTSUPP`).
+    pub const EOPNOTSUPP: i32 = -95;
+}
+
+/// Configuration for [`run_monitor`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonitorConfig {
+    /// Listening Unix control socket path.
+    pub control_socket: PathBuf,
+    /// Atomic exit-journal output path.
+    pub exit_journal: PathBuf,
+    /// Path to the uncompressed x86-64 ELF Linux kernel image.
+    pub kernel: PathBuf,
+    /// Optional path to a writable root disk image (never created or copied).
+    pub root_disk: Option<PathBuf>,
+    /// Number of vCPUs (`1..=254`).
+    pub vcpus: u8,
+    /// Guest RAM size in MiB (at least 32, multiple of 2).
+    pub memory_mib: u64,
+    /// Extra kernel command-line arguments appended after the machine defaults.
+    pub cmdline: String,
+}
+
+/// Result of a clean [`run_monitor`] run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonitorOutcome {
+    /// Recorded [`ExitRecord`] if the machine started and ended, or `None` if the
+    /// monitor exited before running a machine (start failure or idle terminate).
+    pub exit_record: Option<ExitRecord>,
+}
+
+/// Fatal monitor infrastructure error (socket bind/accept or exit-journal I/O).
+#[derive(Debug)]
+pub enum MonitorError {
+    /// Control-socket bind or server error.
+    Control(ControlError),
+    /// Host filesystem error while preparing directories or writing the exit journal.
+    Io {
+        /// Short operation description.
+        context: &'static str,
+        /// Path that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for MonitorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Control(err) => write!(f, "control server error: {err}"),
+            Self::Io {
+                context,
+                path,
+                source,
+            } => write!(f, "{context} {}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for MonitorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Control(err) => Some(err),
+            Self::Io { source, .. } => Some(source),
+        }
+    }
+}
+
+struct StartFailure {
+    code: i32,
+    message: String,
+}
+
+/// Map a [`crate::Error`] encountered while building or starting a machine to a
+/// control-protocol `(code, message)` pair.
+fn classify_vivid_error(err: Error) -> (i32, String) {
+    let code = match err {
+        Error::Platform(PlatformError::Unsupported) => error_codes::UNSUPPORTED_PLATFORM,
+        Error::ElfTruncated
+        | Error::ElfBadMagic
+        | Error::ElfUnsupportedClass(_)
+        | Error::ElfUnsupportedEndianness(_)
+        | Error::ElfUnsupportedType(_)
+        | Error::ElfUnsupportedMachine { .. }
+        | Error::ElfInvalidProgramHeaderSize(_)
+        | Error::ElfTooManyProgramHeaders { .. }
+        | Error::ElfFileSizeExceedsMemSize { .. }
+        | Error::ElfArithmeticOverflow
+        | Error::ElfSegmentOutOfFileBounds { .. }
+        | Error::ElfSegmentBelowLowest { .. }
+        | Error::ElfOverlappingSegments
+        | Error::ElfNoLoadSegments
+        | Error::ElfEntryOutsideSegments { .. }
+        | Error::InvalidKernelRange { .. }
+        | Error::KernelOverlapsBootData { .. }
+        | Error::KernelOutsideRam { .. }
+        | Error::KernelAboveIdentityMap { .. }
+        | Error::CmdlineTooLong { .. }
+        | Error::CmdlineNotAscii
+        | Error::CmdlineContainsNul => error_codes::ELF_LOAD_FAILED,
+        Error::ThreadSpawn(_) => error_codes::INTERNAL_ERROR,
+        Error::SnapshotBadMagic
+        | Error::SnapshotUnsupportedVersion(_)
+        | Error::SnapshotTruncated
+        | Error::SnapshotMalformed(_)
+        | Error::SnapshotConfigMismatch { .. } => error_codes::SNAPSHOT_FAILED,
+        _ => error_codes::RUNTIME_INIT_FAILED,
+    };
+    (code, err.to_string())
+}
+
+/// Map a [`MachineExit`] and lease-expiry state to `(ExitReason, exit_code)`.
+fn map_exit_outcome(exit: &MachineExit, lease_expired: bool) -> (ExitReason, i32) {
+    match exit {
+        MachineExit::PowerOff | MachineExit::Reset => (ExitReason::Exited, 0),
+        MachineExit::Error { .. } | MachineExit::DeviceError { .. } => (ExitReason::Failed, -1),
+        MachineExit::Stopped => {
+            if lease_expired {
+                (ExitReason::Failed, -1)
+            } else {
+                (ExitReason::Killed, SIGKILL)
+            }
+        }
+    }
+}
+
+/// Run the Vivid monitor lifecycle until the machine ends, startup fails, or the
+/// server is terminated while idle.
+pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorError> {
+    create_parent_dir(&config.control_socket, "create control socket directory")?;
+    create_parent_dir(&config.exit_journal, "create exit journal directory")?;
+
+    let server =
+        WardenControlServer::bind(&config.control_socket).map_err(MonitorError::Control)?;
+
+    let (start_req, mut machine) = loop {
+        match server.recv_command_timeout(IDLE_RECV_TIMEOUT) {
+            Ok(None) => {}
+            Ok(Some(ControlCommand::StartColdBoot(req))) => match open_and_start_machine(config) {
+                Ok(machine) => break (req, machine),
+                Err(fail) => {
+                    let _ = server.notify_start_failed(fail.code, fail.message);
+                    wait_for_clients_to_drain(&server, START_FAILED_FLUSH_WAIT);
+                    server.shutdown();
+                    return Ok(MonitorOutcome { exit_record: None });
+                }
+            },
+            Ok(Some(ControlCommand::StartFromManifest(_))) => {
+                let _ = server.notify_start_failed(
+                    error_codes::EOPNOTSUPP,
+                    "StartFromManifest is not supported by rvisor-vivid-monitor",
+                );
+            }
+            Ok(Some(ControlCommand::Terminate(_))) => {
+                server.shutdown();
+                return Ok(MonitorOutcome { exit_record: None });
+            }
+            Ok(Some(ControlCommand::Exec {
+                client_id,
+                correlation_id,
+                ..
+            })) => {
+                refuse_exec(&server, client_id, correlation_id);
+            }
+            Ok(Some(ControlCommand::Snapshot {
+                client_id,
+                correlation_id,
+                ..
+            })) => {
+                refuse_snapshot(&server, client_id, correlation_id);
+            }
+            Ok(Some(ControlCommand::ConsoleResize { .. })) | Ok(Some(_)) => {}
+            Err(ControlError::Shutdown) => {
+                server.shutdown();
+                return Ok(MonitorOutcome { exit_record: None });
+            }
+            Err(err) => {
+                server.shutdown();
+                return Err(MonitorError::Control(err));
+            }
+        }
+    };
+
+    if let Err(err) = server.notify_ready() {
+        let _ = machine.stop();
+        drop(machine);
+        server.shutdown();
+        return Err(MonitorError::Control(err));
+    }
+
+    let mut lease_expired = false;
+    let machine_exit = loop {
+        let mut stop_now = false;
+        loop {
+            match server.try_recv_command() {
+                Ok(Some(ControlCommand::Terminate(_))) => {
+                    // No guest agent in slice 1: `grace_ms` is unused and stop is immediate.
+                    stop_now = true;
+                    break;
+                }
+                Ok(Some(ControlCommand::Exec {
+                    client_id,
+                    correlation_id,
+                    ..
+                })) => {
+                    refuse_exec(&server, client_id, correlation_id);
+                }
+                Ok(Some(ControlCommand::Snapshot {
+                    client_id,
+                    correlation_id,
+                    ..
+                })) => {
+                    refuse_snapshot(&server, client_id, correlation_id);
+                }
+                Ok(Some(ControlCommand::ConsoleResize { .. })) | Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    stop_now = true;
+                    break;
+                }
+            }
+        }
+        if stop_now {
+            break machine.stop();
+        }
+
+        let now = Instant::now();
+        let mut wait = SUPERVISE_SLICE;
+        if let Some(fence) = server.lease_fence() {
+            if fence.is_expired_at(now) {
+                lease_expired = true;
+                break machine.stop();
+            }
+            wait = wait.min(fence.remaining_at(now));
+        }
+
+        if let Some(exit) = machine.wait_exit(now + wait) {
+            break exit;
+        }
+    };
+    // Every vCPU and device thread is already joined by `wait_exit` or `stop`.
+    drop(machine);
+
+    let (reason, exit_code) = map_exit_outcome(&machine_exit, lease_expired);
+    let record = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: start_req.job_id,
+        reason,
+        worker_id: start_req.worker_id,
+        epoch: start_req.epoch,
+        attempt: start_req.attempt,
+        exit_code,
+        exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+
+    // Persist exit journal atomically before emitting `Exited` so observers never race the rename.
+    let journal_res = write_exit_journal(&config.exit_journal, &record);
+    let _ = server.notify_exited(record);
+
+    wait_for_clients_to_drain(&server, EXITED_FLUSH_WAIT);
+    server.shutdown();
+
+    journal_res?;
+    Ok(MonitorOutcome {
+        exit_record: Some(record),
+    })
+}
+
+fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, StartFailure> {
+    let mut kernel_file = File::open(&config.kernel).map_err(|err| StartFailure {
+        code: error_codes::IMAGE_RESOLVE_FAILED,
+        message: format!("failed to open kernel {}: {err}", config.kernel.display()),
+    })?;
+
+    let root_disk = match config.root_disk.as_ref() {
+        Some(path) => {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|err| StartFailure {
+                    code: error_codes::IMAGE_RESOLVE_FAILED,
+                    message: format!("failed to open root disk {}: {err}", path.display()),
+                })?;
+            let backend = FileBlockBackend::new(file).map_err(|err| StartFailure {
+                code: error_codes::RUNTIME_INIT_FAILED,
+                message: format!("invalid root disk {}: {err}", path.display()),
+            })?;
+            let block = Block::new(
+                Box::new(backend) as Box<dyn BlockBackend>,
+                false,
+                BLOCK_QUEUE_SIZE,
+            )
+            .map_err(start_failure_from_vivid)?;
+            Some(block)
+        }
+        None => None,
+    };
+
+    let ram_bytes = config
+        .memory_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| StartFailure {
+            code: error_codes::RUNTIME_INIT_FAILED,
+            message: format!("memory_mib {} overflows byte count", config.memory_mib),
+        })?;
+
+    let machine_cfg = MachineConfig {
+        ram_bytes,
+        vcpus: config.vcpus,
+        extra_cmdline: config.cmdline.clone(),
+        console: ConsoleConfig {
+            output_capacity: CONSOLE_OUTPUT_RING_BYTES,
+            input_capacity: CONSOLE_INPUT_RING_BYTES,
+            input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+        },
+        root_disk,
+        output_capacity: CAPTURED_OUTPUT_BYTES,
+        agent_channel: None,
+        extra: ExtraDevices::default(),
+    };
+
+    let prepared =
+        X86_64Machine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
+    prepared.start().map_err(start_failure_from_vivid)
+}
+
+fn start_failure_from_vivid(err: Error) -> StartFailure {
+    let (code, message) = classify_vivid_error(err);
+    StartFailure { code, message }
+}
+
+fn refuse_exec(server: &WardenControlServer, client_id: u64, correlation_id: u64) {
+    let _ = server.handle().notify_exec_result(
+        client_id,
+        correlation_id,
+        WardenExecResult::Failed {
+            code: error_codes::EOPNOTSUPP,
+            message: String::from("Exec is not supported by rvisor-vivid-monitor"),
+        },
+    );
+}
+
+fn refuse_snapshot(server: &WardenControlServer, client_id: u64, correlation_id: u64) {
+    let _ = server.handle().notify_snapshot_result(
+        client_id,
+        correlation_id,
+        Err((
+            error_codes::EOPNOTSUPP,
+            String::from("Snapshot is not supported by rvisor-vivid-monitor"),
+        )),
+    );
+}
+
+fn create_parent_dir(path: &Path, context: &'static str) -> Result<(), MonitorError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| MonitorError::Io {
+            context,
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+fn write_exit_journal(path: &Path, record: &ExitRecord) -> Result<(), MonitorError> {
+    create_parent_dir(path, "create exit journal directory")?;
+    ExitJournal::write_atomic(path, record).map_err(MonitorError::Control)
+}
+
+fn wait_for_clients_to_drain(server: &WardenControlServer, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    while server.connected_clients() > 0 && Instant::now() < deadline {
+        thread::sleep(FLUSH_POLL);
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use rvisor_kernel_core::PlatformError;
+
+    use crate::machine::FatalExit;
+
+    use super::*;
+
+    #[test]
+    fn exit_outcome_mappings() {
+        assert_eq!(
+            map_exit_outcome(&MachineExit::PowerOff, false),
+            (ExitReason::Exited, 0)
+        );
+        assert_eq!(
+            map_exit_outcome(&MachineExit::Reset, false),
+            (ExitReason::Exited, 0)
+        );
+        assert_eq!(
+            map_exit_outcome(
+                &MachineExit::Error {
+                    vcpu: 0,
+                    exit: FatalExit::Platform(PlatformError::Backend(-1)),
+                },
+                false,
+            ),
+            (ExitReason::Failed, -1)
+        );
+        assert_eq!(
+            map_exit_outcome(
+                &MachineExit::DeviceError {
+                    device: 0,
+                    error: PlatformError::Backend(14),
+                },
+                false,
+            ),
+            (ExitReason::Failed, -1)
+        );
+        assert_eq!(
+            map_exit_outcome(&MachineExit::Stopped, false),
+            (ExitReason::Killed, 9)
+        );
+        assert_eq!(
+            map_exit_outcome(&MachineExit::Stopped, true),
+            (ExitReason::Failed, -1)
+        );
+        assert_eq!(
+            map_exit_outcome(&MachineExit::PowerOff, true),
+            (ExitReason::Exited, 0)
+        );
+    }
+
+    #[test]
+    fn vivid_error_code_classifications() {
+        assert_eq!(
+            classify_vivid_error(Error::Platform(PlatformError::Unsupported)).0,
+            error_codes::UNSUPPORTED_PLATFORM
+        );
+        assert_eq!(
+            classify_vivid_error(Error::ElfBadMagic).0,
+            error_codes::ELF_LOAD_FAILED
+        );
+        assert_eq!(
+            classify_vivid_error(Error::CmdlineNotAscii).0,
+            error_codes::ELF_LOAD_FAILED
+        );
+        assert_eq!(
+            classify_vivid_error(Error::Device("disk size")).0,
+            error_codes::RUNTIME_INIT_FAILED
+        );
+        assert_eq!(
+            classify_vivid_error(Error::ThreadSpawn(io::ErrorKind::WouldBlock)).0,
+            error_codes::INTERNAL_ERROR
+        );
+        assert_eq!(
+            classify_vivid_error(Error::SnapshotBadMagic).0,
+            error_codes::SNAPSHOT_FAILED
+        );
+    }
+}
