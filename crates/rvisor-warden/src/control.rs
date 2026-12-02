@@ -7,6 +7,7 @@
 //! enforces monotonic `Terminate { grace_ms }` and `LeaseFence` deadlines,
 //! atomically writes `--exit-journal <path>`, and guarantees leak-free teardown.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
@@ -34,7 +35,7 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
-use crate::exec::GuestExecutor;
+use crate::exec::{ExecWatch, GuestExecutor};
 use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
@@ -211,7 +212,18 @@ where
                 }
             }
             Ok(Some(ControlCommand::StartFromManifest(req))) => {
-                match start_sandbox_from_manifest(args, &req, &nic, server.lease_fence()) {
+                let cancelled = || {
+                    host_signals.is_triggered()
+                        || server.terminate_requested()
+                        || server.lease_fence().is_some_and(|f| f.is_expired())
+                };
+                match start_sandbox_from_manifest(
+                    args,
+                    &req,
+                    &nic,
+                    server.lease_fence(),
+                    &cancelled,
+                ) {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: start from manifest failed: {err}");
@@ -538,6 +550,7 @@ fn start_sandbox_from_manifest(
     req: &WardenStartFromManifest,
     nic: &Option<NicSource>,
     fence: Option<LeaseFence>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<RunningSandbox, WardenError> {
     if fence.is_some_and(|f| f.is_expired()) {
         return Err(WardenError::Internal(
@@ -606,8 +619,36 @@ fn start_sandbox_from_manifest(
     if let Some(ref remapping) = gpu_remapping {
         let before = sandbox.backing_stats();
         let resume_start = Instant::now();
-        let resumed =
-            crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping));
+        let progress_value = |s: rvisor_warden_snapshot::BackingStatsSnapshot| {
+            s.page_in_calls
+                .wrapping_add(s.pages_faulted)
+                .wrapping_add(s.blob_reads)
+                .wrapping_add(s.bytes_read)
+                .wrapping_add(s.zero_faults)
+                .wrapping_add(s.warm_cache_hits)
+        };
+        let previous = Cell::new(progress_value(before));
+        let last_change = Cell::new(resume_start);
+        let longest_gap = Cell::new(Duration::ZERO);
+        let progress = || {
+            let value = progress_value(sandbox.backing_stats());
+            if value != previous.replace(value) {
+                let now = Instant::now();
+                longest_gap.set(longest_gap.get().max(now - last_change.replace(now)));
+            }
+            value
+        };
+        let resumed = crate::gpu_snapshot::run_gpu_checkpoint_resume_watched(
+            &sandbox.executor,
+            remapping,
+            &ExecWatch {
+                progress: &progress,
+                cancelled,
+            },
+            args.gpu_resume_stall_ms,
+        );
+        let end = Instant::now();
+        let longest_gap = longest_gap.get().max(end - last_change.get());
         eprintln!(
             "rvisor-warden: GPU checkpoint resume {} {} ms",
             if resumed.is_ok() {
@@ -615,11 +656,11 @@ fn start_sandbox_from_manifest(
             } else {
                 "failed after"
             },
-            resume_start.elapsed().as_millis()
+            (end - resume_start).as_millis()
         );
         let after = sandbox.backing_stats();
         eprintln!(
-            "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={}",
+            "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={} longest_gap_ms={}",
             args.platform,
             after.page_in_calls - before.page_in_calls,
             after.pages_faulted - before.pages_faulted,
@@ -627,6 +668,7 @@ fn start_sandbox_from_manifest(
             after.bytes_read - before.bytes_read,
             after.zero_faults - before.zero_faults,
             after.warm_cache_hits - before.warm_cache_hits,
+            longest_gap.as_millis(),
         );
         if let Err(msg) = resumed {
             fence_gpu_proxy(&sandbox.installed_gpus_weak());

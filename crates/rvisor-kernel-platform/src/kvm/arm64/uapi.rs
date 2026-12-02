@@ -43,7 +43,9 @@ pub(super) const VGIC_LEVEL_INFO_LINE_LEVEL: u64 = 0;
 
 // GICv3 distributor register offsets (`KVM_DEV_ARM_VGIC_GRP_DIST_REGS`).
 pub(super) const GICD_CTLR: u64 = 0x0000;
+pub(super) const GICD_TYPER: u64 = 0x0004;
 pub(super) const GICD_IIDR: u64 = 0x0008;
+pub(super) const GICD_TYPER2: u64 = 0x000c;
 pub(super) const GICD_STATUSR: u64 = 0x0010;
 pub(super) const GICD_IGROUPR: u64 = 0x0080;
 pub(super) const GICD_ISENABLER: u64 = 0x0100;
@@ -102,7 +104,7 @@ pub(super) const KVM_REG_ARCH_MASK: u64 = 0xff00_0000_0000_0000;
 pub(super) const KVM_REG_ARM64: u64 = 0x6000_0000_0000_0000;
 pub(super) const KVM_REG_SIZE_SHIFT: u32 = 52;
 pub(super) const KVM_REG_SIZE_MASK: u64 = 0x00f0_0000_0000_0000;
-const KVM_REG_SIZE_U64: u64 = 0x0030_0000_0000_0000;
+pub(super) const KVM_REG_SIZE_U64: u64 = 0x0030_0000_0000_0000;
 
 pub(super) const KVM_REG_ARM_COPROC_MASK: u64 = 0x0000_0000_0fff_0000;
 pub(super) const KVM_REG_ARM_COPROC_SHIFT: u32 = 16;
@@ -115,12 +117,11 @@ pub(super) const KVM_REG_ARM_COPROC_FW_FEAT_BMAP: u64 = 0x0016;
 const KVM_REG_ARM_CORE: u64 = KVM_REG_ARM_COPROC_CORE << KVM_REG_ARM_COPROC_SHIFT;
 const KVM_REG_ARM64_SYSREG: u64 = KVM_REG_ARM_COPROC_SYSREG << KVM_REG_ARM_COPROC_SHIFT;
 const KVM_REG_ARM64_CORE_U64: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE;
+pub(super) const KVM_REG_ARM64_SYSREG_U64: u64 =
+    KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM64_SYSREG;
 
-const fn arm64_sys_reg(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
-    KVM_REG_ARM64
-        | KVM_REG_SIZE_U64
-        | KVM_REG_ARM64_SYSREG
-        | gic_sysreg_instr(op0, op1, crn, crm, op2)
+pub(super) const fn arm64_sys_reg(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+    KVM_REG_ARM64_SYSREG_U64 | gic_sysreg_instr(op0, op1, crn, crm, op2)
 }
 
 pub(super) const KVM_REG_ARM64_CORE_X0: u64 = KVM_REG_ARM64_CORE_U64;

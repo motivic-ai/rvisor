@@ -22,6 +22,7 @@ rvisor-warden-control = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-guest = { workspace = true }
 rvisor-image = { workspace = true }
+rvisor-worker-pager = { workspace = true }
 
 [lints]
 workspace = true
@@ -32,6 +33,10 @@ harness = false
 
 [[bench]]
 name = "restore_ram"
+harness = false
+
+[[bench]]
+name = "restore_partial"
 harness = false
 
 [[bench]]
