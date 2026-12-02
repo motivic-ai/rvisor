@@ -34,6 +34,7 @@ fn base_resume_request() -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -65,6 +66,7 @@ fn base_create_request() -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -132,7 +134,7 @@ fn create_mode_rejects_expected_incarnation_and_resume_require_stopped() {
 #[test]
 fn trailing_reserved_bytes_must_remain_zero() {
     let wire = base_resume_request().encode().unwrap();
-    for idx in [172usize, 175, 224, 240, 255] {
+    for idx in [172usize, 175, 240, 255] {
         let mut dirty = wire;
         dirty[idx] = 0x01;
         assert_eq!(

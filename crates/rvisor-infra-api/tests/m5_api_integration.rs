@@ -2280,6 +2280,7 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         log.append_create(Some(LeaderTerm(1)), req, 1).unwrap();
         shards.push((sid, log));
@@ -3169,6 +3170,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 environment_id: 0,
                 mesh_ids: [0; 4],
                 attribution_id: [0; 16],
+                origin_request_id: [0; 16],
             },
             1_000,
         )

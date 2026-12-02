@@ -7940,10 +7940,10 @@ mod x86_64_machine_tests {
         }
     }
 
-    fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 4] {
+    fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 5] {
         assert!(blob.len() >= 12, "snapshot header too short");
         let mut pos = 12usize;
-        let mut bounds = [(0usize, 0usize); 4];
+        let mut bounds = [(0usize, 0usize); 5];
         for slot in &mut bounds {
             let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("u32")) as usize;
             let start = pos + 4;
@@ -8501,6 +8501,104 @@ mod x86_64_machine_tests {
         .expect("Block::new")
     }
 
+    #[test]
+    fn restore_checks_machine_view_before_ram_and_restores_tsc_frequency() {
+        use rvisor_kernel_platform::kvm::machine::MachineMismatch;
+
+        if query_irq_line(0).is_none() {
+            return;
+        }
+        let config = || MachineConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            vcpus: 2,
+            extra_cmdline: String::new(),
+            console: ConsoleConfig {
+                output_capacity: 4096,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: None,
+            output_capacity: 0,
+            agent_channel: None,
+            extra: Default::default(),
+        };
+        let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
+        let mut machine = X86_64Machine::start(config(), &mut Cursor::new(elf)).unwrap();
+        machine.pause().unwrap();
+        let state = machine.save_state().unwrap();
+        let mut ram = Vec::new();
+        machine.save_ram(&mut ram).unwrap();
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        drop(machine);
+
+        let sections = snapshot_section_bounds(&state);
+        let view = sections[4].0;
+        let first_leaf = view + 8;
+        let word = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+        let eax = first_leaf + 12;
+        let mut changed = state.clone();
+        changed[eax] ^= 1;
+        let expected = Error::SnapshotMachineMismatch(MachineMismatch::Cpuid {
+            leaf: word(&state, first_leaf),
+            subleaf: word(&state, first_leaf + 4),
+            register: "EAX",
+            saved: word(&changed, eax),
+            host: word(&state, eax),
+        });
+        // The piece passes planning, but mmap would refuse the write-only descriptor.
+        let dir = TempDir::new("restore-before-ram");
+        let file = File::create(dir.path().join("ram")).unwrap();
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        file.set_len(page).unwrap();
+        let pieces = [rvisor_vivid::ram_image::RamPiece {
+            image_offset: 0,
+            file: file.as_fd(),
+            file_offset: 0,
+            len: page,
+        }];
+        let assert_refused = |state: &[u8], expected| {
+            let mut reader = Cursor::new(&ram);
+            let streaming = X86_64Machine::restore(config(), state, &mut reader).err();
+            let mapped = X86_64Machine::restore_mapped(config(), state, &pieces).err();
+            let mut prepared = false;
+            let partial = X86_64Machine::restore_partial(config(), state, &[], |_| {
+                prepared = true;
+                Ok(|_, _| Ok(()))
+            })
+            .err();
+            assert_eq!([streaming, mapped, partial], [Some(expected); 3]);
+            assert_eq!(reader.position(), 0);
+            assert!(!prepared);
+        };
+        assert_refused(&changed, expected);
+
+        let tsc_end = sections[2].1;
+        let saved_khz = word(&state, tsc_end - 4);
+        for rate in [0, u32::MAX] {
+            let mut changed = state.clone();
+            changed[tsc_end - 4..tsc_end].copy_from_slice(&rate.to_le_bytes());
+            assert_refused(&changed, Error::Platform(PlatformError::InvalidArgument));
+        }
+
+        // The last vCPU's final (index, value) pair precedes the TSC frequency section.
+        let last_msr = tsc_end - 8 - 12;
+        let mut changed = state.clone();
+        changed[last_msr] ^= 1;
+        assert_refused(&changed, Error::Platform(PlatformError::InvalidArgument));
+
+        let mut restored = X86_64Machine::restore(config(), &state, &mut Cursor::new(&ram))
+            .unwrap()
+            .start()
+            .unwrap();
+        restored.pause().unwrap();
+        let isa = restored.save_isa_state().unwrap();
+        let restored_khz = word(&isa, isa.len() - 4);
+        eprintln!("guest TSC frequency: saved {saved_khz} kHz, restored {restored_khz} kHz");
+        assert_ne!(saved_khz, 0);
+        assert_eq!(restored_khz, saved_khz);
+        assert_eq!(restored.stop(), MachineExit::Stopped);
+    }
+
     pub(super) fn run_restore_into_a_differently_configured_machine_is_refused() {
         let Some(con_irq_line) = query_irq_line(0) else {
             return;
@@ -8836,7 +8934,7 @@ mod x86_64_machine_tests {
         }
 
         // 2b. Unknown versions, bad magic, trailing byte, and truncated RAM stream are refused.
-        for ver in [0u32, 2, 99, u32::MAX] {
+        for ver in [0u32, 1, 3, 99, u32::MAX] {
             let mut bad_ver = state.clone();
             bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
             assert!(matches!(
