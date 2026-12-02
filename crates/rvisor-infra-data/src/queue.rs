@@ -318,18 +318,19 @@ impl QueueInner {
     }
 
     #[inline]
-    fn reap_if_needed_at(&mut self, now_ms: u64) {
+    fn reap_if_needed_at(&mut self, now_ms: u64) -> bool {
         if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
-            self.reap_expired_locked(now_ms);
+            let expired = self.total_expired;
+            return self.reap_expired_locked(now_ms) != 0 || self.total_expired != expired;
         }
+        false
     }
 
     /// Reads the clock only when something can expire.
     #[inline]
-    fn reap_if_needed(&mut self, clock: &dyn Clock) {
-        if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
-            self.reap_expired_locked(clock.now_ms());
-        }
+    fn reap_if_needed(&mut self, clock: &dyn Clock) -> bool {
+        (!self.expirations.is_empty() || !self.wait_expirations.is_empty())
+            && self.reap_if_needed_at(clock.now_ms())
     }
 
     /// Select up to `limit` available (non-tombstoned, non-pinned) entries from `ready` fitting
@@ -948,9 +949,10 @@ impl QueueObject {
         clock: &dyn Clock,
         shutdown: &AtomicBool,
         cancel: Option<&AtomicBool>,
+        swept: &mut bool,
     ) -> Result<MutexGuard<'a, QueueInner>, DataError> {
         loop {
-            g.reap_if_needed(clock);
+            *swept |= g.reap_if_needed(clock);
             if g.available_ready_len() > 0 || g.closed || shutdown.load(Ordering::Relaxed) {
                 return Ok(g);
             }
@@ -991,8 +993,20 @@ impl QueueObject {
         shutdown: &AtomicBool,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, DataError> {
+        self.wait_for_ready_tracking_sweep(deadline, clock, shutdown, cancel, &mut false)
+    }
+
+    pub(crate) fn wait_for_ready_tracking_sweep(
+        &self,
+        deadline: Instant,
+        clock: &dyn Clock,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        swept: &mut bool,
+    ) -> Result<bool, DataError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let g = self.wait_until_available_locked(g, Some(deadline), clock, shutdown, cancel)?;
+        let g =
+            self.wait_until_available_locked(g, Some(deadline), clock, shutdown, cancel, swept)?;
         Ok(g.available_ready_len() > 0)
     }
 
@@ -1008,6 +1022,17 @@ impl QueueObject {
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<FastPathPin<'_>, DataError> {
+        self.peek_fast_path_tracking_sweep(max_items, clock, spiller, out, &mut false)
+    }
+
+    pub(crate) fn peek_fast_path_tracking_sweep(
+        &self,
+        max_items: u32,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        out: &mut BinWriter,
+        swept: &mut bool,
+    ) -> Result<FastPathPin<'_>, DataError> {
         let limit = (max_items as usize).max(1);
         let frame_budget = MAX_DATA_FRAME_LEN as usize;
 
@@ -1015,7 +1040,7 @@ impl QueueObject {
             let deferred_spilled: Vec<(u64, StoredValue)>;
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock);
+                *swept |= g.reap_if_needed(clock);
                 if g.available_ready_len() == 0 {
                     return Ok(FastPathPin::new(self, Vec::new()));
                 }
@@ -1063,7 +1088,7 @@ impl QueueObject {
             let mut peeked_seqs = Vec::with_capacity(resolved_order.len());
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock);
+                *swept |= g.reap_if_needed(clock);
                 for seq in resolved_order {
                     if g.is_skipped(seq) {
                         continue;
@@ -1200,6 +1225,36 @@ impl QueueObject {
         cancel: Option<&AtomicBool>,
         out: &mut BinWriter,
     ) -> Result<Vec<u64>, DataError> {
+        self.get_tracking_sweep(
+            consumer_id,
+            max_items,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            clock,
+            spiller,
+            shutdown,
+            cancel,
+            out,
+            &mut false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_tracking_sweep(
+        &self,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+        swept: &mut bool,
+    ) -> Result<Vec<u64>, DataError> {
         let limit = (max_items as usize).max(1);
         let frame_budget = MAX_DATA_FRAME_LEN as usize;
         let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
@@ -1216,7 +1271,7 @@ impl QueueObject {
             {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mut g =
-                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel)?;
+                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel, swept)?;
                 let fast_path = g.single_reader || auto_ack;
                 if g.available_ready_len() == 0 {
                     out.write_u32(0);
@@ -1299,7 +1354,7 @@ impl QueueObject {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let now_ms = clock.now_ms();
                     g.maybe_drop_idle_peek_index(now_ms);
-                    g.reap_if_needed_at(now_ms);
+                    *swept |= g.reap_if_needed_at(now_ms);
                     let expires_at_ms = g.visibility_deadline_ms(now_ms, visibility_timeout_ms);
 
                     for seq in resolved_order {
@@ -3472,9 +3527,11 @@ mod tests {
         // At t=1_000 both are live, but resolving spilled blobs advances clock past 1_100.
         // Re-checking after blob resolution must expire seq=0 and return only seq=1.
         let mut out = BinWriter::new();
+        let mut swept = false;
         let pin = queue
-            .peek_fast_path_into_writer(2, clock.as_ref(), &spiller, &mut out)
+            .peek_fast_path_tracking_sweep(2, clock.as_ref(), &spiller, &mut out, &mut swept)
             .unwrap();
+        assert!(swept);
         assert_eq!(pin.seqs(), &[1]);
 
         let mut r = BinReader::new(out.as_slice());
@@ -3488,6 +3545,30 @@ mod tests {
         queue.commit_fast_path_pop(pin);
         let st = queue.stats(clock.now_ms());
         assert_eq!((st.queued, st.total_acked, st.total_expired), (0, 1, 1));
+
+        let leased = QueueObject::new(false, 500, 0);
+        let payload = spiller.store_slice(&[b'C'; 32]).unwrap();
+        let (seq, expiry) = leased.reserve_put(1, 100, clock.now_ms());
+        leased.commit_put_batch(seq, expiry, vec![payload], clock.as_ref());
+        swept = false;
+        out.clear();
+        let ids = leased
+            .get_tracking_sweep(
+                "reader",
+                1,
+                0,
+                500,
+                false,
+                clock.as_ref(),
+                &spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut out,
+                &mut swept,
+            )
+            .unwrap();
+        assert!(swept && ids.is_empty());
+        assert_eq!(out.as_slice(), 0u32.to_le_bytes());
     }
 
     fn decode_peek_resp(buf: &[u8]) -> crate::proto::QueuePeekResp {

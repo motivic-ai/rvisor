@@ -318,10 +318,15 @@ impl DataLog for ScheduledLog {
         thread_local! { static CALLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
         // A direct creator checks replication twice at admission, then after publishing
         // the name when deciding whether it needs a creation record.
-        if thread::current().name() == Some("publishing-create") {
+        // A dispatched creator reaches the same point on its fifth replication query.
+        if let Some(park_at) = match thread::current().name() {
+            Some("publishing-create") => Some(3),
+            Some("publishing-wire-create") => Some(5),
+            _ => None,
+        } {
             let n = CALLS.get() + 1;
             CALLS.set(n);
-            if n == 3 {
+            if n == park_at {
                 self.entered.store(true, Ordering::Release);
                 hold(&self.release);
             }
@@ -362,6 +367,11 @@ impl DataLog for ScheduledLog {
         if self.refuse_on_barrier.swap(false, Ordering::AcqRel) {
             self.generation.fetch_add(1, Ordering::AcqRel);
             self.ack_refused.store(true, Ordering::Release);
+        }
+        if thread::current().name() == Some("timed-out-lease") {
+            self.second_entered.store(true, Ordering::Release);
+            hold(&self.release_second);
+            return Err(DataError::Timeout("leadership barrier timed out".into()));
         }
         if thread::current().name() == Some("unconfirmed-get") {
             self.second_entered.store(true, Ordering::Release);
@@ -1310,6 +1320,206 @@ fn an_open_of_an_existing_name_outside_dispatch_is_confirmed_in_its_term() {
     assert!(
         matches!(opened, Err(DataError::NotLeader { .. })),
         "object {oid}: {opened:?}"
+    );
+}
+
+#[test]
+fn publisher_reports_timeout_when_a_different_kind_opener_logged_its_create() {
+    let (log, server, mut client, _) = setup_server(ObjectKind::Counter, true, false);
+    let before = log.last_index();
+    let svc = server.service().clone();
+    let publisher = thread::Builder::new()
+        .name("publishing-wire-create".into())
+        .spawn(move || {
+            let mut body = BinWriter::new();
+            CreateOrOpenReq::named(ObjectKind::Dict, "test", "pending").encode(&mut body);
+            svc.dispatch_frame(
+                Opcode::CreateOrOpenObject,
+                0,
+                1,
+                body.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.advance_after_append.store(true, Ordering::Release);
+    let opener = client.create_or_open(&CreateOrOpenReq::named(
+        ObjectKind::Counter,
+        "test",
+        "pending",
+    ));
+    assert_eq!(log.last_index(), before + 1);
+    let actual = client.open_object("test", "pending", None).unwrap();
+    log.release.store(true, Ordering::Release);
+    let created = join(publisher);
+    assert_eq!(actual.kind, ObjectKind::Dict);
+    assert!(matches!(created, Err(DataError::Timeout(_))), "{created:?}");
+    assert!(
+        matches!(opener, Err(DataError::KindMismatch(_))),
+        "{opener:?}"
+    );
+}
+
+#[test]
+fn an_empty_get_that_reaped_a_message_reports_unknown_across_terms() {
+    for (auto_ack, during_wait) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (log, server, mut client, q) = setup_server(ObjectKind::Queue, true, false);
+        client
+            .queue_put_batch_with_max_wait(q, &["ttl"], 10, true)
+            .unwrap();
+        if during_wait {
+            // Only the expired visibility lease can wake this empty queue.
+            assert_eq!(
+                client.queue_get(q, "first", 1, 0, 10, false).unwrap().len(),
+                1
+            );
+        } else {
+            log.clock_ms.store(20, Ordering::Release);
+        }
+        let mut body = BinWriter::new();
+        body.write_u64(q);
+        body.write_str("reader");
+        body.write_u32(1);
+        body.write_u32(if during_wait { 200 } else { 0 });
+        body.write_u64(60_000);
+        body.write_u8(u8::from(auto_ack));
+        let get = prepared_frame(server.service().clone(), Opcode::QueueGet, body.into_vec());
+        if during_wait {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !server.service().queue_has_waiters(q) {
+                assert!(Instant::now() < until, "get did not reach its wait");
+                thread::sleep(Duration::from_millis(1));
+            }
+            log.clock_ms.store(20, Ordering::Release);
+        }
+        wait_for(&log.entered);
+        log.clock_ms.store(0, Ordering::Release);
+        let stats = client.queue_stats(q).unwrap();
+        assert_eq!(
+            (stats.queued, stats.in_flight, stats.total_expired),
+            (0, 0, 1)
+        );
+        log.term.store(2, Ordering::Release);
+        log.release.store(true, Ordering::Release);
+        let answer = join(get);
+        assert!(
+            matches!(answer, Err(DataError::Timeout(_))),
+            "auto_ack={auto_ack}, during_wait={during_wait}: {answer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_lease_that_reaped_an_earlier_delivery_reports_unknown_across_terms() {
+    let (log, server, mut c, q) = setup_server(ObjectKind::Queue, true, false);
+    c.queue_put_batch(q, &["only"], true).unwrap();
+    assert_eq!(c.queue_get(q, "first", 1, 0, 10, false).unwrap().len(), 1);
+    log.clock_ms.store(20, Ordering::Release);
+    let get = leased_get(server.service().clone(), q, "prepared-read");
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let answer = join(get);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+}
+
+#[test]
+fn a_get_at_its_deadline_times_out_while_its_predecessor_remains_unresolved() {
+    let (log, _server, mut c, q) = setup_server(ObjectKind::Queue, false, false);
+    log.hold_receipt_unresolved.store(true, Ordering::Release);
+    *log.next_action.lock().unwrap() = Action::HoldCommit;
+    assert!(matches!(
+        c.queue_put_batch(q, &["held"], true),
+        Err(DataError::Timeout(_))
+    ));
+    for _ in 0..2 {
+        let answer = c.queue_get(q, "reader", 1, 10, 60_000, true);
+        assert!(
+            matches!(&answer, Err(DataError::Timeout(msg)) if msg == "waiting for a preceding durable write"),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_timed_out_lease_and_refused_ack_expire_at_pin_release() {
+    let (log, s, mut c, q) = setup_server(ObjectKind::Queue, true, false);
+    c.queue_put_batch(q, &["seed"], true).unwrap();
+    let seed = c.queue_get(q, "a", 1, 0, 60000, false).unwrap()[0].delivery_id;
+    assert_eq!(c.queue_ack(q, &[seed], true).unwrap(), 1);
+    c.queue_put_batch_with_max_wait(q, &["short"], 10, true)
+        .unwrap();
+    let get = leased_get(s.service().clone(), q, "timed-out-lease");
+    wait_for(&log.second_entered);
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let mut b = client(&s);
+    let ack = thread::spawn(move || b.queue_ack(q, &[seed + 1], true));
+    wait_for(&log.entered);
+    log.release_second.store(true, Ordering::Release);
+    assert!(matches!(join(get), Err(DataError::Timeout(_))));
+    log.clock_ms.store(20, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(ack), Err(DataError::NotLeader { .. })));
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!(
+        (
+            st.queued,
+            st.in_flight,
+            st.total_expired,
+            st.total_redelivered
+        ),
+        (0, 0, 1, 0)
+    );
+}
+
+#[test]
+fn dispatch_clears_the_confirmation_left_by_a_direct_create() {
+    let (log, server, _, _) = setup_server(ObjectKind::Counter, true, false);
+    let svc = server.service();
+    let created = svc
+        .create_or_open_internal(CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "test",
+            "direct",
+        ))
+        .unwrap();
+    log.advance_at_barrier.store(true, Ordering::Release);
+    let answer = svc
+        .dispatch_frame(
+            Opcode::DeleteObject,
+            0,
+            1,
+            (created.object_id + 1).to_le_bytes().to_vec(),
+            &mut BinWriter::new(),
+        )
+        .0;
+    assert!(
+        matches!(answer, Err(DataError::NotLeader { .. })),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn missing_counter_is_refused_during_same_term_recovery() {
+    let (log, server, _, oid) = setup_server(ObjectKind::Counter, true, false);
+    let mut add = BinWriter::new();
+    add.write_u64(oid + 1);
+    add.write_i64(1);
+    let frame = prepared_frame(server.service().clone(), Opcode::CounterAdd, add.into_vec());
+    wait_for(&log.entered);
+    log.hold_snapshot.store(true, Ordering::Release);
+    let svc = server.service().clone();
+    let sync = thread::spawn(move || svc.recover_leadership());
+    wait_for(&log.snapshot_taken);
+    log.release.store(true, Ordering::Release);
+    let answer = join(frame);
+    log.release_snapshot.store(true, Ordering::Release);
+    join(sync).unwrap();
+    assert!(
+        matches!(answer, Err(DataError::NotLeader { .. })),
+        "{answer:?}"
     );
 }
 

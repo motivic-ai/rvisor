@@ -418,6 +418,14 @@ impl DurableApplyQueue {
         self.pending_count.load(Ordering::Acquire)
     }
 
+    fn last_order_key(&self) -> Option<u64> {
+        if self.pending_count() == 0 {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.slots.back().map(|s| s.order_key)
+    }
+
     fn apply<R>(&self, f: impl FnOnce() -> R) -> R {
         apply_or_abort(|| format!("object {}", self.object_id), f)
     }
@@ -1081,6 +1089,8 @@ struct ObjectEntry {
     reaper_state: AtomicU8,
     /// Serializes `WAL_CMD_CREATE_OBJECT` logging so no concurrent thread can race ahead of it.
     wal_create_mu: Mutex<bool>,
+    /// An append of the CREATE ended in `Timeout`, so it can still commit.
+    create_append_timed_out: AtomicBool,
     /// Per-object durable write gate serializing durable WAL append + in-memory mutation order.
     /// Untouched on non-durable hot paths (`durable == false`).
     durable_gate: Mutex<DurableGate>,
@@ -1120,6 +1130,7 @@ impl ObjectEntry {
             reaper_key,
             reaper_state: AtomicU8::new(REAPER_IDLE),
             wal_create_mu: Mutex::new(logged),
+            create_append_timed_out: AtomicBool::new(false),
             durable_gate: Mutex::default(),
             body,
         });
@@ -3015,7 +3026,11 @@ impl DataService {
             write_token,
             entry.meta.standalone_expires_at_ms,
         );
-        self.commit_wal_bytes(w.as_slice())?;
+        self.commit_wal_bytes(w.as_slice()).inspect_err(|err| {
+            if matches!(err, DataError::Timeout(_)) {
+                entry.create_append_timed_out.store(true, Ordering::Relaxed);
+            }
+        })?;
         *logged = true;
         entry.logged_in_wal_fast.store(true, Ordering::Release);
         Ok(true)
@@ -3547,15 +3562,23 @@ impl DataService {
             Opcode::RingSeek => self.handle_ring_seek(caller, flags, &req_payload, out),
             Opcode::RingStats => self.handle_ring_stats(caller, flags, &req_payload, out),
 
-            Opcode::QueueGet => self.handle_queue_get(
-                conn_id,
-                caller,
-                flags,
-                durable_flag,
-                stream_id,
-                &req_payload,
-                out,
-            ),
+            Opcode::QueueGet => {
+                let mut swept = false;
+                let answer = self.handle_queue_get(
+                    conn_id,
+                    caller,
+                    flags,
+                    durable_flag,
+                    stream_id,
+                    &req_payload,
+                    out,
+                    &mut swept,
+                );
+                if swept {
+                    UNLOGGED_EFFECT.set(true);
+                }
+                answer
+            }
             Opcode::QueueAck => {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
@@ -5098,18 +5121,19 @@ impl DataService {
         {
             {
                 // A writer that found the entry in the catalog may be at its gate. Refuse it,
-                // unless one already logged the object: then the object exists.
+                // unless its CREATE committed or a timed-out append can still commit.
                 let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
                 if *entry
                     .wal_create_mu
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    || entry.create_append_timed_out.load(Ordering::Relaxed)
                 {
                     return Err(match err {
                         DataError::Timeout(_) => err,
-                        _ => {
-                            DataError::Timeout(format!("object creation was already logged: {err}"))
-                        }
+                        _ => DataError::Timeout(format!(
+                            "object creation may already be logged: {err}"
+                        )),
                     });
                 }
                 gate.retired = Some(Retirement::Deleted);
@@ -6009,6 +6033,7 @@ impl DataService {
         stream_id: u64,
         payload: &[u8],
         out: &mut BinWriter,
+        swept: &mut bool,
     ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let object_id = r.read_u64()?;
@@ -6053,16 +6078,19 @@ impl DataService {
             };
             let mut waited_in_flight = false;
             loop {
-                let retry_empty;
+                let predecessor;
                 let maybe_enqueued = {
                     let gate = self.durable_gate(&entry)?;
-                    retry_empty = !waited_in_flight && entry.pending_applies.pending_count() > 0;
+                    predecessor = (!waited_in_flight)
+                        .then(|| entry.pending_applies.last_order_key())
+                        .flatten();
                     out.clear();
-                    let fast_pin = queue.peek_fast_path_into_writer(
+                    let fast_pin = queue.peek_fast_path_tracking_sweep(
                         max_items,
                         self.clock.as_ref(),
                         &self.spiller,
                         out,
+                        swept,
                     )?;
                     if !fast_pin.is_empty() {
                         let peeked_seqs = fast_pin.seqs();
@@ -6114,26 +6142,50 @@ impl DataService {
                 if let Some(dl) = deadline
                     && !queue.is_closed()
                     && !self.shutdown.load(Ordering::Relaxed)
-                    && queue.wait_for_ready(dl, self.clock.as_ref(), &self.shutdown, cancel_ref)?
+                    && queue.wait_for_ready_tracking_sweep(
+                        dl,
+                        self.clock.as_ref(),
+                        &self.shutdown,
+                        cancel_ref,
+                        swept,
+                    )?
                 {
                     continue;
                 }
-                if retry_empty && deadline.is_none_or(|dl| Instant::now() >= dl) {
+                if let Some(key) = predecessor
+                    && deadline.is_none_or(|dl| Instant::now() >= dl)
+                {
                     waited_in_flight = true;
-                    entry
-                        .pending_applies
-                        .wait_in_flight(self.log.is_replicated().then_some(self.log.as_ref()))?;
+                    if deadline.is_none() {
+                        entry.pending_applies.wait_in_flight(
+                            self.log.is_replicated().then_some(self.log.as_ref()),
+                        )?;
+                    } else {
+                        let settled = entry.pending_applies.wait_until(
+                            self,
+                            Instant::now() + self.log.proposal_timeout(),
+                            |inner| inner.slots.front().is_none_or(|slot| slot.order_key > key),
+                        );
+                        if queue.is_closed() || self.is_shutdown() {
+                            break;
+                        }
+                        if cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                            return Err(DataError::Cancelled("queue get cancelled".into()));
+                        }
+                        settled?;
+                    }
                     continue;
                 }
-                OBSERVED.set(true);
-                out.clear();
-                out.write_u32(0);
-                return Ok(());
+                break;
             }
+            OBSERVED.set(true);
+            out.clear();
+            out.write_u32(0);
+            return Ok(());
         }
 
         self.wait_replicated_read_applies(&entry, false)?;
-        let delivery_ids = queue.get_into_writer(
+        let delivery_ids = queue.get_tracking_sweep(
             consumer_id,
             max_items,
             wait_ms,
@@ -6144,6 +6196,7 @@ impl DataService {
             &self.shutdown,
             cancel_ref,
             out,
+            swept,
         )?;
         if delivery_ids.is_empty() {
             OBSERVED.set(true);
@@ -6152,7 +6205,7 @@ impl DataService {
         }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
-            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get(), &Ok(()), false) {
+            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get(), &Ok(()), *swept) {
                 queue.give_back_refused(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }

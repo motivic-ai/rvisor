@@ -720,7 +720,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn three_voters() -> (Vec<Arc<RaftNode<DataRaftStateMachine>>>, usize) {
+type Voter = Arc<RaftNode<DataRaftStateMachine>>;
+
+pub(super) fn three_voters() -> (Vec<Voter>, usize) {
     use rvisor_infra_log::raft::BoundRaftNode;
 
     let voters: Vec<_> = (1..=3)
@@ -750,8 +752,7 @@ pub(super) fn three_voters() -> (Vec<Arc<RaftNode<DataRaftStateMachine>>>, usize
     (nodes, leader)
 }
 
-#[test]
-fn publisher_reports_timeout_when_a_helper_logged_its_create() {
+fn publisher_cluster() -> (Vec<Voter>, Voter, DataService) {
     let (nodes, leader) = three_voters();
     let leader = &nodes[leader];
     let service = DataService::with_raft_log(
@@ -764,6 +765,33 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         Arc::new(crate::ManualClock::new(1000)),
     )
     .unwrap();
+    let leader = leader.clone();
+    (nodes, leader, service)
+}
+
+fn publish_after_insert(
+    server: &crate::DataServerHandle,
+    namespace: &str,
+    after_insert: Box<dyn FnOnce()>,
+) -> Result<(), DataError> {
+    AFTER_CATALOG_INSERT.set(Some(after_insert));
+    let mut req = BinWriter::new();
+    CreateOrOpenReq::ephemeral(ObjectKind::Counter, namespace, 0).encode(&mut req);
+    server
+        .service()
+        .dispatch_frame(
+            Opcode::CreateOrOpenObject,
+            0,
+            1,
+            req.into_vec(),
+            &mut BinWriter::new(),
+        )
+        .0
+}
+
+#[test]
+fn publisher_reports_timeout_when_a_helper_logged_its_create() {
+    let (nodes, leader, service) = publisher_cluster();
     let (server, mut helper) = serve_without_reaper(service);
     let seed = helper
         .create_or_open(&CreateOrOpenReq::named(
@@ -774,24 +802,10 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         .unwrap()
         .object_id;
     assert_eq!(seed, 1);
-    let publish = |namespace: &str, after_insert| {
-        AFTER_CATALOG_INSERT.set(Some(after_insert));
-        let mut req = BinWriter::new();
-        CreateOrOpenReq::ephemeral(ObjectKind::Counter, namespace, 0).encode(&mut req);
-        server
-            .service()
-            .dispatch_frame(
-                Opcode::CreateOrOpenObject,
-                0,
-                1,
-                req.into_vec(),
-                &mut BinWriter::new(),
-            )
-            .0
-    };
     let service = server.service().clone();
     let term = leader.leader_term();
-    let answer = publish(
+    let answer = publish_after_insert(
+        &server,
         "resync",
         Box::new(move || {
             assert_eq!(helper.counter_add(seed + 1, 9, true).unwrap(), 9);
@@ -808,10 +822,11 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
     helper.set_timeouts(timeout, timeout).unwrap();
     let followers: Vec<_> = nodes
         .iter()
-        .filter(|n| !Arc::ptr_eq(n, leader))
+        .filter(|n| !Arc::ptr_eq(n, &leader))
         .cloned()
         .collect();
-    let answer = publish(
+    let answer = publish_after_insert(
+        &server,
         "gate-timeout",
         Box::new(move || {
             assert_eq!(helper.counter_add(seed + 2, 9, true).unwrap(), 9);
@@ -831,6 +846,60 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         matches!(&answer, Err(DataError::Timeout(msg)) if msg == "waiting for a preceding durable write"),
         "{answer:?}"
     );
+}
+
+#[test]
+fn publisher_reports_timeout_when_a_helpers_timed_out_create_commits() {
+    let (nodes, leader, service) = publisher_cluster();
+    let (server, mut helper) = serve_without_reaper(service);
+    let seed = helper
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "seed",
+            "counter",
+        ))
+        .unwrap();
+    let id = seed.object_id + 1;
+    let term = leader.leader_term();
+    let index = leader.applied_index() + 1;
+    let svc = server.service().clone();
+    let voters = nodes.clone();
+    let followers: Vec<_> = nodes
+        .iter()
+        .filter(|n| !Arc::ptr_eq(n, &leader))
+        .cloned()
+        .collect();
+    let answer = publish_after_insert(
+        &server,
+        "late",
+        Box::new(move || {
+            for node in &followers {
+                node.set_partitioned(true);
+            }
+            let add = helper.counter_add(id, 1, true);
+            for node in &followers {
+                node.set_partitioned(false);
+            }
+            assert!(matches!(add, Err(DataError::Timeout(_))), "{add:?}");
+            let until = Instant::now() + Duration::from_secs(8);
+            while voters.iter().any(|n| n.applied_index() < index) {
+                assert!(Instant::now() < until, "CREATE did not reach every voter");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            svc.recover_leadership().unwrap();
+            assert_eq!(helper.counter_get(id, false).unwrap(), 0);
+            assert_eq!(helper.counter_add(id, 9, true).unwrap(), 9);
+            assert_eq!(helper.counter_get(id, false).unwrap(), 9);
+        }),
+    );
+    assert_eq!(leader.leader_term(), term);
+    let mut client = crate::DataClient::connect(server.bound_addr()).unwrap();
+    let timeout = Some(Duration::from_secs(8));
+    client.set_timeouts(timeout, timeout).unwrap();
+    let list = client.list_objects("late", None).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].object_id, id);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
 }
 
 #[test]

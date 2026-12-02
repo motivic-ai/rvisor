@@ -11,6 +11,9 @@ struct DelayedReceipt {
 }
 
 impl DataLog for DelayedReceipt {
+    fn proposal_timeout(&self) -> Duration {
+        self.log.proposal_timeout()
+    }
     fn append(&self, p: &[u8]) -> Result<u64, DataError> {
         self.log.append(p)
     }
@@ -327,4 +330,97 @@ fn parked_write_gate_deadline_preserves_the_predecessor() {
     assert!(start.elapsed() < Duration::from_secs(2));
     reconnect_and_wait(&cl, &followers, before, 1);
     assert_eq!(client.counter_add(q, 1, true).unwrap(), 3);
+}
+
+#[test]
+fn a_get_at_its_deadline_does_not_wait_for_a_later_put() {
+    let cl = RaftDataCluster::start_3node_configured(
+        "later-put",
+        WalDurability::InMemory,
+        1000,
+        |cfg| cfg.default_timeout = Duration::from_millis(120),
+    );
+    let leader = cl.wait_for_leader(Duration::from_secs(8), None).unwrap();
+    let log = Arc::new(DelayedReceipt {
+        log: cl.replicas[&leader].raft_log.clone(),
+        hold: AtomicBool::new(false),
+        hold_success: Mutex::default(),
+    });
+    let service = DataService::open(
+        Default::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        cl.clock.clone(),
+    )
+    .unwrap();
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(service))
+        .unwrap()
+        .with_reaper(false)
+        .spawn();
+    let svc = server.service();
+    let mut first = DataClient::connect(server.bound_addr()).unwrap();
+    let mut second = DataClient::connect(server.bound_addr()).unwrap();
+    bound_client_waits(&first);
+    bound_client_waits(&second);
+    let q = first
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "read", "queue"))
+        .unwrap()
+        .object_id;
+    let hold = || {
+        let (committed, receipt) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        *log.hold_success.lock().unwrap() = Some((committed, held));
+        (receipt, release)
+    };
+    thread::scope(|scope| {
+        let (receipt, release) = hold();
+        let put = scope.spawn(move || first.queue_put_batch_with_max_wait(q, &["short"], 10, true));
+        receipt.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (reply, received) = mpsc::channel();
+        scope.spawn(move || {
+            let mut request = BinWriter::new();
+            request.write_u64(q);
+            request.write_str("reader");
+            request.write_u32(1);
+            request.write_u32(600);
+            request.write_u64(60_000);
+            request.write_u8(1);
+            let mut out = BinWriter::new();
+            let answer = svc
+                .dispatch_frame(
+                    Opcode::QueueGet,
+                    rvisor_infra_data::FLAG_DURABLE,
+                    95,
+                    request.into_vec(),
+                    &mut out,
+                )
+                .0;
+            reply.send((answer, out.into_vec())).unwrap();
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !svc.queue_has_waiters(q) {
+            assert!(
+                Instant::now() < until,
+                "get did not sleep after its empty selection"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        cl.clock.advance_ms(50);
+        release.send(()).unwrap();
+        assert_eq!(put.join().unwrap().unwrap().backlog, 0);
+        let (receipt, release) = hold();
+        let put = scope.spawn(move || second.queue_put_batch(q, &["later"], true));
+        receipt.recv_timeout(Duration::from_secs(5)).unwrap();
+        let at_deadline = received.recv_timeout(Duration::from_millis(1100));
+        let cancelled = svc.cancel_stream(95);
+        release.send(()).unwrap();
+        put.join().unwrap().unwrap();
+        let finished = at_deadline.is_ok();
+        let (answer, body) =
+            at_deadline.unwrap_or_else(|_| received.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(
+            finished && !cancelled && answer.is_ok() && body == 0u32.to_le_bytes(),
+            "finished={finished}, cancelled={cancelled}, answer={answer:?}, body={body:?}"
+        );
+    });
 }

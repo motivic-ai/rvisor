@@ -99,3 +99,85 @@ fn shutdown_wakes_a_durable_get_before_its_deadline_with_a_put_pending() {
     reply.unwrap();
     assert_eq!(BinReader::new(out.as_slice()).read_u32().unwrap(), 0);
 }
+
+#[test]
+fn deadline_retry_observes_cancellation_close_and_shutdown_before_auto_ack() {
+    for stop in ["cancel", "close", "shutdown"] {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "test", "queue"))
+            .unwrap()
+            .object_id;
+        let entry = svc.lookup_object_unchecked(oid).unwrap();
+        let PrimitiveBody::Queue(queue) = &entry.body else {
+            unreachable!()
+        };
+        let (seq, expiry) = queue.reserve_put(1, 0, 0);
+        let writer = entry.clone();
+        let clock = svc.clock().clone();
+        let key = entry
+            .pending_applies
+            .enqueue(
+                1,
+                0,
+                Box::new(move || {
+                    let PrimitiveBody::Queue(q) = &writer.body else {
+                        unreachable!()
+                    };
+                    q.commit_put_batch(
+                        seq,
+                        expiry,
+                        vec![StoredValue::from_slice(b"still here")],
+                        clock.as_ref(),
+                    );
+                }),
+            )
+            .unwrap();
+        std::thread::scope(|scope| {
+            let reader = &svc;
+            let get = scope.spawn(move || {
+                let mut request = BinWriter::new();
+                request.write_u64(oid);
+                request.write_str("reader");
+                request.write_u32(1);
+                request.write_u32(10);
+                request.write_u64(60_000);
+                request.write_u8(1);
+                let mut out = BinWriter::new();
+                let answer = reader
+                    .dispatch_frame(
+                        Opcode::QueueGet,
+                        FLAG_DURABLE,
+                        1,
+                        request.into_vec(),
+                        &mut out,
+                    )
+                    .0;
+                (answer, out.into_vec())
+            });
+            let until = Instant::now() + Duration::from_secs(3);
+            while entry.pending_applies.inner.lock().unwrap().waiters == 0 {
+                assert!(
+                    Instant::now() < until,
+                    "get did not reach its predecessor wait"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            match stop {
+                "cancel" => assert!(svc.cancel_stream(1)),
+                "close" => queue.close_and_wake(),
+                // Stop at the first step of signal_shutdown, before it closes the queue.
+                _ => svc.shutdown.store(true, Ordering::SeqCst),
+            }
+            entry.pending_applies.finish_and_drain(key, true);
+            let (answer, body) = get.join().unwrap();
+            if stop == "cancel" {
+                assert!(matches!(answer, Err(DataError::Cancelled(_))), "{answer:?}");
+            } else {
+                answer.unwrap();
+                assert_eq!(body, 0u32.to_le_bytes(), "{stop}");
+            }
+            assert_eq!(queue.stats(svc.clock().now_ms()).queued, 1, "{stop}");
+        });
+    }
+}
