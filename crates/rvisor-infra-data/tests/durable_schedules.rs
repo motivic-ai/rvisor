@@ -33,6 +33,7 @@ enum Action {
     #[default]
     Commit,
     HoldReceipt,
+    HoldSecondReceipt,
     HoldCommit,
     RefuseAndHoldReceipt,
     HoldAfterCommit,
@@ -56,6 +57,9 @@ struct ScheduledLog {
     generation: AtomicU64,
     refused_tokens: AtomicU64,
     hold_token: AtomicU64,
+    second_hold_token: AtomicU64,
+    second_entered: AtomicBool,
+    release_second: AtomicBool,
     uncommitted: Mutex<Option<Vec<u8>>>,
     index_token: AtomicU64,
     entered: AtomicBool,
@@ -184,6 +188,9 @@ impl DataLog for ScheduledLog {
         if mode == Action::HoldReceipt || mode == Action::RefuseAndHoldReceipt {
             self.hold_token.store(token, Ordering::Release);
         }
+        if mode == Action::HoldSecondReceipt {
+            self.second_hold_token.store(token, Ordering::Release);
+        }
         if mode == Action::HoldIndexUpdate {
             self.index_token.store(token, Ordering::Release);
         }
@@ -206,6 +213,10 @@ impl DataLog for ScheduledLog {
         if token == self.hold_token.load(Ordering::Acquire) {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
+        }
+        if token == self.second_hold_token.load(Ordering::Acquire) {
+            self.second_entered.store(true, Ordering::Release);
+            hold(&self.release_second);
         }
         if token > i64::MAX as u64 {
             if token != self.hold_token.load(Ordering::Acquire)
@@ -272,6 +283,13 @@ impl DataLog for ScheduledLog {
     }
     fn has_state_snapshot(&self) -> bool {
         self.snapshot.load(Ordering::Acquire)
+    }
+    fn linearize_barrier(&self) -> Result<u64, DataError> {
+        if thread::current().name() == Some("prepared-read") {
+            self.entered.store(true, Ordering::Release);
+            hold(&self.release);
+        }
+        Ok(self.last_index())
     }
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
         if !self.has_state_snapshot() {
@@ -821,26 +839,28 @@ fn a_failed_create_takes_no_acknowledged_write_with_it() {
         creator.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"))
     });
     wait_for(&log.entered);
-    // The entry is in the catalog and its CREATE is in flight. A writer finds it and queues
-    // at its gate.
+    // The entry is in the catalog and its CREATE is in flight. A second create-or-open finds
+    // it and queues at its gate.
     let mut writer = client(&server);
-    let oid = writer
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"))
-        .unwrap()
-        .object_id;
-    let put = thread::spawn(move || {
-        let res = writer.dict_put(oid, &[("k", "v")], true);
+    let opening = thread::spawn(move || {
+        let res = writer.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"));
         (res, writer)
     });
     thread::sleep(Duration::from_millis(200));
     log.fail_serial.store(true, Ordering::Release);
     log.release.store(true, Ordering::Release);
     assert!(matches!(join(create), Err(DataError::NotLeader { .. })));
-    let (res, mut writer) = join(put);
+    let (res, mut writer) = join(opening);
     match res {
-        // The writer logged the object itself: it exists, with the write.
-        Ok(_) => assert_eq!(writer.dict_len(oid, false).unwrap(), 1),
-        Err(err) => assert!(matches!(err, DataError::NotFound(_)), "{err:?}"),
+        // It logged the object itself: the object exists and takes a write.
+        Ok(opened) => {
+            writer
+                .dict_put(opened.object_id, &[("k", "v")], true)
+                .unwrap();
+            assert_eq!(writer.dict_len(opened.object_id, false).unwrap(), 1);
+        }
+        // The creation was rolled back first: no id was handed out.
+        Err(err) => assert!(matches!(err, DataError::NotLeader { .. }), "{err:?}"),
     }
     server.shutdown();
 }
@@ -975,4 +995,120 @@ fn an_explicit_sync_on_a_leader_returns_an_index_its_objects_have_reached() {
     join(b).unwrap();
     server.shutdown();
     assert_eq!((index, value), (log.last_index(), 2));
+}
+
+#[test]
+fn a_read_whose_barrier_lands_in_a_later_term_is_refused() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let read = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame(
+                Opcode::CounterGet,
+                0,
+                1,
+                oid.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+        })
+        .unwrap();
+    // The read took the catalog as synchronized in term 1 and is at its barrier.
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(read), Err(DataError::NotLeader { .. })));
+    server.shutdown();
+}
+
+#[test]
+fn an_explicit_sync_does_not_report_a_write_that_arrived_during_its_walk() {
+    let (log, server, mut first, a) = setup(ObjectKind::Counter);
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let add_a = thread::spawn(move || first.counter_add(a, 1, true));
+    wait_for(&log.entered);
+    let svc = server.service().clone();
+    let sync = thread::spawn(move || svc.sync_from_log());
+    // The walk is asleep on the first counter.
+    thread::sleep(Duration::from_millis(200));
+    let mut c = client(&server);
+    let b = c
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "test",
+            "later",
+        ))
+        .unwrap()
+        .object_id;
+    *log.next_action.lock().unwrap() = Action::HoldSecondReceipt;
+    let mut c1 = client(&server);
+    let add_b1 = thread::spawn(move || c1.counter_add(b, 1, true));
+    wait_for(&log.second_entered);
+    let first_b = log.last_index();
+    // The second add to the new counter publishes its index and waits behind the first.
+    let add_b2 = thread::spawn(move || c.counter_add(b, 1, true));
+    let until = Instant::now() + Duration::from_secs(8);
+    while !log.subsequent_submit.load(Ordering::Acquire) {
+        assert!(Instant::now() < until, "the second add was never submitted");
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(50));
+    log.release.store(true, Ordering::Release);
+    let index = join(sync).unwrap();
+    let mut out = BinWriter::new();
+    server
+        .service()
+        .dispatch_frame(
+            Opcode::CounterGet,
+            FLAG_STALE_OK,
+            1,
+            b.to_le_bytes().to_vec(),
+            &mut out,
+        )
+        .0
+        .unwrap();
+    let value = BinReader::new(out.as_slice()).read_i64().unwrap();
+    log.release_second.store(true, Ordering::Release);
+    join(add_a).unwrap();
+    join(add_b1).unwrap();
+    join(add_b2).unwrap();
+    server.shutdown();
+    assert_eq!(value, 0, "the new counter's adds are still waiting");
+    assert!(
+        index < first_b,
+        "sync reported {index}, at or past an add at {first_b} that no object has applied"
+    );
+}
+
+#[test]
+fn an_open_is_not_handed_the_id_of_a_creation_that_did_not_commit() {
+    let (log, server, mut c, _) = setup_server(ObjectKind::Dict, true, false);
+    log.hold_serial.store(true, Ordering::Release);
+    let mut first = client(&server);
+    let req = CreateOrOpenReq::named(ObjectKind::Dict, "test", "provisional");
+    let copy = req.clone();
+    let creating = thread::spawn(move || first.create_or_open(&copy));
+    wait_for(&log.entered);
+    // The name is in the catalog and its CREATE is not in the log.
+    assert!(matches!(
+        c.open_object("test", "provisional", None),
+        Err(DataError::NotFound(_))
+    ));
+    let listed = c.list_objects("test", None).unwrap();
+    assert!(listed.iter().all(|o| o.name != "provisional"));
+    let mut opener = client(&server);
+    let opening = thread::spawn(move || opener.create_or_open(&req));
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !opening.is_finished(),
+        "an id was handed out before its creation committed"
+    );
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(creating), Err(DataError::NotLeader { .. })));
+    // A number given out here would be given again to the next creation.
+    assert!(matches!(join(opening), Err(DataError::NotLeader { .. })));
+    server.shutdown();
 }
