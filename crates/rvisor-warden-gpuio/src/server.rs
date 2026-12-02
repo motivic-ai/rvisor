@@ -368,25 +368,23 @@ impl WorkerHub {
     }
 }
 
-fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) {
+/// Hands the `NotActive` replies of fenced jobs to a thread of their own, so that a peer that
+/// does not read holds up no caller. Nothing joins the thread; it ends when its writes do.
+/// Returns false when it could not be started: the jobs are then dropped unanswered, and the
+/// caller closes their connection.
+fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) -> bool {
     if stale.is_empty() {
-        return;
+        return true;
     }
-    let deliver = |jobs: &[UdsIoctlJob]| {
-        let resp = Response::from_error(&BrokerError::NotActive);
-        for job in jobs {
-            let _ = send_reply(&job.writer, job.correlation_id, &resp, &[]);
-        }
-    };
-    let stale = Arc::new(stale);
-    let jobs = Arc::clone(&stale);
-    if thread::Builder::new()
+    thread::Builder::new()
         .name("gpuio-stale-replies".into())
-        .spawn(move || deliver(&jobs))
-        .is_err()
-    {
-        deliver(&stale);
-    }
+        .spawn(move || {
+            let resp = Response::from_error(&BrokerError::NotActive);
+            for job in &stale {
+                let _ = send_reply(&job.writer, job.correlation_id, &resp, &[]);
+            }
+        })
+        .is_ok()
 }
 
 struct BrokerShared {
@@ -898,20 +896,28 @@ impl BrokerShared {
         conn_id: ConnId,
         notifier: Option<Arc<OwnedFd>>,
     ) -> Result<(CommitReply, Arc<IoctlRing>)> {
-        let stale = {
+        let (stale, old_active) = {
             let _gate = self.control_gate.write().unwrap_or_else(|e| e.into_inner());
             let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
             if roles.standby != Some(conn_id) {
                 return Err(BrokerError::NotStandby);
             }
             roles.commit_pending = true;
-            if let Some(old_active) = roles.active.take() {
+            let old_active = roles.active.take();
+            if let Some(old_active) = old_active {
                 roles.demoted.insert(old_active);
             }
             self.poll.set_notifier(None);
-            self.workers.fence(false)
+            (self.workers.fence(false), old_active)
         };
-        reject_stale_uds_jobs(stale);
+        if !reject_stale_uds_jobs(stale)
+            && let Some(old_active) = old_active
+        {
+            let roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(peer) = roles.streams.get(&old_active) {
+                let _ = peer.shutdown(Shutdown::Both);
+            }
+        }
         self.workers
             .wait_for_idle(self.config.commit_drain_timeout)?;
 
@@ -932,9 +938,9 @@ impl BrokerShared {
     }
 
     fn detach_connection(&self, conn_id: ConnId) {
-        let (should_teardown, stale_jobs) = {
+        let (should_teardown, stale_jobs, peer) = {
             let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
-            roles.streams.remove(&conn_id);
+            let peer = roles.streams.remove(&conn_id);
             let mut stale = Vec::new();
             if roles.active == Some(conn_id) {
                 roles.active = None;
@@ -947,10 +953,14 @@ impl BrokerShared {
             roles.demoted.remove(&conn_id);
             let teardown =
                 roles.has_ever_attached && roles.active.is_none() && roles.standby.is_none();
-            (teardown, stale)
+            (teardown, stale, peer)
         };
 
-        reject_stale_uds_jobs(stale_jobs);
+        if !reject_stale_uds_jobs(stale_jobs)
+            && let Some(peer) = peer
+        {
+            let _ = peer.shutdown(Shutdown::Both);
+        }
         if should_teardown {
             self.trigger_shutdown();
         }
@@ -1099,8 +1109,10 @@ impl BrokerServer {
 
     /// Runs the broker accept loop until last-detach teardown or explicit shutdown.
     ///
-    /// Joins all worker and connection threads, unmaps transient mappings, closes all
-    /// host file descriptors, and removes the listening socket file before returning.
+    /// Joins all worker and connection threads, unmaps transient mappings, closes the host
+    /// file descriptors of the table, and removes the listening socket file before returning.
+    /// A thread still writing the `NotActive` replies of fenced jobs to a detached peer that
+    /// neither reads nor closes outlives it, with that peer's socket.
     pub fn run(mut self) -> Result<()> {
         let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
         let listener_raw = self.listener.as_raw_fd();

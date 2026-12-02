@@ -5329,8 +5329,10 @@ load_after: 6.64
 ## A count of running ioctls on the ring's path (`CommitActive` waits for the old epoch, issue 2332)
 
 `CommitActive` now waits for the ioctls of the epoch it fences before it grants the new ring, so a worker counts
-every ioctl it executes: one compare-and-swap on `WorkerHub::gate` before the call and one subtraction after it.
-The questions for a benchmark are what that costs on the ring's ioctl path and where the counter has to sit.
+every ioctl it executes in `WorkerHub::gate`: for an ioctl from the ring one compare-and-swap before the call,
+retried when it races; for one from the socket one addition under the worker-state mutex; and one subtraction
+after either. The questions for a benchmark are what that costs on the ring's ioctl path and where the counter
+has to sit.
 
 ### Environment & Reproduction
 
@@ -5339,16 +5341,18 @@ The questions for a benchmark are what that costs on the ring's ioctl path and w
   the end was 6.6 to 8.0 in run 1 and 5.3 to 10.9 in run 2.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
 - **Benchmark:** `examples/patch_bench` (real `BrokerServer` child, `BrokerClient`, no-op executor; 16,000 timed
-  ioctls per cell after 500 warm-up calls per thread).
-- **Sides**, commits of the branch `gpu/broker-commit-waits-for-old-epoch`:
+  ioctls per cell after 500 warm-up calls per thread). `C` is the number of submitting threads; they share one
+  attached client.
+- **Sides**, commits of the branch `gpu/broker-commit-waits-for-old-epoch`. They are three commits because the
+  alternatives are changes to the broker's source; the benchmark's own source is the same in all three:
   - base, `8198b680`: the failing test only; `src/` as on `main` at `2bab6dd0`, with no count.
   - unpadded, `4e92d132` (`new` in the raw output): the gate is an `AtomicUsize` field of `WorkerHub`, next to
     `has_uds_jobs`, which every worker reads while it spins.
   - padded, `872936b4`: the same gate in a struct aligned to 128 bytes.
 - **Commands:** at each commit `cargo build --release -p rvisor-warden-gpuio --example patch_bench`, with
   `target/release/examples/patch_bench` copied aside; then `<copy> --rounds 1` for each side in turn, base first.
-  Run 1: base and unpadded, 6 turns. Run 2, three minutes later with the same two binaries and the third: base,
-  unpadded and padded, 8 turns. No build ran between the invocations of a run. Every invocation exited 0.
+  Run 1: base and unpadded, 6 turns. Run 2, with the same two binaries and the third, its first turn 2 minutes
+  23 seconds after run 1's first: base, unpadded and padded, 8 turns. No build ran between the invocations of a run. Every invocation exited 0.
 
 ### Measured Summary (p50 µs: median, and min–max, across the 8 invocations of run 2)
 
@@ -5386,28 +5390,42 @@ Run 1 (p50 µs: median, and min–max, across its 6 invocations):
 
 ### Decision
 
-**The gate sits on cache lines of its own (padded).** At 64 B with one client, the lowest unpadded p50 of each
-cell (0.58 to 0.61 µs over both runs) is above the base median of that cell (0.47 to 0.52 µs), and the unpadded
-medians are 0.60 to 0.62 µs in run 1 and 0.92 to 0.95 µs in run 2. Padded, the medians of those cells are within
-0.01 µs of base. Each side has invocations where such a cell reads 0.7 to 1.3 µs (in run 2 two or three of
-eight for base, none or one of eight for padded, four of eight for unpadded), so the ranges of base and unpadded
-overlap at their upper ends; the ordering above is of the medians and the minima, not of every invocation. At
-16 KiB with one client run 2 has the same order (base and padded medians within 0.03 µs, unpadded 0.11 to
-0.17 µs above base); in run 1 the two `ring_fd` cells of base read about 1.05 µs in three invocations and about
-1.40 µs in the other three, and the base medians of all three cells are above the unpadded ones. At `C=8` the
-three ranges overlap in every cell: in run 2 the padded medians are 0.00 to 0.11 µs above base and the unpadded
-ones 0.09 to 0.41 µs above base, and no difference between any two sides is shown there.
+**Interim choice: the gate sits on cache lines of its own (padded).** It is interim because, by this
+repository's rule for a shared host, a spread wider than the gap decides nothing, and that is the case here in
+two of the three cells that show a gap.
+
+- **At 64 B with one submitting thread** the padded p50 is below the unpadded one in each of the 8 turns of
+  run 2, in all three cells. The run-2 medians are 0.52, 0.53 and 0.48 µs padded against 0.93, 0.95 and 0.92 µs
+  unpadded (displayed to two places), and the padded medians are within 0.01 µs of base. The ranges of padded
+  and unpadded are disjoint for `ring_fd` (0.51–0.53 against 0.61–1.30) and overlap for the other two, where one
+  padded invocation read 0.98 and 0.88 µs. The unpadded spread within run 2 (0.69 to 0.71 µs) is wider than the
+  gap between the medians as displayed (0.41 to 0.44 µs).
+- **Against base**, in both runs the lowest unpadded p50 of each of these cells (0.58 to 0.61 µs) is above the
+  base median of that cell (0.47 to 0.52 µs); the unpadded medians are 0.60 to 0.62 µs in run 1. Each side has
+  invocations where such a cell reads 0.7 to 1.32 µs (in run 2 two or three of eight for base, none or one of
+  eight for padded, four of eight for unpadded), so the ranges of base and unpadded overlap at their upper ends.
+- **At 16 KiB with one submitting thread** run 2 has the same order (padded medians 0.01 to 0.03 µs above base,
+  unpadded 0.11 to 0.17 µs above base); in run 1 the two `ring_fd` cells of base read about 1.05 µs in three
+  invocations and about 1.40 µs in the other three, and the base medians of all three cells are above the
+  unpadded ones.
+- **With eight submitting threads** the three ranges overlap in every cell of run 2. Taken from the medians as
+  displayed, padded is 0.00 to 0.11 µs above base and unpadded 0.09 to 0.41 µs above base. No difference between
+  any two sides is shown there.
 
 Between base and padded these numbers decide nothing, and they do not need to: base has the overwrite. The
-choice they make is padded over unpadded, for three lines of code.
+choice is between padded and unpadded, and padded costs a wrapper struct around the counter. Why the unpadded
+gate is slower was not measured; that it shares a cache line with fields the spinning workers read is the
+reading of the source that led to the padded variant, not something these runs show.
 
-**Not measured:** the wait itself. A commit with no ioctl running takes the worker-state mutex once and does not
-sleep; one with ioctls running waits for them, for at most `commit_drain_timeout`. Neither was timed. Also not
-measured: arm64, a quiet or bare-metal host, more than 8 clients, a real driver ioctl. The UDS rows of the raw
-output go through the same count; their ranges overlap for all three sides.
+**Not measured:** a commit. With no ioctl running, its wait takes the worker-state mutex once and does not
+sleep, and the commit as a whole takes that mutex three times (fence, wait, activation) and creates the new
+ring; with ioctls running it waits for them, for at most `commit_drain_timeout`. Neither was timed, so the
+issue's question about the ordinary commit path stays open. Also not measured: arm64, a quiet or bare-metal
+host, more than 8 submitting threads, a real driver ioctl, and the two alternatives in one binary. The UDS rows
+of the raw output go through the same count; their ranges overlap for all three sides.
 
-*Reopen if:* a host with other cache-line sizes or a different worker count shows the padded gate costing
-against base.
+*Reopen if:* a quiet host does not show the gap between padded and unpadded, or a host with other cache-line
+sizes or a different worker count shows the padded gate costing against base.
 
 <details>
 <summary>Raw output of run 1; the lines `files=` are the comparison of the build tree against the commit of the last side, and the hexadecimal lines the first 16 digits of each binary's SHA-256 (click to expand)</summary>
