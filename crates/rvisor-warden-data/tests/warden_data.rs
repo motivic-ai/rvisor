@@ -1123,14 +1123,20 @@ fn a_failed_call_says_whether_its_answer_was_lost() {
                 pings += 1;
                 match pings {
                     // The daemon refuses: status 2 (not found) and a message.
-                    1 => {
-                        let mut b = 2u16.to_le_bytes().to_vec();
+                    1..=4 => {
+                        let code = if pings == 4 { 12u16 } else { 2 };
+                        let id = match pings {
+                            2 => req_id + 17,
+                            3 => 0,
+                            _ => req_id,
+                        };
+                        let mut b = code.to_le_bytes().to_vec();
                         b.extend_from_slice(&4u32.to_le_bytes());
                         b.extend_from_slice(b"nope");
-                        write_rvdr_resp(&mut tx, 0xFF, req_id, &b);
+                        write_rvdr_resp(&mut tx, 0xFF, id, &b);
                     }
                     // A pong with a byte too many.
-                    2 => write_rvdr_resp(&mut tx, 0x82, req_id, &[0xFF]),
+                    5 => write_rvdr_resp(&mut tx, 0x82, req_id, &[0xFF]),
                     // The daemon takes the request and goes away.
                     _ => return,
                 }
@@ -1145,6 +1151,14 @@ fn a_failed_call_says_whether_its_answer_was_lost() {
 
     assert!(matches!(client.ping(), Err(WardenDataError::NotFound(_))));
     assert!(!client.answer_lost(), "the daemon's refusal is its answer");
+
+    for cause in ["another request", "request zero", "undefined RVDR status"] {
+        assert!(
+            matches!(client.ping(), Err(WardenDataError::Protocol(_))),
+            "{cause}"
+        );
+        assert!(client.answer_lost(), "{cause}");
+    }
 
     assert!(matches!(client.ping(), Err(WardenDataError::Protocol(_))));
     assert!(client.answer_lost(), "an answer that cannot be read");
@@ -1650,23 +1664,23 @@ fn data_session_snapshot_v2_carries_the_whole_job_id_in_ten_bytes() {
 }
 
 #[test]
-fn rvdr_hello_v2_bytes_are_pinned_and_decoded_by_the_worker() {
+fn rvdr_hello_v3_bytes_are_pinned_and_decoded_by_the_worker() {
     use rvisor_worker_data::RequestView;
 
     let job = JobId::new(0x1234, 0x0123_4567_89ab_cdef);
     let mut frame = Vec::new();
-    rvisor_warden_data::proto::encode_hello_into(&mut frame, 0x0807_0605_0403_0201, 1, 2, job)
+    rvisor_warden_data::proto::encode_hello_into(&mut frame, 0x0807_0605_0403_0201, 3, 3, job)
         .unwrap();
     #[rustfmt::skip]
     let want: [u8; 34] = [
         b'R', b'V', b'D', b'R',
-        0x02, 0x00,
+        0x03, 0x00,
         0x01,
         0x01,
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
         14, 0, 0, 0,
-        0x01, 0x00,
-        0x02, 0x00,
+        0x03, 0x00,
+        0x03, 0x00,
         0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
     ];
     assert_eq!(frame, want);
@@ -1678,7 +1692,7 @@ fn rvdr_hello_v2_bytes_are_pinned_and_decoded_by_the_worker() {
             min_version,
             max_version,
             job_id,
-        } => assert_eq!((min_version, max_version, job_id), (1, 2, job)),
+        } => assert_eq!((min_version, max_version, job_id), (3, 3, job)),
         other => panic!("not a Hello: {other:?}"),
     }
 }

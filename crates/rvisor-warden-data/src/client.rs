@@ -340,6 +340,21 @@ impl WardenDataClient {
         reader_id: u64,
         max_items: u32,
         max_bytes: u32,
+        on_item: F,
+    ) -> Result<RingFetchMeta, WardenDataError>
+    where
+        F: FnMut(u64, &[u8]),
+    {
+        self.ring_fetch_from(ring_id, reader_id, u64::MAX, max_items, max_bytes, on_item)
+    }
+
+    pub(crate) fn ring_fetch_from<F>(
+        &mut self,
+        ring_id: u64,
+        reader_id: u64,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
         mut on_item: F,
     ) -> Result<RingFetchMeta, WardenDataError>
     where
@@ -352,6 +367,7 @@ impl WardenDataClient {
             req_id,
             ring_id,
             reader_id,
+            from_seq,
             max_items,
             max_bytes,
         )?;
@@ -838,7 +854,7 @@ impl WardenDataClient {
                 max: self.negotiated_version,
             });
         }
-        if hdr.req_id != expected_req_id && hdr.op_code != OP_ERROR {
+        if hdr.req_id != expected_req_id {
             return Err(WardenDataError::Protocol(format!(
                 "RVDR req_id mismatch: expected {expected_req_id}, got {}",
                 hdr.req_id

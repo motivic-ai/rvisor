@@ -118,6 +118,55 @@ struct MtlsRaftCluster {
 }
 
 impl MtlsRaftCluster {
+    fn relay(&self) -> Arc<SocketDataUpstreamRelay> {
+        let initial_leader = self
+            .wait_for_leader(Duration::from_secs(10), None)
+            .expect("initial leader");
+
+        // Put a follower first to also exercise NotLeader redirect on the first upstream RPC.
+        let mut ordered_ids: Vec<NodeId> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&id| id != initial_leader)
+            .collect();
+        ordered_ids.sort_unstable();
+        ordered_ids.push(initial_leader);
+
+        let endpoints: Vec<UpstreamEndpoint> = ordered_ids
+            .iter()
+            .map(|id| UpstreamEndpoint::Tcp(self.nodes[id].client_addr.to_string()))
+            .collect();
+
+        let worker_leaf = issue_leaf(
+            &self.authority,
+            TRUST_DOMAIN,
+            &SvidRole::worker(REGION, "worker-hybrid-1"),
+        );
+        let worker_resolver =
+            Arc::new(RotatingSvidStore::new(&worker_leaf).expect("worker resolver"));
+        let client_tls = build_data_upstream_client_tls(
+            worker_resolver,
+            self.authority.trust_bundle_store(),
+            TRUST_DOMAIN,
+            REGION,
+            Some(DEFAULT_DATA_SVID_SHARD),
+        )
+        .expect("build_data_upstream_client_tls");
+
+        Arc::new(
+            SocketDataUpstreamRelay::new_cluster(endpoints)
+                .expect("new_cluster")
+                .with_failover_timeout(Duration::from_secs(10))
+                .with_max_redirect_hops(24)
+                .with_tls_config(
+                    client_tls,
+                    parse_server_name(DEFAULT_DATA_TLS_SERVER_NAME).unwrap(),
+                )
+                .expect("with_tls_config"),
+        )
+    }
+
     fn start_3node() -> Self {
         let authority = new_authority(TRUST_DOMAIN);
         let ids: [NodeId; 3] = [1, 2, 3];
@@ -613,51 +662,7 @@ fn encode_future_await(object_id: u64, read_token: u128, wait_ms: u32) -> Vec<u8
 fn worker_relay_hybrid_local_shm_and_upstream_mtls_raft() {
     let dir = TempDir::new("hybrid-mtls-raft");
     let mut cluster = MtlsRaftCluster::start_3node();
-    let initial_leader = cluster
-        .wait_for_leader(Duration::from_secs(10), None)
-        .expect("initial leader");
-
-    // Put a follower first to also exercise NotLeader redirect on the first upstream RPC.
-    let mut ordered_ids: Vec<NodeId> = cluster
-        .nodes
-        .keys()
-        .copied()
-        .filter(|&id| id != initial_leader)
-        .collect();
-    ordered_ids.sort_unstable();
-    ordered_ids.push(initial_leader);
-
-    let endpoints: Vec<UpstreamEndpoint> = ordered_ids
-        .iter()
-        .map(|id| UpstreamEndpoint::Tcp(cluster.nodes[id].client_addr.to_string()))
-        .collect();
-
-    let worker_leaf = issue_leaf(
-        &cluster.authority,
-        TRUST_DOMAIN,
-        &SvidRole::worker(REGION, "worker-hybrid-1"),
-    );
-    let worker_resolver = Arc::new(RotatingSvidStore::new(&worker_leaf).expect("worker resolver"));
-    let client_tls = build_data_upstream_client_tls(
-        worker_resolver,
-        cluster.authority.trust_bundle_store(),
-        TRUST_DOMAIN,
-        REGION,
-        Some(DEFAULT_DATA_SVID_SHARD),
-    )
-    .expect("build_data_upstream_client_tls");
-
-    let relay = Arc::new(
-        SocketDataUpstreamRelay::new_cluster(endpoints)
-            .expect("new_cluster")
-            .with_failover_timeout(Duration::from_secs(10))
-            .with_max_redirect_hops(24)
-            .with_tls_config(
-                client_tls,
-                parse_server_name(DEFAULT_DATA_TLS_SERVER_NAME).unwrap(),
-            )
-            .expect("with_tls_config"),
-    );
+    let relay = cluster.relay();
 
     let relay_sock = dir.0.join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
@@ -1207,7 +1212,20 @@ fn spawn_upstream_that_drops_the_answer() -> (SocketAddr, thread::JoinHandle<boo
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
     let addr = listener.local_addr().unwrap();
     let upstream = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("primary accept: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -1288,4 +1306,484 @@ fn a_guest_write_is_timeout_when_the_relay_dies_holding_it() {
     let (status, _) = sbx.call(fd, Opcode::CounterAdd, 0, 2, &add);
     assert_eq!(status, StatusCode::InternalError);
     sbx.close(fd);
+}
+
+fn auto_ack_get(id: u64, max_items: u32) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.write_u64(id);
+    w.write_str("reader");
+    w.write_u32(max_items);
+    w.write_u32(0);
+    w.write_u64(0);
+    w.write_u8(1);
+    w.into_vec()
+}
+
+#[test]
+fn relayed_queue_get_bounds_the_claim_and_reports_unknown_for_an_oversized_delivery() {
+    let dir = TempDir::new("oversize-queue");
+    let cluster = MtlsRaftCluster::start_3node();
+    let relay = cluster.relay();
+    let sock = dir.0.join("consumer.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .with_upstream_relay(relay.clone())
+        .start_unix(&sock)
+        .unwrap();
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 303), None);
+    let fd = sbx.open();
+    let mut create = CreateOrOpenReq::named(ObjectKind::Queue, "ns", "queue");
+    create.durable_default = true;
+    let (status, body) = sbx.call(
+        fd,
+        Opcode::CreateOrOpenObject,
+        0,
+        1,
+        &encode_create(&create),
+    );
+    assert_eq!(status, StatusCode::Ok);
+    let id = decode_create(&body).object_id;
+
+    // A producer on a larger ring can put a single item our guest cannot receive.
+    let producer_sock = dir.0.join("producer.sock");
+    let config = WorkerDataConfig {
+        ring_config: rvisor_ring::RingPairConfig::symmetric(
+            rvisor_ring::RingConfig::new(4 << 20, 1 << 20).unwrap(),
+        ),
+        ..Default::default()
+    };
+    let producer = WorkerDataDaemon::new(config)
+        .unwrap()
+        .with_upstream_relay(relay)
+        .start_unix(&producer_sock)
+        .unwrap();
+    let writer = RelaySandbox::new(&producer_sock, JobId::new(0, 304), None);
+    let wfd = writer.open();
+    assert_eq!(
+        writer
+            .call(
+                wfd,
+                Opcode::QueuePut,
+                0,
+                2,
+                &encode_queue_put(id, &[&vec![7; 600_000]])
+            )
+            .0,
+        StatusCode::Ok
+    );
+    let get = auto_ack_get(id, 80);
+    assert_eq!(
+        sbx.call(fd, Opcode::QueueGet, 0, 3, &get).0,
+        StatusCode::Timeout
+    );
+    let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, 4, &get);
+    assert_eq!(status, StatusCode::Ok);
+    assert_eq!(
+        body,
+        0u32.to_le_bytes(),
+        "the auto-ack consumed the oversized item"
+    );
+
+    let item = [42; 8192];
+    for stream in [5, 6] {
+        assert_eq!(
+            sbx.call(
+                fd,
+                Opcode::QueuePut,
+                0,
+                stream,
+                &encode_queue_put(id, &[&item[..]; 40])
+            )
+            .0,
+            StatusCode::Ok
+        );
+    }
+    let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, 7, &get);
+    assert_eq!(status, StatusCode::Ok);
+    assert_eq!(&body[..4], &1u32.to_le_bytes());
+    assert_eq!(&body[28..], &item);
+    writer.close(wfd);
+    sbx.close(fd);
+    producer.shutdown();
+    daemon.shutdown();
+}
+
+#[test]
+fn an_unfetchable_ring_entry_is_refused_before_append_and_a_failed_explicit_fetch_preserves_the_cursor()
+ {
+    let dir = TempDir::new("atomic-fetch");
+    let sock = dir.0.join("relay.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle = daemon.start_unix(&sock).unwrap();
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 305), None);
+    let fd = sbx.open();
+    let (status, body) = sbx.call(
+        fd,
+        Opcode::CreateOrOpenObject,
+        0,
+        1,
+        &encode_create(&CreateOrOpenReq::named(ObjectKind::Ring, "ns", "ring")),
+    );
+    assert_eq!(status, StatusCode::Ok);
+    let id = decode_create(&body).object_id;
+    assert_eq!(
+        sbx.call(
+            fd,
+            Opcode::RingAppend,
+            0,
+            2,
+            &encode_ring_append(id, &[b"small"])
+        )
+        .0,
+        StatusCode::Ok
+    );
+    let oversized = vec![7; 524_248];
+    assert_eq!(
+        sbx.call(
+            fd,
+            Opcode::RingAppend,
+            0,
+            3,
+            &encode_ring_append(id, &[&oversized])
+        )
+        .0,
+        StatusCode::InvalidArgument
+    );
+    let mut snapshot = daemon.export_state();
+    let ring = &mut snapshot.rings[0].state;
+    assert_eq!(ring.tail_seq, 1);
+    // A ring restored from a worker with a larger frame already holds the entry.
+    ring.entries.push(rvisor_worker_data::RingEntry {
+        seq: 1,
+        payload: oversized,
+    });
+    ring.tail_seq = 2;
+    daemon.import_state(snapshot).unwrap();
+    let before = handle.stats().requests_handled;
+    assert_eq!(
+        sbx.call(
+            fd,
+            Opcode::RingFetch,
+            0,
+            4,
+            &encode_ring_fetch(id, "r", 1, 1)
+        )
+        .0,
+        StatusCode::InvalidArgument
+    );
+    assert_eq!(handle.stats().requests_handled - before, 1);
+    let (status, body) = sbx.call(
+        fd,
+        Opcode::RingFetch,
+        0,
+        5,
+        &encode_ring_fetch(id, "r", u64::MAX, 1),
+    );
+    assert_eq!(status, StatusCode::Ok);
+    assert_eq!(&body[32..], b"small");
+    sbx.close(fd);
+    handle.shutdown();
+}
+
+/// A live RVDR peer. It holds the session open after the last answer so only
+/// the warden can initiate teardown before the test checks its connection count.
+fn scripted_daemon(
+    socket: &Path,
+    mut answer: impl FnMut(rvisor_worker_data::RequestView<'_>, u64, &mut Vec<u8>) + Send + 'static,
+) -> (std::sync::mpsc::Sender<()>, thread::JoinHandle<()>) {
+    use rvisor_worker_data::proto::*;
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (done, stop) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(err) => panic!("daemon accept: {err}"),
+            }
+        };
+        let mut endpoint =
+            rvisor_ring::RingPair::send_to_peer(&stream, default_data_ring_pair_config()).unwrap();
+        let mut request = Vec::new();
+        let mut response = Vec::new();
+        while endpoint
+            .recv_blocking(&mut request, Some(Duration::from_secs(10)))
+            .is_ok()
+        {
+            let frame = decode_request_view(&request).unwrap();
+            let id = frame.header.req_id;
+            if matches!(frame.request, RequestView::Hello { .. }) {
+                encode_hello_ack_into(
+                    &mut response,
+                    WORKER_DATA_PROTO_VERSION,
+                    id,
+                    WORKER_DATA_PROTO_VERSION,
+                    endpoint.tx().max_msg_len(),
+                )
+                .unwrap();
+            } else {
+                answer(frame.request, id, &mut response);
+            }
+            endpoint
+                .send_blocking(&response, Some(Duration::from_secs(10)))
+                .unwrap();
+        }
+        let _ = stop.recv_timeout(Duration::from_secs(10));
+    });
+    (done, server)
+}
+
+#[test]
+fn local_append_with_a_lost_answer_is_timeout_and_tears_down_a_live_malformed_peer() {
+    use rvisor_worker_data::proto::*;
+    let dir = TempDir::new("append-ack");
+    let sock = dir.0.join("daemon.sock");
+    let ring = Arc::new(rvisor_worker_data::LocalRing::new(64).unwrap());
+    let writer = Arc::clone(&ring);
+    let (done, server) = scripted_daemon(&sock, move |req, id, out| match req {
+        RequestView::RingCreateOrOpen { .. } => {
+            encode_ring_opened_into(out, WORKER_DATA_PROTO_VERSION, id, 7, 0, 0, 64).unwrap()
+        }
+        RequestView::RingAppendBatch { items, .. } => {
+            writer.append_batch_slices(items);
+            out.clear();
+            out.extend_from_slice(b"malformed append acknowledgement");
+        }
+        other => panic!("unexpected call {other:?}"),
+    });
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 306), None);
+    let fd = sbx.open();
+    let (status, body) = sbx.call(
+        fd,
+        Opcode::CreateOrOpenObject,
+        0,
+        1,
+        &encode_create(&CreateOrOpenReq::named(ObjectKind::Ring, "ns", "r")),
+    );
+    assert_eq!(status, StatusCode::Ok);
+    assert_eq!(
+        sbx.call(
+            fd,
+            Opcode::RingAppend,
+            0,
+            2,
+            &encode_ring_append(decode_create(&body).object_id, &[b"append"])
+        )
+        .0,
+        StatusCode::Timeout
+    );
+    assert_eq!(
+        sbx.file.open_count(),
+        0,
+        "immediate teardown before another guest call"
+    );
+    let saved = ring.export_snapshot();
+    assert_eq!(saved.tail_seq, 1);
+    assert_eq!(saved.entries[0].payload, b"append");
+    sbx.close(fd);
+    done.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn a_refused_ack_after_a_successful_claim_is_timeout() {
+    use rvisor_worker_data::proto::*;
+    let dir = TempDir::new("claim-ack");
+    let sock = dir.0.join("daemon.sock");
+    let mut acknowledgements = 0;
+    let (done, server) = scripted_daemon(&sock, move |req, id, out| match req {
+        RequestView::QueueCreateOrOpen { .. } => {
+            encode_queue_opened_into(out, WORKER_DATA_PROTO_VERSION, id, 7, 1).unwrap()
+        }
+        RequestView::QueueGet { .. } => encode_queue_deliveries_into(
+            out,
+            WORKER_DATA_PROTO_VERSION,
+            id,
+            &[QueueDelivery {
+                seq: 0,
+                delivery_id: 41,
+                attempts: 1,
+                payload: vec![17],
+            }],
+        )
+        .unwrap(),
+        RequestView::QueueAck { .. } => {
+            acknowledgements += 1;
+            if acknowledgements == 1 {
+                encode_error_into(
+                    out,
+                    WORKER_DATA_PROTO_VERSION,
+                    id,
+                    rvisor_worker_data::StatusCode::NotFound,
+                    "refused ack",
+                )
+                .unwrap();
+            } else {
+                encode_queue_acked_into(out, WORKER_DATA_PROTO_VERSION, id, 0).unwrap();
+            }
+        }
+        other => panic!("unexpected call {other:?}"),
+    });
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 307), None);
+    let fd = sbx.open();
+    let (status, body) = sbx.call(
+        fd,
+        Opcode::CreateOrOpenObject,
+        0,
+        1,
+        &encode_create(&CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q")),
+    );
+    assert_eq!(status, StatusCode::Ok);
+    for stream in [2, 3] {
+        assert_eq!(
+            sbx.call(
+                fd,
+                Opcode::QueueGet,
+                0,
+                stream,
+                &auto_ack_get(decode_create(&body).object_id, 1)
+            )
+            .0,
+            StatusCode::Timeout
+        );
+    }
+    assert_eq!(
+        sbx.file.open_count(),
+        1,
+        "an attributed refusal leaves the ring usable"
+    );
+    sbx.close(fd);
+    done.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn local_queue_get_caps_a_large_ring_claim_at_the_guest_frame_limit() {
+    let dir = TempDir::new("guest-queue-cap");
+    let sock = dir.0.join("daemon.sock");
+    let config = WorkerDataConfig {
+        ring_config: rvisor_ring::RingPairConfig::symmetric(
+            rvisor_ring::RingConfig::new(64 << 20, 32 << 20).unwrap(),
+        ),
+        ..Default::default()
+    };
+    let daemon = WorkerDataDaemon::new(config)
+        .unwrap()
+        .start_unix(&sock)
+        .unwrap();
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 308), None);
+    let fd = sbx.open();
+    let (status, body) = sbx.call(
+        fd,
+        Opcode::CreateOrOpenObject,
+        0,
+        1,
+        &encode_create(&CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q")),
+    );
+    assert_eq!(status, StatusCode::Ok);
+    let id = decode_create(&body).object_id;
+    let item = vec![3; 8 << 20];
+    for stream in [2, 3] {
+        assert_eq!(
+            sbx.call(
+                fd,
+                Opcode::QueuePut,
+                0,
+                stream,
+                &encode_queue_put(id, &[&item])
+            )
+            .0,
+            StatusCode::Ok
+        );
+    }
+    for stream in [4, 5] {
+        let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, stream, &auto_ack_get(id, 2));
+        assert_eq!(status, StatusCode::Ok);
+        assert_eq!(&body[..4], &1u32.to_le_bytes());
+        assert_eq!(&body[28..], &item);
+    }
+    sbx.close(fd);
+    daemon.shutdown();
+}
+
+#[test]
+fn warden_checks_the_unary_header_before_using_an_upstream_status() {
+    struct BadReply;
+    impl UpstreamDataRelay for BadReply {
+        fn forward(&self, _: JobId, _: u64, request: &[u8]) -> Result<Vec<u8>, WorkerDataError> {
+            let mut header =
+                RawFrameHeader::decode(request[..FRAME_HEADER_LEN].try_into().unwrap());
+            header.flags = rvisor_infra_data::FLAG_RESPONSE | rvisor_infra_data::FLAG_STREAM_END;
+            header.payload_len = 0;
+            match header.stream_id {
+                1 | 2 => header.flags |= 0x8000,
+                3 => header.flags &= !rvisor_infra_data::FLAG_STREAM_END,
+                4 => header.status = 22,
+                5 => header.stream_id = 7,
+                6 => header.payload_len = 524_288,
+                _ => unreachable!(),
+            }
+            let mut frame = header.encode().to_vec();
+            frame.resize(FRAME_HEADER_LEN + header.payload_len as usize, 0);
+            Ok(frame)
+        }
+    }
+
+    let dir = TempDir::new("inner-header");
+    let sock = dir.0.join("daemon.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .with_upstream_relay(Arc::new(BadReply))
+        .start_unix(&sock)
+        .unwrap();
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 309), None);
+    let fd = sbx.open();
+    for stream in [1, 3, 4, 5] {
+        assert_eq!(
+            sbx.call(fd, Opcode::CounterAdd, 0, stream, &encode_counter_add(7, 1))
+                .0,
+            StatusCode::Timeout
+        );
+    }
+    for stream in [2, 6] {
+        assert_eq!(
+            sbx.call(fd, Opcode::CounterGet, 0, stream, &encode_counter_get(7))
+                .0,
+            StatusCode::InvalidArgument
+        );
+    }
+    sbx.close(fd);
+    daemon.shutdown();
+}
+
+#[test]
+fn a_live_daemons_malformed_rvdr_frame_immediately_releases_the_session() {
+    use rvisor_worker_data::proto::*;
+    let dir = TempDir::new("live-bad-frame");
+    let sock = dir.0.join("daemon.sock");
+    let (done, server) = scripted_daemon(&sock, |req, id, out| {
+        assert!(matches!(req, RequestView::Ping));
+        encode_pong_into(out, WORKER_DATA_PROTO_VERSION, id).unwrap();
+        out.push(0); // The frame is longer than the declared pong body.
+    });
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 310), None);
+    let fd = sbx.open();
+    let (status, _) = sbx.call(fd, Opcode::Ping, 0, 1, &17u64.to_le_bytes());
+    assert_eq!(status, StatusCode::Timeout);
+    assert_eq!(
+        sbx.file.open_count(),
+        0,
+        "the next guest call has not started"
+    );
+    assert!(!server.is_finished());
+    sbx.close(fd);
+    done.send(()).unwrap();
+    server.join().unwrap();
 }

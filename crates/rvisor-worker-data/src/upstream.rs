@@ -46,6 +46,9 @@ pub const MAX_RVDT_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 /// `RVDT` header flag indicating a response frame (`0` = request, `1` = response).
 pub const RVDT_FLAG_RESPONSE: u16 = 0x0001;
+const RVDT_FLAG_STREAM_END: u16 = 0x0008;
+const RVDT_KNOWN_FLAGS: u16 = 0x001f;
+const RVDT_STATUS_FENCING_TOKEN_STALE: u16 = 21;
 
 /// `RVDT` status code `NotLeader` (payload: `leader_addr: str, msg: str`; request not applied).
 pub const RVDT_STATUS_NOT_LEADER: u16 = 18;
@@ -98,6 +101,19 @@ pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
             | 0x0504 // LockCheck
             | 0x0602 // FutureAwait
     )
+}
+
+/// Opcodes that change nothing: [`is_idempotent_read_opcode`] and four reads that are not
+/// retried. An unusable answer to one of them is a protocol error, not an unknown outcome.
+pub const fn is_pure_read_opcode(opcode: u16) -> bool {
+    is_idempotent_read_opcode(opcode)
+        || matches!(
+            opcode,
+            0x000C // OpenObject
+                | 0x000D // ObjectScan
+                | 0x0207 // QueuePeek
+                | 0x0309 // DictScan
+        )
 }
 
 /// Configured upstream `rvisor-infra-data` endpoint.
@@ -229,20 +245,11 @@ impl UpstreamConn {
         }
     }
 
-    fn write_all_and_flush(&mut self, data: &[u8]) -> io::Result<()> {
+    fn writer(&mut self) -> &mut dyn Write {
         match self {
-            Self::PlainTcp(s) => {
-                s.write_all(data)?;
-                s.flush()
-            }
-            Self::TlsTcp(s) => {
-                s.write_all(data)?;
-                s.flush()
-            }
-            Self::Unix(s) => {
-                s.write_all(data)?;
-                s.flush()
-            }
+            Self::PlainTcp(s) => s,
+            Self::TlsTcp(s) => s,
+            Self::Unix(s) => s,
         }
     }
 
@@ -573,9 +580,8 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
             // been written the upstream cannot have run the request.
             let mut sent = false;
             let io_res = (|| -> Result<Vec<u8>, FrameExchangeError> {
-                conn.write_all_and_flush(payload)
+                submit_request(conn.writer(), payload, &mut sent)
                     .map_err(FrameExchangeError::Io)?;
-                sent = true;
                 let reply = read_rvdt_response_frame(&mut conn)?;
                 check_reply_answers(payload, &reply)?;
                 Ok(reply)
@@ -645,7 +651,7 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                 }
                 Err(FrameExchangeError::Protocol(msg)) => {
                     drop(conn);
-                    if !is_idempotent {
+                    if !is_pure_read_opcode(opcode) {
                         return Err(WorkerDataError::UpstreamOutcomeUnknown(format!(
                             "upstream {} answered opcode 0x{opcode:04x} with a frame that cannot be used: {msg}",
                             self.endpoints[current_idx]
@@ -698,6 +704,13 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
 
         Err(last_err)
     }
+}
+
+fn submit_request(writer: &mut dyn Write, payload: &[u8], sent: &mut bool) -> io::Result<()> {
+    // The server does not dispatch an incomplete frame.
+    writer.write_all(payload)?;
+    *sent = true;
+    writer.flush()
 }
 
 enum FrameExchangeError {
@@ -771,6 +784,15 @@ fn read_rvdt_response_frame(conn: &mut UpstreamConn) -> Result<Vec<u8>, FrameExc
         return Err(FrameExchangeError::Protocol(
             "RVDT response frame missing FLAG_RESPONSE".into(),
         ));
+    }
+    let status = u16::from_le_bytes([header[10], header[11]]);
+    if flags & !RVDT_KNOWN_FLAGS != 0
+        || flags & RVDT_FLAG_STREAM_END == 0
+        || status > RVDT_STATUS_FENCING_TOKEN_STALE
+    {
+        return Err(FrameExchangeError::Protocol(format!(
+            "invalid unary RVDT response flags {flags:#06x} or status {status}"
+        )));
     }
     let payload_len = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
     if payload_len > MAX_RVDT_FRAME_LEN {
@@ -914,6 +936,28 @@ fn complete_client_handshake(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn flush_failure_after_complete_submission_keeps_the_request_sent() {
+        struct LateFailure(Vec<u8>);
+        impl Write for LateFailure {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("late flush failure"))
+            }
+        }
+        let mut writer = LateFailure(Vec::new());
+        let mut sent = false;
+        assert!(submit_request(&mut writer, b"whole frame", &mut sent).is_err());
+        assert_eq!(writer.0, b"whole frame");
+        assert!(sent, "a failed flush follows complete submission");
+        let mut too_small = [0u8; 3];
+        let mut sent = false;
+        assert!(submit_request(&mut too_small.as_mut_slice(), b"whole frame", &mut sent).is_err());
+        assert!(!sent);
+    }
 
     #[test]
     fn ring_fetch_is_not_classified_as_idempotent_read() {

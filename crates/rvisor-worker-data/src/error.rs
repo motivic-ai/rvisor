@@ -23,8 +23,7 @@ pub enum StatusCode {
     UpstreamUnavailable = 8,
     MessageTooLarge = 9,
     Internal = 10,
-    /// A forwarded request was written to the upstream and no usable answer came back. The data
-    /// service may have applied it.
+    /// A mutation may have taken effect locally or upstream, and its result cannot be delivered.
     OutcomeUnknown = 11,
 }
 
@@ -81,7 +80,7 @@ pub enum WorkerDataError {
     MessageTooLarge { len: usize, max: usize },
     /// Remote upstream relay hook is not installed on this daemon.
     UpstreamUnavailable(String),
-    /// A request that changes state was written to the upstream and its answer was lost.
+    /// A mutation may have taken effect locally or upstream, and its result cannot be delivered.
     UpstreamOutcomeUnknown(String),
     /// Upstream relay returned an error.
     Upstream(String),

@@ -25,10 +25,10 @@ use crate::error::{StatusCode, WorkerDataError};
 pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
 
 /// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 2;
+pub const WORKER_DATA_PROTO_VERSION: u16 = 3;
 
 /// Oldest `RVDR` wire protocol version supported.
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 2;
+pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 3;
 
 /// Fixed byte length of the `RVDR` frame header.
 pub const RVDR_HEADER_LEN: usize = 20;
@@ -264,6 +264,7 @@ pub enum RequestView<'a> {
     RingFetch {
         ring_id: u64,
         reader_id: u64,
+        from_seq: u64,
         max_items: u32,
         max_bytes: u32,
     },
@@ -598,12 +599,14 @@ pub fn decode_request_view(frame: &[u8]) -> Result<RequestFrameView<'_>, WorkerD
         OP_RING_FETCH => {
             let ring_id = r.get_u64()?;
             let reader_id = r.get_u64()?;
+            let from_seq = r.get_u64()?;
             let max_items = r.get_u32()?;
             let max_bytes = r.get_u32()?;
             r.expect_eof()?;
             RequestView::RingFetch {
                 ring_id,
                 reader_id,
+                from_seq,
                 max_items,
                 max_bytes,
             }

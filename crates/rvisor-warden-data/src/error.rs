@@ -31,8 +31,7 @@ pub enum WardenDataError {
     Unauthorized(String),
     /// Daemon has no upstream data relay backend configured.
     UpstreamUnavailable(String),
-    /// The daemon sent a request that changes state upstream and its answer was lost: the data
-    /// service may have applied it.
+    /// A mutation may have taken effect locally or upstream, and its result cannot be delivered.
     UpstreamOutcomeUnknown(String),
     /// Daemon reported an internal error.
     RemoteInternal(String),
