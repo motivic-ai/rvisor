@@ -75,18 +75,27 @@ fn native_gpu_probe_script_parses() {
 
 const CARD: &str = "GPU-0123abcd-0123-abcd-0123-0123456789ab";
 const OTHER_CARD: &str = "GPU-ffffffff-0123-abcd-0123-0123456789ab";
-const REPORT: &str = "SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 \
+const SCRUB_LINE: &str = "SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 \
     left_free_kib=1024 pattern_unset_pieces=0 init_ms=1 alloc_ms=1 pattern_ms=1 set_ms=1 \
-    read_ms=1 total_ms=5\n\
-    SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 \
-    first_nonzero_offset=-1";
+    read_ms=1 total_ms=5";
+const SCRUBBED_LINE: &str = "SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 \
+    marked_4k=0 first_nonzero_offset=-1";
 const FAKE_NVIDIA_SMI: &str = r#"#!/usr/bin/env bash
+[ "$1" = --query-compute-apps=gpu_uuid,pid ] || [ "$1 $2" = "-i $FAKE_CARD" ] || exit 9
 for a in "$@"; do
     case $a in
     --query-gpu=uuid) printf '%s\n' "$FAKE_UUID"; exit 0 ;;
-    --query-gpu=memory.used) printf '%s\n' "$FAKE_USED"; exit 0 ;;
-    --query-gpu=ecc*) printf '%s\n' "$FAKE_HEALTH"; exit 0 ;;
-    --query-compute-apps=*) printf '%s\n' "$FAKE_APPS"; exit "$FAKE_APPS_RC" ;;
+    --query-gpu=memory.used)
+        if [ -e "$FAKE_DIR/asked" ]; then
+            printf '%s\n' "${FAKE_USED_AFTER-$FAKE_USED}"
+        else
+            : >"$FAKE_DIR/asked"
+            printf '%s\n' "$FAKE_USED"
+        fi
+        exit 0 ;;
+    --query-gpu=ecc.errors.uncorrected.volatile.total,retired_pages.pending)
+        printf '%s\n' "$FAKE_HEALTH"; exit 0 ;;
+    --query-compute-apps=gpu_uuid,pid) printf '%s\n' "$FAKE_APPS"; exit "$FAKE_APPS_RC" ;;
     esac
 done
 exit 9
@@ -98,7 +107,11 @@ while [ $# -gt 1 ]; do
 done
 "#;
 const FAKE_PROBE: &str = r#"#!/usr/bin/env bash
-printf '%s\n' "$FAKE_REPORT"
+[ "$*" = scrub ] && [ "$RESIDUE_PARENT" = "$PPID" ] && [ "$CUDA_VISIBLE_DEVICES" = "$FAKE_CARD" ] || {
+    echo "error=not run as the scrub of the card by its parent"
+    exit 3
+}
+printf '%s' "$FAKE_REPORT"
 exit "$FAKE_PROBE_RC"
 "#;
 
@@ -112,7 +125,7 @@ impl FakeTools {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).expect("create the fake tools directory");
+        std::fs::create_dir(&dir).expect("create the fake tools directory");
         let tools = Self(dir);
         for (name, body) in [
             ("nvidia-smi", FAKE_NVIDIA_SMI),
@@ -127,33 +140,50 @@ impl FakeTools {
         tools
     }
 
+    /// Runs the scrub command against the fake tools, whose answers are the usual ones of an
+    /// idle card except for `answers`. Returns its exit status and the last line it printed.
     fn scrub(&self, card: &str, answers: &[(&str, &str)]) -> (Option<i32>, String) {
+        let _ = std::fs::remove_file(self.0.join("asked"));
         let script = format!(
             "{}/../rvisor-warden-gpu/tools/native_gpu_scrub.sh",
             env!("CARGO_MANIFEST_DIR")
         );
         let path = std::env::var("PATH").unwrap_or_default();
-        let out = Command::new("bash")
-            .args([&script, card])
-            .env("PATH", format!("{}:{path}", self.0.display()))
-            .env("TMPDIR", &self.0)
-            .env("FAKE_DIR", &self.0)
-            .envs([
-                ("FAKE_UUID", CARD),
-                ("FAKE_APPS", ""),
-                ("FAKE_APPS_RC", "0"),
-                ("FAKE_USED", "3"),
-                ("FAKE_HEALTH", "0, [N/A]"),
-                ("FAKE_REPORT", REPORT),
-                ("FAKE_PROBE_RC", "0"),
-            ])
-            .envs(answers.iter().copied())
-            .stdin(Stdio::null())
-            .output()
-            .expect("run native_gpu_scrub.sh");
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let report = format!("{SCRUB_LINE}\n{SCRUBBED_LINE}\n");
+        let mut child = Reaped(
+            Command::new("bash")
+                .args([&script, card])
+                .env("PATH", format!("{}:{path}", self.0.display()))
+                .env("TMPDIR", &self.0)
+                .env("FAKE_DIR", &self.0)
+                .env_remove("FAKE_USED_AFTER")
+                .envs([
+                    ("FAKE_CARD", CARD),
+                    ("FAKE_UUID", CARD),
+                    ("FAKE_APPS", ""),
+                    ("FAKE_APPS_RC", "0"),
+                    ("FAKE_USED", "3"),
+                    ("FAKE_HEALTH", "0, [N/A]"),
+                    ("FAKE_REPORT", report.as_str()),
+                    ("FAKE_PROBE_RC", "0"),
+                ])
+                .envs(answers.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn native_gpu_scrub.sh"),
+        );
+        let mut stdout = String::new();
+        child
+            .0
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .read_to_string(&mut stdout)
+            .expect("read the scrub command's output");
+        let status = child.0.wait().expect("wait for native_gpu_scrub.sh");
         let last = stdout.lines().last().unwrap_or_default().to_string();
-        (out.status.code(), last)
+        (status.code(), last)
     }
 }
 
@@ -163,38 +193,96 @@ impl Drop for FakeTools {
     }
 }
 
+fn clean_line(covered: &str, total: &str, ecc: &str, retire: &str) -> String {
+    format!(
+        "scrub: clean card={CARD} covered_mib={covered} total_mib={total} ecc_uncorrected={ecc} \
+         retirement_pending={retire} wall_ms="
+    )
+}
+
 #[test]
 fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     let tools = FakeTools::new();
+    let report = format!("{SCRUB_LINE}\n{SCRUBBED_LINE}\n");
     let other_busy = format!("{OTHER_CARD}, 77");
-    let clean: [&[(&str, &str)]; 4] = [
-        &[],
-        &[("FAKE_HEALTH", "0, No")],
-        &[("FAKE_USED", "64")],
-        &[("FAKE_APPS", &other_busy)],
+    let smaller = report
+        .replace("total_mib=45539", "total_mib=24000")
+        .replace("covered_mib=45104", "covered_mib=2048")
+        .replace("SCRUBBED mib=45104", "SCRUBBED mib=2048");
+    let unterminated = report.trim_end();
+    let usual = clean_line("45104", "45539", "0", "[N/A]");
+    let clean: [(&[(&str, &str)], String); 7] = [
+        (&[], usual.clone()),
+        (
+            &[("FAKE_HEALTH", "0, No")],
+            clean_line("45104", "45539", "0", "No"),
+        ),
+        (
+            &[("FAKE_HEALTH", "[N/A], [N/A]")],
+            clean_line("45104", "45539", "[N/A]", "[N/A]"),
+        ),
+        (
+            &[("FAKE_USED", "64"), ("FAKE_USED_AFTER", "64")],
+            usual.clone(),
+        ),
+        (&[("FAKE_APPS", &other_busy)], usual.clone()),
+        (
+            &[("FAKE_REPORT", &smaller)],
+            clean_line("2048", "24000", "0", "[N/A]"),
+        ),
+        (&[("FAKE_REPORT", unterminated)], usual),
     ];
-    for answers in clean {
+    for (answers, want) in clean {
         let (code, last) = tools.scrub(CARD, answers);
-        let want = format!("scrub: clean card={CARD} covered_mib=45104 total_mib=45539 ");
+        let wall_ms = last.strip_prefix(&want).unwrap_or("-");
         assert!(
-            code == Some(0) && last.starts_with(&want),
+            code == Some(0) && !wall_ms.is_empty() && wall_ms.bytes().all(|b| b.is_ascii_digit()),
             "{answers:?}: {code:?} {last}"
         );
     }
 
+    let upper = CARD.to_uppercase();
     let busy = format!("{other_busy}\n{CARD}, 78");
-    let no_scan = REPORT.lines().next().expect("the SCRUB line");
-    let twice = format!("{REPORT}\n{REPORT}");
-    let word_left = REPORT.replace("nonzero_words=0", "nonzero_words=3");
-    let no_cover = REPORT.replace("covered_mib=45104", "covered_mib=");
-    let dirty: [(&str, &[(&str, &str)], &str); 19] = [
+    let no_comma = format!("{CARD} 78");
+    let indented = format!(" {CARD}, 78");
+    let no_scan = format!("{SCRUB_LINE}\n");
+    let twice = format!("{report}{report}");
+    let second_scan = format!("{report}SCRUBBED mib=1 nonzero_words=3 marked_words=0\n");
+    let word_left = report.replace("nonzero_words=0", "nonzero_words=3");
+    let cut_short = format!("{SCRUB_LINE}\nSCRUBBED mib=45104 words=5911871488 nonzero_words=0 ");
+    let pattern_lost = report.replace("pattern_unset_pieces=0", "pattern_unset_pieces=1");
+    let no_cover = report.replace("covered_mib=45104", "covered_mib=");
+    let two_covers = report.replace("covered_mib=45104", "covered_mib=1 covered_mib=45104");
+    let partly_read = report.replace("SCRUBBED mib=45104", "SCRUBBED mib=45040");
+    let dirty: [(&str, &[(&str, &str)], &str); 33] = [
         ("0", &[], "usage"),
-        (OTHER_CARD, &[], "before: nvidia-smi answered"),
+        (&upper, &[], "usage"),
+        (OTHER_CARD, &[], "before: nvidia-smi could not look"),
         (CARD, &[("FAKE_UUID", "")], "before: nvidia-smi answered"),
         (
             CARD,
+            &[("FAKE_UUID", OTHER_CARD)],
+            "before: nvidia-smi answered",
+        ),
+        (
+            CARD,
             &[("FAKE_APPS", &busy)],
-            "before: compute processes on the card: 78",
+            "before: compute processes on the card: 78 ",
+        ),
+        (
+            CARD,
+            &[("FAKE_APPS", &no_comma)],
+            "before: the list of compute processes has the row",
+        ),
+        (
+            CARD,
+            &[("FAKE_APPS", &indented)],
+            "before: the list of compute processes has the row",
+        ),
+        (
+            CARD,
+            &[("FAKE_APPS", "Unable to determine the device handle")],
+            "before: the list of compute processes has the row",
         ),
         (
             CARD,
@@ -204,6 +292,8 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
         (CARD, &[("FAKE_USED", "65")], "before: 65 MiB in use"),
         (CARD, &[("FAKE_USED", "")], "before: memory.used reads"),
         (CARD, &[("FAKE_USED", "3\n3")], "before: memory.used reads"),
+        (CARD, &[("FAKE_USED", "3 MiB")], "before: memory.used reads"),
+        (CARD, &[("FAKE_USED_AFTER", "65")], "after: 65 MiB in use"),
         (
             CARD,
             &[("FAKE_PROBE_RC", "1")],
@@ -211,49 +301,88 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
         ),
         (
             CARD,
-            &[("FAKE_REPORT", no_scan)],
-            "the probe's report is not",
+            &[("FAKE_REPORT", "")],
+            "the probe's report has 0 lines",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &no_scan)],
+            "the probe's report has 1 lines",
         ),
         (
             CARD,
             &[("FAKE_REPORT", &twice)],
-            "the probe's report is not",
+            "the probe's report has 4 lines",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &second_scan)],
+            "the probe's report has 3 lines",
         ),
         (
             CARD,
             &[("FAKE_REPORT", &word_left)],
-            "the probe's report is not",
+            "the probe's second line is not",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &cut_short)],
+            "the probe's second line is not",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &pattern_lost)],
+            "the probe's first line is not",
         ),
         (
             CARD,
             &[("FAKE_REPORT", &no_cover)],
-            "the probe's report has no",
+            "the probe's first line is not",
         ),
-        (CARD, &[("FAKE_HEALTH", "")], "uncorrected ECC errors read"),
+        (
+            CARD,
+            &[("FAKE_REPORT", &two_covers)],
+            "the probe's first line is not",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &partly_read)],
+            "the probe read back 45040 MiB of the 45104 MiB it set",
+        ),
+        (
+            CARD,
+            &[("FAKE_HEALTH", "")],
+            "the card's error counters read",
+        ),
         (
             CARD,
             &[("FAKE_HEALTH", "1, No")],
-            "uncorrected ECC errors read",
+            "the card's error counters read",
         ),
         (
             CARD,
-            &[("FAKE_HEALTH", "0,Yes")],
-            "pending page retirement reads",
+            &[("FAKE_HEALTH", "0, Yes")],
+            "the card's error counters read",
         ),
         (
             CARD,
-            &[("FAKE_HEALTH", "0")],
-            "pending page retirement reads",
+            &[("FAKE_HEALTH", "0, No,")],
+            "the card's error counters read",
         ),
         (
             CARD,
-            &[("FAKE_HEALTH", "0, No, 0")],
+            &[("FAKE_HEALTH", "0, N o")],
+            "the card's error counters read",
+        ),
+        (
+            CARD,
+            &[("FAKE_HEALTH", "[N /A], No")],
             "the card's error counters read",
         ),
         (
             CARD,
             &[("FAKE_HEALTH", "0, No\n0, No")],
-            "the card's error counters read more than one row",
+            "the card's error counters read",
         ),
     ];
     for (card, answers, reason) in dirty {

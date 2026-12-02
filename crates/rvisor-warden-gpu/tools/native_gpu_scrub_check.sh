@@ -1,75 +1,124 @@
 #!/usr/bin/env bash
 # native_gpu_scrub.sh on GPU 0, with nothing else on it, in the cases a worker meets: an idle
 # card; a card a second process holds; a UUID no card has; a card index instead of a UUID; the
-# command killed 5 s after its start, with the card read 3 s later; an idle card again. Prints
-# one raw report to stdout and exits 1 when a case ended in a way it should not.
+# command killed with SIGKILL 5 s after its start, with the card read 3 s later; an idle card
+# again. Each case is checked: its exit status, its whole last line, and after the holder and
+# the kill the card's own readings. Prints one raw report and ends with "check: ok" and exit 0,
+# or with "check: failed" and exit 1 when a case ended in a way it should not.
 #
 #   crates/rvisor-warden-gpu/tools/native_gpu_scrub_check.sh > native_gpu_scrub_check.txt 2>&1
 #
-# Needs what native_gpu_scrub.sh needs.
+# Needs what native_gpu_scrub.sh needs, and `timeout` of coreutils.
 set -u
 
-HERE=$(cd "$(dirname "$0")" && pwd)
+dir=${BASH_SOURCE[0]%/*}
+[ "$dir" != "${BASH_SOURCE[0]}" ] || dir=.
+HERE=$(cd -- "$dir" && pwd) || exit 1
 SCRUB=$HERE/native_gpu_scrub.sh
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-scrub-check.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT
-FAILED=0
-
-card() {
-    nvidia-smi --query-gpu=memory.used --format=csv,noheader
-    nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l
-}
-# expect <exit status> <first words of the last line> <argument>
-expect() {
-    local rc last
-    "$SCRUB" "$3" | tee "$WORK/out"
-    rc=${PIPESTATUS[0]}
-    last=$(tail -n 1 "$WORK/out")
-    echo "exit=$rc"
-    if [ "$rc" != "$1" ] || [[ $last != "$2"* ]]; then
-        echo "unexpected: wanted exit=$1 and a last line starting '$2'"
-        FAILED=1
+holder=''
+cleanup() {
+    if [ -n "$holder" ]; then
+        kill -9 "$holder" 2>/dev/null
+        wait "$holder" 2>/dev/null
     fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+# A scrub that is killed cannot remove its own directory; it is made inside this one.
+export TMPDIR=$WORK
+FAILED=0
+fail() {
+    echo "unexpected: $*"
+    FAILED=1
+}
+
+# card: the card's own readings, which have to be those of an idle card.
+card() {
+    local used apps row n=0
+    used=$(nvidia-smi -i "$UUID" --query-gpu=memory.used --format=csv,noheader,nounits) && [[ $used =~ ^[0-9]{1,7}$ ]] || {
+        fail "memory.used could not be read"
+        return
+    }
+    apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader) || {
+        fail "the compute processes could not be listed"
+        return
+    }
+    while IFS= read -r row; do
+        [[ $row != "$UUID,"* ]] || n=$((n + 1))
+    done <<<"$apps"
+    echo "card: $used MiB in use, $n compute processes"
+    [ "$used" -le 64 ] && [ "$n" = 0 ] || fail "the card is not idle"
+}
+
+# expect <exit status> <regex of the whole last line> <argument>
+expect() {
+    local rc lines last=''
+    "$SCRUB" "$3" >"$WORK/out" 2>&1
+    rc=$?
+    mapfile -t lines <"$WORK/out"
+    [ "${#lines[@]}" = 0 ] || {
+        printf '%s\n' "${lines[@]}"
+        last=${lines[${#lines[@]} - 1]}
+    }
+    echo "exit=$rc"
+    [ "$rc" = "$1" ] && [[ $last =~ $2 ]] || fail "wanted exit=$1 and a last line matching $2"
 }
 
 date -u +%Y-%m-%dT%H:%M:%SZ
 nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total --format=csv,noheader
 UUID=$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader) || exit 1
+clean="^scrub: clean card=$UUID covered_mib=[0-9]+ total_mib=[0-9]+ ecc_uncorrected=(0|\[N/A\]) retirement_pending=(No|\[N/A\]) wall_ms=[0-9]+\$"
 
 echo "######## idle card"
-expect 0 "scrub: clean" "$UUID"
+expect 0 "$clean" "$UUID"
 
-echo "######## a second process has held the card for 6 s"
+echo "######## a second process holds the card"
 cc -O2 -I"$CUDA_HOME/include" "$HERE/native_gpu_probe/residue.c" -o "$WORK/residue" -L"$CUDA_HOME/lib64/stubs" -lcuda || exit 1
-"$WORK/residue" verify max >"$WORK/holder" 2>&1 &
+CUDA_VISIBLE_DEVICES=$UUID "$WORK/residue" verify max >"$WORK/holder" 2>&1 &
 holder=$!
-sleep 6
-expect 1 "scrub: dirty: before: compute processes on the card" "$UUID"
+filled=no
+for _ in $(seq 600); do
+    if grep '^FILLED mib=[0-9]' "$WORK/holder" >/dev/null; then
+        filled=yes
+        break
+    fi
+    sleep 0.1
+done
+echo "holder pid=$holder filled=$filled"
+[ "$filled" = yes ] || fail "the holder did not fill the card within 60 s"
+expect 1 "^scrub: dirty: before: compute processes on the card: $holder \$" "$UUID"
 wait "$holder"
-echo "holder exit=$?"
-tail -n 1 "$WORK/holder"
+hrc=$?
+holder=''
+mapfile -t lines <"$WORK/holder"
+printf '%s\n' "${lines[@]}"
+echo "holder exit=$hrc"
+verify_re='^VERIFY mib=[0-9]+ words=([0-9]+) nonzero_words=[0-9]+ marked_words=([0-9]+) '
+[ "$hrc" = 0 ] && [ "${#lines[@]}" = 2 ] && [[ ${lines[1]} =~ $verify_re ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] ||
+    fail "the holder did not end with every word it wrote read back"
+card
 
 echo "######## a UUID no card has"
-expect 1 "scrub: dirty: before: nvidia-smi does not know the card" GPU-00000000-0000-0000-0000-000000000000
+expect 1 '^scrub: dirty: before: nvidia-smi could not look the card up$' GPU-00000000-0000-0000-0000-000000000000
 
 echo "######## a card index instead of a UUID"
-expect 1 "scrub: dirty: usage" 0
+expect 1 '^scrub: dirty: usage: native_gpu_scrub\.sh <card UUID>$' 0
 
 echo "######## the command is killed 5 s after its start"
-"$SCRUB" "$UUID" >"$WORK/killed" 2>&1 &
-victim=$!
-sleep 5
-kill -9 "$victim"
-wait "$victim"
-echo "exit=$?"
-echo "lines the killed command had printed: $(grep -c . "$WORK/killed")"
+timeout --foreground -s KILL 5 "$SCRUB" "$UUID" >"$WORK/killed" 2>&1
+krc=$?
+bytes=$(wc -c <"$WORK/killed") || bytes=unread
+echo "exit=$krc, bytes the killed command had printed: $bytes"
+[ "$krc" = 137 ] && [ "$bytes" = 0 ] || fail "wanted the command killed at 5 s (exit=137) with nothing printed"
 sleep 3
-echo "the card 3 s later (in use, compute processes):"
+echo "3 s after the kill:"
 card
 
 echo "######## idle card again"
-expect 0 "scrub: clean" "$UUID"
+expect 0 "$clean" "$UUID"
 card
 date -u +%Y-%m-%dT%H:%M:%SZ
+if [ "$FAILED" = 0 ]; then echo "check: ok"; else echo "check: failed"; fi
 exit "$FAILED"

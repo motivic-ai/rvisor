@@ -5,78 +5,97 @@
 #
 # <card UUID> is the card's full UUID as `nvidia-smi --query-gpu=uuid` prints it.
 #
-# Exit 0, with a last line "scrub: clean ...", when all of these held: before and after, the
-# card had no compute process and at most 64 MiB in use; `residue scrub` (native_gpu_probe/
-# residue.c) on that card set every word it could allocate to zero and read it back as zero,
-# and its report was captured whole; the card reports no uncorrected volatile ECC error and
-# no pending page retirement. A check that could not be made counts as failed, except that a
-# card may answer "[N/A]" for either error field; the last line says what it answered. Any
-# other outcome that the script lives to report ends with a last line "scrub: dirty: <reason>"
-# and exit 1. The two idle checks are samples: a process that takes the card between them and
-# leaves again is not seen.
+# Exit 0, with a last line "scrub: clean ...", when all of these held: nvidia-smi answers to that
+# UUID with the same UUID and, before and after, lists no compute process on the card and at
+# most 64 MiB in use; `residue scrub` (native_gpu_probe/residue.c) on that card exited 0 and
+# printed exactly its two lines, with no piece whose pattern was not read back and no word left
+# (the probe takes the free memory in pieces down to 2 MiB, sets and reads back every word of
+# them, and fails when they cover less than the free memory less 64 MiB); the card reports
+# "0" or "[N/A]" uncorrected volatile ECC errors and "No" or "[N/A]" for a pending page
+# retirement. An answer of nvidia-smi or of the probe in any other form than the one this
+# script expects counts as a failed check. Any other outcome that the script lives to report
+# ends with a last line "scrub: dirty: <reason>" and exit 1. The two idle checks are samples:
+# a process that takes the card between them and leaves again is not seen.
 #
-# The probe asks the kernel to kill it when this script dies, and does not start on the card
-# when the script is already gone, so killing the script frees the card; nvidia-smi and the
-# compiler are not covered by that and end by themselves. Needs nvidia-smi, awk, a C compiler
+# The script has no timeout of its own. The probe asks the kernel to kill it when this script
+# dies and does not start on the card when the script is already dead, so a killed script does
+# not leave a probe holding the card; when the driver has the memory free again after that, and
+# a `cc` or `nvidia-smi` that hangs, are outside that. Needs bash 5, nvidia-smi, a C compiler
 # and the CUDA toolkit headers (CUDA_HOME, default /usr/local/cuda).
 set -u
 
-UUID=${1:-}
 dirty() {
     local reason=$*
     printf 'scrub: dirty: %s\n' "${reason//$'\n'/ }"
     exit 1
 }
-[ $# = 1 ] && [[ $UUID =~ ^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] ||
-    dirty "usage: native_gpu_scrub.sh <card UUID>"
-SRC=$(cd "$(dirname "$0")" && pwd)/native_gpu_probe || dirty "the script's directory cannot be read"
+uuid_re='GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+[ $# = 1 ] && [[ $1 =~ ^$uuid_re$ ]] || dirty "usage: native_gpu_scrub.sh <card UUID>"
+UUID=$1
+app_re="^($uuid_re), ([0-9]+)\$"
+scrub_re='^SCRUB total_mib=([0-9]+) free_before_mib=[0-9]+ covered_mib=([0-9]+) pieces=[0-9]+ left_free_kib=[0-9]+ pattern_unset_pieces=0 init_ms=[0-9]+ alloc_ms=[0-9]+ pattern_ms=[0-9]+ set_ms=[0-9]+ read_ms=[0-9]+ total_ms=[0-9]+$'
+scrubbed_re='^SCRUBBED mib=([0-9]+) words=[0-9]+ nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1$'
+health_re='^(0|\[N/A\]), (No|\[N/A\])$'
+
+# now_us: microseconds since the epoch in NOW, from bash itself.
+now_us() {
+    NOW=${EPOCHREALTIME:-}
+    NOW=${NOW/[.,]/}
+    [[ $NOW =~ ^[0-9]{16}$ ]] || dirty "this bash has no EPOCHREALTIME"
+}
+now_us
+t0=$NOW
+
+dir=${BASH_SOURCE[0]%/*}
+[ "$dir" != "${BASH_SOURCE[0]}" ] || dir=.
+SRC=$(cd -- "$dir" && pwd) && [ -f "$SRC/native_gpu_probe/residue.c" ] ||
+    dirty "native_gpu_probe/residue.c is not beside the script"
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-scrub.XXXXXX") || dirty "mktemp failed"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-scrub.XXXXXX") && [ -d "$WORK" ] || dirty "mktemp failed"
 trap 'rm -rf "$WORK"' EXIT
 
 gpu() { nvidia-smi -i "$UUID" --query-gpu="$1" --format=csv,noheader,nounits; }
-number() { [[ $1 =~ ^[0-9]+$ ]]; }
 
-# idle <when>: the card is known by this UUID, has no compute process and at most 64 MiB in use.
+# idle <when>: the card answers to its UUID, has no compute process and at most 64 MiB in use.
 idle() {
-    local known apps pids used
-    known=$(gpu uuid) || dirty "$1: nvidia-smi does not know the card"
+    local known apps row pids='' used
+    known=$(gpu uuid) || dirty "$1: nvidia-smi could not look the card up"
     [ "$known" = "$UUID" ] || dirty "$1: nvidia-smi answered '$known' for the card"
     apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader) ||
         dirty "$1: nvidia-smi could not list compute processes"
-    pids=$(awk -F', *' -v card="$UUID" '$1 == card { printf "%s ", $2 }' <<<"$apps") ||
-        dirty "$1: the list of compute processes could not be read"
+    while IFS= read -r row; do
+        [ -n "$row" ] || continue
+        [[ $row =~ $app_re ]] || dirty "$1: the list of compute processes has the row '$row'"
+        [ "${BASH_REMATCH[1]}" != "$UUID" ] || pids+="${BASH_REMATCH[2]} "
+    done <<<"$apps"
     [ -z "$pids" ] || dirty "$1: compute processes on the card: $pids"
     used=$(gpu memory.used) || dirty "$1: nvidia-smi could not read memory.used"
-    number "$used" || dirty "$1: memory.used reads '$used'"
+    [[ $used =~ ^[0-9]{1,7}$ ]] || dirty "$1: memory.used reads '$used'"
     [ "$used" -le 64 ] || dirty "$1: $used MiB in use on the card"
 }
 
-t0=$(date +%s%N)
 idle before
-cc -O2 -I"$CUDA_HOME/include" "$SRC/residue.c" -o "$WORK/residue" -L"$CUDA_HOME/lib64/stubs" -lcuda ||
+cc -O2 -I"$CUDA_HOME/include" "$SRC/native_gpu_probe/residue.c" -o "$WORK/residue" -L"$CUDA_HOME/lib64/stubs" -lcuda ||
     dirty "the probe did not compile"
-RESIDUE_PARENT=$$ CUDA_VISIBLE_DEVICES=$UUID "$WORK/residue" scrub | tee "$WORK/out"
-rc=("${PIPESTATUS[@]}")
-[ "${rc[0]}" = 0 ] || dirty "the probe ended with status ${rc[0]}: $(grep '^error=' "$WORK/out" | tr '\n' ' ')"
-[ "${rc[1]}" = 0 ] || dirty "the probe's report could not be kept"
-[ "$(grep -c '^SCRUB ' "$WORK/out")" = 1 ] && [ "$(grep -c '^SCRUBBED .* nonzero_words=0 ' "$WORK/out")" = 1 ] ||
-    dirty "the probe's report is not one SCRUB line and one SCRUBBED line with no word left"
-field() { sed -n "/^SCRUB /s/.* $1=\([0-9][0-9]*\) .*/\1/p" "$WORK/out"; }
-covered=$(field covered_mib)
-total=$(field total_mib)
-number "$covered" && number "$total" || dirty "the probe's report has no covered_mib and total_mib"
+RESIDUE_PARENT=$$ CUDA_VISIBLE_DEVICES=$UUID "$WORK/residue" scrub >"$WORK/out"
+rc=$?
+mapfile -t report <"$WORK/out" || dirty "the probe's report could not be read"
+[ "${#report[@]}" = 0 ] || printf '%s\n' "${report[@]}"
+[ "$rc" = 0 ] || dirty "the probe ended with status $rc"
+[ "${#report[@]}" = 2 ] || dirty "the probe's report has ${#report[@]} lines, not two"
+[[ ${report[0]} =~ $scrub_re ]] || dirty "the probe's first line is not a SCRUB line with every pattern read back"
+total=${BASH_REMATCH[1]}
+covered=${BASH_REMATCH[2]}
+[[ ${report[1]} =~ $scrubbed_re ]] || dirty "the probe's second line is not a SCRUBBED line with no word left"
+[ "${BASH_REMATCH[1]}" = "$covered" ] || dirty "the probe read back ${BASH_REMATCH[1]} MiB of the $covered MiB it set"
 idle after
 
 health=$(gpu ecc.errors.uncorrected.volatile.total,retired_pages.pending) ||
     dirty "nvidia-smi could not read the card's error counters"
-[[ $health != *$'\n'* ]] || dirty "the card's error counters read more than one row"
-IFS=, read -r ecc retire extra <<<"$health"
-ecc=${ecc// /}
-retire=${retire// /}
-[ -z "${extra:-}" ] || dirty "the card's error counters read '$health'"
-[ "$ecc" = 0 ] || [ "$ecc" = "[N/A]" ] || dirty "uncorrected ECC errors read '$ecc'"
-[ "$retire" = No ] || [ "$retire" = "[N/A]" ] || dirty "pending page retirement reads '$retire'"
+[[ $health =~ $health_re ]] || dirty "the card's error counters read '$health'"
+ecc=${BASH_REMATCH[1]}
+retire=${BASH_REMATCH[2]}
 
+now_us
 printf 'scrub: clean card=%s covered_mib=%s total_mib=%s ecc_uncorrected=%s retirement_pending=%s wall_ms=%s\n' \
-    "$UUID" "$covered" "$total" "$ecc" "$retire" "$((($(date +%s%N) - t0) / 1000000))"
+    "$UUID" "$covered" "$total" "$ecc" "$retire" "$(((NOW - t0) / 1000))" || exit 1
