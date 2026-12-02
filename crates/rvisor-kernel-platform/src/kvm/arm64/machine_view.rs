@@ -1,12 +1,16 @@
 //! Little-endian arm64 machine view: target and seven feature words (u32), a u32 count
 //! and sorted u64 register ids, a u32 count and sorted (u64 id, u64 value) pairs,
-//! then GICD_TYPER, GICD_IIDR and GICD_TYPER2 (u32).
+//! GICD_TYPER, GICD_IIDR and GICD_TYPER2 (u32), then a u32 count and the sorted distinct
+//! (u64 MIDR_EL1, u64 REVIDR_EL1) of the host's online cores, none where sysfs does not
+//! list them. A guest reads those two from the core it runs on; KVM reports one core's.
 //!
-//! Not covered, so equal views do not show these equal: a host whose cores are of more
-//! than one kind (KVM reports the boot core's identification, and the two host reads are
-//! of the building thread's core), and what a guest can read that KVM gives userspace no
-//! way to: `ICC_CTLR_EL1.RSS` and `.ExtRange` as a guest with direct access to the CPU
-//! interface reads them, and `DBGAUTHSTATUS_EL1`.
+//! On a host whose cores are of more than one kind, the two host reads, and on Linux 6.2
+//! the cache geometry, are of the calling thread's core: two views of one such host can
+//! differ, and a restore on the host that saved can be refused.
+//!
+//! Not covered, so equal views do not show these equal: what a guest can read that KVM
+//! gives userspace no way to, namely `ICC_CTLR_EL1.RSS` and `.ExtRange` as a guest with
+//! direct access to the CPU interface reads them, and `DBGAUTHSTATUS_EL1`.
 
 use std::os::fd::RawFd;
 
@@ -87,13 +91,39 @@ pub(super) fn read(
     for (word, offset) in gic.iter_mut().zip([GICD_TYPER, GICD_IIDR, GICD_TYPER2]) {
         *word = get_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, offset)?;
     }
-    Ok(encode(init, &mut ids, &mut regs, gic))
+    Ok(encode(init, &mut ids, &mut regs, gic, &host_core_kinds()))
 }
 
-fn encode(init: &KvmVcpuInit, ids: &mut [u64], regs: &mut [(u64, u64)], gic: [u32; 3]) -> Vec<u8> {
+fn host_core_kinds() -> Vec<(u64, u64)> {
+    let mut kinds = Vec::new();
+    let Ok(cpus) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return kinds;
+    };
+    for cpu in cpus.flatten() {
+        let dir = cpu.path().join("regs/identification");
+        let reg = |name| {
+            let text = std::fs::read_to_string(dir.join(name)).ok()?;
+            u64::from_str_radix(text.trim().strip_prefix("0x")?, 16).ok()
+        };
+        if let (Some(midr), Some(revidr)) = (reg("midr_el1"), reg("revidr_el1")) {
+            kinds.push((midr, revidr));
+        }
+    }
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
+}
+
+fn encode(
+    init: &KvmVcpuInit,
+    ids: &mut [u64],
+    regs: &mut [(u64, u64)],
+    gic: [u32; 3],
+    core_kinds: &[(u64, u64)],
+) -> Vec<u8> {
     ids.sort_unstable();
     regs.sort_unstable_by_key(|&(id, _)| id);
-    let mut out = Vec::with_capacity(52 + ids.len() * 8 + regs.len() * 16);
+    let mut out = Vec::with_capacity(56 + ids.len() * 8 + (regs.len() + core_kinds.len()) * 16);
     out.extend_from_slice(&init.target.to_le_bytes());
     for word in init.features {
         out.extend_from_slice(&word.to_le_bytes());
@@ -110,6 +140,11 @@ fn encode(init: &KvmVcpuInit, ids: &mut [u64], regs: &mut [(u64, u64)], gic: [u3
     for word in gic {
         out.extend_from_slice(&word.to_le_bytes());
     }
+    out.extend_from_slice(&(core_kinds.len() as u32).to_le_bytes());
+    for &(midr, revidr) in core_kinds {
+        out.extend_from_slice(&midr.to_le_bytes());
+        out.extend_from_slice(&revidr.to_le_bytes());
+    }
     out
 }
 
@@ -118,6 +153,7 @@ struct View<'a> {
     ids: &'a [u8],
     regs: &'a [[[u8; 8]; 2]],
     gic: [u32; 3],
+    core_kinds: &'a [u8],
 }
 
 fn decode(bytes: &[u8]) -> Result<View<'_>, PlatformError> {
@@ -129,12 +165,15 @@ fn decode(bytes: &[u8]) -> Result<View<'_>, PlatformError> {
     let (words, _) = r.read_exact(count * 16)?.as_chunks::<8>();
     let (regs, _) = words.as_chunks::<2>();
     let gic = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+    let count = r.read_u32()? as usize;
+    let core_kinds = r.read_exact(count * 16)?;
     r.finish()?;
     Ok(View {
         init,
         ids,
         regs,
         gic,
+        core_kinds,
     })
 }
 
@@ -179,6 +218,9 @@ pub(super) fn compare(saved: &[u8], host: &[u8]) -> Result<(), MachineRestoreErr
             }));
         }
     }
+    if saved.core_kinds != host.core_kinds {
+        return Err(MachineRestoreError::Mismatch(MachineMismatch::CoreKinds));
+    }
     Ok(())
 }
 
@@ -198,6 +240,7 @@ mod tests {
             &mut [id, 7],
             &mut [(id, 1 << 32), (7, 9)],
             [10, 11, 12],
+            &[(13, 1 << 32)],
         );
         let words = [
             0x1234_5678u32,
@@ -225,6 +268,11 @@ mod tests {
             10,
             11,
             12,
+            1,
+            13,
+            0,
+            0,
+            1,
         ];
         assert_eq!(
             view,
@@ -239,7 +287,14 @@ mod tests {
     #[test]
     fn first_difference() {
         let init = KvmVcpuInit::default();
-        let host = encode(&init, &mut [1], &mut [(1, 12), (2, 13)], [14, 15, 16]);
+        let kinds = [(17, 18)];
+        let host = encode(
+            &init,
+            &mut [1],
+            &mut [(1, 12), (2, 13)],
+            [14, 15, 16],
+            &kinds,
+        );
         let mut saved = host.clone();
         let gic = |register, host: u32| MachineMismatch::Gic {
             register,
@@ -257,6 +312,7 @@ mod tests {
             host: 0,
         };
         for (offset, mismatch) in [
+            (96, MachineMismatch::CoreKinds),
             (88, gic("GICD_TYPER2", 16)),
             (84, gic("GICD_IIDR", 15)),
             (80, gic("GICD_TYPER", 14)),
@@ -274,26 +330,43 @@ mod tests {
         }
 
         for shorter in [
-            encode(&init, &mut [], &mut [(1, 12), (2, 13)], [14, 15, 16]),
-            encode(&init, &mut [1], &mut [(1, 12)], [14, 15, 16]),
+            encode(
+                &init,
+                &mut [],
+                &mut [(1, 12), (2, 13)],
+                [14, 15, 16],
+                &kinds,
+            ),
+            encode(&init, &mut [1], &mut [(1, 12)], [14, 15, 16], &kinds),
         ] {
             assert_eq!(
                 compare(&shorter, &host),
                 Err(MachineRestoreError::Mismatch(MachineMismatch::RegisterList))
             );
         }
+        let no_kinds = encode(&init, &mut [1], &mut [(1, 12), (2, 13)], [14, 15, 16], &[]);
+        assert_eq!(
+            compare(&no_kinds, &host),
+            Err(MachineRestoreError::Mismatch(MachineMismatch::CoreKinds))
+        );
     }
 
     #[test]
     fn malformed_views_are_refused() {
-        let view = encode(&KvmVcpuInit::default(), &mut [1], &mut [(1, 2)], [3, 4, 5]);
+        let view = encode(
+            &KvmVcpuInit::default(),
+            &mut [1],
+            &mut [(1, 2)],
+            [3, 4, 5],
+            &[(6, 7)],
+        );
         let invalid = Err(MachineRestoreError::Platform(
             PlatformError::InvalidArgument,
         ));
         for end in 0..view.len() {
             assert_eq!(compare(&view[..end], &view), invalid);
         }
-        for offset in [32, 44] {
+        for offset in [32, 44, 76] {
             let mut overrun = view.clone();
             overrun[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert_eq!(compare(&overrun, &view), invalid);

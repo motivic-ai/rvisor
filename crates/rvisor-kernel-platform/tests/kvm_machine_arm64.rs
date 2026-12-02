@@ -2014,7 +2014,15 @@ fn machine_arm64_prepare_restore_checks_machine_view() {
     let count_offset = 36 + id_count * 8;
     let pair_count = word(count_offset) as usize;
     let pairs = count_offset + 4;
-    assert_eq!(pairs + pair_count * 16 + 12, view.len());
+    let gic = pairs + pair_count * 16;
+    let kind_count = word(gic + 12) as usize;
+    assert_eq!(gic + 16 + kind_count * 16, view.len());
+    if let Ok(midr) =
+        std::fs::read_to_string("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1")
+    {
+        let midr = u64::from_str_radix(midr.trim().trim_start_matches("0x"), 16).unwrap();
+        assert!((0..kind_count).any(|kind| doubleword(gic + 16 + kind * 16) == midr));
+    }
     let value_offset = |id| {
         (pairs..pairs + pair_count * 16)
             .step_by(16)
@@ -2032,12 +2040,12 @@ fn machine_arm64_prepare_restore_checks_machine_view() {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
     eprintln!(
-        "machine view: {} bytes, fingerprint {fingerprint:016x}, {id_count} register ids, {pair_count} identification pairs, MIDR_EL1={:#x}, CNTFRQ_EL0={cntfrq} Hz, DCZID_EL0={dczid:#x}, GICD_TYPER={:#x}, GICD_IIDR={:#x}, GICD_TYPER2={:#x}",
+        "machine view: {} bytes, fingerprint {fingerprint:016x}, {id_count} register ids, {pair_count} identification pairs, MIDR_EL1={:#x}, CNTFRQ_EL0={cntfrq} Hz, DCZID_EL0={dczid:#x}, GICD_TYPER={:#x}, GICD_IIDR={:#x}, GICD_TYPER2={:#x}, {kind_count} core kinds",
         view.len(),
         doubleword(value_offset(MIDR_EL1)),
-        word(view.len() - 12),
-        word(view.len() - 8),
-        word(view.len() - 4),
+        word(gic),
+        word(gic + 4),
+        word(gic + 8),
     );
 
     let off = value_offset(MIDR_EL1);
@@ -2062,6 +2070,14 @@ fn machine_arm64_prepare_restore_checks_machine_view() {
             host: word(0),
         }))
     );
+    if kind_count > 0 {
+        let mut changed = view.to_vec();
+        changed[gic + 16] ^= 1;
+        assert_eq!(
+            Arm64::prepare_restore(&dest, &changed, &state),
+            Err(MachineRestoreError::Mismatch(MachineMismatch::CoreKinds))
+        );
+    }
     assert_eq!(
         Arm64::prepare_restore(&dest, &view[..view.len() - 1], &state),
         Err(MachineRestoreError::Platform(
