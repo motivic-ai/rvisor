@@ -6533,6 +6533,7 @@ mod x86_64_machine_tests {
         const MIB: u64 = 1 << 20;
         const LEN: u64 = 4 * MIB;
         const FILLED_AT: u64 = 3 * MIB + 4196;
+        const ZEROED_AT: u64 = 3 * MIB + 2 * 4096;
         const REFUSED: Result<(), PlatformError> = Err(PlatformError::InvalidArgument);
 
         if !kvm_available() || !missing_watch_available() {
@@ -6633,12 +6634,12 @@ mod x86_64_machine_tests {
             Some(Error::Platform(PlatformError::Backend(5)))
         );
 
-        // `pmem0` as a start or a restore gives it. While the machine is built: the file piece,
-        // then the pages `kept` has outside the resolver's range. The resolver has the rest,
-        // in 64 KiB units, with `kept` over the file.
+        // `pmem0` as a start or a restore gives it. While the machine is built: the file piece
+        // and two lines copied in, the same at a restore as at the start, then the pages `kept`
+        // has outside the resolver's range over them. The resolver has the rest, in 64 KiB
+        // units, with `kept` over the file.
         let parts_device = |kept: &Captured, supplied: &Arc<Mutex<Vec<(u64, bool)>>>| {
             let file = open_disk(&parts_path, false);
-            let first_start = kept.is_empty();
             let outside: Captured = pages_of(kept)
                 .into_iter()
                 .filter(|(at, _)| !(2 * MIB..3 * MIB).contains(at))
@@ -6654,9 +6655,8 @@ mod x86_64_machine_tests {
                 for at in [MIB + MIB / 2, MIB] {
                     memory.map_piece(at, file.as_fd(), at, MIB / 2)?;
                 }
-                if first_start {
-                    memory.fill(FILLED_AT, b"host-filled-0\n")?;
-                }
+                memory.fill(FILLED_AT, b"host-filled-0\n")?;
+                memory.fill(ZEROED_AT, b"host-zeroed-0\n")?;
                 for (at, bytes) in &outside {
                     memory.fill(*at, bytes)?;
                 }
@@ -6739,18 +6739,20 @@ mod x86_64_machine_tests {
         wait_prompt_after(&mut machine, b"VIVID-FIXTURE-READY", deadline, "boot");
 
         // The guest reads every part, writes a line where nothing was and zeroes over the
-        // first page of the file piece, and then reads the whole device.
+        // first page of the file piece and over the second line copied in, and then reads the
+        // whole device.
         write_console_with_tail(
             &mut machine,
             b"z() { dd if=/dev/pmem0 bs=512 skip=$1 count=$2 2>/dev/null | /bin/busybox tr -d '\\000' | wc -c; }\n\
               l() { dd if=/dev/pmem0 bs=512 skip=$1 count=1 2>/dev/null | head -n 1; }\n\
               f() { dd if=/dev/pmem0 bs=1 skip=3149924 count=14 2>/dev/null; }\n\
               H0=$(z 0 2048); H3=$(z 6144 8); C=$(z 2048 8); R=$(l 2048); M=$(l 4096); F=$(f)\n\
-              P=$(head -n 1 /dev/pmem1)\n\
+              P=$(head -n 1 /dev/pmem1); Y=$(l 6160)\n\
               echo guest-hole-0 | dd of=/dev/pmem0 bs=512 seek=16 conv=notrunc 2>/dev/null\n\
               dd if=/dev/zero of=/dev/pmem0 bs=4096 seek=256 count=1 conv=notrunc 2>/dev/null\n\
+              dd if=/dev/zero of=/dev/pmem0 bs=4096 seek=770 count=1 conv=notrunc 2>/dev/null\n\
               sync; dd if=/dev/pmem0 of=/dev/null bs=1M 2>/dev/null; D=$?\n\
-              echo \"HO\"\"LE:H0=$H0:H3=$H3:C=$C:R=$R:M=$M:F=$F:P=$P:D=$D:G=$(l 16):Z=$(z 2048 8):END\"\n",
+              echo \"HO\"\"LE:H0=$H0:H3=$H3:C=$C:R=$R:M=$M:F=$F:P=$P:Y=$Y:D=$D:G=$(l 16):Z=$(z 2048 8):X=$(z 6160 8):END\"\n",
             deadline,
             "the guest's reads and writes",
         );
@@ -6765,9 +6767,11 @@ mod x86_64_machine_tests {
             ("M=", "host-missing-0"),
             ("F=", "host-filled-0"),
             ("P=", "host-whole-0"),
+            ("Y=", "host-zeroed-0"),
             ("D=", "0"),
             ("G=", "guest-hole-0"),
             ("Z=", "0"),
+            ("X=", "0"),
         ] {
             assert_eq!(extract_field(&line, key).trim(), value, "{key} in {line:?}");
         }
@@ -6799,23 +6803,26 @@ mod x86_64_machine_tests {
             base == expect,
             "the parts with the saved pages over them are not the device's memory"
         );
-        // Where nothing was placed the guest read every page, and two are handed over: the
-        // one it wrote and the one `prepare` copied bytes into. A page of zeroes is not.
+        // Outside the file piece and the resolver's range the guest read every page, and
+        // three are handed over: the one it wrote and the two `prepare` copied bytes into. A
+        // page of zeroes where nothing was placed is not.
         let kept_pages = pages_of(&kept);
         let outside: Vec<u64> = kept_pages
             .iter()
             .map(|&(at, _)| at)
             .filter(|at| !(MIB..3 * MIB).contains(at))
             .collect();
-        assert_eq!(outside, [8192, 3 * MIB + 4096]);
-        // The page of zeroes the guest wrote over the file piece is handed over: the file's
-        // page there is not zeroes.
-        assert!(
-            kept_pages
-                .iter()
-                .any(|(at, bytes)| *at == MIB && bytes.iter().all(|&byte| byte == 0)),
-            "the zeroed page of the file piece was not handed over"
-        );
+        assert_eq!(outside, [8192, 3 * MIB + 4096, ZEROED_AT]);
+        // The pages of zeroes the guest wrote over the file piece and over the line copied in
+        // are handed over: what a restore places there again is not zeroes.
+        for zeroed in [MIB, ZEROED_AT] {
+            assert!(
+                kept_pages
+                    .iter()
+                    .any(|(at, bytes)| *at == zeroed && bytes.iter().all(|&byte| byte == 0)),
+                "the zeroed page at {zeroed:#x} was not handed over"
+            );
+        }
         assert!(
             capture_mapped(&machine, 1, PMEM_ALIGN).is_empty(),
             "a device that was only read handed pages over"
@@ -6859,7 +6866,7 @@ mod x86_64_machine_tests {
         write_console_with_tail(
             &mut machine,
             b"echo 3 > /proc/sys/vm/drop_caches\n\
-              echo \"AG\"\"AIN:G=$(l 16):Z=$(z 2048 8):S=$(l 2056):M=$(l 4096):F=$(f):P=$(head -n 1 /dev/pmem1):END\"\n",
+              echo \"AG\"\"AIN:G=$(l 16):Z=$(z 2048 8):X=$(z 6160 8):S=$(l 2056):M=$(l 4096):F=$(f):P=$(head -n 1 /dev/pmem1):END\"\n",
             deadline,
             "checks after the restore",
         );
@@ -6868,6 +6875,7 @@ mod x86_64_machine_tests {
         for (key, value) in [
             ("G=", "guest-hole-0"),
             ("Z=", "0"),
+            ("X=", "0"),
             ("S=", "host-resident-1"),
             ("M=", "host-missing-0"),
             ("F=", "host-filled-0"),

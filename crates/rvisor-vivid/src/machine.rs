@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockWriteGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -189,9 +189,9 @@ struct MappedInner {
     ram: Weak<GuestRam>,
     /// The ranges the resolver supplies, as `(start, end)`, ascending and merged.
     watched: Vec<(u64, u64)>,
-    /// Where `prepare` mapped file pieces, as `(start, end)`; ascending and merged once the
-    /// device is watched.
-    pieces: Mutex<Vec<(u64, u64)>>,
+    /// Where `prepare` placed, by a copy or a file piece, as `(start, end)`; ascending and
+    /// merged once the device is watched.
+    placed: Mutex<Vec<(u64, u64)>>,
     // A call holds the read side while it places, so a change of phase waits for the calls
     // in flight and none straddles one.
     phase: RwLock<MappedPhase>,
@@ -230,46 +230,47 @@ impl MappedMemory {
             inner: Arc::new(MappedInner {
                 ram: Arc::downgrade(ram),
                 watched,
-                pieces: Mutex::new(Vec::new()),
+                placed: Mutex::new(Vec::new()),
                 phase: RwLock::new(MappedPhase::Preparing),
             }),
         }
     }
 
-    fn set_phase(&self, phase: MappedPhase) {
-        *self
-            .inner
+    /// Waits for the calls in flight; none is let through until the guard is dropped.
+    fn phase_mut(&self) -> RwLockWriteGuard<'_, MappedPhase> {
+        self.inner
             .phase
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = phase;
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ends `prepare`'s phase. Every watched range must have its watch by now.
     fn start_watching(&self) {
-        let mut pieces = lock_unpoison(&self.inner.pieces);
-        pieces.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(pieces.len());
-        for &(start, end) in pieces.iter() {
+        // The phase first, as a call takes it before it records: none records after the merge.
+        let mut phase = self.phase_mut();
+        let mut placed = lock_unpoison(&self.inner.placed);
+        placed.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(placed.len());
+        for &(start, end) in placed.iter() {
             match merged.last_mut() {
                 Some((_, last_end)) if start <= *last_end => *last_end = end.max(*last_end),
                 _ => merged.push((start, end)),
             }
         }
-        *pieces = merged;
-        drop(pieces);
-        self.set_phase(MappedPhase::Watching);
+        *placed = merged;
+        *phase = MappedPhase::Watching;
     }
 
     /// Waits for calls in flight, then refuses every later one.
     fn close(&self) {
-        self.set_phase(MappedPhase::Closed);
+        *self.phase_mut() = MappedPhase::Closed;
     }
 
     /// Whether `[start, end)` reads as zeroes until the machine writes there: no resolver
-    /// supplies it and `prepare` mapped no file over it.
+    /// supplies it and `prepare` placed nothing in it.
     fn starts_as_zeroes(&self, start: u64, end: u64) -> bool {
         !reaches(&self.inner.watched, start, end)
-            && !reaches(&lock_unpoison(&self.inner.pieces), start, end)
+            && !reaches(&lock_unpoison(&self.inner.placed), start, end)
     }
 
     /// Runs `place` on the device's memory if this phase lets `[offset, offset + len)` be
@@ -302,7 +303,11 @@ impl MappedMemory {
         if !allowed {
             return Err(PlatformError::InvalidArgument);
         }
-        place(&ram, *phase)
+        place(&ram, *phase)?;
+        if *phase == MappedPhase::Preparing && len != 0 {
+            lock_unpoison(&self.inner.placed).push((offset, end));
+        }
+        Ok(())
     }
 
     /// Copies `bytes` in at `offset`.
@@ -322,12 +327,8 @@ impl MappedMemory {
         file_offset: u64,
         len: u64,
     ) -> Result<(), PlatformError> {
-        self.place(offset, len, |ram, phase| {
-            ram.map_piece(offset, file, file_offset, len)?;
-            if phase == MappedPhase::Preparing {
-                lock_unpoison(&self.inner.pieces).push((offset, offset + len));
-            }
-            Ok(())
+        self.place(offset, len, |ram, _| {
+            ram.map_piece(offset, file, file_offset, len)
         })
     }
 }
@@ -2239,8 +2240,9 @@ impl<A: private::VividArch> Machine<A> {
     /// machine's own even when a resolver mapped a file and the guest only read. A page that
     /// is still a file's, or was never touched, is left out, and the device's file or
     /// resolver supplies it again. So is a page of zeroes where a [`LazyMapped`] device has
-    /// neither a range of its resolver's nor a file piece: the memory reads as zeroes there
-    /// without it.
+    /// neither a range of its resolver's nor anything `prepare` placed: the memory reads as
+    /// zeroes there without it. A page of zeroes over what `prepare` placed, by a copy or a
+    /// file piece, is handed over, so a restore's `prepare` may place the same again.
     ///
     /// A restore takes mapped devices of the same lengths in [`ExtraDevices::mapped`] whose
     /// memory reads as it did here: what the device's file or resolver gave, with these pages
@@ -2345,11 +2347,13 @@ mod tests {
         let page = dirty_page_bytes();
         let a_page = vec![7u8; page as usize];
         let refused = Err(PlatformError::InvalidArgument);
-        let ram = Arc::new(GuestRam::reserve(8 * page).expect("reserve"));
+        let ram = Arc::new(GuestRam::reserve(10 * page).expect("reserve"));
         // Unlinked at once: the open file is all the test needs.
+        static FILES: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "rvisor-vivid-lazy-device-handle-{}",
-            std::process::id()
+            "rvisor-vivid-lazy-device-handle-{}-{}",
+            std::process::id(),
+            FILES.fetch_add(1, Ordering::Relaxed)
         ));
         let file = File::options()
             .read(true)
@@ -2358,7 +2362,7 @@ mod tests {
             .open(&path)
             .expect("create a file");
         std::fs::remove_file(&path).expect("unlink the file");
-        file.set_len(8 * page).expect("size the file");
+        file.set_len(10 * page).expect("size the file");
         let piece =
             |memory: &MappedMemory, at: u64, len: u64| memory.map_piece(at, file.as_fd(), at, len);
 
@@ -2368,8 +2372,10 @@ mod tests {
         assert_eq!(memory.fill(2 * page - 1, &[1, 2]), refused);
         assert_eq!(piece(&memory, 3 * page, page), refused);
         assert_eq!(memory.fill(5, b"placed"), Ok(()));
-        assert_eq!(piece(&memory, 6 * page, page), Ok(()));
-        assert_eq!(piece(&memory, 4 * page, 2 * page), Ok(()));
+        assert_eq!(memory.fill(8 * page - 1, &[1, 2]), Ok(()));
+        // A piece, then a larger one over it that ends past it.
+        assert_eq!(piece(&memory, 5 * page, page), Ok(()));
+        assert_eq!(piece(&memory, 4 * page, 3 * page), Ok(()));
 
         let watch = match ram.watch_missing(&[(2 * page, 2 * page)], |_, _| Ok(())) {
             Ok(watch) => watch,
@@ -2393,11 +2399,12 @@ mod tests {
         let mut placed = [0u8; 6];
         ram.read(5, &mut placed).expect("read what was placed");
         assert_eq!(&placed, b"placed");
-        // Pages 0, 1 and 7 have neither a resolver nor a file piece.
-        for at in 0..8 {
+        // Pages 1 and 9 have no resolver and nothing placed: bytes were copied into page 0
+        // and across where pages 7 and 8 meet, and pages 4 to 6 are file pieces.
+        for at in 0..10 {
             assert_eq!(
                 memory.starts_as_zeroes(at * page, (at + 1) * page),
-                [0, 1, 7].contains(&at),
+                [1, 9].contains(&at),
                 "page {at}"
             );
         }
