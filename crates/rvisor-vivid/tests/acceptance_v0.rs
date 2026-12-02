@@ -5720,6 +5720,8 @@ mod x86_64_machine_tests {
 
         let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "overlay");
         let text = run_guest_script(&vmlinux_path, rootfs_file, "", SCRIPT, b"OV-DONE");
+        // `#!/bin/sh` and `exec /bin/sh` are the first and last lines of the fixture's init
+        // script, the file the guest reads through the overlay: a change to that script moves them.
         for needle in [
             "OV-MNT=0",
             "OV-LOWER=#!/bin/sh",
@@ -5859,6 +5861,8 @@ mod x86_64_machine_tests {
             ..Default::default()
         };
         let text = run_guest_script_with(&vmlinux_path, rootfs_file, extra, "", SCRIPT, b"OD-DONE");
+        // `#!/bin/sh` and `exec /bin/sh` are the first and last lines of the fixture's init
+        // script, the file the guest reads through the overlay: a change to that script moves them.
         for needle in [
             "OD-LO=0",
             "OD-UP=0",
