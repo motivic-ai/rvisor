@@ -271,8 +271,10 @@ fn cycle_scans(sb: &Sandbox, t: &RegisteredThread, n: usize, repeats: u64) {
         let (a, b) = sb.pair(t);
         sb.send_rights(t, a, None, &[a]);
         sb.send_rights(t, b, None, &[b]);
+        let pre_first = sb.net.unix_gc_counters();
         sb.close(t, a); // Scans while b is still rooted. Only the last close is timed.
         let pre_close = sb.net.unix_gc_counters();
+        check_counts(pre_first, pre_close, 1, 0);
         let start = Instant::now();
         sb.close(t, b);
         elapsed += start.elapsed();
@@ -313,6 +315,7 @@ fn guest_loop(
     }
     let elapsed = start.elapsed();
     let after = sb.net.unix_gc_counters();
+    assert!(iters > 0, "the loop did no iteration");
     let scans = u64::from(self_send) * iters;
     check_counts(before, after, scans, scans);
     let case = if self_send { "self" } else { "plain" };
@@ -372,6 +375,10 @@ fn round_trips(
         (elapsed, worker.map_or(0, |w| w.join().unwrap()))
     });
     let after = sb.net.unix_gc_counters();
+    assert!(
+        background.is_none() || iters > 0,
+        "the other task did no iteration"
+    );
     let scans = if background == Some(true) { iters } else { 0 };
     check_counts(before, after, scans, scans);
     samples.sort_unstable();
