@@ -26,7 +26,9 @@ use rvisor_vivid::mmio::{
     STATUS_FEATURES_OK,
 };
 use rvisor_vivid::queue::VIRTQ_DESC_F_WRITE;
-use rvisor_vivid::x86_64::{ConsoleConfig, MachineConfig, MachineExit, X86_64Machine};
+use rvisor_vivid::x86_64::{
+    ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, X86_64Machine,
+};
 use rvisor_vivid::{EM_X86_64, Error, GuestAddress, GuestMemory, Interrupt, MmioTransport};
 
 const BOOT_DEADLINE: Duration = Duration::from_secs(60);
@@ -293,7 +295,21 @@ fn boot_fixture(
     agent_channel: Option<AgentChannelConfig>,
     tag: &str,
 ) -> (TempDir, MachineGuard, Option<UnixStream>) {
+    boot_fixture_with_disks(vmlinux_path, rootfs_path, agent_channel, tag, |_| {
+        Vec::new()
+    })
+}
+
+/// As [`boot_fixture`], with the disks `extra_disks` makes in the test's directory attached.
+fn boot_fixture_with_disks(
+    vmlinux_path: &Path,
+    rootfs_path: &Path,
+    agent_channel: Option<AgentChannelConfig>,
+    tag: &str,
+    extra_disks: impl FnOnce(&Path) -> Vec<Block<Box<dyn BlockBackend>>>,
+) -> (TempDir, MachineGuard, Option<UnixStream>) {
     let (tmp, rootfs_file) = copy_rootfs(rootfs_path, tag);
+    let disks = extra_disks(tmp.path());
     let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
     let block =
         Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
@@ -308,6 +324,7 @@ fn boot_fixture(
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel,
+            extra: ExtraDevices { disks },
         },
         &mut kernel,
     )
@@ -999,6 +1016,7 @@ fn agent_channel_20_start_stop_cycles_no_thread_or_fd_leak() {
             root_disk: None,
             output_capacity: 0,
             agent_channel: Some(AgentChannelConfig::default()),
+            extra: Default::default(),
         };
         let mut machine =
             X86_64Machine::start(cfg, &mut Cursor::new(&elf)).expect("start cycle machine");
@@ -1268,6 +1286,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
             root_disk: Some(open_restored_block()),
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         },
         &state,
         &mut Cursor::new(&ram),
@@ -1292,6 +1311,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
             agent_channel: Some(AgentChannelConfig {
                 input_queue_size: 32,
             }),
+            extra: Default::default(),
         },
         &state,
         &mut Cursor::new(&ram),
@@ -1315,6 +1335,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
             root_disk: Some(open_restored_block()),
             output_capacity: 0,
             agent_channel: Some(AgentChannelConfig::default()),
+            extra: Default::default(),
         },
         &state,
         &mut Cursor::new(&ram),
@@ -1386,6 +1407,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
                     root_disk: None,
                     output_capacity: 0,
                     agent_channel: None,
+                    extra: Default::default(),
                 },
                 &mut Cursor::new(&elf),
             )
@@ -1428,6 +1450,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
                 root_disk: None,
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &v1_state,
             &mut Cursor::new(&v1_ram),
@@ -1437,6 +1460,82 @@ fn agent_channel_save_and_restore_and_v1_compat() {
         let mut restored_plain = MachineGuard::new(prep.start().expect("start restored plain v1"));
         assert_eq!(restored_plain.stop(), MachineExit::Stopped);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6b: Extra disks come after the channel, which stays the third device.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agent_channel_keeps_its_slot_ahead_of_extra_disks() {
+    if !kvm_available() {
+        return;
+    }
+    let Some((vmlinux, rootfs)) = locate_fixture() else {
+        return;
+    };
+
+    // Console, root disk, channel and three disks: six devices, every virtio interrupt line
+    // the x86-64 machine has. Each disk has its own size for the guest to report.
+    let (tmp, mut machine, sock) = boot_fixture_with_disks(
+        &vmlinux,
+        &rootfs,
+        Some(AgentChannelConfig::default()),
+        "extra-disks",
+        |dir| {
+            (1..=3u64)
+                .map(|i| {
+                    let file = File::create_new(dir.join(format!("extra-{i}.img")))
+                        .expect("create extra disk");
+                    file.set_len(i * 1024 * 512).expect("size extra disk");
+                    let backend = FileBlockBackend::new(file).expect("FileBlockBackend::new");
+                    Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
+                        .expect("Block::new")
+                })
+                .collect()
+        },
+    );
+    let mut sock = sock.expect("agent channel socket");
+    let deadline = Instant::now() + IO_DEADLINE;
+
+    open_hvc1_raw_fd3(machine.as_mut(), deadline);
+    let cmd = "echo \"SLOTS\"\"=$(cat /sys/bus/virtio/devices/virtio2/device)\
+        :$(cat /sys/block/vdb/size):$(cat /sys/block/vdc/size):$(cat /sys/block/vdd/size)\" \
+        && echo agent-ping >&3\n";
+    write_all_console_input(machine.as_mut(), cmd.as_bytes(), deadline, "slots");
+    wait_console_needle(
+        machine.as_mut(),
+        b"SLOTS=0x0003:1024:2048:3072",
+        deadline,
+        "the channel is virtio2 and the disks follow",
+    );
+    let mut ping = [0u8; 11];
+    read_exact_deadline(&mut sock, &mut ping, deadline, "guest->host ping");
+    assert_bytes_eq(&ping, b"agent-ping\n", "guest->host ping");
+
+    let cmd = "read -r LINE <&3; echo \"GOT\"\"=$LINE\"\n";
+    write_all_console_input(machine.as_mut(), cmd.as_bytes(), deadline, "guest read");
+    write_all_deadline(&mut sock, b"host-ping\n", deadline, "host->guest ping");
+    wait_console_needle(
+        machine.as_mut(),
+        b"GOT=host-ping",
+        deadline,
+        "host->guest ping",
+    );
+
+    // The last disk is the sixth device, on the last interrupt line.
+    let cmd = "echo last-$((6*7)) | dd of=/dev/vdd bs=512 seek=3 2>/dev/null; sync; \
+        echo \"VDD\"\"=$?\"\n";
+    write_all_console_input(machine.as_mut(), cmd.as_bytes(), deadline, "write vdd");
+    wait_console_needle(machine.as_mut(), b"VDD=0", deadline, "write vdd");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+
+    let image = fs::read(tmp.path().join("extra-3.img")).expect("read the last disk");
+    assert_bytes_eq(
+        &image[3 * 512..3 * 512 + 8],
+        b"last-42\n",
+        "sector 3 of the last disk",
+    );
 }
 
 // ---------------------------------------------------------------------------

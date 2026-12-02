@@ -407,7 +407,11 @@ fn machine_x86_64_irqfd_wakes_a_halted_guest() {
         assert_eq!(line, 5);
         assert_eq!(X86_64::irq_line(&machine.irqchip, 1), Some(6));
         assert_eq!(X86_64::irq_line(&machine.irqchip, 2), Some(7));
-        assert_eq!(X86_64::irq_line(&machine.irqchip, 3), None);
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 3), Some(9));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 4), Some(10));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 5), Some(11));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 6), None);
+        assert_eq!(X86_64::irq_line(&machine.irqchip, u32::MAX), None);
 
         let trigger = new_eventfd(false);
         machine.vm.irqfd(line, trigger.as_fd()).expect("vm.irqfd");

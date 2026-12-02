@@ -27,7 +27,7 @@ use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
 use crate::ram_image::{RamPiece, RegionPiece, plan_ram_pieces};
 use crate::serial::Serial8250;
 use crate::snapshot::{
-    DecodedSnapshot, DeviceSnapshotState, MachineSnapshotConfig, RootDiskSnapshotConfig,
+    DecodedSnapshot, DeviceSnapshotState, DiskSnapshotConfig, MachineSnapshotConfig,
     check_config_match, decode_snapshot, encode_snapshot,
 };
 
@@ -88,6 +88,14 @@ pub struct ConsoleConfig {
     pub input_queue_size: u16,
 }
 
+/// Devices beyond the console, the root disk and the agent channel.
+#[derive(Default)]
+pub struct ExtraDevices {
+    /// Further virtio block devices, attached in this order after the agent channel. With a
+    /// root disk the guest names them `/dev/vdb`, `/dev/vdc` and so on.
+    pub disks: Vec<Block<Box<dyn BlockBackend>>>,
+}
+
 /// Configuration for building a Vivid machine.
 pub struct MachineConfig {
     /// Total guest RAM in bytes.
@@ -107,6 +115,8 @@ pub struct MachineConfig {
     /// Optional second virtio console (`/dev/hvc1`) carrying bytes between the guest and the
     /// embedder's Unix stream socket, the device after the console and the root disk.
     pub agent_channel: Option<AgentChannelConfig>,
+    /// Devices after those above; empty by default.
+    pub extra: ExtraDevices,
 }
 
 struct IrqFdInterrupt {
@@ -123,22 +133,24 @@ impl Interrupt for IrqFdInterrupt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BuiltRootDisk {
-    sectors: u64,
-    read_only: bool,
-    queue_size: u16,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct BuiltConfig {
     ram_bytes: u64,
     vcpus: u8,
     console_output_capacity: usize,
     console_input_capacity: usize,
     console_input_queue_size: u16,
-    root_disk: Option<BuiltRootDisk>,
+    root_disk: Option<DiskSnapshotConfig>,
     agent_channel: Option<AgentChannelConfig>,
+    extra_disks: Vec<DiskSnapshotConfig>,
+}
+
+fn disk_snapshot_config(blk: &Block<Box<dyn BlockBackend>>) -> DiskSnapshotConfig {
+    DiskSnapshotConfig {
+        sectors: blk.capacity_sectors(),
+        read_only: blk.is_read_only(),
+        queue_size: blk.queue_size(),
+    }
 }
 
 struct MmioDeviceSlot {
@@ -863,12 +875,14 @@ fn build_unbooted<A: private::VividArch>(
         console_output_capacity: config.console.output_capacity,
         console_input_capacity: config.console.input_capacity,
         console_input_queue_size: config.console.input_queue_size,
-        root_disk: config.root_disk.as_ref().map(|blk| BuiltRootDisk {
-            sectors: blk.capacity_sectors(),
-            read_only: blk.is_read_only(),
-            queue_size: blk.queue_size(),
-        }),
+        root_disk: config.root_disk.as_ref().map(disk_snapshot_config),
         agent_channel: config.agent_channel,
+        extra_disks: config
+            .extra
+            .disks
+            .iter()
+            .map(disk_snapshot_config)
+            .collect(),
     };
 
     let registry = Arc::new(BackingRegistry::new());
@@ -990,7 +1004,7 @@ fn build_unbooted<A: private::VividArch>(
     };
 
     // Device slot order is fixed: console (`hvc0`), optional root disk (`vda`), optional agent
-    // channel (`hvc1`).
+    // channel (`hvc1`), then the extra disks.
     let agent_channel_peer = if let Some((agent_dev, peer)) = agent_channel {
         let slot_idx = u32::try_from(devices.len())
             .map_err(|_| Error::Device("virtio-mmio agent channel slot overflow"))?;
@@ -1035,6 +1049,44 @@ fn build_unbooted<A: private::VividArch>(
     } else {
         None
     };
+
+    for disk in config.extra.disks {
+        let slot_idx = u32::try_from(devices.len())
+            .map_err(|_| Error::Device("virtio-mmio extra disk slot overflow"))?;
+        let base = A::virtio_mmio_addr(slot_idx)
+            .ok_or(Error::Device(
+                "no virtio-mmio address available for extra disk",
+            ))?
+            .raw();
+        let end = base
+            .checked_add(A::VIRTIO_MMIO_SIZE)
+            .ok_or(Error::Device("virtio-mmio extra disk window overflow"))?;
+        let irq_line = A::virtio_irq_line(&machine.irqchip, slot_idx)
+            .ok_or(Error::Device("no IRQ line available for extra disk"))?;
+        let irq_fd = EventFd::new().map_err(Error::Platform)?;
+        machine
+            .vm
+            .irqfd(irq_line, irq_fd.as_fd())
+            .map_err(Error::Platform)?;
+        let notify_fd = EventFd::new().map_err(Error::Platform)?;
+        let notify_addr = base.checked_add(REG_QUEUE_NOTIFY).ok_or(Error::Device(
+            "virtio-mmio extra disk notify address overflow",
+        ))?;
+        machine
+            .vm
+            .ioeventfd(notify_addr, 4, notify_fd.as_fd())
+            .map_err(Error::Platform)?;
+        devices.push(MmioDeviceSlot {
+            base,
+            end,
+            transport: Mutex::new(MmioTransport::new(Box::new(disk))?),
+            irq: IrqFdInterrupt { fd: irq_fd },
+            notify: notify_fd,
+            console_handle: None,
+            agent_socket: None,
+        });
+        mmio_specs.push((base, irq_line));
+    }
 
     let output_cap = if config.output_capacity == 0 {
         DEFAULT_OUTPUT_CAPACITY
@@ -1085,12 +1137,14 @@ fn snapshot_config_from(config: &MachineConfig) -> MachineSnapshotConfig {
         console_output_capacity: config.console.output_capacity,
         console_input_capacity: config.console.input_capacity,
         console_input_queue_size: config.console.input_queue_size,
-        root_disk: config.root_disk.as_ref().map(|blk| RootDiskSnapshotConfig {
-            sectors: blk.capacity_sectors(),
-            read_only: blk.is_read_only(),
-            queue_size: blk.queue_size(),
-        }),
+        root_disk: config.root_disk.as_ref().map(disk_snapshot_config),
         agent_channel: config.agent_channel,
+        extra_disks: config
+            .extra
+            .disks
+            .iter()
+            .map(disk_snapshot_config)
+            .collect(),
     }
 }
 
@@ -1101,12 +1155,9 @@ fn snapshot_config_from_built(config: &BuiltConfig) -> MachineSnapshotConfig {
         console_output_capacity: config.console_output_capacity,
         console_input_capacity: config.console_input_capacity,
         console_input_queue_size: config.console_input_queue_size,
-        root_disk: config.root_disk.map(|blk| RootDiskSnapshotConfig {
-            sectors: blk.sectors,
-            read_only: blk.read_only,
-            queue_size: blk.queue_size,
-        }),
+        root_disk: config.root_disk,
         agent_channel: config.agent_channel,
+        extra_disks: config.extra_disks.clone(),
     }
 }
 
@@ -1195,10 +1246,27 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
                 agent_state,
                 &regions,
             )?;
+            next_transport += 1;
             Some((agent_dev, peer))
         }
         None => None,
     };
+    for disk in &config.extra.disks {
+        let Some(disk_state) = decoded.devices.transports.get(next_transport) else {
+            return Err(Error::SnapshotMalformed(
+                "missing extra disk transport state",
+            ));
+        };
+        validate_transport_state_against_regions(
+            disk.device_type(),
+            disk.features(),
+            disk.config_generation(),
+            disk.queue_max_sizes(),
+            disk_state,
+            &regions,
+        )?;
+        next_transport += 1;
+    }
 
     Ok(ValidatedRestore {
         regions,
