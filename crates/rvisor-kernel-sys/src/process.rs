@@ -229,7 +229,7 @@ pub struct Kernel {
     itimers: Arc<ItimerTicker>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
-    /// Live task -> weak reference to its active [`FdTable`] (used by live VFS snapshot capture).
+    /// Live task -> weak reference to its initial [`FdTable`] (used by live VFS snapshot capture).
     task_fd_tables: Mutex<HashMap<Handle<Task>, Weak<FdTable>>>,
     /// Thread group -> the thread running `execve` in it. Every other thread of
     /// that group, including one cloned during the exec, is being killed.
@@ -346,11 +346,13 @@ impl Kernel {
 
     /// Active [`FdTable`] for a currently running task, if any.
     pub fn task_fd_table(&self, task: Handle<Task>) -> Option<Arc<FdTable>> {
-        self.task_fd_tables
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&task)
-            .and_then(Weak::upgrade)
+        self.get_unshared_files(task).or_else(|| {
+            self.task_fd_tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&task)
+                .and_then(Weak::upgrade)
+        })
     }
 
     /// `tg` armed an interval timer: have the ticker fire it.
