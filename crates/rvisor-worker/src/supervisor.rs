@@ -50,7 +50,14 @@ const TERMINATE_HARD_KILL_SLACK: Duration = Duration::from_millis(100);
 /// `rvisor-warden`'s code for a spec it cannot load.
 const SPEC_LOAD_FAILED: i32 = -10;
 const BARE_GROUP_KILL_WAIT: Duration = Duration::from_millis(100);
-/// Maximum byte length accepted when reading a cold-boot spec blob for job options.
+/// Maximum encoded byte length accepted when the worker reads a cold-boot spec index blob
+/// for job options (such as `net_policy`).
+///
+/// Every bounded field of a cold-boot spec with its single image ref sums to well under
+/// 1 MiB (~136 KiB across the envelope header, ref, `cwd`, `user`, `net_policy`, and up to
+/// 16 `volume_mounts`), and the API's 64 KiB inline `argv`/`env` cap keeps API-built specs
+/// well under this limit too. Because `rvisor-blob` leaves `argv`/`env` unbounded, a
+/// pre-stored spec whose `argv`/`env` pushes the blob past 1 MiB is refused by the worker.
 pub const MAX_COLD_BOOT_SPEC_BYTES: u64 = 1024 * 1024;
 
 /// Result of routing a `TerminateRequest` to a sandbox's [`SandboxControl`].
@@ -1551,6 +1558,33 @@ fn read_cold_boot_options(
     let key = format_key(&spec_id)
         .map_err(|err| SpecReadError::Other(format!("invalid spec blob id {spec_id:?}: {err}")))?;
     let path = blob_dir.join(&key);
+    // Stat before opening so a FIFO (or symlink to one) is rejected without blocking
+    // `File::open` (no `O_NONBLOCK` constant is reachable without adding a dependency);
+    // `fs::metadata` follows symlinks to match `ReadOnlyLocalDirSpecValidator`, and the
+    // opened handle's metadata is checked again below.
+    let pre_meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if spec_id.tag.class() != BlobClass::Index {
+                return Err(SpecReadError::Missing(format!(
+                    "spec blob {key} is not an index blob and not found in blob store"
+                )));
+            }
+            return Err(SpecReadError::Missing(format!(
+                "spec blob {key} not found in blob store"
+            )));
+        }
+        Err(err) => {
+            return Err(SpecReadError::Other(format!(
+                "failed to stat spec blob {key}: {err}"
+            )));
+        }
+    };
+    if !pre_meta.is_file() {
+        return Err(SpecReadError::Other(format!(
+            "spec blob {key} is not a regular file"
+        )));
+    }
     let file = match File::open(&path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

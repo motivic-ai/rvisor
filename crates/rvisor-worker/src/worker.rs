@@ -8504,6 +8504,98 @@ mod tests {
             "oversized spec blob must fail before spawning a warden"
         );
 
+        // 4. Corrupt / undecodable spec blob whose bytes hash to spec_id: fails before spawn.
+        let corrupt_bytes = b"not-a-valid-cold-boot-spec";
+        let corrupt_id = hash_index(corrupt_bytes);
+        let corrupt_path = shared.blob_dir.join(format_key(&corrupt_id).unwrap());
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, corrupt_bytes).unwrap();
+
+        let (launch, _control, mut cp) = make_spec_options_launch(
+            &shared,
+            JobId::new(1, 204),
+            SpawnSource::ColdBoot { spec: corrupt_id },
+            SpawnMode::Clone,
+            None,
+        );
+        let handle = spawn_fresh_supervisor(Arc::clone(&shared), launch).unwrap();
+        let (_, msg) = read_worker_frame(&mut cp).unwrap().unwrap();
+        handle.join().unwrap();
+        let WorkerMessage::SpawnReadyEvent(ev) = msg else {
+            panic!("expected SpawnReadyEvent, got {msg:?}");
+        };
+        match ev.outcome {
+            ReadyOutcome::Failed { message, .. } => assert!(
+                message.contains("failed to decode spec blob"),
+                "expected decode failure message, got: {message}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(shared.net().unwrap().free_egress_block_count(), 1);
+        assert_eq!(shared.net().unwrap().attached_sandbox_count(), 0);
+        assert_eq!(shared.net().unwrap().switch().registered_sandbox_count(), 0);
+        assert_eq!(pager_hook.tracked_count(), 0);
+        assert_eq!(
+            admin_listener.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(
+            !pid_file.exists(),
+            "corrupt spec blob must fail before spawning a warden"
+        );
+
+        // 5. Digest mismatch: valid encoded ColdBootSpec bytes stored at a different spec_id path.
+        let valid_spec_bytes = ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/app".into()],
+            env: Vec::new(),
+            tty: false,
+            options: Default::default(),
+        }
+        .encode()
+        .unwrap();
+        let tampered_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xCC; 32],
+        );
+        assert_ne!(hash_index(&valid_spec_bytes), tampered_id);
+        let tampered_path = shared.blob_dir.join(format_key(&tampered_id).unwrap());
+        fs::create_dir_all(tampered_path.parent().unwrap()).unwrap();
+        fs::write(&tampered_path, &valid_spec_bytes).unwrap();
+
+        let (launch, _control, mut cp) = make_spec_options_launch(
+            &shared,
+            JobId::new(1, 205),
+            SpawnSource::ColdBoot { spec: tampered_id },
+            SpawnMode::Clone,
+            None,
+        );
+        let handle = spawn_fresh_supervisor(Arc::clone(&shared), launch).unwrap();
+        let (_, msg) = read_worker_frame(&mut cp).unwrap().unwrap();
+        handle.join().unwrap();
+        let WorkerMessage::SpawnReadyEvent(ev) = msg else {
+            panic!("expected SpawnReadyEvent, got {msg:?}");
+        };
+        match ev.outcome {
+            ReadyOutcome::Failed { message, .. } => assert!(
+                message.contains("digest mismatch"),
+                "expected digest mismatch message, got: {message}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(shared.net().unwrap().free_egress_block_count(), 1);
+        assert_eq!(shared.net().unwrap().attached_sandbox_count(), 0);
+        assert_eq!(shared.net().unwrap().switch().registered_sandbox_count(), 0);
+        assert_eq!(pager_hook.tracked_count(), 0);
+        assert_eq!(
+            admin_listener.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(
+            !pid_file.exists(),
+            "digest mismatch spec blob must fail before spawning a warden"
+        );
+
         shared.net().unwrap().stop();
     }
 
@@ -8637,5 +8729,327 @@ mod tests {
         let _ = control.request_terminate(1_000);
         handle.join().unwrap();
         shared.net().unwrap().stop();
+    }
+
+    #[test]
+    fn fifo_at_spec_path_fails_launch_promptly_without_blocking() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        use rvisor_blob::{BlobClass, BlobTag, HashAlgorithm, format_key};
+        use rvisor_protocol::SpawnMode;
+
+        use crate::net::{EgressUplinkMode, NetConfig};
+
+        let tmp = TestTempDir::new("rvisor-unit-spec-fifo");
+        let admin_sock = tmp.0.join("pager-admin.sock");
+        let admin_listener = UnixListener::bind(&admin_sock).unwrap();
+        admin_listener.set_nonblocking(true).unwrap();
+        let pager_hook = Arc::new(PagerLifecycleHook::new(&admin_sock));
+
+        let net_cfg = NetConfig {
+            egress_uplink: EgressUplinkMode::Host,
+            egress_blocks: vec![(Ipv4Addr::new(198, 51, 100, 1), 10_000, 64)],
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&net_cfg, 1, 0, [10; 32]).unwrap();
+
+        let pid_file = tmp.0.join("warden.pid");
+        let warden_bin = write_spec_options_warden_launcher(&tmp.0, "fifo-warden", &pid_file);
+
+        let mut shared_inner = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            test_worker_state(60_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        shared_inner.warden_bin = warden_bin;
+        shared_inner.net = Some(net);
+        shared_inner.job_lifecycle_hooks =
+            vec![Arc::clone(&pager_hook) as Arc<dyn JobLifecycleHook>];
+        let shared = Arc::new(shared_inner);
+
+        let fifo_spec_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xF1; 32],
+        );
+        let fifo_path = shared.blob_dir.join(format_key(&fifo_spec_id).unwrap());
+        fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let (launch, _control, mut cp) = make_spec_options_launch(
+            &shared,
+            JobId::new(1, 501),
+            SpawnSource::ColdBoot { spec: fifo_spec_id },
+            SpawnMode::Clone,
+            None,
+        );
+        let handle = spawn_fresh_supervisor(Arc::clone(&shared), launch).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let msg = read_worker_frame(&mut cp).unwrap().unwrap().1;
+            let _ = tx.send(msg);
+        });
+
+        let msg = match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(msg) => msg,
+            Err(_) => {
+                // Unblock a hung O_RDONLY open on the FIFO so teardown can finish cleanly.
+                let unblock_path = fifo_path.clone();
+                let _ = thread::spawn(move || {
+                    let _ = fs::OpenOptions::new().write(true).open(&unblock_path);
+                });
+                let _ = handle.join();
+                let _ = reader.join();
+                shared.net().unwrap().stop();
+                panic!("launch hung on FIFO at spec path instead of failing promptly");
+            }
+        };
+        handle.join().unwrap();
+        reader.join().unwrap();
+
+        let WorkerMessage::SpawnReadyEvent(ev) = msg else {
+            panic!("expected SpawnReadyEvent, got {msg:?}");
+        };
+        match ev.outcome {
+            ReadyOutcome::Failed { message, .. } => assert!(
+                message.contains("not a regular file"),
+                "expected non-regular-file message, got: {message}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(shared.net().unwrap().free_egress_block_count(), 1);
+        assert_eq!(shared.net().unwrap().attached_sandbox_count(), 0);
+        assert_eq!(pager_hook.tracked_count(), 0);
+        assert_eq!(
+            admin_listener.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(
+            !pid_file.exists(),
+            "FIFO at spec path must fail before spawning a warden"
+        );
+
+        shared.net().unwrap().stop();
+    }
+
+    #[test]
+    fn warden_spawn_and_pool_pass_net_policy_enforced_only_with_net() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::fs::PermissionsExt;
+
+        use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+        use rvisor_protocol::SpawnMode;
+
+        use crate::net::{EgressUplinkMode, NetConfig};
+        use crate::pool::{WardenPool, WardenPoolConfig};
+
+        let tmp = TestTempDir::new("rvisor-unit-warden-net-args");
+        let test_exe = std::env::current_exe().expect("current_exe");
+
+        let write_arg_recording_warden = |name: &str, args_file: &Path, pid_file: &Path| {
+            let script = tmp.0.join(format!("{name}.sh"));
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\n' \"$@\" > \"{args}\"\n\
+                     SOCK=\"\"\n\
+                     NIC=\"\"\n\
+                     PREV=\"\"\n\
+                     for arg in \"$@\"; do\n\
+                       if [ \"$PREV\" = \"--control-socket\" ]; then SOCK=\"$arg\"; fi\n\
+                       if [ \"$PREV\" = \"--nic-socket\" ]; then NIC=\"$arg\"; fi\n\
+                       PREV=\"$arg\"\n\
+                     done\n\
+                     export RVISOR_TEST_SPEC_OPT_CONTROL_SOCKET=\"$SOCK\"\n\
+                     export RVISOR_TEST_SPEC_OPT_NIC_SOCKET=\"$NIC\"\n\
+                     export RVISOR_TEST_SPEC_OPT_PID_FILE=\"{pid}\"\n\
+                     exec \"{exe}\" --exact worker::tests::spec_options_fake_warden_helper --nocapture\n",
+                    args = args_file.display(),
+                    pid = pid_file.display(),
+                    exe = test_exe.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+
+        // 1. Fresh launch WITH --net: passes both --nic-socket and --net-policy-enforced.
+        let with_net_args_file = tmp.0.join("fresh-with-net.args");
+        let with_net_pid = tmp.0.join("fresh-with-net.pid");
+        let with_net_bin =
+            write_arg_recording_warden("fresh-with-net", &with_net_args_file, &with_net_pid);
+        let net_cfg = NetConfig {
+            egress_uplink: EgressUplinkMode::Host,
+            egress_blocks: vec![(Ipv4Addr::new(198, 51, 100, 1), 10_000, 64)],
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&net_cfg, 1, 0, [11; 32]).unwrap();
+        let mut shared_with_net = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            test_worker_state(60_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        shared_with_net.warden_bin = with_net_bin;
+        shared_with_net.net = Some(net);
+        let shared_with_net = Arc::new(shared_with_net);
+
+        let store = LocalDirStore::open(&shared_with_net.blob_dir).unwrap();
+        let (elf_id, _) = store.put_data(b"\x7fELF-test").unwrap();
+        let (plain_spec, _) = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image: elf_id,
+                argv: vec!["/bin/app".into()],
+                env: Vec::new(),
+                tty: false,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        let (launch, control, mut cp) = make_spec_options_launch(
+            &shared_with_net,
+            JobId::new(1, 601),
+            SpawnSource::ColdBoot { spec: plain_spec },
+            SpawnMode::Clone,
+            None,
+        );
+        let handle = spawn_fresh_supervisor(Arc::clone(&shared_with_net), launch).unwrap();
+        let (_, msg) = read_worker_frame(&mut cp).unwrap().unwrap();
+        assert!(matches!(
+            msg,
+            WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                outcome: ReadyOutcome::Ready { .. },
+                ..
+            })
+        ));
+        let _ = control.request_terminate(1_000);
+        handle.join().unwrap();
+        shared_with_net.net().unwrap().stop();
+
+        let fresh_with_net_args: Vec<String> = fs::read_to_string(&with_net_args_file)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(
+            fresh_with_net_args.iter().any(|a| a == "--nic-socket"),
+            "fresh launch with --net must pass --nic-socket: {fresh_with_net_args:?}"
+        );
+        assert!(
+            fresh_with_net_args
+                .iter()
+                .any(|a| a == "--net-policy-enforced"),
+            "fresh launch with --net must pass --net-policy-enforced: {fresh_with_net_args:?}"
+        );
+
+        // 2. Fresh launch WITHOUT --net: passes neither --nic-socket nor --net-policy-enforced.
+        let no_net_args_file = tmp.0.join("fresh-no-net.args");
+        let no_net_pid = tmp.0.join("fresh-no-net.pid");
+        let no_net_bin = write_arg_recording_warden("fresh-no-net", &no_net_args_file, &no_net_pid);
+        let mut shared_no_net = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            test_worker_state(60_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        shared_no_net.warden_bin = no_net_bin;
+        let shared_no_net = Arc::new(shared_no_net);
+
+        let (launch, control, mut cp) = make_spec_options_launch(
+            &shared_no_net,
+            JobId::new(1, 602),
+            SpawnSource::ColdBoot { spec: plain_spec },
+            SpawnMode::Clone,
+            None,
+        );
+        let handle = spawn_fresh_supervisor(Arc::clone(&shared_no_net), launch).unwrap();
+        let (_, msg) = read_worker_frame(&mut cp).unwrap().unwrap();
+        assert!(matches!(
+            msg,
+            WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                outcome: ReadyOutcome::Ready { .. },
+                ..
+            })
+        ));
+        let _ = control.request_terminate(1_000);
+        handle.join().unwrap();
+
+        let fresh_no_net_args: Vec<String> = fs::read_to_string(&no_net_args_file)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(
+            !fresh_no_net_args.iter().any(|a| a == "--nic-socket"),
+            "fresh launch without --net must not pass --nic-socket: {fresh_no_net_args:?}"
+        );
+        assert!(
+            !fresh_no_net_args
+                .iter()
+                .any(|a| a == "--net-policy-enforced"),
+            "fresh launch without --net must not pass --net-policy-enforced: {fresh_no_net_args:?}"
+        );
+
+        // 3. Pre-started pool WITH nic_socket=true and WITH nic_socket=false.
+        for (nic_socket, label) in [(true, "pool-with-net"), (false, "pool-no-net")] {
+            let pool_args_file = tmp.0.join(format!("{label}.args"));
+            let pool_pid = tmp.0.join(format!("{label}.pid"));
+            let pool_bin = write_arg_recording_warden(label, &pool_args_file, &pool_pid);
+            let sock_dir = tmp.0.join(format!("{label}-socks"));
+            fs::create_dir_all(&sock_dir).unwrap();
+            let pool = WardenPool::start(WardenPoolConfig {
+                target_size: 1,
+                warden_bin: pool_bin,
+                blob_dir: shared_no_net.blob_dir.clone(),
+                socket_dir: sock_dir,
+                inherit_stdout: false,
+                nic_socket,
+            })
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let prestarted = loop {
+                if let Some(p) = pool.try_acquire() {
+                    break p;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pool {label} never produced a warden"
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            drop(prestarted);
+            pool.shutdown();
+
+            let pool_args: Vec<String> = fs::read_to_string(&pool_args_file)
+                .unwrap()
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            assert_eq!(
+                pool_args.iter().any(|a| a == "--nic-socket"),
+                nic_socket,
+                "{label}: --nic-socket mismatch in {pool_args:?}"
+            );
+            assert_eq!(
+                pool_args.iter().any(|a| a == "--net-policy-enforced"),
+                nic_socket,
+                "{label}: --net-policy-enforced mismatch in {pool_args:?}"
+            );
+        }
     }
 }
