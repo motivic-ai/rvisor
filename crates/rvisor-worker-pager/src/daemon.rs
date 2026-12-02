@@ -259,6 +259,9 @@ impl DaemonShared {
             Ok(h) => h,
             Err(e) => {
                 let _ = fs::remove_file(&path);
+                if let Some(addr_path) = &held.addr_file {
+                    let _ = fs::remove_file(addr_path);
+                }
                 return Err(PagerError::Io(e));
             }
         };
@@ -269,8 +272,9 @@ impl DaemonShared {
         state.held = None;
 
         if announce_stdout {
-            println!("listening={}", path.display());
-            let _ = std::io::stdout().flush();
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "listening={}", path.display());
+            let _ = out.flush();
         }
         Ok(())
     }
@@ -465,8 +469,9 @@ impl PagerDaemon {
     }
 
     /// Defer binding the sandbox Unix domain socket at `socket_path` until the admin socket
-    /// receives `READY`. Any stale socket file from a prior process is removed immediately so
-    /// reconnecting sandboxes get a plain connection failure while held.
+    /// receives `READY`. Any stale socket file or address file from a prior process is removed
+    /// immediately so neither exists while held and reconnecting sandboxes get a plain connection
+    /// failure.
     fn hold_unix(
         &self,
         socket_path: PathBuf,
@@ -484,6 +489,13 @@ impl PagerDaemon {
         }
 
         prepare_unix_socket_path(&socket_path)?;
+        if let Some(addr_path) = &addr_file {
+            match fs::remove_file(addr_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(PagerError::Io(e)),
+            }
+        }
         state.held = Some(HeldSandboxSocket {
             socket_path,
             addr_file,
@@ -1172,7 +1184,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
                      [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n                      \
                      [-V | --version] [-h | --help]\n\n\
-                     --hold-sandbox-socket   bind --admin-socket first and defer binding --socket (and writing --addr-file /\n                                             printing listening=...) until the worker sends admin READY (requires --admin-socket).\n\
+                     --hold-sandbox-socket   bind --admin-socket first and defer binding --socket (and writing --addr-file /\n                                             printing listening=...) until the worker sends admin READY (requires --socket and --admin-socket).\n\
                      --max-job-bytes <N>     bytes of cache files one job may be handed over its whole life\n\
                                              (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
                                              up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
@@ -1351,6 +1363,11 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     if hold_sandbox_socket && admin_socket_path.is_none() {
         return Err(PagerError::InvalidConfig(
             "--hold-sandbox-socket requires --admin-socket <PATH>".into(),
+        ));
+    }
+    if hold_sandbox_socket && socket_path.is_none() {
+        return Err(PagerError::InvalidConfig(
+            "--hold-sandbox-socket requires --socket <PATH>".into(),
         ));
     }
     if socket_path.is_none()

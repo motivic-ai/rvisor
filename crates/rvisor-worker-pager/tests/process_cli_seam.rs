@@ -743,3 +743,166 @@ fn hold_sandbox_socket_without_admin_socket_refused_at_start() {
         "sandbox socket must not be created when startup is refused"
     );
 }
+
+#[test]
+fn hold_sandbox_socket_ready_succeeds_when_stdout_pipe_closed() {
+    let tmp = TempDir::new("hold-epipe");
+    let blob_dir = tmp.path().join("b");
+    let cache_dir = tmp.path().join("c");
+    let sock_path = tmp.path().join("p.sock");
+    let admin_sock = tmp.path().join("a.sock");
+    let addr_file = tmp.path().join("p.addr");
+
+    let store = LocalDirStore::open(&blob_dir).unwrap();
+    let payload = b"ready-with-closed-stdout-pipe!".repeat(256);
+    let (blob_id, _) = store.put_data(&payload).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-worker-pager");
+    let mut child = Command::new(bin)
+        .args([
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--admin-socket",
+            admin_sock.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+            "--hold-sandbox-socket",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-worker-pager --hold-sandbox-socket");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut guard = ChildGuard(child);
+
+    let mut admin = connect_admin_until_ready(&admin_sock, &mut guard.0);
+
+    // Close the read end of the pager's stdout pipe before READY.
+    drop(stdout);
+
+    let job_id = JobId::new(3, 901);
+    admin
+        .register_sandbox(job_id, 31, PlacementEpoch(1), &[])
+        .expect("register sandbox before READY");
+
+    // READY must answer OK even though writing listening= to stdout hits EPIPE.
+    admin
+        .ready()
+        .expect("READY must succeed when stdout pipe is closed");
+
+    let mut client =
+        PagerClient::connect_unix(job_id, &sock_path).expect("connect registered sandbox");
+    let resolved = client
+        .resolve_blob(blob_id, 0, payload.len() as u64)
+        .expect("resolve blob over sandbox socket");
+    let mut got = vec![0u8; payload.len()];
+    resolved.file.read_exact_at(&mut got, 0).unwrap();
+    assert_eq!(got, payload);
+
+    assert_eq!(
+        fs::read_to_string(&addr_file).unwrap().trim(),
+        sock_path.to_str().unwrap()
+    );
+
+    // Process remains alive and admin socket continues to respond afterwards.
+    admin
+        .ping()
+        .expect("admin PING must succeed after READY with closed stdout");
+    assert!(
+        guard.0.try_wait().unwrap().is_none(),
+        "rvisor-worker-pager must remain alive after READY with closed stdout"
+    );
+}
+
+#[test]
+fn hold_sandbox_socket_removes_stale_addr_file_at_start() {
+    let tmp = TempDir::new("hold-addr");
+    let cache_dir = tmp.path().join("c");
+    let sock_path = tmp.path().join("p.sock");
+    let admin_sock = tmp.path().join("a.sock");
+    let addr_file = tmp.path().join("p.addr");
+
+    fs::write(&addr_file, "/stale/previous/pager.sock\n").expect("write stale addr_file");
+    assert!(
+        addr_file.exists(),
+        "stale addr_file must exist before start"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-worker-pager");
+    let mut child = Command::new(bin)
+        .args([
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--admin-socket",
+            admin_sock.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+            "--hold-sandbox-socket",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-worker-pager --hold-sandbox-socket");
+
+    let _stdout = child.stdout.take().expect("piped stdout");
+    let mut guard = ChildGuard(child);
+
+    let mut admin = connect_admin_until_ready(&admin_sock, &mut guard.0);
+
+    // Once the admin socket answers, the stale address file must already be gone.
+    assert!(
+        !addr_file.exists(),
+        "stale addr_file must be removed at start while held"
+    );
+    assert!(
+        !sock_path.exists(),
+        "sandbox socket must remain absent while held"
+    );
+
+    admin.ready().expect("READY must succeed");
+    let addr_text = fs::read_to_string(&addr_file).expect("read addr_file after READY");
+    assert_eq!(addr_text.trim(), sock_path.to_str().unwrap());
+}
+
+#[test]
+fn hold_sandbox_socket_without_socket_refused_at_start() {
+    let tmp = TempDir::new("hold-no-sock");
+    let cache_dir = tmp.path().join("c");
+    let admin_sock = tmp.path().join("a.sock");
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-worker-pager");
+    let out = Command::new(bin)
+        .args([
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--admin-socket",
+            admin_sock.to_str().unwrap(),
+            "--hold-sandbox-socket",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rvisor-worker-pager --hold-sandbox-socket without --socket");
+
+    assert!(
+        !out.status.success(),
+        "--hold-sandbox-socket without --socket must fail at start"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--hold-sandbox-socket") && stderr.contains("--socket"),
+        "expected clear error mentioning --hold-sandbox-socket and --socket, got {stderr:?}"
+    );
+    assert!(
+        !admin_sock.exists(),
+        "admin socket must not be created when startup is refused"
+    );
+}
