@@ -48,8 +48,11 @@ const DEV_DOCKERFILE: &str = "docker/dev.Dockerfile";
 const MUSL_ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
 const MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
 
-/// Alpine's `busybox-static` from v3.21. The mirror keeps only the newest revision of a
-/// package: when Alpine rebuilds it, this name and both checksums have to follow.
+/// Alpine's `busybox-static` from v3.21, unmodified. Alpine's mirror keeps only the newest
+/// revision of a package, so the two pinned files are kept with their source in a pre-release of
+/// this repository, and the mirror is the second source for the same bytes.
+const BUSYBOX_RELEASE_URL: &str =
+    "https://github.com/motivic-ai/rvisor/releases/download/fixtures-busybox-1.37.0-r15";
 const BUSYBOX_APK_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main";
 const BUSYBOX_APK: &str = "busybox-static-1.37.0-r15.apk";
 const BUSYBOX_APK_SHA256_AARCH64: &str =
@@ -1451,9 +1454,13 @@ fn fetch_busybox(
     machine: u16,
 ) -> Result<(), String> {
     let cache_dir = root.join("target").join("fixtures").join("downloads");
-    let apk = cache_dir.join(format!("{arch}-{BUSYBOX_APK}"));
-    download_pinned(
-        &format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}"),
+    let name = format!("{arch}-{BUSYBOX_APK}");
+    let apk = cache_dir.join(&name);
+    download_pinned_from(
+        &[
+            &format!("{BUSYBOX_RELEASE_URL}/{name}"),
+            &format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}"),
+        ],
         sha256,
         &apk,
     )?;
@@ -1468,6 +1475,18 @@ fn fetch_busybox(
     });
     let _ = fs::remove_dir_all(&tmp_dir);
     res
+}
+
+/// Downloads the first of `urls` that yields the pinned digest.
+fn download_pinned_from(urls: &[&str], sha256: &str, dst: &Path) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for url in urls {
+        match download_pinned(url, sha256, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(errors.join("; then "))
 }
 
 /// Downloads `url` to `dst` unless `dst` already has the pinned digest.
@@ -3036,6 +3055,36 @@ mod tests {
             "unexpected error: {err_all_agent}"
         );
         assert!(parse(&["--arch", "riscv64"]).is_err());
+    }
+
+    #[test]
+    fn download_pinned_from_takes_the_first_source_with_the_pinned_bytes() {
+        let dir = env::temp_dir().join(format!("xtask-sources-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let url = |name: &str| format!("file://{}", dir.join(name).display());
+        fs::write(dir.join("other"), b"other\n").unwrap();
+        fs::write(dir.join("pinned"), b"hello\n").unwrap();
+        let sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+
+        let dst = dir.join("dst");
+        download_pinned_from(
+            &[&url("missing"), &url("other"), &url("pinned")],
+            sha256,
+            &dst,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"hello\n");
+
+        let none = dir.join("none");
+        let err =
+            download_pinned_from(&[&url("missing"), &url("other")], sha256, &none).unwrap_err();
+        assert!(
+            err.contains("missing") && err.contains("; then sha256 mismatch"),
+            "{err}"
+        );
+        assert!(!none.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
