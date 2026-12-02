@@ -2395,12 +2395,24 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
         ..resume_req
     };
     let stopped = leader.snapshot_state().unwrap();
-    let refused = leader.append_creates(now_ms + 20, vec![missing]).unwrap();
+    let foreign = JobCreateRequest {
+        tenant_id: resume_req.tenant_id + 1,
+        ..resume_req
+    };
+    let refused = leader
+        .append_creates(now_ms + 20, vec![missing, foreign])
+        .unwrap();
+    assert_eq!(refused.created_count, 0);
     assert_eq!(
         refused.items,
-        [CreateBatchItem::Error(
-            rvisor_infra_log::LogError::ResumeMissingManifest(job_id).to_string()
-        )]
+        [
+            CreateBatchItem::Error(
+                rvisor_infra_log::LogError::ResumeMissingManifest(job_id).to_string()
+            ),
+            CreateBatchItem::Error(
+                rvisor_infra_log::LogError::ResumeTenantMismatch(job_id).to_string()
+            )
+        ]
     );
     let unchanged = leader.snapshot_state().unwrap();
     assert_eq!(unchanged.log_index(), stopped.log_index());
@@ -2411,8 +2423,16 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
         .expect("resume");
     assert_eq!(res2.created_count, 1);
     assert_eq!(res2.items, [CreateBatchItem::Created(job_id)]);
-    let replay = leader.append_creates(now_ms + 21, vec![missing]).unwrap();
-    assert_eq!(replay.items, [CreateBatchItem::Deduplicated(job_id)]);
+    let replay = leader
+        .append_creates(now_ms + 21, vec![missing, foreign])
+        .unwrap();
+    assert_eq!(
+        replay.items,
+        [
+            CreateBatchItem::Deduplicated(job_id),
+            CreateBatchItem::Deduplicated(job_id)
+        ]
+    );
 
     let idx_resumed = leader.commit_index();
     cluster.wait_all_applied(&[1, 2, 3], idx_resumed, Duration::from_secs(5));
@@ -2421,6 +2441,7 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
         let entry = sm.job(job_id).expect("job replicated");
         assert_eq!(sm.log_index(), stopped.log_index() + 1);
         assert_eq!(entry.create_request.manifest_digest, m1);
+        assert_eq!(entry.create_request.tenant_id, resume_req.tenant_id);
         assert_eq!(
             (
                 entry.incarnation,
