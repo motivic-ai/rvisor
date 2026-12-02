@@ -22996,3 +22996,105 @@ load average at end: 2.04 2.04 1.09
 === rc=0 zombies-after=0 processes of this user=4 ===
 === finished ===
 ```
+
+## x86-64 missing guest RAM: cost of a first touch (`ram_missing`, issue #1788)
+
+A machine restored from a snapshot whose RAM is only partly on the host has ranges that must be fetched before anything reads them. `GuestRam::watch_missing` catches an access to such a range with `userfaultfd` and a resolver supplies it with `GuestRam::fill` or `GuestRam::map_piece`. This benchmark is the cost of that per first touch of a 4 KiB page, for a 64-bit guest reading one byte per page and for a monitor thread doing the same through `GuestRam::read`, over 4096 pages (16 MiB) whose bytes are already in memory or in the page cache, so no fetch is in the figures. One invocation runs every arm 12 times after one unmeasured pass, in an order reversed every other round:
+
+- `baseline_private`: the whole range mapped ahead as one private piece of a file in the page cache, nothing watched.
+- `uffd_fill_4k`: missing, each fault resolved by `fill` of that page (`UFFDIO_COPY`).
+- `uffd_map_piece_4k`, `uffd_map_piece_256k`: missing, each fault resolved by `map_piece` of that page, or of the 256 KiB unit around it.
+- `kvm_exit_4k` (guest only): the alternative mechanism. A `KVM_X86_SW_PROTECTED_VM` whose range is marked `KVM_MEMORY_ATTRIBUTE_PRIVATE`; the access returns from `KVM_RUN` as `KVM_EXIT_MEMORY_FAULT` with the guest-physical address, the vCPU's own thread copies the page in, clears the attribute and re-enters. On this kernel a default VM reported no address for an access to an inaccessible page (`KVM_RUN` fails with `EFAULT`, exit reason 0, the fault fields untouched): that is from an experiment that is not committed.
+
+`faults` is the number of resolver calls in the last round, `maps_lines` the lines of `/proc/self/maps` at the end of it, `file_pmd_kB` the process's `FilePmdMapped` at the end of it.
+
+### Environment
+
+- **Commit:** the commit that added this section.
+- **Machine:** `Intel(R) Xeon(R) 6975P-C`, 96 vCPUs, 743 GiB RAM, a shared cloud VM with nested virtualisation (the guest numbers are nested), Linux `7.0.0-1017-aws` `x86_64`, temporary directory on ext4, transparent huge pages `madvise`. 1-minute load average 5.52 to 6.54 across the three invocations. Nothing was pinned.
+- **Privilege, as observed:** the benchmark ran as an ordinary user. `userfaultfd` able to take kernel-mode faults, which a guest's access is, was allowed because `vm.unprivileged_userfaultfd` is 1 on this host; `/dev/userfaultfd` is readable by root only and was not usable. Creating the `KVM_X86_SW_PROTECTED_VM` and setting memory attributes needed nothing beyond `/dev/kvm`.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+
+### Command
+
+```bash
+cargo bench -p rvisor-kernel-platform --bench ram_missing
+```
+
+Run three times back to back.
+
+### Decision
+
+Figures are per page; a range is the lowest and highest round of the 36 across the three invocations.
+
+- **`userfaultfd` stays the mechanism.** For a guest fault resolved one page at a time the KVM exit is faster: median 28.9 to 29.2 µs against 45.0 to 45.4 µs for `fill`, 16.2, 16.1 and 16.1 µs apart in the three invocations, ranges 27.5 to 32.4 µs and 44.5 to 50.6 µs, which do not overlap. It is not adopted, because the size of the unit moves the cost more than the mechanism does (next item), it catches the guest only, so every monitor accessor would need a residency check before each access, and it needs a different VM type whose other consequences were not looked at.
+- **Resolve in units larger than a page.** `map_piece` of a 256 KiB unit costs a guest 10.5 to 10.6 µs per page (range 10.4 to 12.0 µs), below every 4 KiB arm including the KVM exit, and a monitor thread 642 to 699 ns (range 620 to 834 ns) against 7.9 to 8.7 µs for `fill` of single pages. The unit size itself is storage's to choose (#1788); only 256 KiB was measured.
+- **For a single page, `fill` is cheaper than `map_piece`:** guest 45.0 to 45.4 µs against 53.1 to 53.4 µs, monitor 7.9 to 8.7 µs against 37.7 to 38.0 µs, ranges disjoint for both. Whether that holds at 256 KiB was not measured: there is no `fill` arm of that size.
+- **The baseline is not a per-page floor for the other arms.** Mapped ahead as one piece, the 16 MiB are mapped by the host with 2 MiB entries (`file_pmd_kB` 16384 in every invocation) so a first touch there is not one host fault per page; the arms resolved piece by piece end with none (`file_pmd_kB` 0). The guest baseline's median also moved between invocations (40, 268 and 266 ns) by more than its range inside one, which is not explained; it is two orders of magnitude below the other guest arms either way.
+- **Mappings.** With the pages touched in ascending order the process ended with 37 to 41 mappings in the `map_piece` arms: adjacent pieces of one file at matching offsets merge. Another order of touching was not measured and can hold one mapping per piece until its neighbours arrive.
+
+### Not measured
+
+Bare metal, where a guest page fault costs less than under nested virtualisation and every guest figure will differ; how the guest figure of the 256 KiB arm divides between the 64 resolver calls and the guest's own first touch of each 4 KiB page, which an arm that maps 4 KiB pieces ahead with nothing watched would show; a fetch from storage in the resolver; `fill` or the KVM exit in units larger than a page; pages touched in another order; several vCPUs faulting at once; a host where `vm.unprivileged_userfaultfd` is 0; AMD; arm64 (the benchmark is x86-64 only).
+
+### Raw output
+
+#### Run 1
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 5.89 7.36 7.40
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |         40.0 |         37.7 |         60.8 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      45412.4 |      44670.3 |      50640.0 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      53409.7 |      53077.9 |      60377.6 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      10640.2 |      10537.0 |      12015.8 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      29168.0 |      28256.3 |      32356.4 |    4096 |          - |           0
+monitor | baseline_private     |         11.0 |          8.9 |         18.7 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       7995.0 |       7358.5 |      11224.2 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      37958.4 |      37410.6 |      38590.6 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        672.7 |        620.3 |        729.6 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 5.52 7.24 7.36
+```
+
+#### Run 2
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 5.52 7.24 7.36
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |        267.9 |        258.7 |        281.2 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      44960.2 |      44540.9 |      46244.4 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      53409.8 |      53025.4 |      55000.5 |    4096 |         41 |           0
+guest   | uffd_map_piece_256k  |      10632.6 |      10558.6 |      10877.8 |      64 |         41 |           0
+guest   | kvm_exit_4k          |      28882.6 |      27897.3 |      30111.8 |    4096 |          - |           0
+monitor | baseline_private     |         11.0 |          8.7 |         17.3 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       8721.6 |       8216.8 |      10947.8 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      37879.6 |      37377.2 |      38679.1 |    4096 |         38 |           0
+monitor | uffd_map_piece_256k  |        699.2 |        664.2 |        809.4 |      64 |         38 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 6.32 7.36 7.40
+```
+
+#### Run 3
+
+```text
+=== Missing GuestRam first-touch latency (4 KiB pages) ===
+pages=4096, rounds=12, unit_256k=262144
+load average at start: 6.32 7.36 7.40
+actor   | arm                  |    med ns/pg |    min ns/pg |    max ns/pg |  faults | maps_lines | file_pmd_kB
+guest   | baseline_private     |        266.0 |        254.0 |        274.0 |       0 |          - |       16384
+guest   | uffd_fill_4k         |      45148.8 |      44701.0 |      49811.5 |    4096 |          - |           0
+guest   | uffd_map_piece_4k    |      53130.7 |      52642.6 |      55044.4 |    4096 |         40 |           0
+guest   | uffd_map_piece_256k  |      10544.8 |      10444.8 |      10663.0 |      64 |         40 |           0
+guest   | kvm_exit_4k          |      29009.3 |      27517.6 |      30551.0 |    4096 |          - |           0
+monitor | baseline_private     |         17.1 |          9.4 |         21.5 |       0 |          - |       16384
+monitor | uffd_fill_4k         |       7926.5 |       7319.5 |       8767.4 |    4096 |          - |           0
+monitor | uffd_map_piece_4k    |      37654.0 |      37018.3 |      39123.4 |    4096 |         37 |           0
+monitor | uffd_map_piece_256k  |        642.1 |        620.2 |        833.9 |      64 |         37 |           0
+monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
+load average at end: 6.54 7.36 7.40
+```
