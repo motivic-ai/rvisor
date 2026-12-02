@@ -20,14 +20,14 @@ use rvisor_infra_ami::{
 use rvisor_infra_membership::{Locality as MembershipLocality, WorkerRecord, WorkerStatus};
 use rvisor_infra_scheduler::wire::read_worker_frame_after_magic;
 use rvisor_infra_scheduler::{
-    AmiCatalogFilterHook, BuiltinPlacementFallback, BurstPlacementContext,
-    DEFAULT_JOIN_SHAPE_CLASS, EqPeakHoldEstimator, GpuAffinityScarcityHook, GpuClassRequirement,
-    Hook, HookChain, HookVerdict, JobPlacementConstraints, JobPlacementRequirements,
-    MachinePerfTierHook, MembershipWorkerBridge, PlacementCandidate, PlacementHardGuardrail,
-    ProductionPlacementConfig, RegionLocalityHook, ReservationTracker, SchedulerConfig,
-    SchedulerServer, SensitiveNumaPoolHook, UsageEstimator, WorkerCapacityLedger,
-    WorkerCatalogSnapshot, WorkerHardwareIndex, WorkerHardwareProfile, WorkerJoinAdmissionPolicy,
-    WorkerPlacementMeta, WorkerTable, build_production_placement_chain,
+    AmiCatalogFilterHook, AmiRolloutVersionHook, BuiltinPlacementFallback, BurstPlacementContext,
+    ConstraintError, DEFAULT_JOIN_SHAPE_CLASS, EqPeakHoldEstimator, FeasibilityReject,
+    GpuAffinityScarcityHook, GpuClassRequirement, Guardrail, Hook, HookChain, HookVerdict,
+    JobPlacementConstraints, JobPlacementRequirements, MachinePerfTierHook, MembershipWorkerBridge,
+    PlacementCandidate, PlacementHardGuardrail, ProductionPlacementConfig, RegionLocalityHook,
+    ReservationTracker, SchedulerConfig, SchedulerServer, SensitiveNumaPoolHook, UsageEstimator,
+    WorkerCapacityLedger, WorkerCatalogSnapshot, WorkerHardwareIndex, WorkerHardwareProfile,
+    WorkerJoinAdmissionPolicy, WorkerPlacementMeta, WorkerTable, build_production_placement_chain,
     select_worker_with_gpu_requirement,
 };
 use rvisor_infra_svid::{SvidId, SvidRole};
@@ -532,17 +532,18 @@ fn h100_with_memory(memory_mib: u32, count: u16) -> GpuSlotClass {
     slot
 }
 
-#[test]
-fn gpu_hook_exact_class_picks_matching_worker_for_driver_memory_and_mig() {
+fn assert_exact_class_pair(
+    free_pairs: [(u16, u16); 2],
+    slot_a: impl Fn(u16) -> GpuSlotClass,
+    slot_b: impl Fn(u16) -> GpuSlotClass,
+    base_seq: u64,
+) {
     let v10 = BinaryVersion::new(10).unwrap();
-
-    // Case 1: same GPU kind ("nvidia-h100") on two driver versions, testing both worker orders
-    // and both free-GPU polarities (matching worker tighter vs matching worker having more free GPUs).
-    for (w1_free, w2_free) in [(2u16, 8u16), (8u16, 2u16)] {
+    for (w1_free, w2_free) in free_pairs {
         let w1 = gpu_worker_ledger(1, Some("nvidia-h100"), w1_free, 32_768, false);
         let w2 = gpu_worker_ledger(2, Some("nvidia-h100"), w2_free, 32_768, false);
-        let slot_570 = h100_with_driver("570.124.06", w1_free);
-        let slot_580 = h100_with_driver("580.105.08", w2_free);
+        let s1 = slot_a(w1_free);
+        let s2 = slot_b(w2_free);
 
         let mut index = WorkerHardwareIndex::new();
         index.insert(
@@ -552,7 +553,7 @@ fn gpu_hook_exact_class_picks_matching_worker_for_driver_memory_and_mig() {
                 1,
                 Some("nvidia-h100"),
                 w1_free,
-                vec![slot_570.clone()],
+                vec![s1.clone()],
                 false,
             ),
         );
@@ -563,7 +564,7 @@ fn gpu_hook_exact_class_picks_matching_worker_for_driver_memory_and_mig() {
                 1,
                 Some("nvidia-h100"),
                 w2_free,
-                vec![slot_580.clone()],
+                vec![s2.clone()],
                 false,
             ),
         );
@@ -577,182 +578,60 @@ fn gpu_hook_exact_class_picks_matching_worker_for_driver_memory_and_mig() {
             Arc::new(PlacementHardGuardrail),
         );
 
-        let exact_580 = gpu_constraints(Some("nvidia-h100"), 2, Some(slot_580.class.clone()));
-        let exact_570 = gpu_constraints(Some("nvidia-h100"), 2, Some(slot_570.class.clone()));
-        let exact_no_kind = gpu_constraints(None, 2, Some(slot_580.class.clone()));
-        let by_kind = gpu_constraints(Some("nvidia-h100"), 2, None);
+        let req_b = gpu_constraints(Some("nvidia-h100"), 2, Some(s2.class.clone()));
+        let req_a = gpu_constraints(Some("nvidia-h100"), 2, Some(s1.class.clone()));
+        let req_b_no_kind = gpu_constraints(None, 2, Some(s2.class.clone()));
+        let req_kind = gpu_constraints(Some("nvidia-h100"), 2, None);
 
         for workers in [vec![w1.clone(), w2.clone()], vec![w2.clone(), w1.clone()]] {
-            let out_580 = chain.evaluate(
-                &burst_ctx(JobId::new(1, 1), exact_580.clone(), workers.clone()),
+            let out_b = chain.evaluate(
+                &burst_ctx(JobId::new(1, base_seq), req_b.clone(), workers.clone()),
                 0,
             );
-            assert_eq!(out_580.action, Some(2));
-            assert_eq!(out_580.matched_hook_index, Some(0));
+            assert_eq!(out_b.action, Some(2));
+            assert_eq!(out_b.matched_hook_index, Some(0));
 
-            let out_570 = chain.evaluate(
-                &burst_ctx(JobId::new(1, 2), exact_570.clone(), workers.clone()),
+            let out_a = chain.evaluate(
+                &burst_ctx(JobId::new(1, base_seq + 1), req_a.clone(), workers.clone()),
                 0,
             );
-            assert_eq!(out_570.action, Some(1));
+            assert_eq!(out_a.action, Some(1));
 
             let out_no_kind = chain.evaluate(
-                &burst_ctx(JobId::new(1, 3), exact_no_kind.clone(), workers.clone()),
+                &burst_ctx(
+                    JobId::new(1, base_seq + 2),
+                    req_b_no_kind.clone(),
+                    workers.clone(),
+                ),
                 0,
             );
             assert_eq!(out_no_kind.action, Some(2));
 
-            // With exact_class unset, both workers are candidates and tightest free-GPU fit wins.
             let expected_tightest = if w1_free < w2_free { 1 } else { 2 };
-            let out_kind =
-                chain.evaluate(&burst_ctx(JobId::new(1, 4), by_kind.clone(), workers), 0);
+            let out_kind = chain.evaluate(
+                &burst_ctx(JobId::new(1, base_seq + 3), req_kind.clone(), workers),
+                0,
+            );
             assert_eq!(out_kind.action, Some(expected_tightest));
         }
     }
+}
 
-    // Case 2: same GPU kind ("nvidia-h100") with different slot memory (40 GiB vs 80 GiB).
-    for (w1_free, w2_free) in [(2u16, 6u16), (6u16, 2u16)] {
-        let w1 = gpu_worker_ledger(1, Some("nvidia-h100"), w1_free, 32_768, false);
-        let w2 = gpu_worker_ledger(2, Some("nvidia-h100"), w2_free, 32_768, false);
-        let slot_40g = h100_with_memory(40_960, w1_free);
-        let slot_80g = h100_with_memory(81_920, w2_free);
-
-        let mut index = WorkerHardwareIndex::new();
-        index.insert(
-            1,
-            gpu_worker_meta(
-                v10,
-                1,
-                Some("nvidia-h100"),
-                w1_free,
-                vec![slot_40g.clone()],
-                false,
-            ),
-        );
-        index.insert(
-            2,
-            gpu_worker_meta(
-                v10,
-                1,
-                Some("nvidia-h100"),
-                w2_free,
-                vec![slot_80g.clone()],
-                false,
-            ),
-        );
-        let chain = HookChain::new(
-            vec![Arc::new(GpuAffinityScarcityHook::new(
-                Arc::new(index),
-                false,
-            ))],
-            Arc::new(BuiltinPlacementFallback::default()),
-            Arc::new(PlacementHardGuardrail),
-        );
-
-        let req_80g = gpu_constraints(Some("nvidia-h100"), 2, Some(slot_80g.class.clone()));
-        let req_40g = gpu_constraints(Some("nvidia-h100"), 2, Some(slot_40g.class.clone()));
-        let req_kind = gpu_constraints(Some("nvidia-h100"), 2, None);
-
-        for workers in [vec![w1.clone(), w2.clone()], vec![w2.clone(), w1.clone()]] {
-            assert_eq!(
-                chain
-                    .evaluate(
-                        &burst_ctx(JobId::new(1, 10), req_80g.clone(), workers.clone()),
-                        0
-                    )
-                    .action,
-                Some(2)
-            );
-            assert_eq!(
-                chain
-                    .evaluate(
-                        &burst_ctx(JobId::new(1, 11), req_40g.clone(), workers.clone()),
-                        0
-                    )
-                    .action,
-                Some(1)
-            );
-            let expected_tightest = if w1_free < w2_free { 1 } else { 2 };
-            assert_eq!(
-                chain
-                    .evaluate(&burst_ctx(JobId::new(1, 12), req_kind.clone(), workers), 0)
-                    .action,
-                Some(expected_tightest)
-            );
-        }
-    }
-
-    // Case 3: same GPU kind ("nvidia-h100") with whole-card vs MIG profile ("1g.10gb").
-    for (w1_free, w2_free) in [(2u16, 6u16), (6u16, 2u16)] {
-        let w1 = gpu_worker_ledger(1, Some("nvidia-h100"), w1_free, 32_768, false);
-        let w2 = gpu_worker_ledger(2, Some("nvidia-h100"), w2_free, 32_768, false);
-        let slot_whole = h100_whole(w1_free);
-        let slot_mig = h100_mig_1g10gb(w2_free);
-
-        let mut index = WorkerHardwareIndex::new();
-        index.insert(
-            1,
-            gpu_worker_meta(
-                v10,
-                1,
-                Some("nvidia-h100"),
-                w1_free,
-                vec![slot_whole.clone()],
-                false,
-            ),
-        );
-        index.insert(
-            2,
-            gpu_worker_meta(
-                v10,
-                1,
-                Some("nvidia-h100"),
-                w2_free,
-                vec![slot_mig.clone()],
-                false,
-            ),
-        );
-        let chain = HookChain::new(
-            vec![Arc::new(GpuAffinityScarcityHook::new(
-                Arc::new(index),
-                false,
-            ))],
-            Arc::new(BuiltinPlacementFallback::default()),
-            Arc::new(PlacementHardGuardrail),
-        );
-
-        let req_whole = gpu_constraints(Some("nvidia-h100"), 2, Some(slot_whole.class.clone()));
-        let req_mig = gpu_constraints(Some("nvidia-h100"), 2, Some(slot_mig.class.clone()));
-        let req_kind = gpu_constraints(Some("nvidia-h100"), 2, None);
-
-        for workers in [vec![w1.clone(), w2.clone()], vec![w2.clone(), w1.clone()]] {
-            assert_eq!(
-                chain
-                    .evaluate(
-                        &burst_ctx(JobId::new(1, 20), req_whole.clone(), workers.clone()),
-                        0
-                    )
-                    .action,
-                Some(1)
-            );
-            assert_eq!(
-                chain
-                    .evaluate(
-                        &burst_ctx(JobId::new(1, 21), req_mig.clone(), workers.clone()),
-                        0
-                    )
-                    .action,
-                Some(2)
-            );
-            let expected_tightest = if w1_free < w2_free { 1 } else { 2 };
-            assert_eq!(
-                chain
-                    .evaluate(&burst_ctx(JobId::new(1, 22), req_kind.clone(), workers), 0)
-                    .action,
-                Some(expected_tightest)
-            );
-        }
-    }
+#[test]
+fn gpu_hook_exact_class_picks_matching_worker_for_driver_memory_and_mig() {
+    assert_exact_class_pair(
+        [(2, 8), (8, 2)],
+        |n| h100_with_driver("570.124.06", n),
+        |n| h100_with_driver("580.105.08", n),
+        1,
+    );
+    assert_exact_class_pair(
+        [(2, 6), (6, 2)],
+        |n| h100_with_memory(40_960, n),
+        |n| h100_with_memory(81_920, n),
+        10,
+    );
+    assert_exact_class_pair([(2, 6), (6, 2)], h100_whole, h100_mig_1g10gb, 20);
 }
 
 #[test]
@@ -765,6 +644,8 @@ fn gpu_hook_exact_class_rejects_unadvertised_short_count_and_legacy_workers() {
     let w_short = gpu_worker_ledger(2, Some("nvidia-h100"), 4, 32_768, false);
     // Worker 3: 8 free GPUs of a different driver class.
     let w_other = gpu_worker_ledger(3, Some("nvidia-h100"), 8, 32_768, false);
+    // Worker 4: legacy worker whose profile says H100 while index meta says L4.
+    let w_meta_mismatch = gpu_worker_ledger(4, Some("nvidia-h100"), 4, 32_768, false);
 
     let target_class = h100_with_driver("580.105.08", 1).class;
     let other_slot = h100_with_driver("570.124.06", 3);
@@ -795,6 +676,10 @@ fn gpu_hook_exact_class_rejects_unadvertised_short_count_and_legacy_workers() {
             vec![h100_with_driver("570.124.06", 8)],
             false,
         ),
+    );
+    index.insert(
+        4,
+        gpu_worker_meta(v10, 1, Some("nvidia-l4"), 4, Vec::new(), false),
     );
 
     let hook = Arc::new(GpuAffinityScarcityHook::new(Arc::new(index), false));
@@ -846,11 +731,19 @@ fn gpu_hook_exact_class_rejects_unadvertised_short_count_and_legacy_workers() {
 
     let req_kind_only = gpu_constraints(Some("nvidia-h100"), 2, None);
     let out_legacy_kind = chain.evaluate(
-        &burst_ctx(JobId::new(1, 34), req_kind_only, vec![w_legacy]),
+        &burst_ctx(JobId::new(1, 34), req_kind_only.clone(), vec![w_legacy]),
         0,
     );
     assert_eq!(out_legacy_kind.action, Some(1));
     assert_eq!(out_legacy_kind.matched_hook_index, Some(0));
+
+    // Legacy worker whose index meta disagrees on gpu_kind is rejected on the kind-only path.
+    let out_meta_mismatch = chain.evaluate(
+        &burst_ctx(JobId::new(1, 35), req_kind_only, vec![w_meta_mismatch]),
+        0,
+    );
+    assert_eq!(out_meta_mismatch.action, None);
+    assert_eq!(out_meta_mismatch.matched_hook_index, Some(0));
 }
 
 #[test]
@@ -858,10 +751,13 @@ fn all_hooks_fallback_and_catalog_filter_honor_gpu_exact_class() {
     let v10 = BinaryVersion::new(10).unwrap();
     let window = VersionRolloutWindow::n_minus_one(v10).unwrap();
 
-    // Worker 1 (wrong driver 570) has tighter RAM (8 GiB) so any hook ignoring exact class picks it.
-    // Worker 2 (target driver 580) has looser RAM (32 GiB).
+    // Legacy workers (id 3 / 13) have empty gpu_classes and the tightest RAM (4 GiB).
+    // Wrong-driver workers (id 1 / 11) have 8 GiB RAM; matching-class workers (id 2 / 12) have 32 GiB.
+    let w_legacy = gpu_worker_ledger(3, Some("nvidia-h100"), 4, 4_096, false);
     let w1 = gpu_worker_ledger(1, Some("nvidia-h100"), 4, 8_192, false);
     let w2 = gpu_worker_ledger(2, Some("nvidia-h100"), 4, 32_768, false);
+    let w_split = gpu_worker_ledger(4, Some("nvidia-h100"), 4, 4_096, false);
+    let w_legacy_sens = gpu_worker_ledger(13, Some("nvidia-h100"), 4, 4_096, true);
     let w1_sens = gpu_worker_ledger(11, Some("nvidia-h100"), 4, 8_192, true);
     let w2_sens = gpu_worker_ledger(12, Some("nvidia-h100"), 4, 32_768, true);
 
@@ -869,6 +765,10 @@ fn all_hooks_fallback_and_catalog_filter_honor_gpu_exact_class() {
     let slot_580 = h100_with_driver("580.105.08", 4);
 
     let mut index = WorkerHardwareIndex::new();
+    index.insert(
+        3,
+        gpu_worker_meta(v10, 1, Some("nvidia-h100"), 4, Vec::new(), false),
+    );
     index.insert(
         1,
         gpu_worker_meta(
@@ -892,6 +792,24 @@ fn all_hooks_fallback_and_catalog_filter_honor_gpu_exact_class() {
         ),
     );
     index.insert(
+        4,
+        gpu_worker_meta(
+            v10,
+            1,
+            Some("nvidia-h100"),
+            4,
+            vec![
+                h100_with_driver("580.105.08", 1),
+                h100_with_driver("580.105.08", 1),
+            ],
+            false,
+        ),
+    );
+    index.insert(
+        13,
+        gpu_worker_meta(v10, 1, Some("nvidia-h100"), 4, Vec::new(), true),
+    );
+    index.insert(
         11,
         gpu_worker_meta(v10, 1, Some("nvidia-h100"), 4, vec![slot_570], true),
     );
@@ -902,95 +820,101 @@ fn all_hooks_fallback_and_catalog_filter_honor_gpu_exact_class() {
     let index = Arc::new(index);
 
     let exact_req = gpu_constraints(Some("nvidia-h100"), 2, Some(slot_580.class.clone()));
+    let kind_req = gpu_constraints(Some("nvidia-h100"), 2, None);
+    let std_workers = [w_legacy.clone(), w1.clone(), w2.clone()];
+    let rjob = |seq| JobId::with_region(1, 0, seq).unwrap();
+    let one_hook = |hook: Arc<dyn Hook<BurstPlacementContext, Option<WorkerId>>>| {
+        HookChain::new(
+            vec![hook],
+            Arc::new(BuiltinPlacementFallback::default()),
+            Arc::new(PlacementHardGuardrail),
+        )
+    };
+    let eval = |chain: &HookChain<BurstPlacementContext, Option<WorkerId>>,
+                id: JobId,
+                req: &JobPlacementConstraints,
+                workers: &[WorkerCapacityLedger]| {
+        chain
+            .evaluate(&burst_ctx(id, req.clone(), workers.to_vec()), 0)
+            .action
+    };
 
     // 1. Production chain (AmiRolloutVersionHook precedes GpuAffinityScarcityHook).
     let prod_chain = build_production_placement_chain(ProductionPlacementConfig::new(
         Arc::clone(&index),
         window,
     ));
-    let out_prod = prod_chain.evaluate(
-        &burst_ctx(
-            JobId::with_region(1, 0, 1).unwrap(),
-            exact_req.clone(),
-            vec![w1.clone(), w2.clone()],
-        ),
-        0,
+    assert_eq!(
+        eval(&prod_chain, rjob(1), &exact_req, &std_workers),
+        Some(2)
     );
-    assert_eq!(out_prod.action, Some(2));
-    // With only the wrong-class v10 worker, production chain refuses placement.
-    let out_prod_none = prod_chain.evaluate(
-        &burst_ctx(
-            JobId::with_region(1, 0, 2).unwrap(),
-            exact_req.clone(),
-            vec![w1.clone()],
+    assert_eq!(eval(&prod_chain, rjob(2), &kind_req, &std_workers), Some(3));
+    assert_eq!(
+        eval(
+            &prod_chain,
+            rjob(3),
+            &exact_req,
+            &[w_legacy, w1.clone(), w_split]
         ),
-        0,
+        None
     );
-    assert_eq!(out_prod_none.action, None);
 
-    // 2. SensitiveNumaPoolHook honors exact class.
+    // 2. AmiRolloutVersionHook honors exact class and rejects legacy only when set.
+    let rollout_chain = one_hook(Arc::new(AmiRolloutVersionHook::for_window(
+        window,
+        Arc::clone(&index),
+    )));
+    assert_eq!(
+        eval(&rollout_chain, JobId::new(1, 4), &exact_req, &std_workers),
+        Some(2)
+    );
+    assert_eq!(
+        eval(&rollout_chain, JobId::new(1, 5), &kind_req, &std_workers),
+        Some(3)
+    );
+
+    // 3. SensitiveNumaPoolHook honors exact class and rejects legacy only when set.
     let mut sens_req = exact_req.clone();
     sens_req.sensitive = true;
-    let sens_chain = HookChain::new(
-        vec![Arc::new(SensitiveNumaPoolHook::new(Arc::clone(&index)))],
-        Arc::new(BuiltinPlacementFallback::default()),
-        Arc::new(PlacementHardGuardrail),
-    );
+    let mut sens_kind_req = kind_req.clone();
+    sens_kind_req.sensitive = true;
+    let sens_workers = [w_legacy_sens, w1_sens, w2_sens];
+    let sens_chain = one_hook(Arc::new(SensitiveNumaPoolHook::new(Arc::clone(&index))));
     assert_eq!(
-        sens_chain
-            .evaluate(
-                &burst_ctx(JobId::new(1, 3), sens_req, vec![w1_sens, w2_sens]),
-                0
-            )
-            .action,
+        eval(&sens_chain, JobId::new(1, 6), &sens_req, &sens_workers),
         Some(12)
     );
-
-    // 3. MachinePerfTierHook honors exact class.
-    let perf_chain = HookChain::new(
-        vec![Arc::new(
-            MachinePerfTierHook::new(Arc::new(MachineRegistry::builtin()), Arc::clone(&index))
-                .with_min_cpu_perf_milli(1_000),
-        )],
-        Arc::new(BuiltinPlacementFallback::default()),
-        Arc::new(PlacementHardGuardrail),
-    );
     assert_eq!(
-        perf_chain
-            .evaluate(
-                &burst_ctx(
-                    JobId::new(1, 4),
-                    exact_req.clone(),
-                    vec![w1.clone(), w2.clone()]
-                ),
-                0
-            )
-            .action,
+        eval(&sens_chain, JobId::new(1, 7), &sens_kind_req, &sens_workers),
+        Some(13)
+    );
+
+    // 4. MachinePerfTierHook honors exact class and rejects legacy only when set.
+    let perf_chain = one_hook(Arc::new(
+        MachinePerfTierHook::new(Arc::new(MachineRegistry::builtin()), Arc::clone(&index))
+            .with_min_cpu_perf_milli(1_000),
+    ));
+    assert_eq!(
+        eval(&perf_chain, JobId::new(1, 8), &exact_req, &std_workers),
         Some(2)
     );
-
-    // 4. RegionLocalityHook honors exact class.
-    let region_chain = HookChain::new(
-        vec![Arc::new(RegionLocalityHook::new(Arc::clone(&index), true))],
-        Arc::new(BuiltinPlacementFallback::default()),
-        Arc::new(PlacementHardGuardrail),
-    );
     assert_eq!(
-        region_chain
-            .evaluate(
-                &burst_ctx(
-                    JobId::with_region(1, 0, 5).unwrap(),
-                    exact_req.clone(),
-                    vec![w1.clone(), w2.clone()],
-                ),
-                0
-            )
-            .action,
+        eval(&perf_chain, JobId::new(1, 9), &kind_req, &std_workers),
+        Some(3)
+    );
+
+    // 5. RegionLocalityHook honors exact class and rejects legacy only when set.
+    let region_chain = one_hook(Arc::new(RegionLocalityHook::new(Arc::clone(&index), true)));
+    assert_eq!(
+        eval(&region_chain, rjob(10), &exact_req, &std_workers),
         Some(2)
     );
+    assert_eq!(
+        eval(&region_chain, rjob(11), &kind_req, &std_workers),
+        Some(3)
+    );
 
-    // 5. BuiltinPlacementFallback cannot verify exact class (no gpu_classes) -> refuses (None),
-    //    while non-exact GPU placement still succeeds.
+    // 6. BuiltinPlacementFallback cannot verify exact class -> refuses (None); non-exact places.
     let empty_chain = HookChain::new(
         Vec::new(),
         Arc::new(BuiltinPlacementFallback::default()),
@@ -998,7 +922,7 @@ fn all_hooks_fallback_and_catalog_filter_honor_gpu_exact_class() {
     );
     let out_fb = empty_chain.evaluate(
         &burst_ctx(
-            JobId::new(1, 6),
+            JobId::new(1, 12),
             exact_req.clone(),
             vec![w1.clone(), w2.clone()],
         ),
@@ -1006,15 +930,13 @@ fn all_hooks_fallback_and_catalog_filter_honor_gpu_exact_class() {
     );
     assert_eq!(out_fb.action, None);
     assert!(out_fb.used_terminal_fallback);
-    let kind_req = gpu_constraints(Some("nvidia-h100"), 2, None);
-    let out_fb_kind = empty_chain.evaluate(
-        &burst_ctx(JobId::new(1, 7), kind_req.clone(), vec![w1, w2]),
-        0,
+    assert_eq!(
+        eval(&empty_chain, JobId::new(1, 13), &kind_req, &[w1, w2]),
+        Some(1)
     );
-    assert_eq!(out_fb_kind.action, Some(1));
 
-    // 6. AmiCatalogFilterHook has no per-host gpu_classes -> refuses exact-class requests,
-    //    while non-exact GPU requests still match normally.
+    // 7. AmiCatalogFilterHook has no per-host gpu_classes -> refuses exact-class requests
+    //    whenever effective_gpu_count > 0 (including via hook min_gpu_count), while non-exact matches.
     let registry = Arc::new(MachineRegistry::builtin());
     let policy = WorkerJoinAdmissionPolicy::new("prod.rvisor.internal", "us-east-1", window);
     let entry = registry
@@ -1047,26 +969,89 @@ fn all_hooks_fallback_and_catalog_filter_honor_gpu_exact_class() {
     );
     let mut catalog = WorkerCatalogSnapshot::new();
     catalog.insert(9, verified);
-    let catalog_hook = AmiCatalogFilterHook::with_registry(
+    let catalog_hook = Arc::new(AmiCatalogFilterHook::with_registry(
         "ami_gpu_hook",
         registry,
         Arc::new(catalog),
         JobPlacementRequirements::new().with_gpu("nvidia-h100", 2),
+    ));
+    let score_len = |seq, req| {
+        catalog_hook
+            .filter_and_score(&burst_ctx(JobId::new(1, seq), req, vec![ledger.clone()]))
+            .len()
+    };
+    assert_eq!(score_len(14, exact_req), 0);
+    assert_eq!(score_len(15, kind_req), 1);
+    let zero_count_exact = gpu_constraints(None, 0, Some(slot_580.class));
+    assert_eq!(score_len(16, zero_count_exact.clone()), 0);
+    let catalog_chain = one_hook(Arc::clone(&catalog_hook) as _);
+    let out_cat = catalog_chain.evaluate(
+        &burst_ctx(JobId::new(1, 17), zero_count_exact, vec![ledger.clone()]),
+        0,
+    );
+    assert_eq!(out_cat.action, None);
+    assert_eq!(out_cat.matched_hook_index, Some(0));
+    assert_eq!(score_len(18, gpu_constraints(None, 0, None)), 1);
+}
+
+#[test]
+fn guardrail_and_place_job_enforce_gpu_kind_with_exact_class() {
+    let h100_class = h100_with_driver("580.105.08", 4).class;
+    let w_l4 = gpu_worker_ledger(1, Some("nvidia-l4"), 4, 32_768, false);
+    let w_h100 = gpu_worker_ledger(2, Some("nvidia-h100"), 4, 32_768, false);
+
+    let req_both = gpu_constraints(Some("nvidia-h100"), 1, Some(h100_class.clone()));
+    let ctx_both = burst_ctx(
+        JobId::new(1, 50),
+        req_both.clone(),
+        vec![w_l4.clone(), w_h100.clone()],
+    );
+    assert!(!PlacementHardGuardrail.validate(&ctx_both, &Some(1)));
+    assert!(PlacementHardGuardrail.validate(&ctx_both, &Some(2)));
+    assert_eq!(
+        w_l4.clone().place_job(
+            JobId::new(1, 51),
+            req_both.clone(),
+            ctx_both.estimator.as_ref(),
+            ctx_both.now_unix_ms,
+        ),
+        Err(FeasibilityReject::GpuMismatch)
     );
     assert!(
-        catalog_hook
-            .filter_and_score(&burst_ctx(
-                JobId::new(1, 8),
-                exact_req,
-                vec![ledger.clone()]
-            ))
-            .is_empty()
+        w_h100
+            .clone()
+            .place_job(
+                JobId::new(1, 52),
+                req_both,
+                ctx_both.estimator.as_ref(),
+                ctx_both.now_unix_ms,
+            )
+            .is_ok()
     );
+
+    let req_exact_only = gpu_constraints(None, 1, Some(h100_class));
+    let ctx_exact_only = burst_ctx(
+        JobId::new(1, 53),
+        req_exact_only.clone(),
+        vec![w_l4.clone()],
+    );
+    assert!(PlacementHardGuardrail.validate(&ctx_exact_only, &Some(1)));
+    assert!(
+        w_l4.clone()
+            .place_job(
+                JobId::new(1, 54),
+                req_exact_only,
+                ctx_exact_only.estimator.as_ref(),
+                ctx_exact_only.now_unix_ms,
+            )
+            .is_ok()
+    );
+
+    let err = gpu_constraints(None, 1, None).validate().unwrap_err();
+    assert_eq!(err, ConstraintError::GpuCountWithoutKind(1));
     assert_eq!(
-        catalog_hook
-            .filter_and_score(&burst_ctx(JobId::new(1, 9), kind_req, vec![ledger]))
-            .len(),
-        1
+        err.to_string(),
+        "gpu_count=1 requires gpu_kind or gpu_exact_class"
     );
 }
 

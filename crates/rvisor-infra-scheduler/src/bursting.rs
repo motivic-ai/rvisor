@@ -66,7 +66,7 @@ impl fmt::Display for ConstraintError {
                 )
             }
             Self::GpuCountWithoutKind(count) => {
-                write!(f, "gpu_count={count} requires gpu_kind to be specified")
+                write!(f, "gpu_count={count} requires gpu_kind or gpu_exact_class")
             }
             Self::EmptyRegion => write!(f, "region must not be empty"),
         }
@@ -812,9 +812,7 @@ impl WorkerCapacityLedger {
         let snap = self.snapshot(estimator, now_unix_ms);
 
         if constraints.gpu_count > 0 {
-            if constraints.gpu_exact_class.is_none()
-                && self.profile.gpu_kind != constraints.gpu_kind
-            {
+            if constraints.gpu_kind.is_some() && self.profile.gpu_kind != constraints.gpu_kind {
                 return Err(FeasibilityReject::GpuMismatch);
             }
             if snap.gpu_free < constraints.gpu_count {

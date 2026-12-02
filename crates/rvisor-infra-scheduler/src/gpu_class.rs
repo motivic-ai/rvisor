@@ -395,6 +395,7 @@ mod tests {
         assert!(!req.require_checkpointable);
 
         assert!(req.matches_inventory(4, &[h100_whole(2)]));
+        assert!(!req.matches_inventory(4, &[h100_whole(1), h100_whole(1)]));
         assert!(!req.matches_inventory(4, &[h100_whole(1), h100_mig_1g10gb(7)]));
         assert!(!req.matches_inventory(4, &[h100_old_driver]));
         assert!(!req.matches_inventory(4, &[h100_half_vram]));

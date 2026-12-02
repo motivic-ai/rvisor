@@ -15,7 +15,7 @@ use rvisor_protocol::{GpuRequirement, GpuSlotClass, JobTier, WorkerId};
 use sha2::{Digest, Sha256};
 
 use crate::admission_policy::ami_str_to_host_arch;
-use crate::bursting::{JobPlacementConstraints, WorkerCapacityLedger, WorkerLedgerSnapshot};
+use crate::bursting::{JobPlacementConstraints, WorkerLedgerSnapshot};
 use crate::gpu_class::GpuClassRequirement;
 use crate::hook_chain::{
     BuiltinPlacementFallback, BurstPlacementContext, DEFAULT_POKC_K, Hook, HookChain, HookVerdict,
@@ -212,7 +212,6 @@ impl FromIterator<(WorkerId, WorkerPlacementMeta)> for WorkerHardwareIndex {
 #[inline]
 fn worker_matches_exact_gpu_class(
     constraints: &JobPlacementConstraints,
-    worker: &WorkerCapacityLedger,
     meta: &WorkerPlacementMeta,
 ) -> bool {
     if constraints.gpu_count == 0 {
@@ -221,8 +220,9 @@ fn worker_matches_exact_gpu_class(
     let Some(exact) = constraints.gpu_exact_class.as_ref() else {
         return true;
     };
-    GpuClassRequirement::exact(exact.clone(), constraints.gpu_count)
-        .matches_inventory(worker.profile.gpu_total, &meta.gpu_classes)
+    meta.gpu_classes
+        .iter()
+        .any(|slot| slot.count >= constraints.gpu_count && slot.class == *exact)
 }
 
 #[inline]
@@ -336,7 +336,7 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for SensitiveNumaPoolHook {
             if !meta.dedicated_sensitive_pool {
                 continue;
             }
-            if !worker_matches_exact_gpu_class(&ctx.constraints, worker, meta) {
+            if !worker_matches_exact_gpu_class(&ctx.constraints, meta) {
                 continue;
             }
             let Ok(snap) = worker.check_hard_feasibility(
@@ -447,7 +447,7 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for AmiRolloutVersionHook {
             if !self.window.is_supported(meta.binary_version) {
                 continue;
             }
-            if !worker_matches_exact_gpu_class(&ctx.constraints, worker, meta) {
+            if !worker_matches_exact_gpu_class(&ctx.constraints, meta) {
                 continue;
             }
             let Ok(snap) = worker.check_hard_feasibility(
@@ -717,7 +717,7 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for RegionLocalityHook {
             if meta.region_id != target_region {
                 continue;
             }
-            if !worker_matches_exact_gpu_class(&ctx.constraints, worker, meta) {
+            if !worker_matches_exact_gpu_class(&ctx.constraints, meta) {
                 continue;
             }
             let Ok(snap) = worker.check_hard_feasibility(
@@ -897,7 +897,7 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for MachinePerfTierHook {
             if (meta.cpu_caps_mask & effective_caps) != effective_caps {
                 continue;
             }
-            if !worker_matches_exact_gpu_class(&ctx.constraints, worker, meta) {
+            if !worker_matches_exact_gpu_class(&ctx.constraints, meta) {
                 continue;
             }
             let Ok(snap) = worker.check_hard_feasibility(
