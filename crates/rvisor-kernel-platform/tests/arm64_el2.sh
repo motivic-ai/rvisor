@@ -108,13 +108,6 @@ cp "$busybox" "$root/bin/busybox"
 for applet in sh sleep mkfifo; do
     ln -s busybox "$root/bin/$applet"
 done
-if [ -n "${EL2_FILES:-}" ]; then
-    mkdir -p "$root/files"
-    for f in "$EL2_FILES"/*; do
-        [ -f "$f" ] || continue
-        cp -- "$f" "$root/files/"
-    done
-fi
 cargo test -p "$package" --target "$target" --no-run --message-format=json "$@" |
     python3 -c '
 import json, shutil, sys
@@ -124,6 +117,14 @@ for line in sys.stdin:
     if exe and message.get("profile", {}).get("test"):
         shutil.copy(exe, sys.argv[1])
 ' "$root/tests"
+# After the build, so that a file in `EL2_FILES` that the build makes is the one just built.
+if [ -n "${EL2_FILES:-}" ]; then
+    mkdir -p "$root/files"
+    for f in "$EL2_FILES"/*; do
+        [ -f "$f" ] || continue
+        cp -- "$f" "$root/files/"
+    done
+fi
 {
     cat <<'EOF'
 #!/bin/busybox sh

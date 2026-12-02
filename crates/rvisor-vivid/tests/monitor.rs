@@ -197,6 +197,28 @@ mod linux {
         (report, view)
     }
 
+    /// Whether two machines built on this host have one view. Not on an arm64 host whose cores
+    /// are of more than one kind, where the view depends on the core that builds the machine.
+    fn one_view_per_host() -> bool {
+        let mut kinds = std::collections::BTreeSet::new();
+        for cpu in fs::read_dir("/sys/devices/system/cpu")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(midr) = fs::read_to_string(cpu.path().join("regs/identification/midr_el1")) {
+                kinds.insert(midr);
+            }
+        }
+        if kinds.len() > 1 {
+            eprintln!(
+                "skipping the digest comparisons: this host's cores are of {} kinds",
+                kinds.len()
+            );
+        }
+        kinds.len() <= 1
+    }
+
     /// The binary's line says what the two library probes say in this process, the view's
     /// digest included.
     #[test]
@@ -214,7 +236,10 @@ mod linux {
         let digest = kvm
             .ok()
             .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        assert_eq!(view, digest);
+        assert_eq!(view.is_some(), digest.is_some());
+        if one_view_per_host() {
+            assert_eq!(view, digest);
+        }
     }
 
     /// A probe that runs out of descriptors says `kvm=0` and gives errno 24 as the reason,
@@ -231,6 +256,7 @@ mod linux {
             eprintln!("skipping the descriptor limits: this host builds no machine ({reason})");
             return;
         }
+        let one_view = one_view_per_host();
         for limit in 4..=10 {
             let child = Command::new("sh")
                 .args([
@@ -250,7 +276,10 @@ mod linux {
             match &report[0] {
                 None => {
                     assert!(limit > 5, "a machine built with {} descriptors", limit - 3);
-                    assert_eq!(limited_view, view, "limit {limit}");
+                    assert!(limited_view.is_some(), "limit {limit}");
+                    if one_view {
+                        assert_eq!(limited_view, view, "limit {limit}");
+                    }
                 }
                 Some(reason) => assert!(reason.contains("errno 24"), "limit {limit}: {reason}"),
             }

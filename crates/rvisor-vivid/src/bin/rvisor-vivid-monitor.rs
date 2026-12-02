@@ -234,10 +234,18 @@ Optional:
                     let ram_bytes = parsed
                         .checked_mul(1024 * 1024)
                         .ok_or_else(|| format!("invalid value for --memory-mib: {parsed}"))?;
-                    if ram_regions(ram_bytes).is_err() {
-                        return Err(format!(
-                            "invalid value for --memory-mib: {parsed} (must be >= {MIN_MEMORY_MIB} and a multiple of {ALIGN_MIB})"
-                        ));
+                    match ram_regions(ram_bytes) {
+                        Ok(_) => {}
+                        Err(rvisor_vivid::Error::RamSizeOverflow { .. }) => {
+                            return Err(format!(
+                                "invalid value for --memory-mib: {parsed} (too large for the machine's physical addresses)"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "invalid value for --memory-mib: {parsed} (must be >= {MIN_MEMORY_MIB} and a multiple of {ALIGN_MIB})"
+                            ));
+                        }
                     }
                     set_once(&mut memory_mib, parsed, flag)?;
                 }
@@ -426,6 +434,14 @@ Optional:
 
             let err = parse_args(args(&["--control-socket"])).err().unwrap();
             assert!(err.contains("--control-socket"));
+
+            let mib = (u64::MAX >> 20) - 1;
+            let err = parse_args(args(&["--memory-mib", &mib.to_string()]))
+                .err()
+                .unwrap();
+            assert!(err.contains("too large"), "{err}");
+            let err = parse_args(args(&["--memory-mib", "2"])).err().unwrap();
+            assert!(err.contains("must be >= "), "{err}");
 
             let err = parse_args(args(&["--control-socket", "/s", "--exit-journal", "/j"]))
                 .err()
