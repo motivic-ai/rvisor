@@ -58,7 +58,7 @@ fn build_rvisor_infra_api() -> &'static Path {
             "rvisor-infra-api",
             "--bin",
             "rvisor-infra-api",
-            "--message-format=json",
+            "--message-format=json-render-diagnostics",
         ]);
         if exe.ancestors().any(|dir| dir.ends_with("release")) {
             cmd.arg("--release");
@@ -72,11 +72,50 @@ fn build_rvisor_infra_api() -> &'static Path {
         let name = format!("rvisor-infra-api{}", std::env::consts::EXE_SUFFIX);
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .filter_map(|l| l.split("\"executable\":\"").nth(1)?.split('"').next())
+            .filter_map(|l| json_string(l.split("\"executable\":\"").nth(1)?))
             .map(PathBuf::from)
             .find(|p| p.file_name().is_some_and(|n| n == name.as_str()))
             .expect("cargo reported no rvisor-infra-api executable")
     })
+}
+
+/// Decodes a JSON string from just after its opening quote to its closing one.
+fn json_string(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => out.push(match chars.next()? {
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                }
+                c => c,
+            }),
+            c => out.push(c),
+        }
+    }
+}
+
+#[test]
+fn json_string_decodes_what_cargo_escapes_in_a_path() {
+    assert_eq!(
+        json_string(r#"/t/a\"b\\c/api","fresh":true"#).unwrap(),
+        r#"/t/a"b\c/api"#
+    );
+    assert_eq!(
+        json_string(r#"/t/caf\u00e9/\u0001x\n""#).unwrap(),
+        "/t/caf\u{e9}/\u{1}x\n"
+    );
+    assert_eq!(json_string("/t/café\""), Some("/t/café".into()));
+    assert_eq!(json_string("/t/unterminated"), None);
+    assert_eq!(json_string(r#"/t/\ud83d""#), None);
 }
 
 pub struct LiveApi {
