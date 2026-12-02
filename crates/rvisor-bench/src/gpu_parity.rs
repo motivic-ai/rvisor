@@ -179,6 +179,11 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "bytes the destination's processes read from storage (/proc/<pid>/io read_bytes of those alive at the first full check: a lower bound)",
     ),
     (
+        "live_restore_disk_read_bytes",
+        false,
+        "the same lower bound for the restore of the live checkpoint; with the cache kept, anything above a few MiB means part of that snapshot had left the page cache",
+    ),
+    (
         "restore_read_calls",
         false,
         "read system calls of the destination's processes (/proc/<pid>/io syscr, a lower bound likewise)",
@@ -1262,6 +1267,7 @@ struct Restored {
     first_op: u64,
     verified: u64,
     lines: Vec<(u64, String)>,
+    disk_read_bytes: Option<f64>,
 }
 
 /// Starts warden `n` from `manifest` and ends it once its first full check has passed. The
@@ -1324,6 +1330,8 @@ fn restore_warden(
     let helper_ms = session.wait_helper_resume_ms(Duration::from_secs(2))?;
     let backing = session.resume_read_line(Duration::from_millis(500));
     let (first_op, verified) = wait_destination(&log, floor_seq)?;
+    let dest = session.pid();
+    let disk_read_bytes = tree_sum(dest, "io", "read_bytes:");
     if let Some(row) = row {
         row.set("restore_message_to_ready_ms", message_to_ready_ms);
         row.set("helper_resume_ms", helper_ms);
@@ -1332,14 +1340,13 @@ fn restore_warden(
                 row.set(metric, v);
             }
         }
-        let dest = session.pid();
         if let Some(b) = tree_peak_rss_bytes(dest) {
             row.set("restore_peak_rss_bytes", b);
         }
         if let Some(b) = tree_pss_bytes(dest) {
             row.set("restore_pss_bytes", b);
         }
-        if let Some(b) = tree_sum(dest, "io", "read_bytes:") {
+        if let Some(b) = disk_read_bytes {
             row.set("restore_disk_read_bytes", b);
         }
         if let Some(n) = tree_sum(dest, "io", "syscr:") {
@@ -1362,11 +1369,15 @@ fn restore_warden(
         first_op,
         verified,
         lines: log_snapshot(&log),
+        disk_read_bytes,
     })
 }
 
 fn set_restore_scores(row: &mut RunRow, stop: &Restored, live: &Restored) {
     row.set("restore_to_ready_ms", stop.ready_ms);
+    if let Some(b) = live.disk_read_bytes {
+        row.set("live_restore_disk_read_bytes", b);
+    }
     set_first_full_check(row, "restore_full_check_ms", &stop.lines);
     row.set(
         "restore_to_first_op_ms",
@@ -1482,10 +1493,10 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         None,
     )?;
     set_restore_scores(row, &from_stop, &from_live);
+    set_first_full_check(row, "source_full_check_ms", &lines);
     lines.extend(from_stop.lines);
     lines.extend(from_live.lines);
     set_clock_offsets(row, &lines);
-    set_first_full_check(row, "source_full_check_ms", &lines);
     Ok(())
 }
 
@@ -1663,6 +1674,7 @@ impl RunscCtx {
             first_op,
             verified,
             lines: log_snapshot(&log),
+            disk_read_bytes: None,
         })
     }
 
@@ -1763,10 +1775,10 @@ fn run_runsc(
         last_seq_before(&lines, live.request)?,
     )?;
     set_restore_scores(row, &from_stop, &from_live);
+    set_first_full_check(row, "source_full_check_ms", &lines);
     lines.extend(from_stop.lines);
     lines.extend(from_live.lines);
     set_clock_offsets(row, &lines);
-    set_first_full_check(row, "source_full_check_ms", &lines);
     Ok(())
 }
 
@@ -2133,6 +2145,7 @@ mod tests {
             |l: Vec<String>| -> Vec<(u64, String)> { l.into_iter().map(|l| (0, l)).collect() };
         let log = lines(vec![
             "READY pid=1 mib=64 dev_bytes=67108864 cuda_driver=13040".to_owned(),
+            op(6, 90, 900),
             op(7, 100, 1_000),
             full(7, 1_250),
             op(8, 110, 1_260),
