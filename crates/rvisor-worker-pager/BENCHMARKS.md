@@ -1734,7 +1734,7 @@ cargo bench -q -p rvisor-worker-pager --bench lazy_disk
 - **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
 - **File system of the temporary directory:** ext4 (no reflinks)
 - **Host load:** printed at the start and end of each invocation; 1-minute load average between 3.0 and 5.0. The author ran nothing on the host during them beyond short file reads.
-- Three invocations back to back. Everything is page cache to page cache on one file system: no network and no object store. At this commit the pager cache's unit is 256 KiB, so the `pager` rows resolve the image 256 KiB at a time (1,200 resolves for 300 MiB, against 38 through the store).
+- Three invocations back to back with the temporary directory on ext4 (a network block volume), and a fourth, an hour later, with it on a memory file system (`TMPDIR` on a directory under `/dev/shm`). The fourth was added after the control row of the root-disk comparison (`root_disk_control` in `rvisor-image`'s record) found that on this host a large file can be out of the page cache minutes after it is written. No network and no object store. Whether the files stayed in the page cache during the ext4 invocations was not checked. At this commit the pager cache's unit is 256 KiB, so the `pager` rows resolve the image 256 KiB at a time (1,200 resolves for 300 MiB, against 38 through the store).
 
 ### Summary (ms, median of each invocation: 1 / 2 / 3)
 
@@ -1786,13 +1786,36 @@ The same disk with the image read directly from the store:
 
 Space, the same in all three invocations: a job's file holds 300.0 MiB when a copied job starts and nothing when a lazy job starts; at the end of a round 371.8 MiB against 124.9 MiB. On the small disk 32.0 MiB against nothing at the start and 71.7 MiB on both sides at the end, where the round has written every page of the image's data. The last capture stores the same bytes on both sides (76.7 MiB and 55.6 MiB of data).
 
+### On a Memory File System (One Invocation)
+
+The same benchmark with every file in memory, so that no row can wait on the volume. 2 GiB disk with 300 MiB of data, image read through the pager, ms as median `[min..max]` of the invocation. The host was busier than during the ext4 invocations (1-minute load average 11.8 at the start and 8.2 at the end).
+
+| Phase | Operation | copied | lazy | lazy / copied |
+|---|---|---|---|---|
+| cold | start a job and read one page | 590.8 `[586.2..592.2]` | 0.818 `[0.577..0.971]` | 0.001 |
+| cold | start a job and read all its data | 635.2 `[631.9..644.9]` | 516.8 `[495.2..526.3]` | 0.814 |
+| warm | start a job | 125.7 `[119.3..126.3]` | 0.093 `[0.084..0.143]` | 0.001 |
+| warm | read all its data, 64 KiB at a time | 51.96 `[50.88..52.78]` | 86.06 `[84.80..87.27]` | 1.656 |
+| warm | read all its data again | 51.67 `[50.86..52.96]` | 57.46 `[56.62..57.92]` | 1.112 |
+| warm | 8192 random 4 KiB reads of data | 8.25 `[7.89..8.57]` | 9.53 `[9.20..9.75]` | 1.155 |
+| warm | 8192 random 4 KiB writes | 13.05 `[12.21..13.28]` | 13.77 `[13.23..14.15]` | 1.055 |
+| warm | 512 bytes into each of 8192 unwritten pages | 5.65 `[5.49..5.84]` | 22.49 `[21.76..23.42]` | 3.979 |
+| warm | flush | 0.001 | 0.001 | |
+| warm | capture | 105.4 `[102.9..136.7]` | 105.8 `[102.1..106.9]` | 1.004 |
+| warm | write a quarter of the disk, 64 MiB at most | 14.21 `[13.73..14.55]` | 15.85 `[15.46..18.25]` | 1.116 |
+
+- The two large effects are the same as on ext4: a warm start of 126 ms against 0.09 ms, and a first page on a fresh worker after 0.8 ms against 591 ms.
+- The fresh worker's copied side took 591 ms here and 990 to 1,484 ms on ext4, so 400 ms or more of the ext4 figure was the volume and not the copy. The lazy side's full cold read moved the same way (517 ms against 761 to 819 ms).
+- `flush` does nothing on a memory file system, and writing a quarter of the disk is 12% slower on the lazy side here against 34% to 54% on ext4. Both ext4 gaps are therefore costs of putting newly written blocks on the volume, which the copied side has presumably paid at its copy, and not of the lazy disk's own code. The doubled `flush` still stands for a disk-backed worker.
+- The copy-up of a partly written page costs about 2 µs a page here as on ext4 (16.8 ms more for 8,192 pages).
+
 ### Reading
 
 - **Starting a job no longer costs the image.** A copied job's disk costs 102 to 118 ms for 300 MiB of image data and 10 ms for 32 MiB; a lazy one costs about 0.11 ms and 0.05 ms. On a worker that has never seen the image, the first page is read after 0.6 ms through the pager where the copied side takes 1.0 to 1.5 s, because it materialises the whole image first.
 - **A job that reads everything pays less in total on a cold worker and more per read on a warm one.** Cold, start plus a full read is 0.50 to 0.84 of the copied side through the pager. Warm, the first full read through the pager is 2.1 to 2.4 times the copied side's, which is the cost of one resolve per 256 KiB at this commit; through the store, where a blob is one resolve, it is 1.11 to 1.21 times. A second full read is 1.10 to 1.25 times. This should be measured again with the pager's one-blob unit (#1980) before the per-read figure is quoted.
 - **Random reads and writes are within a few per cent on the large disk** (0.87 to 0.97 for reads, 1.00 to 1.06 for first writes, 0.92 to 0.94 for rewrites). On the small disk random reads are 9% to 16% slower and first random writes 16% to 20% slower.
 - **A first write of part of a page costs a copy-up:** about 2 microseconds more per page on both disks (16 ms more for 8,192 pages, 14.5 ms more for 6,364), which is 2.2 to 2.4 times the copied side on the large disk and 5.1 to 5.4 times on the small one, where the copied side's write is cheaper.
-- **`flush` on the large disk takes twice as long on the lazy side** (380 to 397 ms against 186 to 193 ms) in all six comparisons, and is equal on the small disk. This record does not explain it. The lazy file's blocks are allocated by the job's writes in the order they arrive and the copied file's by one copy; whether that is the cause was not tested. It is the first thing to look at before the lazy disk is used for a workload that syncs often.
+- **`flush` on the large disk takes twice as long on the lazy side** (380 to 397 ms against 186 to 193 ms) in all six ext4 comparisons, and is equal on the small disk. This record does not explain it beyond what the memory file system invocation shows: it is a cost of the volume, not of the lazy disk's code. The lazy file's blocks are allocated by the job's writes in the order they arrive and the copied file's by one copy; whether that is the cause was not tested. It is the first thing to look at before the lazy disk is used for a workload that syncs often.
 - **Writing a quarter of the disk** is 34% to 54% slower on the large disk and 4% to 9% on the small one. Captures are within 5% on both, except one invocation at 9% on the large disk.
 - **Space per job is what the job writes**, not the image: 124.9 MiB against 371.8 MiB at the end of the large round.
 - **What this decides:** `LazyJobDisk` is kept beside `JobDisk` as the second alternative of #1971, and nothing switches a job to it yet. The start and cold-worker rows are large enough, and stable enough across the invocations, to say the lazy base removes the per-job copy and the materialise step. The `flush` row and the per-read cost through the pager are open and are named above. The choice between root-disk layouts is #1971's and uses more rows than these.
@@ -2006,4 +2029,74 @@ disk          | base  |      | operation                                    |   
 2GiB/300MiB   | pager | warm | capture again                                |     194.697 [191.469..373.003] |     201.986 [191.394..299.794] |    1.037 | 
 2GiB/300MiB   | pager | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 1200, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
 load average at end: 3.10 4.59 6.16 1/8052 531458
+```
+
+### Raw Output (Memory File System; the Directory's Name Replaced)
+
+```text
+load average at start: 11.79 7.26 5.61 12/8160 2372036
+temp dir: /dev/shm/<dir>
+ms as median [min..max]; cold over 3 fresh workers per side, warm over 8 rounds with a fresh pair of disks each, sides in alternating order; ratio is lazy/copied of the medians
+disk          | base  |      | operation                                    |                      copied ms |                        lazy ms |    ratio |
+128MiB/32MiB  | store | cold | start a job and read one page                |        22.860 [22.001..24.958] |           0.031 [0.022..0.034] |    0.001 | 
+128MiB/32MiB  | store | cold | start a job and read all its data            |        26.640 [25.970..29.377] |           5.127 [5.020..5.558] |    0.192 | 
+128MiB/32MiB  | store | warm | start a job                                  |         12.685 [9.881..15.012] |           0.048 [0.030..0.063] |    0.004 | 
+128MiB/32MiB  | store | warm | read one page                                |           0.003 [0.002..0.005] |           0.017 [0.007..0.021] |    6.559 | 
+128MiB/32MiB  | store | warm | read all its data, 64 KiB at a time          |           4.837 [3.453..5.306] |           5.819 [4.862..6.089] |    1.203 | 
+128MiB/32MiB  | store | warm | read all its data again                      |           4.524 [3.480..4.900] |           5.711 [4.867..5.967] |    1.263 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB reads of data              |           5.093 [4.768..5.481] |           5.950 [5.566..6.446] |    1.168 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB writes                     |           8.782 [8.063..9.269] |         10.016 [9.436..10.549] |    1.141 | 
+128MiB/32MiB  | store | warm | the same 8192 writes again                   |           6.366 [6.056..6.920] |           6.718 [6.327..7.322] |    1.055 | 
+128MiB/32MiB  | store | warm | 512 bytes into each of 6364 unwritten pages  |           3.320 [3.049..4.245] |        15.280 [13.679..16.638] |    4.602 | 
+128MiB/32MiB  | store | warm | flush                                        |           0.001 [0.000..0.002] |           0.002 [0.000..0.002] |    1.073 | 
+128MiB/32MiB  | store | warm | capture                                      |        45.130 [43.690..49.254] |        46.507 [44.439..47.575] |    1.031 | 
+128MiB/32MiB  | store | warm | write a quarter of the disk, 64 MiB at most  |           6.632 [6.020..6.721] |           6.571 [6.194..6.852] |    0.991 | 
+128MiB/32MiB  | store | warm | capture again                                |        61.227 [59.659..66.282] |        61.831 [61.157..70.913] |    1.010 | 
+128MiB/32MiB  | store | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.6 MiB, lazy 71.6 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | start a job and read one page                |        59.636 [58.518..60.169] |           0.705 [0.521..1.561] |    0.012 | 
+128MiB/32MiB  | pager | cold | start a job and read all its data            |        64.070 [63.036..64.250] |        57.024 [55.997..57.173] |    0.890 | 
+128MiB/32MiB  | pager | warm | start a job                                  |         12.775 [8.586..14.192] |           0.028 [0.024..0.029] |    0.002 | 
+128MiB/32MiB  | pager | warm | read one page                                |           0.003 [0.002..0.003] |           0.204 [0.076..0.323] |   80.360 | 
+128MiB/32MiB  | pager | warm | read all its data, 64 KiB at a time          |           4.700 [3.819..4.980] |           8.345 [7.834..8.811] |    1.775 | 
+128MiB/32MiB  | pager | warm | read all its data again                      |           4.536 [3.366..4.725] |           4.522 [4.118..5.000] |    0.997 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB reads of data              |           5.025 [4.868..5.128] |           6.158 [6.093..6.237] |    1.225 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB writes                     |           8.206 [7.722..8.744] |          9.675 [9.157..10.061] |    1.179 | 
+128MiB/32MiB  | pager | warm | the same 8192 writes again                   |           6.373 [5.887..6.834] |           6.904 [6.341..7.085] |    1.083 | 
+128MiB/32MiB  | pager | warm | 512 bytes into each of 6364 unwritten pages  |           3.349 [3.070..3.429] |        14.644 [14.251..15.606] |    4.373 | 
+128MiB/32MiB  | pager | warm | flush                                        |           0.002 [0.000..0.002] |           0.001 [0.000..0.002] |    0.889 | 
+128MiB/32MiB  | pager | warm | capture                                      |        45.772 [44.144..51.506] |        46.105 [43.957..49.353] |    1.007 | 
+128MiB/32MiB  | pager | warm | write a quarter of the disk, 64 MiB at most  |           6.531 [6.056..7.012] |           6.974 [5.991..7.336] |    1.068 | 
+128MiB/32MiB  | pager | warm | capture again                                |        61.482 [59.708..62.804] |        61.654 [60.402..66.312] |    1.003 | 
+128MiB/32MiB  | pager | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.6 MiB, lazy 71.6 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 128, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+2GiB/300MiB   | store | cold | start a job and read one page                |     231.769 [229.117..245.136] |           0.096 [0.073..0.109] |    0.000 | 
+2GiB/300MiB   | store | cold | start a job and read all its data            |     275.676 [270.884..289.650] |        56.359 [56.010..62.245] |    0.204 | 
+2GiB/300MiB   | store | warm | start a job                                  |     125.611 [110.511..136.519] |           0.122 [0.103..0.132] |    0.001 | 
+2GiB/300MiB   | store | warm | read one page                                |           0.003 [0.002..0.005] |           0.019 [0.007..0.023] |    5.534 | 
+2GiB/300MiB   | store | warm | read all its data, 64 KiB at a time          |        52.147 [42.838..58.983] |        57.579 [56.669..65.516] |    1.104 | 
+2GiB/300MiB   | store | warm | read all its data again                      |        52.976 [42.555..63.477] |        56.854 [55.983..66.959] |    1.073 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB reads of data              |           8.070 [7.755..9.296] |          9.576 [9.170..12.404] |    1.187 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB writes                     |        12.884 [11.899..15.626] |        13.764 [12.895..18.662] |    1.068 | 
+2GiB/300MiB   | store | warm | the same 8192 writes again                   |          9.260 [8.530..11.285] |          9.479 [8.861..11.441] |    1.024 | 
+2GiB/300MiB   | store | warm | 512 bytes into each of 8192 unwritten pages  |           5.620 [5.225..6.401] |        22.271 [21.240..22.605] |    3.963 | 
+2GiB/300MiB   | store | warm | flush                                        |           0.001 [0.000..0.002] |           0.001 [0.000..0.002] |    0.940 | 
+2GiB/300MiB   | store | warm | capture                                      |     105.341 [103.324..116.316] |     105.716 [103.891..112.426] |    1.004 | 
+2GiB/300MiB   | store | warm | write a quarter of the disk, 64 MiB at most  |        14.299 [13.955..18.078] |        16.186 [15.652..19.882] |    1.132 | 
+2GiB/300MiB   | store | warm | capture again                                |     153.550 [150.631..161.057] |     151.179 [150.738..153.535] |    0.985 | 
+2GiB/300MiB   | store | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.7 MiB, lazy 124.7 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | start a job and read one page                |     590.785 [586.220..592.167] |           0.818 [0.577..0.971] |    0.001 | 
+2GiB/300MiB   | pager | cold | start a job and read all its data            |     635.197 [631.893..644.899] |     516.799 [495.232..526.327] |    0.814 | 
+2GiB/300MiB   | pager | warm | start a job                                  |     125.726 [119.302..126.310] |           0.093 [0.084..0.143] |    0.001 | 
+2GiB/300MiB   | pager | warm | read one page                                |           0.004 [0.002..0.004] |           0.123 [0.081..0.144] |   34.205 | 
+2GiB/300MiB   | pager | warm | read all its data, 64 KiB at a time          |        51.962 [50.876..52.780] |        86.058 [84.797..87.271] |    1.656 | 
+2GiB/300MiB   | pager | warm | read all its data again                      |        51.665 [50.861..52.964] |        57.459 [56.623..57.915] |    1.112 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB reads of data              |           8.250 [7.887..8.570] |           9.528 [9.196..9.751] |    1.155 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB writes                     |        13.047 [12.211..13.279] |        13.766 [13.232..14.148] |    1.055 | 
+2GiB/300MiB   | pager | warm | the same 8192 writes again                   |          9.266 [8.924..10.006] |           9.607 [8.747..9.765] |    1.037 | 
+2GiB/300MiB   | pager | warm | 512 bytes into each of 8192 unwritten pages  |           5.653 [5.490..5.844] |        22.494 [21.763..23.418] |    3.979 | 
+2GiB/300MiB   | pager | warm | flush                                        |           0.001 [0.000..0.002] |           0.001 [0.000..0.002] |    1.055 | 
+2GiB/300MiB   | pager | warm | capture                                      |     105.408 [102.896..136.664] |     105.817 [102.078..106.934] |    1.004 | 
+2GiB/300MiB   | pager | warm | write a quarter of the disk, 64 MiB at most  |        14.206 [13.727..14.550] |        15.848 [15.461..18.250] |    1.116 | 
+2GiB/300MiB   | pager | warm | capture again                                |     152.451 [151.205..154.269] |     151.769 [149.892..153.832] |    0.996 | 
+2GiB/300MiB   | pager | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.7 MiB, lazy 124.7 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 1200, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+load average at end: 8.15 6.81 5.51 3/8118 2381362
 ```
