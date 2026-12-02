@@ -2147,6 +2147,16 @@ impl DataService {
             incarnation: grant.incarnation,
             epoch: grant.epoch.0,
         };
+        // The fence is read from what the group committed: a leader resyncs first, as it does
+        // before any write, and another member catches up with its log and can only accept a
+        // grant that raises nothing (its commit of a raise is refused with `NotLeader`).
+        if self.log.is_replicated() {
+            if self.log.is_leader() {
+                self.ensure_leader_synced()?;
+            } else {
+                self.sync_from_log()?;
+            }
+        }
         let cell = self.fence_cell(job_id);
         let _gate = self
             .fenced_session_gate
@@ -2541,12 +2551,9 @@ impl DataService {
                 GrantRule::Never => Err(DataError::Unauthorized(format!(
                     "{opcode:?} is not available under a job's grant"
                 ))),
-                _ => grant
-                    .check_live(self.clock.now_ms())
-                    .inspect_err(|_| {
-                        self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
-                    })
-                    .and_then(|()| self.check_grant_fence(grant)),
+                _ => grant.check_live(self.clock.now_ms()).inspect_err(|_| {
+                    self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
+                }),
             };
             if let Err(err) = refused {
                 return (Err(err), req_payload);
@@ -2587,6 +2594,13 @@ impl DataService {
                     return (Err(err), req_payload);
                 }
             }
+        }
+        // After the resync above, so a member that has just taken over compares with the fence
+        // the group committed and not with the one it last applied.
+        if let Caller::Job(grant) = caller
+            && let Err(err) = self.check_grant_fence(grant)
+        {
+            return (Err(err), req_payload);
         }
 
         // Zero-copy fast path for RingAppend and QueuePut (transfers `req_payload` into Arc

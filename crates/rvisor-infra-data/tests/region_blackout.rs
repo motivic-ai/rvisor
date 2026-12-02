@@ -20,13 +20,15 @@ use std::time::{Duration, Instant};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataRaftStateMachine, DataServer,
-    DataServerHandle, DataService, DataServiceConfig, DurabilityMode, JobId, ListenEndpoint,
-    LocalWalDataLog, LockMode, ManualClock, ObjectKind, RaftDataLog, RegionHealth, SystemClock,
-    session_holder_id,
+    DataServerHandle, DataService, DataServiceConfig, DurabilityMode, JobFence, JobId,
+    ListenEndpoint, LocalWalDataLog, LockMode, ManualClock, ObjectKind, RaftDataLog, RegionHealth,
+    SystemClock, session_holder_id,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
 };
+use rvisor_infra_svid::{DataGrantIssuer, DataGrantKeyPair, DataGrantVerifier};
+use rvisor_protocol::{Attempt, DataGrant, PlacementEpoch};
 
 const SLOW_DISK_CHECK_QUORUM_MS: u64 = 5_000;
 const ELECTION_TIMEOUT_MIN_MS: u64 = 400;
@@ -81,6 +83,7 @@ where
 struct RaftReplica {
     raft: Arc<RaftNode<DataRaftStateMachine>>,
     raft_log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
+    svc: Arc<DataService>,
     server: Option<DataServerHandle>,
     client_addr: String,
     stopped: bool,
@@ -160,6 +163,7 @@ impl RaftCluster {
                 RaftReplica {
                     raft: node,
                     raft_log,
+                    svc,
                     server: Some(srv),
                     client_addr,
                     stopped: false,
@@ -262,6 +266,7 @@ impl RaftCluster {
             RaftReplica {
                 raft: node,
                 raft_log,
+                svc,
                 server: Some(srv),
                 client_addr,
                 stopped: false,
@@ -1545,4 +1550,84 @@ fn forwarded_write_whose_answer_is_lost_is_timeout_and_was_applied() {
     west_srv.shutdown();
     drop(relay);
     east_srv.shutdown();
+}
+
+/// A grant's raise is a committed record: the member that takes over reads the fence from the
+/// group's log before it admits a grant, and a member that does not lead raises nothing.
+#[test]
+fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
+    let mut cluster = RaftCluster::start_3node("grant-fence", 2_000_000);
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    for replica in cluster.replicas.values() {
+        assert!(
+            replica
+                .svc
+                .require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud")
+        );
+    }
+    let job = JobId::new(2, 9);
+    let signed = |epoch: u64| {
+        issuer
+            .issue(&DataGrant {
+                kid: 1,
+                job_id: job,
+                incarnation: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(epoch),
+                worker_id: 1,
+                not_after_unix_ms: u64::MAX / 2,
+                ephemeral_kinds: 0,
+                audience: "aud".into(),
+                namespace: "ns".into(),
+                entries: Vec::new(),
+            })
+            .unwrap()
+    };
+
+    let leader1 = cluster.wait_for_leader(Duration::from_secs(10));
+    // A member without its server applies nothing in the background, so what it knows of the
+    // fence below is what admitting a grant made it read.
+    for (id, replica) in cluster.replicas.iter_mut() {
+        if *id != leader1
+            && let Some(server) = replica.server.take()
+        {
+            server.shutdown();
+        }
+    }
+    let first = &cluster.replicas[&leader1].svc;
+    first.verify_grant(&signed(1)).expect("the first placement");
+    first
+        .verify_grant(&signed(2))
+        .expect("the second placement");
+
+    cluster.stop_node(leader1);
+    let leader2 = cluster.wait_for_leader(Duration::from_secs(10));
+    assert_ne!(leader2, leader1);
+    let next = &cluster.replicas[&leader2].svc;
+    let err = next.verify_grant(&signed(1)).unwrap_err();
+    assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
+    assert_eq!(
+        next.highest_fence(job),
+        Some(JobFence {
+            incarnation: 1,
+            epoch: 2
+        })
+    );
+    next.verify_grant(&signed(2))
+        .expect("the current placement");
+
+    // The member that does not lead reads the committed fence too, and raises nothing.
+    let follower = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != leader1 && id != leader2)
+        .unwrap();
+    let other = &cluster.replicas[&follower].svc;
+    let err = other.verify_grant(&signed(1)).unwrap_err();
+    assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
+    other
+        .verify_grant(&signed(2))
+        .expect("the current placement");
+    let err = other.verify_grant(&signed(3)).unwrap_err();
+    assert!(matches!(err, DataError::NotLeader { .. }), "{err:?}");
 }
