@@ -2131,7 +2131,8 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         assert_eq!(stats.collected, 2);
         assert_eq!(stats.rescued, 0);
 
-        // `b` is gone; `a` has lost its queued rights and waits for the poll pin only.
+        // `b` is gone; `a` has lost its queued rights and its last reference, so it is dead
+        // and waits for the poll pin only.
         assert_eq!(sb.net.unix().live_count(), 1);
         sb.assert_abstract_still_bound(b"gate_ep_a");
         sb.assert_abstract_rebindable(b"gate_ep_b");
@@ -2141,7 +2142,7 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
             let pa = sb.vfs.file_table().pin_counts(&pin, fh_a).unwrap();
             assert_eq!(
                 (pa.external_pins, pa.inflight_count, pa.poll_pins, pa.dead),
-                (0, 0, 1, false)
+                (0, 0, 1, true)
             );
         }
 
@@ -2222,19 +2223,20 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         assert_eq!(stats.collected, 2);
         sb.drain_hitlist(&mut deferred);
 
-        // `fh_a` was NEVER marked dead out of band; only the poll pin is left on it.
+        // The collection did not kill `fh_a`: the drop of its last in-flight reference marked
+        // it dead, and only the poll pin is left on it.
         {
             let pin = sb.thread.pin();
             let pa = sb.vfs.file_table().pin_counts(&pin, fh_a).unwrap();
             assert_eq!(
                 (pa.external_pins, pa.inflight_count, pa.poll_pins, pa.dead),
-                (0, 0, 1, false)
+                (0, 0, 1, true)
             );
         }
         assert_eq!(sb.net.unix().live_count(), 1);
         sb.assert_pipe_eof(pr);
 
-        // Dropping `fh_a`'s poll pin hits ordinary `ReleaseNow` -> `fh_a` gone!
+        // Dropping `fh_a`'s poll pin releases it.
         let runs_before_unpin = sb.net.unix_gc_counters().collections_run;
         sb.vfs.unpin_file_poll(&sb.thread, fh_a);
         assert_eq!(sb.net.unix().live_count(), 0);

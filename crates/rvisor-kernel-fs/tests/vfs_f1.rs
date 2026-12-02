@@ -2665,11 +2665,12 @@ fn poll_pins_are_counted_apart_and_the_description_is_released_exactly_once() {
     assert_eq!(counts(h), Some((1, 0, 0, false)));
     assert_eq!(released(), 0);
 
-    // B. The poll pin is the last reference: `close` does not release under the poller,
-    // the poll unpin does, once.
+    // B. The poll pin is the last reference: `close` does not release under the poller and
+    // no later readiness check can pin, so the poll unpin releases, once.
     assert_eq!(pin_poll(h), PollPin::Pinned);
     vfs.close(&thread, &fds, fd).unwrap();
-    assert_eq!(counts(h), Some((0, 0, 1, false)));
+    assert_eq!(counts(h), Some((0, 0, 1, true)));
+    assert_eq!(pin_poll(h), PollPin::Gone);
     assert_eq!(released(), 0);
     {
         let pin = thread.pin();
@@ -2730,7 +2731,8 @@ fn poll_pins_are_counted_apart_and_the_description_is_released_exactly_once() {
             FileDescDropAction::Alive
         );
     }
-    assert_eq!(counts(h), Some((0, 0, 1, false)));
+    assert_eq!(counts(h), Some((0, 0, 1, true)));
+    assert_eq!(pin_poll(h), PollPin::Gone);
     assert_eq!(released(), 2);
     vfs.unpin_file_poll(&thread, h);
     assert_eq!(released(), 3);

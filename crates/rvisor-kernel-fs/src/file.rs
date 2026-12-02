@@ -147,8 +147,8 @@ pub enum FileDescDropAction {
     Alive,
     /// `external_pins` just dropped to `0` while `inflight_count > 0`: now a GC candidate!
     BecameGcCandidate,
-    /// The last reference of any kind was dropped (or the last poll pin of a description the
-    /// collector killed) and `FILE_DESC_DEAD` is set:
+    /// The last reference was dropped with no poll pin held, or the last poll pin of a dead
+    /// description was, and `FILE_DESC_DEAD` is set:
     /// caller MUST invoke [`FileDescriptionTable::finish_release`] outside all locks!
     ReleaseNow,
 }
@@ -422,9 +422,10 @@ impl FileDescriptionTable {
         }
     }
 
-    /// Decrement `external_pins` atomically. Returns [`FileDescDropAction::ReleaseNow`]
-    /// **at most once** — only when this call transitions `FILE_DESC_DEAD` from `0 -> 1`
-    /// because both `external_pins` and `inflight_count` hit zero — or
+    /// Decrement `external_pins` atomically. When both `external_pins` and `inflight_count`
+    /// hit zero this call transitions `FILE_DESC_DEAD` from `0 -> 1`, so no poll pin lands
+    /// afterwards, and returns [`FileDescDropAction::ReleaseNow`] **at most once**, unless a
+    /// poll pin is held: then the last poll unpin releases. Returns
     /// [`FileDescDropAction::BecameGcCandidate`] if `!dead && external_pins == 0 && inflight_count > 0`.
     pub fn unpin_external(
         &self,
@@ -444,8 +445,9 @@ impl FileDescriptionTable {
             let was_dead = (cur & FILE_DESC_DEAD_BIT) != 0;
             let new_ext = ext - 1;
             let inflight = inflight_of(cur);
-            let claim_release = !was_dead && new_ext == 0 && inflight == 0 && poll_of(cur) == 0;
-            let next = if claim_release {
+            let last = !was_dead && new_ext == 0 && inflight == 0;
+            let claim_release = last && poll_of(cur) == 0;
+            let next = if last {
                 (cur - 1) | FILE_DESC_DEAD_BIT
             } else {
                 cur - 1
@@ -495,9 +497,9 @@ impl FileDescriptionTable {
     }
 
     /// Decrement `inflight_count` (e.g., when dropping a queued `SCM_RIGHTS` message).
-    /// Returns [`FileDescDropAction::ReleaseNow`] **at most once** — only when
-    /// `FILE_DESC_DEAD` was not already set (e.g. by [`Self::try_gc_kill`]) and
-    /// total references hit zero.
+    /// When `FILE_DESC_DEAD` was not already set (e.g. by [`Self::try_gc_kill`]) and both
+    /// counts hit zero, sets it and returns [`FileDescDropAction::ReleaseNow`] **at most
+    /// once**, unless a poll pin is held: then the last poll unpin releases.
     pub fn remove_inflight(
         &self,
         pin: &OnlinePin<'_>,
@@ -516,8 +518,9 @@ impl FileDescriptionTable {
             let was_dead = (cur & FILE_DESC_DEAD_BIT) != 0;
             let new_inflight = inflight - 1;
             let ext = cur & EXT_PIN_MASK;
-            let claim_release = !was_dead && ext == 0 && new_inflight == 0 && poll_of(cur) == 0;
-            let next = if claim_release {
+            let last = !was_dead && ext == 0 && new_inflight == 0;
+            let claim_release = last && poll_of(cur) == 0;
+            let next = if last {
                 (cur - INFLIGHT_ONE) | FILE_DESC_DEAD_BIT
             } else {
                 cur - INFLIGHT_ONE
@@ -618,8 +621,8 @@ impl FileDescriptionTable {
     }
 
     /// Drop a poll pin. Returns [`FileDescDropAction::ReleaseNow`] **at most once**: when
-    /// this drop leaves no reference of any kind, or when it is the last poll pin of a
-    /// description the collector killed while it was being polled. Never
+    /// it is the last poll pin of a dead description, one whose last reference was dropped
+    /// or which the collector killed while it was being polled. Never
     /// [`FileDescDropAction::BecameGcCandidate`]: a poll pin was never a root.
     pub fn unpin_poll(
         &self,
@@ -636,21 +639,16 @@ impl FileDescriptionTable {
             if poll == 0 {
                 return FileDescDropAction::Alive;
             }
-            // A dead description with a poll pin is one `try_gc_kill` left for its pollers
-            // to release: the other drops set the bit only with no poll pin held, and no
-            // poll pin is taken once it is set.
-            let was_dead = (cur & FILE_DESC_DEAD_BIT) != 0;
-            let unreferenced = (cur & EXT_PIN_MASK) == 0 && inflight_of(cur) == 0;
-            let claim_release = poll == 1 && (was_dead || unreferenced);
-            let next = if claim_release {
-                (cur - POLL_ONE) | FILE_DESC_DEAD_BIT
-            } else {
-                cur - POLL_ONE
-            };
-            match hot
-                .pin_word
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
+            // A dead description with a poll pin was left for its pollers to release, by
+            // the drop of its last reference or by `try_gc_kill`. No poll pin is taken once
+            // the bit is set, so the count only falls from here.
+            let claim_release = poll == 1 && (cur & FILE_DESC_DEAD_BIT) != 0;
+            match hot.pin_word.compare_exchange_weak(
+                cur,
+                cur - POLL_ONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => {
                     if claim_release {
                         return FileDescDropAction::ReleaseNow;
