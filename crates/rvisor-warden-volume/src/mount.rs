@@ -2911,6 +2911,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             let mut entry = InodeCacheEntry::new(di.attr.clone(), Vec::new());
             entry.local_size = di.local_size;
             entry.dirty_mtime_unix_ms = di.dirty_mtime_unix_ms;
+            if di.dirty_extents.is_empty() {
+                // `export_mount_state` emits a `SnapshotDirtyInode` only when
+                // `entry.has_unpublished_state()`, so an empty `dirty_extents` list unambiguously
+                // identifies a size-only unpublished inode even if its directory lease was
+                // revoked before snapshot or during `restore_resume`.
+                entry.unpublished_size = true;
+            }
             for de in &di.dirty_extents {
                 let mut page_buf = vec![0u8; PAGE_SIZE];
                 let copy_len = de.data.len().min(PAGE_SIZE);
@@ -3333,7 +3340,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
         // Check whether any dirty pages or an orphaned unpublished size marker exist and whether
         // we hold a lease.
-        let (has_dirty, unpublished_size, existing_epoch) = {
+        let (has_dirty, unpublished_size, unlinked, existing_epoch) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = cache.inodes.get(&inode) else {
                 return Ok(PublishStats::default());
@@ -3341,15 +3348,17 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             (
                 entry.has_dirty_data(),
                 entry.unpublished_size,
+                entry.unlinked,
                 entry.lease.map(|l| l.epoch),
             )
         };
         if !has_dirty {
-            if unpublished_size {
+            if unpublished_size && !unlinked {
                 // This file's size was set locally under a directory lease that was lost before
                 // the file was ever published. Never send a size-changing RPC for it; leave
                 // `unpublished_size` set so `sync_mount` / `flush_all_and_release_idle` report
-                // the lost inode.
+                // the lost inode. Locally unlinked files still pending in an intact batch keep
+                // `unpublished_size` until `flush_dir_batch` commits `CreateFile`, so skip them.
                 return Err(VolumeClientError::InconsistentState(format!(
                     "inode {inode} has unpublished local size after directory lease loss"
                 )));

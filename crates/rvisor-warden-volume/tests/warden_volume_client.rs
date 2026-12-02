@@ -694,6 +694,7 @@ impl MockVolumeServer {
                         if off + ext.len > s {
                             let keep = s - off;
                             ext.len = keep;
+                            ext.version = ext.version.saturating_add(1);
                             if let ExtentBacking::Blob(ref mut slice) = ext.backing {
                                 slice.len = keep as u32;
                             }
@@ -12444,4 +12445,418 @@ fn dir_lease_failed_batch_retry_after_truncate_zero_and_unlink() {
             Err(VolumeClientError::NotFound(_))
         ));
     }
+}
+
+// ---------------------------------------------------------------------------
+// PR #1865 second-review regression tests
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Review2RevokeSeq {
+    /// Sequence A: directory lease is revoked while suspended / during `restore_resume`.
+    WhileSuspended,
+    /// Sequence B: directory lease is already revoked before `export_mount_state`.
+    BeforeSnapshot,
+}
+
+fn assert_restore_resume_revoked_dir_lease_size_only(seq: Review2RevokeSeq, base_vol_id: u64) {
+    let mut next_vol_id = base_vol_id;
+
+    for keep_open in [false, true] {
+        // 1. Single-file comparison: dirty-pages file vs size-only file through the exact
+        //    same revoked-batch resume sequence.
+        for size_only in [false, true] {
+            let vol_id = next_vol_id;
+            next_vol_id += 1;
+            let srv = MockVolumeServer::new(vol_id);
+            let blobs = MockBlobStore::new();
+            let mount_a = SharedVolumeMount::mount(
+                MountConfig::new(vol_id, JobId::new(1, 1), PlacementEpoch(1)),
+                Arc::clone(&srv),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+
+            mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+            let name = if size_only {
+                "lost_size_only.bin"
+            } else {
+                "lost_dirty_pages.bin"
+            };
+            let f = mount_a.create(ROOT_INODE, name, 0o644, 0, 0).unwrap();
+            let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+            if size_only {
+                mount_a.truncate(f.inode, 4096).unwrap();
+            } else {
+                mount_a.write(ha, 0, &[0xABu8; 4096]).unwrap();
+            }
+            if !keep_open {
+                mount_a.close(ha).unwrap();
+            }
+
+            if seq == Review2RevokeSeq::BeforeSnapshot {
+                srv.force_revoke_dir_lease(ROOT_INODE);
+                let pre_err = mount_a
+                    .sync_mount()
+                    .expect_err("sync_mount before snapshot must fail after dir lease loss");
+                let pre_msg = pre_err.to_string();
+                assert!(
+                    pre_msg.contains("1 dirty inode(s) still unpublished")
+                        && pre_msg.contains("1 batched dir op(s) discarded"),
+                    "seq={seq:?} open={keep_open} size_only={size_only}: unexpected pre-snapshot sync error: {pre_msg}"
+                );
+                assert!(mount_a.has_unpublished_state(f.inode));
+            }
+
+            let snap = mount_a.export_mount_state();
+            if seq == Review2RevokeSeq::BeforeSnapshot {
+                assert!(snap.held_dir_leases.is_empty());
+            } else {
+                assert_eq!(snap.held_dir_leases.len(), 1);
+            }
+            assert!(
+                snap.dirty_inodes
+                    .iter()
+                    .any(|d| d.inode == f.inode && d.dirty_extents.is_empty() == size_only),
+                "seq={seq:?} open={keep_open} size_only={size_only}: unexpected snapshot dirty_inodes"
+            );
+
+            let encoded = snap.encode().unwrap();
+            let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
+            assert_eq!(decoded, snap);
+
+            if seq == Review2RevokeSeq::WhileSuspended {
+                srv.force_revoke_dir_lease(ROOT_INODE);
+            }
+
+            let (resumed, revoked) = SharedVolumeMount::restore_resume(
+                &decoded,
+                PlacementEpoch(2),
+                Arc::clone(&srv),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+            if seq == Review2RevokeSeq::WhileSuspended {
+                assert!(
+                    revoked.iter().any(|r| matches!(
+                        r,
+                        HeldLease::Dir { dir_inode, .. } if *dir_inode == ROOT_INODE
+                    )),
+                    "seq={seq:?} open={keep_open} size_only={size_only}: expected revoked dir lease"
+                );
+            } else {
+                assert!(revoked.is_empty());
+                assert!(resumed.discarded_data_error().is_none());
+            }
+
+            let truncates_before = count_truncates_on(&srv, f.inode);
+
+            assert!(
+                resumed.has_unpublished_state(f.inode),
+                "seq={seq:?} open={keep_open} size_only={size_only}: resumed mount must keep unpublished state"
+            );
+
+            let sync_err = resumed.sync_mount().expect_err(&format!(
+                "seq={seq:?} open={keep_open} size_only={size_only}: sync_mount must fail"
+            ));
+            let sync_msg = sync_err.to_string();
+            assert!(
+                sync_msg.contains("1 dirty inode(s) still unpublished"),
+                "seq={seq:?} open={keep_open} size_only={size_only}: expected 1 unpublished inode, got: {sync_msg}"
+            );
+
+            assert!(
+                resumed.flush_all_and_release_idle().is_err(),
+                "seq={seq:?} open={keep_open} size_only={size_only}: flush_all_and_release_idle must fail"
+            );
+
+            assert!(
+                resumed.fsync_file(f.inode).is_err(),
+                "seq={seq:?} open={keep_open} size_only={size_only}: fsync_file must fail"
+            );
+
+            if keep_open {
+                assert!(
+                    resumed.close(ha).is_err(),
+                    "seq={seq:?} open={keep_open} size_only={size_only}: close must fail"
+                );
+            }
+
+            assert!(
+                resumed.has_unpublished_state(f.inode),
+                "seq={seq:?} open={keep_open} size_only={size_only}: unpublished state must remain recorded"
+            );
+            if size_only {
+                assert_eq!(
+                    count_truncates_on(&srv, f.inode),
+                    truncates_before,
+                    "seq={seq:?} open={keep_open}: must never send Truncate for lost size-only file"
+                );
+            }
+        }
+
+        // 2. Both a size-only file and a dirty-pages file in the SAME revoked batch:
+        //    after resume, both are reported as lost unpublished inodes.
+        let vol_id = next_vol_id;
+        next_vol_id += 1;
+        let srv = MockVolumeServer::new(vol_id);
+        let blobs = MockBlobStore::new();
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(vol_id, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let f_size = mount_a
+            .create(ROOT_INODE, "same_batch_size_only.bin", 0o644, 0, 0)
+            .unwrap();
+        let h_size = mount_a
+            .open(f_size.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_a.truncate(f_size.inode, 4096).unwrap();
+
+        let f_dirty = mount_a
+            .create(ROOT_INODE, "same_batch_dirty_pages.bin", 0o644, 0, 0)
+            .unwrap();
+        let h_dirty = mount_a
+            .open(f_dirty.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_a.write(h_dirty, 0, &[0xCDu8; 4096]).unwrap();
+
+        if !keep_open {
+            mount_a.close(h_size).unwrap();
+            mount_a.close(h_dirty).unwrap();
+        }
+
+        if seq == Review2RevokeSeq::BeforeSnapshot {
+            srv.force_revoke_dir_lease(ROOT_INODE);
+            let pre_err = mount_a
+                .sync_mount()
+                .expect_err("pre-snapshot sync_mount must fail for revoked 2-file batch");
+            let pre_msg = pre_err.to_string();
+            assert!(
+                pre_msg.contains("2 dirty inode(s) still unpublished")
+                    && pre_msg.contains("2 batched dir op(s) discarded"),
+                "same-batch seq={seq:?} open={keep_open}: unexpected pre-snapshot error: {pre_msg}"
+            );
+        }
+
+        let snap = mount_a.export_mount_state();
+        let decoded = VolumeMountSnapshot::decode(&snap.encode().unwrap()).unwrap();
+        if seq == Review2RevokeSeq::WhileSuspended {
+            srv.force_revoke_dir_lease(ROOT_INODE);
+        }
+
+        let (resumed, _revoked) = SharedVolumeMount::restore_resume(
+            &decoded,
+            PlacementEpoch(2),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let truncates_before = count_truncates_on(&srv, f_size.inode);
+        assert!(
+            resumed.has_unpublished_state(f_size.inode),
+            "same-batch seq={seq:?} open={keep_open}: size-only file must remain unpublished"
+        );
+        assert!(
+            resumed.has_unpublished_state(f_dirty.inode),
+            "same-batch seq={seq:?} open={keep_open}: dirty-pages file must remain unpublished"
+        );
+
+        let sync_err = resumed.sync_mount().expect_err(&format!(
+            "same-batch seq={seq:?} open={keep_open}: sync_mount must fail"
+        ));
+        let sync_msg = sync_err.to_string();
+        assert!(
+            sync_msg.contains("2 dirty inode(s) still unpublished"),
+            "same-batch seq={seq:?} open={keep_open}: expected 2 unpublished inodes, got: {sync_msg}"
+        );
+        assert!(resumed.flush_all_and_release_idle().is_err());
+        assert!(
+            resumed.fsync_file(f_size.inode).is_err(),
+            "same-batch seq={seq:?} open={keep_open}: fsync_file(f_size) must fail"
+        );
+        assert!(
+            resumed.fsync_file(f_dirty.inode).is_err(),
+            "same-batch seq={seq:?} open={keep_open}: fsync_file(f_dirty) must fail"
+        );
+        if keep_open {
+            assert!(
+                resumed.close(h_size).is_err(),
+                "same-batch seq={seq:?} open={keep_open}: close(h_size) must fail"
+            );
+            assert!(
+                resumed.close(h_dirty).is_err(),
+                "same-batch seq={seq:?} open={keep_open}: close(h_dirty) must fail"
+            );
+        }
+        assert_eq!(count_truncates_on(&srv, f_size.inode), truncates_before);
+    }
+}
+
+#[test]
+fn review2_restore_resume_dir_lease_revoked_while_suspended_size_only() {
+    assert_restore_resume_revoked_dir_lease_size_only(Review2RevokeSeq::WhileSuspended, 430);
+}
+
+#[test]
+fn review2_restore_resume_dir_lease_revoked_before_snapshot_size_only() {
+    assert_restore_resume_revoked_dir_lease_size_only(Review2RevokeSeq::BeforeSnapshot, 440);
+}
+
+#[test]
+fn review2_unlinked_open_size_only_dir_lease_file_fsync_before_flush() {
+    // Mount `fsync_file` (and `fsync`) on an open, locally unlinked size-only file under an
+    // intact directory lease must succeed (as on `main`), then batch flush commits CreateFile
+    // (size=4096) + Unlink and close succeeds.
+    let srv = MockVolumeServer::new(450);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(450, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(450, JobId::new(1, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let f = mount_a
+        .create(ROOT_INODE, "unlinked_fsync.bin", 0o644, 0, 0)
+        .unwrap();
+    let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_a.truncate(f.inode, 4096).unwrap();
+    mount_a
+        .unlink(ROOT_INODE, "unlinked_fsync.bin", false)
+        .unwrap();
+
+    mount_a
+        .fsync_file(f.inode)
+        .expect("fsync_file on open unlinked size-only dir-lease file must succeed");
+    mount_a
+        .fsync(ha)
+        .expect("fsync on open unlinked size-only dir-lease file must succeed");
+    assert!(
+        mount_a.has_unpublished_state(f.inode),
+        "unpublished_size marker must stay intact until the batch commits"
+    );
+
+    assert_eq!(mount_a.sync_mount().unwrap(), 2);
+    assert!(!mount_a.has_unpublished_state(f.inode));
+
+    let committed_ops = srv
+        .rpc_log()
+        .into_iter()
+        .rev()
+        .find_map(|r| match r.request {
+            VolumeRequest::PublishDirBatch { ops, .. } => Some(ops),
+            _ => None,
+        })
+        .expect("must have committed PublishDirBatch");
+    assert!(committed_ops.iter().any(|op| matches!(
+        op,
+        DirBatchOp::CreateFile { inode, size, extents, .. }
+            if *inode == f.inode && *size == 4096 && extents.is_empty()
+    )));
+    assert!(committed_ops.iter().any(|op| matches!(
+        op,
+        DirBatchOp::Unlink { parent, name, is_dir: false }
+            if *parent == ROOT_INODE && name == "unlinked_fsync.bin"
+    )));
+
+    mount_a.close(ha).unwrap();
+    mount_a.flush_all_and_release_idle().unwrap();
+    assert!(matches!(
+        mount_b.lookup(ROOT_INODE, "unlinked_fsync.bin"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        mount_b.getattr(f.inode),
+        Err(VolumeClientError::NotFound(_))
+    ));
+}
+
+#[test]
+fn review2_unlinked_open_size_only_dir_lease_file_unlock_before_flush() {
+    // Mount `unlock` after `lock` on an open, locally unlinked size-only file under an intact
+    // directory lease must NOT fail in `publish_inode_internal` with "directory lease loss":
+    // like on `main`, `publish_inode_internal` succeeds and `unlock` reaches `VolumeRequest::Lock`
+    // (which returns `NotFound` because CreateFile is still batched); then batch flush commits
+    // CreateFile + Unlink and close succeeds.
+    let srv = MockVolumeServer::new(451);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(451, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(451, JobId::new(1, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let f = mount_a
+        .create(ROOT_INODE, "unlinked_unlock.bin", 0o644, 0, 0)
+        .unwrap();
+    let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_a.truncate(f.inode, 4096).unwrap();
+    mount_a
+        .unlink(ROOT_INODE, "unlinked_unlock.bin", false)
+        .unwrap();
+
+    // `lock` has no dir-lease fast path and hits the service while CreateFile is still batched.
+    assert!(matches!(
+        mount_a.lock(f.inode, 77, LockKind::Exclusive, 0, 4096),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    let unlock_res = mount_a.unlock(f.inode, 77, 0, 4096);
+    assert!(
+        matches!(unlock_res, Err(VolumeClientError::NotFound(_))),
+        "unlock must pass publish_inode_internal cleanly and reach Lock RPC (NotFound), not fail with dir-lease loss; got: {unlock_res:?}"
+    );
+    assert!(
+        srv.rpc_log().iter().any(|r| matches!(
+            r.request,
+            VolumeRequest::Lock { inode, owner: 77, kind: LockKind::Unlock, .. } if inode == f.inode
+        )),
+        "unlock must reach VolumeRequest::Lock(Unlock) instead of aborting in publish_inode_internal"
+    );
+    assert!(
+        mount_a.has_unpublished_state(f.inode),
+        "unpublished_size marker must stay intact until the batch commits"
+    );
+
+    assert_eq!(mount_a.sync_mount().unwrap(), 2);
+    assert!(!mount_a.has_unpublished_state(f.inode));
+    mount_a.close(ha).unwrap();
+    mount_a.flush_all_and_release_idle().unwrap();
+    assert!(matches!(
+        mount_b.lookup(ROOT_INODE, "unlinked_unlock.bin"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        mount_b.getattr(f.inode),
+        Err(VolumeClientError::NotFound(_))
+    ));
 }

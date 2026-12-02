@@ -462,6 +462,7 @@ impl SharedMockVolumeServer {
                         if off + ext.len > sz {
                             let keep = sz - off;
                             ext.len = keep;
+                            ext.version = ext.version.saturating_add(1);
                             if let rvisor_warden_volume::ExtentBacking::Blob(ref mut slice) =
                                 ext.backing
                             {
@@ -6637,5 +6638,46 @@ fn vfs_dir_lease_truncate_only_lseek_and_append_before_flush() {
         path,
         &expected,
         "vfs dir_lease truncate-only lseek(SEEK_END) + O_APPEND before flush",
+    );
+}
+
+#[test]
+fn vfs_review2_unlinked_open_size_only_dir_lease_file_fsync_before_flush() {
+    let server = SharedMockVolumeServer::new(506);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+
+    let (mount_a, handle_a) =
+        vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 506, JobId::new(1, 1));
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 506, JobId::new(1, 2));
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let path = b"/vol/unlinked_size_only_fsync.bin";
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            path,
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .ftruncate(&sb_a.thread, &sb_a.fds, fd, 4096)
+        .unwrap();
+    sb_a.vfs.unlink(&sb_a.thread, sb_a.ctx, path).unwrap();
+
+    sb_a.vfs
+        .fsync(&sb_a.thread, &sb_a.fds, fd as i32, false)
+        .expect("vfs fsync on open unlinked size-only dir-lease file must succeed");
+
+    assert_eq!(handle_a.volume_fs().sync_mount().unwrap(), 2);
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+    assert_eq!(
+        sb_b.vfs.stat(&sb_b.thread, sb_b.ctx, path).unwrap_err(),
+        Errno::ENOENT
     );
 }
