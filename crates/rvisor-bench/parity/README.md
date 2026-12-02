@@ -24,8 +24,8 @@ reference), `modal`, and `rvisor`.
     adapter for unit tests and local dry runs without external services.
   - `sweep.py`: paired sweep runner that invokes `driver.py` as a child process
     once per `(scenario, rung, repeat, provider)`, alternates provider order
-    across repeats, climbs offered-load ladders, and writes `runs.jsonl` and
-    `table.md`.
+    across repeats, climbs offered-load ladders, and writes `sweep.json`,
+    `runs.jsonl` and `table.md`.
   - `test_parity.py`, `test_sweep.py`: unit tests against an in-memory fake
     `modal` module, end-to-end driver tests, and sweep tests against
     `memory-shared`.
@@ -63,7 +63,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B crates/rvisor-bench/parity/sweep.py \
 # Paired sweep against live rvisor and hosted Modal
 PYTHONDONTWRITEBYTECODE=1 python3 -B crates/rvisor-bench/parity/sweep.py \
   --provider rvisor:--urls=127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
-  --provider modal:--modal-environment=main \
+  --provider modal:--modal-environment=ENVIRONMENT \
   --scenarios D1,D2,D3,D4,Q1,Q2,Q5 --repeats 3 --duration 8 --out ./parity-sweep-live
 ```
 
@@ -81,44 +81,94 @@ whole token survives `sh`, `bash`, and `zsh` without quoting.
 
 ### Scenarios and Stop Rule
 
-The declarative scenario table in `sweep.py` covers `D1`–`D4`, `Q1`, `Q2`, and
-`Q5` from issue #1874 (`Q1` and `Q2` run both `--queue-ack explicit` and
-`--queue-ack auto` on `rvisor`, while single-mode providers such as `modal` and
-`memory-shared` run once in their native `auto` / `one_call` mode). `Q3` and
-`Q4` are not yet expressible by `driver.py` / `sweep.py` and are always listed
-under `## Not Run` in `table.md`.
+The scenario table in `sweep.py` is the data lead's from issue #1874: `D1`–`D4`,
+`Q1`, `Q2` and `Q5` run. `Q1`, `Q2` and `Q5` run both `--queue-ack explicit` and
+`--queue-ack auto` on `rvisor`; a provider with one removal mode (`modal`,
+`memory-shared`) runs once, in its `auto` / `one_call` mode. `Q3` and `Q4` cannot
+be expressed by `driver.py` yet and are always listed under `## Not Run`.
+Scenarios run in table order whatever order `--scenarios` names them in.
 
 For each rung, all repeats (`seeds 1..N`) finish before the next rung starts,
-and which provider runs first alternates from repeat to repeat. For ladder
-scenarios (`D2`, `D4`, `Q2`), per-client rate doubles on each rung up to
-`--max-rungs` (default `8`) and stops after the first rung at which either
-provider's:
+and which provider runs first alternates from repeat to repeat. In a ladder
+(`D2`, `D4`, `Q2`) the per-client rate doubles on each rung, up to
+`--max-rungs`, and the ladder stops after the first rung at which, for either
+provider:
 
-1. median achieved steps/s across clean repeats is below **95%** of offered
+1. any repeat failed (see "A clean run" below), **or**
+2. the median over repeats of achieved steps/s is below **95%** of offered
    steps/s (`clients * rate`), **or**
-2. median scheduled-step p99 (`intended_latency_p99_ms`) exceeds one client's
-   arrival interval (`1000 / rate_per_client` ms), **or**
-3. zero clean (`exit=0`) repeats completed.
+3. the median over repeats of each run's scheduled-step p99
+   (`intended_latency_p99_ms`) exceeds one client's arrival interval
+   (`1000 / rate_per_client` ms).
 
-That stopping rung is marked as `first not sustained` and the prior rung as
-`last sustained`.
+That rung is `first not sustained` and the one before it `last sustained`. A
+rung with a failed repeat is never sustained, so it cannot be a provider's
+last sustained rung and cannot give `D3` its rate.
+
+`D3` runs at the highest `D2` rate that both providers sustained at 16 clients.
+If `D2` ran and no rung was sustained by both, `D3` is a `## Not Run` row with
+that reason. If `D2` is not in the sweep, `D3` runs at a rate the sweep chose.
+
+**Chosen by the sweep.** Issue #1874 leaves these open; `table.md` prints the
+same list under its header so nobody takes them for the scenario author's:
+
+- 5 steps/s per client as "light" (`D1`, `Q1`, `Q5`) and as the first rung of every ladder
+- 95% of offered as the lowest achieved rate that counts as keeping up
+- 8 rungs as the default cap of a ladder (`--max-rungs`)
+- 8 s of offered work per run as the default (`--duration`)
+- 10 steps/s per client for `D3` when `D2` is not in the sweep
+- the median over a rung's repeats as the figure the stop rule reads
+
+**Not reported**, though the issue asks for them, and listed under
+`## Not Reported` in every table: `Q2`'s backlog at the end of a step and its
+drain time, `Q5`'s first read after the revision switch, and p99.9 per
+operation. `driver.py` does not record them.
+
+### A clean run
+
+One rule decides it, for the table, the ladder and the exit status: the driver
+exited `0` within the timeout and printed exactly one `RESULT` line that has
+`achieved_rate`, `intended_latency_p99_ms`, `ok`, `rejected`, `ambiguous` and
+`violations` as finite numbers, with `violations=0`. Any other run is a failed
+run: it gets its own row with the reason (`exit=3`, `exit=1 (violations=2)`,
+`exit=0 (2 RESULT lines)`, `timed out`, ...), it is never averaged into the
+clean repeats, and it is never dropped.
+
+### Output Files
+
+- `sweep.json`: what was asked for (providers with their extra arguments,
+  scenarios, repeats, duration, rung cap, threshold, timeouts, Python version),
+  when it started and ended, whether it was interrupted, its exit status, and
+  any series it skipped with the reason. Written at the start and completed at
+  the end, so a sweep that was killed leaves one without an end time.
+- `runs.jsonl`: one record per driver run, in run order, with the load it was
+  given, its `RESULT` fields, per-operation latencies from its `summary.json`
+  and `problem` (`null` for a clean run).
+- `runs/`: each run's own output directory.
+- `table.md`: rendered from `sweep.json` and `runs.jsonl` and from nothing
+  else. `sweep.py --render DIR` rewrites it from those two files without
+  running anything.
 
 ### `table.md` Columns and Exit Statuses
 
-- **Rung**: 1-based rung number (or `rung (rep R, seed S)` for individual non-zero runs).
+- **Rung**: 1-based rung number, or `rung (rep R, seed S)` on the row of one failed run.
 - **Provider**: provider name, with queue removal mode `(explicit/claim_ack)` or `(auto/one_call)` on queue scenarios.
-- **Offered steps/s**: total offered rate `clients * rate` with `clients×rate`.
-- **Achieved steps/s (med, min–max)**: median and min–max range of `achieved_rate` across clean (`exit=0`) repeats.
-- **Sched p99 / interval ms**: median scheduled-step p99 (`intended_latency_p99_ms`) beside one client's arrival interval (`1000 / rate` ms).
-- **Op latency ms (p50/p99/max)**: per-operation latency (`p50` median, `p99` median, and `max` across clean repeats) where reported by the driver.
-- **Rejected / Ambiguous**: total rejected and ambiguous operations across clean repeats.
-- **Checker (labels)**: total checker `violations` with `consistency` and `durability` labels beside it (plus `excused_missing` on queue scenarios when reported).
-- **Repeats**: clean repeats over total repeats (`k/N`); non-zero runs appear on their own rows with their exit status and are never dropped or averaged into clean repeats.
-- **Status**: `sustained`, `first not sustained (...)` / `not sustained (...)`, or the non-zero exit status.
+- **Offered steps/s**: total offered rate `clients * rate`, with `clients×rate`.
+- **Achieved steps/s (median of runs, min–max)**: over the clean repeats' `achieved_rate`.
+- **Sched p99, median of runs / interval ms**: the median over clean repeats of each run's scheduled-step p99, beside one client's arrival interval. It is not a percentile of the pooled samples: the driver reports each run's percentiles, not its samples.
+- **Op latency ms (median of runs' p50 / median of runs' p99 / max of runs' max)**: per operation, the same way.
+- **Rejected (sum) / Ambiguous (sum)**: totals over clean repeats.
+- **Checker (labels)**: total checker `violations` with the `consistency` and `durability` labels beside it (plus `excused_missing` on queue scenarios when reported).
+- **Clean repeats**: clean repeats over repeats run (`k/N`), or `failed` on a failed run's own row.
+- **Status**: `sustained`, `first not sustained (...)` / `not sustained (...)` with every reason, or the failed run's reason.
 
-`sweep.py` exits `0` only when every driver run exited `0` with zero violations,
-`1` on any non-zero driver exit, violation, timeout, or signal interruption, and
-`2` on bad arguments or a non-empty `--out` directory.
+`sweep.py` exits `0` only when every run was clean, `1` when any run was not or
+the sweep was interrupted, and `2` on bad arguments or a non-empty `--out`
+directory. A provider's extra arguments may not set what the sweep pairs
+(`--seed`, `--clients`, `--rate`, `--duration`, `--payload-bytes`, `--hot-keys`,
+`--queue-ack`, `--workload`) or what would break a run's isolation or timing
+(`--namespace`, `--out`, `--drain-timeout`, `--kill-client`, `--kill-after`,
+`--workloads-dir`); such a spec is refused with exit `2`.
 
 Optional spot-loss testing kills one client process mid-run with `SIGKILL`:
 

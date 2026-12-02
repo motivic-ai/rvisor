@@ -3,7 +3,8 @@
 Runs `driver.py` as a child process once per `(scenario, rung, repeat, provider)`
 without importing any provider adapter code, alternates provider order across
 repeats, climbs offered-load ladders until either provider fails to keep up,
-and writes `runs.jsonl` and `table.md`.
+and writes `sweep.json`, `runs.jsonl` and `table.md`. `table.md` is always rendered
+from the other two files, so `--render DIR` rewrites it without running anything.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import signal
 import statistics
@@ -31,6 +33,19 @@ RATE_KEEPUP_THRESHOLD = 0.95
 DEFAULT_REPEATS = 3
 DEFAULT_DURATION_S = 8.0
 DEFAULT_MAX_RUNGS = 8
+LIGHT_RATE = 5.0
+D3_RATE_WITHOUT_D2 = 10.0
+
+# Issue #1874 leaves these open. Every table prints them, so no reader takes them for the
+# scenario author's.
+CHOSEN_BY_SWEEP: tuple[str, ...] = (
+    f'{LIGHT_RATE:g} steps/s per client as "light" (D1, Q1, Q5) and as the first rung of every ladder',
+    f"{RATE_KEEPUP_THRESHOLD:.0%} of offered as the lowest achieved rate that counts as keeping up",
+    f"{DEFAULT_MAX_RUNGS} rungs as the default cap of a ladder (`--max-rungs`)",
+    f"{DEFAULT_DURATION_S:g} s of offered work per run as the default (`--duration`)",
+    f"{D3_RATE_WITHOUT_D2:g} steps/s per client for D3 when D2 is not in the sweep",
+    "the median over a rung's repeats as the figure the stop rule reads",
+)
 
 _PARITY_DIR = Path(__file__).resolve().parent
 _DEFAULT_DRIVER = _PARITY_DIR / "driver.py"
@@ -51,6 +66,11 @@ _RESERVED_DRIVER_FLAGS: frozenset[str] = frozenset(
         "--queue-ack",
         "--cleanup-namespace",
         "--_worker-config",
+        "--namespace",
+        "--drain-timeout",
+        "--kill-client",
+        "--kill-after",
+        "--workloads-dir",
     }
 )
 
@@ -83,6 +103,22 @@ _FLOAT_RESULT_KEYS: frozenset[str] = frozenset(
         "intended_latency_max_ms",
     }
 )
+# A run without every one of these, as a finite number, is a failed run.
+_REQUIRED_RESULT_KEYS: tuple[str, ...] = (
+    "achieved_rate",
+    "intended_latency_p99_ms",
+    "ok",
+    "rejected",
+    "ambiguous",
+    "violations",
+)
+
+# Asked for by issue #1874 and absent from the table.
+NOT_REPORTED: tuple[str, ...] = (
+    "Q2: the backlog at the end of a step and the time to drain it (`driver.py` does not record them)",
+    "Q5: the latency of the first read after the revision switch (`driver.py` does not record it)",
+    "p99.9 per operation (`driver.py` records p50, p99 and max)",
+)
 
 
 @dataclass(frozen=True)
@@ -103,9 +139,8 @@ class ScenarioSpec:
     not_run_reason: str | None = None
 
 
-# Single authoritative scenario table matching the data lead's table in issue #1874.
-# Chosen numbers where the issue left a figure open ("light", starting ladder rate,
-# standalone fallback rate for D3/Q4) are explicitly documented in README.md and reports.
+# The data lead's scenario table from issue #1874. Where it leaves a figure open the number
+# here is `LIGHT_RATE` or `D3_RATE_WITHOUT_D2`, both listed in `CHOSEN_BY_SWEEP`.
 SCENARIOS: dict[str, ScenarioSpec] = {
     "D1": ScenarioSpec(
         name="D1",
@@ -116,7 +151,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(None,),
         queue_ack_modes=(),
         ladder=False,
-        start_rate=5.0,
+        start_rate=LIGHT_RATE,
         rate_factor=1.0,
     ),
     "D2": ScenarioSpec(
@@ -128,7 +163,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(None,),
         queue_ack_modes=(),
         ladder=True,
-        start_rate=5.0,
+        start_rate=LIGHT_RATE,
         rate_factor=2.0,
     ),
     "D3": ScenarioSpec(
@@ -140,7 +175,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(None,),
         queue_ack_modes=(),
         ladder=False,
-        start_rate=10.0,
+        start_rate=D3_RATE_WITHOUT_D2,
         rate_factor=1.0,
         inherit_sustained_from=("D2", 16),
     ),
@@ -153,7 +188,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(1, 8),
         queue_ack_modes=(),
         ladder=True,
-        start_rate=5.0,
+        start_rate=LIGHT_RATE,
         rate_factor=2.0,
     ),
     "Q1": ScenarioSpec(
@@ -165,7 +200,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(None,),
         queue_ack_modes=("explicit", "auto"),
         ladder=False,
-        start_rate=5.0,
+        start_rate=LIGHT_RATE,
         rate_factor=1.0,
     ),
     "Q2": ScenarioSpec(
@@ -177,7 +212,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(None,),
         queue_ack_modes=("explicit", "auto"),
         ladder=True,
-        start_rate=5.0,
+        start_rate=LIGHT_RATE,
         rate_factor=2.0,
     ),
     "Q3": ScenarioSpec(
@@ -189,7 +224,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(None,),
         queue_ack_modes=("explicit", "auto"),
         ladder=True,
-        start_rate=5.0,
+        start_rate=LIGHT_RATE,
         rate_factor=2.0,
         not_run_reason=(
             "driver.py does not yet expose configurable put_many/get_many batch size (16) "
@@ -205,7 +240,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         hot_keys=(None,),
         queue_ack_modes=("explicit", "auto"),
         ladder=False,
-        start_rate=10.0,
+        start_rate=D3_RATE_WITHOUT_D2,
         rate_factor=1.0,
         inherit_sustained_from=("Q2", 8),
         not_run_reason=(
@@ -220,9 +255,9 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         client_counts=(8,),
         payload_bytes=(64,),
         hot_keys=(None,),
-        queue_ack_modes=("explicit",),
+        queue_ack_modes=("explicit", "auto"),
         ladder=False,
-        start_rate=5.0,
+        start_rate=LIGHT_RATE,
         rate_factor=1.0,
     ),
 }
@@ -315,7 +350,6 @@ class RungOutcome:
     offered_steps_s: float
     arrival_interval_ms: float
     variants: list[VariantRungOutcome]
-    stopped_ladder: bool
 
 
 @dataclass
@@ -437,23 +471,18 @@ def parse_scenarios(raw_list: Sequence[str]) -> list[ScenarioSpec]:
     if not tokens:
         tokens = ["all"]
 
-    selected: list[ScenarioSpec] = []
     seen: set[str] = set()
     for tok in tokens:
         if tok.lower() == "all":
-            for name in RUNNABLE_SCENARIOS:
-                if name not in seen:
-                    seen.add(name)
-                    selected.append(SCENARIOS[name])
+            seen.update(RUNNABLE_SCENARIOS)
             continue
         key = tok.upper()
         if key not in SCENARIOS:
             known = ", ".join(SCENARIOS.keys())
             raise ValueError(f"unknown scenario {tok!r} (known: {known}, or 'all')")
-        if key not in seen:
-            seen.add(key)
-            selected.append(SCENARIOS[key])
-    return selected
+        seen.add(key)
+    # Table order, whatever order they were named in: D3 must follow the D2 it takes its rate from.
+    return [spec for name, spec in SCENARIOS.items() if name in seen]
 
 
 def variants_for_provider(spec: ScenarioSpec, provider: ProviderSpec) -> list[VariantSpec]:
@@ -468,30 +497,59 @@ def variants_for_provider(spec: ScenarioSpec, provider: ProviderSpec) -> list[Va
     return [VariantSpec(provider=provider, queue_ack=mode, pass_queue_ack_flag=True) for mode in chosen]
 
 
-def parse_result_line(stdout: str) -> dict[str, Any] | None:
-    """Parse the final `RESULT k=v ...` line emitted by `driver.py`."""
+def parse_result_line(stdout: str) -> tuple[dict[str, Any], str | None]:
+    """Parse the one `RESULT k=v ...` line of a driver run.
+
+    Returns the fields and, when the run cannot be scored from them, why.
+    """
     lines = [ln.strip() for ln in stdout.splitlines() if ln.strip().startswith("RESULT ")]
     if not lines:
-        return None
+        return {}, "no RESULT line"
+    if len(lines) > 1:
+        return {}, f"{len(lines)} RESULT lines"
     out: dict[str, Any] = {}
-    for tok in lines[-1].split()[1:]:
-        if "=" not in tok:
+    for tok in lines[0].split()[1:]:
+        k, sep, raw_v = tok.partition("=")
+        if not sep:
             continue
-        k, raw_v = tok.split("=", 1)
-        if k in _INT_RESULT_KEYS:
-            try:
+        try:
+            if k in _INT_RESULT_KEYS:
                 out[k] = int(raw_v)
-                continue
-            except ValueError:
-                pass
-        if k in _FLOAT_RESULT_KEYS:
-            try:
+            elif k in _FLOAT_RESULT_KEYS:
                 out[k] = float(raw_v)
-                continue
-            except ValueError:
-                pass
-        out[k] = raw_v
-    return out
+            else:
+                out[k] = raw_v
+        except ValueError:
+            out[k] = raw_v
+    missing = [
+        k
+        for k in _REQUIRED_RESULT_KEYS
+        if not isinstance(out.get(k), (int, float)) or not math.isfinite(out[k])
+    ]
+    if missing:
+        return out, f"RESULT lacks {', '.join(missing)}"
+    return out, None
+
+
+def run_problem(
+    exit_status: int,
+    timed_out: bool,
+    result: Mapping[str, Any],
+    result_problem: str | None,
+) -> str | None:
+    """Why a run is not clean, or None. The one rule for the table, the ladder and the exit status."""
+    violations = result.get("violations")
+    if timed_out:
+        return "timed out"
+    if exit_status != 0:
+        if isinstance(violations, int) and violations:
+            return f"exit={exit_status} (violations={violations})"
+        return f"exit={exit_status}"
+    if result_problem is not None:
+        return f"exit=0 ({result_problem})"
+    if violations != 0:
+        return f"exit=0 (violations={violations})"
+    return None
 
 
 def _extract_summary_details(
@@ -606,51 +664,38 @@ def _build_driver_command(
 
 def _evaluate_variant_rung(
     variant: VariantSpec,
-    runs: Sequence[dict[str, Any]],
+    runs: Sequence[Mapping[str, Any]],
     *,
     rate_per_client: float,
     offered_steps_s: float,
+    expected_repeats: int,
 ) -> VariantRungOutcome:
+    """Judge one provider variant on one rung. A rung with any failed or missing repeat is not sustained."""
     arrival_interval_ms = 1000.0 / rate_per_client
-    clean = [
-        r
-        for r in runs
-        if r["exit_status"] == 0
-        and isinstance(r.get("achieved_rate"), (int, float))
-        and isinstance(r.get("intended_latency_p99_ms"), (int, float))
-    ]
-    failed = [r for r in runs if r not in clean]
-
-    if not clean:
-        statuses = sorted({int(r["exit_status"]) for r in failed})
-        return VariantRungOutcome(
-            variant=variant,
-            clean_runs=[],
-            failed_runs=failed,
-            offered_steps_s=offered_steps_s,
-            rate_per_client=rate_per_client,
-            arrival_interval_ms=arrival_interval_ms,
-            med_achieved=None,
-            min_achieved=None,
-            max_achieved=None,
-            med_p99_ms=None,
-            kept_up=False,
-            not_kept_up_reason=f"no clean repeats (exit={','.join(str(s) for s in statuses)})",
-        )
-
-    achieved_vals = [float(r["achieved_rate"]) for r in clean]
-    p99_vals = [float(r["intended_latency_p99_ms"]) for r in clean]
-    med_achieved = float(statistics.median(achieved_vals))
-    min_achieved = min(achieved_vals)
-    max_achieved = max(achieved_vals)
-    med_p99 = float(statistics.median(p99_vals))
+    clean = [dict(r) for r in runs if r.get("problem") is None]
+    failed = [dict(r) for r in runs if r.get("problem") is not None]
 
     reasons: list[str] = []
-    min_required = RATE_KEEPUP_THRESHOLD * offered_steps_s
-    if med_achieved < min_required:
-        reasons.append(f"achieved {med_achieved:.2f} < {min_required:.2f} (95% of {offered_steps_s:.2f})")
-    if med_p99 > arrival_interval_ms:
-        reasons.append(f"p99 {med_p99:.2f} ms > {arrival_interval_ms:.2f} ms interval")
+    if failed:
+        reasons.append(f"failed repeats: {len(failed)} of {len(runs)}")
+    if len(runs) < expected_repeats:
+        reasons.append(f"incomplete: {len(runs)} of {expected_repeats} repeats ran")
+
+    med_achieved = min_achieved = max_achieved = med_p99 = None
+    if clean:
+        achieved_vals = [float(r["achieved_rate"]) for r in clean]
+        med_achieved = float(statistics.median(achieved_vals))
+        min_achieved = min(achieved_vals)
+        max_achieved = max(achieved_vals)
+        med_p99 = float(statistics.median(float(r["intended_latency_p99_ms"]) for r in clean))
+        min_required = RATE_KEEPUP_THRESHOLD * offered_steps_s
+        if med_achieved < min_required:
+            reasons.append(
+                f"median achieved {med_achieved:.2f} < {min_required:.2f} "
+                f"({RATE_KEEPUP_THRESHOLD:.0%} of {offered_steps_s:.2f})"
+            )
+        if med_p99 > arrival_interval_ms:
+            reasons.append(f"median p99 {med_p99:.2f} ms > {arrival_interval_ms:.2f} ms interval")
 
     return VariantRungOutcome(
         variant=variant,
@@ -715,28 +760,96 @@ def _format_checker_cell(runs: Sequence[Mapping[str, Any]]) -> str:
     return f"violations={violations} ({', '.join(extras)})"
 
 
-def _format_failed_status(run: Mapping[str, Any]) -> str:
-    rc = int(run["exit_status"])
-    if run.get("timed_out"):
-        return f"exit={rc} (timeout)"
-    res = run.get("result")
-    if rc == 1 and isinstance(res, Mapping) and "violations" in res:
-        return f"exit=1 (violations={res['violations']})"
-    if rc == 0 and not res:
-        return "exit=0 (missing RESULT)"
-    return f"exit={rc}"
+def providers_from_config(config: Mapping[str, Any]) -> tuple[ProviderSpec, ProviderSpec]:
+    p0, p1 = (
+        ProviderSpec(name=str(p["name"]), adapter=str(p["adapter"]), extra_args=tuple(p["extra_args"]))
+        for p in config["providers"]
+    )
+    return (p0, p1)
 
 
-def render_table_markdown(
-    *,
-    providers: tuple[ProviderSpec, ProviderSpec],
-    repeats: int,
-    duration_s: float,
-    max_rungs: int,
-    series_outcomes: Sequence[SeriesOutcome],
-    unimplemented_scenarios: Sequence[ScenarioSpec],
-    interrupted: bool = False,
-) -> str:
+def build_series_outcomes(
+    config: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+) -> list[SeriesOutcome]:
+    """Everything the table says about the runs, from `sweep.json` and `runs.jsonl` alone."""
+    providers = providers_from_config(config)
+    repeats = int(config["repeats"])
+    max_rungs = int(config["max_rungs"])
+
+    grouped: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    for r in records:
+        key = (r["scenario"], r["clients"], r["payload_bytes"], r["hot_keys"])
+        grouped.setdefault(key, []).append(r)
+
+    outcomes: list[SeriesOutcome] = []
+    for (name, clients, payload_bytes, hot_keys), recs in grouped.items():
+        spec = SCENARIOS[str(name)]
+        variants = [v for p in providers for v in variants_for_provider(spec, p)]
+        series = SeriesSpec(
+            scenario=spec,
+            clients=int(clients),
+            payload_bytes=int(payload_bytes),
+            hot_keys=hot_keys,
+            start_rate=float(recs[0]["rate_per_client"]),
+            rate_source=str(recs[0].get("rate_source", "")),
+        )
+        rungs: list[RungOutcome] = []
+        last_sustained: dict[tuple[str, str | None], RungOutcome | None] = {v.key: None for v in variants}
+        first_not_sustained: dict[tuple[str, str | None], tuple[RungOutcome, str] | None] = {
+            v.key: None for v in variants
+        }
+        for rung_num in sorted({int(r["rung"]) for r in recs}):
+            rung_recs = [r for r in recs if int(r["rung"]) == rung_num]
+            rate = float(rung_recs[0]["rate_per_client"])
+            offered = float(series.clients) * rate
+            variant_outcomes = [
+                _evaluate_variant_rung(
+                    v,
+                    [r for r in rung_recs if (r["provider"], r["queue_ack"]) == v.key],
+                    rate_per_client=rate,
+                    offered_steps_s=offered,
+                    expected_repeats=repeats,
+                )
+                for v in variants
+            ]
+            ro = RungOutcome(
+                rung=rung_num,
+                rate_per_client=rate,
+                offered_steps_s=offered,
+                arrival_interval_ms=1000.0 / rate,
+                variants=variant_outcomes,
+            )
+            rungs.append(ro)
+            for vo in variant_outcomes:
+                if vo.kept_up:
+                    last_sustained[vo.variant.key] = ro
+                elif first_not_sustained[vo.variant.key] is None:
+                    first_not_sustained[vo.variant.key] = (ro, vo.not_kept_up_reason or "did not keep up")
+
+        stopped_by = (
+            [vo.variant.display_name for vo in rungs[-1].variants if not vo.kept_up] if spec.ladder else []
+        )
+        outcomes.append(
+            SeriesOutcome(
+                series=series,
+                variants=variants,
+                rungs=rungs,
+                last_sustained=last_sustained,
+                first_not_sustained=first_not_sustained,
+                stopped_by=stopped_by,
+                hit_rung_cap=spec.ladder and not stopped_by and len(rungs) >= max_rungs,
+            )
+        )
+    return outcomes
+
+
+def render_table_markdown(config: Mapping[str, Any], records: Sequence[Mapping[str, Any]]) -> str:
+    providers = providers_from_config(config)
+    repeats = int(config["repeats"])
+    max_rungs = int(config["max_rungs"])
+    series_outcomes = build_series_outcomes(config, records)
+
     lines: list[str] = []
     lines.append("# Parity Sweep Results")
     lines.append("")
@@ -750,14 +863,33 @@ def render_table_markdown(
     lines.append(
         f"- Repeats: {repeats} (seeds `1..{repeats}`, alternating provider order per repeat)"
     )
-    lines.append(f"- Duration per run: {_format_rate(duration_s)} s; ladder rung cap: {max_rungs}")
     lines.append(
-        f"- Ladder stop rule: stop after the first rung where either provider's median achieved "
-        f"steps/s < {int(RATE_KEEPUP_THRESHOLD * 100)}% of offered or median scheduled-step p99 "
-        f"> `1000 / rate_per_client` ms (one client's arrival interval)."
+        f"- Duration per run: {_format_rate(float(config['duration_s']))} s; ladder rung cap: {max_rungs}"
     )
-    if interrupted:
+    lines.append(
+        f"- Ladder stop rule: stop after the first rung where, for either provider, any repeat failed, "
+        f"the median over repeats of achieved steps/s is below {RATE_KEEPUP_THRESHOLD:.0%} of offered, "
+        f"or the median over repeats of each run's scheduled-step p99 exceeds `1000 / rate_per_client` ms "
+        f"(one client's arrival interval)."
+    )
+    lines.append(
+        "- Latencies are per run: the driver gives each run's percentiles, not its samples, so a cell is "
+        "the median over repeats of the runs' p50 or p99, and the largest of the runs' max."
+    )
+    lines.append(f"- Started {config['started']}; ended {config.get('ended') or 'not recorded'}.")
+    if config.get("test_driver"):
+        lines.append(
+            "- **Not a measurement:** the runs came from a substitute driver (`--driver`, which exists for "
+            f"the sweep's tests): `{config['driver']}`."
+        )
+    if config.get("ended") is None:
+        lines.append("- **Warning:** the sweep did not finish; this table covers the runs recorded so far.")
+    elif config.get("interrupted"):
         lines.append("- **Warning:** sweep interrupted before completing all scenarios.")
+    lines.append("")
+    lines.append("Chosen by the sweep, not by the scenario's author (issue #1874 leaves them open):")
+    lines.append("")
+    lines.extend(f"- {item}" for item in CHOSEN_BY_SWEEP)
     lines.append("")
 
     for so in series_outcomes:
@@ -778,9 +910,10 @@ def render_table_markdown(
             lines.append(f"- Queue removal modes: {'; '.join(mode_notes)}")
         lines.append("")
         lines.append(
-            "| Rung | Provider | Offered steps/s | Achieved steps/s (med, min–max) | "
-            "Sched p99 / interval ms | Op latency ms (p50/p99/max) | Rejected | Ambiguous | "
-            "Checker (labels) | Repeats | Status |"
+            "| Rung | Provider | Offered steps/s | Achieved steps/s (median of runs, min–max) | "
+            "Sched p99, median of runs / interval ms | "
+            "Op latency ms (median of runs' p50 / median of runs' p99 / max of runs' max) | "
+            "Rejected (sum) | Ambiguous (sum) | Checker (labels) | Clean repeats | Status |"
         )
         lines.append(
             "|---|---|---:|---:|---:|---|---:|---:|---|---:|---|"
@@ -790,28 +923,25 @@ def render_table_markdown(
             offered_cell = f"{ro.offered_steps_s:.2f} ({so.series.clients}×{_format_rate(ro.rate_per_client)})"
             for vo in ro.variants:
                 total_reps = len(vo.clean_runs) + len(vo.failed_runs)
+                if vo.kept_up:
+                    status_cell = "sustained"
+                else:
+                    tag = "first not sustained" if spec.ladder else "not sustained"
+                    status_cell = f"{tag} ({vo.not_kept_up_reason})"
                 if vo.clean_runs:
-                    assert vo.med_achieved is not None
-                    assert vo.min_achieved is not None
-                    assert vo.max_achieved is not None
-                    assert vo.med_p99_ms is not None
                     ach_cell = f"{vo.med_achieved:.2f} ({vo.min_achieved:.2f}–{vo.max_achieved:.2f})"
                     p99_cell = f"{vo.med_p99_ms:.2f} / {ro.arrival_interval_ms:.2f}"
                     op_cell = _format_op_latency_cell(vo.clean_runs)
-                    rej_sum = sum(int(r.get("rejected", 0)) for r in vo.clean_runs)
-                    amb_sum = sum(int(r.get("ambiguous", 0)) for r in vo.clean_runs)
+                    rej_cell = str(sum(int(r["rejected"]) for r in vo.clean_runs))
+                    amb_cell = str(sum(int(r["ambiguous"]) for r in vo.clean_runs))
                     chk_cell = _format_checker_cell(vo.clean_runs)
-                    rep_cell = f"{len(vo.clean_runs)}/{total_reps}"
-                    if vo.kept_up:
-                        status_cell = "sustained"
-                    else:
-                        tag = "first not sustained" if spec.ladder else "not sustained"
-                        status_cell = f"{tag} ({vo.not_kept_up_reason})"
-                    lines.append(
-                        f"| {ro.rung} | {vo.variant.display_name} | {offered_cell} | {ach_cell} | "
-                        f"{p99_cell} | {op_cell} | {rej_sum} | {amb_sum} | "
-                        f"{chk_cell} | {rep_cell} | {status_cell} |"
-                    )
+                else:
+                    ach_cell = p99_cell = op_cell = rej_cell = amb_cell = chk_cell = "-"
+                lines.append(
+                    f"| {ro.rung} | {vo.variant.display_name} | {offered_cell} | {ach_cell} | "
+                    f"{p99_cell} | {op_cell} | {rej_cell} | {amb_cell} | "
+                    f"{chk_cell} | {len(vo.clean_runs)}/{total_reps} | {status_cell} |"
+                )
 
                 for fr in vo.failed_runs:
                     ach_val = fr.get("achieved_rate")
@@ -826,24 +956,13 @@ def render_table_markdown(
                         if isinstance(p99_val, (int, float))
                         else "-"
                     )
-                    op_str = _format_op_latency_cell([fr])
-                    rej_str = (
-                        str(int(fr["rejected"]))
-                        if isinstance(fr.get("rejected"), (int, float))
-                        else "-"
-                    )
-                    amb_str = (
-                        str(int(fr["ambiguous"]))
-                        if isinstance(fr.get("ambiguous"), (int, float))
-                        else "-"
-                    )
-                    chk_str = _format_checker_cell([fr])
-                    status_str = _format_failed_status(fr)
+                    rej_str = str(fr["rejected"]) if isinstance(fr.get("rejected"), int) else "-"
+                    amb_str = str(fr["ambiguous"]) if isinstance(fr.get("ambiguous"), int) else "-"
                     lines.append(
                         f"| {ro.rung} (rep {fr['repeat']}, seed {fr['seed']}) | "
                         f"{vo.variant.display_name} | {offered_cell} | {ach_str} | "
-                        f"{p99_str} | {op_str} | {rej_str} | {amb_str} | "
-                        f"{chk_str} | 0/1 (non-zero) | {status_str} |"
+                        f"{p99_str} | {_format_op_latency_cell([fr])} | {rej_str} | {amb_str} | "
+                        f"{_format_checker_cell([fr])} | failed | {fr['problem']} |"
                     )
 
         lines.append("")
@@ -880,19 +999,46 @@ def render_table_markdown(
             )
         lines.append("")
 
-    if unimplemented_scenarios:
-        lines.append("## Not Run")
-        lines.append("")
-        lines.append("| Scenario | Workload | Status |")
-        lines.append("|---|---|---|")
-        for spec in unimplemented_scenarios:
+    lines.append("## Not Run")
+    lines.append("")
+    lines.append("| Scenario | Workload | Status |")
+    lines.append("|---|---|---|")
+    for spec in SCENARIOS.values():
+        if spec.not_run_reason is not None:
             lines.append(f"| {spec.name} | `{spec.workload}` | not run: {spec.not_run_reason} |")
-        lines.append("")
+    for skipped in config.get("skipped") or []:
+        spec = SCENARIOS[str(skipped["scenario"])]
+        lines.append(
+            f"| {spec.name} ({skipped['series']}) | `{spec.workload}` | not run: {skipped['reason']} |"
+        )
+    lines.append("")
+    lines.append("## Not Reported")
+    lines.append("")
+    lines.extend(f"- {item}" for item in NOT_REPORTED)
+    lines.append("")
 
     return "\n".join(lines)
 
 
-def _validate_out_dir(out_arg: str) -> Path:
+def read_records(jsonl_path: Path) -> list[dict[str, Any]]:
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def render_dir(out_dir: Path) -> None:
+    """Rewrite `table.md` from `sweep.json` and `runs.jsonl`."""
+    config = json.loads((out_dir / "sweep.json").read_text(encoding="utf-8"))
+    table_md = render_table_markdown(config, read_records(out_dir / "runs.jsonl"))
+    (out_dir / "table.md").write_text(table_md, encoding="utf-8")
+
+
+def _write_config(out_dir: Path, config: Mapping[str, Any]) -> None:
+    (out_dir / "sweep.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+
+def _validate_out_dir(out_arg: str | None) -> Path:
+    if not out_arg:
+        raise ValueError("--out is required")
     out_dir = Path(out_arg)
     if out_dir.exists():
         if not out_dir.is_dir():
@@ -900,6 +1046,36 @@ def _validate_out_dir(out_arg: str) -> Path:
         if any(out_dir.iterdir()):
             raise ValueError(f"--out directory must be empty: {out_dir}")
     return out_dir
+
+
+def _run_driver(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout_s: float,
+    active_proc: list[subprocess.Popen[str] | None],
+) -> tuple[int, bool, str, str]:
+    """Run one driver in its own session; returns exit status, timed out, stdout, stderr."""
+    timed_out = False
+    stdout_text = stderr_text = ""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=dict(env),
+        start_new_session=True,
+    )
+    active_proc[0] = proc
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        _reap_process_group(proc)
+        active_proc[0] = None
+    exit_status = int(proc.returncode) if proc.returncode is not None else -signal.SIGKILL
+    return exit_status, timed_out, stdout_text, stderr_text
 
 
 def run_sweep(args: argparse.Namespace) -> int:
@@ -932,11 +1108,40 @@ def run_sweep(args: argparse.Namespace) -> int:
     runs_root = out_dir / "runs"
     runs_root.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / "runs.jsonl"
-    table_path = out_dir / "table.md"
 
-    # Always list unimplemented issue #1874 scenarios (Q3, Q4) honestly in table.md.
-    unimplemented = [s for s in SCENARIOS.values() if s.not_run_reason is not None]
     runnable_selected = [s for s in selected_scenarios if s.not_run_reason is None]
+    selected_names = {s.name for s in runnable_selected}
+
+    drain_budget = float(args.drain_timeout) if args.drain_timeout is not None else 20.0
+    per_run_timeout_s = (
+        float(args.run_timeout)
+        if args.run_timeout is not None
+        else max(60.0, float(args.duration) + drain_budget * 2.0 + 120.0)
+    )
+
+    test_driver = driver_path != _DEFAULT_DRIVER.resolve()
+    config: dict[str, Any] = {
+        "format": 1,
+        "providers": [
+            {"name": p.name, "adapter": p.adapter, "extra_args": list(p.extra_args)} for p in providers
+        ],
+        "scenarios": [s.name for s in runnable_selected],
+        "repeats": args.repeats,
+        "duration_s": float(args.duration),
+        "max_rungs": args.max_rungs,
+        "keepup_threshold": RATE_KEEPUP_THRESHOLD,
+        "drain_timeout_s": args.drain_timeout,
+        "run_timeout_s": per_run_timeout_s,
+        "driver": str(driver_path) if test_driver else "driver.py",
+        "test_driver": test_driver,
+        "python": platform.python_version(),
+        "started": _utc_now_iso(),
+        "ended": None,
+        "interrupted": None,
+        "exit_status": None,
+        "skipped": [],
+    }
+    _write_config(out_dir, config)
 
     active_proc: list[subprocess.Popen[str] | None] = [None]
     interrupted: list[int] = []
@@ -958,19 +1163,19 @@ def run_sweep(args: argparse.Namespace) -> int:
                     pass
 
     all_clean = True
-    series_outcomes: list[SeriesOutcome] = []
-    # Map (scenario_name, clients) -> highest per-client rate sustained by ALL variants.
+    # (scenario, clients) -> highest per-client rate every variant sustained; absent if none.
     both_sustained_rate: dict[tuple[str, int], float] = {}
-
-    drain_budget = float(args.drain_timeout) if args.drain_timeout is not None else 20.0
-    per_run_timeout_s = (
-        float(args.run_timeout)
-        if args.run_timeout is not None
-        else max(60.0, float(args.duration) + drain_budget * 2.0 + 120.0)
-    )
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    def series_list(spec: ScenarioSpec) -> list[tuple[int, int, int | None]]:
+        return [
+            (clients, payload_bytes, hot_keys)
+            for clients in spec.client_counts
+            for payload_bytes in spec.payload_bytes
+            for hot_keys in spec.hot_keys
+        ]
 
     try:
         signal.signal(signal.SIGINT, _on_signal)
@@ -979,272 +1184,173 @@ def run_sweep(args: argparse.Namespace) -> int:
         with jsonl_path.open("w", encoding="utf-8") as jsonl_fh:
             run_counter = 0
             for spec in runnable_selected:
-                if interrupted:
-                    break
                 p0_variants = variants_for_provider(spec, providers[0])
                 p1_variants = variants_for_provider(spec, providers[1])
                 all_variants = [*p0_variants, *p1_variants]
 
-                for clients in spec.client_counts:
-                    for payload_bytes in spec.payload_bytes:
-                        for hot_keys in spec.hot_keys:
+                for clients, payload_bytes, hot_keys in series_list(spec):
+                    if interrupted:
+                        break
+
+                    start_rate = spec.start_rate
+                    rate_source = f"{_format_rate(start_rate)} steps/s per client, chosen by the sweep"
+                    if spec.ladder:
+                        rate_source += " for the first rung; the rate doubles per rung"
+                    if spec.inherit_sustained_from is not None:
+                        ref_sc, ref_c = spec.inherit_sustained_from
+                        inherited = both_sustained_rate.get((ref_sc, ref_c))
+                        if inherited is not None:
+                            start_rate = inherited
+                            rate_source = (
+                                f"inherited from {ref_sc} ({ref_c} clients) "
+                                f"sustained rate ({_format_rate(start_rate)} steps/s per client)"
+                            )
+                        elif ref_sc in selected_names:
+                            config["skipped"].append(
+                                {
+                                    "scenario": spec.name,
+                                    "series": SeriesSpec(
+                                        spec, clients, payload_bytes, hot_keys, start_rate, ""
+                                    ).label,
+                                    "reason": (
+                                        f"{ref_sc} at {ref_c} clients had no rung that every provider "
+                                        "sustained, so there is no rate to run it at"
+                                    ),
+                                }
+                            )
+                            continue
+                        else:
+                            rate_source = (
+                                f"{_format_rate(start_rate)} steps/s per client, chosen by the sweep "
+                                f"({ref_sc} is not in this sweep, so there is no sustained rate to inherit)"
+                            )
+
+                    series = SeriesSpec(
+                        scenario=spec,
+                        clients=clients,
+                        payload_bytes=payload_bytes,
+                        hot_keys=hot_keys,
+                        start_rate=start_rate,
+                        rate_source=rate_source,
+                    )
+
+                    rate = series.start_rate
+                    for rung_num in range(1, (args.max_rungs if spec.ladder else 1) + 1):
+                        offered_steps_s = float(series.clients) * rate
+                        runs_by_variant: dict[tuple[str, str | None], list[dict[str, Any]]] = {
+                            v.key: [] for v in all_variants
+                        }
+
+                        for repeat in range(1, args.repeats + 1):
+                            seed = repeat
+                            groups = [("first", p0_variants), ("second", p1_variants)]
+                            if repeat % 2 == 0:
+                                groups = [("first", p1_variants), ("second", p0_variants)]
+
+                            order_in_repeat = 0
+                            for provider_turn, variant in (
+                                (turn, v) for turn, group in groups for v in group
+                            ):
+                                if interrupted:
+                                    break
+                                order_in_repeat += 1
+                                run_counter += 1
+                                mode_tag = f"_{variant.queue_ack}" if variant.queue_ack is not None else ""
+                                run_out_dir = runs_root / (
+                                    f"{run_counter:04d}_{spec.name}_{series.series_id}"
+                                    f"_r{rung_num}_rep{repeat}_{variant.provider.name}{mode_tag}"
+                                )
+                                cmd = _build_driver_command(
+                                    driver_path,
+                                    variant,
+                                    series,
+                                    rate_per_client=rate,
+                                    duration_s=args.duration,
+                                    seed=seed,
+                                    run_out_dir=run_out_dir,
+                                    drain_timeout_s=args.drain_timeout,
+                                )
+
+                                wall_start = _utc_now_iso()
+                                t_mono = time.monotonic()
+                                exit_status, timed_out, stdout_text, stderr_text = _run_driver(
+                                    cmd, env=env, timeout_s=per_run_timeout_s, active_proc=active_proc
+                                )
+                                wall_elapsed = round(time.monotonic() - t_mono, 4)
+                                wall_end = _utc_now_iso()
+
+                                result, result_problem = parse_result_line(stdout_text)
+                                problem = run_problem(exit_status, timed_out, result, result_problem)
+                                if problem is not None:
+                                    all_clean = False
+                                op_latency, excused_missing, ambig_budget = _extract_summary_details(
+                                    run_out_dir, spec.workload
+                                )
+
+                                record: dict[str, Any] = {
+                                    "scenario": spec.name,
+                                    "series": series.label,
+                                    "workload": spec.workload,
+                                    "rung": rung_num,
+                                    "repeat": repeat,
+                                    "seed": seed,
+                                    "provider": variant.provider.name,
+                                    "adapter": variant.provider.adapter,
+                                    "queue_ack": variant.queue_ack,
+                                    "order": order_in_repeat,
+                                    "provider_turn": provider_turn,
+                                    "clients": series.clients,
+                                    "payload_bytes": series.payload_bytes,
+                                    "hot_keys": series.hot_keys,
+                                    "rate_per_client": rate,
+                                    "rate_source": series.rate_source,
+                                    "offered_steps_s": round(offered_steps_s, 4),
+                                    "configured_duration_s": float(args.duration),
+                                    "exit_status": exit_status,
+                                    "timed_out": timed_out,
+                                    "problem": problem,
+                                    "driver_out_dir": os.path.relpath(run_out_dir, out_dir),
+                                    "wall_start": wall_start,
+                                    "wall_end": wall_end,
+                                    "wall_elapsed_s": wall_elapsed,
+                                    "result": result,
+                                    "op_latency_ms": op_latency,
+                                }
+                                if excused_missing is not None:
+                                    record["excused_missing"] = excused_missing
+                                if ambig_budget is not None:
+                                    record["ambig_get_unknown_budget"] = ambig_budget
+                                stderr_lines = [ln for ln in stderr_text.splitlines() if ln.strip()]
+                                if stderr_lines and exit_status != 0:
+                                    record["stderr_tail"] = "\n".join(stderr_lines[-5:])
+                                for rk, rv in result.items():
+                                    if record.get(rk) is None:
+                                        record[rk] = rv
+
+                                jsonl_fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+                                jsonl_fh.flush()
+                                runs_by_variant[variant.key].append(record)
+
                             if interrupted:
                                 break
 
-                            start_rate = spec.start_rate
-                            rate_source = f"scenario table ({_format_rate(start_rate)} steps/s per client)"
-                            if spec.inherit_sustained_from is not None:
-                                ref_sc, ref_c = spec.inherit_sustained_from
-                                inherited = both_sustained_rate.get((ref_sc, ref_c))
-                                if inherited is not None:
-                                    start_rate = inherited
-                                    rate_source = (
-                                        f"inherited from {ref_sc} ({ref_c} clients) "
-                                        f"sustained rate ({_format_rate(start_rate)} steps/s per client)"
-                                    )
-                                else:
-                                    rate_source = (
-                                        f"scenario table fallback ({_format_rate(start_rate)} "
-                                        f"steps/s per client; {ref_sc} {ref_c}-client sustained rate unavailable)"
-                                    )
+                        if interrupted:
+                            break
 
-                            series = SeriesSpec(
-                                scenario=spec,
-                                clients=clients,
-                                payload_bytes=payload_bytes,
-                                hot_keys=hot_keys,
-                                start_rate=start_rate,
-                                rate_source=rate_source,
-                            )
-
-                            max_r = args.max_rungs if spec.ladder else 1
-                            rungs_out: list[RungOutcome] = []
-                            last_sustained: dict[tuple[str, str | None], RungOutcome | None] = {
-                                v.key: None for v in all_variants
-                            }
-                            first_not_sustained: dict[
-                                tuple[str, str | None], tuple[RungOutcome, str] | None
-                            ] = {v.key: None for v in all_variants}
-                            stopped_by: list[str] = []
-                            hit_cap = False
-
-                            rate = series.start_rate
-                            for rung_num in range(1, max_r + 1):
-                                if interrupted:
-                                    break
-                                offered_steps_s = float(series.clients) * rate
-                                runs_by_variant: dict[tuple[str, str | None], list[dict[str, Any]]] = {
-                                    v.key: [] for v in all_variants
-                                }
-
-                                for repeat in range(1, args.repeats + 1):
-                                    if interrupted:
-                                        break
-                                    seed = repeat
-                                    if repeat % 2 == 1:
-                                        ordered_groups = [
-                                            ("first", p0_variants),
-                                            ("second", p1_variants),
-                                        ]
-                                    else:
-                                        ordered_groups = [
-                                            ("first", p1_variants),
-                                            ("second", p0_variants),
-                                        ]
-
-                                    order_in_repeat = 0
-                                    for provider_turn, group in ordered_groups:
-                                        for variant in group:
-                                            if interrupted:
-                                                break
-                                            order_in_repeat += 1
-                                            run_counter += 1
-                                            mode_tag = (
-                                                f"_{variant.queue_ack}"
-                                                if variant.queue_ack is not None
-                                                else ""
-                                            )
-                                            run_dir_name = (
-                                                f"{run_counter:04d}_{spec.name}_{series.series_id}"
-                                                f"_r{rung_num}_rep{repeat}_{variant.provider.name}{mode_tag}"
-                                            )
-                                            run_out_dir = runs_root / run_dir_name
-                                            cmd = _build_driver_command(
-                                                driver_path,
-                                                variant,
-                                                series,
-                                                rate_per_client=rate,
-                                                duration_s=args.duration,
-                                                seed=seed,
-                                                run_out_dir=run_out_dir,
-                                                drain_timeout_s=args.drain_timeout,
-                                            )
-
-                                            wall_start = _utc_now_iso()
-                                            t_mono = time.monotonic()
-                                            timed_out = False
-                                            stdout_text = ""
-                                            stderr_text = ""
-                                            exit_status = -1
-
-                                            proc = subprocess.Popen(
-                                                cmd,
-                                                stdout=subprocess.PIPE,
-                                                stderr=subprocess.PIPE,
-                                                text=True,
-                                                env=env,
-                                                start_new_session=True,
-                                            )
-                                            active_proc[0] = proc
-                                            try:
-                                                stdout_text, stderr_text = proc.communicate(
-                                                    timeout=per_run_timeout_s
-                                                )
-                                                exit_status = int(proc.returncode)
-                                            except subprocess.TimeoutExpired:
-                                                timed_out = True
-                                                _reap_process_group(proc)
-                                                exit_status = (
-                                                    int(proc.returncode)
-                                                    if proc.returncode is not None
-                                                    else -signal.SIGKILL
-                                                )
-                                            finally:
-                                                _reap_process_group(proc)
-                                                active_proc[0] = None
-
-                                            wall_elapsed = round(time.monotonic() - t_mono, 4)
-                                            wall_end = _utc_now_iso()
-
-                                            parsed_result = parse_result_line(stdout_text)
-                                            op_latency, excused_missing, ambig_budget = (
-                                                _extract_summary_details(
-                                                    run_out_dir, spec.workload
-                                                )
-                                            )
-
-                                            if (
-                                                exit_status != 0
-                                                or parsed_result is None
-                                                or int(parsed_result.get("violations", 0)) != 0
-                                                or timed_out
-                                            ):
-                                                all_clean = False
-
-                                            stderr_lines = [
-                                                ln for ln in stderr_text.splitlines() if ln.strip()
-                                            ]
-                                            stderr_tail = (
-                                                "\n".join(stderr_lines[-5:]) if stderr_lines else ""
-                                            )
-
-                                            record: dict[str, Any] = {
-                                                "scenario": spec.name,
-                                                "series": series.label,
-                                                "workload": spec.workload,
-                                                "rung": rung_num,
-                                                "repeat": repeat,
-                                                "seed": seed,
-                                                "provider": variant.provider.name,
-                                                "adapter": variant.provider.adapter,
-                                                "queue_ack": variant.queue_ack,
-                                                "order": order_in_repeat,
-                                                "provider_turn": provider_turn,
-                                                "clients": series.clients,
-                                                "payload_bytes": series.payload_bytes,
-                                                "hot_keys": series.hot_keys,
-                                                "rate_per_client": rate,
-                                                "offered_steps_s": round(offered_steps_s, 4),
-                                                "configured_duration_s": float(args.duration),
-                                                "exit_status": exit_status,
-                                                "timed_out": timed_out,
-                                                "driver_out_dir": os.path.relpath(
-                                                    run_out_dir, out_dir
-                                                ),
-                                                "wall_start": wall_start,
-                                                "wall_end": wall_end,
-                                                "wall_elapsed_s": wall_elapsed,
-                                                "result": parsed_result or {},
-                                                "op_latency_ms": op_latency,
-                                            }
-                                            if excused_missing is not None:
-                                                record["excused_missing"] = excused_missing
-                                            if ambig_budget is not None:
-                                                record["ambig_get_unknown_budget"] = ambig_budget
-                                            if stderr_tail and exit_status != 0:
-                                                record["stderr_tail"] = stderr_tail
-
-                                            if parsed_result is not None:
-                                                for rk, rv in parsed_result.items():
-                                                    if rk not in record or record[rk] is None:
-                                                        record[rk] = rv
-
-                                            jsonl_fh.write(
-                                                json.dumps(record, separators=(",", ":")) + "\n"
-                                            )
-                                            jsonl_fh.flush()
-                                            runs_by_variant[variant.key].append(record)
-
-                                if interrupted:
-                                    break
-
-                                variant_outcomes = [
-                                    _evaluate_variant_rung(
-                                        v,
-                                        runs_by_variant[v.key],
-                                        rate_per_client=rate,
-                                        offered_steps_s=offered_steps_s,
-                                    )
-                                    for v in all_variants
-                                ]
-                                any_failed_keepup = any(not vo.kept_up for vo in variant_outcomes)
-                                ro = RungOutcome(
-                                    rung=rung_num,
-                                    rate_per_client=rate,
-                                    offered_steps_s=offered_steps_s,
-                                    arrival_interval_ms=1000.0 / rate,
-                                    variants=variant_outcomes,
-                                    stopped_ladder=spec.ladder and any_failed_keepup,
-                                )
-                                rungs_out.append(ro)
-
-                                for vo in variant_outcomes:
-                                    if vo.kept_up:
-                                        last_sustained[vo.variant.key] = ro
-                                    elif first_not_sustained[vo.variant.key] is None:
-                                        first_not_sustained[vo.variant.key] = (
-                                            ro,
-                                            vo.not_kept_up_reason or "did not keep up",
-                                        )
-
-                                if not any_failed_keepup:
-                                    both_sustained_rate[(spec.name, series.clients)] = rate
-
-                                if spec.ladder and any_failed_keepup:
-                                    stopped_by = [
-                                        vo.variant.display_name
-                                        for vo in variant_outcomes
-                                        if not vo.kept_up
-                                    ]
-                                    break
-
-                                if spec.ladder and rung_num == max_r:
-                                    hit_cap = True
-                                    break
-
-                                rate *= spec.rate_factor
-
-                            series_outcomes.append(
-                                SeriesOutcome(
-                                    series=series,
-                                    variants=all_variants,
-                                    rungs=rungs_out,
-                                    last_sustained=last_sustained,
-                                    first_not_sustained=first_not_sustained,
-                                    stopped_by=stopped_by,
-                                    hit_rung_cap=hit_cap,
-                                )
-                            )
+                        kept_up = [
+                            _evaluate_variant_rung(
+                                v,
+                                runs_by_variant[v.key],
+                                rate_per_client=rate,
+                                offered_steps_s=offered_steps_s,
+                                expected_repeats=args.repeats,
+                            ).kept_up
+                            for v in all_variants
+                        ]
+                        if not all(kept_up):
+                            break
+                        both_sustained_rate[(spec.name, series.clients)] = rate
+                        rate *= spec.rate_factor
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
@@ -1253,20 +1359,15 @@ def run_sweep(args: argparse.Namespace) -> int:
             _reap_process_group(proc)
             active_proc[0] = None
 
-    table_md = render_table_markdown(
-        providers=providers,
-        repeats=args.repeats,
-        duration_s=args.duration,
-        max_rungs=args.max_rungs,
-        series_outcomes=series_outcomes,
-        unimplemented_scenarios=unimplemented,
+    exit_status = EXIT_CLEAN if all_clean and not interrupted else EXIT_FAILED
+    config.update(
+        ended=_utc_now_iso(),
         interrupted=bool(interrupted),
+        exit_status=exit_status,
     )
-    table_path.write_text(table_md, encoding="utf-8")
-
-    if interrupted:
-        return EXIT_FAILED
-    return EXIT_CLEAN if all_clean else EXIT_FAILED
+    _write_config(out_dir, config)
+    render_dir(out_dir)
+    return exit_status
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1274,18 +1375,17 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sweep.py",
         description=(
             "Run paired parity scenarios against two providers in one measurement window "
-            "and write runs.jsonl + table.md."
+            "and write sweep.json, runs.jsonl and table.md."
         ),
     )
     parser.add_argument(
         "--provider",
         action="append",
-        required=True,
         metavar="[NAME=]ADAPTER[:--FLAG[=VAL]...]",
         help=(
             "Provider spec (pass twice). Example: "
             "--provider rvisor:--urls=127.0.0.1:4001,127.0.0.1:4002 "
-            "--provider modal:--modal-environment=main"
+            "--provider modal:--modal-environment=ENVIRONMENT"
         ),
     )
     parser.add_argument(
@@ -1294,7 +1394,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help=(
             "Comma-separated or repeated scenario names "
-            f"({', '.join(SCENARIOS.keys())}, or 'all'; default: all runnable)."
+            f"({', '.join(SCENARIOS.keys())}, or 'all'; default: all runnable). "
+            "They run in that order whatever order they are named in."
         ),
     )
     parser.add_argument(
@@ -1317,8 +1418,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--out",
-        required=True,
-        help="Output directory for runs.jsonl, table.md, and per-run outputs (must not exist or be empty).",
+        help="Output directory for sweep.json, runs.jsonl, table.md and per-run outputs (must not exist or be empty).",
+    )
+    parser.add_argument(
+        "--render",
+        metavar="DIR",
+        help="Run nothing: rewrite DIR/table.md from DIR/sweep.json and DIR/runs.jsonl.",
     )
     parser.add_argument(
         "--drain-timeout",
@@ -1332,6 +1437,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional hard wall-clock timeout in seconds per driver subprocess.",
     )
+    # For the sweep's own tests, which substitute a synthetic driver. A table made with it says so.
     parser.add_argument(
         "--driver",
         default=str(_DEFAULT_DRIVER),
@@ -1348,6 +1454,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_BAD_ARGS
+    if args.render is not None:
+        if args.provider or args.out:
+            print("error: --render takes no --provider or --out", file=sys.stderr)
+            return EXIT_BAD_ARGS
+        try:
+            render_dir(Path(args.render))
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"error: cannot render {args.render}: {exc!r}", file=sys.stderr)
+            return EXIT_BAD_ARGS
+        return EXIT_CLEAN
     return run_sweep(args)
 
 

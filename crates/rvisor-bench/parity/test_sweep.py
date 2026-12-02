@@ -11,7 +11,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import textwrap
 from typing import Any
 import unittest
 
@@ -91,6 +90,130 @@ def _parse_result_line(stdout: str) -> dict[str, str]:
     return out
 
 
+_FAKE_DRIVER = """\
+import argparse, json, sys
+from pathlib import Path
+
+p = argparse.ArgumentParser()
+p.add_argument("--adapter", required=True)
+p.add_argument("--workload", required=True)
+p.add_argument("--clients", type=int, required=True)
+p.add_argument("--rate", type=float, required=True)
+p.add_argument("--duration", type=float, required=True)
+p.add_argument("--payload-bytes", type=int, default=64)
+p.add_argument("--seed", type=int, default=1)
+p.add_argument("--out", required=True)
+p.add_argument("--hot-keys", type=int, default=1)
+p.add_argument("--queue-ack", default="auto")
+p.add_argument("--shared-fault", default=None)
+args, _ = p.parse_known_args()
+
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / "argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+
+offered = args.clients * args.rate
+achieved = offered
+p99_ms = 5.0
+violations = 0
+# --shared-fault selects the synthetic provider's behaviour.
+mode = args.shared_fault or "healthy"
+if mode == "drop_at_20" and args.rate >= 20.0:
+    achieved = offered * 0.80
+elif mode == "lag_at_10" and args.rate >= 10.0:
+    p99_ms = 120.0  # > 100 ms arrival interval at rate=10
+elif mode == "fail_seed_2" and args.seed == 2:
+    print("synthetic failure", file=sys.stderr)
+    raise SystemExit(3)
+elif mode == "violations_exit_0":
+    violations = 3
+
+summary = {
+    "ok": True,
+    "driver": {
+        "op_latency_ms": {
+            "get": {"count": 10, "p50_ms": 1.0, "p99_ms": 2.0, "max_ms": 3.0},
+            "put": {"count": 10, "p50_ms": 1.5, "p99_ms": 2.5, "max_ms": 4.0},
+        }
+    },
+    "workloads": {args.workload: {"metrics": {}}},
+}
+(out_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+if mode == "partial_result":
+    print(f"RESULT workload={args.workload} clients={args.clients} violations=0")
+    raise SystemExit(0)
+line = (
+    f"RESULT workload={args.workload} consistency=linearizable durability=memory "
+    f"runtime=memory-shared clients={args.clients} duration_s={args.duration:.4f} "
+    f"intended_rate={offered:.2f} achieved_rate={achieved:.2f} "
+    f"ok=100 rejected=0 ambiguous=0 violations={violations} "
+    f"lateness_p50_ms=0.1000 lateness_p99_ms=0.5000 lateness_max_ms=1.0000 "
+    f"intended_latency_p50_ms=1.0000 intended_latency_p99_ms={p99_ms:.4f} "
+    f"intended_latency_max_ms={p99_ms:.4f}"
+)
+if mode == "two_results":
+    print(line.replace("violations=0", "violations=7"))
+print(line)
+"""
+
+
+def _write_fake_driver(tmp_dir: Path) -> Path:
+    """A synthetic driver with no sleeps; it leaves the arguments it was given in `<out>/argv.json`."""
+    path = tmp_dir / "fake_driver.py"
+    path.write_text(_FAKE_DRIVER, encoding="utf-8")
+    return path
+
+
+def _read_records(out_dir: Path) -> list[dict[str, Any]]:
+    return [
+        json.loads(ln)
+        for ln in (out_dir / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+
+
+def _flag(argv: list[str], name: str) -> str | None:
+    """The value the driver was given for `--name VALUE` or `--name=VALUE`."""
+    for i, tok in enumerate(argv):
+        if tok == name:
+            return argv[i + 1]
+        if tok.startswith(name + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+class ResultLineTests(unittest.TestCase):
+    GOOD = (
+        "RESULT workload=dict_rw consistency=linearizable clients=4 achieved_rate=20.00 ok=9 rejected=0 "
+        "ambiguous=0 violations=0 intended_latency_p99_ms=3.5000"
+    )
+
+    def test_exactly_one_complete_result_line_is_required(self) -> None:
+        result, problem = sweep.parse_result_line(f"noise\n{self.GOOD}\n")
+        self.assertIsNone(problem)
+        self.assertEqual((result["achieved_rate"], result["violations"], result["clients"]), (20.0, 0, 4))
+
+        self.assertEqual(sweep.parse_result_line("nothing here\n"), ({}, "no RESULT line"))
+        two = self.GOOD.replace("violations=0", "violations=7") + "\n" + self.GOOD + "\n"
+        self.assertEqual(sweep.parse_result_line(two), ({}, "2 RESULT lines"))
+        _partial, why = sweep.parse_result_line("RESULT workload=dict_rw clients=4 violations=0\n")
+        self.assertEqual(why, "RESULT lacks achieved_rate, intended_latency_p99_ms, ok, rejected, ambiguous")
+        _nan, why_nan = sweep.parse_result_line(self.GOOD.replace("achieved_rate=20.00", "achieved_rate=nan"))
+        self.assertEqual(why_nan, "RESULT lacks achieved_rate")
+        _text, why_text = sweep.parse_result_line(self.GOOD.replace("violations=0", "violations=none"))
+        self.assertEqual(why_text, "RESULT lacks violations")
+
+    def test_one_rule_says_whether_a_run_is_clean(self) -> None:
+        good, _ = sweep.parse_result_line(self.GOOD)
+        self.assertIsNone(sweep.run_problem(0, False, good, None))
+        self.assertEqual(sweep.run_problem(0, True, good, None), "timed out")
+        self.assertEqual(sweep.run_problem(3, False, {}, "no RESULT line"), "exit=3")
+        self.assertEqual(sweep.run_problem(0, False, {}, "no RESULT line"), "exit=0 (no RESULT line)")
+        bad = dict(good, violations=2)
+        self.assertEqual(sweep.run_problem(1, False, bad, None), "exit=1 (violations=2)")
+        self.assertEqual(sweep.run_problem(0, False, bad, None), "exit=0 (violations=2)")
+
+
 class ScenarioTableAndProviderSpecTests(unittest.TestCase):
     def test_scenario_table_shape_and_unknown_scenario_exit_2(self) -> None:
         expected_names = ("D1", "D2", "D3", "D4", "Q1", "Q2", "Q3", "Q4", "Q5")
@@ -156,6 +279,12 @@ class ScenarioTableAndProviderSpecTests(unittest.TestCase):
         self.assertEqual([(v.queue_ack, v.pass_queue_ack_flag) for v in mod_q1], [("auto", False)])
         mem_q1 = sweep.variants_for_provider(sweep.SCENARIOS["Q1"], p_mem)
         self.assertEqual([(v.queue_ack, v.pass_queue_ack_flag) for v in mem_q1], [("auto", False)])
+        # Q5 too: a provider with both removal modes is measured in both.
+        rv_q5 = sweep.variants_for_provider(sweep.SCENARIOS["Q5"], p_rv)
+        self.assertEqual([v.queue_ack for v in rv_q5], ["explicit", "auto"])
+
+        # Named in any order, scenarios run in table order: D3 takes its rate from D2.
+        self.assertEqual([s.name for s in sweep.parse_scenarios(["Q1,D3", "D2"])], ["D2", "D3", "Q1"])
 
         # Unknown scenario name -> exit 2.
         out_dir = Path(tempfile.mkdtemp(prefix="rvp-badsc-"))
@@ -230,6 +359,12 @@ class ScenarioTableAndProviderSpecTests(unittest.TestCase):
             "rvisor:urls=127.0.0.1:4001",
             "rvisor:--workload=dict_rw",
             "rvisor:--queue-ack=auto",
+            "rvisor:--seed=9",
+            "rvisor:--namespace=shared",
+            "rvisor:--drain-timeout=1",
+            "rvisor:--kill-client=0",
+            "rvisor:--kill-after=1",
+            "rvisor:--workloads-dir=elsewhere",
             "bad name=memory-shared",
         ):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
@@ -437,70 +572,7 @@ class SweepEndToEndTests(unittest.TestCase):
         """Drive sweep.py with a fast synthetic driver (no sleeps) to verify all ladder stop rules."""
         tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-fake-"))
         try:
-            fake_driver = tmp_dir / "fake_driver.py"
-            fake_driver.write_text(
-                textwrap.dedent(
-                    """\
-                    import argparse, json, os
-                    from pathlib import Path
-
-                    p = argparse.ArgumentParser()
-                    p.add_argument("--adapter", required=True)
-                    p.add_argument("--workload", required=True)
-                    p.add_argument("--clients", type=int, required=True)
-                    p.add_argument("--rate", type=float, required=True)
-                    p.add_argument("--duration", type=float, required=True)
-                    p.add_argument("--payload-bytes", type=int, default=64)
-                    p.add_argument("--seed", type=int, default=1)
-                    p.add_argument("--out", required=True)
-                    p.add_argument("--hot-keys", type=int, default=1)
-                    p.add_argument("--queue-ack", default="auto")
-                    p.add_argument("--shared-fault", default=None)
-                    args, _ = p.parse_known_args()
-
-                    offered = args.clients * args.rate
-                    achieved = offered
-                    p99_ms = 5.0
-                    # Use --shared-fault as the synthetic provider behavior selector.
-                    mode = args.shared_fault or "healthy"
-                    if mode == "drop_at_20" and args.rate >= 20.0:
-                        achieved = offered * 0.80
-                    elif mode == "lag_at_10" and args.rate >= 10.0:
-                        p99_ms = 120.0  # > 100 ms arrival interval at rate=10
-                    elif mode == "fail_seed_2" and args.seed == 2:
-                        print("synthetic failure", file=__import__("sys").stderr)
-                        raise SystemExit(3)
-
-                    out_dir = Path(args.out)
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    summary = {
-                        "ok": True,
-                        "driver": {
-                            "op_latency_ms": {
-                                "get": {"count": 10, "p50_ms": 1.0, "p99_ms": 2.0, "max_ms": 3.0},
-                                "put": {"count": 10, "p50_ms": 1.5, "p99_ms": 2.5, "max_ms": 4.0},
-                            }
-                        },
-                        "workloads": {
-                            args.workload: {
-                                "metrics": {},
-                            }
-                        },
-                    }
-                    (out_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
-                    print(
-                        f"RESULT workload={args.workload} consistency=linearizable durability=memory "
-                        f"runtime=memory-shared clients={args.clients} duration_s={args.duration:.4f} "
-                        f"intended_rate={offered:.2f} achieved_rate={achieved:.2f} "
-                        f"ok=100 rejected=0 ambiguous=0 violations=0 "
-                        f"lateness_p50_ms=0.1000 lateness_p99_ms=0.5000 lateness_max_ms=1.0000 "
-                        f"intended_latency_p50_ms=1.0000 intended_latency_p99_ms={p99_ms:.4f} "
-                        f"intended_latency_max_ms={p99_ms:.4f}"
-                    )
-                    """
-                ),
-                encoding="utf-8",
-            )
+            fake_driver = _write_fake_driver(tmp_dir)
 
             # 1) Stop on achieved rate < 95% of offered at rung 3 (rate=20); also check D3 inherits rate=10.
             out_rate = tmp_dir / "out_rate"
@@ -602,9 +674,230 @@ class SweepEndToEndTests(unittest.TestCase):
             self.assertEqual(rc4, 1, f"stderr:\n{err4}")
             table_mix = (out_mix / "table.md").read_text(encoding="utf-8")
             self.assertIn("| 1 | flaky | 20.00 (4×5) | 20.00 (20.00–20.00) |", table_mix)
-            self.assertIn("| 1/2 |", table_mix)
+            self.assertIn("| 1/2 | not sustained (failed repeats: 1 of 2) |", table_mix)
             self.assertIn("| 1 (rep 2, seed 2) | flaky |", table_mix)
-            self.assertIn("exit=3", table_mix)
+            self.assertIn("| failed | exit=3 |", table_mix)
+            self.assertIn("`flaky` — last sustained: none; first not sustained: rung 1", table_mix)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_every_provider_of_a_pair_is_given_the_same_load(self) -> None:
+        """What the drivers were started with, not what the sweep wrote down about it."""
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-argv-"))
+        try:
+            out = tmp_dir / "out"
+            rc, _out, err = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--driver", str(_write_fake_driver(tmp_dir)),
+                    "--provider", "rv=rvisor:--urls=127.0.0.1:1",
+                    "--provider", "mo=modal",
+                    "--scenarios", "D1,D4,Q1",
+                    "--repeats", "2",
+                    "--duration", "0.1",
+                    "--max-rungs", "2",
+                    "--out", str(out),
+                ],
+            )
+            self.assertEqual(rc, 0, f"stderr:\n{err}")
+            groups: dict[tuple[Any, ...], list[tuple[dict[str, Any], list[str]]]] = {}
+            for rec in _read_records(out):
+                argv = json.loads((out / rec["driver_out_dir"] / "argv.json").read_text(encoding="utf-8"))
+                key = (rec["scenario"], rec["series"], rec["rung"], rec["repeat"])
+                groups.setdefault(key, []).append((rec, argv))
+            # D1: 1 series; D4: 2 client counts x 2 hot-key counts, 2 rungs; Q1: 1 series. Two repeats each.
+            self.assertEqual(len(groups), (1 + 4 * 2 + 1) * 2)
+
+            out_dirs: set[str] = set()
+            for (scenario, _series, _rung, repeat), members in groups.items():
+                self.assertEqual(len(members), 3 if scenario == "Q1" else 2)
+                for flag in ("--workload", "--seed", "--clients", "--payload-bytes", "--rate", "--duration", "--hot-keys"):
+                    values = {_flag(argv, flag) for _rec, argv in members}
+                    self.assertEqual(len(values), 1, f"{flag} differs within a pair: {values}")
+                self.assertEqual(_flag(members[0][1], "--seed"), str(repeat))
+                for rec, argv in members:
+                    self.assertEqual(_flag(argv, "--seed"), str(rec["seed"]))
+                    self.assertEqual(float(_flag(argv, "--rate")), rec["rate_per_client"])
+                    self.assertEqual(int(_flag(argv, "--clients")), rec["clients"])
+                    self.assertEqual(int(_flag(argv, "--payload-bytes")), rec["payload_bytes"])
+                    self.assertEqual(_flag(argv, "--adapter"), rec["adapter"])
+                    # Every run names its own objects: no namespace is passed, so the driver draws one.
+                    self.assertIsNone(_flag(argv, "--namespace"))
+                    self.assertNotIn(_flag(argv, "--out"), out_dirs)
+                    out_dirs.add(_flag(argv, "--out"))
+                    if scenario == "Q1" and rec["adapter"] == "rvisor":
+                        self.assertEqual(_flag(argv, "--queue-ack"), rec["queue_ack"])
+                    else:
+                        self.assertIsNone(_flag(argv, "--queue-ack"))
+                if scenario == "Q1":
+                    self.assertEqual(
+                        sorted((rec["provider"], rec["queue_ack"]) for rec, _argv in members),
+                        [("mo", "auto"), ("rv", "auto"), ("rv", "explicit")],
+                    )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_a_rung_with_a_failed_repeat_is_not_sustained_and_feeds_nothing(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-mixed-"))
+        try:
+            fake_driver = _write_fake_driver(tmp_dir)
+            out = tmp_dir / "out"
+            rc, _out, err = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--driver", str(fake_driver),
+                    "--provider", "ok=memory-shared",
+                    "--provider", "flaky=memory-shared:--shared-fault=fail_seed_2",
+                    "--scenarios", "D3,D2",
+                    "--repeats", "3",
+                    "--duration", "0.1",
+                    "--max-rungs", "4",
+                    "--out", str(out),
+                ],
+            )
+            self.assertEqual(rc, 1, f"stderr:\n{err}")
+            records = _read_records(out)
+            # One of three repeats fails on every rung: no ladder climbs, and D3 has no rate to run at.
+            self.assertEqual({r["scenario"] for r in records}, {"D2"})
+            self.assertEqual({r["rung"] for r in records}, {1})
+            table = (out / "table.md").read_text(encoding="utf-8")
+            self.assertIn("| 2/3 | first not sustained (failed repeats: 1 of 3) |", table)
+            self.assertIn("`flaky` — last sustained: none; first not sustained: rung 1", table)
+            self.assertIn("`ok` — last sustained: rung 1 (16×5 = 80.00 steps/s); first not sustained: not reached (stopped by flaky)", table)
+            self.assertNotIn("## D3", table)
+            self.assertIn(
+                "| D3 (clients=16, payload=4 KiB) | `dict_rw` | not run: D2 at 16 clients had no rung that every "
+                "provider sustained, so there is no rate to run it at |",
+                table,
+            )
+            self.assertIn("| D3 (clients=16, payload=256 KiB) |", table)
+
+            # Without D2 in the sweep, D3 runs at the rate the sweep chose, and says so.
+            out_alone = tmp_dir / "out_alone"
+            rc2, _out2, err2 = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--driver", str(fake_driver),
+                    "--provider", "a=memory-shared",
+                    "--provider", "b=memory-shared",
+                    "--scenarios", "D3",
+                    "--repeats", "1",
+                    "--duration", "0.1",
+                    "--out", str(out_alone),
+                ],
+            )
+            self.assertEqual(rc2, 0, f"stderr:\n{err2}")
+            self.assertEqual({r["rate_per_client"] for r in _read_records(out_alone)}, {10.0})
+            self.assertIn(
+                "- Rate source: 10 steps/s per client, chosen by the sweep (D2 is not in this sweep",
+                (out_alone / "table.md").read_text(encoding="utf-8"),
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_exit_0_without_one_complete_clean_result_is_a_failed_run(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-result-"))
+        try:
+            fake_driver = _write_fake_driver(tmp_dir)
+            for mode, problem in (
+                ("two_results", "exit=0 (2 RESULT lines)"),
+                ("partial_result", "exit=0 (RESULT lacks achieved_rate, intended_latency_p99_ms, ok, rejected, ambiguous)"),
+                ("violations_exit_0", "exit=0 (violations=3)"),
+            ):
+                out = tmp_dir / mode
+                rc, _out, err = _run_cli_isolated(
+                    _PARITY_DIR / "sweep.py",
+                    [
+                        "--driver", str(fake_driver),
+                        "--provider", "good=memory-shared",
+                        "--provider", f"odd=memory-shared:--shared-fault={mode}",
+                        "--scenarios", "D2",
+                        "--repeats", "2",
+                        "--duration", "0.1",
+                        "--out", str(out),
+                    ],
+                )
+                self.assertEqual(rc, 1, f"{mode}: stderr:\n{err}")
+                records = _read_records(out)
+                self.assertEqual({r["rung"] for r in records}, {1}, mode)
+                self.assertEqual({r["problem"] for r in records if r["provider"] == "odd"}, {problem})
+                self.assertEqual({r["problem"] for r in records if r["provider"] == "good"}, {None})
+                table = (out / "table.md").read_text(encoding="utf-8")
+                self.assertIn(f"| failed | {problem} |", table)
+                self.assertIn("| 0/2 | first not sustained (failed repeats: 2 of 2) |", table)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_table_is_rendered_from_the_two_recorded_files(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-render-"))
+        try:
+            fake_driver = _write_fake_driver(tmp_dir)
+            out = tmp_dir / "out"
+            rc, _out, err = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--driver", str(fake_driver),
+                    "--provider", "fast=rvisor:--urls=127.0.0.1:1:--timeout=3",
+                    "--provider", "slow=modal:--shared-fault=drop_at_20",
+                    "--scenarios", "D2,D3,Q2,Q5",
+                    "--repeats", "2",
+                    "--duration", "0.1",
+                    "--max-rungs", "4",
+                    "--out", str(out),
+                ],
+            )
+            self.assertEqual(rc, 0, f"stderr:\n{err}")
+            config = json.loads((out / "sweep.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                config["providers"],
+                [
+                    {"name": "fast", "adapter": "rvisor", "extra_args": ["--urls=127.0.0.1:1", "--timeout=3"]},
+                    {"name": "slow", "adapter": "modal", "extra_args": ["--shared-fault=drop_at_20"]},
+                ],
+            )
+            self.assertEqual(config["scenarios"], ["D2", "D3", "Q2", "Q5"])
+            self.assertEqual(
+                (config["repeats"], config["duration_s"], config["max_rungs"], config["keepup_threshold"]),
+                (2, 0.1, 4, 0.95),
+            )
+            self.assertEqual((config["interrupted"], config["exit_status"], config["skipped"]), (False, 0, []))
+            self.assertTrue(config["test_driver"])
+            self.assertEqual(config["driver"], str(fake_driver.resolve()))
+            self.assertTrue(config["started"] <= config["ended"])
+
+            table_path = out / "table.md"
+            first = table_path.read_bytes()
+            text = first.decode("utf-8")
+            self.assertIn("**Not a measurement:** the runs came from a substitute driver", text)
+            self.assertIn("Chosen by the sweep, not by the scenario's author", text)
+            for chosen in sweep.CHOSEN_BY_SWEEP:
+                self.assertIn(f"- {chosen}\n", text)
+            self.assertIn('- 5 steps/s per client as "light"', text)
+            self.assertIn("- 95% of offered", text)
+            self.assertIn("- Rate source: 5 steps/s per client, chosen by the sweep for the first rung", text)
+            self.assertIn("## Not Reported", text)
+            self.assertIn("- Q2: the backlog at the end of a step", text)
+            self.assertIn("- Q5: the latency of the first read after the revision switch", text)
+            self.assertIn("Sched p99, median of runs / interval ms", text)
+            self.assertIn("median of runs' p50 / median of runs' p99 / max of runs' max", text)
+            self.assertIn("| 1 | fast (explicit/claim_ack) |", text)
+            self.assertIn("| 1 | fast (auto/one_call) |", text)
+            self.assertIn("## Q5", text)
+
+            table_path.write_text("stale\n", encoding="utf-8")
+            rc2, _out2, err2 = _run_cli_isolated(_PARITY_DIR / "sweep.py", ["--render", str(out)])
+            self.assertEqual(rc2, 0, f"stderr:\n{err2}")
+            self.assertEqual(table_path.read_bytes(), first)
+
+            # A sweep that never wrote its end record renders with a warning instead of looking finished.
+            config.update(ended=None, interrupted=None, exit_status=None)
+            (out / "sweep.json").write_text(json.dumps(config), encoding="utf-8")
+            rc3, _out3, _err3 = _run_cli_isolated(_PARITY_DIR / "sweep.py", ["--render", str(out)])
+            self.assertEqual(rc3, 0)
+            self.assertIn("**Warning:** the sweep did not finish", table_path.read_text(encoding="utf-8"))
+
+            rc4, _out4, err4 = _run_cli_isolated(_PARITY_DIR / "sweep.py", ["--render", str(tmp_dir / "absent")])
+            self.assertEqual(rc4, 2, f"stderr:\n{err4}")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -642,7 +935,8 @@ class SweepEndToEndTests(unittest.TestCase):
             self.assertIn("| 1 (rep 1, seed 1) | bad |", table_md)
             self.assertIn("| 1 (rep 2, seed 2) | bad |", table_md)
             self.assertIn("exit=3", table_md)
-            self.assertIn("0/1 (non-zero)", table_md)
+            self.assertIn("| failed | exit=3 |", table_md)
+            self.assertIn("| 0/2 | not sustained (failed repeats: 2 of 2) |", table_md)
         finally:
             shutil.rmtree(out_root, ignore_errors=True)
 
