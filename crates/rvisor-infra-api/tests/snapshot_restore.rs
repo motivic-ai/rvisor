@@ -239,6 +239,7 @@ impl Stack {
             worker_id: WORKER,
             identity: "worker-42".into(),
             listen_addr: worker.addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(11),
             total_cpu_millis: 8000,
@@ -299,7 +300,15 @@ impl Stack {
         self.log
             .append_placement(
                 TERM,
-                PlacementRecord::assigned(job_id, WORKER, Attempt(1), PlacementEpoch(epoch), 0, 0),
+                PlacementRecord::assigned(
+                    job_id,
+                    WORKER,
+                    Attempt(1),
+                    PlacementEpoch(epoch),
+                    0,
+                    0,
+                    1_000,
+                ),
             )
             .expect("placement");
         self.log.report_ready(ReadyReport {
@@ -432,6 +441,8 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -781,6 +792,8 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -984,7 +997,15 @@ fn stop_the_log_does_not_record_is_an_error_that_names_the_manifest() {
             TERM,
             PlacementRecord {
                 kind: PlacementKind::MoveIntent,
-                ..PlacementRecord::assigned(job, WORKER + 1, Attempt(1), PlacementEpoch(2), 0, 0)
+                ..PlacementRecord::assigned(
+                    job,
+                    WORKER + 1,
+                    Attempt(1),
+                    PlacementEpoch(2),
+                    0,
+                    0,
+                    1_000,
+                )
             },
         )
         .expect("open move intent");
@@ -1021,6 +1042,8 @@ fn terminate_that_meets_a_racing_stop_cancels_it() {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 1,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .expect("stop recorded");
@@ -1243,6 +1266,7 @@ impl InterceptingStack {
             worker_id: WORKER,
             identity: "worker-42".into(),
             listen_addr: worker.addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(11),
             total_cpu_millis: 8000,
@@ -1274,7 +1298,7 @@ impl InterceptingStack {
         self.log
             .append_placement(
                 TERM,
-                PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             )
             .expect("placement");
         self.log.report_ready(ReadyReport {
@@ -1383,6 +1407,8 @@ fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_co
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("record worker exit");
@@ -1559,7 +1585,7 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
         .log
         .append_placement(
             TERM,
-            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0),
+            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0, 1_000),
         )
         .expect("placement epoch 2");
     stack.log.report_ready(ReadyReport {
@@ -1600,6 +1626,8 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("record incarnation 2 Moved exit");
@@ -1647,6 +1675,8 @@ fn stop_snapshot_whose_exit_lands_before_the_recheck_answers_like_a_stopped_job(
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 1,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     // Lands the worker's own exit once the worker has answered the stop, before the API reads
     // the job again.
@@ -1728,7 +1758,7 @@ fn stop_snapshot_repeat_after_resume_is_refused_not_503() {
         .log
         .append_placement(
             TERM,
-            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0),
+            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0, 1_000),
         )
         .expect("placement epoch 2");
     stack.log.report_ready(ReadyReport {
@@ -1761,7 +1791,15 @@ fn stop_snapshot_repeat_after_resume_is_refused_not_503() {
             if n == 1 && !moved_c.swap(true, Ordering::AcqRel) {
                 log.append_placement(
                     TERM,
-                    PlacementRecord::assigned(job, WORKER, Attempt(2), PlacementEpoch(3), 0, 0),
+                    PlacementRecord::assigned(
+                        job,
+                        WORKER,
+                        Attempt(2),
+                        PlacementEpoch(3),
+                        0,
+                        0,
+                        1_000,
+                    ),
                 )
                 .expect("advance placement to epoch 3");
             }
@@ -1819,6 +1857,8 @@ fn stop_snapshot_lost_api_answer_after_live_snapshot_recovers_stop_manifest_from
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -1900,6 +1940,8 @@ fn stop_snapshot_lost_api_answer_with_no_earlier_snapshot_recovers_stop_manifest
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -1971,6 +2013,8 @@ fn stop_snapshot_worker_first_and_api_first_orders_converge_to_identical_log_sta
                             attempt: Attempt(1),
                             exit_code: 0,
                             exited_at_unix_ms: 2,
+                            cpu_usec_total: 0,
+                            mem_byte_ms_total: 0,
                         },
                         Some(m2_blob),
                     )
@@ -2014,6 +2058,8 @@ fn stop_snapshot_worker_first_and_api_first_orders_converge_to_identical_log_sta
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -2084,6 +2130,8 @@ fn late_live_snapshot_owner_record_after_stop_exit_does_not_overwrite_last_snaps
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 2,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 Some(m2_blob),
             )
@@ -2193,6 +2241,8 @@ fn late_live_snapshot_owner_between_stop_owner_and_api_exit_keeps_stop_manifest(
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(m2_blob),
         )
@@ -2309,11 +2359,14 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         let job = log.append_create(None, req, 1_000).expect("create").job_id;
         log.append_placement(
             TERM,
-            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 1_001),
+            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 1_001, 1_000),
         )
         .expect("placement");
         log.report_ready(ReadyReport {
@@ -2335,6 +2388,8 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 1_010,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let worker_exit = ExitRecord {
             exited_at_unix_ms: 1_011,

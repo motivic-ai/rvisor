@@ -178,6 +178,7 @@ impl Stack {
                     epoch: PlacementEpoch(epoch),
                     network_id: 0,
                     egress_block: 0,
+                    placed_at_unix_ms: 0,
                 },
             )
             .unwrap();
@@ -194,6 +195,8 @@ impl Stack {
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: 2_000 + epoch,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .unwrap();
@@ -286,6 +289,8 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
                         exit_code: 0,
                         reason: ExitReason::Killed,
                         exited_at_unix_ms: 3_000,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                 )
                 .unwrap();
@@ -364,6 +369,7 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                         epoch: PlacementEpoch(2),
                         network_id: 0,
                         egress_block: 0,
+                        placed_at_unix_ms: 0,
                     },
                 )
                 .unwrap();
@@ -380,6 +386,8 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                         exit_code: 0,
                         reason: ExitReason::Moved,
                         exited_at_unix_ms: 3_200,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                 )
                 .unwrap();

@@ -109,6 +109,8 @@ fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: 
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -779,6 +781,8 @@ fn null_worker_handles_direct_terminate_on_listen_port() {
             },
             deadline_unix_ms: 0,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }],
     });
     cp_stream

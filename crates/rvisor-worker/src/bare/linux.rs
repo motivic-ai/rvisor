@@ -178,6 +178,8 @@ fn run_image_build_supervisor(args: &[String]) -> Result<(), String> {
                     attempt: start.attempt,
                     exit_code: 1,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }
             } else {
                 build_outcome.to_exit_record(
@@ -345,6 +347,8 @@ fn exit_record(start: &WardenStartColdBoot, status: ExitStatus, forced: bool) ->
         attempt: start.attempt,
         exit_code,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 

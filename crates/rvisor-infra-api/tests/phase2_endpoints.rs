@@ -251,6 +251,7 @@ fn make_log_and_worker(manifest: [u8; 32]) -> (SharedShardLog, LogServer, MockWo
         worker_id: WORKER_ID,
         identity: "worker-42".into(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(7),
         total_cpu_millis: 8000,
@@ -275,6 +276,7 @@ fn place_job(log: &SharedShardLog, job_id: JobId, epoch: u64) {
             PlacementEpoch(epoch),
             0,
             0,
+            1_000,
         ),
     )
     .expect("append placement");
@@ -621,6 +623,8 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
             attempt: Attempt(3),
             exit_code: 0,
             exited_at_unix_ms: now_unix_ms(),
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
     )
     .expect("append exit");

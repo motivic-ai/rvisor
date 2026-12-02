@@ -38,6 +38,9 @@ fn create(runtime: JobRuntime, request_id: u8) -> JobCreateRequest {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -50,7 +53,7 @@ fn finished_job(log: &mut ShardLog, runtime: JobRuntime) -> JobId {
         .job_id;
     log.append_placement(
         term,
-        PlacementRecord::assigned(jid, 7, Attempt(1), PlacementEpoch(1), 0, 0),
+        PlacementRecord::assigned(jid, 7, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
     )
     .unwrap();
     log.append_exit(
@@ -64,6 +67,8 @@ fn finished_job(log: &mut ShardLog, runtime: JobRuntime) -> JobId {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 2_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
     )
     .unwrap();

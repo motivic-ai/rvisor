@@ -552,6 +552,8 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
             },
             deadline_unix_ms: 0,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         });
     }
 
@@ -1245,6 +1247,8 @@ fn run_mock_drain_cp(
             },
             deadline_unix_ms: spawn_deadline_unix_ms,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         });
     }
     send_worker_frame(
@@ -1365,6 +1369,8 @@ fn run_mock_drain_cp(
                 },
                 deadline_unix_ms: spawn_deadline_unix_ms,
                 tenant_id: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             }],
         }),
     )?;
