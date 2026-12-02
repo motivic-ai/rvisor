@@ -5881,23 +5881,32 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
             data: orig_data[..len].to_vec(),
         };
         if len == 0 {
-            assert!(matches!(
-                rvisor_kernel_fs::VfsSnapshot::decode(&mutated.encode()),
-                Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
-            ));
+            match rvisor_kernel_fs::VfsSnapshot::decode(&mutated.encode()) {
+                Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(msg)) => {
+                    assert!(
+                        msg.contains("invalid opaque file payload length 0"),
+                        "unexpected empty-payload err: {msg}"
+                    );
+                }
+                other => panic!("expected Corrupt for empty payload, got {other:?}"),
+            }
         } else {
             let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&mutated.encode()).unwrap();
             let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(721);
-            assert!(matches!(
-                decoded.restore(&vfs2, &thread2),
-                Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
-            ));
+            match decoded.restore(&vfs2, &thread2) {
+                Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(msg)) => {
+                    assert!(
+                        msg.contains("unexpected end of snapshot buffer"),
+                        "unexpected truncated err for len={len}: {msg}"
+                    );
+                }
+                Err(other) => panic!("expected Corrupt for len={len}, got {other:?}"),
+                Ok(_) => panic!("expected Corrupt for len={len}, got Ok"),
+            }
             assert_eq!(net2.unix().live_count(), 0);
         }
     }
 
-    // Bad magic, bad sock_type, zero backlog, oversized backlog, oversized name (> 107),
-    // unknown options tag, unknown option flag bit, and trailing byte must all fail restore.
     let mut bad_magic = orig_data.clone();
     bad_magic[0] ^= 0xFF;
     let mut bad_type = orig_data.clone();
@@ -5912,22 +5921,47 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
     oversized_name.extend_from_slice(&[b'x'; 108]);
     oversized_name.extend_from_slice(&orig_data[9 + 4 + b"corrupt-test".len()..]);
     let opt_tag_off = 9 + 4 + b"corrupt-test".len() + 12 + 1 + 12;
+    assert_eq!(orig_data.len(), opt_tag_off + 55);
     let mut bad_opt_tag = orig_data.clone();
     bad_opt_tag[opt_tag_off] = 2;
     let mut bad_opt_flags = orig_data.clone();
     bad_opt_flags[opt_tag_off + 1..opt_tag_off + 3].copy_from_slice(&(1u16 << 15).to_le_bytes());
+    let mut bad_sndbuf = orig_data.clone();
+    bad_sndbuf[opt_tag_off + 3..opt_tag_off + 7].copy_from_slice(&0u32.to_le_bytes());
+    let mut bad_rcvbuf = orig_data.clone();
+    bad_rcvbuf[opt_tag_off + 7..opt_tag_off + 11].copy_from_slice(&0u32.to_le_bytes());
+    let mut bad_rcvtimeo = orig_data.clone();
+    bad_rcvtimeo[opt_tag_off + 15..opt_tag_off + 23].copy_from_slice(&(-1i64).to_le_bytes());
+    let mut bad_sndtimeo = orig_data.clone();
+    bad_sndtimeo[opt_tag_off + 39..opt_tag_off + 47].copy_from_slice(&1_000_000i64.to_le_bytes());
+    let mut bad_rcvlowat = orig_data.clone();
+    bad_rcvlowat[opt_tag_off + 47..opt_tag_off + 51].copy_from_slice(&0i32.to_le_bytes());
+    let mut bad_last_error = orig_data.clone();
+    bad_last_error[opt_tag_off + 51..opt_tag_off + 55].copy_from_slice(&(-1i32).to_le_bytes());
     let mut with_trailing = orig_data.clone();
     with_trailing.push(0);
 
-    for bad in [
-        bad_magic,
-        bad_type,
-        zero_backlog,
-        huge_backlog,
-        oversized_name,
-        bad_opt_tag,
-        bad_opt_flags,
-        with_trailing,
+    for (bad, expected) in [
+        (bad_magic, "invalid snapshot magic header"),
+        (bad_type, "invalid listening Unix socket type"),
+        (zero_backlog, "invalid listening Unix socket backlog"),
+        (huge_backlog, "invalid listening Unix socket backlog"),
+        (
+            oversized_name,
+            "invalid listening Unix socket abstract name length",
+        ),
+        (bad_opt_tag, "invalid listening Unix socket options tag"),
+        (bad_opt_flags, "unknown Unix socket option flag bits"),
+        (bad_sndbuf, "invalid Unix socket SO_SNDBUF"),
+        (bad_rcvbuf, "invalid Unix socket SO_RCVBUF"),
+        (bad_rcvtimeo, "invalid Unix socket SO_RCVTIMEO"),
+        (bad_sndtimeo, "invalid Unix socket SO_SNDTIMEO"),
+        (bad_rcvlowat, "invalid Unix socket SO_RCVLOWAT"),
+        (bad_last_error, "invalid Unix socket SO_ERROR"),
+        (
+            with_trailing,
+            "trailing bytes in listening Unix socket record",
+        ),
     ] {
         let mut mutated = snap.clone();
         mutated.open_files[0].target = rvisor_kernel_fs::OpenFileTarget::Opaque {
@@ -5936,14 +5970,18 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
         };
         let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&mutated.encode()).unwrap();
         let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(722);
-        assert!(matches!(
-            decoded.restore(&vfs2, &thread2),
-            Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
-        ));
+        match decoded.restore(&vfs2, &thread2) {
+            Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(msg)) => {
+                assert!(msg.contains(expected), "expected {expected:?}, got {msg:?}");
+            }
+            Err(other) => panic!("expected Corrupt({expected:?}), got {other:?}"),
+            Ok(_) => panic!("expected Corrupt({expected:?}), got Ok"),
+        }
         assert_eq!(net2.unix().live_count(), 0);
     }
 
-    // Duplicate abstract name in two OFDs must fail restore and roll back the first socket.
+    // Duplicate abstract name in two OFDs must fail restore, roll back the first socket,
+    // and leave the abstract name free for a fresh bind.
     let mut dup_snap = snap.clone();
     dup_snap.open_files.push(dup_snap.open_files[0].clone());
     dup_snap.fd_tables[0]
@@ -5955,10 +5993,56 @@ fn unix_snapshot_rejects_corrupt_or_truncated_record() {
         });
     let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&dup_snap.encode()).unwrap();
     let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(723);
-    assert!(matches!(
-        decoded.restore(&vfs2, &thread2),
-        Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
-    ));
+    match decoded.restore(&vfs2, &thread2) {
+        Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(msg)) => {
+            assert!(
+                msg.contains("duplicate abstract Unix socket name in snapshot"),
+                "unexpected dup err: {msg}"
+            );
+        }
+        Err(other) => panic!("expected Corrupt for duplicate abstract name, got {other:?}"),
+        Ok(_) => panic!("expected Corrupt for duplicate abstract name, got Ok"),
+    }
     assert_eq!(net2.unix().live_count(), 0);
+    let fds2 = FdTable::new(64);
+    let fresh = net2
+        .socket(&vfs2, &thread2, &fds2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net2.bind(&vfs2, &thread2, &fds2, fresh, &addr).unwrap();
+    vfs2.close_all_fds(&thread2, &fds2);
+    assert_eq!(net2.unix().live_count(), 0);
+
+    // Duplicate abstract name against an existing listener must fail restore while
+    // leaving the existing listener holding the name and accepting connections.
+    let decoded_valid = rvisor_kernel_fs::VfsSnapshot::decode(&snap.encode()).unwrap();
+    let (_d3, vfs3, thread3, net3) = new_restored_net_sandbox(724);
+    let fds3 = FdTable::new(64);
+    let existing = net3
+        .socket(&vfs3, &thread3, &fds3, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net3.bind(&vfs3, &thread3, &fds3, existing, &addr).unwrap();
+    net3.listen(&vfs3, &thread3, &fds3, existing, 4).unwrap();
+    match decoded_valid.restore(&vfs3, &thread3) {
+        Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(msg)) => {
+            assert!(
+                msg.contains("duplicate abstract Unix socket name in snapshot"),
+                "unexpected pre-existing dup err: {msg}"
+            );
+        }
+        Err(other) => panic!("expected Corrupt for pre-existing duplicate name, got {other:?}"),
+        Ok(_) => panic!("expected Corrupt for pre-existing duplicate name, got Ok"),
+    }
+    assert_eq!(net3.unix().live_count(), 1);
+    assert_eq!(
+        net3.getsockname(&vfs3, &thread3, &fds3, existing).unwrap(),
+        addr
+    );
+    let client = net3
+        .socket(&vfs3, &thread3, &fds3, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net3.connect(&vfs3, &thread3, &fds3, client, &addr).unwrap();
+    let (_accepted, _) = net3.accept4(&vfs3, &thread3, &fds3, existing, 0).unwrap();
+    vfs3.close_all_fds(&thread3, &fds3);
+    assert_eq!(net3.unix().live_count(), 0);
     assert_eq!(held_lock_count(), 0);
 }
