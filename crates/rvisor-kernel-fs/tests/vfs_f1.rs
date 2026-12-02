@@ -4047,6 +4047,20 @@ fn vfs_drop_breaks_task_tables_signalfd_cycle() {
     );
 }
 
+fn wait_for_signalfd_sleeper(
+    tasks: &rvisor_kernel_task::TaskTables,
+    task: Handle<rvisor_kernel_core::kind::Task>,
+) -> bool {
+    let start = Instant::now();
+    while !tasks.waiters().is_in_interruptible_wait(task) {
+        if start.elapsed() >= Duration::from_secs(10) {
+            return false;
+        }
+        thread::yield_now();
+    }
+    true
+}
+
 /// A thread asleep in `read` on a signalfd has a signal of its own pending that the
 /// descriptor's mask does not include. Another thread, with nothing pending, widens the mask
 /// to include it: the reader returns with the signal.
@@ -4090,24 +4104,304 @@ fn signalfd_mask_update_wakes_a_reader_with_its_own_pending_signal() {
             let _ = tasks.exit_task(owner, 0, &reg);
         }
     });
-    let start = Instant::now();
-    while !tasks.waiters().is_in_interruptible_wait(b.task) {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::yield_now();
-    }
-    vfs.signalfd4(&thread, &fds, &a.owner, fd as i32, both, 0)
-        .unwrap();
-    let got = rx.recv_timeout(Duration::from_secs(5));
-    if got.is_err() {
-        // End the reader's wait so that the test fails instead of hanging.
-        tasks
-            .queue_task_signal(b.task, SIGUSR1, SigInfo::default(), &thread)
+    let asleep = wait_for_signalfd_sleeper(&tasks, b.task);
+    let got = asleep.then(|| {
+        vfs.signalfd4(&thread, &fds, &a.owner, fd as i32, both, 0)
             .unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+    });
+    if !matches!(got, Some(Ok(_))) {
+        let _ = tasks.queue_task_signal(b.task, SIGUSR1, SigInfo::default(), &thread);
+        tasks.wake_task(b.task);
     }
     reader.join().unwrap();
-    assert_eq!(got, Ok((Ok(128), SIGUSR2 as u32)));
+    assert!(asleep, "reader never entered its wait");
+    assert_eq!(got, Some(Ok((Ok(128), SIGUSR2 as u32))));
     vfs.close(&thread, &fds, fd).unwrap();
     let _ = tasks.exit_task(a.owner, 0, &thread);
+}
+
+mod signalfd_groups {
+    use super::*;
+    use rvisor_kernel_abi::signal::{SIGUSR1, SIGUSR2, SigInfo, SigSet};
+    use rvisor_kernel_fs::{EPOLL_CTL_ADD, EPOLLET, EPOLLIN, EpollEvent, EpollWaitOutcome};
+    use rvisor_kernel_table::RegisteredThread;
+    use rvisor_kernel_task::{ClockId, ForkOptions, SpawnedTask, TaskHandleSet};
+
+    fn both() -> SigSet {
+        SigSet(SigSet::of(SIGUSR1).0 | SigSet::of(SIGUSR2).0)
+    }
+
+    fn watch(
+        vfs: &Vfs,
+        reg: &RegisteredThread,
+        fds: &FdTable,
+        fd: u32,
+        task: &SpawnedTask,
+        events: u32,
+    ) -> u32 {
+        let ep = vfs.epoll_create1(reg, fds, 0).unwrap();
+        vfs.epoll_ctl_for_task(
+            reg,
+            fds,
+            &task.owner,
+            ep,
+            EPOLL_CTL_ADD,
+            fd,
+            Some(EpollEvent { events, data: 1 }),
+        )
+        .unwrap();
+        ep
+    }
+
+    fn wait(
+        vfs: &Vfs,
+        reg: &mut RegisteredThread,
+        fds: &FdTable,
+        ep: u32,
+        task: &SpawnedTask,
+    ) -> EpollWaitOutcome {
+        let deadline = vfs
+            .tasks()
+            .clock_rebase()
+            .deadline_after(ClockId::Monotonic, 0);
+        let mut out = [EpollEvent::default()];
+        vfs.epoll_wait(fds, ep, &mut out, Some(deadline), &task.owner, reg)
+            .unwrap()
+    }
+
+    fn descriptor(vfs: &Vfs, reg: &RegisteredThread) -> (SpawnedTask, Arc<FdTable>, u32) {
+        let tasks = vfs.tasks();
+        let mut parent = tasks
+            .spawn_init_process(reg, TaskHandleSet::default())
+            .unwrap();
+        tasks.set_blocked_mask(&mut parent.owner, both());
+        let fds = FdTable::with_default_limit();
+        let fd = vfs
+            .signalfd4(reg, &fds, &parent.owner, -1, SigSet::of(SIGUSR1), 0)
+            .unwrap();
+        (parent, fds, fd)
+    }
+
+    fn forked_edge(parent_updates: bool) {
+        let (_domain, vfs, _root, mut reg, _ctx) = setup_vfs();
+        let tasks = vfs.tasks();
+        let (parent, fds, fd) = descriptor(&vfs, &reg);
+        let child = tasks
+            .fork_process(&parent.owner, ForkOptions::default(), &reg)
+            .unwrap();
+        let inherited = vfs.clone_fd_table(&reg, &fds).unwrap();
+        let ep = watch(&vfs, &reg, &inherited, fd, &child, EPOLLIN | EPOLLET);
+        tasks
+            .queue_group_signal(child.thread_group, SIGUSR1, SigInfo::default(), &reg)
+            .unwrap();
+        let initial = wait(&vfs, &mut reg, &inherited, ep, &child);
+        let consumed = wait(&vfs, &mut reg, &inherited, ep, &child);
+        if parent_updates {
+            vfs.signalfd4(&reg, &fds, &parent.owner, fd as i32, both(), 0)
+                .unwrap();
+        } else {
+            tasks
+                .queue_group_signal(parent.thread_group, SIGUSR1, SigInfo::default(), &reg)
+                .unwrap();
+        }
+        let after_parent = wait(&vfs, &mut reg, &inherited, ep, &child);
+        vfs.signalfd4(&reg, &inherited, &child.owner, fd as i32, both(), 0)
+            .unwrap();
+        let after_child = wait(&vfs, &mut reg, &inherited, ep, &child);
+        vfs.close(&reg, &inherited, ep).unwrap();
+        vfs.close(&reg, &inherited, fd).unwrap();
+        vfs.close(&reg, &fds, fd).unwrap();
+        tasks.exit_task(child.owner, 0, &reg);
+        tasks.exit_task(parent.owner, 0, &reg);
+        use EpollWaitOutcome::{Ready, TimedOut};
+        assert_eq!(
+            [initial, consumed, after_parent, after_child],
+            [Ready(1), TimedOut, TimedOut, Ready(1)]
+        );
+    }
+
+    #[test]
+    fn parent_signal_leaves_child_edge_consumed() {
+        forked_edge(false);
+    }
+
+    #[test]
+    fn parent_mask_update_leaves_child_edge_consumed() {
+        forked_edge(true);
+    }
+
+    #[test]
+    fn sibling_mask_update_reaches_level_and_edge_watchers() {
+        let (_domain, vfs, _root, mut reg, _ctx) = setup_vfs();
+        let tasks = vfs.tasks();
+        let (parent, fds, fd) = descriptor(&vfs, &reg);
+        let b = tasks
+            .clone_thread(parent.thread_group, both(), &reg, TaskHandleSet::default())
+            .unwrap();
+        let lt = watch(&vfs, &reg, &fds, fd, &b, EPOLLIN);
+        let et = watch(&vfs, &reg, &fds, fd, &b, EPOLLIN | EPOLLET);
+        tasks
+            .queue_task_signal(b.task, SIGUSR2, SigInfo::default(), &reg)
+            .unwrap();
+        for ep in [lt, et] {
+            assert_eq!(
+                wait(&vfs, &mut reg, &fds, ep, &b),
+                EpollWaitOutcome::TimedOut
+            );
+        }
+        vfs.signalfd4(&reg, &fds, &parent.owner, fd as i32, both(), 0)
+            .unwrap();
+        for ep in [lt, et] {
+            assert_eq!(
+                wait(&vfs, &mut reg, &fds, ep, &b),
+                EpollWaitOutcome::Ready(1)
+            );
+            vfs.close(&reg, &fds, ep).unwrap();
+        }
+        vfs.close(&reg, &fds, fd).unwrap();
+        tasks.exit_task(b.owner, 0, &reg);
+        tasks.exit_task(parent.owner, 0, &reg);
+    }
+
+    #[test]
+    fn inherited_poll_rechecks_its_own_pending_signal_until_deadline() {
+        use rvisor_kernel_fs::{PollFd, PollOutcome};
+        let (domain, vfs, _root, reg, _ctx) = setup_vfs();
+        let tasks = vfs.tasks();
+        let (parent, fds, fd) = descriptor(&vfs, &reg);
+        let a = tasks
+            .fork_process(&parent.owner, ForkOptions::default(), &reg)
+            .unwrap();
+        for matches in [true, false] {
+            vfs.signalfd4(&reg, &fds, &a.owner, fd as i32, SigSet::of(SIGUSR1), 0)
+                .unwrap();
+            let b = tasks
+                .clone_thread(a.thread_group, both(), &reg, TaskHandleSet::default())
+                .unwrap();
+            tasks
+                .queue_task_signal(b.task, SIGUSR2, SigInfo::default(), &reg)
+                .unwrap();
+            let task = b.task;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let poller = thread::spawn({
+                let (domain, vfs, fds) = (domain.clone(), vfs.clone(), fds.clone());
+                move || {
+                    let mut reg = domain.register();
+                    let clock = vfs.tasks().clock_rebase();
+                    let ns = if matches { 10_000_000_000 } else { 500_000_000 };
+                    let deadline = clock.deadline_after(ClockId::Monotonic, ns);
+                    let mut poll = [PollFd {
+                        fd: fd as i32,
+                        events: EPOLLIN as u16,
+                        revents: 0,
+                    }];
+                    let outcome = vfs.poll_fds(&fds, &mut poll, Some(deadline), &b.owner, &mut reg);
+                    let _ = tx.send((outcome, poll[0].revents, clock.is_expired(deadline)));
+                    vfs.tasks().exit_task(b.owner, 0, &reg);
+                }
+            });
+            let asleep = wait_for_signalfd_sleeper(tasks, task);
+            let mask = if matches { both() } else { SigSet::of(SIGUSR1) };
+            vfs.signalfd4(&reg, &fds, &a.owner, fd as i32, mask, 0)
+                .unwrap();
+            let got = rx.recv_timeout(Duration::from_secs(5));
+            if got.is_err() {
+                tasks.request_task_stop(task);
+            }
+            poller.join().unwrap();
+            assert!(asleep);
+            let expected = if matches {
+                (Ok(PollOutcome::Ready(1)), EPOLLIN as u16, false)
+            } else {
+                (Ok(PollOutcome::TimedOut), 0, true)
+            };
+            assert_eq!(got, Ok(expected));
+        }
+        vfs.close(&reg, &fds, fd).unwrap();
+        tasks.exit_task(a.owner, 0, &reg);
+        tasks.exit_task(parent.owner, 0, &reg);
+    }
+
+    #[test]
+    fn inherited_reader_wakes_for_group_and_thread_signals() {
+        let (domain, vfs, _root, reg, _ctx) = setup_vfs();
+        let tasks = vfs.tasks();
+        let (parent, fds, fd) = descriptor(&vfs, &reg);
+        for directed in [false, true] {
+            let child = tasks
+                .fork_process(&parent.owner, ForkOptions::default(), &reg)
+                .unwrap();
+            let (task, tg) = (child.task, child.thread_group);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = thread::spawn({
+                let (domain, vfs, fds) = (domain.clone(), vfs.clone(), fds.clone());
+                move || {
+                    let mut reg = domain.register();
+                    let mut buf = [0; 128];
+                    let n = vfs.read_blocking(&fds, fd, &mut buf, &child.owner, &mut reg);
+                    let _ = tx.send((n, u32::from_le_bytes(buf[..4].try_into().unwrap())));
+                    vfs.tasks().exit_task(child.owner, 0, &reg);
+                }
+            });
+            let asleep = wait_for_signalfd_sleeper(tasks, task);
+            if directed {
+                tasks
+                    .queue_task_signal(task, SIGUSR1, SigInfo::default(), &reg)
+                    .unwrap();
+            } else {
+                tasks
+                    .queue_group_signal(tg, SIGUSR1, SigInfo::default(), &reg)
+                    .unwrap();
+            }
+            let got = rx.recv_timeout(Duration::from_secs(5));
+            if got.is_err() {
+                tasks.request_task_stop(task);
+            }
+            reader.join().unwrap();
+            assert!(asleep);
+            assert_eq!(got, Ok((Ok(128), SIGUSR1 as u32)));
+        }
+        vfs.close(&reg, &fds, fd).unwrap();
+        tasks.exit_task(parent.owner, 0, &reg);
+    }
+
+    #[test]
+    fn new_group_reclaims_dead_groups_queue_with_shared_epoll() {
+        let (_domain, vfs, _root, mut reg, _ctx) = setup_vfs();
+        let tasks = vfs.tasks();
+        let (parent, fds, fd) = descriptor(&vfs, &reg);
+        let child = tasks
+            .fork_process(&parent.owner, ForkOptions::default(), &reg)
+            .unwrap();
+        let old_ep = watch(&vfs, &reg, &fds, fd, &child, EPOLLIN | EPOLLET);
+        let waits = tasks.wait_table();
+        let mut watched = Vec::new();
+        waits.queues_table().for_each_live(|q| {
+            if waits.queue_len(q) == Some(1) {
+                watched.push(q);
+            }
+        });
+        assert_eq!(watched.len(), 1);
+        tasks.exit_task(child.owner, 0, &reg);
+        let ep = watch(&vfs, &reg, &fds, fd, &parent, EPOLLIN | EPOLLET);
+        assert_eq!(waits.queue_len(watched[0]), None);
+        tasks
+            .queue_group_signal(parent.thread_group, SIGUSR1, SigInfo::default(), &reg)
+            .unwrap();
+        assert_eq!(
+            wait(&vfs, &mut reg, &fds, old_ep, &parent),
+            EpollWaitOutcome::TimedOut
+        );
+        vfs.close(&reg, &fds, old_ep).unwrap();
+        assert_eq!(
+            wait(&vfs, &mut reg, &fds, ep, &parent),
+            EpollWaitOutcome::Ready(1)
+        );
+        vfs.close(&reg, &fds, ep).unwrap();
+        vfs.close(&reg, &fds, fd).unwrap();
+        tasks.exit_task(parent.owner, 0, &reg);
+    }
 }
 
 #[test]

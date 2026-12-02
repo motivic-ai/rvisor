@@ -5,13 +5,15 @@
 //! - `SignalFdStore::on_signal_queued` is invoked strictly outside
 //!   `LockLevel::ThreadGroupSignal` whenever a signal is queued to a task or
 //!   thread group.
+//! - The per-descriptor queue map precedes `WaitQueue` (pruning dead groups).
+//!   Release the map before notifying or running deferred epoll callbacks.
 //! - Matching `SignalFd` wait queues are notified at `LockLevel::WaitQueue` (150)
 //!   with epoll wakeups pushed onto a `DeferredList` and drained strictly with
 //!   `held_lock_count() == 0`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
@@ -109,26 +111,10 @@ pub struct SignalFd {
     creator_task: Handle<Task>,
     thread_group: Handle<ThreadGroup>,
     mask: AtomicU64,
-    wq: Handle<WaitQueue>,
+    queues: Mutex<HashMap<Handle<ThreadGroup>, Handle<WaitQueue>>>,
 }
 
 impl SignalFd {
-    fn new(
-        id: u64,
-        creator_task: Handle<Task>,
-        thread_group: Handle<ThreadGroup>,
-        mask: SigSet,
-        wq: Handle<WaitQueue>,
-    ) -> Self {
-        Self {
-            id,
-            creator_task,
-            thread_group,
-            mask: AtomicU64::new(mask.without_uncatchable().0),
-            wq,
-        }
-    }
-
     #[inline]
     pub fn id(&self) -> u64 {
         self.id
@@ -139,9 +125,32 @@ impl SignalFd {
         SigSet(self.mask.load(Ordering::Acquire))
     }
 
-    #[inline]
-    pub fn wait_queue(&self) -> Handle<WaitQueue> {
-        self.wq
+    fn wait_queue(
+        &self,
+        tasks: &TaskTables,
+        thread: &RegisteredThread,
+        group: Handle<ThreadGroup>,
+    ) -> Result<Option<Handle<WaitQueue>>, Errno> {
+        let mut queues = self.queues.lock().unwrap();
+        if let Some(&queue) = queues.get(&group) {
+            return Ok(Some(queue));
+        }
+        if tasks.thread_group_live_tasks(group).unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        queues.retain(|&tg, queue| {
+            if tasks.thread_group_live_tasks(tg).unwrap_or(0) != 0 {
+                return true;
+            }
+            tasks.wait_table().destroy_queue(*queue, thread);
+            false
+        });
+        let queue = tasks
+            .wait_table()
+            .create_queue(thread)
+            .map_err(host_to_errno)?;
+        queues.insert(group, queue);
+        Ok(Some(queue))
     }
 
     /// Query non-blocking `POLL*` readiness (`POLLIN | POLLRDNORM` if any pending signal
@@ -213,11 +222,16 @@ impl SignalFd {
         }
 
         let task = owner.handle();
+        let tg = tasks
+            .task_meta(thread, task)
+            .ok_or(Errno::ESRCH)?
+            .thread_group;
+        let queue = self.wait_queue(tasks, thread, tg)?.ok_or(Errno::ESRCH)?;
         let entry = tasks
             .wait_table()
-            .attach(self.wq, WakeKind::Task { task }, 0, 0, thread)
+            .attach(queue, WakeKind::Task { task }, 0, 0, thread)
             .map_err(host_to_errno)?;
-        let guard = TaskWaitGuard::new(tasks, self.wq, entry);
+        let guard = TaskWaitGuard::new(tasks, queue, entry);
 
         let result = loop {
             let ticket = tasks.prepare_wait(task);
@@ -268,20 +282,35 @@ impl SignalFdStore {
     /// Allocate a fresh `signalfd` object and return its `backend_id`.
     pub fn create(
         &self,
-        thread: &RegisteredThread,
         creator_task: Handle<Task>,
         thread_group: Handle<ThreadGroup>,
         mask: SigSet,
-    ) -> Result<u64, Errno> {
-        let wq = self
-            .tasks
-            .wait_table()
-            .create_queue(thread)
-            .map_err(host_to_errno)?;
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let sfd = Arc::new(SignalFd::new(id, creator_task, thread_group, mask, wq));
+        let sfd = Arc::new(SignalFd {
+            id,
+            creator_task,
+            thread_group,
+            mask: AtomicU64::new(mask.without_uncatchable().0),
+            queues: Mutex::default(),
+        });
         self.items.write().unwrap().insert(id, sfd);
-        Ok(id)
+        id
+    }
+
+    pub(crate) fn wait_queue_for(
+        &self,
+        ctx: &FileOpContext<'_>,
+        group: Option<Handle<ThreadGroup>>,
+    ) -> Result<Vec<Handle<WaitQueue>>, Errno> {
+        let Some(sfd) = self.get(ctx.backend_id) else {
+            return Ok(Vec::new());
+        };
+        let group = group.unwrap_or(sfd.thread_group);
+        Ok(sfd
+            .wait_queue(&self.tasks, ctx.thread, group)?
+            .into_iter()
+            .collect())
     }
 
     #[inline]
@@ -307,20 +336,23 @@ impl SignalFdStore {
         }
     }
 
-    /// Replace the signal mask of an existing `signalfd` and wake its waiters: each one
+    /// Replace the signal mask of an existing `signalfd` and wake the updating group: each waiter
     /// checks its own pending signals against the new mask, as after Linux `signalfd4`.
     pub fn update_mask(
         &self,
         id: u64,
+        group: Handle<ThreadGroup>,
         mask: SigSet,
         thread: &RegisteredThread,
     ) -> Result<(), Errno> {
         let sfd = self.get(id).ok_or(Errno::EBADF)?;
         sfd.mask
             .store(mask.without_uncatchable().0, Ordering::Release);
+        let queue = sfd.queues.lock().unwrap().get(&group).copied();
+        let Some(queue) = queue else { return Ok(()) };
         let mut deferred = DeferredList::new();
         let _ = self.tasks.wait_table().notify(
-            sfd.wq,
+            queue,
             (PollEvents::IN | PollEvents::RDNORM).bits(),
             thread,
             &mut deferred,
@@ -353,14 +385,16 @@ impl SignalFdStore {
         let Some(sfd) = self.items.write().unwrap().remove(&id) else {
             return;
         };
-        self.tasks.wait_table().destroy_queue(sfd.wq, thread);
+        for (_, queue) in sfd.queues.lock().unwrap().drain() {
+            self.tasks.wait_table().destroy_queue(queue, thread);
+        }
     }
 }
 
 impl SignalFdNotifier for SignalFdStore {
     fn on_signal_queued(
         &self,
-        _tg: Handle<ThreadGroup>,
+        tg: Handle<ThreadGroup>,
         _task: Option<Handle<Task>>,
         signo: i32,
         thread: &RegisteredThread,
@@ -374,7 +408,7 @@ impl SignalFdNotifier for SignalFdStore {
             items
                 .values()
                 .filter(|sfd| (sfd.mask.load(Ordering::Acquire) & bit) != 0)
-                .map(|sfd| sfd.wq)
+                .filter_map(|sfd| sfd.queues.lock().unwrap().get(&tg).copied())
                 .collect()
         };
         if matching_wqs.is_empty() {
@@ -437,10 +471,7 @@ impl FileOps for SignalFdStore {
     }
 
     fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
-        match self.get(ctx.backend_id) {
-            Some(sfd) => vec![sfd.wq],
-            None => Vec::new(),
-        }
+        self.wait_queue_for(ctx, None).unwrap_or_default()
     }
 
     fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
