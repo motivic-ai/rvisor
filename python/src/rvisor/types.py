@@ -2371,6 +2371,27 @@ class FunctionPool:
 
 
 @dataclass(frozen=True)
+class FunctionAdmission:
+    """Response from `POST /v1/functions/<name>/admissions`: where to send the admitted calls."""
+
+    revision: int
+    queue_object_id: int
+    ready_replicas: int
+    starting_replicas: int
+    valid_for_ms: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FunctionAdmission:
+        fields = {}
+        for key in ("revision", "queue_object_id", "ready_replicas", "starting_replicas", "valid_for_ms"):
+            value = data.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"function admission response: '{key}' must be a non-negative integer")
+            fields[key] = value
+        return cls(**fields)
+
+
+@dataclass(frozen=True)
 class FunctionPoolList:
     """Response from `GET /v1/functions` and `GET /v1/internal/functions`."""
 

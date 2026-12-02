@@ -74,11 +74,13 @@ use crate::json::{JsonObject, JsonValue};
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TERMINATE_GRACE_MS, OPERATOR_TENANT_ID, RoutedCreateError, TerminateOpError,
-    backend_unavailable_response, execute_terminate, generate_request_id, get_non_null,
-    now_unix_ms, parse_digest, parse_json_u32, submit_routed_create, terminate_error_response,
+    backend_unavailable_response, compose_error_response, execute_terminate, generate_request_id,
+    get_non_null, now_unix_ms, parse_digest, parse_json_u32, spec_store_unavailable,
+    submit_routed_create, terminate_error_response,
 };
 use crate::routes_m5::{parse_json_body_object, require_authenticated};
-use crate::tenancy::AuthIdentity;
+use crate::spec::{InlineSpec, parse_argv, parse_env};
+use crate::tenancy::{AuthIdentity, encode_hex};
 
 /// Maximum length of a function pool name (DNS-label style: `1..=63` ASCII chars).
 pub const MAX_FUNCTION_NAME_LEN: usize = 63;
@@ -3554,6 +3556,59 @@ fn resolve_revision_spec_digest(rev: &FunctionRevision) -> Result<Digest, HttpRe
     Ok(digest)
 }
 
+/// `argv` and `env` beside `image` say what a replica runs. The cold-boot spec is composed and
+/// stored as a sandbox create does it, and its digest becomes the revision's `spec_digest`.
+fn inline_spec_digest(
+    obj: &JsonObject,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> Result<Option<String>, HttpResponse> {
+    let (argv, env) = (get_non_null(obj, "argv"), get_non_null(obj, "env"));
+    if argv.is_none() && env.is_none() {
+        return Ok(None);
+    }
+    if get_non_null(obj, "spec_digest").is_some() {
+        return Err(bad_request(
+            "`argv` and `env` compose the spec; give them or `spec_digest`, not both",
+        ));
+    }
+    let Some(specs) = &state.spec_store else {
+        return Err(HttpResponse::error(
+            true,
+            501,
+            "Not Implemented",
+            "inline_spec_unavailable",
+            "this API has no blob store (`--blob-dir`): give `spec_digest`",
+        ));
+    };
+    let argv = argv
+        .map(parse_argv)
+        .transpose()
+        .map_err(|m| bad_request(&m))?;
+    let Some(argv) = argv.filter(|argv| !argv.is_empty()) else {
+        return Err(bad_request("`argv` must name the command a replica runs"));
+    };
+    let inline = InlineSpec {
+        image: get_non_null(obj, "image")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+        argv,
+        env: env
+            .map(parse_env)
+            .transpose()
+            .map_err(|m| bad_request(&m))?
+            .unwrap_or_default(),
+        tty: false,
+    };
+    let spec = specs
+        .compose(inline, !matches!(auth, AuthIdentity::Tenant(_)))
+        .map_err(|err| compose_error_response(err, true))?;
+    specs
+        .put(&spec)
+        .map_err(|err| spec_store_unavailable(&err, true))?;
+    Ok(Some(encode_hex(&spec.id.digest)))
+}
+
 fn build_function_replica_create(
     pool: &FunctionPoolRecord,
     spec_digest: Digest,
@@ -3699,6 +3754,11 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
             return bad_request("`spec_digest` must be a string");
         };
         rec.spec_digest = Some(s.to_owned());
+    }
+    match inline_spec_digest(&obj, auth, state) {
+        Ok(Some(digest)) => rec.spec_digest = Some(digest),
+        Ok(None) => {}
+        Err(resp) => return resp,
     }
     if let Some(v) = get_non_null(&obj, "shape_class") {
         match parse_json_u32(v, "shape_class") {
@@ -3997,6 +4057,11 @@ fn handle_patch_function(
         } else {
             return bad_request("`spec_digest` must be a string or null");
         }
+    }
+    match inline_spec_digest(&obj, auth, state) {
+        Ok(Some(digest)) => patch.spec_digest = Some(Some(digest)),
+        Ok(None) => {}
+        Err(resp) => return resp,
     }
     if let Some(v) = get_non_null(&obj, "queue_object_id") {
         let Some(n) = v.as_u64() else {
