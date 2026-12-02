@@ -22,7 +22,7 @@ use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, Errno, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, MsgFlags,
     SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, ShutdownHow, net_errno,
 };
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::sockabi::{LinuxCmsg, LinuxSockAddr, SOCK_NONBLOCK};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{QuiescenceDomain, RegisteredThread};
@@ -166,7 +166,7 @@ impl TestSandbox {
             .unwrap();
         let _fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
         let fds = FdTable::with_default_limit();
-        let net = NetSubsystem::new_default(SandboxId::new(6, seq));
+        let net = NetSubsystem::new_default(JobId::new(6, seq));
         net.register_with_vfs(&vfs);
         Self {
             _domain: domain,
