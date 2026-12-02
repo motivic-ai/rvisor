@@ -10474,3 +10474,261 @@ queue_get_one_call clients=16  ops/s=    2064 client mean_us=    7750 p50_us=   
 queue_get_one_call clients=64  ops/s=    7289 client mean_us=    8779 p50_us=   8675 p99_us=  13241 | gate_us=     355 commit_us=   7614 rest_us=    810 | commits=14610 gate_waits=14594 errors=0
 === END | load average: 7.59 7.11 7.17 ===
 ```
+
+## One object, many clients: a write whose wait ran out keeps its place (#1991)
+
+The change this measures: a durable write whose wait for the Raft commit runs out is parked in its object's apply queue instead of dropped, and the reaper's tick asks the log what became of it. On the acknowledged path that adds one status comparison per drained slot and `PendingProposal::wait_or_keep` in place of `wait`. The question is whether writes that do not time out pay for it.
+
+- **Command**: `cargo bench -p rvisor-infra-data --bench shared_object`
+- **`head`**: `1ad6ff78`. **`base`**: `c33c5118`, the pipelining change of the record above with `main` merged in. The base binary was built from the head's tree with the seven `.rs` files that differ between the two commits replaced by `c33c5118`'s (`git diff --name-only c33c5118 1ad6ff78 -- '*.rs'`); the bench file is the same in both.
+- The two binaries were built once each and run in alternation, three rounds, in one sitting.
+- **Toolchain & profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (release).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs), three members on loopback, each with its log on the host's disk. 1-minute load average 6.7 to 9.0, recorded with each run below.
+
+Ranges are over the three rounds. `commit` is per durable write on the leader. `head ahead` counts the rounds in which the head's ops/s was the higher of the pair; `*` marks a row whose two ranges do not overlap.
+
+| row | clients | ops/s, base | ops/s, head | client p99 ms, base | client p99 ms, head | commit ms, base | commit ms, head | head ahead |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `counter_add` | 1 | 181 to 194 | 194 to 217 | 7.5 to 8.0 | 6.7 to 8.1 | 4.8 to 5.1 | 4.3 to 4.8 | 3 of 3 |
+| `counter_add` | 4 | 452 to 532 | 491 to 562 | 9.2 to 13.3 | 9.6 to 10.5 | 7.2 to 8.4 | 6.8 to 7.7 | 2 of 3 |
+| `counter_add` | 8 | 906 to 1,000 | 1,027 to 1,080 | 10.4 to 11.9 | 10.1 to 11.1 | 7.5 to 8.4 | 7.0 to 7.4 | 3 of 3 * |
+| `counter_add` | 16 | 1,768 to 2,081 | 1,930 to 2,022 | 10.8 to 11.0 | 11.5 to 11.8 | 7.2 to 8.6 | 7.3 to 7.8 | 2 of 3 |
+| `counter_add` | 64 | 7,253 to 7,546 | 7,392 to 7,476 | 12.5 to 12.9 | 11.3 to 12.2 | 7.5 to 7.9 | 7.5 to 7.7 | 2 of 3 |
+| `counter_add_own_object` | 1 | 185 to 192 | 193 to 200 | 7.6 to 8.3 | 7.3 to 8.0 | 4.9 to 5.0 | 4.6 to 4.8 | 3 of 3 * |
+| `counter_add_own_object` | 4 | 497 to 542 | 499 to 548 | 10.3 to 11.9 | 9.6 to 12.0 | 7.0 to 7.7 | 6.9 to 7.7 | 2 of 3 |
+| `counter_add_own_object` | 8 | 912 to 1,056 | 1,003 to 1,043 | 10.2 to 11.5 | 10.0 to 12.2 | 7.2 to 8.4 | 7.3 to 7.6 | 2 of 3 |
+| `counter_add_own_object` | 16 | 1,660 to 2,195 | 1,881 to 1,970 | 10.7 to 11.7 | 10.8 to 12.9 | 6.9 to 9.3 | 7.8 to 8.1 | 2 of 3 |
+| `counter_add_own_object` | 64 | 7,177 to 7,882 | 7,369 to 7,503 | 11.3 to 12.7 | 10.3 to 12.3 | 7.9 to 8.8 | 8.3 to 8.5 | 2 of 3 |
+| `dict_put` | 1 | 185 to 200 | 181 to 192 | 7.2 to 8.9 | 7.6 to 8.2 | 4.7 to 5.0 | 4.8 to 5.1 | 0 of 3 |
+| `dict_put` | 4 | 492 to 500 | 421 to 506 | 10.3 to 11.9 | 9.5 to 11.3 | 7.6 to 7.7 | 7.5 to 9.1 | 1 of 3 |
+| `dict_put` | 8 | 930 to 994 | 925 to 1,021 | 10.8 to 12.1 | 10.3 to 11.0 | 7.6 to 8.2 | 7.4 to 8.2 | 2 of 3 |
+| `dict_put` | 16 | 1,810 to 1,900 | 1,836 to 1,955 | 10.4 to 12.5 | 11.4 to 12.5 | 7.8 to 8.2 | 7.6 to 8.1 | 2 of 3 |
+| `dict_put` | 64 | 6,450 to 6,669 | 6,399 to 7,000 | 13.1 to 14.6 | 13.2 to 14.7 | 8.6 to 8.8 | 8.0 to 8.9 | 2 of 3 |
+| `queue_put` | 1 | 188 to 227 | 188 to 200 | 6.9 to 7.7 | 7.6 to 8.0 | 4.2 to 4.9 | 4.7 to 5.0 | 2 of 3 |
+| `queue_put` | 4 | 499 to 512 | 453 to 504 | 9.9 to 11.1 | 10.5 to 11.3 | 7.5 to 7.6 | 7.5 to 8.4 | 0 of 3 |
+| `queue_put` | 8 | 959 to 1,011 | 884 to 1,039 | 10.8 to 11.0 | 10.4 to 12.1 | 7.5 to 8.0 | 7.3 to 8.6 | 1 of 3 |
+| `queue_put` | 16 | 1,848 to 1,990 | 1,895 to 2,034 | 11.1 to 12.4 | 10.8 to 12.6 | 7.4 to 8.1 | 7.3 to 7.9 | 1 of 3 |
+| `queue_put` | 64 | 6,596 to 7,046 | 6,468 to 6,710 | 12.4 to 13.9 | 13.0 to 15.2 | 8.0 to 8.7 | 8.4 to 8.8 | 1 of 3 |
+| `queue_get_ack` | 1 | 141 to 156 | 147 to 155 | 9.1 to 9.6 | 9.3 to 9.4 | 4.7 to 5.1 | 4.9 to 5.0 | 2 of 3 |
+| `queue_get_ack` | 4 | 390 to 435 | 412 to 435 | 15.1 to 15.8 | 13.9 to 15.3 | 6.3 to 6.7 | 5.9 to 6.6 | 2 of 3 |
+| `queue_get_ack` | 8 | 761 to 791 | 683 to 851 | 15.5 to 17.2 | 14.4 to 15.9 | 6.9 to 7.0 | 6.3 to 7.2 | 2 of 3 |
+| `queue_get_ack` | 16 | 1,457 to 1,513 | 1,372 to 1,456 | 16.0 to 17.0 | 16.8 to 19.1 | 6.6 to 6.8 | 6.5 to 7.0 | 0 of 3 * |
+| `queue_get_ack` | 64 | 4,199 to 4,461 | 4,274 to 4,631 | 20.6 to 22.8 | 19.6 to 24.0 | 6.7 to 7.2 | 6.8 to 7.2 | 3 of 3 |
+| `queue_get_one_call` | 1 | 189 to 201 | 196 to 198 | 7.3 to 8.1 | 6.5 to 7.9 | 4.7 to 4.9 | 4.7 to 4.8 | 2 of 3 |
+| `queue_get_one_call` | 4 | 496 to 563 | 540 to 553 | 9.7 to 11.3 | 9.6 to 10.6 | 6.7 to 7.7 | 6.9 to 7.0 | 2 of 3 |
+| `queue_get_one_call` | 8 | 875 to 1,074 | 1,005 to 1,072 | 10.0 to 11.1 | 10.0 to 12.0 | 7.0 to 8.7 | 7.1 to 7.5 | 2 of 3 |
+| `queue_get_one_call` | 16 | 2,000 to 2,074 | 1,946 to 2,158 | 10.2 to 11.3 | 10.2 to 11.4 | 7.2 to 7.4 | 6.9 to 7.6 | 1 of 3 |
+| `queue_get_one_call` | 64 | 7,259 to 7,611 | 7,242 to 7,451 | 11.5 to 12.6 | 12.0 to 13.1 | 7.2 to 7.7 | 7.5 to 7.7 | 1 of 3 |
+
+What this shows:
+
+- **No difference is established.** The ranges overlap on 27 of 30 rows. The three that do not point both ways: the head is ahead on `counter_add` at 8 clients and `counter_add_own_object` at 1, and behind on `queue_get_ack` at 16 (1,372 to 1,456 against 1,457 to 1,513, about 4%). Over all rows the head had the higher ops/s in 52 of 90 pairs. On this host one binary's rows move by more than that from round to round (`counter_add_own_object` at 16 clients on the base: 1,660 to 2,195).
+- No write timed out in any run (`errors=0` in all 180 rows), so nothing was parked: this measures the path every acknowledged write takes, not the parked one.
+
+What it does not show: the cost of a parked write (the comparison of resolvers at 64 parked queues is a scratch test reported on #2035, and the fleet trials are the orchestrator's on #1991), anything across machines, arm64, or a quiet host.
+
+Decided: nothing is traded away on the acknowledged path that this host can show, so the fix for #1991 does not wait on a performance question.
+
+### Raw output, three alternated rounds (`base` `c33c5118`, `head` `1ad6ff78`)
+
+```text
+=== ROUND 1: base | load average: 9.02 6.79 7.10 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     181 client mean_us=    5529 p50_us=   5273 p99_us=   7935 | gate_us=       0 commit_us=   5137 rest_us=    392 | commits=362 gate_waits=361 errors=0
+counter_add        clients=4   ops/s=     452 client mean_us=    8847 p50_us=   8655 p99_us=  13313 | gate_us=       4 commit_us=   8439 rest_us=    404 | commits=908 gate_waits=908 errors=0
+counter_add        clients=8   ops/s=     906 client mean_us=    8829 p50_us=   8847 p99_us=  11928 | gate_us=       7 commit_us=   8420 rest_us=    403 | commits=1816 gate_waits=1815 errors=0
+counter_add        clients=16  ops/s=    1768 client mean_us=    9048 p50_us=   8979 p99_us=  11042 | gate_us=      23 commit_us=   8565 rest_us=    460 | commits=3544 gate_waits=3538 errors=0
+counter_add        clients=64  ops/s=    7253 client mean_us=    8823 p50_us=   8863 p99_us=  12494 | gate_us=     206 commit_us=   7853 rest_us=    765 | commits=14545 gate_waits=14526 errors=0
+counter_add_own_object clients=1   ops/s=     192 client mean_us=    5203 p50_us=   5077 p99_us=   7633 | gate_us=       0 commit_us=   4856 rest_us=    348 | commits=385 gate_waits=385 errors=0
+counter_add_own_object clients=4   ops/s=     542 client mean_us=    7378 p50_us=   7227 p99_us=  10266 | gate_us=       0 commit_us=   7011 rest_us=    367 | commits=1085 gate_waits=1085 errors=0
+counter_add_own_object clients=8   ops/s=     912 client mean_us=    8770 p50_us=   9235 p99_us=  11514 | gate_us=       0 commit_us=   8414 rest_us=    357 | commits=1829 gate_waits=1829 errors=0
+counter_add_own_object clients=16  ops/s=    1834 client mean_us=    8724 p50_us=   8786 p99_us=  11703 | gate_us=       0 commit_us=   8390 rest_us=    333 | commits=3672 gate_waits=3668 errors=0
+counter_add_own_object clients=64  ops/s=    7325 client mean_us=    8737 p50_us=   8853 p99_us=  12362 | gate_us=       0 commit_us=   8572 rest_us=    164 | commits=14656 gate_waits=14656 errors=0
+dict_put           clients=1   ops/s=     198 client mean_us=    5054 p50_us=   4956 p99_us=   7757 | gate_us=       0 commit_us=   4712 rest_us=    341 | commits=396 gate_waits=396 errors=0
+dict_put           clients=4   ops/s=     492 client mean_us=    8132 p50_us=   8087 p99_us=  10316 | gate_us=       3 commit_us=   7746 rest_us=    384 | commits=985 gate_waits=985 errors=0
+dict_put           clients=8   ops/s=     930 client mean_us=    8605 p50_us=   8746 p99_us=  10928 | gate_us=       9 commit_us=   8156 rest_us=    440 | commits=1864 gate_waits=1864 errors=0
+dict_put           clients=16  ops/s=    1841 client mean_us=    8688 p50_us=   8663 p99_us=  11623 | gate_us=      37 commit_us=   8017 rest_us=    634 | commits=3692 gate_waits=3690 errors=0
+dict_put           clients=64  ops/s=    6669 client mean_us=    9596 p50_us=   9570 p99_us=  13175 | gate_us=     188 commit_us=   8649 rest_us=    760 | commits=13363 gate_waits=13360 errors=0
+queue_put          clients=1   ops/s=     227 client mean_us=    4396 p50_us=   4363 p99_us=   6892 | gate_us=       0 commit_us=   4162 rest_us=    233 | commits=455 gate_waits=455 errors=0
+queue_put          clients=4   ops/s=     512 client mean_us=    7805 p50_us=   7917 p99_us=   9947 | gate_us=       3 commit_us=   7469 rest_us=    333 | commits=1027 gate_waits=1027 errors=0
+queue_put          clients=8   ops/s=     959 client mean_us=    8340 p50_us=   8418 p99_us=  10917 | gate_us=      10 commit_us=   7953 rest_us=    377 | commits=1925 gate_waits=1925 errors=0
+queue_put          clients=16  ops/s=    1848 client mean_us=    8658 p50_us=   8529 p99_us=  12440 | gate_us=      29 commit_us=   8093 rest_us=    536 | commits=3702 gate_waits=3702 errors=0
+queue_put          clients=64  ops/s=    6596 client mean_us=    9703 p50_us=   9612 p99_us=  13700 | gate_us=     263 commit_us=   8650 rest_us=    790 | commits=13206 gate_waits=13189 errors=0
+queue_get_ack      clients=1   ops/s=     156 client mean_us=    6408 p50_us=   6472 p99_us=   9092 | gate_us=       0 commit_us=   4749 rest_us=   1659 | commits=313 gate_waits=313 errors=0
+queue_get_ack      clients=4   ops/s=     390 client mean_us=   10259 p50_us=  10063 p99_us=  15810 | gate_us=      18 commit_us=   6496 rest_us=   3744 | commits=782 gate_waits=782 errors=0
+queue_get_ack      clients=8   ops/s=     791 client mean_us=   10118 p50_us=  10015 p99_us=  15768 | gate_us=      28 commit_us=   6870 rest_us=   3220 | commits=1584 gate_waits=1584 errors=0
+queue_get_ack      clients=16  ops/s=    1513 client mean_us=   10576 p50_us=  10310 p99_us=  16999 | gate_us=      61 commit_us=   6751 rest_us=   3765 | commits=3034 gate_waits=3034 errors=0
+queue_get_ack      clients=64  ops/s=    4415 client mean_us=   14496 p50_us=  14324 p99_us=  21452 | gate_us=     246 commit_us=   6838 rest_us=   7412 | commits=8856 gate_waits=8856 errors=0
+queue_get_one_call clients=1   ops/s=     201 client mean_us=    4972 p50_us=   4895 p99_us=   7309 | gate_us=       0 commit_us=   4702 rest_us=    270 | commits=403 gate_waits=402 errors=0
+queue_get_one_call clients=4   ops/s=     563 client mean_us=    7099 p50_us=   7022 p99_us=   9716 | gate_us=       5 commit_us=   6728 rest_us=    366 | commits=1128 gate_waits=1127 errors=0
+queue_get_one_call clients=8   ops/s=     875 client mean_us=    9139 p50_us=   9225 p99_us=  10983 | gate_us=      13 commit_us=   8706 rest_us=    421 | commits=1755 gate_waits=1755 errors=0
+queue_get_one_call clients=16  ops/s=    2000 client mean_us=    7999 p50_us=   7702 p99_us=  11058 | gate_us=      62 commit_us=   7367 rest_us=    570 | commits=4007 gate_waits=4005 errors=0
+queue_get_one_call clients=64  ops/s=    7364 client mean_us=    8690 p50_us=   8592 p99_us=  11527 | gate_us=     264 commit_us=   7687 rest_us=    739 | commits=14769 gate_waits=14750 errors=0
+=== ROUND 1: head | load average: 7.08 6.93 7.09 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     217 client mean_us=    4601 p50_us=   4589 p99_us=   6717 | gate_us=       0 commit_us=   4337 rest_us=    264 | commits=435 gate_waits=435 errors=0
+counter_add        clients=4   ops/s=     559 client mean_us=    7149 p50_us=   7029 p99_us=   9645 | gate_us=       5 commit_us=   6754 rest_us=    390 | commits=1121 gate_waits=1121 errors=0
+counter_add        clients=8   ops/s=    1027 client mean_us=    7789 p50_us=   7586 p99_us=  11059 | gate_us=       7 commit_us=   7383 rest_us=    399 | commits=2058 gate_waits=2058 errors=0
+counter_add        clients=16  ops/s=    1930 client mean_us=    8290 p50_us=   8034 p99_us=  11542 | gate_us=      24 commit_us=   7776 rest_us=    490 | commits=3866 gate_waits=3866 errors=0
+counter_add        clients=64  ops/s=    7454 client mean_us=    8585 p50_us=   8558 p99_us=  11965 | gate_us=     254 commit_us=   7534 rest_us=    796 | commits=14936 gate_waits=14904 errors=0
+counter_add_own_object clients=1   ops/s=     200 client mean_us=    4993 p50_us=   4955 p99_us=   7310 | gate_us=       0 commit_us=   4641 rest_us=    352 | commits=401 gate_waits=401 errors=0
+counter_add_own_object clients=4   ops/s=     548 client mean_us=    7296 p50_us=   7290 p99_us=   9575 | gate_us=       0 commit_us=   6929 rest_us=    367 | commits=1098 gate_waits=1098 errors=0
+counter_add_own_object clients=8   ops/s=    1043 client mean_us=    7673 p50_us=   7383 p99_us=  10013 | gate_us=       0 commit_us=   7301 rest_us=    371 | commits=2088 gate_waits=2086 errors=0
+counter_add_own_object clients=16  ops/s=    1966 client mean_us=    8138 p50_us=   7839 p99_us=  11346 | gate_us=       0 commit_us=   7772 rest_us=    366 | commits=3944 gate_waits=3944 errors=0
+counter_add_own_object clients=64  ops/s=    7369 client mean_us=    8684 p50_us=   8804 p99_us=  11160 | gate_us=       0 commit_us=   8453 rest_us=    231 | commits=14753 gate_waits=14734 errors=0
+dict_put           clients=1   ops/s=     192 client mean_us=    5211 p50_us=   5118 p99_us=   7629 | gate_us=       0 commit_us=   4825 rest_us=    386 | commits=384 gate_waits=384 errors=0
+dict_put           clients=4   ops/s=     421 client mean_us=    9494 p50_us=   9603 p99_us=  10906 | gate_us=       3 commit_us=   9070 rest_us=    421 | commits=844 gate_waits=843 errors=0
+dict_put           clients=8   ops/s=     925 client mean_us=    8649 p50_us=   8652 p99_us=  10340 | gate_us=       6 commit_us=   8234 rest_us=    408 | commits=1851 gate_waits=1849 errors=0
+dict_put           clients=16  ops/s=    1836 client mean_us=    8713 p50_us=   8573 p99_us=  12504 | gate_us=      23 commit_us=   8138 rest_us=    553 | commits=3680 gate_waits=3680 errors=0
+dict_put           clients=64  ops/s=    6399 client mean_us=   10001 p50_us=   9944 p99_us=  14662 | gate_us=     248 commit_us=   8892 rest_us=    861 | commits=12817 gate_waits=12778 errors=0
+queue_put          clients=1   ops/s=     188 client mean_us=    5325 p50_us=   5189 p99_us=   7965 | gate_us=       0 commit_us=   4981 rest_us=    344 | commits=376 gate_waits=376 errors=0
+queue_put          clients=4   ops/s=     504 client mean_us=    7941 p50_us=   7619 p99_us=  10843 | gate_us=      11 commit_us=   7531 rest_us=    399 | commits=1009 gate_waits=1009 errors=0
+queue_put          clients=8   ops/s=    1039 client mean_us=    7695 p50_us=   7370 p99_us=  11215 | gate_us=      15 commit_us=   7251 rest_us=    429 | commits=2080 gate_waits=2080 errors=0
+queue_put          clients=16  ops/s=    2034 client mean_us=    7865 p50_us=   7586 p99_us=  10845 | gate_us=      28 commit_us=   7328 rest_us=    509 | commits=4073 gate_waits=4073 errors=0
+queue_put          clients=64  ops/s=    6701 client mean_us=    9550 p50_us=   9458 p99_us=  12983 | gate_us=     253 commit_us=   8503 rest_us=    794 | commits=13444 gate_waits=13438 errors=0
+queue_get_ack      clients=1   ops/s=     149 client mean_us=    6712 p50_us=   6676 p99_us=   9400 | gate_us=       0 commit_us=   4890 rest_us=   1822 | commits=298 gate_waits=298 errors=0
+queue_get_ack      clients=4   ops/s=     412 client mean_us=    9706 p50_us=   9933 p99_us=  14582 | gate_us=      15 commit_us=   6500 rest_us=   3191 | commits=827 gate_waits=827 errors=0
+queue_get_ack      clients=8   ops/s=     683 client mean_us=   11716 p50_us=  11571 p99_us=  15902 | gate_us=       9 commit_us=   7185 rest_us=   4522 | commits=1371 gate_waits=1371 errors=0
+queue_get_ack      clients=16  ops/s=    1372 client mean_us=   11663 p50_us=  11481 p99_us=  19139 | gate_us=      37 commit_us=   7017 rest_us=   4609 | commits=2753 gate_waits=2753 errors=0
+queue_get_ack      clients=64  ops/s=    4631 client mean_us=   13819 p50_us=  13954 p99_us=  19566 | gate_us=     200 commit_us=   6760 rest_us=   6860 | commits=9293 gate_waits=9293 errors=0
+queue_get_one_call clients=1   ops/s=     198 client mean_us=    5052 p50_us=   4961 p99_us=   7942 | gate_us=       0 commit_us=   4673 rest_us=    379 | commits=396 gate_waits=396 errors=0
+queue_get_one_call clients=4   ops/s=     553 client mean_us=    7233 p50_us=   7110 p99_us=   9891 | gate_us=       7 commit_us=   6856 rest_us=    370 | commits=1108 gate_waits=1108 errors=0
+queue_get_one_call clients=8   ops/s=    1005 client mean_us=    7959 p50_us=   7629 p99_us=  11962 | gate_us=      31 commit_us=   7473 rest_us=    455 | commits=2016 gate_waits=2016 errors=0
+queue_get_one_call clients=16  ops/s=    1974 client mean_us=    8105 p50_us=   7864 p99_us=  10649 | gate_us=      41 commit_us=   7529 rest_us=    535 | commits=3955 gate_waits=3954 errors=0
+queue_get_one_call clients=64  ops/s=    7242 client mean_us=    8836 p50_us=   8883 p99_us=  12001 | gate_us=     316 commit_us=   7688 rest_us=    832 | commits=14516 gate_waits=14509 errors=0
+=== ROUND 2: base | load average: 8.16 7.30 7.19 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     194 client mean_us=    5157 p50_us=   5068 p99_us=   7454 | gate_us=       0 commit_us=   4842 rest_us=    315 | commits=388 gate_waits=387 errors=0
+counter_add        clients=4   ops/s=     532 client mean_us=    7515 p50_us=   7401 p99_us=   9165 | gate_us=       1 commit_us=   7153 rest_us=    360 | commits=1068 gate_waits=1068 errors=0
+counter_add        clients=8   ops/s=    1000 client mean_us=    7999 p50_us=   7710 p99_us=  10441 | gate_us=      22 commit_us=   7517 rest_us=    461 | commits=2003 gate_waits=2003 errors=0
+counter_add        clients=16  ops/s=    2081 client mean_us=    7688 p50_us=   7518 p99_us=  10789 | gate_us=      31 commit_us=   7159 rest_us=    498 | commits=4170 gate_waits=4170 errors=0
+counter_add        clients=64  ops/s=    7265 client mean_us=    8809 p50_us=   8797 p99_us=  12685 | gate_us=     209 commit_us=   7865 rest_us=    735 | commits=14572 gate_waits=14554 errors=0
+counter_add_own_object clients=1   ops/s=     187 client mean_us=    5358 p50_us=   5315 p99_us=   8038 | gate_us=       0 commit_us=   5031 rest_us=    327 | commits=374 gate_waits=374 errors=0
+counter_add_own_object clients=4   ops/s=     497 client mean_us=    8052 p50_us=   7495 p99_us=  11047 | gate_us=       0 commit_us=   7691 rest_us=    361 | commits=996 gate_waits=996 errors=0
+counter_add_own_object clients=8   ops/s=     967 client mean_us=    8272 p50_us=   8346 p99_us=  10246 | gate_us=       0 commit_us=   7936 rest_us=    336 | commits=1936 gate_waits=1936 errors=0
+counter_add_own_object clients=16  ops/s=    1660 client mean_us=    9637 p50_us=   9592 p99_us=  11572 | gate_us=       0 commit_us=   9259 rest_us=    378 | commits=3328 gate_waits=3328 errors=0
+counter_add_own_object clients=64  ops/s=    7177 client mean_us=    8916 p50_us=   8902 p99_us=  12729 | gate_us=       0 commit_us=   8768 rest_us=    148 | commits=14400 gate_waits=14399 errors=0
+dict_put           clients=1   ops/s=     185 client mean_us=    5391 p50_us=   5099 p99_us=   8899 | gate_us=       0 commit_us=   5030 rest_us=    360 | commits=371 gate_waits=370 errors=0
+dict_put           clients=4   ops/s=     500 client mean_us=    7992 p50_us=   7534 p99_us=  11949 | gate_us=       1 commit_us=   7634 rest_us=    357 | commits=1003 gate_waits=1003 errors=0
+dict_put           clients=8   ops/s=     965 client mean_us=    8287 p50_us=   7846 p99_us=  12075 | gate_us=       8 commit_us=   7817 rest_us=    462 | commits=1936 gate_waits=1936 errors=0
+dict_put           clients=16  ops/s=    1900 client mean_us=    8420 p50_us=   8303 p99_us=  12471 | gate_us=      24 commit_us=   7822 rest_us=    574 | commits=3811 gate_waits=3811 errors=0
+dict_put           clients=64  ops/s=    6450 client mean_us=    9921 p50_us=   9725 p99_us=  14552 | gate_us=     231 commit_us=   8834 rest_us=    856 | commits=12926 gate_waits=12926 errors=0
+queue_put          clients=1   ops/s=     188 client mean_us=    5321 p50_us=   5171 p99_us=   7688 | gate_us=       0 commit_us=   4944 rest_us=    377 | commits=376 gate_waits=376 errors=0
+queue_put          clients=4   ops/s=     501 client mean_us=    7976 p50_us=   7606 p99_us=  11091 | gate_us=       7 commit_us=   7556 rest_us=    413 | commits=1007 gate_waits=1006 errors=0
+queue_put          clients=8   ops/s=     991 client mean_us=    8073 p50_us=   7768 p99_us=  10849 | gate_us=       8 commit_us=   7671 rest_us=    394 | commits=1985 gate_waits=1985 errors=0
+queue_put          clients=16  ops/s=    1990 client mean_us=    8041 p50_us=   8068 p99_us=  11171 | gate_us=      40 commit_us=   7417 rest_us=    584 | commits=3986 gate_waits=3986 errors=0
+queue_put          clients=64  ops/s=    6945 client mean_us=    9215 p50_us=   9205 p99_us=  12353 | gate_us=     246 commit_us=   8171 rest_us=    797 | commits=13918 gate_waits=13899 errors=0
+queue_get_ack      clients=1   ops/s=     144 client mean_us=    6964 p50_us=   6880 p99_us=   9594 | gate_us=       0 commit_us=   4997 rest_us=   1967 | commits=288 gate_waits=288 errors=0
+queue_get_ack      clients=4   ops/s=     435 client mean_us=    9196 p50_us=   9767 p99_us=  15121 | gate_us=      17 commit_us=   6268 rest_us=   2912 | commits=872 gate_waits=872 errors=0
+queue_get_ack      clients=8   ops/s=     761 client mean_us=   10511 p50_us=  10160 p99_us=  17234 | gate_us=      50 commit_us=   7022 rest_us=   3439 | commits=1529 gate_waits=1529 errors=0
+queue_get_ack      clients=16  ops/s=    1457 client mean_us=   10982 p50_us=  10762 p99_us=  17028 | gate_us=      55 commit_us=   6568 rest_us=   4359 | commits=2919 gate_waits=2919 errors=0
+queue_get_ack      clients=64  ops/s=    4461 client mean_us=   14346 p50_us=  14164 p99_us=  20636 | gate_us=     319 commit_us=   6696 rest_us=   7332 | commits=8954 gate_waits=8954 errors=0
+queue_get_one_call clients=1   ops/s=     189 client mean_us=    5297 p50_us=   5191 p99_us=   7871 | gate_us=       0 commit_us=   4924 rest_us=    372 | commits=378 gate_waits=378 errors=0
+queue_get_one_call clients=4   ops/s=     496 client mean_us=    8068 p50_us=   7585 p99_us=  11316 | gate_us=      12 commit_us=   7687 rest_us=    369 | commits=993 gate_waits=990 errors=0
+queue_get_one_call clients=8   ops/s=     986 client mean_us=    8110 p50_us=   7649 p99_us=  11065 | gate_us=       9 commit_us=   7697 rest_us=    405 | commits=1976 gate_waits=1976 errors=0
+queue_get_one_call clients=16  ops/s=    2074 client mean_us=    7714 p50_us=   7414 p99_us=  10204 | gate_us=      28 commit_us=   7190 rest_us=    495 | commits=4153 gate_waits=4153 errors=0
+queue_get_one_call clients=64  ops/s=    7611 client mean_us=    8408 p50_us=   8347 p99_us=  12409 | gate_us=     394 commit_us=   7206 rest_us=    808 | commits=15278 gate_waits=15273 errors=0
+=== ROUND 2: head | load average: 6.73 7.23 7.19 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     196 client mean_us=    5091 p50_us=   5056 p99_us=   7395 | gate_us=       0 commit_us=   4754 rest_us=    336 | commits=393 gate_waits=393 errors=0
+counter_add        clients=4   ops/s=     491 client mean_us=    8141 p50_us=   7772 p99_us=  10192 | gate_us=       8 commit_us=   7734 rest_us=    398 | commits=985 gate_waits=985 errors=0
+counter_add        clients=8   ops/s=    1063 client mean_us=    7523 p50_us=   7330 p99_us=  10209 | gate_us=      13 commit_us=   7137 rest_us=    373 | commits=2132 gate_waits=2132 errors=0
+counter_add        clients=16  ops/s=    1933 client mean_us=    8277 p50_us=   8421 p99_us=  11601 | gate_us=      27 commit_us=   7773 rest_us=    478 | commits=3872 gate_waits=3872 errors=0
+counter_add        clients=64  ops/s=    7392 client mean_us=    8657 p50_us=   8644 p99_us=  11271 | gate_us=     200 commit_us=   7704 rest_us=    753 | commits=14822 gate_waits=14822 errors=0
+counter_add_own_object clients=1   ops/s=     197 client mean_us=    5069 p50_us=   4914 p99_us=   7963 | gate_us=       0 commit_us=   4770 rest_us=    299 | commits=395 gate_waits=395 errors=0
+counter_add_own_object clients=4   ops/s=     525 client mean_us=    7612 p50_us=   7236 p99_us=  11971 | gate_us=       0 commit_us=   7243 rest_us=    369 | commits=1053 gate_waits=1053 errors=0
+counter_add_own_object clients=8   ops/s=    1003 client mean_us=    7972 p50_us=   7528 p99_us=  12227 | gate_us=       0 commit_us=   7600 rest_us=    372 | commits=2008 gate_waits=2008 errors=0
+counter_add_own_object clients=16  ops/s=    1970 client mean_us=    8123 p50_us=   7639 p99_us=  12920 | gate_us=       0 commit_us=   7771 rest_us=    351 | commits=3950 gate_waits=3950 errors=0
+counter_add_own_object clients=64  ops/s=    7503 client mean_us=    8529 p50_us=   8418 p99_us=  12285 | gate_us=       0 commit_us=   8316 rest_us=    213 | commits=15041 gate_waits=15015 errors=0
+dict_put           clients=1   ops/s=     181 client mean_us=    5529 p50_us=   5231 p99_us=   8242 | gate_us=       0 commit_us=   5147 rest_us=    382 | commits=362 gate_waits=362 errors=0
+dict_put           clients=4   ops/s=     506 client mean_us=    7903 p50_us=   7411 p99_us=  11316 | gate_us=       2 commit_us=   7501 rest_us=    400 | commits=1015 gate_waits=1014 errors=0
+dict_put           clients=8   ops/s=     982 client mean_us=    8144 p50_us=   7809 p99_us=  11005 | gate_us=       7 commit_us=   7732 rest_us=    406 | commits=1968 gate_waits=1968 errors=0
+dict_put           clients=16  ops/s=    1947 client mean_us=    8219 p50_us=   7883 p99_us=  11560 | gate_us=      16 commit_us=   7672 rest_us=    530 | commits=3901 gate_waits=3901 errors=0
+dict_put           clients=64  ops/s=    7000 client mean_us=    9141 p50_us=   8977 p99_us=  13209 | gate_us=     261 commit_us=   7971 rest_us=    910 | commits=14046 gate_waits=14035 errors=0
+queue_put          clients=1   ops/s=     191 client mean_us=    5227 p50_us=   5119 p99_us=   7882 | gate_us=       0 commit_us=   4901 rest_us=    326 | commits=383 gate_waits=383 errors=0
+queue_put          clients=4   ops/s=     453 client mean_us=    8827 p50_us=   9243 p99_us=  10494 | gate_us=       3 commit_us=   8408 rest_us=    416 | commits=908 gate_waits=908 errors=0
+queue_put          clients=8   ops/s=     884 client mean_us=    9051 p50_us=   8969 p99_us=  10444 | gate_us=      18 commit_us=   8593 rest_us=    440 | commits=1772 gate_waits=1771 errors=0
+queue_put          clients=16  ops/s=    1973 client mean_us=    8109 p50_us=   8006 p99_us=  11073 | gate_us=      34 commit_us=   7549 rest_us=    525 | commits=3955 gate_waits=3955 errors=0
+queue_put          clients=64  ops/s=    6710 client mean_us=    9537 p50_us=   9571 p99_us=  13148 | gate_us=     285 commit_us=   8438 rest_us=    814 | commits=13446 gate_waits=13446 errors=0
+queue_get_ack      clients=1   ops/s=     147 client mean_us=    6821 p50_us=   6788 p99_us=   9410 | gate_us=       0 commit_us=   4987 rest_us=   1834 | commits=294 gate_waits=294 errors=0
+queue_get_ack      clients=4   ops/s=     412 client mean_us=    9708 p50_us=   9862 p99_us=  15279 | gate_us=      13 commit_us=   6582 rest_us=   3112 | commits=828 gate_waits=828 errors=0
+queue_get_ack      clients=8   ops/s=     851 client mean_us=    9395 p50_us=   9269 p99_us=  14411 | gate_us=      34 commit_us=   6314 rest_us=   3047 | commits=1709 gate_waits=1709 errors=0
+queue_get_ack      clients=16  ops/s=    1456 client mean_us=   10991 p50_us=  10815 p99_us=  16772 | gate_us=      67 commit_us=   6501 rest_us=   4422 | commits=2919 gate_waits=2919 errors=0
+queue_get_ack      clients=64  ops/s=    4528 client mean_us=   14135 p50_us=  13886 p99_us=  20695 | gate_us=     364 commit_us=   6750 rest_us=   7022 | commits=9071 gate_waits=9071 errors=0
+queue_get_one_call clients=1   ops/s=     197 client mean_us=    5088 p50_us=   5058 p99_us=   6469 | gate_us=       0 commit_us=   4763 rest_us=    325 | commits=394 gate_waits=394 errors=0
+queue_get_one_call clients=4   ops/s=     540 client mean_us=    7403 p50_us=   7147 p99_us=  10648 | gate_us=       6 commit_us=   6983 rest_us=    414 | commits=1083 gate_waits=1083 errors=0
+queue_get_one_call clients=8   ops/s=    1061 client mean_us=    7537 p50_us=   7252 p99_us=  10047 | gate_us=      23 commit_us=   7085 rest_us=    429 | commits=2128 gate_waits=2128 errors=0
+queue_get_one_call clients=16  ops/s=    2158 client mean_us=    7412 p50_us=   7230 p99_us=  10229 | gate_us=      49 commit_us=   6868 rest_us=    496 | commits=4326 gate_waits=4326 errors=0
+queue_get_one_call clients=64  ops/s=    7275 client mean_us=    8796 p50_us=   8736 p99_us=  13094 | gate_us=     319 commit_us=   7667 rest_us=    810 | commits=14573 gate_waits=14570 errors=0
+=== ROUND 3: base | load average: 7.02 7.21 7.19 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     188 client mean_us=    5325 p50_us=   5252 p99_us=   8017 | gate_us=       0 commit_us=   4961 rest_us=    364 | commits=376 gate_waits=376 errors=0
+counter_add        clients=4   ops/s=     509 client mean_us=    7853 p50_us=   7638 p99_us=  10466 | gate_us=       9 commit_us=   7428 rest_us=    417 | commits=1020 gate_waits=1020 errors=0
+counter_add        clients=8   ops/s=     974 client mean_us=    8211 p50_us=   8336 p99_us=  11161 | gate_us=      28 commit_us=   7709 rest_us=    474 | commits=1952 gate_waits=1952 errors=0
+counter_add        clients=16  ops/s=    1976 client mean_us=    8096 p50_us=   7787 p99_us=  10924 | gate_us=      29 commit_us=   7560 rest_us=    508 | commits=3960 gate_waits=3958 errors=0
+counter_add        clients=64  ops/s=    7546 client mean_us=    8481 p50_us=   8427 p99_us=  12857 | gate_us=     260 commit_us=   7455 rest_us=    765 | commits=15129 gate_waits=15129 errors=0
+counter_add_own_object clients=1   ops/s=     185 client mean_us=    5405 p50_us=   5211 p99_us=   8259 | gate_us=       0 commit_us=   5028 rest_us=    377 | commits=370 gate_waits=369 errors=0
+counter_add_own_object clients=4   ops/s=     501 client mean_us=    7981 p50_us=   7556 p99_us=  11868 | gate_us=       0 commit_us=   7605 rest_us=    376 | commits=1004 gate_waits=1004 errors=0
+counter_add_own_object clients=8   ops/s=    1056 client mean_us=    7577 p50_us=   7320 p99_us=  10280 | gate_us=       0 commit_us=   7192 rest_us=    384 | commits=2118 gate_waits=2118 errors=0
+counter_add_own_object clients=16  ops/s=    2195 client mean_us=    7290 p50_us=   7033 p99_us=  10675 | gate_us=       0 commit_us=   6944 rest_us=    346 | commits=4397 gate_waits=4395 errors=0
+counter_add_own_object clients=64  ops/s=    7882 client mean_us=    8119 p50_us=   8131 p99_us=  11278 | gate_us=       0 commit_us=   7902 rest_us=    216 | commits=15797 gate_waits=15768 errors=0
+dict_put           clients=1   ops/s=     200 client mean_us=    5006 p50_us=   4965 p99_us=   7187 | gate_us=       0 commit_us=   4712 rest_us=    294 | commits=400 gate_waits=400 errors=0
+dict_put           clients=4   ops/s=     497 client mean_us=    8049 p50_us=   7821 p99_us=  10577 | gate_us=       2 commit_us=   7672 rest_us=    375 | commits=996 gate_waits=995 errors=0
+dict_put           clients=8   ops/s=     994 client mean_us=    8048 p50_us=   8140 p99_us=  10784 | gate_us=      12 commit_us=   7610 rest_us=    427 | commits=1993 gate_waits=1993 errors=0
+dict_put           clients=16  ops/s=    1810 client mean_us=    8838 p50_us=   8831 p99_us=  10372 | gate_us=      47 commit_us=   8175 rest_us=    616 | commits=3630 gate_waits=3630 errors=0
+dict_put           clients=64  ops/s=    6571 client mean_us=    9740 p50_us=   9723 p99_us=  13063 | gate_us=     236 commit_us=   8637 rest_us=    867 | commits=13175 gate_waits=13175 errors=0
+queue_put          clients=1   ops/s=     192 client mean_us=    5196 p50_us=   5109 p99_us=   7691 | gate_us=       0 commit_us=   4897 rest_us=    299 | commits=385 gate_waits=385 errors=0
+queue_put          clients=4   ops/s=     499 client mean_us=    8023 p50_us=   7669 p99_us=  10960 | gate_us=       9 commit_us=   7616 rest_us=    398 | commits=999 gate_waits=999 errors=0
+queue_put          clients=8   ops/s=    1011 client mean_us=    7915 p50_us=   7677 p99_us=  10970 | gate_us=      16 commit_us=   7485 rest_us=    414 | commits=2028 gate_waits=2028 errors=0
+queue_put          clients=16  ops/s=    1945 client mean_us=    8224 p50_us=   8038 p99_us=  11140 | gate_us=      40 commit_us=   7577 rest_us=    607 | commits=3898 gate_waits=3897 errors=0
+queue_put          clients=64  ops/s=    7046 client mean_us=    9082 p50_us=   8876 p99_us=  13916 | gate_us=     295 commit_us=   7978 rest_us=    809 | commits=14127 gate_waits=14114 errors=0
+queue_get_ack      clients=1   ops/s=     141 client mean_us=    7104 p50_us=   7104 p99_us=   9648 | gate_us=       0 commit_us=   5138 rest_us=   1966 | commits=282 gate_waits=282 errors=0
+queue_get_ack      clients=4   ops/s=     403 client mean_us=    9932 p50_us=  10136 p99_us=  15381 | gate_us=      15 commit_us=   6730 rest_us=   3188 | commits=808 gate_waits=808 errors=0
+queue_get_ack      clients=8   ops/s=     788 client mean_us=   10153 p50_us=  10054 p99_us=  15503 | gate_us=      42 commit_us=   6916 rest_us=   3195 | commits=1579 gate_waits=1579 errors=0
+queue_get_ack      clients=16  ops/s=    1503 client mean_us=   10645 p50_us=  10548 p99_us=  15952 | gate_us=      59 commit_us=   6682 rest_us=   3904 | commits=3013 gate_waits=3013 errors=0
+queue_get_ack      clients=64  ops/s=    4199 client mean_us=   15241 p50_us=  14935 p99_us=  22795 | gate_us=     344 commit_us=   7168 rest_us=   7729 | commits=8416 gate_waits=8416 errors=0
+queue_get_one_call clients=1   ops/s=     193 client mean_us=    5187 p50_us=   5089 p99_us=   8100 | gate_us=       0 commit_us=   4934 rest_us=    252 | commits=386 gate_waits=385 errors=0
+queue_get_one_call clients=4   ops/s=     514 client mean_us=    7780 p50_us=   7422 p99_us=  10209 | gate_us=       5 commit_us=   7365 rest_us=    410 | commits=1031 gate_waits=1028 errors=0
+queue_get_one_call clients=8   ops/s=    1074 client mean_us=    7448 p50_us=   7242 p99_us=   9986 | gate_us=      18 commit_us=   7014 rest_us=    416 | commits=2152 gate_waits=2152 errors=0
+queue_get_one_call clients=16  ops/s=    2031 client mean_us=    7879 p50_us=   7547 p99_us=  11321 | gate_us=      50 commit_us=   7322 rest_us=    507 | commits=4071 gate_waits=4071 errors=0
+queue_get_one_call clients=64  ops/s=    7259 client mean_us=    8816 p50_us=   8859 p99_us=  12605 | gate_us=     341 commit_us=   7676 rest_us=    800 | commits=14544 gate_waits=14536 errors=0
+=== ROUND 3: head | load average: 7.98 7.42 7.26 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     194 client mean_us=    5144 p50_us=   5017 p99_us=   8129 | gate_us=       0 commit_us=   4822 rest_us=    322 | commits=389 gate_waits=389 errors=0
+counter_add        clients=4   ops/s=     562 client mean_us=    7110 p50_us=   6743 p99_us=  10470 | gate_us=       3 commit_us=   6752 rest_us=    356 | commits=1127 gate_waits=1127 errors=0
+counter_add        clients=8   ops/s=    1080 client mean_us=    7404 p50_us=   7229 p99_us=  10128 | gate_us=      13 commit_us=   6972 rest_us=    419 | commits=2166 gate_waits=2166 errors=0
+counter_add        clients=16  ops/s=    2022 client mean_us=    7912 p50_us=   7567 p99_us=  11763 | gate_us=      35 commit_us=   7341 rest_us=    537 | commits=4048 gate_waits=4048 errors=0
+counter_add        clients=64  ops/s=    7476 client mean_us=    8560 p50_us=   8601 p99_us=  12208 | gate_us=     196 commit_us=   7577 rest_us=    787 | commits=14974 gate_waits=14952 errors=0
+counter_add_own_object clients=1   ops/s=     193 client mean_us=    5167 p50_us=   5109 p99_us=   7441 | gate_us=       0 commit_us=   4800 rest_us=    368 | commits=387 gate_waits=387 errors=0
+counter_add_own_object clients=4   ops/s=     499 client mean_us=    8023 p50_us=   7640 p99_us=  10121 | gate_us=       0 commit_us=   7658 rest_us=    364 | commits=998 gate_waits=998 errors=0
+counter_add_own_object clients=8   ops/s=    1042 client mean_us=    7675 p50_us=   7464 p99_us=  10044 | gate_us=       0 commit_us=   7319 rest_us=    356 | commits=2091 gate_waits=2091 errors=0
+counter_add_own_object clients=16  ops/s=    1881 client mean_us=    8506 p50_us=   8682 p99_us=  10753 | gate_us=       0 commit_us=   8144 rest_us=    362 | commits=3773 gate_waits=3773 errors=0
+counter_add_own_object clients=64  ops/s=    7375 client mean_us=    8677 p50_us=   8788 p99_us=  10337 | gate_us=       0 commit_us=   8494 rest_us=    182 | commits=14784 gate_waits=14762 errors=0
+dict_put           clients=1   ops/s=     191 client mean_us=    5241 p50_us=   5189 p99_us=   8224 | gate_us=       0 commit_us=   4860 rest_us=    381 | commits=382 gate_waits=382 errors=0
+dict_put           clients=4   ops/s=     483 client mean_us=    8281 p50_us=   8296 p99_us=   9483 | gate_us=       5 commit_us=   7890 rest_us=    385 | commits=968 gate_waits=968 errors=0
+dict_put           clients=8   ops/s=    1021 client mean_us=    7831 p50_us=   7342 p99_us=  10740 | gate_us=       6 commit_us=   7402 rest_us=    423 | commits=2045 gate_waits=2045 errors=0
+dict_put           clients=16  ops/s=    1955 client mean_us=    8182 p50_us=   8060 p99_us=  11377 | gate_us=      27 commit_us=   7601 rest_us=    554 | commits=3918 gate_waits=3916 errors=0
+dict_put           clients=64  ops/s=    6946 client mean_us=    9213 p50_us=   9113 p99_us=  13521 | gate_us=     272 commit_us=   8067 rest_us=    874 | commits=13899 gate_waits=13892 errors=0
+queue_put          clients=1   ops/s=     200 client mean_us=    4999 p50_us=   4917 p99_us=   7599 | gate_us=       0 commit_us=   4699 rest_us=    299 | commits=401 gate_waits=400 errors=0
+queue_put          clients=4   ops/s=     491 client mean_us=    8140 p50_us=   7731 p99_us=  11273 | gate_us=       2 commit_us=   7745 rest_us=    393 | commits=985 gate_waits=985 errors=0
+queue_put          clients=8   ops/s=     950 client mean_us=    8416 p50_us=   7914 p99_us=  12128 | gate_us=      17 commit_us=   7989 rest_us=    411 | commits=1904 gate_waits=1904 errors=0
+queue_put          clients=16  ops/s=    1895 client mean_us=    8441 p50_us=   8061 p99_us=  12553 | gate_us=      33 commit_us=   7875 rest_us=    532 | commits=3805 gate_waits=3805 errors=0
+queue_put          clients=64  ops/s=    6468 client mean_us=    9893 p50_us=   9836 p99_us=  15185 | gate_us=     296 commit_us=   8750 rest_us=    848 | commits=12946 gate_waits=12946 errors=0
+queue_get_ack      clients=1   ops/s=     155 client mean_us=    6431 p50_us=   6348 p99_us=   9341 | gate_us=       0 commit_us=   4920 rest_us=   1511 | commits=312 gate_waits=312 errors=0
+queue_get_ack      clients=4   ops/s=     435 client mean_us=    9197 p50_us=   9656 p99_us=  13904 | gate_us=      12 commit_us=   5948 rest_us=   3237 | commits=872 gate_waits=872 errors=0
+queue_get_ack      clients=8   ops/s=     801 client mean_us=    9983 p50_us=   9939 p99_us=  14859 | gate_us=      26 commit_us=   6590 rest_us=   3368 | commits=1606 gate_waits=1606 errors=0
+queue_get_ack      clients=16  ops/s=    1441 client mean_us=   11103 p50_us=  10843 p99_us=  17026 | gate_us=      53 commit_us=   6815 rest_us=   4235 | commits=2888 gate_waits=2888 errors=0
+queue_get_ack      clients=64  ops/s=    4274 client mean_us=   14972 p50_us=  14724 p99_us=  23964 | gate_us=     350 commit_us=   7228 rest_us=   7394 | commits=8577 gate_waits=8577 errors=0
+queue_get_one_call clients=1   ops/s=     196 client mean_us=    5103 p50_us=   5046 p99_us=   7547 | gate_us=       0 commit_us=   4744 rest_us=    359 | commits=392 gate_waits=392 errors=0
+queue_get_one_call clients=4   ops/s=     552 client mean_us=    7243 p50_us=   7055 p99_us=   9585 | gate_us=       2 commit_us=   6859 rest_us=    383 | commits=1108 gate_waits=1108 errors=0
+queue_get_one_call clients=8   ops/s=    1072 client mean_us=    7460 p50_us=   7229 p99_us=  10528 | gate_us=      14 commit_us=   7055 rest_us=    392 | commits=2148 gate_waits=2148 errors=0
+queue_get_one_call clients=16  ops/s=    1946 client mean_us=    8223 p50_us=   8152 p99_us=  11405 | gate_us=      48 commit_us=   7647 rest_us=    527 | commits=3904 gate_waits=3902 errors=0
+queue_get_one_call clients=64  ops/s=    7451 client mean_us=    8589 p50_us=   8550 p99_us=  12939 | gate_us=     327 commit_us=   7490 rest_us=    773 | commits=14924 gate_waits=14915 errors=0
+=== end: load average: 8.41 7.59 7.33
+```
