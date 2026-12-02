@@ -3128,6 +3128,81 @@ Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
 
 </details>
 
+## Serial SDK sandbox creates and idle memory
+
+Three repetitions each retained eight fresh rvisor sandboxes on one worker. Each PID 1 wrote a unique marker and then slept. The driver proved that each sandbox could return the marker, empty stderr and exit status 7 through a fresh exec. It terminated and waited for every sandbox before the next trial.
+
+The worker and local client ran on an Intel Xeon 6975P-C with 96 online CPUs and 743.8 GiB of memory, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws. The remote client ran on an Apple M5, macOS 26.5.1 arm64, using an SSH tunnel to that worker. Both clients used CPython 3.14.8. The stack used rustc 1.100.0 `--release`. To reproduce the runtime, merge `16adff54`, `b12c8e57` and `730803d6` onto `70d1e597` (tree `8e7ccc37fbec044044d789300bb130bd1803e417`). Each sandbox requested 1 CPU and 512 MiB. Its locally seeded warm image was built from `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`.
+
+Run the [SDK create benchmark command](serial_create/README.md) at harness revision `f6df5b1e` on each client. For the Mac, supply `--ssh "$WORKER_SSH"` on invocations that specify a runtime cgroup. The raw report below includes only rvisor rows. Each rate is eight creates divided by the timed wall interval. Each duration is the median of the three per-trial median call times.
+
+```text
+client  loop        endpoint        runs  ops/s p50 [min..max]  create p50 ms  proof p50 ms  cgroup slope MiB/job  PSS slope MiB/job
+darwin  create      rvisor-handle    3   54.78 [50.20..57.61]         15.51         45.89                11.64               7.39
+darwin  create      rvisor-ready     3   16.43 [13.98..16.78]         57.39         30.17                11.49               7.40
+darwin  responsive  rvisor-ready     3    9.99 [9.92..10.67]         54.85         30.40
+linux   create      rvisor-handle    3  623.20 [580.00..657.40]          1.35         37.35                11.76               7.40
+linux   create      rvisor-ready     3   23.38 [22.87..24.45]         41.28         15.91                11.68               7.40
+linux   responsive  rvisor-ready     3   20.01 [18.07..20.03]         40.69         10.37
+```
+
+The create loop issued serial batches of 1, 1, 2 and 4 creates. It paused between batches for guest checks and memory observations. A handle-only SDK return allows sandbox startup to overlap the following create. The ready return waits for the warden. The responsive loop required a verified guest response before issuing each subsequent create.
+
+The memory samples cover the worker's delegated cgroup and all sandbox descendants. Each slope is a least-squares fit with a free intercept across 0, 1, 2, 4 and 8 idle sandboxes. Brackets give the full range across three trials.
+
+| Client | Return | Cgroup MiB/retained sandbox | PSS MiB/retained sandbox | 0→8 cgroup MiB | Cgroup after–before MiB |
+|---|---|---:|---:|---:|---:|
+| Mac, SSH tunnel | rvisor-handle | 11.64 [11.52–11.64] | 7.39 [7.39–7.42] | 93.70 [92.88–93.84] | 3.34 [2.15–4.40] |
+| Mac, SSH tunnel | rvisor-ready | 11.49 [11.28–11.58] | 7.40 [7.40–7.41] | 91.17 [91.08–93.18] | 3.25 [1.65–4.20] |
+| Linux, same server | rvisor-handle | 11.76 [11.67–12.15] | 7.40 [7.38–7.41] | 94.74 [94.39–97.77] | 3.70 [2.10–4.51] |
+| Linux, same server | rvisor-ready | 11.68 [11.41–11.72] | 7.40 [7.39–7.41] | 94.12 [92.02–94.31] | 2.75 [2.51–4.31] |
+
+The same-host client observed 23.38 ready returns/s and 20.01 fully verified create-plus-command operations/s in these short trials. The idle cgroup charge grew by a median 94.12 MiB across eight ready-created sandboxes. Userspace proportional resident memory grew by 7.40 MiB per sandbox. File cache and kernel charges contribute to cgroup memory. These cohorts measure single-client operations and low-occupancy idle footprint. They do not establish a concurrent or fleet capacity ceiling.
+
+### Uninterrupted 32-sandbox creates and the KVM clock
+
+The second machine used an Intel Xeon 6975P-C with 192 online CPUs and 371.7 GiB RAM under Ubuntu 24.04.5 LTS, Linux 7.0.0-1017-aws x86-64. The local CPython 3.12.3 client kept all 32 sandboxes alive during each trial. Each sandbox requested 1 CPU and 512 MiB. The first worker inventory reported all 192 CPU cores and 380,643 MiB of allocation capacity available. The same seeded image and release stack were used on this machine. The clock candidate added `0f34a5d4` to the warden, leaving the API, scheduler and worker on the baseline build. Warden SHA-256 was `2c33c81eca03911664739edf4d769898d8d0bcc85943f7ce595eb16e2a1ba5e6` for the baseline and `c96eb2dcc9d07af87bdf8a2296c100e11fee9f4aa4f96d09bf54d4e8f5fe7b43` for the candidate.
+
+Run the [uninterrupted create command](serial_create/README.md) at harness revision `a6328dd0` for each return mode and warden. All timing starts at the first create. The first eight and final eight return rates use their summed SDK call durations. The driver immediately probed the last-created sandbox after all 32 returns, then executed the command in the other 31 sandboxes serially. The post-return probe duration is measured within each trial. The table gives the median and full range across three trials per configuration, with warden order alternating between repetitions.
+
+| Warden | Return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 115.27 [114.15–119.03] | 119.66 [106.88–127.27] | 121.18 [115.95–122.32] | 277.60 [268.83–280.32] | 327.25 [322.99–334.83] | 54.50 [45.40–58.42] | 833.07 [803.71–838.20] |
+| baseline | rvisor-ready | 18.01 [17.71–18.85] | 17.98 [17.36–19.10] | 18.81 [17.78–19.84] | 1776.50 [1697.76–1806.82] | 1783.47 [1712.79–1817.67] | 10.85 [6.98–15.03] | 2247.85 [2170.61–2354.39] |
+| clock | rvisor-ready | 25.39 [24.79–26.04] | 25.01 [24.69–26.27] | 26.25 [25.15–26.65] | 1260.25 [1229.01–1290.91] | 1268.39 [1243.63–1304.67] | 13.76 [8.13–14.62] | 1746.04 [1731.94–1819.15] |
+
+Using the KVM clock increased the median ready-return rate from 18.01 to 25.39 per second in this loop. Its last-created sandbox returned a verified command 1.268 s after the first create. All 288 guest proofs and all terminations completed.
+
+### Uninterrupted creates on the 96-CPU worker
+
+The original 96-CPU worker ran the uninterrupted 32-sandbox control at harness revision `a6328dd0`. Three repetitions per mode used its baseline warden, followed by three repetitions per mode on the combined release warden. These runs used the same worker, scheduler and API, the same warm image and the same resource requests. The local Linux client reached the API over a local route. Before and after the run, the worker reported zero active jobs, all 96,000 CPU-milliseconds and all 761,667 MiB available. The benchmark retained 32 live sandboxes during each trial. On top of the baseline tree, the combined build applied `32a942a8` (streamed checkpoints), `0f34a5d4` (KVM clock) and `d247d540` (test harness). The resulting tree was `710b2c02da70f487cb70d2d987fbfdecddab8b3a`. The deployed release warden had SHA-256 `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34`.
+
+| Warden | SDK return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 1583.15 [1466.63–1821.26] | 1030.91 [830.98–1240.17] | 2295.26 [1680.65–2325.83] | 20.21 [17.57–21.82] | 104.45 [90.71–104.77] | 82.95 [73.14–84.24] | 572.97 [547.25–584.21] |
+| baseline | rvisor-ready | 22.82 [22.70–23.23] | 23.31 [21.42–23.48] | 23.94 [22.71–24.60] | 1401.98 [1377.47–1409.42] | 1412.82 [1390.50–1422.51] | 13.03 [10.84–13.08] | 1906.22 [1849.90–1924.44] |
+| combined | rvisor-handle | 1960.49 [1653.79–2011.43] | 1358.13 [1021.08–1391.85] | 2363.45 [1968.35–2391.01] | 16.32 [15.91–19.35] | 81.16 [55.09–83.00] | 65.25 [35.74–66.68] | 516.76 [516.27–585.06] |
+| combined | rvisor-ready | 77.42 [74.84–78.81] | 63.35 [57.32–63.39] | 85.29 [68.99–86.84] | 413.35 [406.03–427.56] | 423.94 [413.58–434.48] | 7.56 [6.92–10.59] | 865.39 [859.30–900.37] |
+
+The uninterrupted baseline ready loop returned 22.82 sandboxes/s, close to the 23.38/s seen in the smaller batches on this machine. Handle-only calls returned faster in the last quarter of the burst. Output from the last-created sandbox reached the client a median 82.95 ms after the final handle returned. Each all-verified duration includes 32 separately issued guest exec calls. Cross-machine variation was substantial for handle-only calls. The two worker configurations are reported separately.
+
+On the combined release, all 32 ready returns took a median 413.35 ms and sandbox 32 returned its proof by 423.94 ms. The ready-return rate rose from 22.82/s to 77.42/s with the same retained cohort size and resource requests. For handle-only calls, the baseline and combined trial ranges overlap. All 192 guest checks and terminations succeeded on the combined release.
+
+### Counterbalanced warden comparison on the 96-CPU worker
+
+The same server hosted a disposable local stack to check whether benchmark order explained the ready-return difference. Each pair used one API, scheduler, worker and seeded image. The [counterbalanced benchmark command](serial_create/README.md) issued 32 serial ready creates before probing the last-created guest and the remaining 31 guests. The measurement checked the worker inventory before and after each batch. All batches had zero active jobs and all 96 CPUs and 761,667 MiB available at their boundaries. The warden SHA-256 values were `b7eecb229aeb983ee3a5b3ef61591be8c752d5d7c7dcbf263cf3f30331db976d` (baseline) and `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34` (combined). The client verified the selected binary before each batch. The guest workload, harness revision, SDK and optimized warden sources were the same as in the 96-CPU test above.
+
+| Pair | Warden | Ready returns/s | 32 returns ms | Last-created verified ms | All 32 verified ms |
+|---:|---|---:|---:|---:|---:|
+| 1 | baseline | 23.41 | 1367.06 | 1375.62 | 1815.68 |
+| 1 | combined | 87.58 | 365.38 | 380.02 | 850.22 |
+| 2 | combined | 71.14 | 449.84 | 459.44 | 963.83 |
+| 2 | baseline | 23.64 | 1353.45 | 1365.14 | 1835.60 |
+| 3 | baseline | 22.29 | 1435.34 | 1446.60 | 1913.80 |
+| 3 | combined | 81.83 | 391.05 | 404.08 | 957.27 |
+
+The median rates were 23.41 baseline and 81.83 combined ready returns/s. The paired saving across 32 creates was 1001.68 ms (range 903.61–1044.29 ms), or 31.30 ms per create. All 192 guest proofs and terminations completed. The measured change covers the full warden release and create path on this machine.
+
 ## Idle footprint including a Firecracker guest kernel
 
 Five rotated-order trials of one, four, and eight live guests on an Intel Xeon 6975P-C, 192 logical CPUs, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws, virtualized with KVM. Each runtime runs the same statically linked GCC 13.3.0 `-O2` C binary. It prints a ready marker and sleeps. Native Linux uses a process. Runsc release-20261123.2 and the release rvisor warden use systrap. Firecracker 1.18.0 boots one vCPU from a read-only ext4 disk using its CI Linux 6.1.188 x86-64 kernel and the probe as PID 1, with 128 or 512 MiB configured guest RAM. The runtime-only command bypasses scheduling and control services.
