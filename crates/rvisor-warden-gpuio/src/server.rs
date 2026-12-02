@@ -228,6 +228,7 @@ struct UdsIoctlJob {
 
 struct WorkerState {
     epoch: u64,
+    closed: bool,
     active_ring: Option<Arc<IoctlRing>>,
     uds_queue: VecDeque<UdsIoctlJob>,
 }
@@ -266,6 +267,7 @@ impl WorkerHub {
         Self {
             state: Mutex::new(WorkerState {
                 epoch: 0,
+                closed: false,
                 active_ring: None,
                 uds_queue: VecDeque::new(),
             }),
@@ -278,6 +280,9 @@ impl WorkerHub {
 
     fn activate(&self, epoch: u64) -> Result<Arc<IoctlRing>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(BrokerError::Closed);
+        }
         let ring = Arc::new(IoctlRing::create()?);
         if self
             .gate
@@ -350,8 +355,9 @@ impl WorkerHub {
         (!ring.is_revoked()).then_some(running)
     }
 
-    fn fence(&self) -> Vec<UdsIoctlJob> {
+    fn fence(&self, closing: bool) -> Vec<UdsIoctlJob> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed |= closing;
         self.gate.0.fetch_or(FENCED, Ordering::SeqCst);
         if let Some(ring) = guard.active_ring.take() {
             ring.revoke();
@@ -405,7 +411,7 @@ struct BrokerShared {
 impl BrokerShared {
     fn trigger_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let stale = self.workers.fence();
+        let stale = self.workers.fence(true);
         sys::signal_eventfd(self.shutdown_fd.as_raw_fd());
         let streams: Vec<UnixStream> = {
             let guard = self.roles.lock().unwrap_or_else(|e| e.into_inner());
@@ -904,7 +910,7 @@ impl BrokerShared {
                 roles.demoted.insert(old_active);
             }
             self.poll.set_notifier(None);
-            self.workers.fence()
+            self.workers.fence(false)
         };
         reject_stale_uds_jobs(stale);
         self.workers
@@ -933,7 +939,7 @@ impl BrokerShared {
             let mut stale = Vec::new();
             if roles.active == Some(conn_id) {
                 roles.active = None;
-                stale = self.workers.fence();
+                stale = self.workers.fence(false);
             }
             if roles.standby == Some(conn_id) {
                 roles.standby = None;

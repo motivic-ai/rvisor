@@ -2315,6 +2315,40 @@ fn a_full_old_socket_does_not_hold_up_commit() {
 }
 
 #[test]
+fn a_commit_waiting_at_shutdown_cannot_activate_its_standby() {
+    let dir = TempDir::new("shutdown-commit");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.commit_drain_timeout = Duration::from_secs(30);
+    let (exec, started, release) = gated_executor();
+    let server = BrokerServer::bind_with_executor(cfg, exec).unwrap();
+    let shutdown = server.shutdown_handle();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+    let old = Arc::new(BrokerClient::connect(&sock).unwrap());
+    let fd = old.open_device("/dev/null", libc::O_RDONLY).unwrap();
+    let io = Arc::clone(&old);
+    let running = thread::spawn(move || io.ioctl_via_uds(fd, 1, 0, 0));
+    let timeout = Duration::from_secs(10);
+    started.recv_timeout(timeout).unwrap();
+    let standby = BrokerClient::attach_standby(&sock).unwrap();
+    let pipe = standby.poll_notifier().unwrap();
+    let committing = thread::spawn(move || standby.commit_active());
+    let deadline = Instant::now() + timeout;
+    while old.get_state().unwrap().your_role != WardenRole::Demoted {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    shutdown.shutdown();
+    assert_eq!(committing.join().unwrap(), Err(BrokerError::Closed));
+    assert_eq!(running.join().unwrap(), Err(BrokerError::Closed));
+    release.send(()).unwrap();
+    server_thread.join().unwrap();
+    // Promotion signals the standby pipe even if its control reply cannot be sent.
+    assert_eq!(notified_within(&pipe, 5000), Some(0));
+}
+
+#[test]
 fn pre_attach_stalled_connection_does_not_hang_broker_teardown() {
     use std::os::unix::net::UnixStream;
 
