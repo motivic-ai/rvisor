@@ -1442,20 +1442,19 @@ pub(crate) fn decode_ownership_map(r: &mut BinReader<'_>) -> Result<OwnershipMap
     }
 }
 
-/// Account for the pager relay's 120 KiB complete-frame limit, including RVVM's
+/// Account for the transport's complete-frame limit, including RVVM's
 /// header, session and sequence, request tag, directory, epoch and operation count.
-pub(crate) fn dir_batch_prefix_for_relay(ops: &[DirBatchOp]) -> Result<usize, WireError> {
+pub(crate) fn dir_batch_prefix(ops: &[DirBatchOp], frame_limit: usize) -> Result<usize, WireError> {
     const HEADER: usize = VolumeFrameHeader::WIRE_LEN + 8 + 8 + 2 + 8 + 8 + 4;
-    const FRAME_LIMIT: usize = 120 * 1024;
     let mut w = BinWriter::new();
     for (index, op) in ops.iter().enumerate() {
         encode_dir_batch_op(&mut w, op)?;
         let frame_len = HEADER + w.buf.len();
-        if frame_len > FRAME_LIMIT {
+        if frame_len > frame_limit {
             if index == 0 {
                 return Err(WireError::FrameTooLarge {
                     len: frame_len.try_into().unwrap_or(u32::MAX),
-                    max: FRAME_LIMIT as u32,
+                    max: frame_limit as u32,
                 });
             }
             return Ok(index);

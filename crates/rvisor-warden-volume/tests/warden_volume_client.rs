@@ -1484,6 +1484,10 @@ impl MockVolumeServer {
 }
 
 impl VolumeTransport for MockVolumeServer {
+    fn max_frame_len(&self) -> usize {
+        rvisor_warden_volume::transport::MAX_RELAY_FRAME_LEN
+    }
+
     fn send_request(
         &self,
         envelope: VolumeRequestEnvelope,
@@ -14867,4 +14871,81 @@ fn checkpoint_decode_rejects_invalid_pending_symlink_targets() {
             ))
         ));
     }
+}
+
+#[test]
+fn oversized_directory_operation_is_reported_as_discarded_on_recall_exhaustion() {
+    let server = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+    let job = JobId::new(0, 1);
+    let config = MountConfig::new(1, job, PlacementEpoch(1))
+        .with_recall_retry_limit(2)
+        .with_dir_lease_config(DirLeaseConfig {
+            max_batch_age: Duration::from_secs(3600),
+            ..DirLeaseConfig::default()
+        });
+    let mount = SharedVolumeMount::mount(config, server.clone(), blobs.clone(), blobs).unwrap();
+    let epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount
+        .symlink(ROOT_INODE, "first", b"s", 0o777, 0, 0)
+        .unwrap();
+    let file = mount.create(ROOT_INODE, "large", 0o644, 0, 0).unwrap();
+    let handle = mount.open(file.inode, OpenFlags::WRITE_ONLY).unwrap();
+    mount.write(handle, 0, &vec![5; 2200 * 4096]).unwrap();
+    let last = mount
+        .symlink(ROOT_INODE, "last", b"s", 0o777, 0, 0)
+        .unwrap();
+    server.queue_recall(
+        job,
+        RecallNotice::DirRecall {
+            volume_id: 1,
+            dir_inode: ROOT_INODE,
+            epoch,
+            reason: RecallReason::DirMutation,
+        },
+    );
+    assert!(matches!(
+        mount.poll_and_handle_recalls(true),
+        Err(VolumeClientError::Wire(
+            rvisor_protocol::WireError::FrameTooLarge { .. }
+        ))
+    ));
+    assert_eq!(mount.pending_dir_ops(ROOT_INODE), 2);
+    assert!(mount.discarded_data_error().is_none());
+    assert!(server.lookup_child(ROOT_INODE, "first").is_some());
+    assert!(server.lookup_child(ROOT_INODE, "large").is_none());
+    assert!(server.lookup_child(ROOT_INODE, "last").is_none());
+    assert_eq!(mount.lookup(ROOT_INODE, "last").unwrap(), last);
+    assert_eq!(mount.getattr(file.inode).unwrap().size, 2200 * 4096);
+    assert_eq!(
+        mount.poll_and_handle_recalls(true).unwrap(),
+        vec![RecallOutcome::Dir(DirRecallOutcome::Revoked {
+            dir_inode: ROOT_INODE,
+            epoch
+        })]
+    );
+    assert_eq!(mount.pending_dir_ops(ROOT_INODE), 0);
+    assert!(mount.dir_lease(ROOT_INODE).is_none());
+    let error = mount.discarded_data_error().unwrap().to_string();
+    assert!(error.contains("discarded 2 unpublished batched directory op(s)"));
+    assert_eq!(
+        mount.take_discarded_data_error().unwrap().to_string(),
+        error
+    );
+    assert!(mount.take_discarded_data_error().is_none());
+    for (name, inode) in [("large", file.inode), ("last", last.inode)] {
+        assert!(server.lookup_child(ROOT_INODE, name).is_none());
+        assert!(matches!(
+            mount.lookup(ROOT_INODE, name),
+            Err(VolumeClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            mount.getattr(inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        mount.close(handle),
+        Err(VolumeClientError::NotFound(_))
+    ));
 }

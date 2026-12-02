@@ -951,3 +951,19 @@ fn verifier_accepts_maybe_unacked_and_exact_multiple_rotation() {
         "exact-multiple rotation with empty next file should pass: {rot_ok:?}"
     );
 }
+
+#[test]
+fn direct_tcp_mount_publishes_large_file_in_one_directory_operation() {
+    let server = InProcessVolumeServer::start("large-batch", 1);
+    let mount = open_tcp_mount(server.addr, &server.blob_dir, 1, JobId::new(1, 1)).unwrap();
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let inode = mount.create(ROOT_INODE, "file", 0o644, 0, 0).unwrap().inode;
+    let h = mount
+        .open(inode, rvisor_warden_volume::OpenFlags::WRITE_ONLY)
+        .unwrap();
+    let data = vec![5; 2200 * 4096];
+    mount.write(h, 0, &data).unwrap();
+    assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    assert_eq!(server.service.read_file_bytes(1, inode).unwrap(), data);
+    mount.close(h).unwrap();
+}

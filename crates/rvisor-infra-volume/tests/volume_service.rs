@@ -5892,3 +5892,73 @@ fn replay_rejects_flushed_roots_with_unsupported_tree_payloads() {
         Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
     ));
 }
+
+#[test]
+fn eager_import_rejects_symlink_ancestor_before_staging_data() {
+    let dir = TempDir::new("import-eager-collision");
+    let bucket = Arc::new(InMemoryBucketStore::new());
+    bucket.create_bucket("b", false);
+    bucket
+        .put_object("b", "link/child", b"twelve bytes", 1)
+        .unwrap();
+    let (store, log, svc) = make_service(
+        &dir,
+        Arc::new(ManualClock::new(10)),
+        Some(bucket),
+        VolumeServiceConfig::default(),
+    );
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    call(
+        &svc,
+        sid,
+        1,
+        VolumeRequest::Symlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            target: b"s".to_vec(),
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap();
+    let before = log.last_index();
+    for objects in [
+        vec![],
+        vec![rvisor_infra_volume::ImportedBucketObject {
+            key: "link/child".into(),
+            size: 12,
+            pin: ExternalPin::ETag("invalid-if-fetched".into()),
+            mtime_unix_ms: 1,
+        }],
+    ] {
+        assert!(matches!(
+            call(
+                &svc,
+                0,
+                0,
+                VolumeRequest::ImportBucketPrefix {
+                    volume_id: 1,
+                    grant_id: 1,
+                    bucket: "b".into(),
+                    prefix: String::new(),
+                    target_dir: ROOT_INODE,
+                    eager: true,
+                    objects
+                }
+            ),
+            Err(VolumeError::NotDir(_))
+        ));
+    }
+    assert_eq!(log.last_index(), before);
+    assert_eq!(
+        store
+            .list(Some(rvisor_protocol::BlobClass::Data))
+            .unwrap()
+            .len(),
+        0
+    );
+}

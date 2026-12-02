@@ -381,6 +381,13 @@ impl VolumeState {
         self.dir_leases.get(&root_dir)
     }
 
+    fn exclusive_file_holder(&self, inode: InodeId) -> Option<JobId> {
+        self.file_leases
+            .get(&inode)?
+            .iter()
+            .find_map(|(&job, lease)| (lease.mode == LeaseMode::Exclusive).then_some(job))
+    }
+
     fn conflicting_dir_lease(&self, dir_inode: InodeId, caller: JobId) -> Option<(InodeId, JobId)> {
         let dl = self.dir_lease_for(dir_inode)?;
         if dl.job_id != caller {
@@ -3011,15 +3018,8 @@ impl VolumeService {
                             .and_then(|n| vol.conflicting_dir_lease(n.attr.parent, job_id))
                     });
                     let fh = if is_size_change {
-                        vol.file_leases.get(inode).and_then(|leases| {
-                            leases.iter().find_map(|(&other_job, l)| {
-                                if other_job != job_id && l.mode == LeaseMode::Exclusive {
-                                    Some(other_job)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
+                        vol.exclusive_file_holder(*inode)
+                            .filter(|&holder| holder != job_id)
                     } else {
                         None
                     };
@@ -3137,6 +3137,7 @@ impl VolumeService {
 
         let mut paths = Vec::with_capacity(resolved_objs.len());
         let mut conflicts = BTreeMap::new();
+        let mut file_conflicts = BTreeMap::new();
 
         for obj in resolved_objs {
             let stripped = obj
@@ -3160,14 +3161,24 @@ impl VolumeService {
             }
 
             let mut node = dir;
-            for segment in &rel_path {
-                if let Some(lease) = vol.dir_lease_for(node.attr.inode) {
+            for (i, segment) in rel_path.iter().enumerate() {
+                let child = node.entries.get(segment).map(|id| &vol.inodes[id]);
+                let last = i + 1 == rel_path.len();
+                // A batched rmdir can remove an existing empty directory. A nonempty
+                // directory can only be emptied under a lease covering the child itself.
+                if (last || child.is_none_or(|n| n.entries.is_empty()))
+                    && let Some(lease) = vol.dir_lease_for(node.attr.inode)
+                {
                     conflicts.insert(lease.dir_inode, lease.job_id);
                 }
-                let Some(child) = node.entries.get(segment) else {
-                    break;
-                };
-                node = &vol.inodes[child];
+                let Some(child) = child else { break };
+                if last
+                    && child.attr.kind == FileKind::Regular
+                    && let Some(holder) = vol.exclusive_file_holder(child.attr.inode)
+                {
+                    file_conflicts.insert(child.attr.inode, holder);
+                }
+                node = child;
             }
 
             paths.push((obj, rel_path));
@@ -3189,6 +3200,29 @@ impl VolumeService {
             });
         }
 
+        if let Some((&inode, &holder_job_id)) = file_conflicts.first_key_value() {
+            let now = self.clock.now_unix_ms();
+            for (&ino, &holder) in &file_conflicts {
+                self.issue_file_recall_locked(
+                    state,
+                    volume_id,
+                    ino,
+                    vec![holder],
+                    RecallReason::TruncateConflict,
+                    now,
+                )?;
+            }
+            return Err(VolumeError::LeasePendingRecall {
+                inode,
+                holder_job_id,
+            });
+        }
+
+        validate_import(
+            vol,
+            target_dir,
+            paths.iter().map(|(obj, path)| (path.as_slice(), obj.size)),
+        )?;
         let cap = DEFAULT_BLOB_CAP as u64;
         let mut files = Vec::with_capacity(paths.len());
         for (obj, rel_path) in paths {
@@ -3247,8 +3281,6 @@ impl VolumeService {
         }
 
         let now = self.clock.now_unix_ms();
-        // Validate in command order, using the same mutations as WAL replay.
-        apply_import(&mut vol.clone(), target_dir, now, &files)?;
         let (_, resp) = self.append_and_apply_locked(
             state,
             LogCommand::ApplyImport {
@@ -3562,6 +3594,73 @@ fn validate_mutating_request(
 // ---------------------------------------------------------------------------
 // Deterministic state-machine application (live + WAL replay)
 // ---------------------------------------------------------------------------
+
+fn validate_import<'a>(
+    vol: &VolumeState,
+    target_dir: InodeId,
+    paths: impl Iterator<Item = (&'a [String], u64)>,
+) -> Result<(), VolumeError> {
+    vol.config.ownership.map_to_canonical(0, 0)?;
+    let mut overlay = BTreeMap::new();
+    let mut inodes = vol.used_inodes;
+    let mut bytes = vol.used_bytes;
+    let mut next_inode = vol.next_inode;
+    let mut imported = 0u64;
+    for (path, size) in paths {
+        let mut parent = target_dir;
+        for (i, name) in path.iter().enumerate() {
+            let key = (parent, name.as_str());
+            let existing = overlay.get(&key).copied().or_else(|| {
+                let id = vol.inodes.get(&parent)?.entries.get(name)?;
+                let attr = &vol.inodes[id].attr;
+                Some((*id, attr.kind, attr.size))
+            });
+            let last = i + 1 == path.len();
+            let (inode, old_size) = match existing {
+                Some((inode, FileKind::Directory, _)) if !last => {
+                    parent = inode;
+                    continue;
+                }
+                Some((inode, _, _)) if !last => return Err(VolumeError::NotDir(inode)),
+                Some((inode, FileKind::Directory, _)) => return Err(VolumeError::IsDir(inode)),
+                Some((_, FileKind::Symlink, _)) => {
+                    return Err(VolumeError::AlreadyExists(format!("{parent}/{name}")));
+                }
+                Some((inode, FileKind::Regular, old)) => (inode, old),
+                None => {
+                    inodes =
+                        checked_quota_usage(QuotaKind::Inodes, inodes, 1, vol.config.max_inodes)?;
+                    let id = next_inode;
+                    next_inode = next_inode.saturating_add(1);
+                    (id, 0)
+                }
+            };
+            let (kind, new_size) = if last {
+                (FileKind::Regular, size)
+            } else {
+                (FileKind::Directory, 0)
+            };
+            bytes = if new_size >= old_size {
+                checked_quota_usage(
+                    QuotaKind::Bytes,
+                    bytes,
+                    new_size - old_size,
+                    vol.config.max_bytes,
+                )?
+            } else {
+                bytes
+                    .checked_sub(old_size - new_size)
+                    .ok_or_else(|| VolumeError::CorruptLog("byte quota underflow".into()))?
+            };
+            overlay.insert(key, (inode, kind, new_size));
+            parent = inode;
+        }
+        imported = imported.checked_add(size).ok_or_else(|| {
+            VolumeError::InvalidArgument("import byte count overflows u64".into())
+        })?;
+    }
+    Ok(())
+}
 
 fn apply_import(
     vol: &mut VolumeState,
@@ -6367,6 +6466,47 @@ mod tests {
     use super::*;
     use crate::clock::ManualClock;
     use crate::log::{LocalWalVolumeLog, LogEntry};
+
+    #[test]
+    fn import_preflight_matches_ordered_application() {
+        let mut vol = VolumeState::new(VolumeConfig::default(), 1, CowVolumeTree::default());
+        vol.create_directory_or_symlink(ROOT_INODE, "link", 0o777, 0, 0, 1, None, Some(b"x"))
+            .unwrap();
+        let file = |path: &str, size| ResolvedImportFile {
+            rel_path: path.split('/').map(str::to_owned).collect(),
+            size,
+            mtime_unix_ms: 1,
+            extents: vec![],
+        };
+        apply_import(&mut vol, ROOT_INODE, 1, &[file("d/file", 3)]).unwrap();
+        for (keys, max_inodes, max_bytes) in [
+            (vec![("a", 0), ("a/b", 0)], 0, 0),
+            (vec![("a/b", 0), ("a", 0)], 0, 0),
+            (vec![("a/b", 0), ("a/c", 1)], 7, 5),
+            (vec![("link", 2)], 0, 0),
+            (vec![("link/child", 0)], 0, 0),
+            (vec![("a/b", 0)], 5, 0),
+            (vec![("d/file", 4)], 0, 4),
+            (vec![("d/file", 0), ("d/file", 3)], 4, 4),
+            (vec![("d/file", 0), ("new", 3)], 5, 4),
+            (vec![("a", u64::MAX - 4), ("a", 5)], 0, 0),
+            (vec![("a", u64::MAX)], 0, 0),
+        ] {
+            vol.config.max_inodes = max_inodes;
+            vol.config.max_bytes = max_bytes;
+            let files: Vec<_> = keys.iter().map(|&(key, size)| file(key, size)).collect();
+            let expected = apply_import(&mut vol.clone(), ROOT_INODE, 1, &files)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let actual = validate_import(
+                &vol,
+                ROOT_INODE,
+                files.iter().map(|f| (f.rel_path.as_slice(), f.size)),
+            )
+            .map_err(|e| e.to_string());
+            assert_eq!(actual, expected, "{keys:?}");
+        }
+    }
 
     struct ToggleLeaderLog {
         is_leader: AtomicBool,

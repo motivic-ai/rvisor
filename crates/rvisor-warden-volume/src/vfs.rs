@@ -3111,14 +3111,38 @@ mod tests {
         let writer = mount(1);
         let other = mount(2);
         let epoch = writer.acquire_dir_lease(ROOT_INODE).unwrap();
-        let recalling = writer.clone();
-        *writer.after_leased_create.lock().unwrap() = Some(Box::new(move || {
-            recalling.handle_dir_recall(ROOT_INODE, epoch).unwrap();
-            other.unlink(ROOT_INODE, "link", false).unwrap();
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (paused, at_cache) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *writer.before_cache_insert.lock().unwrap() = Some(Box::new(move || {
+            paused.send(()).unwrap();
+            resume.recv().unwrap();
         }));
-        let link = writer
-            .symlink(ROOT_INODE, "link", b"s", 0o777, 0, 0)
-            .unwrap();
+        let creator = writer.clone();
+        let create = std::thread::spawn(move || {
+            creator
+                .symlink(ROOT_INODE, "link", b"s", 0o777, 0, 0)
+                .unwrap()
+        });
+        at_cache.recv_timeout(Duration::from_secs(5)).unwrap();
+        let recalling = writer.clone();
+        let (started, starting) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let recall = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            recalling.handle_dir_recall(ROOT_INODE, epoch).unwrap();
+            done.send(()).unwrap();
+            other.unlink(ROOT_INODE, "link", false).unwrap();
+        });
+        starting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked = finished.recv_timeout(Duration::from_millis(200));
+        release.send(()).unwrap();
+        let link = create.join().unwrap();
+        recall.join().unwrap();
+        assert_eq!(blocked, Err(mpsc::RecvTimeoutError::Timeout));
+        finished.try_recv().unwrap();
         assert!(matches!(
             writer.getattr(link.inode),
             Err(VolumeClientError::NotFound(_))

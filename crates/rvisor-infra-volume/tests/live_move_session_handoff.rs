@@ -961,10 +961,7 @@ fn concurrent_same_extent_subpage_rebase_over_real_volume_server() {
 
 #[test]
 fn bucket_import_recalls_the_lease_covering_each_existing_parent() {
-    use rvisor_infra_volume::{
-        ExternalPin, ImportedBucketObject, RecallNotice, RecallReason, VolumeError, VolumeRequest,
-        VolumeRequestEnvelope,
-    };
+    use rvisor_infra_volume::{RecallNotice, RecallReason, VolumeError};
     for nested in [false, true] {
         let stack = TestVolumeStack::new("import-recall", VolumeServiceConfig::default());
         stack.create_volume(1);
@@ -979,26 +976,7 @@ fn bucket_import_recalls_the_lease_covering_each_existing_parent() {
         };
         let epoch = mount.acquire_dir_lease(parent).unwrap();
         let link = mount.symlink(parent, "link", b"s", 0o777, 0, 0).unwrap();
-        let import = || {
-            stack.service.execute(VolumeRequestEnvelope {
-                session_id: 0,
-                seq: 0,
-                request: VolumeRequest::ImportBucketPrefix {
-                    volume_id: 1,
-                    grant_id: 1,
-                    bucket: "b".into(),
-                    prefix: String::new(),
-                    target_dir: ROOT_INODE,
-                    eager: false,
-                    objects: vec![ImportedBucketObject {
-                        key: key.into(),
-                        size: 0,
-                        pin: ExternalPin::ETag("empty".into()),
-                        mtime_unix_ms: 1,
-                    }],
-                },
-            })
-        };
+        let import = || import_empty_key(&stack, key);
         let result = import();
         assert!(
             matches!(result, Err(VolumeError::DirLeasePendingRecall { dir_inode, .. }) if dir_inode == parent),
@@ -1084,4 +1062,180 @@ fn leased_creations_report_canonical_owners_through_publication() {
         mount.handle_dir_recall(ROOT_INODE, epoch).unwrap();
         check(&mount);
     }
+}
+
+fn import_empty_key(
+    stack: &TestVolumeStack,
+    key: &str,
+) -> Result<rvisor_infra_volume::VolumeResponse, rvisor_infra_volume::VolumeError> {
+    use rvisor_infra_volume::{
+        ExternalPin, ImportedBucketObject, VolumeRequest, VolumeRequestEnvelope,
+    };
+    stack.service.execute(VolumeRequestEnvelope {
+        session_id: 0,
+        seq: 0,
+        request: VolumeRequest::ImportBucketPrefix {
+            volume_id: 1,
+            grant_id: 1,
+            bucket: "b".into(),
+            prefix: String::new(),
+            target_dir: ROOT_INODE,
+            eager: false,
+            objects: vec![ImportedBucketObject {
+                key: key.into(),
+                size: 0,
+                pin: ExternalPin::ETag("empty".into()),
+                mtime_unix_ms: 1,
+            }],
+        },
+    })
+}
+
+#[test]
+fn bucket_import_recalls_exclusive_holder_before_replacing_extents() {
+    use rvisor_infra_volume::{RecallNotice, RecallReason, VolumeError};
+    let stack = TestVolumeStack::new("import-file-lease", VolumeServiceConfig::default());
+    stack.create_volume(1);
+    let job = JobId::new(1, 1);
+    let mount = stack.mount(1, job, PlacementEpoch(1));
+    let inode = mount.create(ROOT_INODE, "file", 0o644, 0, 0).unwrap().inode;
+    let handle = mount.open(inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount.write(handle, 0, b"abc").unwrap();
+    mount.fsync(handle).unwrap();
+    let (_, epoch) = mount.file_lease(inode).unwrap();
+    let result = import_empty_key(&stack, "file");
+    assert!(
+        matches!(result, Err(VolumeError::LeasePendingRecall {inode: i, holder_job_id}) if i == inode && holder_job_id == job),
+        "{result:?}"
+    );
+    assert_eq!(stack.service.read_file_bytes(1, inode).unwrap(), b"abc");
+    assert_eq!(
+        stack.service.poll_recalls(1, job),
+        vec![RecallNotice::FileRecall {
+            volume_id: 1,
+            inode,
+            epoch,
+            reason: RecallReason::TruncateConflict
+        }]
+    );
+    mount.handle_file_recall(inode, epoch).unwrap();
+    import_empty_key(&stack, "file").unwrap();
+    assert_eq!(mount.getattr(inode).unwrap().size, 0);
+    mount.close(handle).unwrap();
+}
+
+#[test]
+fn bucket_import_passes_nonempty_ancestor_outside_root_lease() {
+    let stack = TestVolumeStack::new("import-ancestor", VolumeServiceConfig::default());
+    stack.create_volume(1);
+    let job = JobId::new(1, 1);
+    let mount = stack.mount(1, job, PlacementEpoch(1));
+    let a = mount.mkdir(ROOT_INODE, "a", 0o755, 0, 0).unwrap();
+    mount.create(a.inode, "existing", 0o644, 0, 0).unwrap();
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    import_empty_key(&stack, "a/b").unwrap();
+    assert!(stack.service.poll_recalls(1, job).is_empty());
+    mount.lookup(a.inode, "b").unwrap();
+}
+
+#[test]
+fn bucket_import_recalls_parent_of_an_empty_directory_pending_removal() {
+    use rvisor_infra_volume::VolumeError;
+    let stack = TestVolumeStack::new("import-rmdir", VolumeServiceConfig::default());
+    stack.create_volume(1);
+    let mount = stack.mount(1, JobId::new(1, 1), PlacementEpoch(1));
+    mount.mkdir(ROOT_INODE, "a", 0o755, 0, 0).unwrap();
+    let epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount.unlink(ROOT_INODE, "a", true).unwrap();
+    assert!(matches!(
+        import_empty_key(&stack, "a/b"),
+        Err(VolumeError::DirLeasePendingRecall {
+            dir_inode: ROOT_INODE,
+            ..
+        })
+    ));
+    mount.handle_dir_recall(ROOT_INODE, epoch).unwrap();
+    import_empty_key(&stack, "a/b").unwrap();
+}
+
+#[test]
+fn leased_parent_attributes_follow_children_across_resume_and_publication() {
+    let stack = TestVolumeStack::new("dir-attr", VolumeServiceConfig::default());
+    stack.create_volume(1);
+    let mount = stack.mount(1, JobId::new(1, 1), PlacementEpoch(1));
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let parent = mount.mkdir(ROOT_INODE, "parent", 0o755, 0, 0).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    let child = mount.mkdir(parent.inode, "child", 0o755, 0, 0).unwrap();
+    let check_children = |mount: &FullStackMount| {
+        let attr = mount.getattr(parent.inode).unwrap();
+        assert_eq!(attr.nlink, 3);
+        assert_eq!(attr.mtime_unix_ms, child.mtime_unix_ms);
+        let root = mount.getattr(ROOT_INODE).unwrap();
+        assert_eq!(root.nlink, 3);
+        assert_eq!(root.mtime_unix_ms, parent.mtime_unix_ms);
+    };
+    check_children(&mount);
+    let resume = |mount: FullStackMount, epoch| {
+        let snapshot =
+            VolumeMountSnapshot::decode(&mount.export_mount_state().encode().unwrap()).unwrap();
+        drop(mount);
+        let (mount, revoked) = stack
+            .restore_resume(&snapshot, PlacementEpoch(epoch))
+            .unwrap();
+        assert!(revoked.is_empty());
+        mount
+    };
+    let mount = resume(mount, 2);
+    check_children(&mount);
+    mount.unlink(parent.inode, "child", true).unwrap();
+    assert_eq!(mount.getattr(parent.inode).unwrap().nlink, 2);
+    let mount = resume(mount, 3);
+    assert_eq!(mount.getattr(parent.inode).unwrap().nlink, 2);
+    for link in [false, true] {
+        thread::sleep(Duration::from_millis(5));
+        let attr = if link {
+            mount
+                .symlink(parent.inode, "link", b"s", 0o777, 0, 0)
+                .unwrap()
+        } else {
+            mount.create(parent.inode, "file", 0o644, 0, 0).unwrap()
+        };
+        let stat = mount.getattr(parent.inode).unwrap();
+        assert_eq!((stat.nlink, stat.mtime_unix_ms), (2, attr.mtime_unix_ms));
+    }
+    let dirty = mount.create(parent.inode, "dirty", 0o644, 0, 0).unwrap();
+    let h = mount.open(dirty.inode, OpenFlags::WRITE_ONLY).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    mount.write(h, 0, b"x").unwrap();
+    assert_eq!(
+        mount.getattr(parent.inode).unwrap().mtime_unix_ms,
+        mount.getattr(dirty.inode).unwrap().mtime_unix_ms
+    );
+    let before = mount.getattr(parent.inode).unwrap();
+    let root_before = mount.getattr(ROOT_INODE).unwrap();
+    assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 6);
+    assert_eq!(mount.getattr(parent.inode).unwrap(), before);
+    assert_eq!(mount.getattr(ROOT_INODE).unwrap(), root_before);
+    mount.close(h).unwrap();
+
+    let child = mount.mkdir(parent.inode, "second", 0o755, 0, 0).unwrap();
+    let before = mount.getattr(parent.inode).unwrap();
+    assert_eq!(
+        (before.nlink, before.mtime_unix_ms),
+        (3, child.mtime_unix_ms)
+    );
+    mount.flush_dir_batch(ROOT_INODE).unwrap();
+    assert_eq!(mount.getattr(parent.inode).unwrap(), before);
+}
+
+#[test]
+fn relay_frame_budget_matches_pager_payload() {
+    use rvisor_warden_volume::{RelayVolumeTransport, VolumeTransport};
+    let relay = RelayVolumeTransport::new(1, |_, _, _: &[u8]| unreachable!());
+    assert_eq!(
+        relay.max_frame_len(),
+        rvisor_worker_pager::proto::MAX_VOLUME_RELAY_PAYLOAD
+    );
+    assert_eq!(relay.max_frame_len(), 122_880);
 }
