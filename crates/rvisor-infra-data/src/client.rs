@@ -993,7 +993,7 @@ impl DataClient {
     pub fn queue_stats(&mut self, object_id: u64) -> Result<QueueStatsResp, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
-        self.call_unary(Opcode::QueueStatsV2, 0)?;
+        self.call_unary(Opcode::QueueStats, 0)?;
         let mut r = BinReader::new(&self.resp_buf);
         let resp = QueueStatsResp {
             queued: r.read_u64()?,

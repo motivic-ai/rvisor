@@ -203,7 +203,7 @@ class Opcode(IntEnum):
     QUEUE_GET = 0x0202
     QUEUE_ACK = 0x0203
     QUEUE_NACK = 0x0204
-    QUEUE_STATS_V2 = 0x0206
+    QUEUE_STATS = 0x0206
     # Dict (0x03xx)
     DICT_GET = 0x0301
     DICT_PUT = 0x0302
@@ -1970,10 +1970,10 @@ class DataClient:
         return requeued
 
     def queue_stats(self, object_id: int) -> RawQueueStats:
-        """`0x0206` QueueStatsV2."""
+        """`0x0206` QueueStats."""
         w = BufWriter()
         w.write_u64(object_id)
-        resp = self._call(Opcode.QUEUE_STATS_V2, w.to_bytes(), idempotent=True)
+        resp = self._call(Opcode.QUEUE_STATS, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
         out = RawQueueStats(
             queued=r.read_u64(),
@@ -1985,12 +1985,8 @@ class DataClient:
             oldest_queued_age_ms=r.read_opt_u64(),
             total_expired=r.read_u64(),
         )
-        r.ensure_eof("QueueStatsV2 response")
+        r.ensure_eof("QueueStats response")
         return out
-
-    def queue_stats_v2(self, object_id: int) -> RawQueueStats:
-        """`0x0206` QueueStatsV2 (alias for `queue_stats`)."""
-        return self.queue_stats(object_id)
 
     # -----------------------------------------------------------------------
     # Dict (0x03xx)

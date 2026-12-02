@@ -68,7 +68,7 @@ for i, entry in enumerate(entries):
     assert entry.seq == i, f"entry seq mismatch: {entry.seq} != {i}"
     assert entry.value == want_ring[i], f"entry payload mismatch: {entry.value!r}"
 
-# 2. Queue: put 3 messages, get + ack, verify QueueStatsV2.
+# 2. Queue: put 3 messages, get + ack, verify QueueStats.
 queue = Queue("py-queue", namespace=NS, codec="bytes")
 want_q = [f"q-{i}".encode("utf-8") for i in range(3)]
 for payload in want_q:
