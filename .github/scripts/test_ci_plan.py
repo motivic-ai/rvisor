@@ -86,8 +86,8 @@ class Plan(unittest.TestCase):
             self.assertTrue(vivid, path)
             self.assertIn("package(rvisor-vivid)", test_filter, path)
 
-        _, _, _, _, _, _, blob_vivid = ci_plan.plan(["crates/rvisor-blob/src/lib.rs"])
-        self.assertFalse(blob_vivid)
+        _, _, _, _, _, _, lease_vivid = ci_plan.plan(["crates/rvisor-lease/src/lib.rs"])
+        self.assertFalse(lease_vivid)
 
         _, _, _, _, _, _, md_vivid = ci_plan.plan(["README.md"])
         self.assertFalse(md_vivid)
