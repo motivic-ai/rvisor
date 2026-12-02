@@ -164,6 +164,7 @@ struct RaceBacking {
     before_revalidate_hook: Mutex<Option<VoidHook>>,
     before_rename_hook: Mutex<Option<VoidHook>>,
     after_rename_hook: Mutex<Option<VoidHook>>,
+    on_inode_free_hook: Mutex<Option<VoidHook>>,
 }
 
 impl RaceBacking {
@@ -182,6 +183,7 @@ impl RaceBacking {
             before_revalidate_hook: Mutex::new(None),
             before_rename_hook: Mutex::new(None),
             after_rename_hook: Mutex::new(None),
+            on_inode_free_hook: Mutex::new(None),
         })
     }
 
@@ -518,6 +520,7 @@ impl FsBacking for RaceBacking {
         _: u64,
         _: u32,
     ) {
+        Self::fire_hook(&self.on_inode_free_hook);
         let mut st = self.state.lock().unwrap();
         if st.entry_meta.get(&ino) == Some(&Some(inode)) {
             st.entry_meta.remove(&ino);
@@ -2301,6 +2304,76 @@ fn remove_entry_race_prestarted_revalidate_purge_during_window() {
 /// A cold lookup of `path` gets a positive answer from the backing and stops before it
 /// inserts the child. `between` runs, then `first` opens its backing window (`hook_slot`),
 /// in which the lookup is let go and must not finish.
+#[test]
+fn stale_directory_with_cached_child_is_replaced_by_the_walk_that_finds_it_stale() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let old = env.stat_ino(b"/vol/sub").unwrap();
+    let fd = env.open_excl(b"/vol/sub/f").unwrap();
+    env.close(fd);
+    env.stat_ino(b"/vol/sub/f").unwrap();
+
+    let new = env.backing.next_ino.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut st = env.backing.state.lock().unwrap();
+        let entry = st.entries.get_mut(&(1, b"sub".to_vec())).unwrap();
+        assert_eq!(entry.ino, old);
+        entry.ino = new;
+        entry.backend_id = new;
+        st.known_inos.insert(new, new);
+        st.entry_meta.insert(new, None);
+    }
+
+    assert_eq!(env.stat_ino(b"/vol/sub"), Ok(new));
+    assert_eq!(env.stat_ino(b"/vol/sub/f"), Err(Errno::ENOENT));
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn stale_directory_renamed_while_its_children_are_purged_is_kept() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let old = env.stat_ino(b"/vol/sub").unwrap();
+    let fd = env.open_excl(b"/vol/sub/f").unwrap();
+    env.close(fd);
+    env.stat_ino(b"/vol/sub/f").unwrap();
+
+    let set_sub_ino = |backing: &RaceBacking, ino: u64| {
+        let mut st = backing.state.lock().unwrap();
+        let entry = st.entries.get_mut(&(1, b"sub".to_vec())).unwrap();
+        entry.ino = ino;
+        entry.backend_id = ino;
+    };
+    let stale = env.backing.next_ino.fetch_add(1, Ordering::Relaxed);
+    set_sub_ino(&env.backing, stale);
+
+    // Fires when the purge frees `f`, between its two phases for `sub`.
+    let vfs = Arc::clone(&env.vfs);
+    let fs_ctx = env.fs_ctx;
+    let backing = Arc::clone(&env.backing);
+    RaceBacking::set_hook(&env.backing.on_inode_free_hook, move || {
+        set_sub_ino(&backing, old);
+        run_on_other_thread(&vfs, |t2| {
+            vfs.rename(t2, fs_ctx, b"/vol/sub", b"/vol/sub2", 0)
+                .unwrap();
+        });
+    });
+
+    assert_eq!(env.stat_ino(b"/vol/sub"), Err(Errno::ENOENT));
+    assert!(env.backing.on_inode_free_hook.lock().unwrap().is_none());
+    assert_eq!(
+        env.backing.state.lock().unwrap().cached_paths.get(&old),
+        Some(&(1, b"sub2".to_vec())),
+        "the renamed directory's dentry was purged"
+    );
+    assert_eq!(env.stat_ino(b"/vol/sub2"), Ok(old));
+    assert_eq!(held_lock_count(), 0);
+}
+
 fn cold_lookup_waits_out_window(
     env: &TestEnv,
     path: &'static [u8],
