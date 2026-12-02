@@ -1328,17 +1328,19 @@ fn volume_relay_stamps_authoritative_tenant_and_guards_non_session_rpcs() {
         Ok(VolumeResponse::Unit)
     ));
 
-    // 5. Legacy RVVM v1 frames are rejected cleanly by the relay (no v1 compatibility branch).
-    let mut v1_open = open_t7.clone();
-    v1_open[4..6].copy_from_slice(&1u16.to_le_bytes());
-    assert!(matches!(
-        relay.forward(job_t7, 7, epoch, vol_t7, 0, &v1_open),
-        Err(PagerError::UnsupportedVersion {
-            found: 1,
-            min: 2,
-            max: 2,
-        })
-    ));
+    // 5. Legacy RVVM v1 and v2 frames are rejected cleanly by the relay (no compatibility branch).
+    for legacy_ver in [1u16, 2u16] {
+        let mut legacy_open = open_t7.clone();
+        legacy_open[4..6].copy_from_slice(&legacy_ver.to_le_bytes());
+        assert!(matches!(
+            relay.forward(job_t7, 7, epoch, vol_t7, 0, &legacy_open),
+            Err(PagerError::UnsupportedVersion {
+                found,
+                min: 3,
+                max: 3,
+            }) if found == legacy_ver
+        ));
+    }
 }
 
 #[test]
