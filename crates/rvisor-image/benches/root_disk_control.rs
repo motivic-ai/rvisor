@@ -140,8 +140,9 @@ mod linux {
             .unwrap_or(0)
     }
 
-    /// Bytes this process has had read from and written to a block device, without the tools':
-    /// what a phase read back from the disk instead of the page cache.
+    /// Bytes this process, and the children it has waited for (the tools), have had read from
+    /// and written to a block device: what a phase read back from the disk instead of the page
+    /// cache.
     fn device_bytes() -> (u64, u64) {
         let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
         let field = |name: &str| {
