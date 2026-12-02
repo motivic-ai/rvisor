@@ -1105,9 +1105,7 @@ fn copy_sparse(src: &Path, dst: &Path) -> Result<(), String> {
     let mut block = vec![0u8; 64 * 1024];
     let mut len = 0u64;
     loop {
-        let n = input
-            .read(&mut block)
-            .map_err(|e| failed("read", src, e))?;
+        let n = input.read(&mut block).map_err(|e| failed("read", src, e))?;
         if n == 0 {
             break;
         }
