@@ -26,10 +26,12 @@ pub(super) const EAGAIN: i32 = 11;
 pub(super) const ENOMEM: i32 = 12;
 pub(super) const EACCES: i32 = 13;
 pub(super) const EFAULT: i32 = 14;
+pub(super) const EEXIST: i32 = 17;
 pub(super) const ENODEV: i32 = 19;
 pub(super) const EINVAL: i32 = 22;
 pub(super) const ENOSYS: i32 = 38;
 
+pub(super) const PROT_NONE: usize = 0x0;
 pub(super) const PROT_READ: c_int = 0x1;
 pub(super) const PROT_WRITE: c_int = 0x2;
 pub(super) const MAP_SHARED: c_int = 0x01;

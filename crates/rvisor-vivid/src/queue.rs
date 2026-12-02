@@ -86,7 +86,6 @@ pub struct Queue {
     next_used: u16,
 }
 
-#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct QueueState {
     pub configured_size: u32,
@@ -146,12 +145,10 @@ impl Queue {
         self.faulted
     }
 
-    #[cfg(any(test, target_arch = "x86_64"))]
     pub(crate) fn in_flight(&self) -> u16 {
         self.next_avail.wrapping_sub(self.next_used)
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn snapshot(&self) -> QueueState {
         QueueState {
             configured_size: self.configured_size,
@@ -166,7 +163,6 @@ impl Queue {
     }
 
     /// Checks a saved queue against `check_range` and returns its negotiated size (0 if not ready).
-    #[cfg(target_arch = "x86_64")]
     fn checked_state_size<F>(
         max_size: u16,
         state: QueueState,
@@ -213,7 +209,6 @@ impl Queue {
         Ok(size)
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn validate_state_against_regions(
         max_size: u16,
         state: QueueState,
@@ -230,7 +225,6 @@ impl Queue {
         )
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn restore(
         &mut self,
         state: QueueState,
@@ -764,7 +758,6 @@ impl Queue {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn check_range_in_regions(
     regions: &[(GuestAddress, u64)],
     addr: GuestAddress,

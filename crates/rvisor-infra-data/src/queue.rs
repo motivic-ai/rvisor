@@ -569,7 +569,7 @@ impl QueueInner {
     /// With `eval_clock = Some(now_ms)` (leader or standalone), accounts for unswept wait
     /// expiries and elapsed visibility leases without mutating any state. With
     /// `eval_clock = None` (Raft follower under `FLAG_STALE_OK`), reports applied state as-is
-    /// without consulting the local clock so `QueueStatsV2`, `QueuePeek`, and `ObjectScan` agree.
+    /// without consulting the local clock so `QueueStats`, `QueuePeek`, and `ObjectScan` agree.
     fn readonly_counts(&self, eval_clock: Option<u64>) -> (u64, u64) {
         let Some(now_ms) = eval_clock else {
             return (self.live_ready_len() as u64, self.in_flight.len() as u64);
@@ -4471,6 +4471,15 @@ mod tests {
 
     #[test]
     fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
+        // Checked right after the replay: a later `stats` sweeps `expirations` by itself.
+        let assert_no_delivery_state = |f: &Fixture, what: &str| {
+            let g = f.queue.inner.lock().unwrap();
+            assert!(g.in_flight.is_empty(), "{what}");
+            assert!(g.expirations.is_empty(), "{what}");
+            assert!(g.pinned_in_flight_dids.is_empty(), "{what}");
+            assert!(g.in_flight_by_seq.is_none(), "{what}");
+        };
+
         // Case A: new leader acks messages that were in flight on the deposed leader (one with
         // max_wait_ms, one unlimited). After the old visibility lease expires, neither is
         // requeued nor counted expired.
@@ -4487,6 +4496,7 @@ mod tests {
             assert_eq!(items.len(), 2);
 
             f.queue.replay_ack_seqs(&[0, 1]);
+            assert_no_delivery_state(&f, "after the ack replay");
 
             f.clock.advance_ms(600);
             let st_ro = f.queue.stats_readonly(f.clock.now_ms());
@@ -4560,6 +4570,7 @@ mod tests {
             assert_eq!(items.len(), 2);
 
             f.queue.replay_expire_seqs(&[0, 1]);
+            assert_no_delivery_state(&f, "after the expire replay");
 
             f.clock.advance_ms(600);
             let st = f.queue.stats(f.clock.now_ms());
@@ -4633,9 +4644,11 @@ mod tests {
             let exp_seqs: Vec<u64> = (half..count).collect();
             f.queue.replay_ack_seqs(&ack_seqs);
             f.queue.replay_expire_seqs(&exp_seqs);
+            assert_no_delivery_state(&f, "after both replays, pin still held");
 
             // Dropping the aborted AckPin after replay must not restore expirations or leak pins.
             drop(ack_pin);
+            assert_no_delivery_state(&f, "after the pin is dropped");
 
             f.clock.advance_ms(600);
             let st = f.queue.stats(f.clock.now_ms());

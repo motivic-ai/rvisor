@@ -97,24 +97,45 @@ fn run_fs_gs_mxcsr() {
         | CLONE_CHILD_CLEARTID;
 
     const TLS_SENTINEL: u64 = 0x5256_4953_4f52_544c;
+    const GS_SENTINEL: u64 = 0x4753_5345_4e54_494e;
     const DEFAULT_MXCSR: u32 = 0x1f80;
     const MUTATED_MXCSR: u32 = 0x7f80;
+    const SYS_ARCH_PRCTL: u64 = 158;
+    const ARCH_SET_GS: u64 = 0x1001;
 
     #[repr(align(4096))]
     struct AlignedPage([u8; 4096]);
 
     let mut stack = Box::new(AlignedPage([0u8; 4096]));
     let mut tls = Box::new(AlignedPage([0u8; 4096]));
+    let mut gs_tls = Box::new(AlignedPage([0u8; 4096]));
     tls.0[..8].copy_from_slice(&TLS_SENTINEL.to_ne_bytes());
+    gs_tls.0[..8].copy_from_slice(&GS_SENTINEL.to_ne_bytes());
 
     let ctid = AtomicU32::new(0);
     let obs_fs0 = AtomicU64::new(0);
+    let obs_gs0 = AtomicU64::new(0);
     let obs_mxcsr = AtomicU32::new(0);
     let mxcsr_mut: u32 = MUTATED_MXCSR;
     let mxcsr_def: u32 = DEFAULT_MXCSR;
 
     let stack_top = unsafe { stack.0.as_mut_ptr().add(4096) } as u64;
     let tls_addr = tls.0.as_ptr() as u64;
+    let gs_addr = gs_tls.0.as_ptr() as u64;
+
+    let set_gs_ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_ARCH_PRCTL as i64 => set_gs_ret,
+            in("rdi") ARCH_SET_GS,
+            in("rsi") gs_addr,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    assert_eq!(set_gs_ret, 0, "parent ARCH_SET_GS failed: {set_gs_ret}");
 
     unsafe {
         asm!("ldmxcsr [{}]", in(reg) &mxcsr_def, options(nostack));
@@ -122,6 +143,7 @@ fn run_fs_gs_mxcsr() {
 
     for _ in 0..4 {
         obs_fs0.store(0, Ordering::Release);
+        obs_gs0.store(0, Ordering::Release);
         obs_mxcsr.store(0, Ordering::Release);
 
         ctid.store(1, Ordering::Release);
@@ -154,8 +176,7 @@ fn run_fs_gs_mxcsr() {
         while ctid.load(Ordering::Acquire) != 0 {
             thread::sleep(Duration::from_millis(1));
         }
-        // Let task 1's worker thread finish teardown and park before spawning task 2.
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(10));
 
         ctid.store(1, Ordering::Release);
         let tid2: i64;
@@ -166,18 +187,11 @@ fn run_fs_gs_mxcsr() {
                 "jnz 2f",
                 "mov rax, qword ptr fs:[0]",
                 "mov qword ptr [r12], rax",
+                "mov rax, qword ptr gs:[0]",
+                "mov qword ptr [r14], rax",
                 "stmxcsr dword ptr [r13]",
-                "cmp rax, r14",
-                "jne 3f",
-                "mov eax, dword ptr [r13]",
-                "cmp eax, 0x1f80",
-                "jne 3f",
                 "mov eax, 60",
                 "xor edi, edi",
-                "syscall",
-                "3:",
-                "mov eax, 231",
-                "mov edi, 1",
                 "syscall",
                 "2:",
                 inlateout("rax") 56i64 => tid2,
@@ -188,7 +202,7 @@ fn run_fs_gs_mxcsr() {
                 in("r8") tls_addr,
                 in("r12") &obs_fs0 as *const AtomicU64 as u64,
                 in("r13") &obs_mxcsr as *const AtomicU32 as u64,
-                in("r14") TLS_SENTINEL,
+                in("r14") &obs_gs0 as *const AtomicU64 as u64,
                 out("rcx") _,
                 out("r11") _,
             );
@@ -197,13 +211,453 @@ fn run_fs_gs_mxcsr() {
         while ctid.load(Ordering::Acquire) != 0 {
             thread::sleep(Duration::from_millis(1));
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(10));
 
         assert_eq!(obs_fs0.load(Ordering::Acquire), TLS_SENTINEL);
+        assert_eq!(obs_gs0.load(Ordering::Acquire), GS_SENTINEL);
         assert_eq!(obs_mxcsr.load(Ordering::Acquire), DEFAULT_MXCSR);
     }
 
+    let clear_gs_ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_ARCH_PRCTL as i64 => clear_gs_ret,
+            in("rdi") ARCH_SET_GS,
+            in("rsi") 0u64,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    assert_eq!(clear_gs_ret, 0, "clear ARCH_SET_GS failed: {clear_gs_ret}");
+
     let _ = std::io::stdout().write_all(b"FS_GS_MXCSR_OK\n");
+    let _ = std::io::stdout().flush();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn detect_avx() -> bool {
+    let ecx = core::arch::x86_64::__cpuid(1).ecx;
+    if (ecx & ((1 << 27) | (1 << 28))) != ((1 << 27) | (1 << 28)) {
+        return false;
+    }
+    let xcr0_lo: u32;
+    unsafe {
+        core::arch::asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") xcr0_lo,
+            out("edx") _,
+            options(nomem, nostack),
+        );
+    }
+    (xcr0_lo & 0x6) == 0x6
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_vcpu_leak_check() {
+    use core::arch::asm;
+    use core::mem::offset_of;
+    use std::sync::atomic::AtomicU32;
+
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const SIGCHLD: u64 = 17;
+    const THREAD_FLAGS: u64 = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SETTLS
+        | CLONE_CHILD_CLEARTID;
+    const FORK_FLAGS: u64 = CLONE_SETTLS | SIGCHLD;
+
+    const POISON_FS_SENTINEL: u64 = 0xAAAA_BBBB_CCCC_DDDD;
+    const POISON_GS_SENTINEL: u64 = 0x1111_2222_3333_4444;
+    const FRESH_FS_SENTINEL: u64 = 0x5555_6666_7777_8888;
+    const DEFAULT_MXCSR: u32 = 0x1f80;
+    const POISON_MXCSR: u32 = 0x7f80;
+    const DEFAULT_FCW: u16 = 0x037f;
+    const POISON_FCW: u16 = 0x0f7f;
+
+    #[repr(align(4096))]
+    struct AlignedPage([u8; 4096]);
+
+    #[repr(C, align(32))]
+    struct LeakCtx {
+        poison_vec: [u8; 256],
+        obs_vec: [u8; 256],
+        poison_f64: f64,
+        poison_gs_base: u64,
+        poison_fs_sentinel: u64,
+        poison_gs_sentinel: u64,
+        obs_fs0: u64,
+        obs_fs_base: u64,
+        obs_gs_base: u64,
+        poison_mxcsr: u32,
+        default_mxcsr: u32,
+        obs_mxcsr: u32,
+        has_avx: u32,
+        poison_fcw: u16,
+        obs_fcw: u16,
+        obs_fsw: u16,
+        _pad: u16,
+    }
+
+    let has_avx = detect_avx();
+    let mut stack = Box::new(AlignedPage([0u8; 4096]));
+    let mut poison_page = Box::new(AlignedPage([0u8; 4096]));
+    let mut fresh_page = Box::new(AlignedPage([0u8; 4096]));
+    poison_page.0[..8].copy_from_slice(&POISON_FS_SENTINEL.to_ne_bytes());
+    poison_page.0[8..16].copy_from_slice(&POISON_GS_SENTINEL.to_ne_bytes());
+    fresh_page.0[..8].copy_from_slice(&FRESH_FS_SENTINEL.to_ne_bytes());
+
+    // MAP_SHARED | MAP_ANONYMOUS page so both CLONE_THREAD and cross-space fork write to it.
+    let shared_addr: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") 9i64 => shared_addr,
+            in("rdi") 0u64,
+            in("rsi") 4096u64,
+            in("rdx") 3u64,
+            in("r10") 0x21u64,
+            in("r8") (-1i64) as u64,
+            in("r9") 0u64,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    assert!(shared_addr > 0, "mmap shared ctx failed: {shared_addr}");
+    let ctx_addr = shared_addr as u64;
+    let poison_page_addr = poison_page.0.as_ptr() as u64;
+    let fresh_page_addr = fresh_page.0.as_ptr() as u64;
+    let stack_top = unsafe { stack.0.as_mut_ptr().add(4096) } as u64;
+
+    unsafe {
+        let c = &mut *(ctx_addr as *mut LeakCtx);
+        for (i, b) in c.poison_vec.iter_mut().enumerate() {
+            let v = ((i as u8).wrapping_mul(37)) ^ 0xA5;
+            *b = if v == 0 { 0x5A } else { v };
+        }
+        c.poison_f64 = 123_456.789;
+        c.poison_gs_base = poison_page_addr + 8;
+        c.poison_fs_sentinel = POISON_FS_SENTINEL;
+        c.poison_gs_sentinel = POISON_GS_SENTINEL;
+        c.poison_mxcsr = POISON_MXCSR;
+        c.default_mxcsr = DEFAULT_MXCSR;
+        c.has_avx = u32::from(has_avx);
+        c.poison_fcw = POISON_FCW;
+    }
+
+    let ctid = AtomicU32::new(0);
+
+    let spawn_poison = |flags: u64, use_ctid: bool| -> i64 {
+        let ctid_ptr = if use_ctid {
+            ctid.store(1, Ordering::Release);
+            &ctid as *const AtomicU32 as u64
+        } else {
+            0
+        };
+        let tid: i64;
+        unsafe {
+            asm!(
+                "syscall",
+                "test rax, rax",
+                "jnz 9f",
+                "mov eax, 158",
+                "mov edi, 0x1001",
+                "mov rsi, qword ptr [r12 + {off_gs_base}]",
+                "syscall",
+                "test rax, rax",
+                "jnz 8f",
+                "mov rax, qword ptr fs:[0]",
+                "cmp rax, qword ptr [r12 + {off_fs_sent}]",
+                "jne 8f",
+                "mov rax, qword ptr gs:[0]",
+                "cmp rax, qword ptr [r12 + {off_gs_sent}]",
+                "jne 8f",
+                "fninit",
+                "fldcw word ptr [r12 + {off_fcw}]",
+                "fld qword ptr [r12 + {off_f64}]",
+                "ldmxcsr dword ptr [r12 + {off_mxcsr}]",
+                "cmp dword ptr [r12 + {off_avx}], 0",
+                "je 3f",
+                "vmovdqu ymm0, ymmword ptr [r12 + 0]",
+                "vmovdqu ymm1, ymmword ptr [r12 + 32]",
+                "vmovdqu ymm2, ymmword ptr [r12 + 64]",
+                "vmovdqu ymm3, ymmword ptr [r12 + 96]",
+                "vmovdqu ymm4, ymmword ptr [r12 + 128]",
+                "vmovdqu ymm5, ymmword ptr [r12 + 160]",
+                "vmovdqu ymm6, ymmword ptr [r12 + 192]",
+                "vmovdqu ymm7, ymmword ptr [r12 + 224]",
+                "jmp 4f",
+                "3:",
+                "movdqu xmm0, xmmword ptr [r12 + 0]",
+                "movdqu xmm1, xmmword ptr [r12 + 16]",
+                "movdqu xmm2, xmmword ptr [r12 + 32]",
+                "movdqu xmm3, xmmword ptr [r12 + 48]",
+                "movdqu xmm4, xmmword ptr [r12 + 64]",
+                "movdqu xmm5, xmmword ptr [r12 + 80]",
+                "movdqu xmm6, xmmword ptr [r12 + 96]",
+                "movdqu xmm7, xmmword ptr [r12 + 112]",
+                "4:",
+                "mov eax, 60",
+                "xor edi, edi",
+                "syscall",
+                "8:",
+                "mov eax, 231",
+                "mov edi, 11",
+                "syscall",
+                "9:",
+                off_gs_base = const offset_of!(LeakCtx, poison_gs_base),
+                off_fs_sent = const offset_of!(LeakCtx, poison_fs_sentinel),
+                off_gs_sent = const offset_of!(LeakCtx, poison_gs_sentinel),
+                off_fcw = const offset_of!(LeakCtx, poison_fcw),
+                off_f64 = const offset_of!(LeakCtx, poison_f64),
+                off_mxcsr = const offset_of!(LeakCtx, poison_mxcsr),
+                off_avx = const offset_of!(LeakCtx, has_avx),
+                inlateout("rax") 56i64 => tid,
+                in("rdi") flags,
+                in("rsi") stack_top,
+                in("rdx") 0u64,
+                in("r10") ctid_ptr,
+                in("r8") poison_page_addr,
+                in("r12") ctx_addr,
+                out("rcx") _,
+                out("r11") _,
+            );
+        }
+        tid
+    };
+
+    let spawn_probe = |flags: u64, use_ctid: bool| -> i64 {
+        let ctid_ptr = if use_ctid {
+            ctid.store(1, Ordering::Release);
+            &ctid as *const AtomicU32 as u64
+        } else {
+            0
+        };
+        let tid: i64;
+        unsafe {
+            asm!(
+                "fninit",
+                "ldmxcsr dword ptr [r12 + {off_def_mxcsr}]",
+                "cmp dword ptr [r12 + {off_avx}], 0",
+                "je 5f",
+                "vzeroall",
+                "jmp 6f",
+                "5:",
+                "pxor xmm0, xmm0",
+                "pxor xmm1, xmm1",
+                "pxor xmm2, xmm2",
+                "pxor xmm3, xmm3",
+                "pxor xmm4, xmm4",
+                "pxor xmm5, xmm5",
+                "pxor xmm6, xmm6",
+                "pxor xmm7, xmm7",
+                "pxor xmm8, xmm8",
+                "pxor xmm9, xmm9",
+                "pxor xmm10, xmm10",
+                "pxor xmm11, xmm11",
+                "pxor xmm12, xmm12",
+                "pxor xmm13, xmm13",
+                "pxor xmm14, xmm14",
+                "pxor xmm15, xmm15",
+                "6:",
+                "mov eax, 56",
+                "syscall",
+                "test rax, rax",
+                "jnz 9f",
+                "cmp dword ptr [r12 + {off_avx}], 0",
+                "je 3f",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 0], ymm0",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 32], ymm1",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 64], ymm2",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 96], ymm3",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 128], ymm4",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 160], ymm5",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 192], ymm6",
+                "vmovdqu ymmword ptr [r12 + {off_obs_vec} + 224], ymm7",
+                "jmp 4f",
+                "3:",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 0], xmm0",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 16], xmm1",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 32], xmm2",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 48], xmm3",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 64], xmm4",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 80], xmm5",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 96], xmm6",
+                "movdqu xmmword ptr [r12 + {off_obs_vec} + 112], xmm7",
+                "4:",
+                "stmxcsr dword ptr [r12 + {off_obs_mxcsr}]",
+                "fnstcw word ptr [r12 + {off_obs_fcw}]",
+                "fnstsw word ptr [r12 + {off_obs_fsw}]",
+                "mov rax, qword ptr fs:[0]",
+                "mov qword ptr [r12 + {off_obs_fs0}], rax",
+                "mov eax, 158",
+                "mov edi, 0x1003",
+                "lea rsi, [r12 + {off_obs_fs_base}]",
+                "syscall",
+                "mov eax, 158",
+                "mov edi, 0x1004",
+                "lea rsi, [r12 + {off_obs_gs_base}]",
+                "syscall",
+                "mov eax, 60",
+                "xor edi, edi",
+                "syscall",
+                "9:",
+                off_def_mxcsr = const offset_of!(LeakCtx, default_mxcsr),
+                off_avx = const offset_of!(LeakCtx, has_avx),
+                off_obs_vec = const offset_of!(LeakCtx, obs_vec),
+                off_obs_mxcsr = const offset_of!(LeakCtx, obs_mxcsr),
+                off_obs_fcw = const offset_of!(LeakCtx, obs_fcw),
+                off_obs_fsw = const offset_of!(LeakCtx, obs_fsw),
+                off_obs_fs0 = const offset_of!(LeakCtx, obs_fs0),
+                off_obs_fs_base = const offset_of!(LeakCtx, obs_fs_base),
+                off_obs_gs_base = const offset_of!(LeakCtx, obs_gs_base),
+                out("rax") tid,
+                in("rdi") flags,
+                in("rsi") stack_top,
+                in("rdx") 0u64,
+                in("r10") ctid_ptr,
+                in("r8") fresh_page_addr,
+                in("r12") ctx_addr,
+                out("rcx") _,
+                out("r11") _,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                out("xmm4") _,
+                out("xmm5") _,
+                out("xmm6") _,
+                out("xmm7") _,
+                out("xmm8") _,
+                out("xmm9") _,
+                out("xmm10") _,
+                out("xmm11") _,
+                out("xmm12") _,
+                out("xmm13") _,
+                out("xmm14") _,
+                out("xmm15") _,
+            );
+        }
+        tid
+    };
+
+    let wait_pid = |pid: i64| {
+        let mut status: i32 = -1;
+        let ret: i64;
+        unsafe {
+            asm!(
+                "syscall",
+                inlateout("rax") 61i64 => ret,
+                in("rdi") pid as u64,
+                in("rsi") &mut status as *mut i32 as u64,
+                in("rdx") 0u64,
+                in("r10") 0u64,
+                out("rcx") _,
+                out("r11") _,
+                options(nostack),
+            );
+        }
+        assert_eq!(ret, pid, "wait4({pid}) failed: {ret}");
+        assert_eq!(status, 0, "child {pid} exited with status {status:#x}");
+    };
+
+    let verify_obs = |label: &str| {
+        let c = unsafe { &*(ctx_addr as *const LeakCtx) };
+        assert_eq!(c.obs_fs0, FRESH_FS_SENTINEL, "{label}: fs:[0] leaked");
+        assert_eq!(c.obs_fs_base, fresh_page_addr, "{label}: fs_base leaked");
+        assert_eq!(c.obs_gs_base, 0, "{label}: gs_base leaked");
+        assert_eq!(c.obs_mxcsr, DEFAULT_MXCSR, "{label}: MXCSR leaked");
+        assert_eq!(c.obs_fcw, DEFAULT_FCW, "{label}: x87 FCW leaked");
+        assert_eq!(c.obs_fsw & 0x3800, 0, "{label}: x87 stack TOP leaked");
+        let check_len = if has_avx { 256 } else { 128 };
+        assert!(
+            c.obs_vec[..check_len].iter().all(|&b| b == 0),
+            "{label}: SSE/AVX vector register leaked: {:?}",
+            &c.obs_vec[..check_len]
+        );
+    };
+
+    // Phase 1: same-space CLONE_THREAD reuse (1 idle pooled thread).
+    for round in 0..4 {
+        let tid_a = spawn_poison(THREAD_FLAGS, true);
+        assert!(tid_a > 0, "thread poison round {round} failed: {tid_a}");
+        while ctid.load(Ordering::Acquire) != 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(20));
+
+        unsafe {
+            let c = &mut *(ctx_addr as *mut LeakCtx);
+            c.obs_vec.fill(0xCC);
+            c.obs_fs0 = 0;
+            c.obs_fs_base = u64::MAX;
+            c.obs_gs_base = u64::MAX;
+            c.obs_mxcsr = 0;
+            c.obs_fcw = 0;
+            c.obs_fsw = 0xffff;
+        }
+
+        let tid_b = spawn_probe(THREAD_FLAGS, true);
+        assert!(tid_b > 0, "thread probe round {round} failed: {tid_b}");
+        while ctid.load(Ordering::Acquire) != 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(20));
+        verify_obs(&format!("thread round {round}"));
+    }
+
+    // Phase 2: cross-space fork reuse (same single parked thread/vCPU, new AddressSpace).
+    for round in 0..2 {
+        let pid_a = spawn_poison(FORK_FLAGS, false);
+        assert!(pid_a > 0, "fork poison round {round} failed: {pid_a}");
+        wait_pid(pid_a);
+        thread::sleep(Duration::from_millis(20));
+
+        unsafe {
+            let c = &mut *(ctx_addr as *mut LeakCtx);
+            c.obs_vec.fill(0xCC);
+            c.obs_fs0 = 0;
+            c.obs_fs_base = u64::MAX;
+            c.obs_gs_base = u64::MAX;
+            c.obs_mxcsr = 0;
+            c.obs_fcw = 0;
+            c.obs_fsw = 0xffff;
+        }
+
+        let pid_b = spawn_probe(FORK_FLAGS, false);
+        assert!(pid_b > 0, "fork probe round {round} failed: {pid_b}");
+        wait_pid(pid_b);
+        thread::sleep(Duration::from_millis(20));
+        verify_obs(&format!("fork round {round}"));
+    }
+
+    unsafe {
+        let _ret: i64;
+        asm!(
+            "syscall",
+            inlateout("rax") 11i64 => _ret,
+            in("rdi") shared_addr as u64,
+            in("rsi") 4096u64,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    let line = format!("VCPU_LEAK_OK avx={}\n", u8::from(has_avx));
+    let _ = std::io::stdout().write_all(line.as_bytes());
     let _ = std::io::stdout().flush();
 }
 
@@ -285,6 +739,12 @@ fn main() {
     #[cfg(target_arch = "x86_64")]
     if args.get(1).map(String::as_str) == Some("fs_gs_mxcsr") {
         run_fs_gs_mxcsr();
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if args.get(1).map(String::as_str) == Some("vcpu_leak") {
+        run_vcpu_leak_check();
         return;
     }
 
@@ -712,6 +1172,42 @@ fn cross_task_fs_gs_mxcsr_isolation_across_backends() {
         assert!(
             console.text().contains("FS_GS_MXCSR_OK\n"),
             "{backend:?}: missing FS_GS_MXCSR_OK; output={:?}",
+            console.text()
+        );
+        assert_eq!(done.live_frames_after_teardown, 0, "{backend:?}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn reused_vcpu_leaks_no_guest_state_across_backends() {
+    let dir = TempDir::new("rvisor-task-pool-vcpu-leak");
+    let (_rootfs, elf) = compile_guest(dir.path());
+
+    for backend in available_backends() {
+        let console = ConsoleCapture::new();
+        let boot = ResolvedColdBoot {
+            rootfs: None,
+            elf_bytes: elf.clone(),
+            argv: vec![b"/guest".to_vec(), b"vcpu_leak".to_vec()],
+            envp: Vec::new(),
+            execfn: b"/guest".to_vec(),
+            tty: false,
+        };
+        let mut sb =
+            RunningSandbox::launch_on_backend(backend, boot).expect("launch vcpu_leak guest");
+        let done = sb
+            .recv_completion_timeout(Duration::from_secs(30))
+            .expect("vcpu_leak guest exited");
+        assert_eq!(
+            done.result,
+            Ok(TaskExit::GroupExited(0)),
+            "{backend:?}: vcpu_leak failed; output={:?}",
+            console.text()
+        );
+        assert!(
+            console.text().contains("VCPU_LEAK_OK "),
+            "{backend:?}: missing VCPU_LEAK_OK; output={:?}",
             console.text()
         );
         assert_eq!(done.live_frames_after_teardown, 0, "{backend:?}");

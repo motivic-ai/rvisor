@@ -979,19 +979,19 @@ fn stale_oldest_queued_age_ms(c: &mut DataClient, object_id: u64) -> Option<u64>
         magic: DATA_FRAME_MAGIC,
         version: DATA_PROTO_VERSION,
         flags: FLAG_STALE_OK,
-        opcode: Opcode::QueueStatsV2 as u16,
+        opcode: Opcode::QueueStats as u16,
         status: 0,
         stream_id: 9,
         payload_len: 8,
     };
     let mut raw = hdr.encode().to_vec();
     raw.extend_from_slice(&object_id.to_le_bytes());
-    c.write_raw_bytes(&raw).expect("write stale QueueStatsV2");
+    c.write_raw_bytes(&raw).expect("write stale QueueStats");
     let (resp_hdr, body) = c
         .read_raw_unvalidated()
-        .expect("read stale QueueStatsV2")
+        .expect("read stale QueueStats")
         .expect("non-eof");
-    assert_eq!(resp_hdr.status, 0, "stale QueueStatsV2 on a follower");
+    assert_eq!(resp_hdr.status, 0, "stale QueueStats on a follower");
     BinReader::new(&body[41..]).read_opt_u64().unwrap()
 }
 
@@ -1046,7 +1046,7 @@ fn raft_3node_queue_oldest_age_restarts_when_a_follower_takes_over() {
     // The new leader builds its queue from the committed log when it takes over, so the age
     // starts again there: it under-reports the 7.3 s the message has really waited.
     let mut cli = cluster.replicas[&new_leader_id].client();
-    let st = cli.queue_stats(queue).expect("QueueStatsV2 on new leader");
+    let st = cli.queue_stats(queue).expect("QueueStats on new leader");
     assert_eq!((st.queued, st.oldest_queued_age), (2, Some(Duration::ZERO)));
     cluster.clock.advance_ms(400);
     assert_eq!(
@@ -3457,32 +3457,32 @@ fn stale_queue_stats(c: &mut DataClient, object_id: u64) -> QueueStatsResp {
         magic: DATA_FRAME_MAGIC,
         version: DATA_PROTO_VERSION,
         flags: FLAG_STALE_OK,
-        opcode: Opcode::QueueStatsV2 as u16,
+        opcode: Opcode::QueueStats as u16,
         status: 0,
         stream_id: 11,
         payload_len: 8,
     };
     let mut raw = hdr.encode().to_vec();
     raw.extend_from_slice(&object_id.to_le_bytes());
-    c.write_raw_bytes(&raw).expect("write stale QueueStatsV2");
+    c.write_raw_bytes(&raw).expect("write stale QueueStats");
     let (resp_hdr, body) = c
         .read_raw_unvalidated()
-        .expect("read stale QueueStatsV2")
+        .expect("read stale QueueStats")
         .expect("non-eof");
-    assert_eq!(resp_hdr.status, 0, "stale QueueStatsV2 failed");
+    assert_eq!(resp_hdr.status, 0, "stale QueueStats failed");
     decode_queue_stats_body(&body)
 }
 
 fn sm_queue_stats(sm: &DataRaftStateMachine, object_id: u64) -> QueueStatsResp {
     let mut out = BinWriter::new();
     let (res, _) = sm.service().dispatch_frame(
-        Opcode::QueueStatsV2,
+        Opcode::QueueStats,
         0,
         1,
         object_id.to_le_bytes().to_vec(),
         &mut out,
     );
-    res.expect("state machine QueueStatsV2");
+    res.expect("state machine QueueStats");
     decode_queue_stats_body(out.as_slice())
 }
 
@@ -4117,7 +4117,7 @@ fn raft_3node_queue_peek_leader_follower_stale_and_failover() {
     let applied_before = cluster.replicas[&leader_id].raft.applied_index();
     cluster.wait_all_applied(applied_before, Duration::from_secs(10));
 
-    // 1. Leader serves QueuePeek with live delivery state, matching QueueStatsV2.
+    // 1. Leader serves QueuePeek with live delivery state, matching QueueStats.
     let leader_stats = leader_cli.queue_stats(q).unwrap();
     let mut after = None;
     let mut leader_entries = Vec::new();
@@ -4271,14 +4271,14 @@ fn run_follower_queue_counts_scenario(with_snapshot_provider: bool) {
             assert_eq!(
                 (peek.queued, peek.in_flight),
                 (st.queued, st.in_flight),
-                "[{mode_label}/{name}] QueuePeek counts disagree with QueueStatsV2: peek=({}, {}) stats={st:?}",
+                "[{mode_label}/{name}] QueuePeek counts disagree with QueueStats: peek=({}, {}) stats={st:?}",
                 peek.queued,
                 peek.in_flight
             );
             assert_eq!(
                 peek.entries.len() as u64,
                 st.queued + st.in_flight,
-                "[{mode_label}/{name}] QueuePeek entries disagree with QueueStatsV2"
+                "[{mode_label}/{name}] QueuePeek entries disagree with QueueStats"
             );
             let scan = fcli
                 .object_scan_with_flags(ns, Some(ObjectKind::Queue), name, None, 10, FLAG_STALE_OK)
@@ -4291,7 +4291,7 @@ fn run_follower_queue_counts_scenario(with_snapshot_provider: bool) {
             assert_eq!(
                 row.count,
                 st.queued + st.in_flight,
-                "[{mode_label}/{name}] ObjectScan count {} disagrees with QueueStatsV2 {st:?}",
+                "[{mode_label}/{name}] ObjectScan count {} disagrees with QueueStats {st:?}",
                 row.count
             );
             st

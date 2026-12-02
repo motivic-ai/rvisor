@@ -2011,7 +2011,13 @@ impl DataService {
                         return (Err(err), req_payload);
                     }
                     follower_read = true;
-                } else if let Err(err) = self.log.check_leader() {
+                } else if let Err(err) = self
+                    .log
+                    .check_leader()
+                    // Not leader a moment ago, leader now: this is a leader's read.
+                    .and_then(|()| self.ensure_leader_synced())
+                    .and_then(|()| self.log.linearize_barrier().map(drop))
+                {
                     return (Err(err), req_payload);
                 }
             }
@@ -2070,7 +2076,7 @@ impl DataService {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
             Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
-            Opcode::QueueStatsV2 => {
+            Opcode::QueueStats => {
                 self.handle_queue_stats(caller, flags, follower_read, &req_payload, out)
             }
             Opcode::QueuePeek => {
@@ -4458,9 +4464,9 @@ impl DataService {
         r.finish()?;
 
         let entry =
-            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStatsV2)?;
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStats)?;
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, Opcode::QueueStatsV2, flags, payload)?;
+            let resp = self.forward_object_op(&entry, Opcode::QueueStats, flags, payload)?;
             out.write_raw(&resp);
             return Ok(());
         }
@@ -6965,7 +6971,7 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::RingFetch
             | Opcode::RingSeek
             | Opcode::RingStats
-            | Opcode::QueueStatsV2
+            | Opcode::QueueStats
             | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys

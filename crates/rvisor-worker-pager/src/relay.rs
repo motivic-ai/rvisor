@@ -31,8 +31,8 @@ use crate::proto::MAX_VOLUME_RELAY_PAYLOAD;
 const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Supported `RVVM` wire protocol version range.
-const MIN_VOLUME_PROTO_VERSION: u16 = 2;
-const MAX_VOLUME_PROTO_VERSION: u16 = 2;
+const MIN_VOLUME_PROTO_VERSION: u16 = 3;
+const MAX_VOLUME_PROTO_VERSION: u16 = 3;
 
 /// Fixed 20-byte `VolumeFrameHeader` size (`magic(4) + version(2) + msg_type(2) + len(4) + corr(8)`).
 const VOLUME_FRAME_HEADER_LEN: usize = 20;
@@ -709,8 +709,8 @@ impl SocketVolumeRelayBackend {
 
                 match req_tag {
                     REQ_OPEN_SESSION => {
-                        // Layout: volume_id(8) + tenant_id(8) + job_id(10) + placement_epoch(8) + held_leases(...)
-                        if req_body.len() < 34 {
+                        // Layout: volume_id(8) + tenant_id(8) + job_id(10) + placement_epoch(8) + client_instance(8) + held_leases(...)
+                        if req_body.len() < 42 {
                             return Err(PagerError::InvalidRequest(
                                 "RVVM OpenSession payload truncated".into(),
                             ));

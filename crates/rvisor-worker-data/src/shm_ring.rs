@@ -1,5 +1,5 @@
 //! Same-worker bounded append log (`LocalRing`) with sequence numbers, retention by entry count,
-//! per-reader cursors (optionally scoped by `(sandbox_id, reader_id)`), batch fetch from cursor to
+//! per-reader cursors (optionally scoped by `(job_id, reader_id)`), batch fetch from cursor to
 //! tail, and `RingLagged` detection.
 //!
 //! Slots are allocated lazily up to `capacity` in a circular `Vec<Vec<u8>>` that reuses existing
@@ -11,6 +11,8 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+
+use rvisor_protocol::JobId;
 
 use crate::error::WorkerDataError;
 use crate::proto::{
@@ -42,7 +44,7 @@ pub struct LocalRingInfo {
 /// Captured per-reader cursor for [`LocalRingSnapshot`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LocalRingCursorSnapshot {
-    pub scope_id: u64,
+    pub job_id: JobId,
     pub reader_id: u64,
     pub next_seq: u64,
 }
@@ -68,9 +70,9 @@ struct RingState {
     earliest_seq: u64,
     /// Next sequence number to be assigned (`tail_seq - earliest_seq <= capacity`).
     tail_seq: u64,
-    /// Per-reader cursors (`(scope_id, reader_id) -> next_seq`), where `scope_id` isolates
-    /// distinct sandboxes (e.g. parent vs clone) sharing the same `reader_id`.
-    readers: HashMap<(u64, u64), u64>,
+    /// Per-reader cursors (`(job_id, reader_id) -> next_seq`), where `job_id` isolates
+    /// distinct jobs (e.g. parent vs clone) sharing the same `reader_id`.
+    readers: HashMap<(JobId, u64), u64>,
 }
 
 impl RingState {
@@ -107,10 +109,10 @@ impl RingState {
     #[inline]
     fn reader_cursor_or_earliest(
         &mut self,
-        scope_id: u64,
+        job_id: JobId,
         reader_id: u64,
     ) -> Result<u64, WorkerDataError> {
-        let key = (scope_id, reader_id);
+        let key = (job_id, reader_id);
         if let Some(&cursor) = self.readers.get(&key) {
             return Ok(cursor);
         }
@@ -152,7 +154,7 @@ impl LocalRing {
     }
 
     /// Create a new bounded append log retaining at most `capacity` entries (`>= 1`) and tracking
-    /// at most `max_readers` distinct `(scope_id, reader_id)` cursors (`>= 1`).
+    /// at most `max_readers` distinct `(job_id, reader_id)` cursors (`>= 1`).
     pub fn with_max_readers(capacity: u32, max_readers: usize) -> Result<Self, WorkerDataError> {
         if capacity == 0 {
             return Err(WorkerDataError::InvalidConfig(
@@ -217,8 +219,9 @@ impl LocalRing {
         }
     }
 
-    /// Fetch entries from `reader_id`'s cursor (in default scope `0`) up to `tail_seq`, bounded by
-    /// `max_items` (`0` = unlimited) and `max_bytes` (`0` = unlimited), and advance the cursor.
+    /// Fetch entries from `reader_id`'s cursor (in unscoped `JobId::ZERO` scope) up to `tail_seq`,
+    /// bounded by `max_items` (`0` = unlimited) and `max_bytes` (`0` = unlimited), and advance the
+    /// cursor.
     ///
     /// Returns [`WorkerDataError::RingLagged`] without moving the cursor if `reader_id` has fallen
     /// behind `earliest_seq`.
@@ -228,20 +231,20 @@ impl LocalRing {
         max_items: usize,
         max_bytes: usize,
     ) -> Result<LocalRingFetch, WorkerDataError> {
-        self.fetch_scoped(0, reader_id, max_items, max_bytes)
+        self.fetch_scoped(JobId::ZERO, reader_id, max_items, max_bytes)
     }
 
-    /// Fetch entries from `(scope_id, reader_id)`'s cursor up to `tail_seq`, bounded by
+    /// Fetch entries from `(job_id, reader_id)`'s cursor up to `tail_seq`, bounded by
     /// `max_items` (`0` = unlimited) and `max_bytes` (`0` = unlimited), and advance the cursor.
     pub fn fetch_scoped(
         &self,
-        scope_id: u64,
+        job_id: JobId,
         reader_id: u64,
         max_items: usize,
         max_bytes: usize,
     ) -> Result<LocalRingFetch, WorkerDataError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cursor = guard.reader_cursor_or_earliest(scope_id, reader_id)?;
+        let cursor = guard.reader_cursor_or_earliest(job_id, reader_id)?;
         if cursor < guard.earliest_seq {
             return Err(WorkerDataError::RingLagged {
                 requested_seq: cursor,
@@ -287,7 +290,7 @@ impl LocalRing {
             seq = seq.saturating_add(1);
         }
 
-        guard.readers.insert((scope_id, reader_id), seq);
+        guard.readers.insert((job_id, reader_id), seq);
         Ok(LocalRingFetch {
             start_seq: cursor,
             next_seq: seq,
@@ -296,7 +299,7 @@ impl LocalRing {
         })
     }
 
-    /// Zero-intermediate-allocation fast path in default scope `0`.
+    /// Zero-intermediate-allocation fast path in unscoped `JobId::ZERO` scope.
     #[allow(clippy::too_many_arguments)]
     pub fn fetch_into_rvdr_frame(
         &self,
@@ -312,7 +315,7 @@ impl LocalRing {
             tx_buf,
             version,
             req_id,
-            0,
+            JobId::ZERO,
             reader_id,
             max_items,
             max_bytes,
@@ -320,7 +323,7 @@ impl LocalRing {
         )
     }
 
-    /// Zero-intermediate-allocation fast path for `WorkerDataDaemon`: reads `(scope_id, reader_id)`'s
+    /// Zero-intermediate-allocation fast path for `WorkerDataDaemon`: reads `(job_id, reader_id)`'s
     /// pending batch directly out of the circular slots and encodes either `RingFetched` or
     /// `RingLagged` straight into `tx_buf`, guaranteeing the resulting frame never exceeds
     /// `max_frame_bytes` or `MAX_BATCH_ITEMS`.
@@ -334,7 +337,7 @@ impl LocalRing {
         tx_buf: &mut Vec<u8>,
         version: u16,
         req_id: u64,
-        scope_id: u64,
+        job_id: JobId,
         reader_id: u64,
         max_items: u32,
         max_bytes: u32,
@@ -350,7 +353,7 @@ impl LocalRing {
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cursor = guard.reader_cursor_or_earliest(scope_id, reader_id)?;
+        let cursor = guard.reader_cursor_or_earliest(job_id, reader_id)?;
         if cursor < guard.earliest_seq {
             return encode_ring_lagged_into(
                 tx_buf,
@@ -415,7 +418,7 @@ impl LocalRing {
                 seq = seq.saturating_add(1);
                 count += 1;
             }
-            guard.readers.insert((scope_id, reader_id), seq);
+            guard.readers.insert((job_id, reader_id), seq);
         }
 
         tx_buf[28..36].copy_from_slice(&seq.to_le_bytes());
@@ -423,21 +426,21 @@ impl LocalRing {
         finish_frame(tx_buf)
     }
 
-    /// Move `reader_id`'s cursor (in default scope `0`) to `target`, returning
+    /// Move `reader_id`'s cursor (in unscoped `JobId::ZERO` scope) to `target`, returning
     /// `(new_cursor, earliest_seq, tail_seq)`.
     pub fn seek(
         &self,
         reader_id: u64,
         target: SeekTarget,
     ) -> Result<(u64, u64, u64), WorkerDataError> {
-        self.seek_scoped(0, reader_id, target)
+        self.seek_scoped(JobId::ZERO, reader_id, target)
     }
 
-    /// Move `(scope_id, reader_id)`'s cursor to `target`, returning
+    /// Move `(job_id, reader_id)`'s cursor to `target`, returning
     /// `(new_cursor, earliest_seq, tail_seq)`.
     pub fn seek_scoped(
         &self,
-        scope_id: u64,
+        job_id: JobId,
         reader_id: u64,
         target: SeekTarget,
     ) -> Result<(u64, u64, u64), WorkerDataError> {
@@ -462,7 +465,7 @@ impl LocalRing {
             SeekTarget::Earliest => guard.earliest_seq,
             SeekTarget::Tail => guard.tail_seq,
         };
-        let key = (scope_id, reader_id);
+        let key = (job_id, reader_id);
         if !guard.readers.contains_key(&key) && guard.readers.len() >= guard.max_readers {
             return Err(WorkerDataError::InvalidRequest(format!(
                 "ring reader limit {} reached",
@@ -473,15 +476,15 @@ impl LocalRing {
         Ok((new_cursor, guard.earliest_seq, guard.tail_seq))
     }
 
-    /// Inspect `reader_id`'s current stored cursor in default scope `0` (if any).
+    /// Inspect `reader_id`'s current stored cursor in unscoped `JobId::ZERO` scope (if any).
     pub fn reader_cursor(&self, reader_id: u64) -> Option<u64> {
-        self.reader_cursor_scoped(0, reader_id)
+        self.reader_cursor_scoped(JobId::ZERO, reader_id)
     }
 
-    /// Inspect `(scope_id, reader_id)`'s current stored cursor (if any).
-    pub fn reader_cursor_scoped(&self, scope_id: u64, reader_id: u64) -> Option<u64> {
+    /// Inspect `(job_id, reader_id)`'s current stored cursor (if any).
+    pub fn reader_cursor_scoped(&self, job_id: JobId, reader_id: u64) -> Option<u64> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.readers.get(&(scope_id, reader_id)).copied()
+        guard.readers.get(&(job_id, reader_id)).copied()
     }
 
     /// Oldest retained sequence number.
@@ -534,14 +537,14 @@ impl LocalRing {
             .readers
             .iter()
             .map(
-                |(&(scope_id, reader_id), &next_seq)| LocalRingCursorSnapshot {
-                    scope_id,
+                |(&(job_id, reader_id), &next_seq)| LocalRingCursorSnapshot {
+                    job_id,
                     reader_id,
                     next_seq,
                 },
             )
             .collect();
-        cursors.sort_by_key(|c| (c.scope_id, c.reader_id));
+        cursors.sort_by_key(|c| (c.job_id, c.reader_id));
         LocalRingSnapshot {
             capacity: guard.capacity as u32,
             max_readers: guard.max_readers,
@@ -612,7 +615,7 @@ impl LocalRing {
 
         let mut readers = HashMap::with_capacity(snap.cursors.len());
         for c in snap.cursors {
-            readers.insert((c.scope_id, c.reader_id), c.next_seq);
+            readers.insert((c.job_id, c.reader_id), c.next_seq);
         }
 
         Ok(Self {

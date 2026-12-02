@@ -67,7 +67,8 @@ impl JobKind {
 ///   places such a job only on a worker whose session negotiated that version. Until one with
 ///   room has joined, the job stays pending.
 ///
-/// `Bare` (value 1) is the first value added this way.
+/// `Bare` (value 1) is the first value added this way. `Vivid` (value 2) is reserved the same
+/// way: every build from this one decodes it, and nothing admits, places or runs one yet.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum JobRuntime {
@@ -80,6 +81,10 @@ pub enum JobRuntime {
     /// snapshot, so it never names a manifest, is never resumed, and its preemption outcome
     /// must be [`PreemptionOutcome::Terminate`].
     Bare = 1,
+    /// One virtual machine under one monitor process, with a guest kernel of its own. Reserved:
+    /// the API refuses it as unsupported and the scheduler refuses to place it, until the
+    /// monitor and its spawn source exist.
+    Vivid = 2,
 }
 
 impl JobRuntime {
@@ -87,6 +92,7 @@ impl JobRuntime {
         match value {
             0 => Ok(Self::Rvisor),
             1 => Ok(Self::Bare),
+            2 => Ok(Self::Vivid),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.runtime",
                 value: value as u64,
@@ -99,6 +105,7 @@ impl JobRuntime {
         match self {
             Self::Rvisor => "rvisor",
             Self::Bare => "bare",
+            Self::Vivid => "vivid",
         }
     }
 }
@@ -540,7 +547,7 @@ fn validate_runtime(
     manifest_digest: &Digest,
 ) -> Result<(), WireError> {
     match runtime {
-        JobRuntime::Rvisor => Ok(()),
+        JobRuntime::Rvisor | JobRuntime::Vivid => Ok(()),
         JobRuntime::Bare => {
             match mode {
                 CreateMode::Create => {}
