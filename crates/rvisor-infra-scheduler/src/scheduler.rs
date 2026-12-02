@@ -4912,6 +4912,49 @@ mod tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
+        }
+    }
+
+    #[test]
+    fn vivid_spawn_preserves_runtime_mode_and_snapshot_source() {
+        let mut req = JobCreateRequest {
+            runtime: JobRuntime::Vivid,
+            ..sample_create_request(JobKind::Sandbox)
+        };
+        let spec = BlobId::new(req.blob_tag, req.spec_digest);
+        let build = |req: &JobCreateRequest| {
+            build_spawn_item(JobId::new(0, 8), req, Attempt(1), PlacementEpoch(1))
+        };
+        for (mode, expected_mode) in [
+            (CreateMode::Create, SpawnMode::Clone),
+            (CreateMode::Resume, SpawnMode::Resume),
+        ] {
+            req.flags =
+                CreateFlags::new(mode, JobTier::OnDemand, PreemptionOutcome::Terminate, false);
+            for digest in [[0; 32], [0x98; 32]] {
+                req.manifest_digest = digest;
+                let item = build(&req).unwrap();
+                assert_eq!(item.runtime, JobRuntime::Vivid);
+                assert_eq!(item.mode, expected_mode);
+                assert_eq!(
+                    item.source,
+                    if digest == [0; 32] {
+                        SpawnSource::ColdBoot { spec }
+                    } else {
+                        SpawnSource::Manifest {
+                            manifest: BlobId::new(req.blob_tag, digest),
+                            spec,
+                        }
+                    }
+                );
+            }
+        }
+        for kind in [JobKind::Function, JobKind::ImageBuild] {
+            assert_eq!(
+                build(&JobCreateRequest { kind, ..req }),
+                Err(SpawnBuildError::UnsupportedRuntime(JobRuntime::Vivid))
+            );
         }
     }
 

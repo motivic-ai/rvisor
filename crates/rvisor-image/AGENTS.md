@@ -43,3 +43,32 @@ What holds the native writer:
   directory deeper than the current one.
 - `benches/root_disk_control.rs` runs both writers in one invocation; its record is in
   `BENCHMARKS.md`.
+
+## A shared lower and a private upper (`build_root_lower`, `build_root_upper`, `erofs_writer`)
+
+The other shape of a Vivid root: one read-only EROFS image per image, the same file for every job,
+and per job an empty ext4 with `/upper` and `/work` for overlayfs. `erofs_writer` writes
+uncompressed EROFS with 4 KiB blocks and 64-byte inodes: all metadata first, then each regular
+file as one run of blocks (`FLAT_PLAIN`, which Linux 6.1 also maps under `dax=always`).
+
+What the format asks that a listing does not show:
+
+- The last name of a directory block ends at a zero byte or at the block boundary. Linux reads
+  the directory through its page cache, where the rest of a short final page is zero. This writer
+  counts a trailing zero in a partial block so a raw-image reader can find the end of the name
+  without zero-filling the block.
+- `.` and `..` are entries among the others and sorted with them by byte: `!` and `-` come first.
+- Data kept after an inode ends in the block the inode's attributes end in, and an inode does not
+  cross a block.
+- The superblock has block 0 to itself, because its checksum covers the rest of that block.
+- An attribute has a name index or no guest can read it: `user.`, `trusted.`, `security.` and the
+  two POSIX ACLs have one. Any other name is left out and counted (`skipped_xattr_count`), as
+  unpacking onto a file system that cannot hold an attribute leaves it out.
+- A directory is at most 4 GiB less one byte: `erofs_readdir` of Linux 6.1 computes with 32 bits.
+
+What checks it: the reader in `tests/root_lower.rs`, written from `fs/erofs` of Linux 6.1, finds
+names by the kernel's two binary searches and runs on every Linux host. `fsck.erofs` and
+`dump.erofs` run where erofs-utils is installed and the tests print `SKIPPED` where it is not,
+which includes CI's image today. A guest sees a lower's attributes only when its kernel has
+`CONFIG_EROFS_FS_XATTR`, with `_POSIX_ACL` and `_SECURITY` for those two kinds
+(`fixtures/vivid/*.config`); without it the lower mounts and shows none.
