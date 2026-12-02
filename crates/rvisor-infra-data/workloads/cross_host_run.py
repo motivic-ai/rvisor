@@ -230,7 +230,7 @@ def run(args: argparse.Namespace, nodes: list[tuple[str, str]], started: list[tu
             # The mark ends the run; the duration only bounds a run whose mark never comes.
             "--duration", str(args.kill_after + args.after_kill + _DURATION_SLACK_S),
             "--post-mark-duration", str(args.after_kill),
-            "--queue-visibility-timeout", "2", "--ring-cursor-mode", "both",
+            "--queue-visibility-timeout", "2", "--queue-ack", args.queue_ack, "--ring-cursor-mode", "both",
             "--drain-timeout", str(args.drain_timeout), "--mark-file", "mark", "--out-dir", "hist",
         ],
     )
@@ -284,6 +284,8 @@ def main() -> int:
     ap.add_argument("--src", required=True)
     ap.add_argument("--work-dir", default=".", help="on every host; a relative path starts at the login directory")
     ap.add_argument("--workloads", default="all")
+    ap.add_argument("--queue-ack", choices=("explicit", "auto"), default="explicit",
+                    help="claim then acknowledge, or remove in one call")
     ap.add_argument("--clients", type=int, default=4)
     ap.add_argument("--kill-after", type=float, default=120.0, help="seconds of load before the leader is killed")
     ap.add_argument("--after-kill", type=float, default=180.0, help="seconds of load after it")

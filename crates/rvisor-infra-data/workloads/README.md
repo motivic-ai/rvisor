@@ -363,6 +363,9 @@ python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
     --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT
 ```
 
+Queue consumers claim and acknowledge by default. Pass `--workloads queue_mpmc --queue-ack auto`
+to exercise one-call removal across the leader kill.
+
 What it needs:
 
 - Non-interactive ssh (`BatchMode`) from the machine it runs on to every host,
