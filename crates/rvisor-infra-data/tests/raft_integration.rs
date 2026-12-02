@@ -5129,3 +5129,56 @@ fn a_waiting_consumer_wakes_when_a_timed_out_put_commits() {
 fn a_waiting_claim_wakes_when_a_timed_out_put_commits() {
     waiting_consumer_wakes_when_a_timed_out_put_commits("late-put-wake-claim", false);
 }
+
+/// Several queues each have a put answered `Timeout` and a consumer asleep in a long poll when
+/// the puts commit: every consumer is woken with its own message.
+#[test]
+fn consumers_on_several_queues_wake_when_their_timed_out_puts_commit() {
+    const QUEUES: usize = 4;
+    let (cluster, leader, followers) = cluster_with_short_write_wait("late-puts-many-queues");
+    let mut cli = cluster.replicas[&leader].client();
+    let queues: Vec<u64> = (0..QUEUES)
+        .map(|i| {
+            cli.create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Queue,
+                "late",
+                format!("q{i}"),
+            ))
+            .expect("create queue")
+            .object_id
+        })
+        .collect();
+    let term = cluster.replicas[&leader].raft.leader_term();
+    let applied = cluster.replicas[&leader].raft.applied_index();
+    set_partitioned(&cluster, &followers, true);
+    for (i, &q) in queues.iter().enumerate() {
+        assert!(matches!(
+            cli.queue_put_batch(q, &[format!("m{i}")], true),
+            Err(DataError::Timeout(_))
+        ));
+    }
+    let waiters: Vec<_> = queues
+        .iter()
+        .map(|&q| {
+            let mut consumer = cluster.replicas[&leader].client();
+            thread::spawn(move || consumer.queue_get(q, "reader", 1, 3_000, 60_000, true))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(250));
+    assert!(waiters.iter().all(|w| !w.is_finished()));
+
+    reconnect_and_wait(&cluster, &followers, applied, QUEUES as u64);
+    for (i, waiter) in waiters.into_iter().enumerate() {
+        let got = waiter
+            .join()
+            .expect("consumer thread")
+            .expect("long poll across the reconnection");
+        assert_eq!(
+            got.into_iter().map(|d| d.payload).collect::<Vec<_>>(),
+            vec![format!("m{i}").into_bytes()],
+            "queue {i}"
+        );
+    }
+    assert!(cluster.replicas[&leader].raft.is_leader());
+    assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
+}

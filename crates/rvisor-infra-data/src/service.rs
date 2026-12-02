@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -292,7 +291,8 @@ struct ApplyQueueInner {
     next_order_key: u64,
     slots: VecDeque<PendingApplySlot>,
     waiters: usize,
-    resolver_running: bool,
+    /// Listed in the service's `ParkedWrites` for as long as a slot is parked.
+    watched: bool,
 }
 
 /// Per-object ordered post-sync apply queue enabling local WAL group-commit and Raft pipelining
@@ -312,7 +312,7 @@ impl DurableApplyQueue {
                 next_order_key: 1,
                 slots: VecDeque::new(),
                 waiters: 0,
-                resolver_running: false,
+                watched: false,
             }),
             pending_count: AtomicUsize::new(0),
             cv: Condvar::new(),
@@ -401,24 +401,18 @@ impl DurableApplyQueue {
     }
 
     /// Leave a write whose wait ran out in its place, with the means to learn its outcome.
-    ///
-    /// Nobody may touch the object again before the write commits, and a consumer may already
-    /// be asleep waiting for it, so a thread asks for the outcome until no slot is parked.
-    fn park(self: &Arc<Self>, order_key: u64, parked: ParkedWrite) {
+    /// Returns whether the queue has to be handed to [`ParkedWrites::watch`].
+    #[must_use]
+    fn park(&self, order_key: u64, parked: ParkedWrite) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = guard.slots.iter_mut().find(|s| s.order_key == order_key) {
             slot.status = ApplySlotStatus::Parked;
             slot.parked = Some(parked);
         }
         self.drain_front(&mut guard, 0);
-        if guard.resolver_running || !Self::any_parked(&guard) {
-            return;
-        }
-        let queue = Arc::clone(self);
-        guard.resolver_running = thread::Builder::new()
-            .name("data-parked-write".into())
-            .spawn(move || queue.resolve_parked())
-            .is_ok();
+        let watch = !guard.watched && Self::any_parked(&guard);
+        guard.watched |= watch;
+        watch
     }
 
     fn any_parked(guard: &ApplyQueueInner) -> bool {
@@ -428,16 +422,12 @@ impl DurableApplyQueue {
             .any(|s| s.status == ApplySlotStatus::Parked)
     }
 
-    fn resolve_parked(&self) {
-        loop {
-            thread::sleep(Duration::from_millis(1));
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            self.drain_front(&mut guard, 0);
-            if !Self::any_parked(&guard) {
-                guard.resolver_running = false;
-                return;
-            }
-        }
+    /// Ask the parked writes for their outcome. Returns whether one is still parked.
+    fn drain_parked(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_front(&mut guard, 0);
+        guard.watched = Self::any_parked(&guard);
+        guard.watched
     }
 
     /// One-shot monotonic drain for logs with monotonic `sync_tok` (`LocalWalDataLog`):
@@ -521,6 +511,35 @@ impl DurableApplyQueue {
             }
             guard = self.wait_for_drain(guard);
         }
+    }
+}
+
+/// The objects with a parked write. Nobody may touch such an object again before the write
+/// commits, and a consumer may already be asleep waiting for it, so the reaper's tick asks for
+/// the outcomes.
+#[derive(Default)]
+struct ParkedWrites {
+    queues: Mutex<Vec<Arc<DurableApplyQueue>>>,
+}
+
+impl ParkedWrites {
+    fn watch(&self, queue: &Arc<DurableApplyQueue>) {
+        self.queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(queue));
+    }
+
+    fn poll(&self) {
+        let queues = std::mem::take(&mut *self.queues.lock().unwrap_or_else(|e| e.into_inner()));
+        if queues.is_empty() {
+            return;
+        }
+        let parked: Vec<_> = queues.into_iter().filter(|q| q.drain_parked()).collect();
+        self.queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(parked);
     }
 }
 
@@ -874,6 +893,7 @@ pub struct DataService {
     remote_regions: RemoteRegionPool,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Arc<Mutex<u64>>,
+    parked_writes: ParkedWrites,
     /// Highest Raft leader term for which this `DataService` has linearized and synced
     /// state from `self.log` (`0` when not yet synced as leader or when using local WAL).
     synced_leader_term: AtomicU64,
@@ -921,6 +941,7 @@ impl DataService {
             fenced_session_gate: Mutex::new(()),
             remote_regions,
             applied_index: Arc::new(Mutex::new(0)),
+            parked_writes: ParkedWrites::default(),
             synced_leader_term: AtomicU64::new(0),
             failover_sync_mu: Mutex::new(()),
             raft_compaction: Mutex::new(RaftCompactionTracker {
@@ -1427,6 +1448,7 @@ impl DataService {
     /// compaction (leaders and followers), plus leader-only session + ephemeral object expiry,
     /// queue visibility timeouts, and lock TTL leases.
     pub fn tick_reaper(&self) {
+        self.parked_writes.poll();
         // Reap local async ring long-poll waiters and idle derived dict scan indexes on every
         // node regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` / `DictScan` calls run
         // on followers too, and both touch only node-local derived state (no WAL writes).
@@ -2035,14 +2057,14 @@ impl DataService {
             }
             Err(err) => {
                 if self.log.is_unresolved(sync_tok) {
-                    entry.pending_applies.park(
-                        order_key,
-                        ParkedWrite {
-                            log: Arc::clone(&self.log),
-                            sync_tok,
-                            applied_index: Arc::clone(&self.applied_index),
-                        },
-                    );
+                    let parked = ParkedWrite {
+                        log: Arc::clone(&self.log),
+                        sync_tok,
+                        applied_index: Arc::clone(&self.applied_index),
+                    };
+                    if entry.pending_applies.park(order_key, parked) {
+                        self.parked_writes.watch(&entry.pending_applies);
+                    }
                 } else {
                     entry
                         .pending_applies
