@@ -1231,7 +1231,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
         exit_code: status.exit.map_or(0, |e| e.exit_code),
         exit_count: status.exit_count,
         name,
-        last_snapshot: status.last_snapshot.unwrap_or_default(),
+        last_snapshot: status.current_snapshot().unwrap_or_default(),
     }
 }
 

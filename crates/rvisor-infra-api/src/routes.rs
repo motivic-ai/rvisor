@@ -2279,9 +2279,7 @@ fn stopped_manifest(
     q: &JobQueryStatus,
     state: &ApiState,
 ) -> Result<SnapshotOk, SnapshotOpError> {
-    if let Some(digest) = q.last_snapshot
-        && q.last_snapshot_incarnation == q.incarnation
-    {
+    if let Some(digest) = q.current_snapshot() {
         let tenant_id = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
         let manifest_ok = state
             .backend
@@ -3571,9 +3569,7 @@ pub(crate) fn resume_target(
         incarnation: q.incarnation,
         stopped: q.state == JobState::Exited
             && q.exit.is_some_and(|e| e.reason == ExitReason::Moved),
-        last_snapshot: q
-            .last_snapshot
-            .filter(|_| q.last_snapshot_incarnation == q.incarnation),
+        last_snapshot: q.current_snapshot(),
     }))
 }
 
@@ -3731,7 +3727,7 @@ impl SandboxView {
             tier,
             preemption_outcome,
             spec_digest: st.create_request.map_or([0u8; 32], |r| r.spec_digest),
-            last_snapshot: st.last_snapshot,
+            last_snapshot: st.current_snapshot(),
             exit: st.exit,
             exit_count: st.exit_count,
             batch_start_deadline_unix_ms: st
