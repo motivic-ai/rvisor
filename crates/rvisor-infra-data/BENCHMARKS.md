@@ -7938,12 +7938,12 @@ load average: 6.12, 5.75, 6.70
     ```
 - **Commits:**
   - Full-pass design: `b9c1be13`
-  - Lazy ordered key index design: `b9c1be13` plus uncommitted (`data/dict-scan`)
+  - Lazy ordered key index design: `0c3d0bf0` (the tree that ran was this commit's, before it was committed; only this file changed afterwards)
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` (`release` optimised) profile.
 - **Machine:** Linux `7.0.0-1014-aws`, x86-64, Intel Xeon Platinum 8488C (32 cores / 64 logical CPUs), 247 GiB RAM. Shared host with concurrent background load; 1-minute load average ranged from `8.82` to `10.61` across the 3 standalone indexed runs and `7.36` to `10.35` across the 2 alternating back-to-back pairs.
 - **What runs:** standalone `DataServer` + `DataService::in_memory()` (no Raft, equivalent to `--durability memory`) over loopback TCP (`127.0.0.1:0`), seeded with 1,000,000 keys (24-byte keys across 4 prefixes, 64-byte inline values). `limit = 200`, `preview_bytes = 4096`, 200 measured pages per cursor bucket after 5 warmup pages, 4 writer threads over 5 s windows. Phase 4 measures bulk loading 1,000,000 shuffled new keys in 1,000-key batches with no index vs with a warm index, plus a cold build with no writers. Phase 5 measures in-process data-structure models (`HashMap` alone, `HashMap` + `BTreeSet<Box<[u8]>>`, `BTreeMap` alone, plus full-pass vs `BTreeSet` page models; no `RwLock`, wire framing, or TCP).
 
-### Shared rows: full-pass (`b9c1be13`) vs lazy index (`b9c1be13` plus uncommitted), alternating back-to-back pairs
+### Shared rows: full-pass (`b9c1be13`) vs lazy index (`0c3d0bf0`), alternating back-to-back pairs
 
 | Shared metric (1,000,000 keys) | `b9c1be13` Pair 1 | `b9c1be13` Pair 2 | `b9c1be13` spread | Indexed Pair 1 | Indexed Pair 2 | Indexed spread (Pairs 1–2) |
 |---|---:|---:|---|---:|---:|---|
@@ -7959,7 +7959,7 @@ load average: 6.12, 5.75, 6.70
 | `writers_with_1_viewer` throughput (ops/s) | 54 | 83 | 54–83 (75 viewer pages) | 62,185 | 51,584 | 51,584–62,185 (37,364–49,377 pages) |
 | `writers_with_1_viewer` p50 / p99 / max (ms) | 66.997 / 267.067 / 332.341 | 0.070 / 268.241 / 402.970 | p99 267.067–268.241; max 332.341–402.970 | 0.027 / 0.552 / 2.652 | 0.030 / 0.612 / 5.658 | p50 0.027–0.030; p99 0.552–0.612 |
 
-### Lazy ordered key index (`b9c1be13` plus uncommitted): 3 standalone runs and spread
+### Lazy ordered key index (`0c3d0bf0`): 3 standalone runs and spread
 
 | Metric (1,000,000 keys) | Run 1 | Run 2 | Run 3 | Spread (Runs 1–3) |
 |---|---:|---:|---:|---|
@@ -8013,7 +8013,14 @@ What they do not show:
 - In `writers_warm_index_insert`, the max latency (`412–425 ms`) reflects a single `HashMap` rehash across the 1M-entry threshold during the 5 s window; the unindexed baseline (`writers_no_viewer`) overwrites existing keys and does not trigger a table resize.
 - Phase 5 is an in-process data-structure model, not an implementation of `BTreeMap` in `DataService` (no `RwLock`, wire framing, or TCP).
 
-### Raw output, indexed standalone runs 1–3 (`b9c1be13` plus uncommitted)
+### Decision
+
+- **Adopted: the ordered key index built on a dict's first scan and dropped when idle (`0c3d0bf0`).** One pass per page (`b9c1be13`) is rejected: at 1,000,000 keys a page takes 48.7 to 67.5 ms (p50) and four writers fall to 54 to 83 ops/s while one viewer walks, against 0.08 to 0.4 ms and 51,584 to 62,185 ops/s with the index in the same alternating runs (53,260 to 76,961 ops/s in three more runs of the index alone). The two ranges are two to three orders of magnitude apart on both rows, far more than either varies between runs, so the shared host does not put the ordering in doubt.
+- **Rejected: keeping every dict ordered all the time** (an ordered map as the only map). The model puts a point read at 923 to 944 ns against 92.5 to 97.6 ns and an overwrite at 892 to 923 ns against 109 to 115 ns per key, on every dict whether anyone browses it or not. It is a model in one process, not the service, so it does not say what a request would lose; it says the cost falls on the read and overwrite paths of all dicts, where the index built on demand costs nothing (overwrites with a warm index: 0.97x to 1.02x). It was not built into the service to confirm.
+- **Accepted costs of the adopted design**, each measured above: the first page of a 1,000,000-key dict takes 194 to 427 ms and holds writers out once for 45 to 50 ms; while the index is warm, inserting new keys is slower (0.85x to 0.90x unbatched; 1.68x to 1.91x wall time for a batched bulk load of new keys) and the dict holds a second copy of its keys; both end 60 s after the last scan.
+- **Not decided here:** the 60 s idle period and the 200-entry and 4096-byte maxima are first values, not measured choices. Raft, a durable WAL, spilled values and arm64 were not run.
+
+### Raw output, indexed standalone runs 1–3 (`0c3d0bf0`)
 
 ```text
 ===== INDEXED FULL RUN 1 (before: 8.82 16.01 17.79 6/7159 1381024) =====
@@ -8161,7 +8168,7 @@ NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B valu
 ===== END INDEXED FULL RUN 3 (after: 10.13 14.24 16.92 13/8498 1421753) =====
 ```
 
-### Raw output, alternating back-to-back pairs (`b9c1be13` vs `b9c1be13` plus uncommitted)
+### Raw output, alternating back-to-back pairs (`b9c1be13` vs `0c3d0bf0`)
 
 ```text
 ===== ALTERNATING PAIR 1 A: b9c1be13 (before: 9.89 13.91 16.74 12/8317 1428945) =====
