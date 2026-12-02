@@ -59,8 +59,8 @@ use std::time::{Duration, Instant};
 use rvisor_infra_log::JobState;
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, HashAlgorithm,
-    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION,
-    RequestId, TenantId, TerminateStatus,
+    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, RECORD_VERSION, RequestId, TenantId,
+    TerminateStatus,
 };
 
 use crate::function_store::{
@@ -205,7 +205,7 @@ impl FunctionPoolRecord {
         validate_function_name(&self.name)?;
         if matches!(self.runtime, JobRuntime::Vivid) {
             return Err(FunctionPoolError::InvalidInput(
-                "runtime `vivid` is reserved and not yet implemented".to_owned(),
+                crate::routes::VIVID_SANDBOX_ONLY.to_owned(),
             ));
         }
         if self.revision == 0 {
@@ -1995,7 +1995,7 @@ fn parse_job_runtime(raw: &str) -> Result<JobRuntime, String> {
     match raw.trim() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
-        "vivid" => Err("runtime `vivid` is reserved and not yet implemented".to_owned()),
+        "vivid" => Err(crate::routes::VIVID_SANDBOX_ONLY.to_owned()),
         other => Err(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         )),
@@ -3560,10 +3560,7 @@ fn build_function_replica_create(
     request_id: RequestId,
     now_ms: u64,
 ) -> JobCreateRequest {
-    let preemption_outcome = match pool.runtime {
-        JobRuntime::Bare => PreemptionOutcome::Terminate,
-        JobRuntime::Rvisor | JobRuntime::Vivid => PreemptionOutcome::Move,
-    };
+    let preemption_outcome = crate::routes::default_preemption(pool.runtime);
     let batch_start_deadline_unix_ms = if pool.tier == JobTier::Batch {
         now_ms
     } else {
@@ -4630,22 +4627,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reserved_vivid_runtime_is_refused_by_name() {
+    fn vivid_function_runtime_is_refused_by_name() {
         assert_eq!(parse_job_runtime("bare"), Ok(JobRuntime::Bare));
-        let reserved = parse_job_runtime("vivid").unwrap_err();
-        assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
+        let refusal = parse_job_runtime("vivid").unwrap_err();
+        assert!(refusal.contains("`vivid` runs sandboxes only"), "{refusal}");
         assert_eq!(job_runtime_as_str(JobRuntime::Vivid), "vivid");
     }
 
     #[test]
-    fn a_record_with_the_reserved_vivid_runtime_is_not_stored() {
+    fn a_record_with_the_vivid_function_runtime_is_not_stored() {
         let store = FunctionPoolStore::new();
         let mut rec = FunctionPoolRecord::new(1, "infer", 42);
         rec.image = Some("registry.local/infer:v1".into());
         rec.runtime = JobRuntime::Vivid;
         assert!(matches!(
             store.create(rec),
-            Err(FunctionPoolError::InvalidInput(ref msg)) if msg.contains("`vivid` is reserved")
+            Err(FunctionPoolError::InvalidInput(ref msg)) if msg.contains("`vivid` runs sandboxes only")
         ));
         assert!(store.list_all().is_empty());
     }

@@ -64,6 +64,19 @@ pub(crate) const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
 const TERMINATE_NOT_FOUND_RETRY_MS: u64 = 2_000;
 
+pub(crate) const VIVID_SANDBOX_ONLY: &str = "runtime `vivid` runs sandboxes only";
+pub(crate) const VIVID_NO_CHECKPOINT: &str = "a `vivid` sandbox cannot be checkpointed yet";
+pub(crate) const VIVID_NO_PORTS: &str =
+    "runtime `vivid` does not support ports, tunnels, ingress routes or network aliases";
+const VIVID_NO_POLICY: &str = "runtime `vivid` does not support network or egress policy";
+
+pub(crate) const fn default_preemption(runtime: JobRuntime) -> PreemptionOutcome {
+    match runtime {
+        JobRuntime::Bare | JobRuntime::Vivid => PreemptionOutcome::Terminate,
+        JobRuntime::Rvisor => PreemptionOutcome::Move,
+    }
+}
+
 /// Salted SHA-256 hash of the legacy/admin `--api-key` so plaintext is never retained.
 pub(crate) struct AdminKeyHash {
     salt: [u8; 16],
@@ -551,6 +564,7 @@ struct ParsedCreate {
     memory_mib: u32,
     shape_class: u32,
     policy_id: u32,
+    egress_kbps: u32,
     deadline_unix_ms: Option<u64>,
     wait_ready: Option<bool>,
     wait_timeout_ms: Option<u64>,
@@ -582,6 +596,7 @@ impl Default for ParsedCreate {
             memory_mib: DEFAULT_MEMORY_MIB,
             shape_class: 0,
             policy_id: 0,
+            egress_kbps: DEFAULT_EGRESS_KBPS,
             deadline_unix_ms: None,
             wait_ready: None,
             wait_timeout_ms: None,
@@ -696,9 +711,7 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
     Ok(out)
 }
 
-/// Shape of a `bare` create, checked once the caller is known to be the admin: a spec and nothing
-/// that names a snapshot, owned by the operator, and terminated rather than moved on preemption.
-fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
+fn validate_runtime_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     match parsed.runtime {
         JobRuntime::Rvisor | JobRuntime::Vivid => {}
         JobRuntime::Bare => {
@@ -722,10 +735,12 @@ fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
                         .to_owned(),
                 );
             }
-            parsed.preemption_outcome = PreemptionOutcome::Terminate;
         }
     }
 
+    if !parsed.explicit_preemption_outcome {
+        parsed.preemption_outcome = default_preemption(parsed.runtime);
+    }
     Ok(())
 }
 
@@ -779,25 +794,80 @@ fn create_deadline(
     }
 }
 
+impl ParsedCreate {
+    fn validate_features<'a>(&self, fields: impl Iterator<Item = &'a str>) -> Result<(), String> {
+        // Bare's spec and ownership checks follow admin authentication.
+        if self.runtime == JobRuntime::Bare {
+            return Ok(());
+        }
+        let policy = (self.policy_id != 0 || self.egress_kbps != 0).then_some("network_policy");
+        validate_sandbox_create(
+            self.runtime,
+            self.clone || self.mode == CreateMode::Resume || self.manifest_digest != [0; 32],
+            self.explicit_preemption_outcome
+                .then_some(self.preemption_outcome),
+            fields.chain(policy),
+        )
+        .map_err(str::to_owned)
+    }
+}
+
+pub(crate) fn validate_sandbox_create<'a>(
+    runtime: JobRuntime,
+    from_checkpoint: bool,
+    preemption: Option<PreemptionOutcome>,
+    keys: impl Iterator<Item = &'a str>,
+) -> Result<(), &'static str> {
+    if from_checkpoint {
+        runtime_resumable(runtime)?;
+    }
+    if runtime == JobRuntime::Vivid {
+        if matches!(
+            preemption,
+            Some(PreemptionOutcome::Stop | PreemptionOutcome::Move)
+        ) {
+            return Err(
+                "runtime `vivid` cannot use preemption outcomes `stop` or `move`: a `vivid` sandbox cannot be checkpointed yet",
+            );
+        }
+        for key in keys {
+            let refusal = match key {
+                "port" | "ports" | "exposed_ports" | "encrypted_ports" | "unencrypted_ports"
+                | "h2_ports" | "tunnel" | "tunnels" | "ingress" | "ingress_routes" | "alias"
+                | "name" | "hostname" => VIVID_NO_PORTS,
+                "network_policy" | "net_policy" | "egress_policy" | "network_id" => VIVID_NO_POLICY,
+                "mesh" | "meshes" | "mesh_ids" | "mesh_memberships" => {
+                    "runtime `vivid` does not support mesh memberships"
+                }
+                "gpu" | "gpus" => "runtime `vivid` does not support gpu requests",
+                "volumes" | "volume_mounts" => "runtime `vivid` does not support volumes",
+                _ => continue,
+            };
+            return Err(refusal);
+        }
+    }
+    Ok(())
+}
+
 fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
     let val = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = val
         .as_object()
         .ok_or_else(|| "create body must be a JSON object".to_owned())?;
 
+    if let Some(v) = get_non_null(obj, "runtime") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "`runtime` must be a string (`rvisor`, `bare` or `vivid`)".to_owned())?;
+        out.runtime = parse_job_runtime(s)?;
+    }
     if let Some(v) = get_non_null(obj, "kind") {
         let Some(s) = v.as_str() else {
             return Err(CreateParseError::InvalidJobKind(
                 "`kind` must be a string (`sandbox`)".to_owned(),
             ));
         };
-        out.kind = parse_job_kind(s)?;
-    }
-    if let Some(v) = get_non_null(obj, "runtime") {
-        let s = v
-            .as_str()
-            .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
-        out.runtime = parse_job_runtime(s)?;
+        out.kind = parse_job_kind(s, out.runtime)?;
     }
     if let Some(v) = get_non_null(obj, "request_id") {
         let s = v
@@ -898,7 +968,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
         let _ = parse_json_u32(v, "max_open_fds")?;
     }
     if let Some(v) = get_non_null(obj, "egress_kbps") {
-        let _ = parse_json_u32(v, "egress_kbps")?;
+        out.egress_kbps = parse_json_u32(v, "egress_kbps")?;
     }
     if let Some(v) = get_non_null(obj, "shape_class") {
         out.shape_class = parse_json_u32(v, "shape_class")?;
@@ -924,6 +994,11 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
                 .ok_or_else(|| "`wait_timeout_ms` must be an unsigned integer".to_owned())?,
         );
     }
+    out.validate_features(
+        obj.iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, _)| k.as_str()),
+    )?;
     if let Some(constraints) = parse_scheduling_constraints_json(obj)? {
         out.explicit_vcpus = get_non_null(obj, constraint_fields::VCPUS).is_some()
             || get_non_null(obj, constraint_fields::VCPUS_LIMIT).is_some();
@@ -936,11 +1011,11 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
 
 fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
     let kv = parse_kv_lines(body)?;
-    if let Some(s) = kv.get("kind") {
-        out.kind = parse_job_kind(s)?;
-    }
     if let Some(s) = kv.get("runtime") {
         out.runtime = parse_job_runtime(s)?;
+    }
+    if let Some(s) = kv.get("kind") {
+        out.kind = parse_job_kind(s, out.runtime)?;
     }
     if let Some(s) = kv.get("request_id") {
         out.request_id = Some(parse_request_id(s)?);
@@ -1012,7 +1087,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     }
     let _ = parse_optional_kv_u32(&kv, "max_pids", DEFAULT_MAX_PIDS)?;
     let _ = parse_optional_kv_u32(&kv, "max_open_fds", DEFAULT_MAX_OPEN_FDS)?;
-    let _ = parse_optional_kv_u32(&kv, "egress_kbps", DEFAULT_EGRESS_KBPS)?;
+    out.egress_kbps = parse_optional_kv_u32(&kv, "egress_kbps", DEFAULT_EGRESS_KBPS)?;
     if let Some(s) = kv.get("shape_class") {
         out.shape_class = s
             .parse::<u32>()
@@ -1038,6 +1113,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
                 .map_err(|_| format!("invalid wait_timeout_ms `{s}`"))?,
         );
     }
+    out.validate_features(kv.keys().map(String::as_str))?;
     Ok(())
 }
 
@@ -1279,6 +1355,9 @@ fn handle_fork(
     };
     let invalid =
         |msg: &str| HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
+    if record.runtime == JobRuntime::Vivid {
+        return invalid(VIVID_NO_CHECKPOINT);
+    }
     if record.runtime == JobRuntime::Bare {
         return invalid("a `bare` job has no snapshot to fork from");
     }
@@ -1400,7 +1479,7 @@ fn create_sandbox(
             );
         }
     }
-    if let Err(msg) = validate_bare_create(&mut parsed) {
+    if let Err(msg) = validate_runtime_create(&mut parsed) {
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
 
@@ -2100,6 +2179,9 @@ fn handle_snapshot(
     let mode = match parse_snapshot_mode(req) {
         Ok(Some(m)) => m,
         Ok(None) => {
+            if let Err(err) = snapshot_target(job_id, auth, state) {
+                return snapshot_error_response(job_id, err, wants_json);
+            }
             return HttpResponse::error(
                 wants_json,
                 501,
@@ -2195,6 +2277,9 @@ pub(crate) fn snapshot_error_response(
 ) -> HttpResponse {
     let id = job_id.to_string();
     match err {
+        SnapshotOpError::NotCheckpointable => {
+            not_resumable_response(VIVID_NO_CHECKPOINT, wants_json)
+        }
         SnapshotOpError::NotFound => HttpResponse::error(
             wants_json,
             404,
@@ -2255,6 +2340,7 @@ pub(crate) struct SnapshotOk {
 }
 
 pub(crate) enum SnapshotOpError {
+    NotCheckpointable,
     NotFound,
     NotRunning(&'static str),
     Refused(SnapshotStatus, String),
@@ -2318,15 +2404,11 @@ pub(crate) fn execute_snapshot(
     snapshot_job(job_id, mode, auth, state, true)
 }
 
-/// `record_owner` is false only for a fork, which records the owner itself once the child that
-/// uses the manifest is committed (see `create_sandbox`).
-fn snapshot_job(
+fn snapshot_target(
     job_id: JobId,
-    mode: SnapshotMode,
     auth: AuthIdentity,
     state: &ApiState,
-    record_owner: bool,
-) -> Result<SnapshotOk, SnapshotOpError> {
+) -> Result<JobQueryStatus, SnapshotOpError> {
     let q = state
         .backend
         .query_job(job_id)
@@ -2338,6 +2420,24 @@ fn snapshot_job(
     if !q.found || !owned {
         return Err(SnapshotOpError::NotFound);
     }
+    if q.create_request
+        .is_some_and(|r| r.runtime == JobRuntime::Vivid)
+    {
+        return Err(SnapshotOpError::NotCheckpointable);
+    }
+    Ok(q)
+}
+
+/// `record_owner` is false only for a fork, which records the owner itself once the child that
+/// uses the manifest is committed (see `create_sandbox`).
+fn snapshot_job(
+    job_id: JobId,
+    mode: SnapshotMode,
+    auth: AuthIdentity,
+    state: &ApiState,
+    record_owner: bool,
+) -> Result<SnapshotOk, SnapshotOpError> {
+    let q = snapshot_target(job_id, auth, state)?;
     if mode == SnapshotMode::Stop
         && q.state == JobState::Exited
         && q.exit.is_some_and(|e| e.reason == ExitReason::Moved)
@@ -3475,45 +3575,20 @@ pub(crate) struct ResumeTarget {
     pub(crate) last_snapshot: Option<Digest>,
 }
 
-/// Why a job cannot be resumed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NotResumable {
-    /// Its runtime keeps no snapshot: the request is wrong.
-    NoSnapshot(&'static str),
-    /// Its runtime is reserved and nothing runs it yet, as on create.
-    UnsupportedRuntime(&'static str),
-}
-
-/// Only a job that ran under a warden has a snapshot to come back from.
-const fn runtime_resumable(runtime: JobRuntime) -> Result<(), NotResumable> {
+const fn runtime_resumable(runtime: JobRuntime) -> Result<(), &'static str> {
     match runtime {
         JobRuntime::Rvisor => Ok(()),
-        JobRuntime::Bare => Err(NotResumable::NoSnapshot(
-            "a `bare` job has no snapshot: it cannot be resumed",
-        )),
-        JobRuntime::Vivid => Err(NotResumable::UnsupportedRuntime(
-            "runtime `vivid` is reserved and not yet implemented",
-        )),
+        JobRuntime::Bare => Err("a `bare` job has no snapshot: it cannot be resumed"),
+        JobRuntime::Vivid => Err(VIVID_NO_CHECKPOINT),
     }
 }
 
-fn not_resumable_response(refusal: NotResumable, wants_json: bool) -> HttpResponse {
-    match refusal {
-        NotResumable::NoSnapshot(msg) => {
-            HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg)
-        }
-        NotResumable::UnsupportedRuntime(msg) => HttpResponse::error(
-            wants_json,
-            501,
-            "Not Implemented",
-            "unsupported_runtime",
-            msg,
-        ),
-    }
+fn not_resumable_response(msg: &str, wants_json: bool) -> HttpResponse {
+    HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg)
 }
 
 impl ResumeTarget {
-    pub(crate) const fn resumable(&self) -> Result<(), NotResumable> {
+    pub(crate) const fn resumable(&self) -> Result<(), &'static str> {
         runtime_resumable(self.prev.runtime)
     }
 
@@ -3525,6 +3600,7 @@ impl ResumeTarget {
             .with_resume_require_stopped(self.stopped && self.incarnation > 0);
         JobCreateRequest {
             kind: prev.kind,
+            runtime: prev.runtime,
             shape_class: prev.shape_class,
             tenant_id: prev.tenant_id,
             spec_digest: if req.spec_digest == [0u8; 32] {
@@ -4099,7 +4175,7 @@ fn parse_bool_str(input: &str, field: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_job_kind(s: &str) -> Result<JobKind, CreateParseError> {
+fn parse_job_kind(s: &str, runtime: JobRuntime) -> Result<JobKind, CreateParseError> {
     let kind = match s.trim().to_ascii_lowercase().as_str() {
         "sandbox" => JobKind::Sandbox,
         "image-build" | "image_build" => JobKind::ImageBuild,
@@ -4113,6 +4189,9 @@ fn parse_job_kind(s: &str) -> Result<JobKind, CreateParseError> {
     };
     match kind {
         JobKind::Sandbox => Ok(kind),
+        _ if runtime == JobRuntime::Vivid => Err(CreateParseError::UnsupportedJobKind(format!(
+            "JobKind::{kind:?}: {VIVID_SANDBOX_ONLY}"
+        ))),
         JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
             Err(CreateParseError::UnsupportedJobKind(format!(
                 "JobKind::{kind:?} execution is not yet enabled on workers"
@@ -4128,11 +4207,9 @@ fn parse_job_runtime(s: &str) -> Result<JobRuntime, CreateParseError> {
         "rustvm" => Err(CreateParseError::UnsupportedRuntime(
             "runtime `rustvm` is reserved and not yet implemented".to_owned(),
         )),
-        "vivid" => Err(CreateParseError::UnsupportedRuntime(
-            "runtime `vivid` is reserved and not yet implemented".to_owned(),
-        )),
+        "vivid" => Ok(JobRuntime::Vivid),
         other => Err(CreateParseError::InvalidRequest(format!(
-            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+            "invalid runtime `{other}`: expected `rvisor`, `bare` or `vivid`"
         ))),
     }
 }
@@ -4269,22 +4346,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resume_of_a_reserved_runtime_is_not_implemented_and_of_bare_is_a_bad_request() {
+    fn vivid_and_bare_jobs_have_no_checkpoint_to_resume() {
         assert_eq!(runtime_resumable(JobRuntime::Rvisor), Ok(()));
 
         let bare = runtime_resumable(JobRuntime::Bare).unwrap_err();
-        assert!(matches!(bare, NotResumable::NoSnapshot(_)));
+        assert!(bare.contains("`bare`"));
         let resp = not_resumable_response(bare, true);
         assert_eq!(resp.status, 400);
         assert!(String::from_utf8_lossy(&resp.body).contains(r#""error":"invalid_request""#));
 
         let vivid = runtime_resumable(JobRuntime::Vivid).unwrap_err();
-        assert!(matches!(vivid, NotResumable::UnsupportedRuntime(_)));
         let resp = not_resumable_response(vivid, true);
-        assert_eq!(resp.status, 501);
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains(r#""error":"unsupported_runtime""#), "{body}");
-        assert!(body.contains("`vivid` is reserved"), "{body}");
+        assert!(body.contains(r#""error":"invalid_request""#), "{body}");
+        assert!(
+            body.contains("a `vivid` sandbox cannot be checkpointed yet"),
+            "{body}"
+        );
     }
 
     #[test]

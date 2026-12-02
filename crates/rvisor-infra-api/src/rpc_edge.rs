@@ -47,9 +47,9 @@ use crate::directory::{DirectoryError, normalize_dns_label};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TENANT_ID, NotResumable, SnapshotOpError, TerminateOpError, execute_snapshot,
+    DEFAULT_TENANT_ID, SnapshotOpError, TerminateOpError, VIVID_NO_CHECKPOINT, execute_snapshot,
     execute_terminate, extract_placement_ids, generate_request_id, job_tier_str, manifest_allowed,
-    manifest_not_found, now_unix_ms, resume_target,
+    manifest_not_found, now_unix_ms, resume_target, validate_sandbox_create,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -243,14 +243,15 @@ impl ApiRpcHandler {
                         format!("sandbox {} not found", req.job_id),
                     )
                 })?;
-            target.resumable().map_err(|refusal| match refusal {
-                NotResumable::NoSnapshot(msg) => RpcError::new(StatusCode::InvalidArgument, msg),
-                NotResumable::UnsupportedRuntime(msg) => {
-                    RpcError::new(StatusCode::Unimplemented, msg)
-                }
-            })?;
             job_req = target.apply(job_req);
         }
+        validate_sandbox_create(
+            job_req.runtime,
+            req.mode == CreateMode::Resume || req.manifest_digest != [0; 32],
+            Some(preemption),
+            normalized_name.as_ref().map(|_| "name").into_iter(),
+        )
+        .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
         if !manifest_allowed(&self.state, &job_req)
             .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
         {
@@ -567,7 +568,7 @@ impl ApiRpcHandler {
                 job_seq: job.job_id.sequence,
                 state: to_rpc_state(job.state, job.exit_reason),
                 tier: edge::JobTier::OnDemand,
-                preemption: edge::PreemptionOutcome::Move,
+                preemption: to_rpc_preemption(crate::routes::default_preemption(job.runtime)),
                 worker_id: job.worker_id,
                 attempt: job.attempt.0,
                 epoch: job.epoch.0,
@@ -659,6 +660,9 @@ impl ApiRpcHandler {
             )
         };
         let ok = execute_snapshot(job_id, mode, auth, &self.state).map_err(|err| match err {
+            SnapshotOpError::NotCheckpointable => {
+                RpcError::new(StatusCode::InvalidArgument, VIVID_NO_CHECKPOINT)
+            }
             SnapshotOpError::NotFound => not_found(),
             SnapshotOpError::NotRunning(st) => RpcError::new(
                 StatusCode::FailedPrecondition,

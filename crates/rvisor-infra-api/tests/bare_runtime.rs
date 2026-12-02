@@ -300,3 +300,256 @@ fn get_and_list_sandboxes_expose_runtime_field() {
         "tenant list leaked bare job: {tenant_list}"
     );
 }
+
+#[test]
+fn vivid_tenant_create_retry_read_and_authentication() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let (api, tenant_key) = start(&log, true);
+    let tenant = tenant_key.as_deref();
+    let addr = api.local_addr();
+    let payload = r#"{"runtime":"vivid","tier":"spot","memory_mib":384,"request_id":"0102030405060708090a0b0c0d0e0f10"}"#;
+    let (status, body) = post_json(addr, tenant, payload);
+    assert_eq!(status, 201, "{body}");
+    let id = job_id_of(&body);
+    let rec = log.query_job(id).create_request.unwrap();
+    assert_eq!(rec.runtime, JobRuntime::Vivid);
+    assert_eq!(
+        rec.flags.preemption_outcome().unwrap(),
+        PreemptionOutcome::Terminate
+    );
+    assert_eq!(rec.tenant_id, 1);
+    assert_eq!(rec.memory_mib, 384);
+    assert_eq!(rec.flags.tier().unwrap(), rvisor_protocol::JobTier::Spot);
+    let (status, retry) = post_json(addr, tenant, payload);
+    assert_eq!(status, 200, "{retry}");
+    assert_eq!(job_id_of(&retry), id);
+    for path in [format!("/v1/sandboxes/{id}"), "/v1/sandboxes".into()] {
+        let (status, body) = send(addr, "GET", &path, tenant, "application/json", "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""runtime":"vivid""#), "{body}");
+        assert!(body.contains(&id.to_string()), "{body}");
+    }
+    for runtime in ["rvisor", "vivid"] {
+        let (status, body) = post_json(addr, None, &format!(r#"{{"runtime":"{runtime}"}}"#));
+        assert_eq!(status, 401, "{body}");
+        let (status, body) = post_json(
+            addr,
+            tenant,
+            &format!(r#"{{"runtime":"{runtime}","tenant_id":2}}"#),
+        );
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("tenant_mismatch"), "{body}");
+    }
+    let revoked = api.tenants().issue_api_key(1, "revoked").unwrap();
+    assert!(
+        api.tenants()
+            .revoke_api_key(1, &revoked.metadata.key_id)
+            .unwrap()
+    );
+    let (status, body) = post_json(addr, Some(&revoked.plaintext_key), payload);
+    assert_eq!(status, 401, "{body}");
+}
+
+#[test]
+fn vivid_create_refuses_unsupported_features_in_json_and_text() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let (api, key) = start(&log, true);
+    for (field, value, feature) in [
+        ("ports", "[8080]", "ports"),
+        ("tunnels", "[8080]", "tunnels"),
+        ("ingress", "{}", "ingress"),
+        ("name", r#""sandbox-name""#, "alias"),
+        ("network_policy", "{}", "network"),
+        ("egress_policy", "{}", "egress"),
+        ("policy_id", "7", "network"),
+        ("egress_kbps", "1024", "egress"),
+        ("net_policy", "{}", "network"),
+        ("volume_mounts", r#"["data"]"#, "volume"),
+        ("mesh_ids", "[1]", "mesh"),
+        ("gpu", r#"{"kind":"h100","count":1}"#, "gpu"),
+        ("volumes", r#"["data"]"#, "volume"),
+    ] {
+        for (ct, payload) in [
+            (
+                "application/json",
+                format!(r#"{{"runtime":"vivid","{field}":{value}}}"#),
+            ),
+            ("text/plain", format!("runtime=vivid\n{field}={value}\n")),
+        ] {
+            let (status, body) = post(api.local_addr(), key.as_deref(), ct, &payload);
+            assert_eq!(status, 400, "{field}: {body}");
+            assert!(
+                body.contains("vivid") && body.contains(feature),
+                "{field}: {body}"
+            );
+        }
+    }
+    assert!(log.list_jobs().is_empty());
+}
+
+#[test]
+fn vivid_create_modes_outcomes_and_tiers() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let (api, key) = start(&log, true);
+    let create = |fields: &str| {
+        post_json(
+            api.local_addr(),
+            key.as_deref(),
+            &format!(r#"{{"runtime":"vivid",{fields}}}"#),
+        )
+    };
+    for fields in [
+        format!(r#""manifest_digest":"{SPEC}""#),
+        format!(r#""snapshot_digest":"{SPEC}""#),
+        format!(r#""mode":"clone","manifest":"{SPEC}""#),
+        r#""mode":"clone""#.into(),
+        r#""mode":"resume","job_id":"job-0000000000000001""#.into(),
+    ] {
+        let (status, body) = create(&fields);
+        assert_eq!(status, 400, "{fields}: {body}");
+        assert!(
+            body.contains("vivid") && body.contains("cannot be checkpointed yet"),
+            "{body}"
+        );
+    }
+    for outcome in ["move", "stop"] {
+        let (status, body) = create(&format!(r#""preemption":"{outcome}""#));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("vivid") && body.contains(outcome), "{body}");
+    }
+    let (status, body) = create(r#""tier":"batch""#);
+    assert_eq!(status, 501, "{body}");
+    assert!(body.contains("batch"), "{body}");
+    let (status, body) = create(r#""preemption":"terminate""#);
+    assert_eq!(status, 201, "{body}");
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_batch_tier(true),
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        api.local_addr(),
+        None,
+        r#"{"runtime":"vivid","tier":"batch","within_ms":60000}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let record = log.query_job(job_id_of(&body)).create_request.unwrap();
+    assert_eq!(
+        record.flags.preemption_outcome().unwrap(),
+        PreemptionOutcome::Terminate
+    );
+    assert_ne!(record.batch_start_deadline_unix_ms, 0);
+}
+
+#[test]
+fn vivid_only_runs_sandboxes() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let (api, key) = start(&log, true);
+    for kind in ["image-build", "function", "workflow"] {
+        let (status, body) = post_json(
+            api.local_addr(),
+            key.as_deref(),
+            &format!(r#"{{"kind":"{kind}","runtime":"vivid"}}"#),
+        );
+        assert_eq!(status, 501, "{body}");
+        assert!(
+            body.contains("vivid") && body.contains("sandboxes only"),
+            "{body}"
+        );
+    }
+    for (path, payload) in [
+        (
+            "/v1/functions",
+            r#"{"name":"f","image":"img","queue_object_id":1,"runtime":"vivid"}"#,
+        ),
+        ("/v1/workflows", r#"{"name":"w","runtime":"vivid"}"#),
+    ] {
+        let (status, body) = send(
+            api.local_addr(),
+            "POST",
+            path,
+            key.as_deref(),
+            "application/json",
+            payload,
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("vivid") && body.contains("sandboxes only"),
+            "{body}"
+        );
+    }
+    let (status, body) = send(
+        api.local_addr(),
+        "POST",
+        "/v1/workflows",
+        key.as_deref(),
+        "application/json",
+        r#"{"name":"w"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = send(
+        api.local_addr(),
+        "PATCH",
+        "/v1/workflows/w",
+        key.as_deref(),
+        "application/json",
+        r#"{"runtime":"vivid"}"#,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("vivid") && body.contains("sandboxes only"),
+        "{body}"
+    );
+}
+
+#[test]
+fn vivid_aliases_and_ingress_refused_for_tenant_and_admin() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let (api, key) = start(&log, true);
+    let (status, body) = post_json(api.local_addr(), key.as_deref(), r#"{"runtime":"vivid"}"#);
+    assert_eq!(status, 201, "{body}");
+    let id = job_id_of(&body);
+    for auth in [key.as_deref(), Some("fleet-admin")] {
+        for (method, path, payload, feature) in [
+            (
+                "PUT",
+                "/v1/aliases/test",
+                format!(r#"{{"tenant_id":1,"job_id":"{id}"}}"#),
+                "alias",
+            ),
+            (
+                "POST",
+                "/v1/ingress/routes",
+                format!(
+                    r#"{{"tenant_id":1,"hostname":"test.apps.rvisor.local","job_id":"{id}","port":8080}}"#
+                ),
+                "ingress",
+            ),
+            (
+                "POST",
+                "/v1/ingress/routes",
+                format!(
+                    r#"{{"tenant_id":1,"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc","replicas":[{{"job_id":"{id}","endpoint":"localhost"}}]}}}}"#
+                ),
+                "ingress",
+            ),
+        ] {
+            let (status, body) = send(
+                api.local_addr(),
+                method,
+                path,
+                auth,
+                "application/json",
+                &payload,
+            );
+            assert_eq!(status, 400, "{path}: {body}");
+            assert!(
+                body.contains("vivid") && body.contains(feature),
+                "{path}: {body}"
+            );
+        }
+    }
+}

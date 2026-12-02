@@ -141,6 +141,16 @@ impl MockWorker {
                             message: format!("{status:?}"),
                         })
                     }
+                    WorkerMessage::ExecRequest(req) if req.exec.argv == ["hostname"] => {
+                        WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
+                            job_id: req.job_id,
+                            result: rvisor_protocol::WardenExecResult::Exited {
+                                exit_code: 0,
+                                stdout: req.job_id.to_string().into_bytes(),
+                                stderr: Vec::new(),
+                            },
+                        })
+                    }
                     WorkerMessage::TerminateRequest(req) => {
                         terms.lock().unwrap().push(req);
                         let status = on_term
@@ -2844,4 +2854,130 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
             "order {order:?}: M2 owned"
         );
     }
+}
+
+#[test]
+fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
+    let stack = Stack::start_with(true);
+    let (status, body) = stack.post_as(KEY_A, "/v1/sandboxes", r#"{"runtime":"vivid"}"#);
+    assert_eq!(status, 201, "{body}");
+    let id = job_id_of(&body);
+    stack.run(id, 1);
+    let path = format!("/v1/sandboxes/{id}");
+    let (status, body) = stack.post_as(KEY_A, &format!("{path}/exec"), r#"{"cmd":["hostname"]}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!(r#""stdout":"{id}""#)), "{body}");
+    let checkpoint = |message: &str| {
+        assert!(
+            message.contains("vivid") && message.contains("cannot be checkpointed yet"),
+            "{message}"
+        );
+    };
+    for (path, request) in [
+        (format!("{path}/snapshot"), "{}".into()),
+        (format!("{path}/snapshot"), r#"{"mode":"stop"}"#.into()),
+        (format!("{path}/snapshot"), r#"{"mode":"template"}"#.into()),
+        (format!("{path}/snapshot"), r#"{"mode":"pass"}"#.into()),
+        (format!("{path}/fork"), "{}".into()),
+        (
+            format!("{path}/exec"),
+            r#"{"cmd":["true"],"snapshot":true}"#.into(),
+        ),
+        (
+            "/v1/sandboxes".into(),
+            format!(r#"{{"mode":"resume","job_id":"{id}"}}"#),
+        ),
+    ] {
+        let (status, body) = stack.post_as(KEY_B, &path, &request);
+        assert_eq!(status, 404, "{path}: {body}");
+        let (status, body) = stack.post_as(KEY_A, &path, &request);
+        assert_eq!(status, 400, "{path}: {body}");
+        checkpoint(&body);
+    }
+    let conn = ClientConn::connect(
+        stack.api.rpc_addr().unwrap(),
+        ClientConnectConfig::default(),
+    )
+    .unwrap();
+    let client = EdgeServiceClient::new(conn);
+    let opts = CallOptions::with_auth(KEY_A).with_deadline(Duration::from_secs(5));
+    for mode in [RpcSnapshotMode::Fork, RpcSnapshotMode::Stop] {
+        let err = client
+            .snapshot_sandbox(
+                &SnapshotSandboxRequest {
+                    job_shard: id.shard,
+                    job_seq: id.sequence,
+                    mode,
+                },
+                &opts,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, StatusCode::InvalidArgument);
+        checkpoint(&err.message);
+    }
+    let err = client
+        .restore_sandbox(
+            &RestoreSandboxRequest {
+                request_id: [7; 16],
+                manifest_digest: MANIFEST,
+                mode: RestoreMode::Resume,
+                job_shard: id.shard,
+                job_seq: id.sequence,
+                tier: RpcTier::Spot,
+                preemption: RpcPreemption::Terminate,
+                wait_ready: false,
+                cpu_millis: 0,
+                memory_mib: 0,
+                name: String::new(),
+            },
+            &opts,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    checkpoint(&err.message);
+    assert!(stack.worker.snapshots.lock().unwrap().is_empty());
+    assert_eq!(stack.log.list_jobs().len(), 1);
+    assert_eq!(stack.log.query_job(id).state, JobState::Running);
+}
+
+#[test]
+fn vivid_terminate_and_exit_release_tenant_quota() {
+    let stack = Stack::start_with(true);
+    let mut tenant = TenantRecord::new(30, "quota", TenantQuotaMode::HomeShard);
+    tenant.on_demand = TierQuota::new(1, 100, 512);
+    let registry = stack.api.tenants();
+    registry.create_tenant(tenant).unwrap();
+    let key = registry.issue_api_key(30, "create").unwrap().plaintext_key;
+    let create = || stack.post_as(&key, "/v1/sandboxes", r#"{"runtime":"vivid"}"#);
+    let (status, body) = create();
+    assert_eq!(status, 201, "{body}");
+    let id = job_id_of(&body);
+    let (status, body) = create();
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("concurrent_jobs"), "{body}");
+    stack.run(id, 1);
+    let (status, body) = stack.post_as(&key, &format!("/v1/sandboxes/{id}/terminate"), "{}");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(stack.worker.terminates.lock().unwrap()[0].job_id, id);
+    stack
+        .log
+        .append_exit(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: id,
+                reason: ExitReason::Killed,
+                worker_id: WORKER,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_001,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+        )
+        .unwrap();
+    let (status, body) = create();
+    assert_eq!(status, 201, "{body}");
+    assert_ne!(job_id_of(&body), id);
 }

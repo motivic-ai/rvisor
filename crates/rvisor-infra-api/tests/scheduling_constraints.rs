@@ -169,17 +169,27 @@ fn invalid_constraints_and_legacy_conflicts_return_400() {
 }
 
 #[test]
-fn rustvm_runtime_returns_501_and_unknown_runtime_returns_400() {
+fn vivid_accepts_constraints_while_rustvm_and_unknown_runtimes_are_refused() {
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let api = start_server(&log);
     let addr = api.local_addr();
 
-    for runtime in ["rustvm", "vivid"] {
-        let (status, body) = post_json(addr, &format!(r#"{{"runtime":"{runtime}"}}"#));
-        assert_eq!(status, 501, "body={body}");
-        assert!(body.contains("unsupported_runtime"), "body={body}");
-        assert!(body.contains(runtime), "body={body}");
-    }
+    let (status, body) = post_json(addr, r#"{"runtime":"rustvm"}"#);
+    assert_eq!(status, 501, "body={body}");
+    assert!(
+        body.contains("unsupported_runtime") && body.contains("rustvm"),
+        "{body}"
+    );
+
+    let (status, body) = post_json(addr, r#"{"runtime":"vivid","vcpus":1.5}"#);
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        log.query_job(job_id_of(&body))
+            .create_request
+            .unwrap()
+            .cpu_millis,
+        1500
+    );
 
     let (status, body) = post_json(addr, r#"{"runtime":"unknown-rt"}"#);
     assert_eq!(status, 400, "body={body}");
