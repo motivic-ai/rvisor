@@ -1500,6 +1500,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-data",
 ]
@@ -1619,6 +1620,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
 ]
 
