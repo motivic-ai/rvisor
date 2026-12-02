@@ -4212,7 +4212,7 @@ for more than the stack holds and has up to 25,572 queued.
 - An earlier attempt at this grid, the same command earlier that day, stopped in its calibration: in the step at
   1,700 events per second, 170 s into the stack's life, 259 terminates were answered `409` with code `stale_term`
   and the cleanup could not terminate 2,739 sandboxes. It did not happen in this grid, and its output is not part
-  of this record.
+  of this record. What it was is in the follow-up below.
 
 ### What Is Decided vs Open
 
@@ -4232,8 +4232,9 @@ for more than the stack holds and has up to 25,572 queued.
   sandboxes have to leave it or be paged.** At these write rates one minute takes the `base` list from 32 to 33 ms
   to 73 to 75 ms and a viewer polling every 2 s reads 145 to 146 MB a minute. The harness reads the unpaged route
   only.
-- **Open: `stale_term` on terminate** (one occurrence, above, not reproduced), and why cleanup after `res-100k`
-  failed in two runs of three.
+- **Explained in the follow-up below: `stale_term` on terminate, and the failed cleanup after `res-100k`.** Both
+  are null workers that fenced themselves after their lease renewals went unanswered. Why the scheduler does not
+  answer is open (#2198).
 - **Nothing is decided from the difference between this grid and the first.** The rates differ and so does the
   day. Each grid's own tables stand for the stack they measured.
 
@@ -4241,7 +4242,106 @@ for more than the stack holds and has up to 25,572 queued.
 
 - The paged list (#1442), a browser, a real worker, a second machine, TLS, or arm64.
 - More than three runs per cell, or runs on an idle machine.
-- The held rate on another day: one calibration is in this record.
+- The held rate on another day: one calibration is in this record. The follow-up below has five more, between
+  1,546.6 and 1,840.0.
+
+### Follow-up, 2026-12-02: `stale_term` is the null workers fencing themselves
+
+The two things this record left open have one cause, and it changes how the calibration is to be read.
+
+- **Commit:** `2af80bcf`: `main` at `15d3ac2a` plus the commit that makes `rvisor-bench null-worker` print its lease
+  events and refusals to stderr (#2199; the frames it sends are unchanged). The harness is #2161's.
+- **Command:** `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p rvisor-infra-scheduler -p
+  rvisor-infra-data -p rvisor-worker`, then `bash crates/rvisor-bench/dashboard_load/grid.sh --calibrate
+  target/release <out> 3 res-100k`, three times back to back (grids 4, 5 and 6 of that day), then
+  `grep -h " self_fence cause=" <out>/*.logs/rvisor-bench-null-worker-*.err`.
+- **Toolchain and profile:** `rustc 1.100.0`, release.
+- **Machine:** the same as above (Intel Xeon 6975P-C, 192 threads, 372 GiB, Ubuntu 24.04, x86-64), shared: load
+  average 11 to 17 at the start of each step, 62 at the start of grid 6's calibration.
+- **Stack:** one API, one scheduler (one voter), eight null workers; lease 30,000 ms and fence margin 5,000 ms, the
+  scheduler's defaults, as each worker's join line records. A worker renews 12,500 ms after a grant and retries;
+  when 25,000 ms pass without a grant it fences itself, forgets its jobs, and refuses every later terminate, which
+  the API answers as `409 stale_term`.
+
+| step | last held rate | exit | workers that fenced | at, ms since the worker started | renewals pending | jobs dropped each |
+|---|---|---|---|---|---|---|
+| grid 4, calibration | 1,546.6/s, failed at 1,600 | 1 | 3 of 8 | 162,501 to 164,501 | 7, 8, 10 | 736 to 767 |
+| grid 5, calibration | 1,680.2/s | 0 | none | | | |
+| grid 5, `res-100k` run 1 | | 1 | 8 of 8 | 100,000 (one at 100,001) | 7 each | 12,431 to 12,554 |
+| grid 5, `res-100k` run 2 | | 1 | 8 of 8 | 125,000 (one at 125,001) | 7 each | 3,607 to 3,710 |
+| grid 5, `res-100k` run 3 | | 1 | 8 of 8 | 125,000 to 129,001 | 7 to 9 | 4,958 to 5,513 |
+| grid 6, calibration | 1,646.0/s, failed at 1,700 | 1 | 8 of 8 | 175,001, all | 7 each | 1,224 to 1,299 |
+
+In every fence the last grant is exactly 25,000 ms old. In grid 4's calibration the harness counted `409
+stale_term` on 426 terminates of the churn, from second 157 of its window, and on 2,822 of the cleanup, and nothing
+else failed. Two grids run just before these, without the diagnostics, gave calibrations of 1,840.0/s (exit 0) and
+1,805.6/s (a failed step) and `res-100k` runs that exited 0, 1 and 1; they have no workers' side and are here only
+for their rates.
+
+**What is decided from it**
+
+- The `stale_term` of the earlier attempt and the failed cleanups after `res-100k` are this: workers whose leases
+  ran out with seven or more renewals unanswered. It is not a defect of the harness or of the terminate route.
+- **A failed calibration step is not by itself a write-path limit.** Of the five calibrations since this record's
+  own, three ended in a failed step, and the two of those that have the workers' side were a fence. The held
+  rates of the six, on one machine, are 1,546.4, 1,840.0, 1,805.6, 1,546.6, 1,680.2 and 1,646.0, so "about 1,550
+  per second" above is what one run held and not a property of the stack. A calibration is to be read with the
+  workers' stderr before its rate is used.
+- The `res-100k` cell cannot be run clean on this stack as it is: all eight workers fenced in all three runs with
+  the diagnostics.
+- **Open, with control (#2198):** what keeps the scheduler from answering a renewal for 12,500 ms at these loads,
+  whether a real worker fences at the same point (by reading only, it has the same timers), and what should
+  happen to the jobs of a worker that has fenced.
+
+<details>
+<summary>Raw output: every `self_fence` line of the six steps (stack 2af80bcf, click to expand)</summary>
+
+```text
+=== grid 4, calibration ===
+null-worker 3: t_ms=164501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=8 last_renew_ago_ms=499 dropped_jobs=767
+null-worker 6: t_ms=162501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=742
+null-worker 8: t_ms=164501 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=10 last_renew_ago_ms=1320 dropped_jobs=736
+=== grid 5, calibration ===
+(no self_fence line)
+=== grid 5, res-100k run 1 ===
+null-worker 1: t_ms=100000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12550
+null-worker 2: t_ms=100000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12554
+null-worker 3: t_ms=100000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12492
+null-worker 4: t_ms=100001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12539
+null-worker 5: t_ms=100000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12431
+null-worker 6: t_ms=100000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12493
+null-worker 7: t_ms=100000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12453
+null-worker 8: t_ms=100000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=12487
+=== grid 5, res-100k run 2 ===
+null-worker 1: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3612
+null-worker 2: t_ms=125001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3639
+null-worker 3: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3616
+null-worker 4: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3607
+null-worker 5: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3656
+null-worker 6: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3710
+null-worker 7: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3669
+null-worker 8: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3611
+=== grid 5, res-100k run 3 ===
+null-worker 1: t_ms=127000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=5224
+null-worker 2: t_ms=127001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=5139
+null-worker 3: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=5512
+null-worker 4: t_ms=127001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=9 last_renew_ago_ms=499 dropped_jobs=5139
+null-worker 5: t_ms=129001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=8 last_renew_ago_ms=1385 dropped_jobs=4958
+null-worker 6: t_ms=127000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=5190
+null-worker 7: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=5513
+null-worker 8: t_ms=129000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=8 last_renew_ago_ms=1467 dropped_jobs=4969
+=== grid 6, calibration ===
+null-worker 1: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1258
+null-worker 2: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1257
+null-worker 3: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1247
+null-worker 4: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1224
+null-worker 5: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1299
+null-worker 6: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1242
+null-worker 7: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1230
+null-worker 8: t_ms=175001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1255
+```
+
+</details>
 
 <details>
 <summary>Raw output: the calibration, the grid's log, and `report.py` for the 27 runs (harness and stack 8cb92c5a, click to expand)</summary>
