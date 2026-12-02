@@ -2258,6 +2258,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (release, gate) = mpsc::channel::<()>();
         let (reader_done, drained) = mpsc::channel();
+        const QUEUED: Duration = Duration::from_millis(2);
         let worker = thread::spawn(move || {
             let mut stderr = GatedStderr {
                 bytes: Vec::new(),
@@ -2309,18 +2310,22 @@ mod tests {
                 &WorkerMessage::SpawnBatch(SpawnBatch {
                     leader_term: LeaderTerm(1),
                     lease_term: LeaseTerm(3),
-                    items: vec![sample_item(1, 1, 1, 100, 64)],
+                    items: vec![sample_item(1, 1, 1, 100, 64), sample_item(2, 2, 1, 100, 64)],
                 }),
             )
             .unwrap();
-            assert!(matches!(
-                read_post_join(&mut cp).1,
-                WorkerMessage::SpawnAdmitReply(_)
-            ));
-            assert!(matches!(
-                read_post_join(&mut cp).1,
-                WorkerMessage::SpawnReadyEvent(_)
-            ));
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_post_join(&mut cp).1,
+                    WorkerMessage::SpawnAdmitReply(_)
+                ));
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_post_join(&mut cp).1,
+                    WorkerMessage::SpawnReadyEvent(_)
+                ));
+            }
             write_frame(
                 &mut cp,
                 42,
@@ -2339,9 +2344,10 @@ mod tests {
                 matches!(message, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::StaleTerm)
             );
 
-            // The three prior flushes sent admit, delayed ready (timer), and stale terminate.
-            // Neither renewal response generates output. Wait for reader EOF while stderr
-            // still holds the main loop, so exactly one frame is behind 43 and none behind 44.
+            // The prior flushes sent two admits, two delayed readies (timer) and the stale
+            // terminate. Neither renewal response generates output. Wait for reader EOF while
+            // stderr still holds the main loop, so exactly one frame is behind 43 and none
+            // behind 44, and hold it a little longer so both have waited a measurable time.
             for id in [43, 44] {
                 write_frame(
                     &mut cp,
@@ -2358,6 +2364,7 @@ mod tests {
             }
             cp.shutdown(Shutdown::Write).unwrap();
             drained.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(QUEUED);
             (received, cp)
         }));
         // However the peer fared, the gate opens, the connection ends and the worker is joined.
@@ -2384,8 +2391,12 @@ mod tests {
                 )),
                 "{line}"
             );
+            let waited = line.split(" inbound_wait_ms=").nth(1).unwrap();
+            let waited: u128 = waited.split(' ').next().unwrap().parse().unwrap();
+            assert!(waited >= QUEUED.as_millis(), "{line}");
         }
-        assert!(stderr.contains(" exit path=control_closed active_jobs=1 error=-\n"));
+        assert_eq!(received, 5);
+        assert!(stderr.contains(" exit path=control_closed active_jobs=2 error=-\n"));
         assert!(stderr.contains(
             " refusals SelfFenced=0 LeaseTerm=1 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n"
         ));

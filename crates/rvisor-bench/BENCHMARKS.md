@@ -7890,7 +7890,7 @@ cleanup: ok (terminated=36043/36043, remaining=0, in_doubt=0, errors=0)
 
 Three more runs of the `res-100k` cell on the same day, each three grids back to back, to find where a renewal's
 answer spends the time the follow-up above could not place. Two of the runs print, on each fence line, how long
-the last frame the worker handled had waited and what was queued behind it: zero and nothing on all 57. The third
+the last frame the worker handled had waited and what was queued behind it: both fields print 0 on all 57. The third
 run's scheduler could report its reader's waits: in each of its three calibrations, before the first renewal the
 line reports for a worker, the reader had spent 26.8 to 42.6 s in all waiting for room in that worker's full
 session backlog. No run here ran `res-100k` with that scheduler line, and none isolates the dashboard's reads.
@@ -7926,9 +7926,9 @@ session backlog. No run here ran `res-100k` with that scheduler line, and none i
   many frames the reader had counted that the main loop had not yet taken, which can include one it has not
   queued yet. Both are a sample of one frame. A fence that a timer fires carries the sample of the last
   control-plane frame handled, however long ago that was, or the initial zeros; a fence inside a reply's handler
-  carries that reply's. `sent_frames` is cumulative: the frames handed to a flush towards the scheduler since the
-  join, renewals included, counted before the batch is encoded and written, and a line carries the count before
-  the flush that follows it.
+  carries that reply's; both print `cause=lease_expired`, so the line does not say which it was. `sent_frames`
+  is cumulative: the frames handed to a flush towards the scheduler since the join, renewals included, counted
+  before the batch is encoded and written, and a line carries the count before the flush that follows it.
 - **The scheduler's fifth line** (#2394): one reader thread per worker takes frames off the socket in order,
   answers a renewal itself, and hands every other frame to that worker's session thread through a queue of 4,096
   frames, waiting when it is full. The reader sums the time it waited for room, and the frames it handed over that
@@ -7993,10 +7993,10 @@ to make the full backlog the first thing to remove, and not enough to say it is 
   waited. Run C had the line and ran no `res-100k` step, on a busy host (load 19.7, 38.1 and 47.1 at its
   calibrations' starts), at a scheduler head that was not yet on `main`.
 - The 57 zero samples of runs B and C are consistent with the worker handling frames promptly and do not prove
-  it: each is the last frame handled before a timer fired.
+  it: each is the inbound sample printed at a fence, in whole milliseconds.
 - The order of events across processes. By the watcher's stamps the first line of each worker appeared 8 to 22 s
   after the fences; that compares two clocks and an uncommitted watcher, and the scheduler queues the line for a
-  separate writer after it has answered.
+  separate writer after the renewal's handler has queued its reply.
 - The fifth line sums only the reader's waits for room. It does not time a renewal that is late with the backlog
   not full, the reply's way back, or one request.
 - "Frames divided by wait" (127 to 179 a second on the first lines) is a ratio on the reader's side: the frames it
