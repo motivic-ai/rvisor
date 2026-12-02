@@ -1697,6 +1697,186 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
 }
 
 // ---------------------------------------------------------------------------
+// A writable root on plain and quota images; overlayfs and EROFS in the guest
+// ---------------------------------------------------------------------------
+
+fn guest_failure(mut machine: Arm64Machine, what: &str) -> ! {
+    let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+    let exit = machine.stop();
+    panic!("{what} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}");
+}
+
+/// Boots the Linux fixture on `rootfs_file` with a shell on `hvc0`, types `script`, waits for
+/// `done` in the shell's output, reboots, and returns everything the console printed.
+fn run_guest_script(image_path: &Path, rootfs_file: File, script: &str, done: &[u8]) -> String {
+    let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+    let block =
+        Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
+    let mut kernel = File::open(image_path).expect("open Image");
+
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(
+        MachineConfig {
+            ram_bytes: GUEST_RAM_BYTES,
+            vcpus: 1,
+            extra_cmdline: String::from("init=/sbin/vivid-init"),
+            console: ConsoleConfig {
+                output_capacity: 64 * 1024,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(block),
+            output_capacity: 0,
+            agent_channel: None,
+            extra: Default::default(),
+        },
+        &mut kernel,
+    )
+    .expect("Arm64Machine::start (guest script)");
+
+    if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + LINUX_BOOT_DEADLINE) {
+        guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+    }
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+        guest_failure(machine, "guest shell prompt did not appear");
+    }
+    write_all_console_input(&machine, script.as_bytes(), deadline);
+    if !machine.wait_console(done, deadline) {
+        guest_failure(machine, "guest script did not finish");
+    }
+    let reset_deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+    if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
+        guest_failure(machine, "reboot -f did not reset the machine");
+    }
+    let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    machine.stop();
+    text
+}
+
+fn find_tune2fs() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RVISOR_VIVID_TUNE2FS") {
+        return Some(PathBuf::from(path));
+    }
+    ["/usr/sbin/tune2fs", "/sbin/tune2fs", "/usr/bin/tune2fs"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// The read-only-compatible feature word of an ext4 image's superblock.
+fn ext4_ro_compat_features(image: &Path) -> u32 {
+    let mut word = [0u8; 4];
+    let mut file = File::open(image).expect("open ext4 image");
+    file.seek(SeekFrom::Start(1024 + 0x64))
+        .expect("seek to the superblock");
+    file.read_exact(&mut word).expect("read the feature word");
+    u32::from_le_bytes(word)
+}
+
+/// The Linux guest's root is mounted read-write and a file created there is written, synced and
+/// read back, on the fixture's image and on a copy given the ext4 quota and project features.
+#[test]
+fn linux_root_is_writable_on_plain_and_quota_images() {
+    const EXT4_RO_COMPAT_QUOTA: u32 = 0x0100;
+    const EXT4_RO_COMPAT_PROJECT: u32 = 0x2000;
+    // The shell echoes what is typed; the quotes keep the end marker out of that echo.
+    const SCRIPT: &str = "while read d m f o r; do [ \"$m\" = / ] && echo \"WP-MOUNT=$o\"; \
+        done < /proc/mounts; echo wp-data-$((6*7)) | dd of=/wprobe conv=fsync 2>/dev/null; \
+        echo \"WP-DD=$?\"; echo \"WP-READ=$(cat /wprobe)\"; echo WP\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let check = |what: &str, text: &str| {
+        for needle in ["WP-MOUNT=rw", "WP-DD=0", "WP-READ=wp-data-42"] {
+            assert!(
+                text.contains(needle),
+                "{what}: the guest did not print {needle}\n--- hvc0 ---\n{text}"
+            );
+        }
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-plain");
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"WP-DONE");
+    check("plain image", &text);
+
+    let Some(tune2fs) = find_tune2fs() else {
+        eprintln!(
+            "skipping the quota half of the writable-root test: no tune2fs found \
+             (set RVISOR_VIVID_TUNE2FS)"
+        );
+        return;
+    };
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-quota");
+    let image = tmp.path().join("rootfs.ext4");
+    let out = std::process::Command::new(&tune2fs)
+        .args(["-O", "quota,project"])
+        .arg(&image)
+        .output()
+        .expect("run tune2fs");
+    assert!(
+        out.status.success(),
+        "tune2fs -O quota,project failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let features = ext4_ro_compat_features(&image);
+    assert_eq!(
+        features & (EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT),
+        EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT,
+        "the image does not have the quota and project features ({features:#x})"
+    );
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"WP-DONE");
+    check("image with the quota and project features", &text);
+}
+
+/// The Linux guest mounts an overlay whose writes land in the upper and leave the lower alone,
+/// and has EROFS among its filesystems.
+#[test]
+fn linux_guest_has_overlayfs_and_erofs() {
+    // An overlay of a tmpfs upper over a directory of the root: a file is read through it,
+    // a write to it lands in the upper, and the lower keeps its last line. EROFS has no
+    // image here to mount, so the check is that the guest kernel registered it.
+    const SCRIPT: &str = "mkdir /tmp/u /tmp/w /tmp/m; \
+        mount -t overlay overlay -o lowerdir=/sbin,upperdir=/tmp/u,workdir=/tmp/w /tmp/m; \
+        echo \"OV-MNT=$?\"; echo \"OV-LOWER=$(head -n 1 /tmp/m/vivid-init)\"; \
+        echo ov-data-$((6*7)) >> /tmp/m/vivid-init; \
+        echo \"OV-UPPER=$(tail -n 1 /tmp/u/vivid-init)\"; \
+        echo \"OV-ROOT=$(tail -n 1 /sbin/vivid-init)\"; \
+        while read a b; do [ \"$a\" = erofs ] && echo \"FS-BLOCK=$a\"; done < /proc/filesystems; \
+        echo OV\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "overlay");
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"OV-DONE");
+    for needle in [
+        "OV-MNT=0",
+        "OV-LOWER=#!/bin/sh",
+        "OV-UPPER=ov-data-42",
+        "OV-ROOT=exec /bin/sh",
+        "FS-BLOCK=erofs",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Test 10: Pause stops every vCPU and device and resume continues
 // ---------------------------------------------------------------------------
 
