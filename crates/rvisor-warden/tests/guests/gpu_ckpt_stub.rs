@@ -80,6 +80,14 @@ fn run_probe_gpu_open() -> ! {
 }
 
 fn run_init(mode: &str) -> ! {
+    if mode == "fork-gpu-open" {
+        let status = process::Command::new("/bin/init")
+            .arg("child-gpu-open")
+            .status()
+            .expect("spawn child");
+        process::exit(status.code().unwrap_or(1));
+    }
+
     let _held = if mode == "hold-gpu-fd" {
         Some(
             OpenOptions::new()
@@ -104,6 +112,12 @@ fn run_init(mode: &str) -> ! {
 
     println!("READY");
     let _ = io::stdout().flush();
+
+    if mode == "child-gpu-open" {
+        let _opened = fs::File::open("/dev/nvidiactl");
+        println!("CHILD_OPEN_RETURNED");
+        process::exit(0);
+    }
 
     if mode == "open-after-ready" {
         fs::File::open("/dev/nvidiactl").expect("open GPU control device");

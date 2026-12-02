@@ -41,7 +41,7 @@ use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
     LiveSnapshotter, RunningSandbox, SNAPSHOT_TEARDOWN_TIMEOUT, SandboxCompletion,
-    ensure_host_initialized, monotonic_nanos, now_unix_ms,
+    abandon_gpu_broker, ensure_host_initialized, monotonic_nanos, now_unix_ms,
 };
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
@@ -546,20 +546,31 @@ fn report_manifest_start_failure(server: &WardenControlServer, err: &WardenError
 }
 
 fn write_restore_diagnostic(message: String) {
-    // A full stderr pipe may hold one writer across subsequent start attempts.
-    static WRITER: Mutex<()> = Mutex::new(());
-    let (done, written) = mpsc::channel::<()>();
-    if thread::Builder::new()
-        .spawn(move || {
-            if let Ok(_guard) = WRITER.try_lock() {
-                let _ = std::io::stderr().write_all(message.as_bytes());
-            }
-            drop(done);
-        })
-        .is_ok()
+    type Diagnostic = (String, mpsc::Sender<()>);
+    static WRITER: Mutex<Option<mpsc::SyncSender<Diagnostic>>> = Mutex::new(None);
+    let (done, written) = mpsc::channel();
     {
-        let _ = written.recv_timeout(Duration::from_millis(200));
+        let mut writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<Diagnostic>(16);
+            let worker = thread::Builder::new()
+                .name("restore-diagnostics".into())
+                .spawn(move || {
+                    for (message, done) in rx {
+                        let _ = std::io::stderr().write_all(message.as_bytes());
+                        let _ = done.send(());
+                    }
+                });
+            if worker.is_err() {
+                return;
+            }
+            *writer = Some(tx);
+        }
+        if writer.as_ref().unwrap().try_send((message, done)).is_err() {
+            return;
+        }
     }
+    let _ = written.recv_timeout(Duration::from_millis(200));
 }
 
 fn exit_restore_teardown(message: String) {
@@ -700,7 +711,6 @@ fn start_sandbox_from_manifest(
                 || report_manifest_start_failure(server, err, &timing),
                 exit_restore_teardown,
                 || {
-                    fence_gpu_proxy(&sandbox.installed_gpus_weak());
                     let _ = sandbox.send_sigkill();
                     drop(sandbox);
                 },
@@ -983,25 +993,17 @@ impl SnapshotRunner {
 
 type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
 
-fn fence_gpu_proxy(installed_gpus: &Option<Weak<InstalledSandboxGpus>>) {
-    #[cfg(target_os = "linux")]
-    if let Some(gpus) = installed_gpus.as_ref().and_then(Weak::upgrade)
-        && let Some(proxy) = gpus.nvidia_proxy()
-    {
-        proxy.trigger_lease_fence();
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = installed_gpus;
-}
-
 fn fence_and_terminate_sandbox(
+    executor: &GuestExecutor,
     installed_gpus: &Option<Weak<InstalledSandboxGpus>>,
     terminate_tx: &mpsc::Sender<MonitorEvent>,
 ) {
-    fence_gpu_proxy(installed_gpus);
+    // The monitor must see the forced termination before guest completion.
     let _ = terminate_tx.send(MonitorEvent::Command(ControlCommand::Terminate(
         WardenTerminate { grace_ms: 0 },
     )));
+    executor.kill_all();
+    abandon_gpu_broker(installed_gpus);
 }
 
 /// Take the snapshot `request` asks for and `reply` once. A `Stop`/`Move` snapshot
@@ -1040,7 +1042,7 @@ fn take_snapshot(
                 match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                     Ok(()) => err.message,
                     Err(resume_err) => {
-                        fence_and_terminate_sandbox(installed_gpus, terminate_tx);
+                        fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
                         format!("{}; rollback {resume_err}", err.message)
                     }
                 }
@@ -1059,7 +1061,7 @@ fn take_snapshot(
                 let out = match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                     Ok(()) => wire_error(&err),
                     Err(resume_err) => {
-                        fence_and_terminate_sandbox(installed_gpus, terminate_tx);
+                        fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
                         (
                             warden_error_codes::SNAPSHOT_FAILED,
                             truncate_wire_error(
@@ -1117,7 +1119,7 @@ fn take_snapshot(
             Ok(message) => match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                 Ok(()) => reply(Ok(message)),
                 Err(resume_err) => {
-                    fence_and_terminate_sandbox(installed_gpus, terminate_tx);
+                    fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
                     reply(Err((
                         warden_error_codes::SNAPSHOT_FAILED,
                         truncate_wire_error(&resume_err, MAX_WIRE_ERROR_BYTES),
@@ -1127,7 +1129,7 @@ fn take_snapshot(
             Err(snap_err) => match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                 Ok(()) => reply(Err(wire_error(&snap_err))),
                 Err(resume_err) => {
-                    fence_and_terminate_sandbox(installed_gpus, terminate_tx);
+                    fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
                     reply(Err((
                         warden_error_codes::SNAPSHOT_FAILED,
                         truncate_wire_error(
@@ -1439,6 +1441,24 @@ mod tests {
     use rvisor_kernel_abi::signal::SIGTERM;
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_sys::RunLoopError;
+    use std::sync::atomic::AtomicU64;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("rvisor-ctrl-test-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn gpu_teardown_reports_once_after_completion() {
@@ -1529,6 +1549,44 @@ mod tests {
                 .code()
         });
         assert_eq!(statuses, [Some(1), Some(1)], "closed and full stderr");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_stderr_keeps_queued_restore_diagnostics_in_order() {
+        use std::process::Command;
+
+        const CHILD: &str = "RVISOR_TEST_RESTORE_DIAGNOSTICS";
+        const SECOND: &str = "rvisor-warden: GPU checkpoint resume took 3 ms\n";
+        if std::env::var_os(CHILD).is_some() {
+            let tmp = TempDir::new();
+            let server = WardenControlServer::bind(tmp.0.join("control.sock")).unwrap();
+            let stderr = std::io::stderr().lock();
+            // Hold the writer at stderr so both following reports are queued.
+            write_restore_diagnostic("prior report\n".into());
+            report_manifest_start_failure(&server, &WardenError::Gpu("first".into()), "");
+            write_restore_diagnostic(SECOND.into());
+            drop(stderr);
+            write_restore_diagnostic(String::new());
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "control::tests::healthy_stderr_keeps_queued_restore_diagnostics_in_order",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!(
+                "prior report\nrvisor-warden: start from manifest failed: GPU setup failed: first\n{SECOND}"
+            )
+        );
     }
 
     #[test]
@@ -1627,29 +1685,11 @@ mod tests {
     #[test]
     fn guest_ready_suppressed_after_stop_snapshot_committed() {
         use std::os::unix::net::UnixStream;
-        use std::sync::atomic::AtomicU64;
 
         use rvisor_protocol::{
             BlobClass, BlobId, BlobTag, HashAlgorithm, WardenControlMessage, WardenStatus,
         };
         use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
-
-        struct TempDir(PathBuf);
-        impl TempDir {
-            fn new() -> Self {
-                static SEQ: AtomicU64 = AtomicU64::new(0);
-                let n = SEQ.fetch_add(1, Ordering::Relaxed);
-                let dir = std::env::temp_dir()
-                    .join(format!("rvisor-ctrl-stop-ready-{}-{n}", std::process::id()));
-                std::fs::create_dir_all(&dir).expect("create temp dir");
-                Self(dir)
-            }
-        }
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
 
         let recv = |stream: &mut UnixStream| {
             let (hdr, msg) = read_frame(stream, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
@@ -1931,7 +1971,7 @@ mod gpu_fence_tests {
         SnapshotReply,
         GateState,
         bool,
-        WardenExecResult,
+        rvisor_kernel_sys::TaskExit,
         MonitorEvent,
     ) {
         static BROKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2087,12 +2127,10 @@ mod gpu_fence_tests {
 
         let gate_state = proxy.gate().state();
         let open_ctl_fenced = matches!(proxy.open_ctl(2), Err(PassthroughError::Fenced));
-        let guest_open = sandbox.executor.exec(WardenExec {
-            argv: vec!["rvisor-gpu-checkpoint".into(), "probe-gpu-open".into()],
-            env: Vec::new(),
-            workdir: None,
-            timeout_ms: 5_000,
-        });
+        let guest_exit = sandbox
+            .task_control()
+            .wait_exit(Duration::from_secs(5))
+            .expect("failed resume must kill init");
         let term_event = term_rx
             .try_recv()
             .expect("fence_and_terminate_sandbox must send Terminate");
@@ -2106,7 +2144,7 @@ mod gpu_fence_tests {
             reply_slot.expect("take_snapshot must reply"),
             gate_state,
             open_ctl_fenced,
-            guest_open,
+            guest_exit,
             term_event,
         )
     }
@@ -2114,17 +2152,17 @@ mod gpu_fence_tests {
     fn assert_fenced_and_terminated(
         gate_state: GateState,
         open_ctl_fenced: bool,
-        guest_open: WardenExecResult,
+        guest_exit: rvisor_kernel_sys::TaskExit,
         term_event: MonitorEvent,
     ) {
         assert_eq!(gate_state, GateState::Fenced, "proxy gate must be fenced");
         assert!(open_ctl_fenced, "proxy.open_ctl must fail with Fenced");
-        assert!(
-            matches!(
-                guest_open,
-                WardenExecResult::Exited { exit_code, .. } if exit_code == Errno::EIO.raw()
-            ),
-            "fenced proxy must return EIO to guest open(/dev/nvidiactl), got {guest_open:?}"
+        assert_eq!(
+            guest_exit,
+            rvisor_kernel_sys::TaskExit::Signaled {
+                signo: rvisor_kernel_abi::signal::SIGKILL,
+                core_dump: false,
+            }
         );
         assert!(matches!(
             term_event,
@@ -2134,7 +2172,7 @@ mod gpu_fence_tests {
 
     #[test]
     fn gpu_take_snapshot_fences_proxy_on_live_resume_failure() {
-        let (reply, gate, ctl_fenced, guest_open, term) = run_fence_case(
+        let (reply, gate, ctl_fenced, guest_exit, term) = run_fence_case(
             "live-resume-fail",
             "idle",
             "0\nok: quiesce\n",
@@ -2146,12 +2184,12 @@ mod gpu_fence_tests {
             msg.contains("resume") && msg.contains("failed: live resume error"),
             "{msg}"
         );
-        assert_fenced_and_terminated(gate, ctl_fenced, guest_open, term);
+        assert_fenced_and_terminated(gate, ctl_fenced, guest_exit, term);
     }
 
     #[test]
     fn gpu_take_snapshot_fences_proxy_on_rollback_resume_failure() {
-        let (reply, gate, ctl_fenced, guest_open, term) = run_fence_case(
+        let (reply, gate, ctl_fenced, guest_exit, term) = run_fence_case(
             "rollback-resume-fail",
             "hold-gpu-fd",
             "0\nok: quiesce\n",
@@ -2167,12 +2205,12 @@ mod gpu_fence_tests {
             msg.contains("rollback") && msg.contains("failed: rollback resume error"),
             "missing rollback error: {msg}"
         );
-        assert_fenced_and_terminated(gate, ctl_fenced, guest_open, term);
+        assert_fenced_and_terminated(gate, ctl_fenced, guest_exit, term);
     }
 
     #[test]
     fn gpu_take_snapshot_fences_proxy_on_quiesce_exit1_rollback_failure() {
-        let (reply, gate, ctl_fenced, guest_open, term) = run_fence_case(
+        let (reply, gate, ctl_fenced, guest_exit, term) = run_fence_case(
             "quiesce-exit1-rollback-fail",
             "idle",
             "1\nfailed: partial quiesce\n",
@@ -2188,6 +2226,6 @@ mod gpu_fence_tests {
             msg.contains("rollback") && msg.contains("failed: resume after partial quiesce"),
             "missing rollback error: {msg}"
         );
-        assert_fenced_and_terminated(gate, ctl_fenced, guest_open, term);
+        assert_fenced_and_terminated(gate, ctl_fenced, guest_exit, term);
     }
 }

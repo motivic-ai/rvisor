@@ -496,13 +496,17 @@ impl Kernel {
         self.spawner.spawn(Arc::clone(self), task)
     }
 
-    /// Queue `SIGKILL` to every live thread group and kick every vCPU.
+    /// Publish fatal group exit, signal every live group and kick every vCPU.
     pub fn kill_all(&self, thread: &RegisteredThread) {
         let mut groups = HashSet::new();
         for t in self.tasks.alive_tasks() {
             if let Some(meta) = self.tasks.task_meta(thread, t)
                 && groups.insert(meta.thread_group)
             {
+                self.tasks.initiate_group_exit(
+                    meta.thread_group,
+                    crate::signal::encode_signal_exit_status(SIGKILL, false),
+                );
                 let _ = self.tasks.queue_group_signal(
                     meta.thread_group,
                     SIGKILL,

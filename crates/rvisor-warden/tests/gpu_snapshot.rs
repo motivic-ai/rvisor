@@ -2377,7 +2377,8 @@ mod linux_gpu_checkpoint_helper_tests {
                 image,
                 argv: vec!["/bin/init".into(), init_mode.into()],
                 env: vec!["PATH=/usr/bin:/bin".into()],
-                tty: false,
+                // The PTY drains through exit even after Terminate discards ordinary stdout.
+                tty: init_mode == "fork-gpu-open",
                 options: Default::default(),
             })
             .unwrap()
@@ -3103,6 +3104,11 @@ mod linux_gpu_checkpoint_helper_tests {
     }
 
     #[test]
+    fn forked_child_in_stopped_broker_cannot_return_to_guest() {
+        terminate_with_stopped_broker("fork-gpu-open");
+    }
+
+    #[test]
     fn escalation_during_gpu_fd_cleanup_with_stopped_broker_records_exit() {
         terminate_with_stopped_broker("hold-gpu-fd");
     }
@@ -3158,6 +3164,11 @@ mod linux_gpu_checkpoint_helper_tests {
         );
         assert!(guard.wait_timeout(timeout).success());
         broker.kill_stopped();
+        if init_mode == "fork-gpu-open" {
+            for line in lines {
+                assert_ne!(line, "CHILD_OPEN_RETURNED", "child ran after GPU open");
+            }
+        }
     }
 
     #[test]

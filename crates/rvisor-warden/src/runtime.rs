@@ -2181,9 +2181,10 @@ impl RunningSandbox {
         self.control.send_sigterm(&ctrl_thread)
     }
 
-    /// Queue `SIGKILL` to the guest thread group and kick the running vCPU.
+    /// Kill all guest groups before waking tasks blocked in the GPU broker.
     pub fn send_sigkill(&self) -> Result<bool, Errno> {
         let result = self.control.send_sigkill(&self.quiescence.register());
+        self.executor.kill_all();
         abandon_gpu_broker(&self.installed_gpus);
         result
     }
@@ -2303,6 +2304,7 @@ impl RunningSandbox {
         let breaches = Arc::clone(&self.lease_breaches);
         let console_output = Arc::clone(&self.console_output);
         let installed_gpus = self.installed_gpus.clone();
+        let executor = self.executor.clone();
         guardian.set_breach_callback(Arc::new(move |ev: &DeadlineBreachEvent| {
             breaches
                 .lock()
@@ -2310,6 +2312,7 @@ impl RunningSandbox {
                 .push(ev.clone());
             console_output.discard();
             let _ = control.send_sigkill(&quiescence.register());
+            executor.kill_all();
             abandon_gpu_broker(&installed_gpus);
         }));
         let watchdog = guardian.spawn_watchdog(max_poll_interval).map_err(|err| {
@@ -2699,9 +2702,7 @@ impl Drop for VdsoOwner {
     }
 }
 
-/// After queueing SIGKILL, wake tasks blocked in broker I/O so they see the pending kill
-/// before they can return to guest code.
-fn abandon_gpu_broker(installed_gpus: &Option<Weak<InstalledSandboxGpus>>) {
+pub(crate) fn abandon_gpu_broker(installed_gpus: &Option<Weak<InstalledSandboxGpus>>) {
     if let Some(gpus) = installed_gpus.as_ref().and_then(Weak::upgrade) {
         gpus.abandon_broker();
     }

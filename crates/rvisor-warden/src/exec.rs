@@ -70,6 +70,12 @@ impl GuestExecutor {
         }
     }
 
+    pub(crate) fn kill_all(&self) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            kernel.kill_all(&self.domain.register());
+        }
+    }
+
     pub(crate) fn exec(&self, req: WardenExec) -> WardenExecResult {
         self.exec_inner(req, None)
     }

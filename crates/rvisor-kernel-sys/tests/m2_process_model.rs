@@ -730,6 +730,37 @@ fn fork_cow_isolates_private_pages_and_keeps_map_shared_shared() {
 }
 
 #[test]
+fn kill_all_publishes_sigkill_to_every_group_before_tasks_run() {
+    let (mut env, mut init) = Env::new(ArchKind::X86_64);
+    ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+    let mut child = env.take_spawned();
+    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    ret(env.clone(&mut child, flags, 0x8000, 0, 0, 0));
+    let sibling = env.take_spawned();
+    assert_ne!(child.thread_group, init.thread_group);
+    assert_eq!(child.thread_group, sibling.thread_group);
+
+    env.kernel().kill_all(&env.thread);
+    let status = env.tasks.thread_group_exit_status(init.thread_group);
+    for task in [&init, &child, &sibling] {
+        assert!(env.tasks.is_group_exiting(task.thread_group));
+        assert_eq!(
+            env.tasks.thread_group_exit_status(task.thread_group),
+            status
+        );
+    }
+    let child_exit = env.kernel().watch_supervised_exit(child.thread_group);
+    env.exit(sibling, TaskExit::Exited(0));
+    env.exit(child, TaskExit::Exited(0));
+    let killed = TaskExit::Signaled {
+        signo: SIGKILL,
+        core_dump: false,
+    };
+    assert_eq!(child_exit.try_recv().unwrap(), killed);
+    env.teardown(init);
+}
+
+#[test]
 fn clone_thread_shares_address_space_and_sets_tids() {
     for arch in ARCHES {
         let (mut env, mut init) = Env::new(arch);
