@@ -97,6 +97,12 @@ impl ControlHandle {
         state.lifecycle.status()
     }
 
+    /// Whether a `Terminate` has been accepted, even if its command is still queued.
+    /// Takes no lock.
+    pub fn terminate_requested(&self) -> bool {
+        self.shared.terminate_requested.load(Ordering::Acquire)
+    }
+
     /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
     pub fn exit_record(&self) -> Option<ExitRecord> {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -421,6 +427,7 @@ impl WardenControlServer {
                 clients: HashMap::new(),
                 cmd_tx: Some(cmd_tx),
             }),
+            terminate_requested: AtomicBool::new(false),
             shutdown_mu: Mutex::new(false),
             shutdown_cvar: Condvar::new(),
             threads: Mutex::new(BackgroundThreads {
@@ -465,6 +472,11 @@ impl WardenControlServer {
     /// Return the current [`WardenStatus`] (`Idle`, `Running`, or `Exited`).
     pub fn status(&self) -> WardenStatus {
         self.handle().status()
+    }
+
+    /// See [`ControlHandle::terminate_requested`].
+    pub fn terminate_requested(&self) -> bool {
+        self.handle().terminate_requested()
     }
 
     /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
@@ -619,6 +631,7 @@ struct BackgroundThreads {
 struct Shared {
     config: WardenControlConfig,
     state: Mutex<ServerState>,
+    terminate_requested: AtomicBool,
     shutdown_mu: Mutex<bool>,
     shutdown_cvar: Condvar,
     threads: Mutex<BackgroundThreads>,
@@ -1101,6 +1114,7 @@ fn handle_client_message(
                     | LifecycleState::Starting { .. }
                     | LifecycleState::Running => {
                         state.last_terminate_corr_id = Some(corr_id);
+                        shared.terminate_requested.store(true, Ordering::Release);
                         if let Some(tx) = state.cmd_tx.as_ref() {
                             let _ = tx.send(ControlCommand::Terminate(term));
                         }
