@@ -2183,9 +2183,9 @@ impl RunningSandbox {
 
     /// Queue `SIGKILL` to the guest thread group and kick the running vCPU.
     pub fn send_sigkill(&self) -> Result<bool, Errno> {
+        let result = self.control.send_sigkill(&self.quiescence.register());
         abandon_gpu_broker(&self.installed_gpus);
-        let ctrl_thread = self.quiescence.register();
-        self.control.send_sigkill(&ctrl_thread)
+        result
     }
 
     pub fn discard_console_output(&self) {
@@ -2309,9 +2309,8 @@ impl RunningSandbox {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ev.clone());
             console_output.discard();
+            let _ = control.send_sigkill(&quiescence.register());
             abandon_gpu_broker(&installed_gpus);
-            let ctrl_thread = quiescence.register();
-            let _ = control.send_sigkill(&ctrl_thread);
         }));
         let watchdog = guardian.spawn_watchdog(max_poll_interval).map_err(|err| {
             WardenError::Internal(format!("failed to spawn LeaseGuardian watchdog: {err}"))
@@ -2700,8 +2699,8 @@ impl Drop for VdsoOwner {
     }
 }
 
-/// A killed sandbox does not use its card again. A guest task inside a call to a broker that
-/// has stopped answering would never see the signal, so the connection is abandoned first.
+/// After queueing SIGKILL, wake tasks blocked in broker I/O so they see the pending kill
+/// before they can return to guest code.
 fn abandon_gpu_broker(installed_gpus: &Option<Weak<InstalledSandboxGpus>>) {
     if let Some(gpus) = installed_gpus.as_ref().and_then(Weak::upgrade) {
         gpus.abandon_broker();

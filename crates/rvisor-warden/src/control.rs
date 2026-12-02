@@ -8,6 +8,7 @@
 //! atomically writes `--exit-journal <path>`, and guarantees leak-free teardown.
 
 use std::cell::Cell;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
@@ -220,7 +221,7 @@ where
                 match start_sandbox_from_manifest(args, &req, &nic, &server, &cancelled) {
                     Ok(Some(sandbox)) => break (StartIdentity::from(&req), sandbox),
                     Ok(None) => continue,
-                    Err(err) => report_manifest_start_failure(&server, &err),
+                    Err(err) => report_manifest_start_failure(&server, &err, ""),
                 }
             }
             Ok(Some(ControlCommand::Terminate(_))) => {
@@ -537,9 +538,33 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
     out
 }
 
-fn report_manifest_start_failure(server: &WardenControlServer, err: &WardenError) {
-    eprintln!("rvisor-warden: start from manifest failed: {err}");
+fn report_manifest_start_failure(server: &WardenControlServer, err: &WardenError, timing: &str) {
     notify_start_failed_bounded(server, err.error_code(), &err.to_string());
+    write_restore_diagnostic(format!(
+        "{timing}rvisor-warden: start from manifest failed: {err}\n"
+    ));
+}
+
+fn write_restore_diagnostic(message: String) {
+    // A full stderr pipe may hold one writer across subsequent start attempts.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let (done, written) = mpsc::channel::<()>();
+    if thread::Builder::new()
+        .spawn(move || {
+            if let Ok(_guard) = WRITER.try_lock() {
+                let _ = std::io::stderr().write_all(message.as_bytes());
+            }
+            drop(done);
+        })
+        .is_ok()
+    {
+        let _ = written.recv_timeout(Duration::from_millis(200));
+    }
+}
+
+fn exit_restore_teardown(message: String) {
+    write_restore_diagnostic(message);
+    std::process::exit(1);
 }
 
 fn start_sandbox_from_manifest(
@@ -646,18 +671,18 @@ fn start_sandbox_from_manifest(
         );
         let end = Instant::now();
         let longest_gap = longest_gap.get().max(end - last_change.get());
-        eprintln!(
-            "rvisor-warden: GPU checkpoint resume {} {} ms",
+        let after = sandbox.backing_stats();
+        let timing = format!(
+            concat!(
+                "rvisor-warden: GPU checkpoint resume {} {} ms\n",
+                "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={} longest_gap_ms={}\n"
+            ),
             if resumed.is_ok() {
                 "took"
             } else {
                 "failed after"
             },
-            (end - resume_start).as_millis()
-        );
-        let after = sandbox.backing_stats();
-        eprintln!(
-            "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={} longest_gap_ms={}",
+            (end - resume_start).as_millis(),
             args.platform,
             after.page_in_calls - before.page_in_calls,
             after.pages_faulted - before.pages_faulted,
@@ -672,13 +697,8 @@ fn start_sandbox_from_manifest(
             watch_restore_teardown(
                 KILL_REAP_WAIT,
                 SNAPSHOT_TEARDOWN_TIMEOUT,
-                || report_manifest_start_failure(server, err),
-                || {
-                    eprintln!(
-                        "rvisor-warden: GPU restore teardown still blocked {SNAPSHOT_TEARDOWN_TIMEOUT:?} after start failure"
-                    );
-                    std::process::exit(1);
-                },
+                || report_manifest_start_failure(server, err, &timing),
+                exit_restore_teardown,
                 || {
                     fence_gpu_proxy(&sandbox.installed_gpus_weak());
                     let _ = sandbox.send_sigkill();
@@ -687,6 +707,7 @@ fn start_sandbox_from_manifest(
             );
             return Ok(None);
         }
+        write_restore_diagnostic(timing);
     }
     Ok(Some(sandbox))
 }
@@ -695,24 +716,25 @@ fn watch_restore_teardown(
     reap_wait: Duration,
     teardown_timeout: Duration,
     report: impl Fn() + Sync,
-    stuck: impl FnOnce() + Send,
+    fail: impl Fn(String) + Sync,
     teardown: impl FnOnce(),
 ) {
     thread::scope(|scope| {
         let (done, completion) = mpsc::channel::<()>();
         let report = &report;
+        let fail = &fail;
         let watch = thread::Builder::new().name("warden-restore-teardown".into());
         if let Err(spawn_err) = watch.spawn_scoped(scope, move || {
             // Give ordinary teardown time to reap the stubs before reporting failure.
             let _ = completion.recv_timeout(reap_wait);
             report();
             if completion.recv_timeout(teardown_timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
-                stuck();
+                fail(format!("rvisor-warden: GPU restore teardown still blocked {teardown_timeout:?} after start failure\n"));
             }
         }) {
             report();
-            eprintln!("rvisor-warden: cannot supervise GPU restore teardown: {spawn_err}");
-            std::process::exit(1);
+            fail(format!("rvisor-warden: cannot supervise GPU restore teardown: {spawn_err}\n"));
+            return;
         }
         teardown();
         drop(done);
@@ -1425,7 +1447,7 @@ mod tests {
             Duration::from_millis(250),
             Duration::from_millis(20),
             || events.lock().unwrap().push("reported"),
-            || panic!("completed teardown marked stuck"),
+            |message| panic!("{message}"),
             || events.lock().unwrap().push("done"),
         );
         assert_eq!(events.into_inner().unwrap(), ["done", "reported"]);
@@ -1443,7 +1465,7 @@ mod tests {
             reap_wait,
             teardown_timeout,
             || report.send(Instant::now()).unwrap(),
-            || release.send(Instant::now()).unwrap(),
+            |_| release.send(Instant::now()).unwrap(),
             || {
                 let reported = reported.recv_timeout(bound).expect("missing start failure");
                 assert!(reported.duration_since(start) >= reap_wait);
@@ -1454,6 +1476,59 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stuck_restore_exits_with_unwritable_stderr() {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use std::io::pipe;
+        use std::process::Command;
+
+        const CHILD: &str = "RVISOR_TEST_STUCK_RESTORE";
+        if std::env::var_os(CHILD).is_some() {
+            watch_restore_teardown(
+                Duration::ZERO,
+                Duration::from_millis(10),
+                || {},
+                exit_restore_teardown,
+                || {
+                    thread::sleep(Duration::from_secs(2));
+                    std::process::exit(99);
+                },
+            );
+            unreachable!();
+        }
+
+        let statuses = [false, true].map(|full| {
+            let (reader, mut writer) = pipe().unwrap();
+            let _reader = if full {
+                let flags = fcntl_getfl(&writer).unwrap();
+                fcntl_setfl(&writer, flags | OFlags::NONBLOCK).unwrap();
+                while writer.write(&[0; 4096]).is_ok() {}
+                assert_eq!(
+                    writer.write(&[0]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                fcntl_setfl(&writer, flags).unwrap();
+                Some(reader)
+            } else {
+                drop(reader);
+                None
+            };
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "control::tests::stuck_restore_exits_with_unwritable_stderr",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stderr(writer)
+                .status()
+                .unwrap()
+                .code()
+        });
+        assert_eq!(statuses, [Some(1), Some(1)], "closed and full stderr");
     }
 
     #[test]

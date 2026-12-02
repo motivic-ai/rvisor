@@ -2256,7 +2256,7 @@ mod linux_gpu_checkpoint_helper_tests {
             Self { child, socket }
         }
 
-        fn stop_and_release_fifo(&self, dev: &Path) -> fs::File {
+        fn stop(&self) {
             use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 
             let pid = Pid::from_child(self.child.0.as_ref().unwrap());
@@ -2267,6 +2267,10 @@ mod linux_gpu_checkpoint_helper_tests {
                 assert!(Instant::now() < deadline, "broker did not stop");
                 thread::sleep(Duration::from_millis(1));
             }
+        }
+
+        fn stop_and_release_fifo(&self, dev: &Path) -> fs::File {
+            self.stop();
             // Pair with the guest's read-only open only after the broker has stopped.
             fs::OpenOptions::new()
                 .read(true)
@@ -2492,19 +2496,16 @@ mod linux_gpu_checkpoint_helper_tests {
     }
 
     fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
-        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
-        stream.read_exact(&mut hdr).expect("read frame header");
-        let len = FrameHeader::decode(&hdr)
-            .expect("decode frame header")
-            .payload_len as usize;
-        let mut full = hdr.to_vec();
-        full.resize(FrameHeader::WIRE_LEN + len, 0);
-        stream
-            .read_exact(&mut full[FrameHeader::WIRE_LEN..])
-            .expect("read frame payload");
-        WardenControlMessage::decode_frame(&full)
-            .expect("decode control message")
-            .1
+        read_frame_with_header(stream).1
+    }
+
+    fn read_frame_with_header(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+        rvisor_warden_control::read_frame(
+            stream,
+            rvisor_warden_control::DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+        )
+        .expect("read control frame")
+        .expect("expected control frame")
     }
 
     fn wait_line<F: Fn(&str) -> bool>(
@@ -3098,12 +3099,21 @@ mod linux_gpu_checkpoint_helper_tests {
 
     #[test]
     fn running_gpu_teardown_with_stopped_broker_records_killed_exit() {
+        terminate_with_stopped_broker("open-after-ready");
+    }
+
+    #[test]
+    fn escalation_during_gpu_fd_cleanup_with_stopped_broker_records_exit() {
+        terminate_with_stopped_broker("hold-gpu-fd");
+    }
+
+    fn terminate_with_stopped_broker(init_mode: &str) {
         let tmp = UniqueTempDir::new("running-stopped-broker");
         let dev = standin_dev(&tmp, "dev");
         let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
         let blobs = tmp.path.join("blobs");
         let store = LocalDirStore::open(&blobs).unwrap();
-        let spec = build_stub_spec(&store, &tmp, "open-after-ready", false, "", "");
+        let spec = build_stub_spec(&store, &tmp, init_mode, false, "", "");
         let journal = tmp.path.join("exit.journal");
         let (mut guard, mut conn, lines) = spawn_warden(
             &tmp.path.join("control.sock"),
@@ -3115,23 +3125,110 @@ mod linux_gpu_checkpoint_helper_tests {
         );
         start_cold(&mut conn, JobId::new(20, 14), spec);
         wait_line(&lines, |l| l == "READY");
-        let _writer = broker.stop_and_release_fifo(&dev);
+        let _writer = if init_mode == "hold-gpu-fd" {
+            broker.stop();
+            let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 30_000 });
+            conn.write_all(&term.encode_frame(2).unwrap()).unwrap();
+            thread::sleep(Duration::from_secs(1));
+            None
+        } else {
+            Some(broker.stop_and_release_fifo(&dev))
+        };
 
         let timeout = Duration::from_secs(5);
         conn.set_read_timeout(Some(timeout)).unwrap();
         let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
         let start = Instant::now();
-        conn.write_all(&term.encode_frame(2).unwrap()).unwrap();
-        let WardenControlMessage::Exited(record) = read_frame(&mut conn) else {
+        conn.write_all(&term.encode_frame(3).unwrap()).unwrap();
+        let (header, reply) = read_frame_with_header(&mut conn);
+        let WardenControlMessage::Exited(record) = reply else {
             panic!("expected Exited after zero-grace Terminate");
         };
         assert!(start.elapsed() < timeout, "late Exited after Terminate");
-        assert_eq!(record.reason, ExitReason::Killed);
+        assert_eq!(header.correlation_id, 3);
+        if init_mode == "hold-gpu-fd" {
+            assert_eq!(record.reason, ExitReason::Signaled);
+            assert_eq!(record.exit_code, rvisor_kernel_abi::signal::SIGTERM);
+        } else {
+            assert_eq!(record.reason, ExitReason::Killed);
+        }
         assert_eq!(
             ExitRecord::decode(&fs::read(journal).unwrap()).unwrap(),
             record
         );
         assert!(guard.wait_timeout(timeout).success());
+        broker.kill_stopped();
+    }
+
+    #[test]
+    fn data_lease_breach_kills_guest_waiting_in_stopped_broker() {
+        use rvisor_kernel_abi::signal::SIGKILL;
+        use rvisor_kernel_sys::TaskExit;
+        use rvisor_warden::fs_mount::SandboxFsConfig;
+        use rvisor_warden::image::resolve_direct_elf;
+        use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, now_unix_ms};
+        use rvisor_warden_data::{FencingToken, HeldLeaseRecord, LeaseGuardian, LeaseKind};
+        use rvisor_warden_gpu::sandbox::GpuFlags;
+
+        let tmp = UniqueTempDir::new("guardian-stopped-broker");
+        let dev = standin_dev(&tmp, "dev");
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let mut flags = GpuFlags::default();
+        for (key, value) in [
+            ("--gpu-broker", broker.socket.to_str().unwrap()),
+            ("--nvidia-driver", DRIVER),
+            ("--nvidia-dev-dir", dev.to_str().unwrap()),
+            ("--nvidia-gpu", &gpu_spec(UUID_A)),
+        ] {
+            flags.set(key, value.into()).unwrap();
+        }
+        let boot = resolve_direct_elf(stub_guest_elf(), &["open-after-ready".into()]).unwrap();
+        let mut sandbox = RunningSandbox::launch_with_fs(
+            PlatformBackend::host_default(),
+            boot,
+            SandboxFsConfig {
+                gpus: flags.resolve().unwrap(),
+                ..SandboxFsConfig::default()
+            },
+        )
+        .unwrap();
+        let guardian = Arc::new(LeaseGuardian::new());
+        sandbox.attach_lease_guardian(guardian.clone()).unwrap();
+        let installed = sandbox.installed_gpus_weak().unwrap().upgrade().unwrap();
+        let tracker = installed
+            .nvidia_proxy()
+            .unwrap()
+            .passthrough()
+            .in_flight_tracker();
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
+        while tracker.in_flight_count() == 0 {
+            assert!(Instant::now() < deadline, "guest did not enter GPU open");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(installed);
+        let _writer = broker.stop_and_release_fifo(&dev);
+        guardian
+            .register_lease(HeldLeaseRecord::new(
+                77,
+                "gpu-test",
+                LeaseKind::Lock,
+                FencingToken(5),
+                Instant::now() + Duration::from_millis(200),
+                now_unix_ms() + 200,
+                Duration::from_millis(100),
+            ))
+            .unwrap();
+        let completion = sandbox
+            .recv_completion_timeout(timeout)
+            .expect("data lease breach did not wake guest blocked in GPU open");
+        assert!(matches!(
+            completion.result,
+            Ok(TaskExit::Signaled { signo: SIGKILL, .. })
+        ));
+        let breaches = sandbox.lease_breaches();
+        assert_eq!(breaches.len(), 1);
+        assert_eq!(breaches[0].object_id, 77);
         broker.kill_stopped();
     }
 
@@ -3152,7 +3249,7 @@ mod linux_gpu_checkpoint_helper_tests {
 
     #[test]
     fn exec_watch_restore_renewed_lease_cancels_at_the_new_expiry() {
-        watched_restore("hang", 30_000, 2_500, 5_000, false);
+        watched_restore("renewed-lease", 30_000, 2_500, 5_000, false);
     }
 
     fn descendants(pid: u32) -> Vec<u32> {
@@ -3203,8 +3300,8 @@ mod linux_gpu_checkpoint_helper_tests {
             mode: SpawnMode::Resume,
             lease_deadline_ms: lease_ms,
         });
-        conn.write_all(&restore.encode_frame(1).unwrap()).unwrap();
         let sent = Instant::now();
+        conn.write_all(&restore.encode_frame(1).unwrap()).unwrap();
         let lease = lease_ms < stall_ms;
         let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
             .encode_frame(3)
@@ -3277,6 +3374,14 @@ mod linux_gpu_checkpoint_helper_tests {
                 };
                 conn.write_all(&renew.encode_frame(4).unwrap()).unwrap();
                 assert_eq!(read_frame(&mut conn), WardenControlMessage::RenewLeaseAck);
+                assert_eq!(
+                    lines
+                        .recv_timeout(Duration::from_millis(renew_ms))
+                        .expect("restore helper did not survive the original lease"),
+                    "HELPER_CALL:past-original-lease"
+                );
+                assert!(sent.elapsed() > Duration::from_millis(lease_ms));
+                assert!(start.elapsed() < Duration::from_millis(renew_ms));
                 conn.set_read_timeout(Some(Duration::from_millis(renew_ms + 5_000)))
                     .unwrap();
             }

@@ -26,6 +26,13 @@ fn run_helper(sub: &str, args: &[String]) -> ! {
     let cfg_path = format!("/etc/ckpt-{sub}");
     let text = fs::read_to_string(&cfg_path).unwrap_or_else(|_| "0\nok: default".into());
     match text.trim() {
+        "renewed-lease" => {
+            thread::sleep(Duration::from_millis(3_500));
+            writeln!(f, "past-original-lease").unwrap();
+            loop {
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
         "hang" => loop {
             thread::sleep(Duration::from_secs(1));
         },

@@ -1935,7 +1935,6 @@ impl SandboxFs {
         if !std::mem::take(&mut self.live) {
             return None;
         }
-        self.installed_gpus = None;
         if let Some(tty) = self.tty.take() {
             tty.shutdown(&self.vfs, thread);
         }
@@ -1945,6 +1944,7 @@ impl SandboxFs {
             volumes.stop_recalls();
         }
         self.vfs.close_all_fds(thread, &self.fd_table);
+        self.installed_gpus = None;
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
         let volume_sync_error = self
