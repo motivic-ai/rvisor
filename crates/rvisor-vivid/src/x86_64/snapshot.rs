@@ -748,4 +748,26 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn snapshot_decoder_rejects_invalid_console_input_queue_size() {
+        let (base_cfg, platform_cfg, isa, devices) = sample_with_disk();
+        for bad in [0u16, 1, 3, 512, 257, u16::MAX] {
+            let mut cfg = base_cfg;
+            cfg.console_input_queue_size = bad;
+            let blob = encode_snapshot(&cfg, &platform_cfg, &isa, &devices).expect("encode");
+            assert_eq!(
+                decode_snapshot(&blob),
+                Err(Error::SnapshotMalformed("invalid console input queue size")),
+                "invalid console_input_queue_size={bad} must be refused"
+            );
+        }
+        for good in [2u16, 4, 16, 256] {
+            let mut cfg = base_cfg;
+            cfg.console_input_queue_size = good;
+            let blob = encode_snapshot(&cfg, &platform_cfg, &isa, &devices).expect("encode");
+            let decoded = decode_snapshot(&blob).expect("valid console_input_queue_size");
+            assert_eq!(decoded.config.console_input_queue_size, good);
+        }
+    }
 }

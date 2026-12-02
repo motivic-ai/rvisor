@@ -8,14 +8,31 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::abi::{EndpointId, FdHandle, PeerCredentials, SandboxEpoch, SnapshotError};
-use crate::sockopt::{Linger, SocketOptions, SocketTimeout};
+use crate::sockopt::{
+    Linger, MAX_SO_BUF, MIN_SO_RCVBUF, MIN_SO_SNDBUF, SocketOptions, SocketTimeout,
+};
 use crate::unix::types::{
-    UnixAddr, UnixConnState, UnixEndpoint, UnixMessage, UnixRefCounts, UnixSockType,
+    UNIX_MAX_BACKLOG, UNIX_PATH_MAX, UnixAddr, UnixConnState, UnixEndpoint, UnixMessage,
+    UnixRefCounts, UnixSockType,
 };
 use crate::unix::{Slot, UnixTable};
 
 const UNIX_SNAP_MAGIC: [u8; 4] = *b"RVUX";
 const UNIX_SNAP_VERSION: u32 = 1;
+const LISTENING_ABSTRACT_MAGIC: [u8; 4] = *b"UXL1";
+
+const UNIX_OPT_REUSE_ADDR: u16 = 1 << 0;
+const UNIX_OPT_REUSE_PORT: u16 = 1 << 1;
+const UNIX_OPT_BROADCAST: u16 = 1 << 2;
+const UNIX_OPT_KEEPALIVE: u16 = 1 << 3;
+const UNIX_OPT_PASSCRED: u16 = 1 << 4;
+const UNIX_OPT_BPF_FILTER: u16 = 1 << 5;
+const UNIX_OPT_NO_CHECK: u16 = 1 << 6;
+const UNIX_OPT_TIMESTAMP: u16 = 1 << 7;
+const UNIX_OPT_SNDBUF_LOCKED: u16 = 1 << 8;
+const UNIX_OPT_RCVBUF_LOCKED: u16 = 1 << 9;
+const UNIX_OPT_LINGER_ONOFF: u16 = 1 << 10;
+const UNIX_OPT_VALID_MASK: u16 = (1 << 11) - 1;
 
 /// Plain-data snapshot of a single queued message.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -478,6 +495,10 @@ impl<'a> Cursor<'a> {
         Ok(self.read_array::<1>()?[0])
     }
 
+    fn read_u16(&mut self) -> Result<u16, SnapshotError> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+    }
+
     fn read_bool(&mut self) -> Result<bool, SnapshotError> {
         match self.read_u8()? {
             0 => Ok(false),
@@ -675,4 +696,286 @@ fn decode_bindings(cur: &mut Cursor<'_>) -> Result<Vec<(Vec<u8>, EndpointId)>, S
         out.push((name, id));
     }
     Ok(out)
+}
+
+fn encode_unix_sol_options(out: &mut Vec<u8>, o: &SocketOptions) {
+    let mut flags = 0u16;
+    if o.reuse_addr {
+        flags |= UNIX_OPT_REUSE_ADDR;
+    }
+    if o.reuse_port {
+        flags |= UNIX_OPT_REUSE_PORT;
+    }
+    if o.broadcast {
+        flags |= UNIX_OPT_BROADCAST;
+    }
+    if o.keepalive {
+        flags |= UNIX_OPT_KEEPALIVE;
+    }
+    if o.passcred {
+        flags |= UNIX_OPT_PASSCRED;
+    }
+    if o.has_bpf_filter {
+        flags |= UNIX_OPT_BPF_FILTER;
+    }
+    if o.no_check {
+        flags |= UNIX_OPT_NO_CHECK;
+    }
+    if o.timestamp {
+        flags |= UNIX_OPT_TIMESTAMP;
+    }
+    if o.sndbuf_locked {
+        flags |= UNIX_OPT_SNDBUF_LOCKED;
+    }
+    if o.rcvbuf_locked {
+        flags |= UNIX_OPT_RCVBUF_LOCKED;
+    }
+    if o.linger.onoff {
+        flags |= UNIX_OPT_LINGER_ONOFF;
+    }
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&o.sndbuf.to_le_bytes());
+    out.extend_from_slice(&o.rcvbuf.to_le_bytes());
+    out.extend_from_slice(&o.linger.linger_secs.to_le_bytes());
+    out.extend_from_slice(&o.rcvtimeo.tv_sec.to_le_bytes());
+    out.extend_from_slice(&o.rcvtimeo.tv_usec.to_le_bytes());
+    out.extend_from_slice(&o.sndtimeo.tv_sec.to_le_bytes());
+    out.extend_from_slice(&o.sndtimeo.tv_usec.to_le_bytes());
+    out.extend_from_slice(&o.rcvlowat.to_le_bytes());
+    out.extend_from_slice(&o.last_error.to_le_bytes());
+}
+
+struct ListeningAbstractRecord {
+    sock_type: UnixSockType,
+    backlog: usize,
+    name: Vec<u8>,
+    creator_creds: PeerCredentials,
+    listen_creds: Option<PeerCredentials>,
+    options: SocketOptions,
+}
+
+fn decode_unix_sol_options(cur: &mut Cursor<'_>) -> Result<SocketOptions, SnapshotError> {
+    let flags = cur.read_u16()?;
+    if (flags & !UNIX_OPT_VALID_MASK) != 0 {
+        return Err(SnapshotError::InvalidData(
+            "unknown Unix socket option flag bits",
+        ));
+    }
+    let sndbuf = cur.read_u32()?;
+    let rcvbuf = cur.read_u32()?;
+    if !(MIN_SO_SNDBUF..=MAX_SO_BUF).contains(&sndbuf) {
+        return Err(SnapshotError::InvalidData("invalid Unix socket SO_SNDBUF"));
+    }
+    if !(MIN_SO_RCVBUF..=MAX_SO_BUF).contains(&rcvbuf) {
+        return Err(SnapshotError::InvalidData("invalid Unix socket SO_RCVBUF"));
+    }
+    let linger_secs = cur.read_i32()?;
+    let rcv_sec = cur.read_i64()?;
+    let rcv_usec = cur.read_i64()?;
+    if rcv_sec < 0 || !(0..1_000_000).contains(&rcv_usec) {
+        return Err(SnapshotError::InvalidData(
+            "invalid Unix socket SO_RCVTIMEO",
+        ));
+    }
+    let snd_sec = cur.read_i64()?;
+    let snd_usec = cur.read_i64()?;
+    if snd_sec < 0 || !(0..1_000_000).contains(&snd_usec) {
+        return Err(SnapshotError::InvalidData(
+            "invalid Unix socket SO_SNDTIMEO",
+        ));
+    }
+    let rcvlowat = cur.read_i32()?;
+    if rcvlowat < 1 {
+        return Err(SnapshotError::InvalidData(
+            "invalid Unix socket SO_RCVLOWAT",
+        ));
+    }
+    let last_error = cur.read_i32()?;
+    if last_error < 0 {
+        return Err(SnapshotError::InvalidData("invalid Unix socket SO_ERROR"));
+    }
+    Ok(SocketOptions {
+        reuse_addr: (flags & UNIX_OPT_REUSE_ADDR) != 0,
+        reuse_port: (flags & UNIX_OPT_REUSE_PORT) != 0,
+        broadcast: (flags & UNIX_OPT_BROADCAST) != 0,
+        keepalive: (flags & UNIX_OPT_KEEPALIVE) != 0,
+        passcred: (flags & UNIX_OPT_PASSCRED) != 0,
+        has_bpf_filter: (flags & UNIX_OPT_BPF_FILTER) != 0,
+        no_check: (flags & UNIX_OPT_NO_CHECK) != 0,
+        timestamp: (flags & UNIX_OPT_TIMESTAMP) != 0,
+        sndbuf,
+        rcvbuf,
+        sndbuf_locked: (flags & UNIX_OPT_SNDBUF_LOCKED) != 0,
+        rcvbuf_locked: (flags & UNIX_OPT_RCVBUF_LOCKED) != 0,
+        linger: Linger {
+            onoff: (flags & UNIX_OPT_LINGER_ONOFF) != 0,
+            linger_secs,
+        },
+        rcvtimeo: SocketTimeout {
+            tv_sec: rcv_sec,
+            tv_usec: rcv_usec,
+        },
+        sndtimeo: SocketTimeout {
+            tv_sec: snd_sec,
+            tv_usec: snd_usec,
+        },
+        rcvlowat,
+        last_error,
+        ..SocketOptions::default()
+    })
+}
+
+fn decode_listening_abstract_record(
+    bytes: &[u8],
+) -> Result<ListeningAbstractRecord, SnapshotError> {
+    let mut cur = Cursor::new(bytes);
+    if cur.read_array::<4>()? != LISTENING_ABSTRACT_MAGIC {
+        return Err(SnapshotError::BadMagic);
+    }
+    let sock_type = match cur.read_u8()? {
+        1 => UnixSockType::Stream,
+        2 => UnixSockType::SeqPacket,
+        _ => {
+            return Err(SnapshotError::InvalidData(
+                "invalid listening Unix socket type",
+            ));
+        }
+    };
+    let backlog = cur.read_u32()? as usize;
+    if !(1..=UNIX_MAX_BACKLOG).contains(&backlog) {
+        return Err(SnapshotError::InvalidData(
+            "invalid listening Unix socket backlog",
+        ));
+    }
+    let name_len = cur.read_u32()? as usize;
+    if name_len == 0 || name_len > UNIX_PATH_MAX - 1 {
+        return Err(SnapshotError::InvalidData(
+            "invalid listening Unix socket abstract name length",
+        ));
+    }
+    let name = cur.read_slice(name_len)?.to_vec();
+    let creator_creds = cur.read_creds()?;
+    let listen_creds = cur.read_opt_creds()?;
+    let options = decode_unix_sol_options(&mut cur)?;
+    if cur.pos != bytes.len() {
+        return Err(SnapshotError::InvalidData(
+            "trailing bytes in listening Unix socket record",
+        ));
+    }
+    Ok(ListeningAbstractRecord {
+        sock_type,
+        backlog,
+        name,
+        creator_creds,
+        listen_creds,
+        options,
+    })
+}
+
+impl UnixTable {
+    pub fn capture_listening_abstract_snapshot(&self, id: EndpointId) -> Result<Vec<u8>, String> {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let arc = self
+            .slot_arc(id.index)
+            .map_err(|_| "stale or closed Unix socket".to_owned())?;
+        let guard = arc.lock().expect("slot lock poisoned");
+        let ep = guard
+            .live_ref(id)
+            .map_err(|_| "stale or closed Unix socket".to_owned())?;
+
+        let sock_type_tag = match ep.sock_type {
+            UnixSockType::Stream => 1u8,
+            UnixSockType::SeqPacket => 2u8,
+            UnixSockType::Dgram => return Err("datagram Unix socket is not supported".to_owned()),
+        };
+        if matches!(ep.state, UnixConnState::Connected { .. }) {
+            return Err("connected Unix socket is not supported".to_owned());
+        }
+        let name = match &ep.local_addr {
+            UnixAddr::Unbound => return Err("unbound Unix socket is not supported".to_owned()),
+            UnixAddr::Pathname(_) => {
+                return Err("path-bound Unix socket is not supported".to_owned());
+            }
+            UnixAddr::Abstract(name) => name,
+        };
+        if name.is_empty() || name.len() > UNIX_PATH_MAX - 1 {
+            return Err("invalid abstract Unix socket name".to_owned());
+        }
+        let backlog = match &ep.state {
+            UnixConnState::Listening {
+                backlog,
+                accept_queue,
+            } => {
+                if !accept_queue.is_empty() {
+                    return Err("listening Unix socket has pending connections".to_owned());
+                }
+                u32::try_from(*backlog)
+                    .ok()
+                    .filter(|&b| (1..=UNIX_MAX_BACKLOG as u32).contains(&b))
+                    .ok_or_else(|| "invalid listening Unix socket backlog".to_owned())?
+            }
+            UnixConnState::Unconnected => {
+                return Err("non-listening Unix socket is not supported".to_owned());
+            }
+            UnixConnState::Connected { .. } => unreachable!(),
+        };
+        if !ep.recv_queue.is_empty() || ep.recv_bytes != 0 {
+            return Err("Unix socket has queued data or passed descriptors".to_owned());
+        }
+        if ep.refs.inflight_refs != 0 {
+            return Err("Unix socket is in flight via SCM_RIGHTS".to_owned());
+        }
+        if ep.refs.blocker_pins != 0 {
+            return Err("Unix socket has active blocker pins".to_owned());
+        }
+        if ep.peer_creds.is_some() || ep.peer_shut_wr || ep.peer_closed || ep.peer_reset {
+            return Err("Unix socket has peer state".to_owned());
+        }
+        if ep.shut_rd || ep.shut_wr {
+            return Err("shutdown Unix socket is not supported".to_owned());
+        }
+
+        let mut out = Vec::with_capacity(92 + name.len());
+        out.extend_from_slice(&LISTENING_ABSTRACT_MAGIC);
+        out.push(sock_type_tag);
+        out.extend_from_slice(&backlog.to_le_bytes());
+        encode_bytes(&mut out, name);
+        out.extend_from_slice(&ep.creator_creds.to_le_bytes());
+        encode_opt_creds(&mut out, ep.listen_creds);
+        encode_unix_sol_options(&mut out, &ep.options);
+        Ok(out)
+    }
+
+    pub fn restore_listening_abstract_snapshot(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(EndpointId, UnixSockType), String> {
+        let rec = decode_listening_abstract_record(bytes).map_err(|e| e.to_string())?;
+
+        // Lock order: gc_lock -> abstract_ns -> Slot[idx].
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let (idx, arc) = self
+            .alloc_slot_index()
+            .map_err(|e| format!("failed to allocate Unix socket slot: {e:?}"))?;
+        let mut ns = self.abstract_ns.lock().expect("abstract_ns poisoned");
+        if ns.contains_key(&rec.name) {
+            drop(ns);
+            self.return_unused_slot_index(idx);
+            return Err("duplicate abstract Unix socket name in snapshot".to_owned());
+        }
+        let mut guard = arc.lock().expect("slot lock poisoned");
+        let generation = guard.advance_generation_to_live();
+        let id = EndpointId::new(idx, generation);
+        let mut ep = UnixEndpoint::new(rec.sock_type, rec.creator_creds, 1);
+        ep.state = UnixConnState::Listening {
+            backlog: rec.backlog,
+            accept_queue: VecDeque::new(),
+        };
+        ep.local_addr = UnixAddr::Abstract(rec.name.clone());
+        ep.listen_creds = rec.listen_creds;
+        ep.options = rec.options;
+        guard.endpoint = Some(ep);
+        ns.insert(rec.name, id);
+        Ok((id, rec.sock_type))
+    }
 }

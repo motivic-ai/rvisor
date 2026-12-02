@@ -1671,6 +1671,14 @@ impl ExecRequest {
         if self.cmd.is_empty() {
             return Err(Error::InvalidInput("exec `cmd` must not be empty".into()));
         }
+        if let Some(ms) = self.timeout_ms
+            && !(1..=rvisor_protocol::MAX_EXEC_TIMEOUT_MS).contains(&ms)
+        {
+            return Err(Error::InvalidInput(format!(
+                "exec `timeout_ms` must be between 1 and {}, got {ms}",
+                rvisor_protocol::MAX_EXEC_TIMEOUT_MS
+            )));
+        }
         let mut obj = JsonObject::new();
         obj.insert(
             "cmd".into(),
@@ -1707,6 +1715,7 @@ pub struct ExecResponse {
     pub stdout: String,
     pub stderr: String,
     pub snapshot_id: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 impl ExecResponse {
@@ -1722,6 +1731,9 @@ impl ExecResponse {
                 None => JsonValue::Null,
             },
         );
+        if let Some(ms) = self.timeout_ms {
+            obj.insert("timeout_ms".into(), JsonValue::from(ms));
+        }
         JsonValue::Object(obj)
     }
 
@@ -1750,11 +1762,13 @@ impl ExecResponse {
             .get("snapshot_id")
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
+        let timeout_ms = obj.get("timeout_ms").and_then(JsonValue::as_u64);
         Ok(Self {
             exit_code,
             stdout,
             stderr,
             snapshot_id,
+            timeout_ms,
         })
     }
 }

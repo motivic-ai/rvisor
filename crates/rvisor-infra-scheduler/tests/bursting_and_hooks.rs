@@ -51,6 +51,7 @@ fn on_demand_job(
         min_cpu_perf_score: 50.0,
         gpu_kind: None,
         gpu_count: 0,
+        gpu_exact_class: None,
         region: "us-east-1".to_string(),
         sensitive: false,
     }

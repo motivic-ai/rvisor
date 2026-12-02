@@ -1796,6 +1796,57 @@ fn warden_console_resize_roundtrip_and_version_gating() {
     );
 }
 
+#[test]
+fn warden_guest_ready_roundtrip_and_version_gating() {
+    let msg = WardenControlMessage::GuestReady;
+
+    for version in [DEFAULT_FRAME_VERSION, PROTOCOL_VERSION] {
+        let frame = msg
+            .encode_frame_with_version(version, 0)
+            .expect("encode GuestReady");
+        assert_eq!(frame.len(), FrameHeader::WIRE_LEN);
+        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).expect("decode GuestReady");
+        assert_eq!(hdr.version, version);
+        assert_eq!(hdr.msg_type, 117);
+        assert_eq!(hdr.payload_len, 0);
+        assert_eq!(hdr.correlation_id, 0);
+        assert_eq!(decoded, msg);
+        assert_eq!(
+            WardenControlMessage::decode_payload(version, 117, &[]),
+            Ok(WardenControlMessage::GuestReady)
+        );
+    }
+
+    let default_frame = msg.encode_frame(0).expect("default encode GuestReady");
+    assert_eq!(
+        default_frame,
+        msg.encode_frame_with_version(DEFAULT_FRAME_VERSION, 0)
+            .unwrap()
+    );
+
+    // Rejected on encode and decode at v1 and unsupported versions.
+    for bad in [0u16, 1, PROTOCOL_VERSION + 1] {
+        assert_eq!(
+            msg.encode_frame_with_version(bad, 0),
+            Err(WireError::UnsupportedVersion(bad))
+        );
+        assert_eq!(
+            WardenControlMessage::decode_payload(bad, 117, &[]),
+            Err(WireError::UnsupportedVersion(bad))
+        );
+    }
+
+    // Any non-empty payload is rejected as trailing bytes.
+    assert_eq!(
+        WardenControlMessage::decode_payload(DEFAULT_FRAME_VERSION, 117, &[1]),
+        Err(WireError::TrailingBytes(1))
+    );
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 117, &[1, 2]),
+        Err(WireError::TrailingBytes(2))
+    );
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

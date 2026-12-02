@@ -839,6 +839,20 @@ fn m3_vfs_snapshot_fail_closed_unsupported_and_corrupt_buffers() {
         Err(VfsSnapshotError::Corrupt(_))
     ));
 
+    for old in [1u32, 2u32] {
+        let mut old_ver = valid.clone();
+        old_ver[8..12].copy_from_slice(&old.to_le_bytes());
+        match VfsSnapshot::decode(&old_ver) {
+            Err(VfsSnapshotError::Corrupt(msg)) => {
+                assert!(
+                    msg.contains(&format!("unsupported RVFS snapshot version {old}")),
+                    "unexpected version error: {msg}"
+                );
+            }
+            other => panic!("expected Corrupt for version {old}, got {other:?}"),
+        }
+    }
+
     let mut bad_ver = valid.clone();
     bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
     assert!(matches!(
@@ -2343,4 +2357,295 @@ fn m3_vfs_snapshot_pty_unpublished_pts_preserves_chmod_chown() {
     vfs1.close_all_fds(&thread1, &fds1);
     vfs1.unpin_fs_context(&thread1, ctx1);
     assert_eq!(vfs1.pty_registry().active_count(), 0);
+}
+
+#[test]
+fn m3_vfs_snapshot_unix_socket_seam_roundtrip_sharing_and_corruption() {
+    use core::sync::atomic::AtomicUsize;
+    use rvisor_kernel_fs::{FileOpContext, FileOps};
+
+    struct StubUnixOps {
+        restored: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    impl FileOps for StubUnixOps {
+        fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::EOPNOTSUPP)
+        }
+        fn write(&self, _ctx: &FileOpContext<'_>, _data: &[u8]) -> Result<usize, Errno> {
+            Err(Errno::EOPNOTSUPP)
+        }
+        fn release(&self, _ctx: &FileOpContext<'_>) {
+            self.released.fetch_add(1, Ordering::Relaxed);
+        }
+        fn snapshot_capture(&self, backend_id: u64, backend_aux: u64) -> Result<Vec<u8>, String> {
+            if backend_id == 999 {
+                return Err("connected Unix socket is not supported".to_owned());
+            }
+            let mut out = Vec::with_capacity(16);
+            out.extend_from_slice(&backend_id.to_le_bytes());
+            out.extend_from_slice(&backend_aux.to_le_bytes());
+            Ok(out)
+        }
+        fn snapshot_restore(
+            &self,
+            _thread: &RegisteredThread,
+            bytes: &[u8],
+        ) -> Result<(u64, u64), String> {
+            if bytes.len() != 16 {
+                return Err("bad stub socket record length".to_owned());
+            }
+            let id = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let aux = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            self.restored.fetch_add(1, Ordering::Relaxed);
+            Ok((id + 1000, aux))
+        }
+    }
+
+    let (vfs1, thread1, ctx1) = new_vfs_with_root_tmpfs();
+    let ops1 = Arc::new(StubUnixOps {
+        restored: AtomicUsize::new(0),
+        released: AtomicUsize::new(0),
+    });
+    vfs1.register_file_ops(FileKind::UNIX_SOCKET, ops1);
+
+    let fds_parent = FdTable::with_default_limit();
+
+    let bad_fd = vfs1
+        .create_anon_fd(
+            &thread1,
+            &fds_parent,
+            FileKind::UNIX_SOCKET,
+            OpenFlags::RDWR,
+            999,
+            5,
+        )
+        .unwrap();
+    match VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds_parent)]).unwrap_err() {
+        VfsSnapshotError::UnsupportedFileKind { kind, fd, detail } => {
+            assert_eq!(kind, FileKind::UNIX_SOCKET);
+            assert_eq!(fd, Some(bad_fd));
+            assert!(detail.contains("connected"), "unexpected detail: {detail}");
+        }
+        other => panic!("expected UnsupportedFileKind, got {other:?}"),
+    }
+    vfs1.close(&thread1, &fds_parent, bad_fd).unwrap();
+
+    let sock_fd = vfs1
+        .create_anon_fd(
+            &thread1,
+            &fds_parent,
+            FileKind::UNIX_SOCKET,
+            OpenFlags::RDWR | OpenFlags::NONBLOCK | OpenFlags::CLOEXEC,
+            42,
+            5,
+        )
+        .unwrap();
+    let fds_child = vfs1.clone_fd_table(&thread1, &fds_parent).unwrap();
+    vfs1.dup2(&thread1, &fds_child, sock_fd, 15).unwrap();
+    vfs1.close(&thread1, &fds_child, sock_fd).unwrap();
+
+    let snap = VfsSnapshot::capture(
+        &vfs1,
+        &thread1,
+        &[(1, ctx1)],
+        &[(1, &fds_parent), (2, &fds_child)],
+    )
+    .unwrap();
+    assert_eq!(snap.open_files.len(), 1);
+    let wire = snap.encode();
+    let decoded = VfsSnapshot::decode(&wire).unwrap();
+    assert_eq!(snap, decoded);
+
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let ops2 = Arc::new(StubUnixOps {
+        restored: AtomicUsize::new(0),
+        released: AtomicUsize::new(0),
+    });
+    vfs2.register_file_ops(FileKind::UNIX_SOCKET, Arc::clone(&ops2) as Arc<dyn FileOps>);
+    let thread2 = q2.register();
+
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    assert_eq!(held_lock_count(), 0);
+    assert_eq!(ops2.restored.load(Ordering::Relaxed), 1);
+
+    let p2 = &restored.fd_tables[&1];
+    let c2 = &restored.fd_tables[&2];
+    assert_eq!(p2.get_fd_flags(sock_fd).unwrap(), FD_CLOEXEC);
+    assert_eq!(c2.get_fd_flags(15).unwrap(), 0);
+    let p_pin = p2
+        .get_and_pin(&thread2, vfs2.file_table(), sock_fd)
+        .unwrap();
+    let c_pin = c2.get_and_pin(&thread2, vfs2.file_table(), 15).unwrap();
+    assert_eq!(p_pin.handle(), c_pin.handle());
+    {
+        let pin = thread2.pin();
+        assert!(
+            vfs2.file_table()
+                .status_flags(&pin, p_pin.handle())
+                .unwrap()
+                .contains(OpenFlags::NONBLOCK)
+        );
+        vfs2.file_table()
+            .set_status_flags(&pin, p_pin.handle(), OpenFlags::RDWR)
+            .unwrap();
+        assert!(
+            !vfs2
+                .file_table()
+                .status_flags(&pin, c_pin.handle())
+                .unwrap()
+                .contains(OpenFlags::NONBLOCK)
+        );
+    }
+    vfs2.unpin_file(&thread2, p_pin);
+    vfs2.unpin_file(&thread2, c_pin);
+
+    vfs2.close(&thread2, p2, sock_fd).unwrap();
+    assert_eq!(ops2.released.load(Ordering::Relaxed), 0);
+    vfs2.close(&thread2, c2, 15).unwrap();
+    assert_eq!(ops2.released.load(Ordering::Relaxed), 1);
+    vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
+
+    let mut empty_snap = snap.clone();
+    empty_snap.open_files[0].target = OpenFileTarget::Opaque {
+        file_kind: FileKind::UNIX_SOCKET.raw(),
+        data: Vec::new(),
+    };
+    assert!(matches!(
+        VfsSnapshot::decode(&empty_snap.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    let mut bad_kind_snap = snap.clone();
+    bad_kind_snap.open_files[0].target = OpenFileTarget::Opaque {
+        file_kind: FileKind::REGULAR.raw(),
+        data: vec![1, 2, 3, 4],
+    };
+    assert!(matches!(
+        VfsSnapshot::decode(&bad_kind_snap.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    let mut trunc_snap = snap.clone();
+    trunc_snap.open_files[0].target = OpenFileTarget::Opaque {
+        file_kind: FileKind::UNIX_SOCKET.raw(),
+        data: vec![1, 2, 3],
+    };
+    let q3 = QuiescenceDomain::new();
+    let vfs3 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q3)).unwrap())).unwrap();
+    vfs3.register_file_ops(
+        FileKind::UNIX_SOCKET,
+        Arc::new(StubUnixOps {
+            restored: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        }),
+    );
+    let thread3 = q3.register();
+    assert!(matches!(
+        trunc_snap.restore(&vfs3, &thread3),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+    assert_eq!(held_lock_count(), 0);
+
+    vfs1.close_all_fds(&thread1, &fds_parent);
+    vfs1.close_all_fds(&thread1, &fds_child);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+}
+
+#[test]
+fn m3_vfs_snapshot_default_file_ops_capture_fails_closed() {
+    use rvisor_kernel_fs::{FileOpContext, FileOps};
+
+    struct DefaultSnapOps;
+    impl FileOps for DefaultSnapOps {
+        fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::EOPNOTSUPP)
+        }
+        fn write(&self, _ctx: &FileOpContext<'_>, _data: &[u8]) -> Result<usize, Errno> {
+            Err(Errno::EOPNOTSUPP)
+        }
+    }
+
+    let custom_kind = FileKind::from_raw(FileKind::CUSTOM_BASE + 7);
+    let (vfs, thread, ctx) = new_vfs_with_root_tmpfs();
+    vfs.register_file_ops(custom_kind, Arc::new(DefaultSnapOps));
+    let fds = FdTable::with_default_limit();
+    let fd = vfs
+        .create_anon_fd(&thread, &fds, custom_kind, OpenFlags::RDWR, 1, 0)
+        .unwrap();
+
+    match VfsSnapshot::capture(&vfs, &thread, &[(1, ctx)], &[(1, &fds)]).unwrap_err() {
+        VfsSnapshotError::UnsupportedFileKind {
+            kind,
+            fd: Some(err_fd),
+            detail,
+        } => {
+            assert_eq!(kind, custom_kind);
+            assert_eq!(err_fd, fd);
+            assert!(detail.contains("snapshot not supported"), "{detail}");
+        }
+        other => panic!("expected UnsupportedFileKind, got {other:?}"),
+    }
+
+    vfs.close_all_fds(&thread, &fds);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+#[test]
+fn m3_vfs_snapshot_opaque_missing_restore_fails_closed() {
+    use rvisor_kernel_fs::{FileOpContext, FileOps};
+
+    struct CaptureOnlyOps;
+    impl FileOps for CaptureOnlyOps {
+        fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::EOPNOTSUPP)
+        }
+        fn write(&self, _ctx: &FileOpContext<'_>, _data: &[u8]) -> Result<usize, Errno> {
+            Err(Errno::EOPNOTSUPP)
+        }
+        fn snapshot_capture(&self, backend_id: u64, _backend_aux: u64) -> Result<Vec<u8>, String> {
+            Ok(backend_id.to_le_bytes().to_vec())
+        }
+    }
+
+    let custom_kind = FileKind::from_raw(FileKind::CUSTOM_BASE + 8);
+    let (vfs1, thread1, ctx1) = new_vfs_with_root_tmpfs();
+    vfs1.register_file_ops(custom_kind, Arc::new(CaptureOnlyOps));
+    let fds1 = FdTable::with_default_limit();
+    let _fd = vfs1
+        .create_anon_fd(&thread1, &fds1, custom_kind, OpenFlags::RDWR, 77, 0)
+        .unwrap();
+
+    let snap = VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds1)]).unwrap();
+    let decoded = VfsSnapshot::decode(&snap.encode()).unwrap();
+
+    // Case 1: no FileOps registered for the kind at restore time.
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let thread2 = q2.register();
+    match decoded.restore(&vfs2, &thread2) {
+        Err(VfsSnapshotError::UnsupportedFileKind { kind, .. }) => assert_eq!(kind, custom_kind),
+        Ok(_) => panic!("restore must fail when FileOps is unregistered"),
+        Err(other) => panic!("expected UnsupportedFileKind, got {other:?}"),
+    }
+    assert_eq!(held_lock_count(), 0);
+
+    // Case 2: FileOps registered, but snapshot_restore left at default (refusing).
+    let q3 = QuiescenceDomain::new();
+    let vfs3 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q3)).unwrap())).unwrap();
+    vfs3.register_file_ops(custom_kind, Arc::new(CaptureOnlyOps));
+    let thread3 = q3.register();
+    match decoded.restore(&vfs3, &thread3) {
+        Err(VfsSnapshotError::Corrupt(msg)) => {
+            assert!(msg.contains("snapshot restore not supported"), "{msg}");
+        }
+        Ok(_) => panic!("restore must fail when snapshot_restore is not implemented"),
+        Err(other) => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(held_lock_count(), 0);
+
+    vfs1.close_all_fds(&thread1, &fds1);
+    vfs1.unpin_fs_context(&thread1, ctx1);
 }
