@@ -86,6 +86,19 @@ pub struct Queue {
     next_used: u16,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct QueueState {
+    pub configured_size: u32,
+    pub ready: bool,
+    pub faulted: bool,
+    pub desc_table: GuestAddress,
+    pub avail_ring: GuestAddress,
+    pub used_ring: GuestAddress,
+    pub next_avail: u16,
+    pub next_used: u16,
+}
+
 impl Queue {
     /// Creates a new unconfigured virtqueue with the given maximum size.
     ///
@@ -133,9 +146,115 @@ impl Queue {
         self.faulted
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_arch = "x86_64"))]
     pub(crate) fn in_flight(&self) -> u16 {
         self.next_avail.wrapping_sub(self.next_used)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn snapshot(&self) -> QueueState {
+        QueueState {
+            configured_size: self.configured_size,
+            ready: self.ready,
+            faulted: self.faulted,
+            desc_table: self.desc_table,
+            avail_ring: self.avail_ring,
+            used_ring: self.used_ring,
+            next_avail: self.next_avail,
+            next_used: self.next_used,
+        }
+    }
+
+    /// Checks a saved queue against `check_range` and returns its negotiated size (0 if not ready).
+    #[cfg(target_arch = "x86_64")]
+    fn checked_state_size<F>(
+        max_size: u16,
+        state: QueueState,
+        check_range: F,
+        transport_halted: bool,
+        transport_needs_reset: bool,
+    ) -> Result<u16, Error>
+    where
+        F: FnMut(GuestAddress, u64) -> Result<(), Error>,
+    {
+        if !state.ready {
+            if state.faulted {
+                return Err(Error::SnapshotMalformed("unready virtqueue is faulted"));
+            }
+            if state.next_avail != 0 || state.next_used != 0 {
+                return Err(Error::SnapshotMalformed(
+                    "unready virtqueue has non-zero ring indices",
+                ));
+            }
+            return Ok(0);
+        }
+        if state.faulted && !transport_needs_reset {
+            return Err(Error::SnapshotMalformed(
+                "faulted virtqueue without DEVICE_NEEDS_RESET",
+            ));
+        }
+        let mut candidate = Queue::new(max_size)?;
+        candidate.configured_size = state.configured_size;
+        candidate.desc_table = state.desc_table;
+        candidate.avail_ring = state.avail_ring;
+        candidate.used_ring = state.used_ring;
+        let size = candidate.validate_areas(check_range)?;
+        let in_flight = state.next_avail.wrapping_sub(state.next_used);
+        if !transport_halted && in_flight != 0 {
+            return Err(Error::SnapshotMalformed(
+                "non-halted virtqueue has in-flight chains",
+            ));
+        }
+        if in_flight > size {
+            return Err(Error::SnapshotMalformed(
+                "virtqueue in-flight count exceeds queue size",
+            ));
+        }
+        Ok(size)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn validate_state_against_regions(
+        max_size: u16,
+        state: QueueState,
+        regions: &[(GuestAddress, u64)],
+        transport_halted: bool,
+        transport_needs_reset: bool,
+    ) -> Result<u16, Error> {
+        Self::checked_state_size(
+            max_size,
+            state,
+            |addr, len| check_range_in_regions(regions, addr, len),
+            transport_halted,
+            transport_needs_reset,
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn restore(
+        &mut self,
+        state: QueueState,
+        mem: &GuestMemory,
+        transport_halted: bool,
+        transport_needs_reset: bool,
+    ) -> Result<(), Error> {
+        let size = Self::checked_state_size(
+            self.max_size,
+            state,
+            |addr, len| mem.check_range(addr, len),
+            transport_halted,
+            transport_needs_reset,
+        )?;
+        self.configured_size = state.configured_size;
+        self.size = size;
+        self.ready = state.ready;
+        self.faulted = state.faulted;
+        self.desc_table = state.desc_table;
+        self.avail_ring = state.avail_ring;
+        self.used_ring = state.used_ring;
+        self.next_avail = state.next_avail;
+        self.next_used = state.next_used;
+        Ok(())
     }
 
     /// Returns the configured descriptor table guest physical address.
@@ -239,6 +358,14 @@ impl Queue {
     /// Validates the configured size, area alignments, guest RAM containment, and non-overlap of
     /// the descriptor, available, and used areas.
     pub fn validate(&self, mem: &GuestMemory) -> Result<(), Error> {
+        self.validate_areas(|addr, len| mem.check_range(addr, len))
+            .map(|_| ())
+    }
+
+    fn validate_areas<F>(&self, mut check_range: F) -> Result<u16, Error>
+    where
+        F: FnMut(GuestAddress, u64) -> Result<(), Error>,
+    {
         let size = self.validated_size()?;
         let size_u64 = u64::from(size);
 
@@ -276,9 +403,9 @@ impl Queue {
             .and_then(|v| v.checked_add(USED_HEADER_AND_EVENT_BYTES))
             .ok_or(Error::InvalidQueueSize(self.configured_size))?;
 
-        mem.check_range(self.desc_table, desc_len)?;
-        mem.check_range(self.avail_ring, avail_len)?;
-        mem.check_range(self.used_ring, used_len)?;
+        check_range(self.desc_table, desc_len)?;
+        check_range(self.avail_ring, avail_len)?;
+        check_range(self.used_ring, used_len)?;
 
         let desc_end = self
             .desc_table
@@ -312,7 +439,7 @@ impl Queue {
             return Err(Error::OverlappingQueueAreas);
         }
 
-        Ok(())
+        Ok(size)
     }
 
     /// Validates this queue against `mem` and marks it ready on success.
@@ -635,6 +762,27 @@ impl Queue {
         let flags = mem.load_u16(self.avail_ring, Ordering::Acquire)?;
         Ok((flags & VIRTQ_AVAIL_F_NO_INTERRUPT) == 0)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn check_range_in_regions(
+    regions: &[(GuestAddress, u64)],
+    addr: GuestAddress,
+    len: u64,
+) -> Result<(), Error> {
+    let end = addr
+        .0
+        .checked_add(len)
+        .ok_or(Error::AddressOverflow { addr: addr.0, len })?;
+    for &(base, region_len) in regions {
+        let Some(region_end) = base.0.checked_add(region_len) else {
+            continue;
+        };
+        if addr.0 >= base.0 && addr.0 < region_end && end <= region_end {
+            return Ok(());
+        }
+    }
+    Err(Error::OutOfRange { addr: addr.0, len })
 }
 
 #[inline]

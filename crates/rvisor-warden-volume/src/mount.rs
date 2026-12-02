@@ -1187,6 +1187,110 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         Ok(applied)
     }
 
+    /// Flush every directory lease, publish every dirty inode, and release every idle lease.
+    pub fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
+        let mut dir_leases = self.dir_leases.export_snapshot();
+        dir_leases.sort_by_key(|l| l.root_dir);
+        for lease in dir_leases {
+            self.flush_dir_batch(lease.root_dir)?;
+            let resp = self.rpc(VolumeRequest::ReleaseDirLease {
+                dir_inode: lease.root_dir,
+                epoch: lease.epoch,
+            });
+            match resp {
+                Ok(VolumeResponse::Unit) => {}
+                Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Unit")),
+                Err(err) if err.is_stale_lease_epoch() => {}
+                Err(err) => return Err(err),
+            }
+            let removed_files = self.dir_leases.remove_lease(lease.root_dir);
+            self.session.untrack_dir_lease(lease.root_dir);
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for ino in removed_files {
+                if let Some(entry) = cache.inodes.get_mut(&ino) {
+                    entry.created_under_dir_lease = None;
+                }
+            }
+        }
+
+        let mut dirty_inodes: Vec<InodeId> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .inodes
+                .iter()
+                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
+                .collect()
+        };
+        dirty_inodes.sort_unstable();
+        for inode in dirty_inodes {
+            let _ = self.publish_inode_internal(inode, usize::MAX, false)?;
+        }
+
+        if self.config.fsync_mode == VolumeFsyncMode::RemoteDurable {
+            self.uploader.sync_durable()?;
+        }
+
+        let still_dirty: Vec<InodeId> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .inodes
+                .iter()
+                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
+                .collect()
+        };
+        if !still_dirty.is_empty() {
+            return Err(VolumeClientError::InconsistentState(format!(
+                "dirty data remained after publish on inodes {still_dirty:?}"
+            )));
+        }
+
+        let mut leased_inodes: Vec<InodeId> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .inodes
+                .iter()
+                .filter_map(|(&ino, entry)| entry.lease.is_some().then_some(ino))
+                .collect()
+        };
+        leased_inodes.sort_unstable();
+        for inode in leased_inodes {
+            let epoch_to_release = {
+                let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.inodes.get(&inode).and_then(|e| {
+                    if e.open_write_handles == 0
+                        && e.writable_shared_mmaps == 0
+                        && e.local_locks.is_empty()
+                        && !e.has_dirty_data()
+                    {
+                        e.lease.map(|l| l.epoch)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(epoch) = epoch_to_release {
+                let res = self.rpc(VolumeRequest::ReleaseLease { inode, epoch });
+                match res {
+                    Ok(VolumeResponse::Unit) => {}
+                    Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Unit")),
+                    Err(err) if err.is_stale_lease_epoch() => {}
+                    Err(err) => return Err(err),
+                }
+                {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = cache.inodes.get_mut(&inode)
+                        && entry.lease.map(|l| l.epoch) == Some(epoch)
+                    {
+                        entry.lease = None;
+                    }
+                }
+                self.session.untrack_file_lease(inode);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Drain already-queued (deferred and transport-pushed) recall notices without polling the
     /// service or retrying unrelated pending releases, reusing [`Self::process_recall_notices`].
     ///

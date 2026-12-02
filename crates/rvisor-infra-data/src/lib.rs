@@ -51,11 +51,11 @@ pub use proto::{
     DictTxWrite, FLAG_CANCEL, FLAG_DURABLE, FLAG_RESPONSE, FLAG_STALE_OK, FLAG_STREAM_END,
     FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
     KNOWN_FLAGS_MASK, LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MAX_BLOB_ROOTS_PAGE,
-    MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES,
-    MAX_SINGLE_ITEM_PAYLOAD_LEN, MIN_DATA_PROTO_VERSION, OBJ_FLAG_SINGLE_READER, ObjectKind,
-    ObjectSummary, Opcode, QueueDelivery, QueuePutResp, QueueStatsResp, RawFrameHeader,
-    RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp,
-    is_supported_data_version, negotiate_data_version,
+    MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES, MAX_OBJECT_SCAN_EXAMINED,
+    MAX_OBJECT_SCAN_LIMIT, MAX_SINGLE_ITEM_PAYLOAD_LEN, MIN_DATA_PROTO_VERSION,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectScanEntry, ObjectScanResp, ObjectSummary, Opcode,
+    QueueDelivery, QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp, RingFetchItem,
+    RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version, negotiate_data_version,
 };
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
 pub use replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth};

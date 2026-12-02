@@ -1053,7 +1053,7 @@ fn worker_startup_rejects_unusable_explicit_cgroup_root_and_accepts_valid_mock_r
 
     let job_dir = mock_cg.join("job-6-606-1-4");
     assert!(wait_until(Duration::from_secs(2), || {
-        job_dir.join("cgroup.kill").exists()
+        fs::read_to_string(job_dir.join("cgroup.kill")).is_ok_and(|s| s == "1\n")
     }));
 
     assert_eq!(
@@ -1543,7 +1543,7 @@ fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
     assert_eq!(exit_rec.epoch, recovered_epoch);
 
     assert!(wait_until(Duration::from_secs(2), || {
-        stale_dir.join("cgroup.kill").exists()
+        fs::read_to_string(stale_dir.join("cgroup.kill")).is_ok_and(|s| s == "1\n")
     }));
     assert_eq!(
         fs::read_to_string(stale_dir.join("cgroup.kill")).unwrap(),
