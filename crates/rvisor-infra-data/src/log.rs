@@ -97,6 +97,17 @@ pub struct DataLogEntry {
     pub payload: Vec<u8>,
 }
 
+/// The outcome of a write that was answered `Timeout` while its log entry was still in flight.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UnresolvedSync {
+    /// Not committed and not given up: ask again.
+    Pending,
+    /// Committed, at this log index.
+    Committed(u64),
+    /// It will not be applied by this node: refused, or leadership went before it committed.
+    Lost,
+}
+
 /// Abstract append-only replicated log mirroring `rvisor-infra-log::raft::ReplicatedLog`.
 pub trait DataLog: Send + Sync {
     /// Append a single serialized state-machine command and return its 1-based index.
@@ -179,6 +190,22 @@ pub trait DataLog: Send + Sync {
         self.wait_synced(sync_token)?;
         Ok(0)
     }
+
+    /// Whether `sync_token` is a write whose wait ran out (`wait_synced*` answered `Timeout`)
+    /// while the log still tracks it, so that [`Self::poll_unresolved`] will say what became of
+    /// it. `false` for a log whose `Timeout` is final.
+    fn is_unresolved(&self, _sync_token: u64) -> bool {
+        false
+    }
+
+    /// What became of a write for which [`Self::is_unresolved`] was true. A resolved outcome is
+    /// reported once; after it the token is forgotten.
+    fn poll_unresolved(&self, _sync_token: u64) -> UnresolvedSync {
+        UnresolvedSync::Lost
+    }
+
+    /// Stop tracking an unresolved write whose outcome nobody will ask for.
+    fn forget_unresolved(&self, _sync_token: u64) {}
 
     /// Return the highest `sync_token` known to be durably persisted on disk if this log
     /// guarantees monotonic `sync_token` durability (all tokens `<= returned` are durable).

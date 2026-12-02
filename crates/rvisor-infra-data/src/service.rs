@@ -30,7 +30,7 @@ use crate::dict::{
 use crate::error::DataError;
 use crate::future::{FrozenFuture, FutureObject, FutureSubscribePlan};
 use crate::lock::{FrozenLock, LockObject};
-use crate::log::{DataLog, LocalWalDataLog};
+use crate::log::{DataLog, LocalWalDataLog, UnresolvedSync};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader,
@@ -245,6 +245,38 @@ enum ApplySlotStatus {
     Waiting,
     Ready,
     Failed,
+    /// The writer was answered `Timeout` and has gone; the log still tracks the entry.
+    Parked,
+}
+
+/// A write whose wait for its commit ran out while its entry was still in the log. It keeps its
+/// place and its closure: if the entry commits after all, the closure runs in its turn, and the
+/// object does not fall behind the log (#1991).
+struct ParkedWrite {
+    log: Arc<dyn DataLog>,
+    sync_tok: u64,
+    applied_index: Arc<Mutex<u64>>,
+}
+
+impl ParkedWrite {
+    /// Ask the log once more. A commit moves the service's applied index as an acknowledged
+    /// write would, so a later sync from the log does not apply the entry again.
+    fn poll(&self) -> UnresolvedSync {
+        let outcome = self.log.poll_unresolved(self.sync_tok);
+        if let UnresolvedSync::Committed(index) = outcome {
+            let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+            if index > *applied {
+                *applied = index;
+            }
+        }
+        outcome
+    }
+}
+
+impl Drop for ParkedWrite {
+    fn drop(&mut self) {
+        self.log.forget_unresolved(self.sync_tok);
+    }
 }
 
 struct PendingApplySlot {
@@ -252,6 +284,7 @@ struct PendingApplySlot {
     sync_tok: u64,
     status: ApplySlotStatus,
     apply: Option<Box<dyn FnOnce() + Send>>,
+    parked: Option<ParkedWrite>,
 }
 
 struct ApplyQueueInner {
@@ -297,21 +330,32 @@ impl DurableApplyQueue {
             sync_tok,
             status: ApplySlotStatus::Waiting,
             apply: Some(apply),
+            parked: None,
         });
         self.pending_count.fetch_add(1, Ordering::Release);
         order_key
     }
 
-    /// One-shot monotonic drain for logs with monotonic `sync_tok` (`LocalWalDataLog`):
-    /// the first thread woken after `fdatasync` drains ALL front slots whose `sync_tok <= synced_tok`
-    /// in exact ascending `order_key` order without waiting for other threads to wake from the OS!
-    fn drain_synced(&self, my_order_key: u64, synced_tok: u64) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    /// Pop every slot at the front whose outcome is known and apply the committed ones in
+    /// order. A parked slot is asked for its outcome here. An unresolved one stops the drain:
+    /// its entry precedes those of the slots behind it in the log, so none of them has
+    /// committed either.
+    fn drain_front(&self, guard: &mut ApplyQueueInner, synced_tok: u64) {
         let mut drained = 0usize;
-        while let Some(front) = guard.slots.front() {
-            let ready = front.status != ApplySlotStatus::Waiting
-                || (front.sync_tok > 0 && front.sync_tok <= synced_tok);
-            if !ready {
+        while let Some(front) = guard.slots.front_mut() {
+            if front.status == ApplySlotStatus::Parked {
+                let outcome = front
+                    .parked
+                    .as_ref()
+                    .map_or(UnresolvedSync::Lost, ParkedWrite::poll);
+                front.status = match outcome {
+                    UnresolvedSync::Pending => break,
+                    UnresolvedSync::Committed(_) => ApplySlotStatus::Ready,
+                    UnresolvedSync::Lost => ApplySlotStatus::Failed,
+                };
+            }
+            let synced = front.sync_tok > 0 && front.sync_tok <= synced_tok;
+            if front.status == ApplySlotStatus::Waiting && !synced {
                 break;
             }
             let mut item = guard.slots.pop_front().unwrap();
@@ -328,6 +372,47 @@ impl DurableApplyQueue {
                 self.cv.notify_all();
             }
         }
+    }
+
+    /// Wait for a drain by another thread. Nothing wakes a waiter when a parked write at the
+    /// front resolves, so with one there the wait is short and the caller asks again.
+    fn wait_for_drain<'a>(
+        &self,
+        mut guard: MutexGuard<'a, ApplyQueueInner>,
+    ) -> MutexGuard<'a, ApplyQueueInner> {
+        let parked_front = guard
+            .slots
+            .front()
+            .is_some_and(|f| f.status == ApplySlotStatus::Parked);
+        guard.waiters += 1;
+        guard = if parked_front {
+            self.cv
+                .wait_timeout(guard, Duration::from_millis(1))
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        } else {
+            self.cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+        };
+        guard.waiters -= 1;
+        guard
+    }
+
+    /// Leave a write whose wait ran out in its place, with the means to learn its outcome.
+    fn park(&self, order_key: u64, parked: ParkedWrite) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.slots.iter_mut().find(|s| s.order_key == order_key) {
+            slot.status = ApplySlotStatus::Parked;
+            slot.parked = Some(parked);
+        }
+        self.drain_front(&mut guard, 0);
+    }
+
+    /// One-shot monotonic drain for logs with monotonic `sync_tok` (`LocalWalDataLog`):
+    /// the first thread woken after `fdatasync` drains ALL front slots whose `sync_tok <= synced_tok`
+    /// in exact ascending `order_key` order without waiting for other threads to wake from the OS!
+    fn drain_synced(&self, my_order_key: u64, synced_tok: u64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_front(&mut guard, synced_tok);
         !guard.slots.iter().any(|s| s.order_key == my_order_key)
     }
 
@@ -343,56 +428,18 @@ impl DurableApplyQueue {
                 slot.apply = None;
             }
         }
-        let mut drained = 0usize;
-        while let Some(front) = guard.slots.front() {
-            if front.status == ApplySlotStatus::Waiting {
-                break;
-            }
-            let mut item = guard.slots.pop_front().unwrap();
-            drained += 1;
-            if item.status == ApplySlotStatus::Ready
-                && let Some(apply_fn) = item.apply.take()
-            {
-                apply_fn();
-            }
-        }
-        if drained > 0 {
-            self.pending_count.fetch_sub(drained, Ordering::Release);
-            if guard.waiters > 0 {
-                self.cv.notify_all();
-            }
-        }
+        self.drain_front(&mut guard, 0);
         !guard.slots.iter().any(|s| s.order_key == order_key)
     }
 
     fn wait_drained(&self, order_key: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let mut drained = 0usize;
-            while let Some(front) = guard.slots.front() {
-                if front.status == ApplySlotStatus::Waiting {
-                    break;
-                }
-                let mut item = guard.slots.pop_front().unwrap();
-                drained += 1;
-                if item.status == ApplySlotStatus::Ready
-                    && let Some(apply_fn) = item.apply.take()
-                {
-                    apply_fn();
-                }
-            }
-            if drained > 0 {
-                self.pending_count.fetch_sub(drained, Ordering::Release);
-                if guard.waiters > 0 {
-                    self.cv.notify_all();
-                }
-            }
+            self.drain_front(&mut guard, 0);
             if !guard.slots.iter().any(|s| s.order_key == order_key) {
                 return;
             }
-            guard.waiters += 1;
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-            guard.waiters -= 1;
+            guard = self.wait_for_drain(guard);
         }
     }
 
@@ -404,6 +451,11 @@ impl DurableApplyQueue {
 
     /// Wait until every apply slot already enqueued when this call began has drained, without
     /// starving behind new writes enqueued later.
+    ///
+    /// The caller is a read that has passed its `ReadIndex` round, so every entry committed up
+    /// to the read's index has been applied by the log and reported to its handle. A parked
+    /// write that is still unresolved here is therefore beyond that index, and so is every
+    /// write behind it: the read does not wait for them.
     #[inline]
     fn wait_in_flight(&self) {
         if self.pending_count.load(Ordering::Acquire) == 0 {
@@ -413,14 +465,13 @@ impl DurableApplyQueue {
         let Some(target_key) = guard.slots.back().map(|s| s.order_key) else {
             return;
         };
-        while guard
-            .slots
-            .front()
-            .is_some_and(|f| f.order_key <= target_key)
-        {
-            guard.waiters += 1;
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-            guard.waiters -= 1;
+        loop {
+            self.drain_front(&mut guard, 0);
+            match guard.slots.front() {
+                Some(f) if f.order_key <= target_key && f.status != ApplySlotStatus::Parked => {}
+                _ => return,
+            }
+            guard = self.wait_for_drain(guard);
         }
     }
 
@@ -430,10 +481,12 @@ impl DurableApplyQueue {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while !guard.slots.is_empty() {
-            guard.waiters += 1;
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-            guard.waiters -= 1;
+        loop {
+            self.drain_front(&mut guard, 0);
+            if guard.slots.is_empty() {
+                return;
+            }
+            guard = self.wait_for_drain(guard);
         }
     }
 }
@@ -787,7 +840,7 @@ pub struct DataService {
     fenced_session_gate: Mutex<()>,
     remote_regions: RemoteRegionPool,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
-    applied_index: Mutex<u64>,
+    applied_index: Arc<Mutex<u64>>,
     /// Highest Raft leader term for which this `DataService` has linearized and synced
     /// state from `self.log` (`0` when not yet synced as leader or when using local WAL).
     synced_leader_term: AtomicU64,
@@ -834,7 +887,7 @@ impl DataService {
             sessions: Mutex::new(SessionTable::new()),
             fenced_session_gate: Mutex::new(()),
             remote_regions,
-            applied_index: Mutex::new(0),
+            applied_index: Arc::new(Mutex::new(0)),
             synced_leader_term: AtomicU64::new(0),
             failover_sync_mu: Mutex::new(()),
             raft_compaction: Mutex::new(RaftCompactionTracker {
@@ -1948,9 +2001,20 @@ impl DataService {
                 Ok(out)
             }
             Err(err) => {
-                entry
-                    .pending_applies
-                    .mark_and_drain_nonblocking(order_key, false);
+                if self.log.is_unresolved(sync_tok) {
+                    entry.pending_applies.park(
+                        order_key,
+                        ParkedWrite {
+                            log: Arc::clone(&self.log),
+                            sync_tok,
+                            applied_index: Arc::clone(&self.applied_index),
+                        },
+                    );
+                } else {
+                    entry
+                        .pending_applies
+                        .mark_and_drain_nonblocking(order_key, false);
+                }
                 Err(err)
             }
         }

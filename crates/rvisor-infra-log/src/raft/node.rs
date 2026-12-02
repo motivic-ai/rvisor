@@ -124,6 +124,58 @@ impl PendingProposal {
         }
     }
 
+    /// Like [`Self::wait`], but when the time runs out the handle comes back instead of
+    /// [`RaftError::Timeout`]. The proposal is still with the node, and [`Self::poll`] on the
+    /// returned handle says later what became of it.
+    pub fn wait_or_keep(self) -> Result<Result<Vec<CommitReceipt>, RaftError>, Self> {
+        match self.inner {
+            PendingProposalInner::Ready(res) => Ok(res),
+            PendingProposalInner::Queued {
+                reply_rx,
+                current_term,
+                default_timeout,
+            } => match reply_rx.recv_timeout(default_timeout) {
+                Ok(res) => Ok(res),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(Self {
+                    inner: PendingProposalInner::Queued {
+                        reply_rx,
+                        current_term,
+                        default_timeout,
+                    },
+                }),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Err(RaftError::OutcomeUnknown {
+                    leader_hint: None,
+                    current_term: LeaderTerm(current_term.load(Ordering::Acquire)),
+                })),
+            },
+        }
+    }
+
+    /// The outcome if the node has reported one, without waiting. It is handed out once: after
+    /// `Some`, the handle is spent.
+    pub fn poll(&mut self) -> Option<Result<Vec<CommitReceipt>, RaftError>> {
+        let res = match &self.inner {
+            PendingProposalInner::Ready(_) => None,
+            PendingProposalInner::Queued {
+                reply_rx,
+                current_term,
+                ..
+            } => match reply_rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(RaftError::OutcomeUnknown {
+                    leader_hint: None,
+                    current_term: LeaderTerm(current_term.load(Ordering::Acquire)),
+                })),
+            },
+        };
+        let spent = PendingProposalInner::Ready(Err(RaftError::NodeStopped));
+        match std::mem::replace(&mut self.inner, spent) {
+            PendingProposalInner::Ready(ready) => Some(ready),
+            PendingProposalInner::Queued { .. } => res,
+        }
+    }
+
     /// Wait up to `timeout` for the batch to commit.
     pub fn wait_timeout(self, timeout: Duration) -> Result<Vec<CommitReceipt>, RaftError> {
         match self.inner {
@@ -2377,6 +2429,14 @@ mod tests {
             Err(RaftError::Timeout)
         ));
 
+        // 5b. A handle whose wait ran out is still attached: nothing to report while the entry
+        //     is uncommitted, and the loss of leadership in step 7 reaches it.
+        let mut kept = node
+            .submit_batch(vec![b"kept".to_vec()], elect_term)
+            .unwrap();
+        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+        assert!(kept.poll().is_none());
+
         // 6. Leadership transfer in progress rejects new submissions pre-append with NotLeader.
         actor
             .core
@@ -2424,6 +2484,10 @@ mod tests {
         actor.drain_effects(now_ms, &mut effects);
         assert!(matches!(p1.wait(), Err(RaftError::OutcomeUnknown { .. })));
         assert!(matches!(p2.wait(), Err(RaftError::OutcomeUnknown { .. })));
+        assert!(matches!(
+            kept.poll(),
+            Some(Err(RaftError::OutcomeUnknown { .. }))
+        ));
 
         // 8. Dropping the actor before processing resolves queued handle as OutcomeUnknown,
         //    and subsequent submit_batch after stop/drop returns NodeStopped immediately.

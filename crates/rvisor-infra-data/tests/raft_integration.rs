@@ -4769,3 +4769,267 @@ fn raft_3node_writes_refused_during_an_abandoned_transfer_leave_the_queue_as_the
         .collect();
     assert_eq!(drained, expected);
 }
+
+/// A cluster whose leader keeps leading while its followers are cut off for longer than a
+/// write waits: the write is answered `Timeout`, and commits when the followers are back.
+fn cluster_with_short_write_wait(label: &str) -> (RaftDataCluster, NodeId, Vec<NodeId>) {
+    let cluster =
+        RaftDataCluster::start_3node_configured(label, WalDurability::InMemory, 1_000, |cfg| {
+            cfg.default_timeout = Duration::from_millis(300)
+        });
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("leader");
+    let followers = [1u64, 2, 3]
+        .into_iter()
+        .filter(|&id| id != leader)
+        .collect();
+    (cluster, leader, followers)
+}
+
+fn set_partitioned(cluster: &RaftDataCluster, nodes: &[NodeId], isolated: bool) {
+    for id in nodes {
+        cluster.replicas[id].raft.set_partitioned(isolated);
+    }
+}
+
+/// Reconnect `followers` and wait until every member has applied `entries` entries more than
+/// `applied_before`: the writes that timed out while they were cut off have committed.
+fn reconnect_and_wait(
+    cluster: &RaftDataCluster,
+    followers: &[NodeId],
+    applied_before: u64,
+    entries: u64,
+) {
+    set_partitioned(cluster, followers, false);
+    cluster.wait_all_applied(applied_before + entries, Duration::from_secs(10));
+}
+
+/// #1991. A write answered `Timeout` that commits afterwards, on a leader that goes on leading
+/// in the same term, has to reach the leader's own object: the next answer computed from the
+/// object, and the next read, must agree with the log.
+#[test]
+fn raft_3node_a_write_answered_timeout_that_commits_later_reaches_the_leaders_object() {
+    let (cluster, leader, followers) = cluster_with_short_write_wait("timeout-then-commit");
+    let mut cli = cluster.replicas[&leader].client();
+    let counter = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "late", "adds"))
+        .expect("create counter")
+        .object_id;
+    let read_only = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "late", "read"))
+        .expect("create counter")
+        .object_id;
+    for c in [counter, read_only] {
+        assert_eq!(cli.counter_add(c, 1, true).expect("first add"), 1);
+    }
+    let term = cluster.replicas[&leader].raft.leader_term();
+    let applied = cluster.replicas[&leader].raft.applied_index();
+
+    set_partitioned(&cluster, &followers, true);
+    for c in [counter, read_only] {
+        let res = cli.counter_add(c, 1, true);
+        assert!(
+            matches!(res, Err(DataError::Timeout(_))),
+            "an add with no quorum: {res:?}"
+        );
+    }
+    reconnect_and_wait(&cluster, &followers, applied, 2);
+    assert!(cluster.replicas[&leader].raft.is_leader());
+    assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
+
+    // Reached by a later write: its answer counts the add that timed out.
+    let mut cli = cluster.replicas[&leader].client();
+    assert_eq!(cli.counter_add(counter, 1, true).expect("third add"), 3);
+    // Reached by a read alone.
+    assert_eq!(cli.counter_get(read_only, false).expect("counter_get"), 2);
+
+    cluster.wait_all_applied(
+        cluster.replicas[&leader].raft.last_index(),
+        Duration::from_secs(10),
+    );
+    let mut on_follower = cluster.replicas[&followers[0]].client();
+    for (c, want) in [(counter, 3), (read_only, 2)] {
+        assert_eq!(on_follower.counter_get(c, true).expect("stale read"), want);
+        assert_eq!(cli.counter_get(c, false).expect("counter_get"), want);
+    }
+}
+
+/// #1991 for a queue: a put and a one-call removal answered `Timeout` both commit later. The
+/// leader must then hold what the log holds: the put's message is there to deliver, and the
+/// removed message is gone, not delivered a second time.
+#[test]
+fn raft_3node_queue_writes_answered_timeout_that_commit_later_are_in_the_leaders_queue() {
+    let (cluster, leader, followers) = cluster_with_short_write_wait("timeout-then-commit-q");
+    let mut cli = cluster.replicas[&leader].client();
+    let queue = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "late", "q"))
+        .expect("create queue")
+        .object_id;
+    cli.queue_put_batch(queue, &["m0", "m1"], true)
+        .expect("puts with a quorum");
+    let term = cluster.replicas[&leader].raft.leader_term();
+    let applied = cluster.replicas[&leader].raft.applied_index();
+
+    set_partitioned(&cluster, &followers, true);
+    let removal = cli.queue_get(queue, "reader", 1, 0, 60_000, true);
+    assert!(
+        matches!(removal, Err(DataError::Timeout(_))),
+        "a removal with no quorum: {removal:?}"
+    );
+    let put = cli.queue_put_batch(queue, &["m2"], true);
+    assert!(
+        matches!(put, Err(DataError::Timeout(_))),
+        "a put with no quorum: {put:?}"
+    );
+    reconnect_and_wait(&cluster, &followers, applied, 2);
+    assert!(cluster.replicas[&leader].raft.is_leader());
+    assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
+
+    let shape = |r: &rvisor_infra_data::QueuePeekResp| -> Vec<(u64, String)> {
+        r.entries
+            .iter()
+            .map(|e| (e.seq, String::from_utf8_lossy(&e.preview).into_owned()))
+            .collect()
+    };
+    let mut cli = cluster.replicas[&leader].client();
+    let on_leader = shape(
+        &cli.queue_peek(queue, None, 100, 64, false)
+            .expect("peek on the leader"),
+    );
+    let on_follower = shape(
+        &cluster.replicas[&followers[0]]
+            .client()
+            .queue_peek(queue, None, 100, 64, true)
+            .expect("stale peek on a follower"),
+    );
+    assert_eq!(on_leader, on_follower, "leader's memory, follower's log");
+    let bodies: Vec<&str> = on_leader.iter().map(|(_, b)| b.as_str()).collect();
+    assert_eq!(bodies, ["m1", "m2"]);
+
+    let drained = cli
+        .queue_get(queue, "reader", 100, 0, 60_000, true)
+        .expect("drain");
+    let drained: Vec<&[u8]> = drained.iter().map(|d| d.payload.as_slice()).collect();
+    assert_eq!(drained, [b"m1".as_slice(), b"m2".as_slice()]);
+    // Each was delivered once: nothing is left on the leader or in the log.
+    let again = cli
+        .queue_get(queue, "reader", 100, 0, 60_000, true)
+        .expect("second drain");
+    assert!(again.is_empty(), "delivered twice: {again:?}");
+    cluster.wait_all_applied(
+        cluster.replicas[&leader].raft.last_index(),
+        Duration::from_secs(10),
+    );
+    let left = cluster.replicas[&followers[0]]
+        .client()
+        .queue_peek(queue, None, 100, 64, true)
+        .expect("stale peek on a follower");
+    assert!(left.entries.is_empty(), "{:?}", shape(&left));
+}
+
+/// A write answered `Timeout` whose entry is lost with the leadership leaves nothing on the node
+/// that proposed it, and the object goes on serving when that node leads again.
+#[test]
+fn raft_3node_a_write_answered_timeout_and_then_lost_is_not_applied() {
+    let (mut cluster, leader, followers) = cluster_with_short_write_wait("timeout-then-lost");
+    let mut cli = cluster.replicas[&leader].client();
+    let counter = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "late", "lost"))
+        .expect("create counter")
+        .object_id;
+    assert_eq!(cli.counter_add(counter, 1, true).expect("first add"), 1);
+    cluster.wait_all_applied(
+        cluster.replicas[&leader].raft.applied_index(),
+        Duration::from_secs(10),
+    );
+
+    // The leader alone proposes an add that nobody else ever sees, then is replaced.
+    cluster.replicas[&leader].raft.set_partitioned(true);
+    let res = cli.counter_add(counter, 1, true);
+    assert!(
+        matches!(res, Err(DataError::Timeout(_))),
+        "an add with no quorum: {res:?}"
+    );
+    let next = cluster
+        .wait_for_leader(Duration::from_secs(20), Some(leader))
+        .expect("a follower takes over");
+    assert!(followers.contains(&next));
+    assert_eq!(
+        cluster.replicas[&next]
+            .client()
+            .counter_add(counter, 10, true)
+            .expect("add on the new leader"),
+        11
+    );
+    cluster.replicas[&leader].raft.set_partitioned(false);
+    cluster.wait_all_applied(
+        cluster.replicas[&next].raft.last_index(),
+        Duration::from_secs(20),
+    );
+
+    // The old leader's object, read as the log has it and after it leads again.
+    assert_eq!(
+        cluster.replicas[&leader]
+            .client()
+            .counter_get(counter, true)
+            .expect("stale read on the old leader"),
+        11
+    );
+    cluster.kill_node(next);
+    let last = cluster
+        .wait_for_leader(Duration::from_secs(20), Some(next))
+        .expect("a leader after the kill");
+    let mut cli = cluster.replicas[&last].client();
+    assert_eq!(cli.counter_add(counter, 100, true).expect("add"), 111);
+}
+
+/// An operation that decides on the applied state waits for a write ahead of it whose outcome is
+/// not known yet. A `CounterCas` issued while an add answered `Timeout` is still in the log must
+/// compare against the value with that add once it has committed.
+#[test]
+fn raft_3node_a_compare_and_set_waits_for_a_write_whose_outcome_is_unknown() {
+    let (cluster, leader, followers) = cluster_with_short_write_wait("cas-behind-unknown");
+    let mut cli = cluster.replicas[&leader].client();
+    let counter = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "late", "cas"))
+        .expect("create counter")
+        .object_id;
+    assert_eq!(cli.counter_add(counter, 1, true).expect("first add"), 1);
+    let applied = cluster.replicas[&leader].raft.applied_index();
+
+    set_partitioned(&cluster, &followers, true);
+    let res = cli.counter_add(counter, 1, true);
+    assert!(
+        matches!(res, Err(DataError::Timeout(_))),
+        "an add with no quorum: {res:?}"
+    );
+    let swap = {
+        let mut cli = cluster.replicas[&leader].client();
+        thread::spawn(move || cli.counter_cas(counter, 2, 50, true))
+    };
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !swap.is_finished(),
+        "the compare-and-set answered while the add ahead of it was undecided"
+    );
+    reconnect_and_wait(&cluster, &followers, applied, 2);
+
+    let resp = swap
+        .join()
+        .expect("swap thread")
+        .expect("compare-and-set after the followers are back");
+    assert!(
+        resp.swapped,
+        "compared against a value without the add: {resp:?}"
+    );
+    let mut cli = cluster.replicas[&leader].client();
+    assert_eq!(cli.counter_get(counter, false).expect("counter_get"), 50);
+    assert_eq!(
+        cluster.replicas[&followers[0]]
+            .client()
+            .counter_get(counter, true)
+            .expect("stale read on a follower"),
+        50
+    );
+}

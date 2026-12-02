@@ -22,7 +22,7 @@ use rvisor_infra_log::raft::{
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::DataError;
-use crate::log::{DataLog, DataLogEntry, LocalWalDataLog};
+use crate::log::{DataLog, DataLogEntry, LocalWalDataLog, UnresolvedSync};
 use crate::service::{DataService, DataServiceConfig, FrozenDataSnapshot};
 use crate::util::ManualClock;
 
@@ -564,8 +564,51 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&sync_token)
             .ok_or_else(|| DataError::Io(format!("unknown Raft sync token {sync_token}")))?;
-        let receipts = pending.wait().map_err(|e| self.map_propose_error(e))?;
+        let receipts = match pending.wait_or_keep() {
+            Ok(res) => res.map_err(|e| self.map_propose_error(e))?,
+            Err(kept) => {
+                // The entry is in the log and may yet commit: keep the handle under its token
+                // so the caller can learn the outcome (`poll_unresolved`).
+                self.pending_proposals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sync_token, kept);
+                return Err(self.map_propose_error(RaftError::Timeout));
+            }
+        };
         Ok(receipts.last().map_or(0, |r| r.index))
+    }
+
+    fn is_unresolved(&self, sync_token: u64) -> bool {
+        self.pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&sync_token)
+    }
+
+    fn poll_unresolved(&self, sync_token: u64) -> UnresolvedSync {
+        let mut pending = self
+            .pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = pending.get_mut(&sync_token) else {
+            return UnresolvedSync::Lost;
+        };
+        let Some(res) = handle.poll() else {
+            return UnresolvedSync::Pending;
+        };
+        pending.remove(&sync_token);
+        match res {
+            Ok(receipts) => UnresolvedSync::Committed(receipts.last().map_or(0, |r| r.index)),
+            Err(_) => UnresolvedSync::Lost,
+        }
+    }
+
+    fn forget_unresolved(&self, sync_token: u64) {
+        self.pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sync_token);
     }
 
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
