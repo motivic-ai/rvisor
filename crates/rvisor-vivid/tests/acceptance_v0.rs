@@ -4385,9 +4385,9 @@ mod x86_64_machine_tests {
             .expect("segment outside RAM must fail before any vCPU runs");
             assert_eq!(
                 err,
-                Error::OutOfRange {
-                    addr: MIN_RAM_BYTES,
-                    len: 0x1000,
+                Error::KernelOutsideRam {
+                    kernel_start: MIN_RAM_BYTES,
+                    kernel_end: MIN_RAM_BYTES + 0x1000,
                 }
             );
         }
