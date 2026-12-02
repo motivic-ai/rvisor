@@ -1177,3 +1177,18 @@ ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.04s
 ```
 
+### Second Invocation (same commit, same host, later the same hour)
+
+Run by the storage lead: same command, `f20e4a6e` (the benchmark code of `68ec3497`, unchanged), `--release`, load average: 24.99, 26.67, 39.75 before and load average: 23.92, 26.38, 39.52 after.
+
+```text
+--- 3-Repetition Summary (median [min..max]) ---
+  policy     |   p50_us med [min..max] |   p95_us med [min..max] |   p99_us med [min..max] |     wake med [min..max] | srv_wake med [min..max]
+  iter=0     |  36.10 [ 31.90.. 36.38] |  46.07 [ 43.92.. 46.10] |  53.34 [ 52.87.. 53.52] | 1.0000 [1.0000..1.0000] | 0.9995 [0.9980..1.0000]
+  iter=128   |  37.03 [ 36.16.. 37.22] |  48.29 [ 45.65.. 48.94] |  55.26 [ 53.66.. 57.46] | 0.9955 [0.9950..0.9980] | 0.9980 [0.9975..0.9985]
+  iter=4096  |  12.47 [ 12.37.. 12.61] |  20.73 [ 20.01.. 22.10] |  24.61 [ 23.39.. 32.31] | 0.0000 [0.0000..0.0005] | 0.9995 [0.9955..0.9995]
+  time=20us  |  12.55 [ 12.49.. 12.57] |  20.11 [ 18.92.. 20.66] |  25.27 [ 25.20.. 37.57] | 0.0065 [0.0055..0.0200] | 0.9990 [0.9950..0.9995]
+```
+
+The two invocations agree on what the client does: with the default of 128 iterations it takes an `eventfd` wake on 99.5% to 99.9% of warm round trips, and with 4096 iterations or a 20 µs budget on at most 3%. They disagree on what that costs at the median: in the first invocation the default's p50 was 15.12 µs with repetitions from 13.74 to 35.82, overlapping the others; in this one it was 37.03 µs `[36.16..37.22]` against 12.55 `[12.49..12.57]` for the 20 µs budget, a gap far wider than the spread. p95 is lower with the budget in both. So the wake is certain and its price on this shared host varies from run to run between nearly nothing and about 24 µs at the median.
+
