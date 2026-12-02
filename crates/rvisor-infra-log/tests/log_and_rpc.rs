@@ -4061,18 +4061,26 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
     ));
     assert_eq!(log.log_index(), idx_after);
 
-    // Repeat with a different result is refused by name and leaves state untouched.
+    // Repeat with a different result is deduplicated and leaves state untouched.
     assert!(matches!(
-        log.append_exit_with_result(term, base_exit, Some(m3)),
-        Err(LogError::ConflictingExitResult {
-            job_id: err_job,
-            expected: Some(exp),
-            got: Some(got),
-        }) if err_job == job_id && exp == m2 && got == m3
+        log.append_exit_with_result(term, base_exit, Some(m3))
+            .unwrap(),
+        ExitOutcome::Deduplicated { .. }
     ));
     assert_eq!(log.log_index(), idx_after);
     assert_eq!(log.job(job_id).unwrap().last_snapshot, Some(m2.digest));
+    assert_eq!(log.job(job_id).unwrap().last_snapshot_incarnation, 1);
     assert!(!log.manifest_owned(tenant_id, &m3.digest));
+    assert!(
+        log.live_job_roots()
+            .iter()
+            .any(|r| r.job_id == job_id && r.manifest_blob == Some(m2) && r.result_blob.is_none())
+    );
+    assert!(
+        !log.live_job_roots()
+            .iter()
+            .any(|r| r.manifest_blob == Some(m3) || r.result_blob == Some(m3))
+    );
 
     // Survives single-node reopen (WAL replay without compaction).
     log.sync().unwrap();
@@ -4109,4 +4117,265 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
             .iter()
             .any(|r| r.manifest_blob == Some(m2) || r.result_blob == Some(m2))
     );
+
+    // A delayed repeat of the Moved exit carrying the deleted manifest M2 is deduplicated
+    // and does NOT resurrect M2 as owned, as last_snapshot, or as a GC root.
+    let idx_after_delete = log.log_index();
+    assert!(matches!(
+        log.append_exit_with_result(term, base_exit, Some(m2))
+            .unwrap(),
+        ExitOutcome::Deduplicated { .. }
+    ));
+    assert_eq!(log.log_index(), idx_after_delete);
+    assert!(!log.manifest_owned(tenant_id, &m2.digest));
+    assert_eq!(log.job(job_id).unwrap().last_snapshot, None);
+    assert!(
+        !log.live_job_roots()
+            .iter()
+            .any(|r| r.manifest_blob == Some(m2) || r.result_blob == Some(m2))
+    );
+}
+
+#[test]
+fn from_snapshot_and_open_reject_stored_result_with_wrong_tag() {
+    let shard = 2u16;
+    let term = LeaderTerm(1);
+    let jid = JobId::new(shard, 1);
+    let exit_rec = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: jid,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Exited,
+        exited_at_unix_ms: 2_000,
+    };
+
+    let build_exited_snap = |result: BlobId| -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&shard.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_sequence
+        p.extend_from_slice(&3u64.to_le_bytes()); // log_index
+        p.extend_from_slice(&0u64.to_le_bytes()); // dedup entries
+        p.extend_from_slice(&1u64.to_le_bytes()); // jobs
+        p.extend_from_slice(&jid.to_le_bytes());
+        p.push(JobState::Exited as u8);
+        p.push(0x04 | 0x10); // last_exit + result
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_epoch
+        p.extend_from_slice(&1u64.to_le_bytes()); // exit_count
+        p.extend_from_slice(&1u64.to_le_bytes()); // total_exits
+        p.extend_from_slice(&1u64.to_le_bytes()); // incarnation
+        p.extend_from_slice(&1u64.to_le_bytes()); // created_log_index
+        p.extend_from_slice(&3u64.to_le_bytes()); // updated_log_index
+        p.extend_from_slice(
+            &make_image_build_create([0x63; 16], 10_000)
+                .encode()
+                .unwrap(),
+        );
+        p.extend_from_slice(&exit_rec.encode().unwrap());
+        p.extend_from_slice(&result.to_bytes());
+        build_snapshot(&p)
+    };
+
+    let wrong_class = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        [0x61; 32],
+    );
+    let snap_wrong_class = build_exited_snap(wrong_class);
+    match ShardLog::from_snapshot(&snap_wrong_class).err().unwrap() {
+        LogError::Corruption(msg) => {
+            assert!(
+                msg.contains("invalid result blob in snapshot")
+                    && msg.contains("sha256 index blob"),
+                "unexpected message: {msg}"
+            );
+        }
+        other => panic!("expected Corruption, got {other:?}"),
+    }
+
+    let tmp = TempDir::new("rvisor-log-snap-bad-result-tag");
+    std::fs::write(tmp.0.join("snapshot.bin"), &snap_wrong_class).unwrap();
+    match ShardLog::open(&tmp.0, shard, term).err().unwrap() {
+        LogError::Corruption(msg) => {
+            assert!(
+                msg.contains("invalid result blob in snapshot")
+                    && msg.contains("sha256 index blob"),
+                "unexpected open message: {msg}"
+            );
+        }
+        other => panic!("expected Corruption at open, got {other:?}"),
+    }
+
+    let zero_digest = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0u8; 32],
+    );
+    match ShardLog::from_snapshot(&build_exited_snap(zero_digest))
+        .err()
+        .unwrap()
+    {
+        LogError::Corruption(msg) => {
+            assert!(
+                msg.contains("invalid result blob in snapshot")
+                    && msg.contains("digest must be non-zero"),
+                "unexpected zero-digest message: {msg}"
+            );
+        }
+        other => panic!("expected Corruption for zero digest, got {other:?}"),
+    }
+}
+
+#[test]
+fn stale_sandbox_moved_exit_with_manifest_rejected_without_recording_manifest() {
+    let shard = 9u16;
+    let term = LeaderTerm(1);
+    let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let m_stale_epoch = BlobId::new(idx_tag, [0x71; 32]);
+    let m_stale_attempt = BlobId::new(idx_tag, [0x72; 32]);
+    let m_after_exit = BlobId::new(idx_tag, [0x73; 32]);
+    let m_live = BlobId::new(idx_tag, [0x74; 32]);
+
+    let mut log = ShardLog::in_memory(shard, term);
+    let req = make_create([0xE3; 16], 50_000);
+    let tenant_id = req.tenant_id;
+    let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(2), PlacementEpoch(2), 1, 100),
+    )
+    .unwrap();
+
+    let idx_before = log.log_index();
+    let stale_epoch_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 2_000,
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, stale_epoch_exit, Some(m_stale_epoch)),
+        Err(LogError::StaleExit { job_id: j, .. }) if j == job_id
+    ));
+    let stale_attempt_exit = ExitRecord {
+        epoch: PlacementEpoch(2),
+        attempt: Attempt(1),
+        ..stale_epoch_exit
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, stale_attempt_exit, Some(m_stale_attempt)),
+        Err(LogError::StaleExit { job_id: j, .. }) if j == job_id
+    ));
+    assert_eq!(log.log_index(), idx_before);
+    assert_eq!(log.job(job_id).unwrap().state, JobState::Placed);
+    assert_eq!(log.job(job_id).unwrap().last_snapshot, None);
+    assert!(!log.manifest_owned(tenant_id, &m_stale_epoch.digest));
+    assert!(!log.manifest_owned(tenant_id, &m_stale_attempt.digest));
+
+    // Record the real stop exit at epoch 2, then verify a stale epoch-1 Moved exit is still
+    // answered StaleExit and leaves state untouched.
+    let real_exit = ExitRecord {
+        epoch: PlacementEpoch(2),
+        attempt: Attempt(2),
+        ..stale_epoch_exit
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, real_exit, Some(m_live))
+            .unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+    let idx_after = log.log_index();
+    assert!(matches!(
+        log.append_exit_with_result(term, stale_epoch_exit, Some(m_after_exit)),
+        Err(LogError::StaleExit { job_id: j, .. }) if j == job_id
+    ));
+    assert_eq!(log.log_index(), idx_after);
+    assert_eq!(log.job(job_id).unwrap().last_snapshot, Some(m_live.digest));
+    assert!(!log.manifest_owned(tenant_id, &m_after_exit.digest));
+}
+
+#[test]
+fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapshot() {
+    let tmp = TempDir::new("rvisor-log-late-owner-after-exit");
+    let shard = 9u16;
+    let term = LeaderTerm(1);
+    let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let m1 = [0x81; 32];
+    let m2 = BlobId::new(idx_tag, [0x82; 32]);
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let req = make_create([0xE4; 16], 50_000);
+    let tenant_id = req.tenant_id;
+    let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+
+    // Stop exit lands with M2 while an earlier live snapshot M1's owner record is still delayed.
+    let stop_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 2_000,
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, stop_exit, Some(m2))
+            .unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    // Worker-first order's follow-up record_manifest_owner(M2) is a no-op.
+    let idx_after_exit = log.log_index();
+    assert!(!log.record_manifest_owner(term, job_id, m2.digest).unwrap());
+    assert_eq!(log.log_index(), idx_after_exit);
+
+    // Delayed record_manifest_owner(M1) records ownership of M1 without moving last_snapshot.
+    assert!(log.record_manifest_owner(term, job_id, m1).unwrap());
+    assert_eq!(log.log_index(), idx_after_exit + 1);
+    assert!(log.manifest_owned(tenant_id, &m1));
+    assert!(log.manifest_owned(tenant_id, &m2.digest));
+    let entry = log.job(job_id).unwrap();
+    assert_eq!(entry.last_snapshot, Some(m2.digest));
+    assert_eq!(entry.last_snapshot_incarnation, 1);
+
+    // Repeating delayed record_manifest_owner(M1) is a no-op.
+    assert!(!log.record_manifest_owner(term, job_id, m1).unwrap());
+    assert_eq!(log.log_index(), idx_after_exit + 1);
+
+    // WAL replay agrees (does not move last_snapshot to M1).
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert!(log.manifest_owned(tenant_id, &m1));
+    assert!(log.manifest_owned(tenant_id, &m2.digest));
+    let entry = log.job(job_id).unwrap();
+    assert_eq!(entry.last_snapshot, Some(m2.digest));
+    assert_eq!(entry.last_snapshot_incarnation, 1);
+
+    // Compaction + reopen agrees.
+    log.compact(3_000).unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert!(log.manifest_owned(tenant_id, &m1));
+    assert!(log.manifest_owned(tenant_id, &m2.digest));
+    let entry = log.job(job_id).unwrap();
+    assert_eq!(entry.last_snapshot, Some(m2.digest));
+    assert_eq!(entry.last_snapshot_incarnation, 1);
 }

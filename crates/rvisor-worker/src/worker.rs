@@ -1398,14 +1398,12 @@ impl WorkerShared {
                                 .unwrap_or(u64::MAX),
                         };
                         invoke_snapshot_committed_hook(self, event);
-                    }
-                    let stop_manifest = if committed {
-                        exec.manifest
+                        let _ = item.control.stop_after_snapshot(exec.manifest);
+                        report.checkpointed += 1;
                     } else {
-                        BlobId::ZERO
-                    };
-                    let _ = item.control.stop_after_snapshot(stop_manifest);
-                    report.checkpointed += 1;
+                        let _ = item.control.request_terminate(grace_ms);
+                        report.fallback_terminated += 1;
+                    }
                 }
                 Ok(_) => {
                     let _ = item.control.request_terminate(grace_ms);
@@ -6569,6 +6567,119 @@ mod tests {
         let resolved = resolve_exit_result(true, &mut rec, &exit_journal, None);
         assert_eq!(resolved, BlobId::ZERO);
         assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn drain_for_reclaim_uncommitted_snapshot_terminates_as_killed() {
+        struct ShutdownDuringSnapshotBackend {
+            manifest: BlobId,
+            on_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl SnapshotBackend for ShutdownDuringSnapshotBackend {
+            fn execute_snapshot(
+                &self,
+                task: SnapshotTask<'_>,
+            ) -> Result<crate::exposure::SnapshotExecution, String> {
+                if let Some(cb) = self.on_snapshot.lock().unwrap().take() {
+                    cb();
+                }
+                Ok(crate::exposure::SnapshotExecution {
+                    manifest: self.manifest,
+                    captured_parts: task.parts,
+                    uploaded_bytes: 4096,
+                    cleared_dirty_bytes: 0,
+                    elapsed: Duration::from_millis(5),
+                    message: String::new(),
+                })
+            }
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-reclaim-uncommitted");
+        let manifest = BlobId::new(
+            rvisor_protocol::BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            [0x5A; 32],
+        );
+        let backend = Arc::new(ShutdownDuringSnapshotBackend {
+            manifest,
+            on_snapshot: Mutex::new(None),
+        });
+        let exposure_cfg =
+            ExposureConfig::from_worker_flags(true, 120_000, Some(15_000), Some(100 * 1024 * 1024));
+        let shared = Arc::new(
+            WorkerShared::new_standalone(
+                7,
+                tmp.0.join("blobs"),
+                tmp.0.join("journal"),
+                exposure_cfg,
+                Arc::clone(&backend) as Arc<dyn SnapshotBackend>,
+            )
+            .expect("create standalone worker"),
+        );
+
+        // Simulate shutdown flipping while the reclaim snapshot is in flight so `committed == false`.
+        let shared_for_cb = Arc::clone(&shared);
+        *backend.on_snapshot.lock().unwrap() = Some(Box::new(move || {
+            shared_for_cb.state.lock().unwrap().shutdown = true;
+        }));
+
+        let job_id = JobId::new(1, 501);
+        let epoch = PlacementEpoch(2);
+        let control = Arc::new(SandboxControl::new());
+        shared.register_live_sandbox(
+            ActiveSandboxRecord {
+                job_id,
+                request_id: [0x11; 16],
+                attempt: Attempt(1),
+                epoch,
+                worker_id: 7,
+                limits: JobLimits {
+                    cpu_millis: 500,
+                    memory_mib: 128,
+                },
+                deadline_unix_ms: u64::MAX,
+                control_socket_path: tmp.0.join("ctrl.sock"),
+                exit_journal_path: tmp.0.join("j.exit"),
+                runtime: JobRuntime::Rvisor,
+                is_image_build: false,
+            },
+            Arc::clone(&control),
+            PreemptionOutcome::Stop,
+            16 * 1024 * 1024,
+            false,
+            true,
+        );
+
+        let report = shared.drain_for_reclaim(Duration::from_secs(5));
+        assert_eq!(
+            report,
+            ReclaimDrainReport {
+                total_jobs: 1,
+                checkpointed: 0,
+                terminated: 0,
+                fallback_terminated: 1,
+                unaccounted_jobs: 0,
+            }
+        );
+        assert!(control.was_terminated());
+
+        // Finalizing the resulting forced exit must keep `Killed` (not rewrite to `Moved`)
+        // and carry no stop manifest.
+        let mut exit_rec = ExitRecord {
+            record_version: rvisor_protocol::RECORD_VERSION,
+            job_id,
+            worker_id: 7,
+            epoch,
+            attempt: Attempt(1),
+            exit_code: -9,
+            reason: ExitReason::Killed,
+            exited_at_unix_ms: 200,
+        };
+        assert_eq!(control.finalize_exit(&mut exit_rec), None);
+        assert_eq!(exit_rec.reason, ExitReason::Killed);
     }
 
     #[test]

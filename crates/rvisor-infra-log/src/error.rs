@@ -3,7 +3,7 @@
 use std::fmt;
 
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, JobId, JobKind, JobRuntime, LeaderTerm, PlacementEpoch, RequestId,
+    Attempt, ExitReason, JobId, JobKind, JobRuntime, LeaderTerm, PlacementEpoch, RequestId,
     ShardId, WireError, WorkerId,
 };
 
@@ -100,13 +100,6 @@ pub enum LogError {
         job_id: JobId,
         kind: JobKind,
         reason: ExitReason,
-    },
-    /// Repeated exit for an already-exited job carried a different result blob than the
-    /// recorded exit.
-    ConflictingExitResult {
-        job_id: JobId,
-        expected: Option<BlobId>,
-        got: Option<BlobId>,
     },
     /// Requested operation requires a higher shard state-machine version than the shard's
     /// current effective version (e.g., mixed-version Raft group with a v1 voter).
@@ -261,15 +254,6 @@ impl fmt::Display for LogError {
             } => write!(
                 f,
                 "unexpected exit result for {kind:?} job {}:{} with reason {reason:?}",
-                job_id.shard, job_id.sequence
-            ),
-            Self::ConflictingExitResult {
-                job_id,
-                expected,
-                got,
-            } => write!(
-                f,
-                "conflicting exit result for job {}:{}: expected={expected:?}, got={got:?}",
                 job_id.shard, job_id.sequence
             ),
             Self::UnsupportedCapability {

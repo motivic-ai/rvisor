@@ -748,10 +748,11 @@ impl ShardLog {
     }
 
     /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on
-    /// and `job_id`'s `last_snapshot` is updated to `Some(manifest)`.
+    /// and `job_id`'s `last_snapshot` is updated to `Some(manifest)` unless the job's exit is
+    /// already recorded at its current incarnation.
     /// The tenant is read from the job's create record, never taken from the caller.
-    /// Returns `false` (and writes nothing) when the pair is already recorded AND `job_id`'s
-    /// `last_snapshot` is already `Some(manifest)`.
+    /// Returns `false` (and writes nothing) when the pair is already recorded AND `last_snapshot`
+    /// would not change.
     pub fn record_manifest_owner(
         &mut self,
         leader_term: LeaderTerm,
@@ -782,10 +783,11 @@ impl ShardLog {
             .get(&job_id.sequence)
             .ok_or(LogError::JobNotFound(job_id))?;
         let tenant_id = entry.create_request.tenant_id;
-        if self.manifest_owners.contains(&(tenant_id, manifest))
-            && entry.last_snapshot == Some(manifest)
-            && entry.last_snapshot_incarnation == entry.incarnation
-        {
+        let already_owned = self.manifest_owners.contains(&(tenant_id, manifest));
+        let updates_last_snapshot = entry.state != JobState::Exited
+            && !(entry.last_snapshot == Some(manifest)
+                && entry.last_snapshot_incarnation == entry.incarnation);
+        if already_owned && !updates_last_snapshot {
             return Ok(false);
         }
         let next_index = self
@@ -802,13 +804,26 @@ impl ShardLog {
                 },
             })?;
         }
-        self.log_index = next_index;
+        self.apply_manifest_owner_committed(next_index, tenant_id, manifest, Some(job_id));
+        Ok(true)
+    }
+
+    fn apply_manifest_owner_committed(
+        &mut self,
+        log_index: u64,
+        tenant_id: TenantId,
+        manifest: Digest,
+        job_id: Option<JobId>,
+    ) {
+        self.log_index = log_index;
         self.manifest_owners.insert((tenant_id, manifest));
-        if let Some(entry) = self.jobs.get_mut(&job_id.sequence) {
+        if let Some(jid) = job_id
+            && let Some(entry) = self.jobs.get_mut(&jid.sequence)
+            && entry.state != JobState::Exited
+        {
             entry.last_snapshot = Some(manifest);
             entry.last_snapshot_incarnation = entry.incarnation;
         }
-        Ok(true)
     }
 
     /// Remove `(tenant_id, manifest)` from `manifest_owners` and clear `last_snapshot` on any
@@ -1436,25 +1451,9 @@ impl ShardLog {
                 });
             }
             // A stopped job (last exit `Moved`) is cancelled by a terminal exit for the
-            // same placement; everything else for that placement is a retry.
+            // same placement; everything else for that placement is a retry, whatever
+            // result it carries, and leaves state unchanged.
             if prev.reason != ExitReason::Moved || record.reason == ExitReason::Moved {
-                if is_sandbox
-                    && prev.reason == ExitReason::Moved
-                    && record.reason == ExitReason::Moved
-                    && let Some(blob) = result
-                {
-                    let recorded_manifest = entry
-                        .last_snapshot
-                        .filter(|_| entry.last_snapshot_incarnation == entry.incarnation);
-                    if recorded_manifest != Some(blob.digest) {
-                        return Err(LogError::ConflictingExitResult {
-                            job_id: record.job_id,
-                            expected: recorded_manifest
-                                .map(|d| BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, d)),
-                            got: Some(blob),
-                        });
-                    }
-                }
                 return Ok(ExitOutcome::Deduplicated {
                     record: prev,
                     exit_count: entry.exit_count,
@@ -1866,9 +1865,9 @@ impl ShardLog {
             };
             let result = if flags & 0x10 != 0 {
                 let id = BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?);
-                if id.is_zero() || id.tag.algorithm().is_err() {
+                if let Err(err) = validate_exit_result(Some(id)) {
                     return Err(LogError::Corruption(format!(
-                        "invalid result blob in snapshot for job {:?}",
+                        "invalid result blob in snapshot for job {:?}: {err}",
                         job_id
                     )));
                 }
@@ -2395,14 +2394,7 @@ impl ShardLog {
                         )));
                     }
                 }
-                self.log_index = idx;
-                self.manifest_owners.insert((tenant_id, manifest));
-                if let Some(jid) = job_id
-                    && let Some(entry) = self.jobs.get_mut(&jid.sequence)
-                {
-                    entry.last_snapshot = Some(manifest);
-                    entry.last_snapshot_incarnation = entry.incarnation;
-                }
+                self.apply_manifest_owner_committed(idx, tenant_id, manifest, job_id);
             }
             WalPayload::RemoveManifestOwner {
                 tenant_id,

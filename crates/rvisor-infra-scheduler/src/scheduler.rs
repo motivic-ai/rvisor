@@ -4046,12 +4046,28 @@ fn handle_exit_report(
 fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
     let leader_term = shared.lock_state().leader_term;
 
-    let append_res = match result {
+    let mut append_res = match result {
         Some(blob) => shared
             .log
             .append_exit_with_result(leader_term, rec, Some(blob)),
         None => shared.log.append_exit(leader_term, rec),
     };
+    if let ExitAppendResult::InvalidResult(reason) = &append_res
+        && result.is_some()
+    {
+        let is_image_build = shared
+            .lock_state()
+            .jobs
+            .get(&rec.job_id)
+            .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
+        if !is_image_build {
+            eprintln!(
+                "rvisor-infra-scheduler: dropping invalid exit result for {}:{} ({}): retrying exit without result",
+                rec.job_id.shard, rec.job_id.sequence, reason
+            );
+            append_res = shared.log.append_exit(leader_term, rec);
+        }
+    }
     let (should_ack, updated_summary) = match append_res {
         ExitAppendResult::Recorded { log_index, .. } => {
             stage_trace::emit("exit_committed", rec.job_id);
@@ -4192,7 +4208,7 @@ fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>
             }
             (false, None)
         }
-        ExitAppendResult::Error(_) => (false, None),
+        ExitAppendResult::InvalidResult(_) | ExitAppendResult::Error(_) => (false, None),
     };
 
     if let Some(summary) = updated_summary

@@ -2026,7 +2026,7 @@ fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
 }
 
 #[test]
-fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_rejects_conflict() {
+fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplicates_repeats() {
     let cluster = ShardCluster::start_3node("stop-manifest-exit", 4, WalDurability::Fdatasync);
     let leader = cluster
         .wait_for_leader(Duration::from_secs(5), None)
@@ -2036,6 +2036,8 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_rejects_
     let m1 = [0xB1; 32];
     let m2 = BlobId::new(tag, [0xB2; 32]);
     let m3 = BlobId::new(tag, [0xB3; 32]);
+    let m_stale = BlobId::new(tag, [0xB4; 32]);
+    let m_late = [0xB5; 32];
 
     let req = make_request(4, 1, now_ms + 120_000, 0xAC);
     let tenant_id = req.tenant_id;
@@ -2052,12 +2054,39 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_rejects_
             1,
             100,
         ))
-        .expect("place");
+        .expect("place epoch 1");
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(2),
+            PlacementEpoch(2),
+            1,
+            100,
+        ))
+        .expect("place epoch 2");
 
     // Earlier live snapshot M1 recorded by API.
     leader
         .record_manifest_owner(job_id, m1)
         .expect("record live snapshot m1");
+
+    // Stale epoch-1 Moved exit carrying a manifest is refused and does not record m_stale.
+    let stale_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Moved,
+        worker_id: 101,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: now_ms + 4,
+    };
+    assert!(
+        leader
+            .append_exit_with_result(stale_exit, Some(m_stale))
+            .is_err()
+    );
 
     // Non-Moved exit with non-zero result on sandbox is refused.
     let bad_exit = ExitRecord {
@@ -2065,8 +2094,8 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_rejects_
         job_id,
         reason: ExitReason::Exited,
         worker_id: 101,
-        epoch: PlacementEpoch(1),
-        attempt: Attempt(1),
+        epoch: PlacementEpoch(2),
+        attempt: Attempt(2),
         exit_code: 0,
         exited_at_unix_ms: now_ms + 5,
     };
@@ -2085,14 +2114,24 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_rejects_
         ExitOutcome::Recorded { .. }
     ));
 
-    // Same-result repeat deduplicates; conflicting-result repeat is refused.
+    // Repeats (same manifest or different manifest) deduplicate and leave state unchanged.
     assert!(matches!(
         leader
             .append_exit_with_result(stop_exit, Some(m2))
             .expect("duplicate stop exit with same manifest"),
         ExitOutcome::Deduplicated { .. }
     ));
-    assert!(leader.append_exit_with_result(stop_exit, Some(m3)).is_err());
+    assert!(matches!(
+        leader
+            .append_exit_with_result(stop_exit, Some(m3))
+            .expect("duplicate stop exit with different manifest"),
+        ExitOutcome::Deduplicated { .. }
+    ));
+
+    // A late live-snapshot owner record after exit records ownership without moving last_snapshot.
+    leader
+        .record_manifest_owner(job_id, m_late)
+        .expect("late record_manifest_owner after exit");
 
     let target_idx = leader.commit_index();
     cluster.wait_all_applied(&[1, 2, 3], target_idx, Duration::from_secs(5));
@@ -2107,12 +2146,20 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_rejects_
         assert_eq!(entry.result, None);
         assert!(sm.manifest_owned(tenant_id, &m1));
         assert!(sm.manifest_owned(tenant_id, &m2.digest));
+        assert!(sm.manifest_owned(tenant_id, &m_late));
         assert!(!sm.manifest_owned(tenant_id, &m3.digest));
+        assert!(!sm.manifest_owned(tenant_id, &m_stale.digest));
         assert!(
             sm.live_job_roots().iter().any(|r| r.job_id == job_id
                 && r.manifest_blob == Some(m2)
                 && r.result_blob.is_none()),
             "node {id} must pin stop manifest M2 as manifest_blob"
+        );
+        assert!(
+            !sm.live_job_roots()
+                .iter()
+                .any(|r| r.manifest_blob == Some(m3) || r.result_blob == Some(m3)),
+            "node {id} must not pin repeat manifest M3"
         );
     }
 }
