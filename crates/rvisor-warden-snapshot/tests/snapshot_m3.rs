@@ -520,6 +520,7 @@ fn snapshot_parts_validation_and_manifest_roundtrip() {
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     let (id, _) = fs_only_manifest.commit(&store).unwrap();
     let loaded = SnapshotManifest::load(&store, &id).unwrap();
@@ -2658,6 +2659,7 @@ fn restore_handles_high_and_max_sandbox_epoch_resume_sync_and_arch_mismatch() {
             live_tasks: Vec::new(),
             guest_cpu: None,
             guestfs_state: None,
+            volume_mounts: Vec::new(),
         };
         m.commit(store.as_ref()).unwrap().0
     };

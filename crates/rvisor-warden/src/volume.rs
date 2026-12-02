@@ -7,17 +7,20 @@
 //! volume RPCs share the sandbox's [`WardenPagerBlobStore`] session (replacing the private
 //! [`PagerVolumeBridge`] once `rvisor-worker-pager` exports a public bridge).
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobId, BlobStore, VolumeMountSpec};
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::FsContext;
+use rvisor_kernel_core::kind::{FsContext, Mount};
 use rvisor_kernel_fs::{MountFlags, S_IFDIR, S_IFLNK, S_IFMT, Vfs};
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_warden_snapshot::VolumeMountManifestEntry;
 use rvisor_warden_volume::{
     BlobReader, BlobUploader, MountConfig, RelayVolumeTransport, SessionId, SharedVolumeMount,
     VolumeClientError, VolumeFs, VolumeFsConfig, VolumeFsHandle, VolumeFsRegistry, VolumeMessage,
@@ -33,6 +36,8 @@ const RESERVED_MOUNT_PREFIXES: [&str; 4] = ["/proc", "/sys", "/dev", "/run/rviso
 
 /// Interval between `poll_and_handle_recalls(true)` passes on the per-sandbox recall thread.
 const RECALL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Bound on how long a snapshot waits, with the world stopped, for the recall thread to pause.
+const RECALL_PAUSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Validate a guest volume mountpoint path.
 ///
@@ -362,11 +367,269 @@ struct MountedVolume {
     handle: VolumeFsHandle,
 }
 
+#[derive(Default)]
+struct RecallState {
+    stop: bool,
+    pause_requested: bool,
+    paused: bool,
+}
+
+struct RecallControl {
+    state: Mutex<RecallState>,
+    cv: Condvar,
+}
+
+impl RecallControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RecallState::default()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+pub(crate) struct MountedVolumeInfo {
+    pub(crate) volume_id: u64,
+    pub(crate) path: String,
+    pub(crate) read_only: bool,
+    pub(crate) mount_handle: Handle<Mount>,
+    pub(crate) fs_id: u64,
+    pub(crate) volume_fs: Arc<VolumeFs>,
+}
+
+pub(crate) struct MountedVolumesInner {
+    mounts: Vec<MountedVolumeInfo>,
+    recall_ctrl: Arc<RecallControl>,
+    quiesced_after_commit: AtomicBool,
+}
+
+pub(crate) struct RecallPauseGuard {
+    inner: Arc<MountedVolumesInner>,
+    armed: bool,
+}
+
+impl RecallPauseGuard {
+    /// Permanently stop recalls and mark volumes quiesced so teardown skips remote publish.
+    pub(crate) fn commit_and_stop(mut self) {
+        self.inner
+            .quiesced_after_commit
+            .store(true, Ordering::Release);
+        let mut guard = self
+            .inner
+            .recall_ctrl
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        guard.pause_requested = false;
+        self.inner.recall_ctrl.cv.notify_all();
+        self.armed = false;
+    }
+}
+
+impl Drop for RecallPauseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .recall_ctrl
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.pause_requested = false;
+        guard.paused = false;
+        self.inner.recall_ctrl.cv.notify_all();
+    }
+}
+
+impl MountedVolumesInner {
+    pub(crate) fn mounts(&self) -> &[MountedVolumeInfo] {
+        &self.mounts
+    }
+
+    /// `None` when the recall thread is still inside a poll after [`RECALL_PAUSE_TIMEOUT`].
+    pub(crate) fn pause_recalls(self: &Arc<Self>) -> Option<RecallPauseGuard> {
+        let ctrl = &self.recall_ctrl;
+        let mut guard = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pause_requested = true;
+        ctrl.cv.notify_all();
+        let deadline = Instant::now() + RECALL_PAUSE_TIMEOUT;
+        while !guard.paused && !guard.stop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                guard.pause_requested = false;
+                ctrl.cv.notify_all();
+                return None;
+            }
+            guard = ctrl
+                .cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(guard);
+        Some(RecallPauseGuard {
+            inner: Arc::clone(self),
+            armed: true,
+        })
+    }
+
+    pub(crate) fn publish_and_release_clean(
+        &self,
+    ) -> Result<Vec<VolumeMountManifestEntry>, String> {
+        let mut entries = Vec::with_capacity(self.mounts.len());
+        for m in &self.mounts {
+            if m.volume_fs.has_local_symlinks() {
+                return Err(format!(
+                    "live snapshot refused: local symlink on volume mount {}",
+                    m.path
+                ));
+            }
+            if let Err(err) = m.volume_fs.flush_all_and_release_idle() {
+                return Err(format!(
+                    "live snapshot refused: failed to publish/release volume mount {}: {err}",
+                    m.path
+                ));
+            }
+            if let Some(err) = m.volume_fs.last_error() {
+                return Err(format!(
+                    "live snapshot refused: recorded volume client error on mount {}: {err}",
+                    m.path
+                ));
+            }
+            let st = m.volume_fs.export_mount_state();
+            if !st.open_handles.is_empty() {
+                return Err(format!(
+                    "live snapshot refused: {} open volume handle(s) remain on volume mount {}",
+                    st.open_handles.len(),
+                    m.path
+                ));
+            }
+            if !st.dirty_inodes.is_empty() {
+                return Err(format!(
+                    "live snapshot refused: {} dirty inode(s) remain on volume mount {}",
+                    st.dirty_inodes.len(),
+                    m.path
+                ));
+            }
+            if !st.local_locks.is_empty() {
+                return Err(format!(
+                    "live snapshot refused: {} local advisory lock(s) remain on volume mount {}",
+                    st.local_locks.len(),
+                    m.path
+                ));
+            }
+            if !st.held_file_leases.is_empty() {
+                return Err(format!(
+                    "live snapshot refused: {} held file lease(s) remain on volume mount {}",
+                    st.held_file_leases.len(),
+                    m.path
+                ));
+            }
+            if !st.held_dir_leases.is_empty() {
+                return Err(format!(
+                    "live snapshot refused: {} held directory lease(s) remain on volume mount {}",
+                    st.held_dir_leases.len(),
+                    m.path
+                ));
+            }
+            entries.push(VolumeMountManifestEntry {
+                volume_id: m.volume_id,
+                mount_path: m.path.clone(),
+                read_only: m.read_only,
+                state_blob: None,
+            });
+        }
+        Ok(entries)
+    }
+}
+
+pub(crate) fn check_volume_mounts_match(
+    manifest_mounts: &[VolumeMountManifestEntry],
+    requested: &[VolumeMountSpec],
+) -> Result<(), String> {
+    if manifest_mounts.is_empty() && requested.is_empty() {
+        return Ok(());
+    }
+    if manifest_mounts.is_empty() {
+        let extra: Vec<String> = requested
+            .iter()
+            .map(|s| format!("{}:{}", s.volume_id, s.path))
+            .collect();
+        return Err(format!(
+            "manifest has no mounted shared volumes, but --volume flags were supplied ({})",
+            extra.join(", ")
+        ));
+    }
+    if requested.is_empty() {
+        let expected: Vec<String> = manifest_mounts
+            .iter()
+            .map(|m| format!("{}:{}", m.volume_id, m.mount_path))
+            .collect();
+        return Err(format!(
+            "manifest requires mounted shared volumes ({}), but no --volume flags were supplied",
+            expected.join(", ")
+        ));
+    }
+    for entry in manifest_mounts {
+        if entry.state_blob.is_some() {
+            return Err(format!(
+                "volume mount {} carries a state blob that this build does not restore",
+                entry.mount_path
+            ));
+        }
+    }
+    validate_volume_mount_specs(requested)?;
+
+    let req_by_path: HashMap<&str, &VolumeMountSpec> =
+        requested.iter().map(|s| (s.path.as_str(), s)).collect();
+    let man_by_path: HashMap<&str, &VolumeMountManifestEntry> = manifest_mounts
+        .iter()
+        .map(|m| (m.mount_path.as_str(), m))
+        .collect();
+
+    for entry in manifest_mounts {
+        match req_by_path.get(entry.mount_path.as_str()) {
+            None => {
+                return Err(format!(
+                    "volume mount mismatch: manifest expects volume {} at {} (ro={}), missing from --volume flags",
+                    entry.volume_id, entry.mount_path, entry.read_only
+                ));
+            }
+            Some(spec) => {
+                if spec.volume_id != entry.volume_id {
+                    return Err(format!(
+                        "volume mount mismatch at {}: manifest expects volume_id {}, got {}",
+                        entry.mount_path, entry.volume_id, spec.volume_id
+                    ));
+                }
+                if spec.read_only != entry.read_only {
+                    return Err(format!(
+                        "volume mount mismatch at {}: manifest expects read_only={}, got {}",
+                        entry.mount_path, entry.read_only, spec.read_only
+                    ));
+                }
+            }
+        }
+    }
+    for spec in requested {
+        if !man_by_path.contains_key(spec.path.as_str()) {
+            return Err(format!(
+                "volume mount mismatch: unexpected --volume {} at {} not present in manifest",
+                spec.volume_id, spec.path
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Per-sandbox mounted shared volumes, their private [`VolumeFsRegistry`], and recall driver.
 pub(crate) struct MountedVolumes {
     _registry: Arc<VolumeFsRegistry>,
     mounts: Vec<MountedVolume>,
-    recall_stop: Arc<(Mutex<bool>, Condvar)>,
+    inner: Arc<MountedVolumesInner>,
     recall_thread: Option<JoinHandle<()>>,
 }
 
@@ -458,15 +721,29 @@ impl MountedVolumes {
             });
         }
 
-        let recall_targets: Vec<Arc<VolumeFs>> = mounts
+        let mut mount_infos: Vec<MountedVolumeInfo> = Vec::with_capacity(mounts.len());
+        for (mounted, spec) in mounts.iter().zip(specs.iter()) {
+            let volume_fs = Arc::clone(mounted.handle.volume_fs());
+            let fs_id = volume_fs.filesystem().id().raw();
+            mount_infos.push(MountedVolumeInfo {
+                volume_id: mounted.volume_id,
+                path: mounted.path.clone(),
+                read_only: spec.read_only,
+                mount_handle: mounted.handle.mount_handle(),
+                fs_id,
+                volume_fs,
+            });
+        }
+
+        let recall_targets: Vec<Arc<VolumeFs>> = mount_infos
             .iter()
-            .map(|m| Arc::clone(m.handle.volume_fs()))
+            .map(|m| Arc::clone(&m.volume_fs))
             .collect();
-        let recall_stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let stop_clone = Arc::clone(&recall_stop);
+        let recall_ctrl = Arc::new(RecallControl::new());
+        let ctrl_clone = Arc::clone(&recall_ctrl);
         let recall_thread = match thread::Builder::new()
             .name("warden-vol-recall".into())
-            .spawn(move || recall_loop(recall_targets, stop_clone))
+            .spawn(move || recall_loop(recall_targets, ctrl_clone))
         {
             Ok(h) => Some(h),
             Err(err) => {
@@ -475,12 +752,22 @@ impl MountedVolumes {
             }
         };
 
+        let inner = Arc::new(MountedVolumesInner {
+            mounts: mount_infos,
+            recall_ctrl,
+            quiesced_after_commit: AtomicBool::new(false),
+        });
+
         Ok(Self {
             _registry: registry,
             mounts,
-            recall_stop,
+            inner,
             recall_thread,
         })
+    }
+
+    pub(crate) fn shared(&self) -> Arc<MountedVolumesInner> {
+        Arc::clone(&self.inner)
     }
 
     fn rollback_mounts(
@@ -496,9 +783,17 @@ impl MountedVolumes {
 
     /// Stop and join the recall driver. Call before the guest's FDs are closed.
     pub(crate) fn stop_recalls(&mut self) {
-        let (lock, cv) = &*self.recall_stop;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cv.notify_all();
+        {
+            let mut guard = self
+                .inner
+                .recall_ctrl
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            guard.pause_requested = false;
+            self.inner.recall_ctrl.cv.notify_all();
+        }
         if let Some(handle) = self.recall_thread.take() {
             let _ = handle.join();
         }
@@ -506,6 +801,7 @@ impl MountedVolumes {
 
     /// Publish pending data (`sync_mount`), report any final publish error, and unmount
     /// every volume. Call after `vfs.close_all_fds`.
+    /// After a committed stop/move snapshot, unmounts locally without contacting the volume service.
     pub(crate) fn sync_and_unmount(
         mut self,
         vfs: &Vfs,
@@ -514,29 +810,31 @@ impl MountedVolumes {
         self.stop_recalls();
 
         let mut publish_errors: Vec<String> = Vec::new();
-        for mounted in self.mounts.iter().rev() {
-            let close_err = mounted.handle.take_last_error();
-            let sync_err = mounted
-                .handle
-                .volume_fs()
-                .sync_mount()
-                .err()
-                .map(|err| err.to_string());
-            if let Some(err) = close_err {
-                let msg = format!(
-                    "volume {} ({}): final close publish failed: {err}",
-                    mounted.volume_id, mounted.path
-                );
-                eprintln!("rvisor-warden: {msg}");
-                publish_errors.push(msg);
-            }
-            if let Some(detail) = sync_err {
-                let msg = format!(
-                    "volume {} ({}): sync_mount failed: {detail}",
-                    mounted.volume_id, mounted.path
-                );
-                eprintln!("rvisor-warden: {msg}");
-                publish_errors.push(msg);
+        if !self.inner.quiesced_after_commit.load(Ordering::Acquire) {
+            for mounted in self.mounts.iter().rev() {
+                let close_err = mounted.handle.take_last_error();
+                let sync_err = mounted
+                    .handle
+                    .volume_fs()
+                    .sync_mount()
+                    .err()
+                    .map(|err| err.to_string());
+                if let Some(err) = close_err {
+                    let msg = format!(
+                        "volume {} ({}): final close publish failed: {err}",
+                        mounted.volume_id, mounted.path
+                    );
+                    eprintln!("rvisor-warden: {msg}");
+                    publish_errors.push(msg);
+                }
+                if let Some(detail) = sync_err {
+                    let msg = format!(
+                        "volume {} ({}): sync_mount failed: {detail}",
+                        mounted.volume_id, mounted.path
+                    );
+                    eprintln!("rvisor-warden: {msg}");
+                    publish_errors.push(msg);
+                }
             }
         }
 
@@ -567,6 +865,14 @@ impl MountedVolumes {
             Some(publish_errors.join("; "))
         }
     }
+
+    /// Stop recalls and unmount locally without publishing (used on restore rollback).
+    pub(crate) fn unmount_only(self, vfs: &Vfs, thread: &RegisteredThread) {
+        self.inner
+            .quiesced_after_commit
+            .store(true, Ordering::Release);
+        let _ = self.sync_and_unmount(vfs, thread);
+    }
 }
 
 impl Drop for MountedVolumes {
@@ -575,22 +881,57 @@ impl Drop for MountedVolumes {
     }
 }
 
-fn recall_loop(mounts: Vec<Arc<VolumeFs>>, stop: Arc<(Mutex<bool>, Condvar)>) {
-    let (lock, cv) = &*stop;
+fn recall_loop(mounts: Vec<Arc<VolumeFs>>, ctrl: Arc<RecallControl>) {
+    struct Gone<'a>(&'a RecallControl);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            guard.paused = true;
+            self.0.cv.notify_all();
+        }
+    }
+    let _gone = Gone(&ctrl);
     loop {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard {
-            break;
+        {
+            let mut guard = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if guard.stop {
+                    guard.paused = true;
+                    ctrl.cv.notify_all();
+                    return;
+                }
+                if guard.pause_requested {
+                    guard.paused = true;
+                    ctrl.cv.notify_all();
+                    guard = ctrl.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                guard.paused = false;
+                let (next, _) = ctrl
+                    .cv
+                    .wait_timeout(guard, RECALL_POLL_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                if guard.stop {
+                    guard.paused = true;
+                    ctrl.cv.notify_all();
+                    return;
+                }
+                if guard.pause_requested {
+                    continue;
+                }
+                break;
+            }
         }
-        let (guard, _) = cv
-            .wait_timeout(guard, RECALL_POLL_INTERVAL)
-            .unwrap_or_else(|e| e.into_inner());
-        if *guard {
-            break;
-        }
-        drop(guard);
 
         for vol in &mounts {
+            {
+                let guard = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.stop || guard.pause_requested {
+                    break;
+                }
+            }
             let _ = vol.poll_and_handle_recalls(true);
         }
     }
@@ -1250,5 +1591,198 @@ mod tests {
         vfs.unpin_fs_context(&thread, fs_ctx);
         drop(pager);
         drop(guard);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publish_and_release_clean_flushes_dir_lease_and_publishes_dirty_file() {
+        use std::path::PathBuf;
+
+        use rvisor_blob::{BlobStore, LocalDirStore};
+        use rvisor_infra_volume::{
+            ListenEndpoint, LocalWalVolumeLog, VolumeConfig, VolumeServer, VolumeServerHandle,
+            VolumeService,
+        };
+        use rvisor_warden_volume::{OpenFlags, ROOT_INODE};
+        use rvisor_worker_pager::{
+            PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
+        };
+
+        struct Cleanup {
+            pager: Option<PagerDaemon>,
+            server: Option<VolumeServerHandle>,
+            dir: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.pager.take() {
+                    p.shutdown();
+                }
+                if let Some(s) = self.server.take() {
+                    s.shutdown();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-warden-vol-publish-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut cleanup = Cleanup {
+            pager: None,
+            server: None,
+            dir: dir.clone(),
+        };
+        let blob_dir = dir.join("blobs");
+        let vol_state = dir.join("vol-state");
+        let cache_dir = dir.join("pager-cache");
+        let sock = dir.join("pager.sock");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+        let log = Arc::new(LocalWalVolumeLog::open(&vol_state).unwrap());
+        let service = Arc::new(
+            VolumeService::with_system_clock(Arc::clone(&store) as Arc<dyn BlobStore>, log)
+                .unwrap(),
+        );
+        let volume_id = 42u64;
+        service
+            .create_volume(
+                volume_id,
+                VolumeConfig {
+                    tenant_id: 1,
+                    ..VolumeConfig::default()
+                },
+            )
+            .unwrap();
+        let server = VolumeServer::bind(
+            ListenEndpoint::Tcp("127.0.0.1:0".into()),
+            Arc::clone(&service),
+        )
+        .unwrap()
+        .spawn();
+        let vol_addr = server.bound_addr().to_string();
+        cleanup.server = Some(server);
+
+        let job = JobId::new(1, 9003);
+        let pager_daemon = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+            .unwrap()
+            .with_volume_relay(Arc::new(
+                SocketVolumeRelayBackend::parse(&vol_addr).unwrap(),
+            ));
+        pager_daemon
+            .register_sandbox(
+                SandboxRegistration::new(job, 1, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![volume_id]),
+            )
+            .unwrap();
+        pager_daemon.bind_unix(&sock).unwrap();
+        cleanup.pager = Some(pager_daemon);
+
+        let pager = Arc::new(
+            WardenPagerBlobStore::connect_unix(
+                job,
+                &sock,
+                WardenPagerBudget::default(),
+                WardenPagerReconnectConfig::default(),
+            )
+            .unwrap(),
+        );
+        let bridge = Arc::new(PagerVolumeBridge {
+            pager: Arc::clone(&pager),
+        });
+        let relay = ReconnectAwareRelay::new(Arc::clone(&pager));
+        let transport = Arc::new(RelayVolumeTransport::new(
+            volume_id,
+            move |vid, seq, frame| relay.call(vid, seq, frame),
+        ));
+        transport.handshake().unwrap();
+
+        let shared_mount = Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(volume_id, job, PlacementEpoch(1)),
+                transport,
+                Arc::clone(&bridge),
+                Arc::clone(&bridge),
+            )
+            .unwrap(),
+        );
+
+        let _ = crate::runtime::ensure_host_initialized();
+        let q = QuiescenceDomain::new();
+        let thread = q.register();
+        let (vfs, fs_ctx) = make_test_vfs(&q, &thread);
+        prepare_mountpoint_no_symlinks(&vfs, &thread, fs_ctx, "/mnt/vol").unwrap();
+        let registry = VolumeFsRegistry::new();
+        let handle = VolumeFs::mount_shared_at(
+            &vfs,
+            &thread,
+            fs_ctx,
+            b"/mnt/vol",
+            Arc::clone(&shared_mount),
+            MountFlags::EMPTY,
+            VolumeFsConfig::default(),
+            registry,
+        )
+        .unwrap();
+
+        // Acquire a directory lease and create+write+close a file locally: zero open handles,
+        // but an unpublished dirty inode and a held directory lease remain until quiesced.
+        shared_mount.acquire_dir_lease(ROOT_INODE).unwrap();
+        let attr = shared_mount
+            .create(ROOT_INODE, "batched.bin", 0o644, 0, 0)
+            .unwrap();
+        let h = shared_mount
+            .open(attr.inode, OpenFlags::READ_WRITE)
+            .unwrap();
+        shared_mount.write(h, 0, b"unpublished-until-stop").unwrap();
+        shared_mount.close(h).unwrap();
+
+        let before = shared_mount.export_mount_state();
+        assert!(before.open_handles.is_empty());
+        assert!(!before.held_dir_leases.is_empty());
+        assert!(!before.dirty_inodes.is_empty());
+
+        let volume_fs = Arc::clone(handle.volume_fs());
+        let fs_id = volume_fs.filesystem().id().raw();
+        let inner = MountedVolumesInner {
+            mounts: vec![MountedVolumeInfo {
+                volume_id,
+                path: "/mnt/vol".into(),
+                read_only: false,
+                mount_handle: handle.mount_handle(),
+                fs_id,
+                volume_fs,
+            }],
+            recall_ctrl: Arc::new(RecallControl::new()),
+            quiesced_after_commit: AtomicBool::new(false),
+        };
+
+        let entries = inner
+            .publish_and_release_clean()
+            .expect("publish_and_release_clean must flush dir lease and publish dirty inode");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].volume_id, volume_id);
+        assert_eq!(entries[0].mount_path, "/mnt/vol");
+
+        let after = shared_mount.export_mount_state();
+        assert!(after.open_handles.is_empty());
+        assert!(after.dirty_inodes.is_empty());
+        assert!(after.held_file_leases.is_empty());
+        assert!(after.held_dir_leases.is_empty());
+
+        let remote = service
+            .read_file_bytes(volume_id, attr.inode)
+            .expect("published file must be readable on the volume service");
+        assert_eq!(remote, b"unpublished-until-stop");
+
+        let _ = handle.unmount(&vfs, &thread, fs_ctx);
+        vfs.unpin_fs_context(&thread, fs_ctx);
+        drop(inner);
+        drop(shared_mount);
+        drop(pager);
+        drop(cleanup);
     }
 }
