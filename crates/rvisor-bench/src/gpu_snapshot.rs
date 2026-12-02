@@ -2195,6 +2195,7 @@ fn parse_ready_pid(line: &str) -> Option<u32> {
 
 const GPU_CHECKPOINT_RESUME_PREFIX: &str = "rvisor-warden: GPU checkpoint resume took ";
 const GPU_CHECKPOINT_RESUME_SUFFIX: &str = " ms";
+const GPU_CHECKPOINT_RESUME_READ_PREFIX: &str = "rvisor-warden: GPU checkpoint resume read: ";
 
 fn parse_helper_resume_ms(lines: &[String]) -> Result<f64, String> {
     let mut found: Option<u64> = None;
@@ -2382,6 +2383,22 @@ impl ControlWardenSession {
             .lock()
             .map(|g| g.join(" | "))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn resume_read_line(&self, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let found = self.stderr_lines.lock().ok().and_then(|g| {
+                g.iter()
+                    .find_map(|l| l.trim().strip_prefix(GPU_CHECKPOINT_RESUME_READ_PREFIX))
+                    .map(str::to_owned)
+            });
+            match found {
+                Some(line) => return line,
+                None if Instant::now() >= deadline => return String::new(),
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
     }
 
     pub(crate) fn wait_helper_resume_ms(&self, timeout: Duration) -> Result<f64, String> {
@@ -3061,6 +3078,7 @@ fn run_control_stop_restore_row(
                 }
                 let restore_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 let helper_ms = s2.wait_helper_resume_ms(Duration::from_secs(2))?;
+                let resume_read = s2.resume_read_line(Duration::from_millis(500));
 
                 let state_line = check_guest_state_running(&mut s2, 2, target_pid)?;
                 s2.write_stdin_line()?;
@@ -3081,7 +3099,7 @@ fn run_control_stop_restore_row(
                 s2.finish()?;
                 broker2.kill_and_wait();
                 eprintln!(
-                    "gpu-snapshot [restore {mib}MiB run={run_idx}]: restore_ms={restore_ms:.2} helper_resume_ms={helper_ms:.0} | {state_line} | ptx=true | {verify_line}"
+                    "gpu-snapshot [restore {mib}MiB run={run_idx}]: restore_ms={restore_ms:.2} helper_resume_ms={helper_ms:.0} | {resume_read} | {state_line} | ptx=true | {verify_line}"
                 );
                 Ok((stop_ms, restore_ms, helper_ms))
             })();
