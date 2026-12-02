@@ -3520,6 +3520,10 @@ fn handle_worker_connection(
             })
     };
     let session = session.ok();
+    // Since the last renewal read: a steadily full backlog slows this thread to the session
+    // thread's pace without any one hand-off being slow.
+    let mut backlog_wait = Duration::ZERO;
+    let mut backlog_frames = 0u32;
     while session.is_some() && !shared.is_shutdown() {
         let Ok(Some((frame_hdr, msg))) = read_worker_frame_polling(&mut stream, &shared.stop)
         else {
@@ -3528,6 +3532,13 @@ fn handle_worker_connection(
         let corr = frame_hdr.correlation_id;
         if let WorkerMessage::LeaseRenewRequest(req) = msg {
             handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
+            if backlog_wait >= SLOW_RENEWAL_PATH {
+                shared.diagnostics.send(format!(
+                    "rvisor-infra-scheduler: worker {worker_id}: a lease renewal was read after {backlog_frames} frames ahead of it waited {backlog_wait:?} in all for room in its full session backlog of {SESSION_BACKLOG_FRAMES} frames"
+                ));
+            }
+            backlog_wait = Duration::ZERO;
+            backlog_frames = 0;
             continue;
         }
         // A full backlog stops this thread, and no other reads this worker's renewals.
@@ -3545,6 +3556,8 @@ fn handle_worker_connection(
             break;
         }
         let waited = full_since.elapsed();
+        backlog_wait += waited;
+        backlog_frames += 1;
         if waited >= SLOW_RENEWAL_PATH {
             shared.diagnostics.send(format!(
                 "rvisor-infra-scheduler: worker {worker_id}: handing a frame to its full session backlog of {SESSION_BACKLOG_FRAMES} frames took {waited:?}; no lease renewal was read meanwhile"
