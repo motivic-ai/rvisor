@@ -1375,6 +1375,43 @@ fn hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name() {
 }
 
 #[test]
+fn work_directory_and_output_may_be_relative_paths() {
+    let tmp = TempDir::new("relative");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_file(
+        &store,
+        &[b"f"],
+        b"x",
+        NodeSpec::file(0o644).xattr(b"user.a", b"v"),
+    );
+    let (image_id, _) = b.finish(&store);
+
+    // Deeper than the current directory: from a shallower one the `..` below would reach `/`
+    // from inside the work directory as well, and the relative path would mean the same there.
+    let cwd = std::env::current_dir().expect("current directory");
+    let deep = tmp
+        .path
+        .join(cwd.components().map(|_| "d").collect::<PathBuf>());
+    fs::create_dir_all(&deep).unwrap();
+    let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+    let here = up.join(deep.strip_prefix("/").expect("absolute path"));
+    assert!(here.is_relative());
+
+    let out = small_disk(&tmp, &store, &image_id, &here.join("work"), "a.ext4");
+    assert_eq!(debugfs_ea_get(&out, b"/f", b"user.a", &scratch), b"v");
+
+    let out = here.join("b.ext4");
+    let opts = RootDiskOptions::new(64 * 1024 * 1024, deep.join("work2"));
+    build_root_disk(&store, &image_id, &opts, &out).expect("build to a relative path");
+    run_e2fsck(&out);
+}
+
+#[test]
 fn names_of_one_inode_in_several_directories_are_all_on_the_disk() {
     let tmp = TempDir::new("links-across-dirs");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
