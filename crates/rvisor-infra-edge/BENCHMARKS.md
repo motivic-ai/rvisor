@@ -11032,50 +11032,47 @@ Kvm: warden/in-process 2 MiB goodput median 0.86 [0.68-1.93], 11 of 15 pairs bel
 
 ## Inter-region edge relay envelope
 
-`cargo bench -p rvisor-infra-edge --bench relay_envelope` ran twice at
-`6e718b51c8f7a0b7b45671da27b69f139deb2f11` on a shared x86_64 Linux VM,
-192 logical CPUs, kernel `7.0.0-1017-aws`, rustc `1.100.0 (0ef1bc386 2026-11-09)`,
-Cargo `1.100.0 (3acc79c0c 2026-11-05)`, optimized Cargo `bench` profile.
-The commit introducing `benches/relay_envelope.rs` contains the measured code
-and these results. Only this record was added after the runs.
+What sealing each relay frame under a per-sender subkey costs (#2219), against the
+construction it replaces.
 
-One thread cycles the eight operations in a different starting order each trial.
-The flat implementation uses the former 16-byte prefix, regional key and salt-prefixed
-nonce. The router inputs come from `route_internet_packet`. Each router timing covers
-`handle_inter_region_frame` through creation of the local worker datagram. Routing
-and construction of the sending routers take place before timing. The known case
-primes one sender. The first-frame case delivers one frame from each of 2,048 fresh
-routers to the same receiver, exercising eviction from its 64 live windows.
+- Command: `cargo bench -p rvisor-infra-edge --bench relay_envelope`, run twice back to back.
+- Commit: `11e3340e` (the benchmark and the code it measures; this record was added after).
+- Toolchain and profile: rustc `1.100.0 (0ef1bc386 2026-11-09)`, Cargo's `bench` profile.
+- Machine: a shared x86_64 Linux VM, 192 logical CPUs, kernel `7.0.0-1017-aws`. Other
+  builds run on it, so the spread below is part of the result.
 
-The relay spends 10 additional bytes per frame on sender isolation. For 64-byte
-packets, warm open medians were 367.3 and 369.9 ns, compared with 333.2 and
-334.1 ns under the flat key. At 1,352 bytes the warm seal and open differences
-were within the trial spread. Full HKDF derivation had medians of 550.6–560.5 ns
-across the two sizes and runs. The router's first-frame medians exceeded its
-known-sender medians by 946–1,032 ns, including replay-state admission and eviction.
-The sender and live receiver cache the subkey so later frames avoid that derivation.
+One thread runs eight cases per trial, starting from a different case each trial; the
+figure is the median of eight trials of 2,048 frames with the lowest and highest trial.
+"flat" is the former envelope written out inside the benchmark: the regional key, a
+16-byte prefix and a `salt || seq` nonce. "subkey" is the product code: a 26-byte prefix
+and the sender's derived key. "derive" is one HKDF-SHA256 derivation; "derive + open" is
+what a receiver does for the first frame of a sender it does not know. The two "router"
+rows time `EdgeRouter::handle_inter_region_frame` on frames sealed beforehand by
+`route_internet_packet`: "known" is one sender the receiver already holds a window for,
+"first" is one frame from each of 2,048 new senders, so it includes evicting a sender
+from the 64 live windows each time.
 
 Run 1
 
 ```text
 envelope overhead (bytes beyond header): flat=32 subkey=42
 8 interleaved trials, 2048 frames/trial; ns/frame median [min, max]
-  64 B  flat seal        335.7 [332.1, 345.0]
-  64 B  flat open        333.2 [330.5, 339.8]
-  64 B  subkey seal      353.8 [349.4, 362.9]
-  64 B  subkey open      367.3 [360.7, 372.7]
-  64 B  derive           553.7 [549.5, 560.7]
-  64 B  derive + open    924.4 [919.9, 932.0]
-  64 B  router known     456.9 [454.7, 460.9]
-  64 B  router first    1423.1 [1408.5, 1452.1]
-1352 B  flat seal       3387.3 [3372.3, 3401.0]
-1352 B  flat open       3382.1 [3369.6, 3392.9]
-1352 B  subkey seal     3397.7 [3380.0, 3432.3]
-1352 B  subkey open     3402.1 [3394.4, 3409.5]
-1352 B  derive           550.6 [549.4, 556.6]
-1352 B  derive + open   3951.2 [3940.7, 4023.2]
-1352 B  router known    3513.3 [3498.9, 3533.3]
-1352 B  router first    4543.9 [4524.5, 4568.8]
+  64 B  flat seal        332.2 [328.9, 346.3]
+  64 B  flat open        334.4 [330.6, 339.2]
+  64 B  subkey seal      355.0 [352.1, 362.3]
+  64 B  subkey open      367.8 [362.0, 375.6]
+  64 B  derive           585.9 [582.6, 589.9]
+  64 B  derive + open    955.1 [950.8, 960.6]
+  64 B  router known     456.7 [451.2, 465.4]
+  64 B  router first    1427.2 [1415.4, 1461.0]
+1352 B  flat seal       3374.5 [3366.3, 3394.1]
+1352 B  flat open       3376.5 [3364.1, 3391.6]
+1352 B  subkey seal     3403.7 [3378.6, 3414.0]
+1352 B  subkey open     3393.3 [3385.2, 3421.6]
+1352 B  derive           583.9 [578.9, 593.4]
+1352 B  derive + open   3978.4 [3961.7, 4001.9]
+1352 B  router known    3500.5 [3491.2, 3506.8]
+1352 B  router first    4526.1 [4518.0, 4562.9]
 ```
 
 Run 2
@@ -11083,20 +11080,41 @@ Run 2
 ```text
 envelope overhead (bytes beyond header): flat=32 subkey=42
 8 interleaved trials, 2048 frames/trial; ns/frame median [min, max]
-  64 B  flat seal        338.8 [329.7, 343.8]
-  64 B  flat open        334.1 [326.0, 343.3]
-  64 B  subkey seal      353.9 [349.5, 366.1]
-  64 B  subkey open      369.9 [365.7, 385.0]
-  64 B  derive           555.9 [553.3, 567.8]
-  64 B  derive + open    929.2 [923.1, 950.4]
-  64 B  router known     459.2 [453.5, 468.0]
-  64 B  router first    1405.4 [1381.1, 1431.7]
-1352 B  flat seal       3379.8 [3366.3, 3419.1]
-1352 B  flat open       3385.4 [3363.6, 3406.7]
-1352 B  subkey seal     3401.9 [3369.8, 3527.6]
-1352 B  subkey open     3399.8 [3374.0, 3482.1]
-1352 B  derive           560.5 [551.5, 580.0]
-1352 B  derive + open   3968.5 [3948.4, 3996.0]
-1352 B  router known    3507.2 [3487.2, 3528.8]
-1352 B  router first    4538.9 [4505.2, 4558.5]
+  64 B  flat seal        333.7 [329.2, 340.3]
+  64 B  flat open        332.4 [326.7, 334.8]
+  64 B  subkey seal      357.5 [354.0, 366.9]
+  64 B  subkey open      369.2 [363.7, 377.9]
+  64 B  derive           554.0 [552.0, 559.6]
+  64 B  derive + open    927.2 [918.8, 932.0]
+  64 B  router known     456.9 [453.0, 465.1]
+  64 B  router first    1403.4 [1392.8, 1428.1]
+1352 B  flat seal       3391.7 [3372.0, 3409.9]
+1352 B  flat open       3376.7 [3363.9, 3395.4]
+1352 B  subkey seal     3398.4 [3381.1, 3445.2]
+1352 B  subkey open     3398.7 [3384.6, 3411.5]
+1352 B  derive           555.2 [552.1, 561.6]
+1352 B  derive + open   3951.6 [3935.5, 4052.4]
+1352 B  router known    3512.9 [3504.4, 3517.6]
+1352 B  router first    4507.4 [4489.8, 4520.3]
 ```
+
+What the numbers say:
+
+- **Wire:** 42 bytes beyond the header where there were 32, so 10 more per frame. The
+  added bytes take the authenticated prefix from 64 to 74 bytes, a fifth Poly1305 block.
+- **Per frame, 64-byte packet:** sealing takes 355.0 and 357.5 ns against 332.2 and 333.7
+  flat, and opening 367.8 and 369.2 ns against 334.4 and 332.4; in both runs the slowest
+  flat trial is faster than the fastest subkey trial. That is 23 to 24 ns more to seal and
+  33 to 37 ns more to open.
+- **Per frame, 1,352-byte packet:** the medians differ by 7 to 29 ns in 3,400 and the
+  trial ranges overlap, so no difference is shown.
+- **First frame of a sender:** the derivation alone has medians of 554.0 to 585.9 ns, and
+  the two runs differ from each other by more than either run's spread. Through the
+  router a first frame costs 947 to 1,026 ns more than a frame from a known sender
+  (the derivation, creating the window and an eviction).
+- A frame that fails authentication from an unknown sender costs the receiver one
+  derivation and one pass over the frame, and nothing is kept for it.
+
+Decided from it: nothing new. The per-sender subkey was chosen on #2219 before it was
+measured; this is its cost, recorded as that decision asked. Sender and receiver keep the
+subkey, so only a sender's first frame pays the derivation.
