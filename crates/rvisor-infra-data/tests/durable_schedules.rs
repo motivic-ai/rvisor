@@ -54,6 +54,7 @@ struct ScheduledLog {
     term: AtomicU64,
     next_action: Mutex<Action>,
     generation: AtomicU64,
+    refused_tokens: AtomicU64,
     hold_token: AtomicU64,
     uncommitted: Mutex<Option<Vec<u8>>>,
     index_token: AtomicU64,
@@ -164,15 +165,19 @@ impl DataLog for ScheduledLog {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
         }
-        let refused = mode == Action::RefuseAndHoldReceipt
-            || dependency.is_some_and(|g| g != self.refusal_generation())
-            || term.is_some_and(|t| t != self.leader_term());
+        let own_refusal =
+            mode == Action::RefuseAndHoldReceipt || term.is_some_and(|t| t != self.leader_term());
+        let refused = own_refusal || dependency.is_some_and(|g| g != self.refusal_generation());
         let token = if mode == Action::HoldCommit {
             assert!(!refused);
             *self.uncommitted.lock().unwrap() = Some(p.to_vec());
             i64::MAX as u64
         } else if refused {
-            u64::MAX - self.generation.fetch_add(1, Ordering::AcqRel)
+            // As the actor: a refusal for a dependency is not counted.
+            if own_refusal {
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            u64::MAX - self.refused_tokens.fetch_add(1, Ordering::AcqRel)
         } else {
             self.append(p)?
         };

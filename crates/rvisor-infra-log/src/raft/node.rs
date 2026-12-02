@@ -229,7 +229,8 @@ pub trait ReplicatedLog: Send + Sync {
         }
         Ok(PendingProposal::ready(self.propose_batch(payloads)))
     }
-    /// Number of proposals this actor has refused before append.
+    /// Number of proposals this actor has refused before append for a cause of their own.
+    /// One refused only for its dependency is not counted.
     fn refusal_generation(&self) -> u64 {
         0
     }
@@ -746,7 +747,7 @@ impl<S: StateMachine> RaftNode<S> {
         self.submit(payloads, Some(expected_term), None)
     }
 
-    /// Number of proposals refused before append by this node.
+    /// Number of proposals this node refused before append for a cause of their own.
     pub fn refusal_generation(&self) -> u64 {
         self.refusal_generation.load(Ordering::Acquire)
     }
@@ -1456,7 +1457,7 @@ impl<S: StateMachine> RaftActor<S> {
             if p.unless_refused_since
                 .is_some_and(|g| g != self.refusal_generation.load(Ordering::Relaxed))
             {
-                self.refusal_generation.fetch_add(1, Ordering::Release);
+                // Not counted: the refusal it follows from already was.
                 let _ = p.reply.send(Err(RaftError::NotLeader {
                     leader_hint: self.core.leader_id(),
                     current_term: cur_term,
@@ -2536,11 +2537,13 @@ mod tests {
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
         assert!(matches!(dependent.wait(), Err(RaftError::NotLeader { .. })));
         assert_eq!(actor.core.last_log_index(), log_end_before);
+        // A refusal for a dependency is not counted, so one that read the count after the
+        // transfer's refusal and before this one is accepted.
         let after_abort = node
             .submit_batch_unless_refused_since(
                 vec![b"after-abort".to_vec()],
                 elect_term,
-                Some(node.refusal_generation()),
+                Some(before_transfer + 1),
             )
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
