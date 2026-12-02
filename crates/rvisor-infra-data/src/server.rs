@@ -308,6 +308,7 @@ impl DataServer {
 
     /// Enable or disable the background reaper thread (default: `true`). Tests with a manual
     /// clock disable it so wall-clock ticks do not race scripted clock advances.
+    #[doc(hidden)]
     pub fn with_reaper(mut self, enabled: bool) -> Self {
         self.reaper_enabled = enabled;
         self

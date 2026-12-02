@@ -1,7 +1,7 @@
 //! High-throughput `Queue` primitive built on the Ring model with a shared consumer cursor,
 //! zero-overhead single-reader fast path, and competing multi-reader visibility leases + ack/nack.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -25,11 +25,11 @@ pub const DEFAULT_QUEUE_VISIBILITY_TTL_MS: u64 = 30_000;
 /// once dead entries reach at least half of `ready.len()`.
 const COMPACT_MIN_TOMBSTONES: usize = 64;
 
-/// Threshold on `front_unsorted` or `in_flight.len()` above which `QueuePeek` builds an on-demand
+/// Threshold on `in_flight.len()` above which `QueuePeek` builds an on-demand
 /// `BTreeMap` ordered index (at or below this size a bounded scan avoids allocation).
 const PEEK_INDEX_BUILD_THRESHOLD: usize = 256;
 
-/// Idle duration (ms) after the last `QueuePeek` before on-demand peek indexes are dropped.
+/// Idle duration (ms) after the last `QueuePeek` before the on-demand in-flight peek index is dropped.
 const PEEK_INDEX_IDLE_MS: u64 = 30_000;
 
 /// Maximum candidate entries examined under the queue mutex in one `QueuePeek` lock hold.
@@ -78,16 +78,10 @@ struct QueueInner {
     /// race). Invariant: `front_unsorted <= ready.len()` and `ready[front_unsorted..]` is strictly
     /// ascending in `seq`.
     front_unsorted: usize,
-    /// Monotonic logical position of `ready[0]`: decremented on `push_front`, incremented on
-    /// `pop_front`, so an entry stored in `front_by_seq` at `pos` sits at
-    /// `ready[pos.wrapping_sub(head_pos) as usize]` while no middle removal shifts indices.
-    head_pos: i64,
-    /// On-demand ordered index (`seq -> logical_pos`) for live entries in `ready[..front_unsorted]`.
-    front_by_seq: Option<BTreeMap<u64, i64>>,
     in_flight: HashMap<u64, InFlightEntry, FastBuildHasher>,
     /// On-demand ordered index (`seq -> delivery_id`) for `in_flight`.
     in_flight_by_seq: Option<BTreeMap<u64, u64>>,
-    /// Clock timestamp (`now_ms`) of the most recent `QueuePeek`, for dropping idle peek indexes.
+    /// Clock timestamp (`now_ms`) of the most recent `QueuePeek`, for dropping the idle peek index.
     last_peek_ms: u64,
     /// Ordered by `(expires_at_ms, delivery_id)` so visibility expiry reaping is O(1) when
     /// nothing is due.
@@ -158,51 +152,36 @@ impl QueueInner {
     }
 
     #[inline]
-    fn maybe_drop_idle_peek_indexes(&mut self, now_ms: u64) {
-        if (self.front_by_seq.is_some() || self.in_flight_by_seq.is_some())
-            && now_ms.saturating_sub(self.last_peek_ms) >= PEEK_INDEX_IDLE_MS
-        {
-            self.front_by_seq = None;
+    fn maybe_drop_idle_peek_index(&mut self, now_ms: u64) {
+        if self.in_flight_by_seq.is_none() {
+            return;
+        }
+        if now_ms < self.last_peek_ms {
+            self.last_peek_ms = now_ms;
+        } else if now_ms - self.last_peek_ms >= PEEK_INDEX_IDLE_MS {
             self.in_flight_by_seq = None;
+            self.last_peek_ms = 0;
         }
     }
 
     #[inline]
     fn push_ready_front(&mut self, entry: QueueEntry) {
-        let seq = entry.seq;
         self.ready.push_front(entry);
-        self.head_pos = self.head_pos.wrapping_sub(1);
         self.front_unsorted += 1;
-        if let Some(idx) = &mut self.front_by_seq {
-            idx.insert(seq, self.head_pos);
-        }
     }
 
     #[inline]
     fn pop_ready_front(&mut self) -> Option<QueueEntry> {
         let entry = self.ready.pop_front()?;
-        self.head_pos = self.head_pos.wrapping_add(1);
-        if self.front_unsorted > 0 {
-            self.front_unsorted -= 1;
-            if let Some(idx) = &mut self.front_by_seq {
-                idx.remove(&entry.seq);
-            }
-            if self.front_unsorted == 0 {
-                self.front_by_seq = None;
-            }
-        }
+        self.front_unsorted = self.front_unsorted.saturating_sub(1);
         Some(entry)
     }
 
     #[inline]
     fn remove_ready_at(&mut self, idx: usize) -> QueueEntry {
-        if idx == 0 {
-            return self.pop_ready_front().expect("valid ready index");
-        }
         let entry = self.ready.remove(idx).expect("valid ready index");
         if idx < self.front_unsorted {
             self.front_unsorted -= 1;
-            self.front_by_seq = None;
         }
         entry
     }
@@ -214,6 +193,7 @@ impl QueueInner {
             idx.remove(&inf.entry.seq);
             if self.in_flight.is_empty() {
                 self.in_flight_by_seq = None;
+                self.last_peek_ms = 0;
             }
         }
         Some(inf)
@@ -236,7 +216,6 @@ impl QueueInner {
             && first_seq <= last.seq
         {
             self.front_unsorted = self.ready.len();
-            self.front_by_seq = None;
         }
         for (i, payload) in items.into_iter().enumerate() {
             let seq = first_seq + i as u64;
@@ -442,7 +421,6 @@ impl QueueInner {
             self.ready.clear();
             self.tombstones.clear();
             self.front_unsorted = 0;
-            self.front_by_seq = None;
             return;
         }
         if self.tombstones.len() >= COMPACT_MIN_TOMBSTONES
@@ -461,9 +439,6 @@ impl QueueInner {
                 keep
             });
             self.front_unsorted -= removed_in_front;
-            if removed_in_front > 0 {
-                self.front_by_seq = None;
-            }
             self.tombstones.clear();
         }
     }
@@ -483,9 +458,6 @@ impl QueueInner {
             }
             self.wait_expirations.pop_first();
             self.tombstones.insert(seq);
-            if let Some(idx) = &mut self.front_by_seq {
-                idx.remove(&seq);
-            }
             self.record_local_expired(seq);
             expired_count += 1;
         }
@@ -752,8 +724,6 @@ impl QueueObject {
                 next_delivery_id: 1,
                 ready: VecDeque::with_capacity(cap),
                 front_unsorted: 0,
-                head_pos: 0,
-                front_by_seq: None,
                 in_flight: HashMap::with_hasher(FastBuildHasher::new()),
                 in_flight_by_seq: None,
                 last_peek_ms: 0,
@@ -838,7 +808,7 @@ impl QueueObject {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.wal_tracked = true;
         let now_ms = clock.now_ms();
-        g.maybe_drop_idle_peek_indexes(now_ms);
+        g.maybe_drop_idle_peek_index(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
             return QueuePutResp {
@@ -885,7 +855,7 @@ impl QueueObject {
     ) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = clock.now_ms();
-        g.maybe_drop_idle_peek_indexes(now_ms);
+        g.maybe_drop_idle_peek_index(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
             return QueuePutResp {
@@ -1387,7 +1357,7 @@ impl QueueObject {
     /// deliveries currently pinned by an in-flight durable `QueueAck` WAL commit.
     pub fn nack(&self, delivery_ids: &[u64], now_ms: u64) -> u32 {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.maybe_drop_idle_peek_indexes(now_ms);
+        g.maybe_drop_idle_peek_index(now_ms);
         let eff_now_ms = g.effective_now_ms(now_ms);
         let mut requeued = 0u32;
         for &did in delivery_ids.iter().rev() {
@@ -1411,7 +1381,7 @@ impl QueueObject {
     /// re-queueing unexpired in-flight entries and waking waiters.
     pub fn tick(&self, now_ms: u64) -> usize {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.maybe_drop_idle_peek_indexes(now_ms);
+        g.maybe_drop_idle_peek_index(now_ms);
         let n = g.reap_expired_locked(now_ms);
         if n > 0 && g.waiters > 0 {
             self.cv.notify_all();
@@ -1612,31 +1582,14 @@ impl QueueObject {
             InFlight,
         }
 
-        enum FrontStream<'a> {
-            Empty,
-            Small(std::iter::Peekable<std::vec::IntoIter<(u64, usize)>>),
-            Indexed(std::iter::Peekable<std::collections::btree_map::Range<'a, u64, i64>>),
-        }
-
-        impl FrontStream<'_> {
-            #[inline]
-            fn peek_seq(&mut self) -> Option<u64> {
-                match self {
-                    Self::Empty => None,
-                    Self::Small(it) => it.peek().map(|&(seq, _)| seq),
-                    Self::Indexed(it) => it.peek().map(|&(&seq, _)| seq),
-                }
-            }
-
-            #[inline]
-            fn next_idx(&mut self, head_pos: i64) -> Option<(u64, usize)> {
-                match self {
-                    Self::Empty => None,
-                    Self::Small(it) => it.next(),
-                    Self::Indexed(it) => it
-                        .next()
-                        .map(|(&seq, &pos)| (seq, pos.wrapping_sub(head_pos) as usize)),
-                }
+        #[inline]
+        fn push_smallest<T: Ord>(heap: &mut BinaryHeap<(u64, T)>, keep: usize, seq: u64, val: T) {
+            if heap.len() < keep {
+                heap.push((seq, val));
+            } else if let Some(mut top) = heap.peek_mut()
+                && seq < top.0
+            {
+                *top = (seq, val);
             }
         }
 
@@ -1705,22 +1658,11 @@ impl QueueObject {
             }
         }
 
+        let keep = lim + 1;
         let mut scan_after = after_seq;
 
         let (done, queued, in_flight, wire_bytes, selected) = loop {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.last_peek_ms = now_ms;
-            if g.front_unsorted > PEEK_INDEX_BUILD_THRESHOLD && g.front_by_seq.is_none() {
-                let mut pairs = Vec::with_capacity(g.front_unsorted);
-                for (i, entry) in g.ready.iter().take(g.front_unsorted).enumerate() {
-                    if !g.tombstones.is_empty() && g.tombstones.contains(&entry.seq) {
-                        continue;
-                    }
-                    pairs.push((entry.seq, g.head_pos.wrapping_add(i as i64)));
-                }
-                pairs.sort_unstable_by_key(|&(seq, _)| seq);
-                g.front_by_seq = Some(pairs.into_iter().collect());
-            }
             if g.in_flight.len() > PEEK_INDEX_BUILD_THRESHOLD && g.in_flight_by_seq.is_none() {
                 let mut pairs: Vec<(u64, u64)> = g
                     .in_flight
@@ -1729,6 +1671,9 @@ impl QueueObject {
                     .collect();
                 pairs.sort_unstable_by_key(|&(seq, _)| seq);
                 g.in_flight_by_seq = Some(pairs.into_iter().collect());
+            }
+            if g.in_flight_by_seq.is_some() {
+                g.last_peek_ms = g.last_peek_ms.max(now_ms);
             }
 
             let eff_now = g.max_reaped_ms.max(now_ms);
@@ -1781,23 +1726,21 @@ impl QueueObject {
                 }
             };
 
-            // Stream 2: out-of-order front `ready[..front_unsorted]`.
+            // Stream 2: out-of-order front `ready[..front_unsorted]`, keeping the `limit + 1`
+            // smallest live entries above `scan_after` so `done` stays exact.
             let mut front_stream = if g.front_unsorted == 0 {
-                FrontStream::Empty
-            } else if let Some(ref map) = g.front_by_seq {
-                FrontStream::Indexed(map.range((min_bound, Bound::Unbounded)).peekable())
+                Vec::new().into_iter().peekable()
             } else {
-                let mut v = Vec::new();
+                let mut heap = BinaryHeap::with_capacity(keep.min(g.front_unsorted));
                 for (i, entry) in g.ready.iter().take(g.front_unsorted).enumerate() {
                     if scan_after.is_some_and(|a| entry.seq <= a) {
                         continue;
                     }
                     if is_ready_entry_live(&g, entry, eff_now) {
-                        v.push((entry.seq, i));
+                        push_smallest(&mut heap, keep, entry.seq, i);
                     }
                 }
-                v.sort_unstable_by_key(|&(seq, _)| seq);
-                FrontStream::Small(v.into_iter().peekable())
+                heap.into_sorted_vec().into_iter().peekable()
             };
 
             // Stream 3: `in_flight` entries (active leases and unswept expired leases).
@@ -1806,7 +1749,7 @@ impl QueueObject {
             } else if let Some(ref map) = g.in_flight_by_seq {
                 InFlightStream::Indexed(map.range((min_bound, Bound::Unbounded)).peekable())
             } else {
-                let mut v = Vec::new();
+                let mut heap = BinaryHeap::with_capacity(keep.min(g.in_flight.len()));
                 for (&did, inf) in &g.in_flight {
                     if scan_after.is_some_and(|a| inf.entry.seq <= a) {
                         continue;
@@ -1815,11 +1758,10 @@ impl QueueObject {
                         classify_in_flight(&g, did, inf, now_ms, eff_now),
                         InFlightView::Expired
                     ) {
-                        v.push((inf.entry.seq, did));
+                        push_smallest(&mut heap, keep, inf.entry.seq, did);
                     }
                 }
-                v.sort_unstable_by_key(|&(seq, _)| seq);
-                InFlightStream::Small(v.into_iter().peekable())
+                InFlightStream::Small(heap.into_sorted_vec().into_iter().peekable())
             };
 
             // Header: done(1) + queued(8) + in_flight(8) + count(4) = 21 bytes.
@@ -1832,7 +1774,7 @@ impl QueueObject {
 
             loop {
                 let s_suffix = (suffix_idx < g.ready.len()).then(|| g.ready[suffix_idx].seq);
-                let s_front = front_stream.peek_seq();
+                let s_front = front_stream.peek().map(|&(seq, _)| seq);
                 let s_inflight = inflight_stream.peek_seq();
 
                 let mut best: Option<(u64, PeekSource)> = None;
@@ -1884,12 +1826,9 @@ impl QueueObject {
                         (e, QueuePeekState::Waiting, 0, "")
                     }
                     PeekSource::Front => {
-                        let (_, idx) = front_stream.next_idx(g.head_pos).unwrap();
+                        let (_, idx) = front_stream.next().unwrap();
                         let e = &g.ready[idx];
                         debug_assert_eq!(e.seq, seq);
-                        if !is_ready_entry_live(&g, e, eff_now) {
-                            continue;
-                        }
                         (e, QueuePeekState::Waiting, 0, "")
                     }
                     PeekSource::InFlight => {
@@ -2107,8 +2046,6 @@ impl QueueObject {
         g.wal_tracked = true;
         g.ready = ready;
         g.front_unsorted = front_unsorted;
-        g.head_pos = 0;
-        g.front_by_seq = None;
         g.wait_expirations = wait_expirations;
         g.in_flight.clear();
         g.in_flight_by_seq = None;
@@ -3282,20 +3219,6 @@ mod tests {
                 g.front_unsorted
             );
         }
-        // Recompute front_by_seq from scratch and compare if present.
-        if let Some(ref map) = g.front_by_seq {
-            assert!(
-                g.front_unsorted > 0,
-                "front_by_seq present when front_unsorted == 0"
-            );
-            let mut expected = BTreeMap::new();
-            for (i, e) in g.ready.iter().take(g.front_unsorted).enumerate() {
-                if !g.tombstones.contains(&e.seq) {
-                    expected.insert(e.seq, g.head_pos.wrapping_add(i as i64));
-                }
-            }
-            assert_eq!(map, &expected, "front_by_seq diverged from recomputation");
-        }
         // Recompute in_flight_by_seq from scratch and compare if present.
         if let Some(ref map) = g.in_flight_by_seq {
             assert!(
@@ -3442,9 +3365,14 @@ mod tests {
         let clock = ManualClock::new(10_000);
         let queue = QueueObject::new(false, 400, 0);
         let mut live_dids: Vec<u64> = Vec::new();
+        let mut race_hits = 0usize;
+        let mut middle_removal_hits = 0usize;
+        let mut compaction_hits = 0usize;
+        let mut snapshot_hits = 0usize;
+        let mut last_snapshot_step = 0u64;
 
         for step in 0..350u64 {
-            let op = next_u64() % 13;
+            let op = next_u64() % 14;
             match op {
                 0..=2 => {
                     // Non-durable put (inline or spilled, with or without max_wait_ms).
@@ -3473,6 +3401,7 @@ mod tests {
                             0,
                             &clock,
                         );
+                        race_hits += 1;
                     }
                     queue.commit_put_batch(
                         s_dur,
@@ -3559,7 +3488,7 @@ mod tests {
                     queue.tick(clock.now_ms());
                 }
                 11 => {
-                    // Replay ack / expire on a random existing seq.
+                    // Replay ack / expire on a random existing seq (exercises middle removals).
                     let seq = {
                         let g = queue.inner.lock().unwrap();
                         if g.ready.is_empty() {
@@ -3570,6 +3499,7 @@ mod tests {
                         }
                     };
                     if let Some(seq) = seq {
+                        middle_removal_hits += 1;
                         if next_u64() % 2 == 0 {
                             queue.replay_ack_seqs(&[seq]);
                         } else {
@@ -3577,9 +3507,55 @@ mod tests {
                         }
                     }
                 }
+                12 => {
+                    // Trigger compaction with tombstones inside `ready[..front_unsorted]` and a
+                    // live head so `drain_front_tombstones` does not drain them first.
+                    if compaction_hits < 3 {
+                        let cur_len = queue.inner.lock().unwrap().ready.len();
+                        let burst_n = cur_len.max(COMPACT_MIN_TOMBSTONES) + 32;
+                        let burst: Vec<StoredValue> = (0..burst_n)
+                            .map(|j| {
+                                StoredValue::from_owned(format!("cmp-{step}-{j}").into_bytes())
+                            })
+                            .collect();
+                        queue.put_batch(burst, 40, &clock);
+                        let mut out = BinWriter::new();
+                        let claimed = queue
+                            .get_into_writer(
+                                "cmp",
+                                (cur_len + 32) as u32,
+                                0,
+                                10_000,
+                                false,
+                                &clock,
+                                &spiller,
+                                &AtomicBool::new(false),
+                                None,
+                                &mut out,
+                            )
+                            .unwrap();
+                        queue.nack(&claimed, clock.now_ms());
+                        // Put a long-lived head in front so middle tombstones trigger compaction.
+                        queue.put_batch(vec![StoredValue::from_slice(b"cmp-guard")], 0, &clock);
+                        {
+                            let mut g = queue.inner.lock().unwrap();
+                            let guard = g.ready.pop_back().unwrap();
+                            g.push_ready_front(guard);
+                        }
+                        clock.advance_ms(50);
+                        let had_front = queue.inner.lock().unwrap().front_unsorted;
+                        queue.tick(clock.now_ms());
+                        let after_front = queue.inner.lock().unwrap().front_unsorted;
+                        assert!(
+                            after_front < had_front,
+                            "compaction should have reduced front_unsorted ({had_front} -> {after_front})"
+                        );
+                        compaction_hits += 1;
+                    }
+                }
                 _ => {
-                    // Snapshot round-trip every ~25 steps.
-                    if step % 25 == 0 {
+                    // Snapshot round-trip periodically.
+                    if step.saturating_sub(last_snapshot_step) >= 25 {
                         let mut snap = BinWriter::new();
                         queue.encode_snapshot(&spiller, &mut snap).unwrap();
                         queue
@@ -3590,6 +3566,8 @@ mod tests {
                             )
                             .unwrap();
                         live_dids.clear();
+                        snapshot_hits += 1;
+                        last_snapshot_step = step;
                     }
                 }
             }
@@ -3608,6 +3586,16 @@ mod tests {
             assert_eq!(got, want, "step {step} (seed {SEED}): entries mismatch");
             assert_queue_invariants(&queue);
         }
+        assert!(race_hits > 0, "randomized test never hit durability race");
+        assert!(
+            middle_removal_hits > 0,
+            "randomized test never hit middle removals"
+        );
+        assert!(compaction_hits > 0, "randomized test never hit compaction");
+        assert!(
+            snapshot_hits > 0,
+            "randomized test never hit snapshot restore"
+        );
     }
 
     #[test]
@@ -3644,34 +3632,29 @@ mod tests {
                     .unwrap(),
             );
         }
-        // Nack 300 of them in reverse/shuffled order -> front_unsorted = 300 (> 256), in_flight = 320 (> 256).
+        // Nack 300 of them -> front_unsorted = 300, in_flight = 320 (> 256).
         let to_nack: Vec<u64> = dids.drain(..300).collect();
         for chunk in to_nack.chunks(15).rev() {
             queue.nack(chunk, clock.now_ms());
         }
 
-        // Before any peek: both on-demand indexes must still be None.
+        // Before any peek: on-demand in-flight index must still be None.
         {
             let g = queue.inner.lock().unwrap();
-            assert!(g.front_by_seq.is_none());
             assert!(g.in_flight_by_seq.is_none());
             assert_eq!(g.front_unsorted, 300);
             assert_eq!(g.in_flight.len(), 320);
         }
 
-        // First peek builds both on-demand indexes and matches brute-force exactly.
+        // First peek builds `in_flight_by_seq` and matches brute-force exactly.
         let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), 37, 64, &spiller);
         let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 64, &spiller);
         assert_eq!((pq, pi), (eq, ei));
         assert_eq!(got, want);
         assert_queue_invariants(&queue);
-        {
-            let g = queue.inner.lock().unwrap();
-            assert!(g.front_by_seq.is_some());
-            assert!(g.in_flight_by_seq.is_some());
-        }
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
 
-        // Mutations while indexes are live keep them in sync.
+        // Mutations while the index is live keep it in sync.
         queue.ack(&dids[..20]);
         queue.nack(&dids[20..30], clock.now_ms());
         let mut out = BinWriter::new();
@@ -3695,20 +3678,13 @@ mod tests {
         assert_eq!((pq, pi), (eq, ei));
         assert_eq!(got, want);
 
-        // Idle timeout drops both on-demand indexes on tick.
+        // Idle timeout drops the on-demand index on tick.
         clock.advance_ms(PEEK_INDEX_IDLE_MS);
         queue.tick(clock.now_ms());
-        {
-            let g = queue.inner.lock().unwrap();
-            assert!(
-                g.front_by_seq.is_none(),
-                "front_by_seq should drop when idle"
-            );
-            assert!(
-                g.in_flight_by_seq.is_none(),
-                "in_flight_by_seq should drop when idle"
-            );
-        }
+        assert!(
+            queue.inner.lock().unwrap().in_flight_by_seq.is_none(),
+            "in_flight_by_seq should drop when idle"
+        );
 
         // Rebuild via peek, then drain in_flight completely -> in_flight_by_seq drops immediately.
         let _ = walk_peek_all(&queue, clock.now_ms(), 200, 16, &spiller);
@@ -3717,6 +3693,273 @@ mod tests {
         queue.ack(&new_dids);
         assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_none());
         assert_queue_invariants(&queue);
+    }
+
+    #[test]
+    fn queue_peek_shuffled_front_larger_than_page_merges_with_suffix_and_inflight() {
+        let store = Arc::new(MemoryStore::new());
+        let spiller = BlobSpiller::new(store, 1 << 20);
+
+        // Exercise both unindexed in_flight (<= 256) and indexed in_flight (> 256).
+        for &(in_flight_target, label) in &[(120usize, "unindexed"), (320usize, "indexed")] {
+            let clock = ManualClock::new(10_000);
+            let queue = QueueObject::new(false, 60_000, 0);
+
+            let total = 1_200usize;
+            let batch: Vec<StoredValue> = (0..total)
+                .map(|i| StoredValue::from_owned(format!("shuf-{i:04}").into_bytes()))
+                .collect();
+            queue.put_batch(batch, 0, &clock);
+
+            // Claim the first 900 messages, keep `in_flight_target` evenly interleaved in flight,
+            // and nack the rest (580 or 780 > MAX_QUEUE_PEEK_LIMIT = 200) in shuffled order.
+            let mut claimed = Vec::with_capacity(900);
+            for _ in 0..90 {
+                let mut out = BinWriter::new();
+                claimed.extend(
+                    queue
+                        .get_into_writer(
+                            "c-shuf",
+                            10,
+                            0,
+                            60_000,
+                            false,
+                            &clock,
+                            &spiller,
+                            &AtomicBool::new(false),
+                            None,
+                            &mut out,
+                        )
+                        .unwrap(),
+                );
+            }
+            let mut to_nack = Vec::new();
+            let mut kept_in_flight = 0usize;
+            for (i, &did) in claimed.iter().enumerate() {
+                // Keep roughly `in_flight_target` spread across seq 0..900.
+                let want_keep = ((i + 1) * in_flight_target) / claimed.len();
+                if want_keep > kept_in_flight {
+                    kept_in_flight += 1;
+                } else {
+                    to_nack.push(did);
+                }
+            }
+            assert_eq!(kept_in_flight, in_flight_target);
+            assert!(
+                to_nack.len() > MAX_QUEUE_PEEK_LIMIT as usize,
+                "shuffled front must exceed one page ({label})"
+            );
+
+            // Deterministic Fisher-Yates shuffle.
+            let mut rng: u64 = 0xD00D_F00D_1234_5678 ^ (in_flight_target as u64);
+            for i in (1..to_nack.len()).rev() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let j = (rng as usize) % (i + 1);
+                to_nack.swap(i, j);
+            }
+            for &did in &to_nack {
+                assert_eq!(queue.nack(&[did], clock.now_ms()), 1);
+            }
+            assert_queue_invariants(&queue);
+
+            // Also append more messages to the suffix and check seq interleaving across all 3 streams.
+            for page_lim in [73u32, MAX_QUEUE_PEEK_LIMIT] {
+                let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), page_lim, 32, &spiller);
+                let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 32, &spiller);
+                assert_eq!((pq, pi), (eq, ei), "{label} lim={page_lim}");
+                assert_eq!(got.len(), total, "{label} lim={page_lim}");
+                assert_eq!(got, want, "{label} lim={page_lim}");
+            }
+            assert_eq!(
+                queue.inner.lock().unwrap().in_flight_by_seq.is_some(),
+                in_flight_target > PEEK_INDEX_BUILD_THRESHOLD,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_peek_idle_drop_clamps_backwards_clock_step() {
+        let store = Arc::new(MemoryStore::new());
+        let spiller = BlobSpiller::new(store, 1 << 20);
+        let clock = ManualClock::new(100_000);
+        let queue = QueueObject::new(false, 600_000, 0);
+
+        let batch: Vec<StoredValue> = (0..300)
+            .map(|i| StoredValue::from_owned(format!("m-{i}").into_bytes()))
+            .collect();
+        queue.put_batch(batch, 0, &clock);
+        let mut out = BinWriter::new();
+        queue
+            .get_into_writer(
+                "c",
+                300,
+                0,
+                600_000,
+                false,
+                &clock,
+                &spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut out,
+            )
+            .unwrap();
+
+        // Build the in-flight index at t = 100_000.
+        out.clear();
+        queue
+            .peek_into_writer(None, 10, 0, clock.now_ms(), &spiller, &mut out)
+            .unwrap();
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
+
+        // Clock steps backwards to 50_000: tick must clamp last_peek_ms down to 50_000 without
+        // dropping immediately, and then drop once PEEK_INDEX_IDLE_MS elapses from 50_000.
+        clock.set_ms(50_000);
+        queue.tick(clock.now_ms());
+        assert!(
+            queue.inner.lock().unwrap().in_flight_by_seq.is_some(),
+            "index must survive the backwards step itself"
+        );
+
+        clock.set_ms(50_000 + PEEK_INDEX_IDLE_MS - 1);
+        queue.tick(clock.now_ms());
+        assert!(
+            queue.inner.lock().unwrap().in_flight_by_seq.is_some(),
+            "index must stay alive 1 ms before idle timeout from clamped time"
+        );
+
+        clock.set_ms(50_000 + PEEK_INDEX_IDLE_MS);
+        queue.tick(clock.now_ms());
+        assert!(
+            queue.inner.lock().unwrap().in_flight_by_seq.is_none(),
+            "index must drop after idle timeout counted from the stepped-back clock"
+        );
+    }
+
+    #[test]
+    fn queue_peek_last_peek_time_only_moves_forward() {
+        let store = Arc::new(MemoryStore::new());
+        let spiller = BlobSpiller::new(store, 1 << 20);
+        let clock = ManualClock::new(100_000);
+        let queue = QueueObject::new(false, 600_000, 0);
+
+        let batch: Vec<StoredValue> = (0..300)
+            .map(|i| StoredValue::from_owned(format!("m-{i}").into_bytes()))
+            .collect();
+        queue.put_batch(batch, 0, &clock);
+        let mut out = BinWriter::new();
+        queue
+            .get_into_writer(
+                "c",
+                300,
+                0,
+                600_000,
+                false,
+                &clock,
+                &spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut out,
+            )
+            .unwrap();
+
+        // Build index at t = 100_000.
+        out.clear();
+        queue
+            .peek_into_writer(None, 10, 0, 100_000, &spiller, &mut out)
+            .unwrap();
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
+
+        // A concurrent peek carrying an earlier timestamp must not move last_peek_ms backwards.
+        out.clear();
+        queue
+            .peek_into_writer(None, 10, 0, 50_000, &spiller, &mut out)
+            .unwrap();
+
+        // A tick at 100_000 (and up to 1 ms before timeout from 100_000) must NOT drop the index.
+        queue.tick(100_000);
+        assert!(
+            queue.inner.lock().unwrap().in_flight_by_seq.is_some(),
+            "earlier peek timestamp must not cause immediate idle drop at 100_000"
+        );
+        queue.tick(100_000 + PEEK_INDEX_IDLE_MS - 1);
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
+
+        queue.tick(100_000 + PEEK_INDEX_IDLE_MS);
+        assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_none());
+    }
+
+    #[test]
+    fn queue_peek_mixed_durable_and_nondurable_put_race() {
+        let f = Fixture::new(false, 10_000);
+        // Seed initial ascending entries seq 0..10.
+        for i in 0..10u32 {
+            f.put(format!("init-{i}").as_bytes());
+        }
+        assert_eq!(f.queue.inner.lock().unwrap().front_unsorted, 0);
+
+        // Durable producer reserves seq 10..13 while non-durable producer slips seq 13..15 in first.
+        let (first_seq, expire_at_ms) = f.queue.reserve_put(3, 0, f.clock.now_ms());
+        assert_eq!(first_seq, 10);
+        let nd_resp = f.queue.put_batch(
+            vec![
+                StoredValue::from_slice(b"nondur-13"),
+                StoredValue::from_slice(b"nondur-14"),
+            ],
+            0,
+            &f.clock,
+        );
+        assert_eq!((nd_resp.first_seq, nd_resp.last_seq), (13, 14));
+
+        // Durable batch commits after the non-durable batch -> ready = [0..9, 13, 14, 10, 11, 12].
+        let dur_resp = f.queue.commit_put_batch(
+            first_seq,
+            expire_at_ms,
+            vec![
+                StoredValue::from_slice(b"dur-10"),
+                StoredValue::from_slice(b"dur-11"),
+                StoredValue::from_slice(b"dur-12"),
+            ],
+            &f.clock,
+        );
+        assert_eq!((dur_resp.first_seq, dur_resp.last_seq), (10, 12));
+        assert_eq!(f.queue.inner.lock().unwrap().front_unsorted, 12);
+        assert_queue_invariants(&f.queue);
+
+        // Subsequent puts append to the ascending suffix without growing front_unsorted.
+        for i in 15..20u32 {
+            f.put(format!("after-{i}").as_bytes());
+        }
+        assert_eq!(f.queue.inner.lock().unwrap().front_unsorted, 12);
+        assert_queue_invariants(&f.queue);
+
+        // Peeks at multiple page sizes return exact ascending seq 0..20.
+        for lim in [1u32, 3, 7, 200] {
+            let (pq, pi, got) = walk_peek_all(&f.queue, f.clock.now_ms(), lim, 64, &f.spiller);
+            let (eq, ei, want) = brute_force_peek(&f.queue, f.clock.now_ms(), 64, &f.spiller);
+            assert_eq!((pq, pi), (eq, ei));
+            assert_eq!(got, want);
+            let seqs: Vec<u64> = got.iter().map(|e| e.seq).collect();
+            assert_eq!(seqs, (0..20u64).collect::<Vec<_>>());
+        }
+
+        // Draining the 12 pre-commit entries brings front_unsorted back down to 0.
+        let mut drained = Vec::new();
+        for expected_front in (0..12).rev() {
+            let got = f.get_decoded(1, true);
+            assert_eq!(got.len(), 1);
+            drained.push(got[0].1);
+            assert_eq!(f.queue.inner.lock().unwrap().front_unsorted, expected_front);
+            assert_queue_invariants(&f.queue);
+            let (pq, pi, peeked) = walk_peek_all(&f.queue, f.clock.now_ms(), 5, 64, &f.spiller);
+            let (eq, ei, want) = brute_force_peek(&f.queue, f.clock.now_ms(), 64, &f.spiller);
+            assert_eq!((pq, pi), (eq, ei));
+            assert_eq!(peeked, want);
+        }
+        assert_eq!(drained, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14]);
+        assert_eq!(f.queue.inner.lock().unwrap().front_unsorted, 0);
     }
 
     #[test]

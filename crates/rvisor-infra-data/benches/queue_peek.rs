@@ -16,9 +16,10 @@
 //!   cargo bench -p rvisor-infra-data --bench queue_peek
 //! ```
 
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ use rvisor_infra_data::{
 const DEFAULT_MSGS: usize = 1_000_000;
 const DEFAULT_IN_FLIGHT: usize = 100_000;
 const DEFAULT_REDELIVERED: usize = 10_000;
+const DEFAULT_SHUFFLED_LARGE: usize = 100_000;
 const DEFAULT_PAGES: usize = 200;
 const DEFAULT_WINDOW_SECS: u64 = 5;
 const NUM_PRODUCERS: usize = 4;
@@ -40,11 +42,13 @@ const CLAIM_BATCH: u32 = 200;
 const PAYLOAD_LEN: usize = 64;
 const WARMUP_PAGES: usize = 5;
 const LONG_LEASE_MS: u64 = 600_000;
+const SHUFFLE_SEED: u64 = 0x5EED_F00D_1234_5678;
 
 struct Config {
     num_msgs: usize,
     in_flight: usize,
     redelivered: usize,
+    shuffled_large: usize,
     pages: usize,
     window_secs: u64,
 }
@@ -62,6 +66,10 @@ fn parse_config() -> Config {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_REDELIVERED);
+    let mut shuffled_large = std::env::var("QUEUE_PEEK_BENCH_SHUFFLED_LARGE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_SHUFFLED_LARGE);
     let mut pages = std::env::var("QUEUE_PEEK_BENCH_PAGES")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -89,6 +97,11 @@ fn parse_config() -> Config {
                     redelivered = v;
                 }
             }
+            "--shuffled-large" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    shuffled_large = v;
+                }
+            }
             "--pages" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     pages = v;
@@ -108,10 +121,12 @@ fn parse_config() -> Config {
     assert!(window_secs >= 1, "window_secs must be >= 1");
     in_flight = in_flight.min(num_msgs / 2);
     redelivered = redelivered.min(num_msgs / 2);
+    shuffled_large = shuffled_large.min(num_msgs / 2);
     Config {
         num_msgs,
         in_flight,
         redelivered,
+        shuffled_large,
         pages,
         window_secs,
     }
@@ -252,9 +267,25 @@ fn claim_in_flight(client: &mut DataClient, oid: u64, count: usize, consumer_id:
 
 fn seed_redelivered_front(client: &mut DataClient, oid: u64, count: usize) {
     let dids = claim_in_flight(client, oid, count, "nack-seeder");
-    // Nack in interleaved chunks from the back so the redelivered front is out of seq order.
+    // Nack in reverse chunks of CLAIM_BATCH (leaving front ascending, matching round 1).
     for chunk in dids.chunks(CLAIM_BATCH as usize).rev() {
         let requeued = client.queue_nack(oid, chunk).expect("seed nack");
+        assert_eq!(requeued as usize, chunk.len());
+    }
+}
+
+fn seed_shuffled_front(client: &mut DataClient, oid: u64, count: usize, seed: u64) {
+    let mut dids = claim_in_flight(client, oid, count, "shuf-seeder");
+    let mut rng = seed;
+    for i in (1..dids.len()).rev() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let j = (rng as usize) % (i + 1);
+        dids.swap(i, j);
+    }
+    for chunk in dids.chunks(CLAIM_BATCH as usize) {
+        let requeued = client.queue_nack(oid, chunk).expect("seed shuffled nack");
         assert_eq!(requeued as usize, chunk.len());
     }
 }
@@ -266,6 +297,7 @@ struct WorkloadResult {
     cons_stats: LatencyStats,
     viewer_pages: u64,
     viewer_stats: Option<LatencyStats>,
+    front_drained_ns: Option<u64>,
 }
 
 fn run_producers_consumers_window(
@@ -274,11 +306,14 @@ fn run_producers_consumers_window(
     single_reader: bool,
     window_secs: u64,
     with_viewer: bool,
+    track_front_count: Option<usize>,
 ) -> WorkloadResult {
     let total_threads = NUM_PRODUCERS + NUM_CONSUMERS + usize::from(with_viewer) + 1;
     let start_barrier = Arc::new(Barrier::new(total_threads));
     let stop = Arc::new(AtomicBool::new(false));
     let viewer_pages = Arc::new(AtomicU64::new(0));
+    let redel_consumed = Arc::new(AtomicUsize::new(0));
+    let front_drained_ns = Arc::new(AtomicU64::new(0));
 
     let mut prod_handles = Vec::with_capacity(NUM_PRODUCERS);
     for tid in 0..NUM_PRODUCERS {
@@ -305,20 +340,38 @@ fn run_producers_consumers_window(
         let addr_c = addr.clone();
         let barrier_c = Arc::clone(&start_barrier);
         let stop_c = Arc::clone(&stop);
+        let redel_c = Arc::clone(&redel_consumed);
+        let drained_c = Arc::clone(&front_drained_ns);
         let cid = format!("cons-{tid}");
         cons_handles.push(thread::spawn(move || {
             let mut cli = DataClient::connect(&addr_c).expect("consumer connect");
             let mut samples = Vec::with_capacity(65_536);
             barrier_c.wait();
+            let win_start = Instant::now();
             while !stop_c.load(Ordering::Relaxed) {
                 let t0 = Instant::now();
                 let got = cli
                     .queue_get(oid, &cid, 1, 0, LONG_LEASE_MS, single_reader)
                     .expect("consumer queue_get");
-                if !single_reader && !got.is_empty() {
-                    let did = got[0].delivery_id;
-                    cli.queue_ack(oid, &[did], false)
-                        .expect("consumer queue_ack");
+                if !got.is_empty() {
+                    if let Some(target) = track_front_count
+                        && drained_c.load(Ordering::Relaxed) == 0
+                        && (got[0].attempts == 1
+                            || redel_c.fetch_add(1, Ordering::Relaxed) + 1 >= target)
+                    {
+                        let elapsed_ns = (win_start.elapsed().as_nanos() as u64).max(1);
+                        let _ = drained_c.compare_exchange(
+                            0,
+                            elapsed_ns,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    if !single_reader {
+                        let did = got[0].delivery_id;
+                        cli.queue_ack(oid, &[did], false)
+                            .expect("consumer queue_ack");
+                    }
                 }
                 samples.push(t0.elapsed().as_nanos() as u64);
             }
@@ -385,6 +438,7 @@ fn run_producers_consumers_window(
     let cons_ops_sec = (cons_samples.len() as f64) / elapsed;
     let prod_stats = summarize_ns(&mut prod_samples);
     let cons_stats = summarize_ns(&mut cons_samples);
+    let drained_val = front_drained_ns.load(Ordering::Relaxed);
     WorkloadResult {
         prod_ops_sec,
         prod_stats,
@@ -392,6 +446,7 @@ fn run_producers_consumers_window(
         cons_stats,
         viewer_pages: viewer_pages.load(Ordering::Relaxed),
         viewer_stats,
+        front_drained_ns: (drained_val > 0).then_some(drained_val),
     }
 }
 
@@ -402,6 +457,206 @@ struct ModelEntry {
     _put_stamp: u32,
     _expire_at_ms: u64,
     payload: [u8; PAYLOAD_LEN],
+}
+
+/// Model entry roughly matching `InFlightEntry` footprint in `src/queue.rs`.
+struct ModelInFlight {
+    _delivery_id: u64,
+    _consumer_id: String,
+    _expires_at_ms: u64,
+    entry: ModelEntry,
+}
+
+fn build_model_inflight_map(count: usize) -> HashMap<u64, ModelInFlight> {
+    let mut map = HashMap::with_capacity(count);
+    for seq in 0..(count as u64) {
+        let did = seq + 1;
+        let mut payload = [0x42u8; PAYLOAD_LEN];
+        payload[..8].copy_from_slice(&seq.to_le_bytes());
+        map.insert(
+            did,
+            ModelInFlight {
+                _delivery_id: did,
+                _consumer_id: "long-lease-worker".to_owned(),
+                _expires_at_ms: LONG_LEASE_MS,
+                entry: ModelEntry {
+                    seq,
+                    _attempts: 1,
+                    _put_stamp: 0,
+                    _expire_at_ms: 0,
+                    payload,
+                },
+            },
+        );
+    }
+    map
+}
+
+fn run_inflight_hashmap_model(count: usize, pages: usize) {
+    let keep = (MAX_QUEUE_PEEK_LIMIT as usize) + 1;
+    println!();
+    println!(
+        "=== Model of unindexed in_flight HashMap scan at {count} entries (in-process model, NOT the service) ==="
+    );
+    println!(
+        "NOTE: Full pass over a HashMap of {count} InFlightEntry values keeping the {keep} smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP)."
+    );
+
+    let map = build_model_inflight_map(count);
+    let cursors = cursor_specs(count, pages);
+    for (label, start_cursor) in cursors {
+        let mut after = start_cursor;
+        for _ in 0..2 {
+            let mut heap: BinaryHeap<(u64, u64)> = BinaryHeap::with_capacity(keep);
+            for (&did, inf) in &map {
+                let s = inf.entry.seq;
+                if after.is_some_and(|a| s <= a) {
+                    continue;
+                }
+                if heap.len() < keep {
+                    heap.push((s, did));
+                } else if let Some(mut top) = heap.peek_mut()
+                    && s < top.0
+                {
+                    *top = (s, did);
+                }
+            }
+            let sorted = heap.into_sorted_vec();
+            black_box(sorted.len());
+            after = sorted
+                .get(MAX_QUEUE_PEEK_LIMIT as usize - 1)
+                .map(|&(s, _)| s);
+        }
+
+        let mut samples = Vec::with_capacity(pages);
+        after = start_cursor;
+        for _ in 0..pages {
+            let t0 = Instant::now();
+            let mut heap: BinaryHeap<(u64, u64)> = BinaryHeap::with_capacity(keep);
+            for (&did, inf) in &map {
+                let s = inf.entry.seq;
+                if after.is_some_and(|a| s <= a) {
+                    continue;
+                }
+                if heap.len() < keep {
+                    heap.push((s, did));
+                } else if let Some(mut top) = heap.peek_mut()
+                    && s < top.0
+                {
+                    *top = (s, did);
+                }
+            }
+            let sorted = heap.into_sorted_vec();
+            let mut checksum = 0u64;
+            for &(_, did) in sorted.iter().take(MAX_QUEUE_PEEK_LIMIT as usize) {
+                checksum = checksum.wrapping_add(u64::from(map[&did].entry.payload[0]));
+            }
+            black_box(checksum);
+            samples.push(t0.elapsed().as_nanos() as u64);
+            if sorted.len() <= MAX_QUEUE_PEEK_LIMIT as usize {
+                after = start_cursor;
+            } else {
+                after = Some(sorted[MAX_QUEUE_PEEK_LIMIT as usize - 1].0);
+            }
+        }
+        let st = summarize_ns(&mut samples);
+        println!(
+            "  model_inflight_{count:<7} cursor={label:<10} p50={:8.3} ms  p99={:8.3} ms  max={:8.3} ms  (pages={pages})",
+            fmt_ms(st.p50_ns),
+            fmt_ms(st.p99_ns),
+            fmt_ms(st.max_ns),
+        );
+    }
+}
+
+fn run_inflight_threshold_model(max_n: usize, pages: usize) {
+    let keep = (MAX_QUEUE_PEEK_LIMIT as usize) + 1;
+    println!();
+    println!(
+        "=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ==="
+    );
+    println!(
+        "NOTE: Direct HashMap scan (keeping {keep} smallest seq > cursor) vs BTreeMap index build + range page (limit={MAX_QUEUE_PEEK_LIMIT}) at cursor=start."
+    );
+    for &n in &[64usize, 256, 1_024, 4_096, 16_384, 100_000] {
+        if n > max_n {
+            continue;
+        }
+        let map = build_model_inflight_map(n);
+        let iters = pages.min(200);
+        let build_iters = if n >= 16_384 { 15 } else { 50 };
+
+        // Direct pass latency
+        let mut direct_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let mut heap: BinaryHeap<(u64, u64)> = BinaryHeap::with_capacity(keep.min(n));
+            for (&did, inf) in &map {
+                let s = inf.entry.seq;
+                if s == 0 {
+                    continue;
+                }
+                if heap.len() < keep {
+                    heap.push((s, did));
+                } else if let Some(mut top) = heap.peek_mut()
+                    && s < top.0
+                {
+                    *top = (s, did);
+                }
+            }
+            let sorted = heap.into_sorted_vec();
+            let mut sum = 0u64;
+            for &(_, did) in sorted.iter().take(MAX_QUEUE_PEEK_LIMIT as usize) {
+                sum = sum.wrapping_add(u64::from(map[&did].entry.payload[0]));
+            }
+            black_box(sum);
+            direct_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let direct_st = summarize_ns(&mut direct_samples);
+
+        // Index build latency (matches src/queue.rs: collect + sort_unstable + BTreeMap::from_iter)
+        let mut build_samples = Vec::with_capacity(build_iters);
+        let mut index = BTreeMap::new();
+        for _ in 0..build_iters {
+            let t0 = Instant::now();
+            let mut pairs: Vec<(u64, u64)> =
+                map.iter().map(|(&did, inf)| (inf.entry.seq, did)).collect();
+            pairs.sort_unstable_by_key(|&(seq, _)| seq);
+            index = pairs.into_iter().collect();
+            black_box(index.len());
+            build_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let build_st = summarize_ns(&mut build_samples);
+
+        // Indexed page latency
+        let mut indexed_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let mut sum = 0u64;
+            for (&_seq, &did) in index
+                .range((Bound::Excluded(0u64), Bound::Unbounded))
+                .take(MAX_QUEUE_PEEK_LIMIT as usize)
+            {
+                sum = sum.wrapping_add(u64::from(map[&did].entry.payload[0]));
+            }
+            black_box(sum);
+            indexed_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let indexed_st = summarize_ns(&mut indexed_samples);
+
+        let breakeven = if direct_st.p50_ns > indexed_st.p50_ns {
+            let saved = (direct_st.p50_ns - indexed_st.p50_ns) as f64;
+            format!("{:.1} pages", (build_st.p50_ns as f64) / saved)
+        } else {
+            "never (direct <= indexed)".to_owned()
+        };
+        println!(
+            "  model_threshold   n={n:<7} direct_p50={:7.2} us  indexed_p50={:6.2} us  build_p50={:8.2} us  breakeven={breakeven}",
+            fmt_us(direct_st.p50_ns),
+            fmt_us(indexed_st.p50_ns),
+            fmt_us(build_st.p50_ns),
+        );
+    }
 }
 
 fn run_naive_full_pass_model(num_msgs: usize, pages: usize) {
@@ -522,11 +777,12 @@ fn main() {
         "=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ==="
     );
     println!(
-        "config: msgs={} ({}B payload), in_flight={}, redelivered={}, limit={}, preview_bytes={}, pages/cursor={}, producers={}, consumers={}, window={}s",
+        "config: msgs={} ({}B payload), in_flight={}, redelivered={}, shuffled_large={}, limit={}, preview_bytes={}, pages/cursor={}, producers={}, consumers={}, window={}s",
         cfg.num_msgs,
         PAYLOAD_LEN,
         cfg.in_flight,
         cfg.redelivered,
+        cfg.shuffled_large,
         MAX_QUEUE_PEEK_LIMIT,
         MAX_QUEUE_PEEK_PREVIEW_BYTES,
         cfg.pages,
@@ -586,7 +842,7 @@ fn main() {
         );
     }
 
-    // Phase 2: 100,000 messages in flight under long leases (multi-reader).
+    // Phase 2: 100,000 messages in flight under long leases (idle + concurrent 4P+4C traffic).
     println!();
     println!(
         "--- Phase 2: QueuePeek page latency ({} msgs, {} in flight under long leases, idle) ---",
@@ -628,15 +884,38 @@ fn main() {
     }
     cli.delete_object(inf_oid).expect("delete mr-inflight");
 
+    println!();
+    println!(
+        "--- Phase 2b: In flight with traffic ({} in flight held under long leases, {NUM_PRODUCERS}P + {NUM_CONSUMERS}C on rest, {}s window) ---",
+        cfg.in_flight, cfg.window_secs
+    );
+    let (inf_tr_oid, _) =
+        create_and_seed_queue(&mut cli, "mr-inflight-traffic", false, cfg.num_msgs);
+    let _tr_dids = claim_in_flight(&mut cli, inf_tr_oid, cfg.in_flight, "long-lease-worker");
+    // Run baseline BEFORE any peek so `in_flight_by_seq` is genuinely None during `inflight_no_viewer`.
+    let inf_base =
+        run_producers_consumers_window(&addr, inf_tr_oid, false, cfg.window_secs, false, None);
+    print_workload("inflight_no_viewer", &inf_base, None);
+    let inf_view =
+        run_producers_consumers_window(&addr, inf_tr_oid, false, cfg.window_secs, true, None);
+    print_workload(
+        "inflight_with_1_viewer",
+        &inf_view,
+        Some(inf_base.prod_ops_sec + inf_base.cons_ops_sec),
+    );
+    cli.delete_object(inf_tr_oid)
+        .expect("delete mr-inflight-traffic");
+
     // Phase 3: Concurrent producers & consumers (4 + 4 threads) with no viewer vs 1 continuous viewer.
     println!();
     println!(
         "--- Phase 3: Producers & consumers ({NUM_PRODUCERS}P + {NUM_CONSUMERS}C, {}s window, {} msgs seeded) ---",
         cfg.window_secs, cfg.num_msgs
     );
-    let mr_base = run_producers_consumers_window(&addr, mr_oid, false, cfg.window_secs, false);
+    let mr_base =
+        run_producers_consumers_window(&addr, mr_oid, false, cfg.window_secs, false, None);
     print_workload("mr_no_viewer", &mr_base, None);
-    let mr_view = run_producers_consumers_window(&addr, mr_oid, false, cfg.window_secs, true);
+    let mr_view = run_producers_consumers_window(&addr, mr_oid, false, cfg.window_secs, true, None);
     print_workload(
         "mr_with_1_viewer",
         &mr_view,
@@ -644,9 +923,9 @@ fn main() {
     );
     cli.delete_object(mr_oid).expect("delete mr-wait");
 
-    let sr_base = run_producers_consumers_window(&addr, sr_oid, true, cfg.window_secs, false);
+    let sr_base = run_producers_consumers_window(&addr, sr_oid, true, cfg.window_secs, false, None);
     print_workload("sr_no_viewer", &sr_base, None);
-    let sr_view = run_producers_consumers_window(&addr, sr_oid, true, cfg.window_secs, true);
+    let sr_view = run_producers_consumers_window(&addr, sr_oid, true, cfg.window_secs, true, None);
     print_workload(
         "sr_with_1_viewer",
         &sr_view,
@@ -681,7 +960,7 @@ fn main() {
     let first_r_ns = t_first_r.elapsed().as_nanos() as u64;
     assert_eq!(first_r.queued as usize, cfg.num_msgs);
     println!(
-        "  mr_redelivered    first_page (builds on-demand index): {:7.3} ms",
+        "  mr_redelivered    first_page (direct front pass): {:7.3} ms",
         fmt_ms(first_r_ns)
     );
     for (label, cur) in cursors {
@@ -696,21 +975,78 @@ fn main() {
     }
 
     // Fresh 10,000-redelivered front for each concurrent window so both start identically.
-    let redel_base =
-        run_producers_consumers_window(&addr, redel_oid, false, cfg.window_secs, false);
+    let redel_base = run_producers_consumers_window(
+        &addr,
+        redel_oid,
+        false,
+        cfg.window_secs,
+        false,
+        Some(cfg.redelivered),
+    );
     print_workload("redel_no_viewer", &redel_base, None);
     seed_redelivered_front(&mut cli, redel_oid, cfg.redelivered);
-    let redel_view = run_producers_consumers_window(&addr, redel_oid, false, cfg.window_secs, true);
+    let redel_view = run_producers_consumers_window(
+        &addr,
+        redel_oid,
+        false,
+        cfg.window_secs,
+        true,
+        Some(cfg.redelivered),
+    );
     print_workload(
         "redel_with_1_viewer",
         &redel_view,
         Some(redel_base.prod_ops_sec + redel_base.cons_ops_sec),
     );
+    if let Some(drained_ns) = redel_view.front_drained_ns {
+        let drained_ms = fmt_ms(drained_ns);
+        let pct = (drained_ms / ((cfg.window_secs as f64) * 1000.0)) * 100.0;
+        println!(
+            "    note: in redel_with_1_viewer, consumers drained the {}-msg front in {drained_ms:.1} ms ({pct:.1}% of {}s window), so this row is mostly the plain multi-reader case",
+            cfg.redelivered, cfg.window_secs
+        );
+    } else {
+        println!(
+            "    note: in redel_with_1_viewer, the {}-msg front did not finish draining within the {}s window",
+            cfg.redelivered, cfg.window_secs
+        );
+    }
     cli.delete_object(redel_oid).expect("delete mr-redel");
+
+    // Phase 4b: Shuffled redelivered front (arbitrary order, fixed seed, idle) — worst case of direct front pass.
+    println!();
+    println!(
+        "--- Phase 4b: Front in arbitrary shuffled order (seed={SHUFFLE_SEED:#x}, idle) on {} msgs ---",
+        cfg.num_msgs
+    );
+    for front_sz in [cfg.redelivered, cfg.shuffled_large] {
+        let tag = format!("mr_shuf_{front_sz}");
+        let (shuf_oid, _) = create_and_seed_queue(&mut cli, &tag, false, cfg.num_msgs);
+        let t_shuf = Instant::now();
+        seed_shuffled_front(&mut cli, shuf_oid, front_sz, SHUFFLE_SEED);
+        println!(
+            "  nacked {front_sz} msgs in shuffled order in {:.2}s",
+            t_shuf.elapsed().as_secs_f64()
+        );
+        for (label, cur) in cursors {
+            let st = measure_peek_pages(&mut cli, shuf_oid, cur, cfg.pages);
+            println!(
+                "  {tag:<17} cursor={label:<10} p50={:7.2} us  p99={:7.2} us  max={:7.2} us  (front={front_sz}, pages={})",
+                fmt_us(st.p50_ns),
+                fmt_us(st.p99_ns),
+                fmt_us(st.max_ns),
+                cfg.pages
+            );
+        }
+        cli.delete_object(shuf_oid).expect("delete shuffled queue");
+    }
 
     drop(cli);
     handle.shutdown();
 
-    // Phase 5: Naive full-pass model over VecDeque (in-process, NOT the service).
+    // Phase 5: In-process models (NOT the service).
     run_naive_full_pass_model(cfg.num_msgs, cfg.pages);
+    run_inflight_hashmap_model(cfg.in_flight, cfg.pages);
+    run_inflight_hashmap_model(cfg.num_msgs, cfg.pages);
+    run_inflight_threshold_model(cfg.in_flight.max(cfg.num_msgs), cfg.pages);
 }
