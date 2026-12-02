@@ -21,13 +21,16 @@ use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetNicMeta, Ve
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
-    DNS_TYPE_A, DnsMessage, EgressBlock, EgressPolicy, HostSocketUplink, HostUplinkConfig,
-    HostUplinkStats, InMemoryAliasDirectory, InMemoryLocationDirectory, NicPort, RCODE_NOERROR,
-    RCODE_NXDOMAIN, RateLimits, SandboxRegistration, SharedMemNicPort, ShmNicError, Switch,
-    SwitchConfig, SystemMonotonicClock, UdpTunnelTransport, UpstreamResolver, WardenNicDriver,
-    WardenShmNicPump, build_dns_query, encode_dns_name,
+    DNS_TYPE_A, DNS_TYPE_AAAA, DnsMessage, EgressBlock, EgressPolicy, HostSocketUplink,
+    HostUplinkConfig, HostUplinkStats, InMemoryAliasDirectory, InMemoryLocationDirectory,
+    InMemoryNicPort, LocationEntry, ManualClock, MeshMemberships, MockUpstreamResolver, NicFrame,
+    NicPort, RCODE_NOERROR, RCODE_NXDOMAIN, RateLimits, SandboxRegistration, SharedMemNicPort,
+    ShmNicError, Switch, SwitchConfig, SystemMonotonicClock, TransportMeta, UdpTunnelTransport,
+    UpstreamResolver, WardenNicDriver, WardenNicHandle, WardenShmNicPump, build_dns_query,
+    build_ipv6_tcp_packet, build_ipv6_udp_packet, encode_dns_name, parse_ip_packet, tcp_flags,
+    verify_tcp_checksum,
 };
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr as StdSocketAddr};
 
 pub const REGION: u16 = 1;
 pub const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
@@ -485,4 +488,361 @@ pub fn assert_same_negative_dns_reply(
         &actual_wire[12 + encoded_actual.len()..],
         &unknown_wire[12 + encoded_unknown.len()..]
     );
+}
+
+// ============================================================================
+// In-memory manual-clock mesh test cluster, UDP/TCP DNS and frame helpers
+// ============================================================================
+
+pub struct MeshCluster {
+    pub locations: Arc<InMemoryLocationDirectory>,
+    pub aliases: Arc<InMemoryAliasDirectory>,
+    pub upstream: Arc<MockUpstreamResolver>,
+    pub clock: Arc<ManualClock>,
+    pub inter_region_key: [u8; 32],
+    pub policy_token_key: [u8; 32],
+}
+
+impl MeshCluster {
+    pub fn new() -> Self {
+        Self {
+            locations: Arc::new(InMemoryLocationDirectory::new()),
+            aliases: Arc::new(InMemoryAliasDirectory::new()),
+            upstream: Arc::new(MockUpstreamResolver::new()),
+            clock: Arc::new(ManualClock::new(1_000)),
+            inter_region_key: [0x3Cu8; 32],
+            policy_token_key: [0xA5u8; 32],
+        }
+    }
+
+    pub fn spawn_switch(&self, worker_id: u64, region_id: u16) -> Switch {
+        let cfg = SwitchConfig::new(
+            worker_id,
+            region_id,
+            self.inter_region_key,
+            self.policy_token_key,
+        );
+        let bind_addr: StdSocketAddr = "127.0.0.1:0".parse().unwrap();
+        let transport = Arc::new(UdpTunnelTransport::bind(bind_addr).expect("bind 127.0.0.1:0"));
+        Switch::new(
+            cfg,
+            transport,
+            Arc::clone(&self.locations) as Arc<dyn rvisor_worker_switch::LocationLookup>,
+            Arc::clone(&self.aliases) as Arc<dyn rvisor_worker_switch::AliasDirectory>,
+            Arc::clone(&self.upstream) as Arc<dyn UpstreamResolver>,
+            Arc::clone(&self.clock) as Arc<dyn rvisor_worker_switch::MonotonicClock>,
+            None,
+        )
+        .expect("create switch")
+    }
+
+    pub fn register(
+        &self,
+        sw: &Switch,
+        job_id: JobId,
+        tenant_id: u64,
+        network_id: u64,
+        meshes: impl Into<MeshMemberships>,
+    ) -> (Ipv6Addr, WardenNicHandle) {
+        self.register_in_env(sw, job_id, tenant_id, 0, network_id, meshes)
+    }
+
+    pub fn register_in_env(
+        &self,
+        sw: &Switch,
+        job_id: JobId,
+        tenant_id: u64,
+        environment_id: u32,
+        network_id: u64,
+        meshes: impl Into<MeshMemberships>,
+    ) -> (Ipv6Addr, WardenNicHandle) {
+        let meshes = meshes.into();
+        let mesh_ids = meshes.ids;
+        let (port, warden) = InMemoryNicPort::pair(256);
+        let ipv6 = sw
+            .register_sandbox(SandboxRegistration {
+                job_id,
+                tenant_id,
+                network_id,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port),
+                imported_state: None,
+            })
+            .expect("register sandbox");
+        if environment_id != 0 || !mesh_ids.is_empty() || !meshes.names.is_empty() {
+            sw.set_mesh_memberships(job_id, environment_id, meshes)
+                .expect("set_mesh_memberships");
+        }
+        self.locations.upsert(LocationEntry {
+            job_id,
+            worker_id: sw.worker_id(),
+            worker_addr: sw.local_tunnel_addr(),
+            region_id: sw.region_id(),
+            epoch: PlacementEpoch(1),
+            tenant_id,
+            environment_id,
+            network_id,
+            mesh_ids,
+        });
+        (ipv6, warden)
+    }
+}
+
+pub fn poll_until(what: &str, switches: &[&Switch], mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        let mut work = 0usize;
+        for sw in switches {
+            work += sw.poll_once();
+        }
+        if work == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+pub fn send_udp_v6(warden: &WardenNicHandle, src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) {
+    let pkt = build_ipv6_udp_packet(src, dst, 4000, 5000, payload);
+    warden.tx_send(NicFrame::new_ip(pkt)).expect("tx_send");
+}
+
+pub fn recv_one(warden: &WardenNicHandle) -> Option<NicFrame> {
+    let mut out = Vec::new();
+    warden.rx_recv_batch(&mut out, 1);
+    out.into_iter().next()
+}
+
+pub fn query_dns_raw_wire(
+    sw: &Switch,
+    warden: &WardenNicHandle,
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    query_wire: &[u8],
+) -> (Vec<u8>, DnsMessage) {
+    let dns_ip = sw.address_config().dns_ipv6;
+    let pkt = build_ipv6_udp_packet(src_ip, dns_ip, src_port, 53, query_wire);
+    warden.tx_send(NicFrame::new_ip(pkt)).expect("tx_send");
+
+    let mut reply = None;
+    poll_until("DNS reply", &[sw], || {
+        reply = recv_one(warden);
+        reply.is_some()
+    });
+    let frame = reply.unwrap();
+    let parsed = parse_ip_packet(&frame.payload).expect("valid IPv6 DNS reply");
+    assert_eq!(parsed.src_ip, IpAddr::V6(dns_ip));
+    let TransportMeta::Udp {
+        src_port: 53,
+        payload_offset,
+        payload_len,
+        ..
+    } = parsed.transport
+    else {
+        panic!("expected UDP/53 reply");
+    };
+    let wire = frame.payload[payload_offset..payload_offset + payload_len].to_vec();
+    let msg = DnsMessage::parse(&wire).expect("valid DNS wire reply");
+    (wire, msg)
+}
+
+pub fn query_dns_aaaa_wire(
+    sw: &Switch,
+    warden: &WardenNicHandle,
+    src_ip: Ipv6Addr,
+    txid: u16,
+    name: &str,
+) -> (Vec<u8>, DnsMessage) {
+    let query = build_dns_query(txid, name, DNS_TYPE_AAAA);
+    query_dns_raw_wire(sw, warden, src_ip, 53000u16.wrapping_add(txid), &query)
+}
+
+pub fn query_dns_aaaa(
+    sw: &Switch,
+    warden: &WardenNicHandle,
+    src_ip: Ipv6Addr,
+    txid: u16,
+    name: &str,
+) -> DnsMessage {
+    query_dns_aaaa_wire(sw, warden, src_ip, txid, name).1
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_tcp_v6(
+    warden: &WardenNicHandle,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) {
+    let pkt = build_ipv6_tcp_packet(
+        src, dst, src_port, dst_port, seq, ack, flags, 65535, payload,
+    );
+    warden.tx_send(NicFrame::new_ip(pkt)).expect("tx_send TCP");
+}
+
+pub fn recv_tcp_frame(switches: &[&Switch], warden: &WardenNicHandle, what: &str) -> NicFrame {
+    let mut got = None;
+    poll_until(what, switches, || {
+        got = recv_one(warden);
+        got.is_some()
+    });
+    got.unwrap()
+}
+
+pub struct TcpDnsClient {
+    src_ip: Ipv6Addr,
+    dns_ip: Ipv6Addr,
+    src_port: u16,
+    client_seq: u32,
+    server_seq: u32,
+}
+
+impl TcpDnsClient {
+    pub fn open(sw: &Switch, warden: &WardenNicHandle, src_ip: Ipv6Addr, src_port: u16) -> Self {
+        let dns_ip = sw.address_config().dns_ipv6;
+        let client_isn = 10_000u32;
+        send_tcp_v6(
+            warden,
+            src_ip,
+            dns_ip,
+            src_port,
+            53,
+            client_isn,
+            0,
+            tcp_flags::SYN,
+            &[],
+        );
+        let reply = recv_tcp_frame(&[sw], warden, "TCP/53 SYN-ACK");
+        let parsed = parse_ip_packet(&reply.payload).expect("valid IPv6 TCP/53 SYN-ACK");
+        assert_eq!(parsed.src_ip, IpAddr::V6(dns_ip));
+        let TransportMeta::Tcp {
+            src_port: 53,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            ..
+        } = parsed.transport
+        else {
+            panic!("expected TCP/53 SYN-ACK");
+        };
+        assert_eq!(dst_port, src_port);
+        assert_eq!(
+            flags & (tcp_flags::SYN | tcp_flags::ACK),
+            tcp_flags::SYN | tcp_flags::ACK
+        );
+        assert_eq!(ack, client_isn.wrapping_add(1));
+
+        Self {
+            src_ip,
+            dns_ip,
+            src_port,
+            client_seq: client_isn.wrapping_add(1),
+            server_seq: seq.wrapping_add(1),
+        }
+    }
+
+    pub fn query_aaaa_wire(
+        &mut self,
+        sw: &Switch,
+        warden: &WardenNicHandle,
+        txid: u16,
+        name: &str,
+    ) -> (Vec<u8>, DnsMessage) {
+        let query = build_dns_query(txid, name, DNS_TYPE_AAAA);
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&query);
+
+        send_tcp_v6(
+            warden,
+            self.src_ip,
+            self.dns_ip,
+            self.src_port,
+            53,
+            self.client_seq,
+            self.server_seq,
+            tcp_flags::ACK | tcp_flags::PSH,
+            &framed,
+        );
+        self.client_seq = self.client_seq.wrapping_add(framed.len() as u32);
+
+        let reply = recv_tcp_frame(&[sw], warden, "TCP/53 DNS reply");
+        assert!(verify_tcp_checksum(&reply.payload));
+        let parsed = parse_ip_packet(&reply.payload).expect("valid IPv6 TCP/53 reply");
+        assert_eq!(parsed.src_ip, IpAddr::V6(self.dns_ip));
+        let TransportMeta::Tcp {
+            src_port: 53,
+            dst_port,
+            seq,
+            ack,
+            payload_offset,
+            payload_len,
+            ..
+        } = parsed.transport
+        else {
+            panic!("expected TCP/53 data reply");
+        };
+        assert_eq!(dst_port, self.src_port);
+        assert_eq!(seq, self.server_seq);
+        assert_eq!(ack, self.client_seq);
+        assert!(
+            payload_len >= 2,
+            "TCP/53 reply must carry 2-byte length prefix"
+        );
+        self.server_seq = self.server_seq.wrapping_add(payload_len as u32);
+
+        let tcp_payload = &reply.payload[payload_offset..payload_offset + payload_len];
+        let wire_len = u16::from_be_bytes([tcp_payload[0], tcp_payload[1]]) as usize;
+        assert_eq!(
+            wire_len,
+            tcp_payload.len() - 2,
+            "TCP/53 2-byte length prefix must match DNS message length"
+        );
+        let wire = tcp_payload[2..].to_vec();
+        let msg = DnsMessage::parse(&wire).expect("valid TCP/53 DNS wire reply");
+        assert_eq!(msg.id, txid);
+        (wire, msg)
+    }
+
+    pub fn close(mut self, sw: &Switch, warden: &WardenNicHandle) {
+        send_tcp_v6(
+            warden,
+            self.src_ip,
+            self.dns_ip,
+            self.src_port,
+            53,
+            self.client_seq,
+            self.server_seq,
+            tcp_flags::FIN | tcp_flags::ACK,
+            &[],
+        );
+        self.client_seq = self.client_seq.wrapping_add(1);
+        let reply = recv_tcp_frame(&[sw], warden, "TCP/53 FIN-ACK");
+        let parsed = parse_ip_packet(&reply.payload).expect("valid IPv6 TCP/53 FIN-ACK");
+        let TransportMeta::Tcp {
+            src_port: 53,
+            dst_port,
+            ack,
+            flags,
+            ..
+        } = parsed.transport
+        else {
+            panic!("expected TCP/53 FIN-ACK");
+        };
+        assert_eq!(dst_port, self.src_port);
+        assert_eq!(ack, self.client_seq);
+        assert_ne!(flags & tcp_flags::FIN, 0);
+        assert_ne!(flags & tcp_flags::ACK, 0);
+    }
 }

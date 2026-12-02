@@ -1,6 +1,7 @@
 //! Polled, transmit-only 8250/16550A UART register model.
 
-// Polled, transmit-only 8250/16550A UART register model at 0x3f8..0x400.
+// Polled, transmit-only 8250/16550A UART register model (port I/O 0x3f8..0x400 on x86-64;
+// MMIO at `arm64::layout::UART_ADDR` on arm64).
 // Checked against Linux 6.1.193 `drivers/tty/serial/8250/8250_port.c`: `autoconfig`,
 // `autoconfig_16550a`, `serial8250_console_write`, `serial8250_console_putchar`.
 pub struct Serial8250 {
