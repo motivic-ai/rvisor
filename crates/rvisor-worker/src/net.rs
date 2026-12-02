@@ -866,7 +866,13 @@ mod tests {
         let tmp = temp_dir("private-net");
         let lease = Instant::now() + Duration::from_secs(60);
         let me = std::process::id();
-        let net = WorkerNet::start(&NetConfig::default(), 1, 0, [13; 32]).unwrap();
+        let cfg = NetConfig {
+            egress_blocks: (0..3)
+                .map(|i| ("203.0.113.7".parse().unwrap(), 1024 + 64 * i, 64))
+                .collect(),
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&cfg, 1, 0, [13; 32]).unwrap();
         let mesh = rvisor_protocol::MESH_ID_BIT | 5;
 
         let alone = JobId::new(1, 20);
@@ -908,6 +914,7 @@ mod tests {
         // Refused before anything is taken: a job id with no network id, a mesh id that is
         // not one.
         let blocks = net.free_egress_block_count();
+        assert_eq!(blocks, 1);
         let path = tmp.0.join("refused.nic");
         for (job, mesh_ids, expected) in [
             (JobId::new(1, 1 << 47), [0; 4], "no private network id"),

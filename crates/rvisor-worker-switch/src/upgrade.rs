@@ -43,7 +43,12 @@ use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 8;
+///
+/// Version 9 has the bytes of version 8. It exists because the worker's rule for a sandbox's
+/// home network changed from its tenant's id to `JobId::private_network_id`: a switch that
+/// holds sandboxes registered under the old rule must not hand them to one that registers
+/// under the new, where a tenant's id can equal another job's own.
+pub const SWITCH_UPGRADE_VERSION: u16 = 9;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -1604,6 +1609,22 @@ mod tests {
 
         let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
         assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(6)));
+    }
+
+    #[test]
+    fn open_envelope_rejects_version_8() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&8u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(8)));
     }
 
     #[test]

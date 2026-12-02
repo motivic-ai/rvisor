@@ -4,8 +4,9 @@
 //! Networked sandboxes through the real control path: an in-process `rvisor-worker`
 //! (`worker::run`, what the binary's `main` calls) with `--net` spawns the real
 //! `rvisor-warden` binary, registers each sandbox on its switch and hands the warden
-//! its NIC. Two sandboxes of one tenant find each other through the switch's DNS
-//! proxy and talk TCP over `eth0`; a clone from a manifest gets a NIC of its own.
+//! its NIC. Two sandboxes of one tenant and environment that share a mesh find each other
+//! through the switch's DNS proxy and talk TCP over `eth0`; a clone from a manifest gets a
+//! NIC of its own.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -22,15 +23,18 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
-    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch,
-    ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot,
-    WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, MESH_ID_BIT,
+    PlacementEpoch, ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus,
+    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage,
+    WardenStartColdBoot, WorkerMessage,
 };
 use rvisor_worker::{EgressUplinkMode, NetConfig, WorkerConfig};
 use rvisor_worker_switch::{AddressConfig, IpCidr, SharedMemNicPort, format_sandbox_internal_name};
 
 const PORT: &str = "9090";
+/// The mesh the sandboxes of these tests are in unless a test says otherwise.
+const MESH: [u64; 4] = [MESH_ID_BIT | 1, 0, 0, 0];
+const NO_MESH: [u64; 4] = [0; 4];
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -672,6 +676,18 @@ impl ControlPlane {
     }
 
     fn spawn_for(&mut self, tenant_id: u64, job_id: JobId, source: SpawnSource, mode: SpawnMode) {
+        self.spawn_in(tenant_id, 0, MESH, job_id, source, mode);
+    }
+
+    fn spawn_in(
+        &mut self,
+        tenant_id: u64,
+        environment_id: u32,
+        mesh_ids: [u64; 4],
+        job_id: JobId,
+        source: SpawnSource,
+        mode: SpawnMode,
+    ) {
         let request_id = request_id(job_id);
         let item = SpawnItem {
             request_id,
@@ -687,8 +703,8 @@ impl ControlPlane {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id,
-            environment_id: 0,
-            mesh_ids: [0; 4],
+            environment_id,
+            mesh_ids,
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
@@ -945,11 +961,13 @@ fn run_pair(label: &str, pool: usize, shard: u16) {
 fn sandboxes_of_two_tenants_neither_resolve_nor_reach_each_other() {
     let _serial = serial();
     let mut w = Worker::start("rvisor-worker-net-tenants", Some(net_config()));
-    let (server, stranger, prober, friend) = (
+    let (server, stranger, prober, friend, loner, elsewhere) = (
         JobId::new(7, 1),
         JobId::new(7, 2),
         JobId::new(7, 3),
         JobId::new(7, 4),
+        JobId::new(7, 5),
+        JobId::new(7, 6),
     );
     let name = format_sandbox_internal_name(server);
     let ip = AddressConfig::default().sandbox_ipv6(server).to_string();
@@ -971,6 +989,19 @@ fn sandboxes_of_two_tenants_neither_resolve_nor_reach_each_other() {
     assert_exit_ok(
         &cp.exit_of(prober),
         "another tenant's address must be unreachable",
+    );
+    // The server's own tenant: no mesh, then the server's mesh in another environment.
+    cp.spawn_in(1, 0, NO_MESH, loner, cold(dial), SpawnMode::Clone);
+    let rec = cp.exit_of(loner);
+    assert_eq!(
+        rec.exit_code, 22,
+        "a sandbox in no mesh must not resolve its tenant's others (22: no AAAA): {rec:?}"
+    );
+    cp.spawn_in(1, 1, MESH, elsewhere, cold(dial), SpawnMode::Clone);
+    let rec = cp.exit_of(elsewhere);
+    assert_eq!(
+        rec.exit_code, 22,
+        "another environment's name must not resolve (22: no AAAA): {rec:?}"
     );
     cp.spawn_for(1, friend, cold(dial), SpawnMode::Clone);
     let (c, s) = (cp.exit_of(friend), cp.exit_of(server));
