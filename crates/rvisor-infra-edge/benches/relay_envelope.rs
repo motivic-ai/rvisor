@@ -21,62 +21,169 @@ use rvisor_infra_edge::router::{
     RemoteRegionPeer, RouteAction, SandboxLocation,
 };
 use rvisor_infra_edge::tunnel::{
-    AEAD_ENVELOPE_OVERHEAD, AEAD_TAG_LEN, RelayEnvelopePrefix, TunnelFlags, TunnelHeader,
-    TunnelMessageType, open_hairpin_frame, seal_hairpin_frame,
+    AEAD_ENVELOPE_OVERHEAD, AEAD_TAG_LEN, HairpinError, MAX_TUNNEL_PAYLOAD_LEN,
+    RelayEnvelopePrefix, TunnelFlags, TunnelHeader, TunnelMessageType, open_hairpin_frame,
+    seal_hairpin_frame,
 };
-use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
-const FLAT_PREFIX_LEN: usize = 16;
-const FLAT_AAD_LEN: usize = TunnelHeader::WIRE_LEN + FLAT_PREFIX_LEN;
 const REGIONAL_KEY: [u8; 32] = [0x71; 32];
 const DST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 90);
 const JOB: JobId = JobId::new(7, 707);
 const FRAMES: usize = 2048;
 const TRIALS: usize = 8;
 
-fn flat_seal(header: &TunnelHeader, seq: u64, packet: &[u8]) -> Vec<u8> {
-    let mut prefix = [0; FLAT_PREFIX_LEN];
-    prefix[..2].copy_from_slice(&7u16.to_le_bytes());
-    prefix[4..8].copy_from_slice(&123u32.to_le_bytes());
-    prefix[8..].copy_from_slice(&seq.to_le_bytes());
-    let mut frame = Vec::with_capacity(FLAT_AAD_LEN + packet.len() + AEAD_TAG_LEN);
-    frame.extend_from_slice(&header.encode().unwrap());
-    frame.extend_from_slice(&prefix);
-    frame.extend_from_slice(packet);
-    let (aad, ciphertext) = frame.split_at_mut(FLAT_AAD_LEN);
-    let tag = aead_seal_in_place(
-        &REGIONAL_KEY,
-        prefix[4..].try_into().unwrap(),
-        aad,
-        ciphertext,
-    );
-    frame.extend_from_slice(&tag);
-    frame
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct FlatPrefix {
+    key_id: u16,
+    nonce_salt: u32,
+    seq: u64,
 }
 
-fn flat_open(frame: &[u8]) -> Vec<u8> {
-    let header = TunnelHeader::decode(frame).unwrap();
-    assert_eq!(header.msg_type, TunnelMessageType::HairpinEncap);
-    assert!(header.flags.contains(TunnelFlags::ENCRYPTED));
-    assert!(!header.flags.contains(TunnelFlags::AUTHENTICATED));
-    assert_eq!(
-        frame.len(),
-        FLAT_AAD_LEN + header.payload_len as usize + AEAD_TAG_LEN
-    );
-    let (aad, body) = frame.split_at(FLAT_AAD_LEN);
-    let prefix = &aad[TunnelHeader::WIRE_LEN..];
-    assert_eq!(&prefix[2..4], &[0; 2]);
-    let (ciphertext, tag) = body.split_at(header.payload_len as usize);
-    let mut plaintext = ciphertext.to_vec();
-    aead_open_in_place(
-        &REGIONAL_KEY,
-        prefix[4..].try_into().unwrap(),
-        aad,
-        &mut plaintext,
-        tag.try_into().unwrap(),
-    )
-    .unwrap();
-    plaintext
+impl FlatPrefix {
+    const WIRE_LEN: usize = 16;
+
+    #[inline]
+    const fn nonce(&self) -> [u8; 12] {
+        let s = self.nonce_salt.to_le_bytes();
+        let q = self.seq.to_le_bytes();
+        [
+            s[0], s[1], s[2], s[3], q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
+        ]
+    }
+
+    fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..2].copy_from_slice(&self.key_id.to_le_bytes());
+        // 2..4 reserved = 0
+        out[4..8].copy_from_slice(&self.nonce_salt.to_le_bytes());
+        out[8..16].copy_from_slice(&self.seq.to_le_bytes());
+        out
+    }
+
+    fn decode(bytes: &[u8], version: u8) -> Result<Self, WireError> {
+        if bytes.len() < Self::WIRE_LEN {
+            return Err(WireError::BufferTooShort {
+                expected: Self::WIRE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        if version >= 2 && bytes[2..4] != [0, 0] {
+            return Err(WireError::NonZeroReserved("aead_envelope.reserved"));
+        }
+        let key_id = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        let nonce_salt = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        Ok(Self {
+            key_id,
+            nonce_salt,
+            seq,
+        })
+    }
+}
+
+fn flat_seal(
+    header: &TunnelHeader,
+    key: &[u8; 32],
+    prefix: FlatPrefix,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, HairpinError> {
+    if plaintext.len() > MAX_TUNNEL_PAYLOAD_LEN {
+        return Err(HairpinError::Wire(WireError::FrameTooLarge {
+            len: plaintext.len().min(u32::MAX as usize) as u32,
+            max: MAX_TUNNEL_PAYLOAD_LEN as u32,
+        }));
+    }
+    let mut hdr = *header;
+    hdr.msg_type = TunnelMessageType::HairpinEncap;
+    hdr.flags = hdr
+        .flags
+        .without(TunnelFlags::AUTHENTICATED)
+        .union(TunnelFlags::ENCRYPTED);
+    hdr.payload_len = plaintext.len() as u32;
+    let raw_hdr = hdr.encode()?;
+
+    let raw_prefix = prefix.encode();
+    let nonce = prefix.nonce();
+
+    let aad_len = TunnelHeader::WIRE_LEN + FlatPrefix::WIRE_LEN;
+    let mut out = Vec::with_capacity(aad_len + plaintext.len() + AEAD_TAG_LEN);
+    out.extend_from_slice(&raw_hdr);
+    out.extend_from_slice(&raw_prefix);
+    out.extend_from_slice(plaintext);
+
+    let (aad, ct) = out.split_at_mut(aad_len);
+    let tag = aead_seal_in_place(key, &nonce, aad, ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct FlatMeta {
+    header: TunnelHeader,
+    key_id: u16,
+    nonce_salt: u32,
+    seq: u64,
+}
+
+impl FlatMeta {
+    #[inline]
+    const fn prefix(&self) -> FlatPrefix {
+        FlatPrefix {
+            key_id: self.key_id,
+            nonce_salt: self.nonce_salt,
+            seq: self.seq,
+        }
+    }
+}
+
+fn flat_peek(frame: &[u8]) -> Result<FlatMeta, HairpinError> {
+    let header = TunnelHeader::decode(frame)?;
+    if header.msg_type != TunnelMessageType::HairpinEncap {
+        return Err(HairpinError::WrongMessageType);
+    }
+    if header.flags.contains(TunnelFlags::AUTHENTICATED) {
+        return Err(HairpinError::ConflictingCryptoFlags);
+    }
+    if !header.flags.contains(TunnelFlags::ENCRYPTED) {
+        return Err(HairpinError::MissingEncryptedFlag);
+    }
+    let aad_len = TunnelHeader::WIRE_LEN + FlatPrefix::WIRE_LEN;
+    let expected_total = aad_len + (header.payload_len as usize) + AEAD_TAG_LEN;
+    if frame.len() < expected_total {
+        return Err(HairpinError::Wire(WireError::BufferTooShort {
+            expected: expected_total,
+            actual: frame.len(),
+        }));
+    }
+    if frame.len() > expected_total {
+        return Err(HairpinError::Wire(WireError::TrailingBytes(
+            frame.len() - expected_total,
+        )));
+    }
+    let prefix = FlatPrefix::decode(&frame[TunnelHeader::WIRE_LEN..aad_len], header.version)?;
+    Ok(FlatMeta {
+        header,
+        key_id: prefix.key_id,
+        nonce_salt: prefix.nonce_salt,
+        seq: prefix.seq,
+    })
+}
+
+fn flat_open(frame: &[u8], key: &[u8; 32]) -> Result<(FlatMeta, Vec<u8>), HairpinError> {
+    let meta = flat_peek(frame)?;
+    let aad_len = TunnelHeader::WIRE_LEN + FlatPrefix::WIRE_LEN;
+    let plaintext_len = meta.header.payload_len as usize;
+    let tag_start = aad_len + plaintext_len;
+    let total_len = tag_start + AEAD_TAG_LEN;
+
+    let aad = &frame[..aad_len];
+    let mut plaintext = frame[aad_len..tag_start].to_vec();
+    let tag: [u8; AEAD_TAG_LEN] = frame[tag_start..total_len].try_into().unwrap();
+    let nonce = meta.prefix().nonce();
+
+    aead_open_in_place(key, &nonce, aad, &mut plaintext, &tag)?;
+    Ok((meta, plaintext))
 }
 
 fn router(local: u16, dir: &Arc<InMemoryDirectory>) -> EdgeRouter {
@@ -172,20 +279,24 @@ const CASES: [&str; 8] = [
 ];
 
 fn run(size: usize, trial: usize, case: usize, packet: &[u8]) -> f64 {
-    let mut header = TunnelHeader::data(
+    let header = TunnelHeader::data(
         JOB,
         555,
         PlacementEpoch(11),
         1,
         2,
-        TunnelFlags::HAIRPIN_RETURN.union(TunnelFlags::ENCRYPTED),
-        size as u32,
+        TunnelFlags::HAIRPIN_RETURN,
+        0,
     );
-    header.msg_type = TunnelMessageType::HairpinEncap;
     let base = (((size * TRIALS + trial) * CASES.len() + case) * FRAMES) as u64;
     let prefix = RelayEnvelopePrefix {
         key_id: 7,
         sender: [0x31; 16],
+        seq: base,
+    };
+    let flat_prefix = FlatPrefix {
+        key_id: prefix.key_id,
+        nonce_salt: 123,
         seq: base,
     };
     let derive = |sender: &[u8; 16]| {
@@ -194,12 +305,24 @@ fn run(size: usize, trial: usize, case: usize, packet: &[u8]) -> f64 {
     let subkey = derive(&prefix.sender);
     match case {
         0 => ns_per_frame(|i| {
-            black_box(flat_seal(&header, base + i as u64, black_box(packet)));
+            let p = FlatPrefix {
+                seq: base + i as u64,
+                ..flat_prefix
+            };
+            black_box(
+                flat_seal(
+                    black_box(&header),
+                    black_box(&REGIONAL_KEY),
+                    black_box(p),
+                    black_box(packet),
+                )
+                .unwrap(),
+            );
         }),
         1 => {
-            let frame = flat_seal(&header, base, packet);
+            let frame = flat_seal(&header, &REGIONAL_KEY, flat_prefix, packet).unwrap();
             ns_per_frame(|_| {
-                black_box(flat_open(black_box(&frame)));
+                black_box(flat_open(black_box(&frame), black_box(&REGIONAL_KEY)).unwrap());
             })
         }
         2 => ns_per_frame(|i| {
@@ -207,12 +330,20 @@ fn run(size: usize, trial: usize, case: usize, packet: &[u8]) -> f64 {
                 seq: base + i as u64,
                 ..prefix
             };
-            black_box(seal_hairpin_frame(&header, &subkey, p, black_box(packet)).unwrap());
+            black_box(
+                seal_hairpin_frame(
+                    black_box(&header),
+                    black_box(&subkey),
+                    black_box(p),
+                    black_box(packet),
+                )
+                .unwrap(),
+            );
         }),
         3 => {
             let frame = seal_hairpin_frame(&header, &subkey, prefix, packet).unwrap();
             ns_per_frame(|_| {
-                black_box(open_hairpin_frame(black_box(&frame), &subkey).unwrap());
+                black_box(open_hairpin_frame(black_box(&frame), black_box(&subkey)).unwrap());
             })
         }
         4 => ns_per_frame(|i| {
@@ -246,7 +377,7 @@ fn run(size: usize, trial: usize, case: usize, packet: &[u8]) -> f64 {
 fn main() {
     println!(
         "envelope overhead (bytes beyond header): flat={} subkey={}",
-        FLAT_PREFIX_LEN + AEAD_TAG_LEN,
+        FlatPrefix::WIRE_LEN + AEAD_TAG_LEN,
         AEAD_ENVELOPE_OVERHEAD
     );
     println!("{TRIALS} interleaved trials, {FRAMES} frames/trial; ns/frame median [min, max]");

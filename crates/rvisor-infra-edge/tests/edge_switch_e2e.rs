@@ -16,7 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_edge::control_stream::{DEFAULT_CONTROL_PREFIX_48, derive_control_ipv6};
-use rvisor_infra_edge::crypto::derive_relay_subkey;
+use rvisor_infra_edge::crypto::{
+    CryptoError, aead_seal_in_place, derive_relay_subkey, hmac_sha256, hmac_sha256_parts,
+};
 use rvisor_infra_edge::packet::{
     ICMP_CODE_FRAG_NEEDED, ICMP_DEST_UNREACHABLE, build_ipv4_icmp_error,
     build_ipv4_tcp_packet as edge_build_ipv4_tcp, build_ipv4_udp_packet as edge_build_ipv4_udp,
@@ -28,21 +30,21 @@ use rvisor_infra_edge::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
 };
 use rvisor_infra_edge::tunnel::{
-    MovedPayload as EdgeMovedPayload, RelayEnvelopePrefix, TunnelFlags as EdgeTunnelFlags,
-    TunnelHeader as EdgeTunnelHeader, TunnelMessageType as EdgeTunnelMessageType,
-    decode_intra_region_frame, encode_intra_region_frame_into, open_hairpin_frame,
-    seal_hairpin_frame,
+    HairpinError, MovedPayload as EdgeMovedPayload, RelayEnvelopePrefix,
+    TunnelFlags as EdgeTunnelFlags, TunnelHeader as EdgeTunnelHeader,
+    TunnelMessageType as EdgeTunnelMessageType, decode_intra_region_frame,
+    encode_intra_region_frame_into, open_hairpin_frame, seal_hairpin_frame,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
-    DedicatedIngressIp, EgressBlock, EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock, MeshSet, MockUpstreamResolver,
-    MovedPayload as SwitchMovedPayload, NicFrame, NicFrameFlags, NonceGenerator, RateLimits,
-    SandboxRegistration, Switch, SwitchConfig, TransportMeta, TunnelCrypto,
-    TunnelFlags as SwitchTunnelFlags, TunnelHeader as SwitchTunnelHeader,
-    TunnelMessageType as SwitchTunnelMessageType, UdpTunnelTransport, build_ipv4_tcp_packet,
-    build_ipv6_tcp_packet, decode_tunnel_datagram, encode_tunnel_datagram, parse_ip_packet,
-    tcp_flags,
+    AeadEnvelopePrefix as SwitchAeadPrefix, DedicatedIngressIp, EgressBlock, EgressPolicy,
+    ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
+    IpCidr, ManualClock, MeshSet, MockUpstreamResolver, MovedPayload as SwitchMovedPayload,
+    NicFrame, NicFrameFlags, NonceGenerator, RateLimits, SandboxRegistration, Switch, SwitchConfig,
+    TransportMeta, TunnelCrypto, TunnelError, TunnelFlags as SwitchTunnelFlags,
+    TunnelHeader as SwitchTunnelHeader, TunnelMessageType as SwitchTunnelMessageType,
+    UdpTunnelTransport, build_ipv4_tcp_packet, build_ipv6_tcp_packet, decode_tunnel_datagram,
+    encode_tunnel_datagram, parse_ip_packet, tcp_flags,
 };
 
 fn bind_udp_loopback() -> UdpSocket {
@@ -829,7 +831,21 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     let subkey = derive_relay_subkey(&aead_key, 1, 2, 7, &edge_prefix.sender);
     let edge_aead_wire = seal_hairpin_frame(&hairpin_hdr, &subkey, edge_prefix, payload).unwrap();
     assert_eq!(&edge_aead_wire[48..74], &edge_prefix.encode());
-    assert!(open_hairpin_frame(&edge_aead_wire, &subkey).is_ok());
+    let (edge_meta, edge_body) = open_hairpin_frame(&edge_aead_wire, &subkey).unwrap();
+    assert_eq!(edge_meta.header.job_id, job_id);
+    assert_eq!(
+        edge_meta.header.msg_type,
+        EdgeTunnelMessageType::HairpinEncap
+    );
+    assert!(edge_meta.header.flags.contains(EdgeTunnelFlags::ENCRYPTED));
+    assert!(
+        edge_meta
+            .header
+            .flags
+            .contains(EdgeTunnelFlags::HAIRPIN_RETURN)
+    );
+    assert_eq!(edge_meta.prefix(), edge_prefix);
+    assert_eq!(edge_body, payload);
     assert!(decode_tunnel_datagram(&edge_aead_wire, 2, &crypto).is_err());
 
     let mut sw_hairpin_hdr = SwitchTunnelHeader::data(
@@ -844,6 +860,55 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     sw_hairpin_hdr.msg_type = SwitchTunnelMessageType::HairpinEncap;
     let sw_aead_wire =
         encode_tunnel_datagram(sw_hairpin_hdr, payload, &crypto, &nonce_gen).unwrap();
-    assert!(decode_tunnel_datagram(&sw_aead_wire, 2, &crypto).is_ok());
+    let (sw_header, sw_body) = decode_tunnel_datagram(&sw_aead_wire, 2, &crypto).unwrap();
+    assert_eq!(sw_header.job_id, job_id);
+    assert_eq!(sw_header.msg_type, SwitchTunnelMessageType::HairpinEncap);
+    assert!(sw_header.flags.contains(SwitchTunnelFlags::ENCRYPTED));
+    assert!(
+        sw_header
+            .flags
+            .contains(SwitchTunnelFlags::HAIRPIN_OUTBOUND)
+    );
+    let sw_prefix = SwitchAeadPrefix::decode(&sw_aead_wire[48..64], sw_header.version).unwrap();
+    assert_eq!(sw_prefix.key_id, crypto.inter_region_key_id);
+    assert_eq!(sw_prefix.encode(), sw_aead_wire[48..64]);
+    assert_eq!(sw_body, payload);
     assert!(open_hairpin_frame(&sw_aead_wire, &subkey).is_err());
+
+    let seal_edge_layout = |key: &[u8; 32]| {
+        let mut frame = edge_aead_wire[..74].to_vec();
+        let mut body = payload.to_vec();
+        let tag = aead_seal_in_place(key, &edge_prefix.nonce(), &frame, &mut body);
+        frame.extend(body);
+        frame.extend(tag);
+        frame
+    };
+    assert_eq!(
+        open_hairpin_frame(&seal_edge_layout(&aead_key), &subkey),
+        Err(HairpinError::Crypto(CryptoError::AuthenticationFailed))
+    );
+
+    let prk = hmac_sha256(b"rvisor edge relay v1", &aead_key);
+    let raw_subkey = hmac_sha256_parts(
+        &prk,
+        &[
+            b"sender subkey",
+            &hairpin_hdr.src_region_id.to_le_bytes(),
+            &hairpin_hdr.dst_region_id.to_le_bytes(),
+            &edge_prefix.key_id.to_le_bytes(),
+            &edge_prefix.sender,
+            &[1],
+        ],
+    );
+    assert_eq!(seal_edge_layout(&raw_subkey), edge_aead_wire);
+    let subkey_crypto = TunnelCrypto {
+        inter_region_key: raw_subkey,
+        ..crypto
+    };
+    let sw_subkey_wire =
+        encode_tunnel_datagram(sw_hairpin_hdr, payload, &subkey_crypto, &nonce_gen).unwrap();
+    assert!(matches!(
+        decode_tunnel_datagram(&sw_subkey_wire, 2, &crypto),
+        Err(TunnelError::AuthenticationFailed)
+    ));
 }

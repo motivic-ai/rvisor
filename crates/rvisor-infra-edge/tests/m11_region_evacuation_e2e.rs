@@ -8,8 +8,8 @@
 //!    evacuation over the ChaCha20-Poly1305 L10 encrypted inter-region relay, direct Region 2
 //!    egress for new flows (zero hairpin), and full 3-node Raft IPv4 pool drain -> quarantine ->
 //!    retirement.
-//! 2. Mid-evacuation Edge restart preserving Trap 11 per-sender-instance nonce safety (no nonce
-//!    reuse or false replay drops) while keeping the live evacuated TCP stream alive.
+//! 2. Mid-evacuation Edge restart preserving Trap 11 nonce uniqueness per subkey and keeping the evacuated TCP
+//!    stream alive without false replay drops.
 //! 3. 3-node Raft replication, healthy-IP preference during drain, premature-retire rejection,
 //!    duplicate `RequestId` idempotency, and `PortBlockStateMachine::snapshot()`/`restore()`
 //!    fidelity for `draining_ips`.
@@ -1311,7 +1311,7 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
 // ============================================================================
 
 #[test]
-fn m11_inter_region_relay_edge_restart_preserves_monotonic_nonces_and_live_tcp() {
+fn m11_inter_region_relay_edge_restart_preserves_nonce_uniqueness_per_subkey_and_live_tcp() {
     let region1_id = 1u16;
     let region2_id = 2u16;
     let region1_ip = Ipv4Addr::new(198, 51, 100, 30);

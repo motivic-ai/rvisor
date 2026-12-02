@@ -675,6 +675,7 @@ pub fn aead_open_in_place(
 
 /// Sliding anti-replay window (128 packets) for UDP AEAD tunnels (RFC 6479 style).
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ReplayWindow {
     highest_seq: u64,
     bitmap: u128,

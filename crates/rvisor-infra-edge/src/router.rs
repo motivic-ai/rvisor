@@ -457,6 +457,10 @@ struct PeerState {
 
 const RELAY_SEQ_LIMIT: u64 = u64::MAX - (1 << 32);
 
+fn relay_sequence_seed(clock_ns: u128) -> u64 {
+    clock_ns.clamp(1, u128::from(RELAY_SEQ_LIMIT / 2)) as u64
+}
+
 struct RelaySender {
     sender: [u8; 16],
     subkey: RelaySubkey,
@@ -469,10 +473,10 @@ impl RelaySender {
         SystemRandom::new()
             .fill(&mut sender)
             .expect("system CSPRNG unavailable");
-        let seq = SystemTime::now()
+        let clock_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos() as u64;
+            .as_nanos();
         Self {
             sender,
             subkey: derive_relay_subkey(
@@ -482,7 +486,7 @@ impl RelaySender {
                 peer.key_id,
                 &sender,
             ),
-            seq,
+            seq: relay_sequence_seed(clock_ns),
         }
     }
 }
@@ -493,6 +497,7 @@ pub const MAX_RX_SENDERS_PER_REGION: usize = 64;
 /// Maximum retired sender identities for one source region.
 pub const MAX_RETIRED_SENDERS_PER_REGION: usize = 4096;
 
+#[cfg_attr(test, derive(Clone, PartialEq))]
 struct SenderWindow {
     subkey: RelaySubkey,
     window: ReplayWindow,
@@ -508,9 +513,10 @@ struct SenderWindow {
 /// retains its admission floor, so eviction cannot admit a duplicate during the key's lifetime.
 /// A restarted sender has a fresh identity, subkey and window. Old frames still face the old
 /// identity's bounds. Rotating the key ID or receive key clears this state and retires the
-/// previous key pair permanently for this receiver process.
+/// previous key pair permanently for this router instance.
 /// A receiver restart loses the windows, so a captured frame under a key still in use can be delivered again.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
 struct RxWindows {
     live: HashMap<[u8; 16], SenderWindow>,
     retired: HashMap<[u8; 16], u64>,
@@ -3030,6 +3036,35 @@ mod tests {
     }
 
     #[test]
+    fn relay_receive_key_rotation_forgets_the_cached_subkey_and_window() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        let sender = [7; 16];
+        set_relay_sender(&mut tx, sender, 500);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+        let held_back = relay_frame(&mut tx);
+
+        let new_key = [0x33; 32];
+        rx.try_add_remote_region_peer(RemoteRegionPeer {
+            rx_key: new_key,
+            ..relay_peer(2)
+        })
+        .unwrap();
+        assert_eq!(
+            rx.handle_inter_region_frame(&held_back, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+
+        tx.try_add_remote_region_peer(RemoteRegionPeer {
+            tx_key: new_key,
+            ..relay_peer(1)
+        })
+        .unwrap();
+        set_relay_sender(&mut tx, sender, 1);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+    }
+
+    #[test]
     fn relay_concurrent_senders_with_matching_outer_bytes() {
         let send = |middle| {
             std::thread::spawn(move || {
@@ -3064,17 +3099,35 @@ mod tests {
         }
     }
 
+    fn retire_delivered_sender(rx: &mut EdgeRouter) -> (Vec<u8>, Vec<u8>) {
+        let mut refreshed = relay_router(1);
+        assert!(relayed(rx, &relay_frame(&mut refreshed)));
+
+        let mut tx = relay_router(1);
+        set_relay_sender(&mut tx, [7; 16], 100);
+        let delivered = relay_frame(&mut tx);
+        let held_back = relay_frame(&mut tx);
+        assert!(relayed(rx, &delivered));
+        for _ in 2..MAX_RX_SENDERS_PER_REGION {
+            assert!(relayed(rx, &relay_frame(&mut relay_router(1))));
+        }
+        assert!(relayed(rx, &relay_frame(&mut refreshed)));
+        assert!(rx.region_peers[&1].rx.retired.is_empty());
+        assert!(relayed(rx, &relay_frame(&mut relay_router(1))));
+
+        let state = &rx.region_peers[&1].rx;
+        let meta = peek_hairpin_meta(&delivered).unwrap();
+        assert_eq!(state.live.len(), MAX_RX_SENDERS_PER_REGION);
+        assert!(!state.live.contains_key(&meta.sender));
+        assert_eq!(state.retired.len(), 1);
+        assert_eq!(state.retired.get(&meta.sender), Some(&meta.seq));
+        (delivered, held_back)
+    }
+
     #[test]
     fn evicted_senders_cannot_replay_delivered_frames() {
         let mut rx = relay_router(2);
-        let mut first = relay_router(1);
-        let delivered = relay_frame(&mut first);
-        let held_back = relay_frame(&mut first);
-        assert!(relayed(&mut rx, &delivered));
-        for _ in 0..MAX_RX_SENDERS_PER_REGION {
-            assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
-        }
-        assert_eq!(rx.region_peers[&1].rx.live.len(), MAX_RX_SENDERS_PER_REGION);
+        let (delivered, held_back) = retire_delivered_sender(&mut rx);
         assert!(!relayed(&mut rx, &delivered));
         assert!(relayed(&mut rx, &held_back));
         assert!(!relayed(&mut rx, &held_back));
@@ -3100,16 +3153,15 @@ mod tests {
     #[test]
     fn overflowing_retired_senders_still_cannot_replay_delivered_frames() {
         let mut rx = relay_router(2);
-        let mut first = relay_router(1);
-        let delivered = relay_frame(&mut first);
-        let held_back = relay_frame(&mut first);
-        assert!(relayed(&mut rx, &delivered));
-        for _ in 0..MAX_RX_SENDERS_PER_REGION + MAX_RETIRED_SENDERS_PER_REGION {
+        let (delivered, held_back) = retire_delivered_sender(&mut rx);
+        for _ in 0..MAX_RETIRED_SENDERS_PER_REGION {
             assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
         }
         let state = &rx.region_peers[&1].rx;
+        let sender = relay_sender(&delivered);
         assert_eq!(state.retired.len(), MAX_RETIRED_SENDERS_PER_REGION);
-        assert!(!state.retired.contains_key(&relay_sender(&delivered)));
+        assert!(!state.live.contains_key(&sender));
+        assert!(!state.retired.contains_key(&sender));
         assert!(!relayed(&mut rx, &delivered));
         assert!(relayed(&mut rx, &held_back));
         assert!(!relayed(&mut rx, &held_back));
@@ -3169,6 +3221,14 @@ mod tests {
             assert!(state.live.is_empty() && state.retired.is_empty());
             assert_eq!((state.floor, state.clock), (0, 0));
         }
+        let mut downgraded = good.clone();
+        assert_eq!(downgraded[4], 2);
+        downgraded[4] = 1;
+        assert_eq!(peek_hairpin_meta(&downgraded).unwrap().header.version, 1);
+        assert_eq!(
+            rx.handle_inter_region_frame(&downgraded, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
         assert!(relayed(&mut rx, &good));
     }
 
@@ -3222,6 +3282,22 @@ mod tests {
         );
         assert!(relayed(&mut rx, &held_back));
         assert!(relayed(&mut rx, &ahead));
+    }
+
+    #[test]
+    fn relay_sequence_seed_clamps_the_clock() {
+        let max = RELAY_SEQ_LIMIT / 2;
+        for (clock, expected) in [
+            (0, 1),
+            (1, 1),
+            (12345, 12345),
+            (max, max),
+            (RELAY_SEQ_LIMIT, max),
+            (u64::MAX, max),
+        ] {
+            assert_eq!(relay_sequence_seed(u128::from(clock)), expected);
+        }
+        assert_eq!(relay_sequence_seed(u128::MAX), max);
     }
 
     #[test]
@@ -3293,6 +3369,41 @@ mod tests {
             rx.handle_inter_region_frame(&old, Instant::now()),
             InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
         );
+    }
+
+    #[test]
+    fn relay_refuses_regional_key_tag_for_unknown_and_live_senders() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        let first = relay_frame(&mut tx);
+        let next = relay_frame(&mut tx);
+        let meta = peek_hairpin_meta(&next).unwrap();
+        let mut payload = open_relay_payload(&next, &meta, &tx.region_peers[&2].tx.subkey).unwrap();
+        let aad_len = TunnelHeader::WIRE_LEN + RelayEnvelopePrefix::WIRE_LEN;
+        let mut forged = next[..aad_len].to_vec();
+        let tag = crate::crypto::aead_seal_in_place(
+            &KEY_1_TO_2,
+            &meta.prefix().nonce(),
+            &forged,
+            &mut payload,
+        );
+        forged.extend(payload);
+        forged.extend(tag);
+        assert_eq!(peek_hairpin_meta(&forged).unwrap(), meta);
+
+        for known in [false, true] {
+            if known {
+                assert!(relayed(&mut rx, &first));
+            }
+            let before = rx.region_peers[&1].rx.clone();
+            assert_eq!(before.live.contains_key(&meta.sender), known);
+            assert_eq!(
+                rx.handle_inter_region_frame(&forged, Instant::now()),
+                InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+            );
+            assert!(rx.region_peers[&1].rx == before);
+        }
+        assert!(relayed(&mut rx, &next));
     }
 
     #[test]
