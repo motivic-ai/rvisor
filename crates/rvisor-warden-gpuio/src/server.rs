@@ -380,6 +380,7 @@ thread_local! {
 /// Returns false when it could not be started: the jobs are then dropped unanswered, and the
 /// caller shuts their connection down, through a handle it took in the critical section that
 /// fenced them.
+#[must_use]
 fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) -> bool {
     if stale.is_empty() {
         return true;
@@ -398,6 +399,15 @@ fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) -> bool {
             }
         })
         .is_ok()
+}
+
+/// Rejects the fenced jobs of one connection, or ends that connection when it cannot.
+fn drop_stale_uds_jobs(stale: Vec<UdsIoctlJob>, peer: Option<Arc<UnixStream>>) {
+    if !reject_stale_uds_jobs(stale)
+        && let Some(peer) = peer
+    {
+        let _ = peer.shutdown(Shutdown::Both);
+    }
 }
 
 struct BrokerShared {
@@ -447,13 +457,13 @@ impl BrokerShared {
 
     fn trigger_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let stale = self.workers.fence(true);
-        sys::signal_eventfd(self.shutdown_fd.as_raw_fd());
-        let streams: Vec<Arc<UnixStream>> = {
-            let guard = self.roles.lock().unwrap_or_else(|e| e.into_inner());
-            guard.streams.values().cloned().collect()
+        let (stale, streams) = {
+            let roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
+            let streams: Vec<Arc<UnixStream>> = roles.streams.values().cloned().collect();
+            (self.workers.fence(true), streams)
         };
-        reject_stale_uds_jobs(stale);
+        sys::signal_eventfd(self.shutdown_fd.as_raw_fd());
+        let _ = reject_stale_uds_jobs(stale);
         for s in streams {
             let _ = s.shutdown(Shutdown::Both);
         }
@@ -946,11 +956,7 @@ impl BrokerShared {
             let old_peer = old_active.and_then(|id| roles.streams.get(&id).cloned());
             (self.workers.fence(false), old_peer)
         };
-        if !reject_stale_uds_jobs(stale)
-            && let Some(peer) = old_peer
-        {
-            let _ = peer.shutdown(Shutdown::Both);
-        }
+        drop_stale_uds_jobs(stale, old_peer);
         self.workers
             .wait_for_idle(self.config.commit_drain_timeout)?;
 
@@ -989,11 +995,7 @@ impl BrokerShared {
             (teardown, stale, peer)
         };
 
-        if !reject_stale_uds_jobs(stale_jobs)
-            && let Some(peer) = peer
-        {
-            let _ = peer.shutdown(Shutdown::Both);
-        }
+        drop_stale_uds_jobs(stale_jobs, peer);
         if should_teardown {
             self.trigger_shutdown();
         }
