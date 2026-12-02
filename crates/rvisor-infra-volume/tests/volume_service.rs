@@ -4485,8 +4485,8 @@ fn pause_ends_on_newer_epoch_open_session_keeps_same_epoch_and_prunes_on_tick() 
         "active pause kept across same-epoch reopen must excuse recall past normal silence deadline"
     );
 
-    // 2. OpenSession at a NEWER epoch (3 > 2) clears the pause AND reschedules the in-flight
-    //    recall onto the normal deadline (already elapsed), so tick_timeouts revokes immediately!
+    // 2. OpenSession at a NEWER epoch (3 > 2) clears the pause AND grants the resumed job one
+    //    normal recall interval from the resume time (not immediate revocation and not pause_until).
     let (sess_a3, _, _) = svc
         .open_session(vol_id, 0, job_a, PlacementEpoch(3), vec![])
         .unwrap();
@@ -4497,8 +4497,20 @@ fn pause_ends_on_newer_epoch_open_session_keeps_same_epoch_and_prunes_on_tick() 
     );
     assert_eq!(
         svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain pending recall at the resume tick"
+    );
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain pending recall until resume + recall_silence_ms"
+    );
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
         1,
-        "clearing pause on resume must restore normal recall deadline for pending recall"
+        "clearing pause on resume must expire pending recall at resume + recall_silence_ms (not pause_until)"
     );
 
     // 3. After clearing the pause, a fresh contender recall on f2 uses the normal silence deadline
@@ -4608,5 +4620,377 @@ fn pause_ends_on_newer_epoch_open_session_keeps_same_epoch_and_prunes_on_tick() 
     assert_eq!(
         reopened.pause_entry(job_d),
         Some((t_base + 20_000, PlacementEpoch(2)))
+    );
+}
+
+#[test]
+fn resumed_paused_job_gets_one_recall_interval_from_resume() {
+    use rvisor_infra_volume::Clock;
+
+    let store = Arc::new(rvisor_blob::MemoryStore::new());
+    let log = Arc::new(LocalWalVolumeLog::in_memory());
+    let t0 = 10_000u64;
+    let clock = Arc::new(ManualClock::new(t0));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let svc =
+        VolumeService::open(store.clone(), log.clone(), clock.clone(), None, cfg.clone()).unwrap();
+
+    let vol_id = 779u64;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let job_a = job(201);
+    let job_b = job(202);
+    let job_c = job(203);
+
+    let (sess_a1, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let create_file = |sess: SessionId, seq: u64, name: &str| -> InodeId {
+        match call(
+            &svc,
+            sess,
+            seq,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: name.into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        }
+    };
+
+    let f_timeout = create_file(sess_a1, 1, "resume_timeout.bin");
+    let f_progress = create_file(sess_a1, 2, "resume_progress.bin");
+    let f_release = create_file(sess_a1, 3, "resume_release.bin");
+    let f_no_pause = create_file(sess_a1, 4, "no_pause_reopen.bin");
+
+    let acquire_excl = |sess: SessionId, seq: u64, inode: InodeId| -> u64 {
+        match call(
+            &svc,
+            sess,
+            seq,
+            VolumeRequest::AcquireLease {
+                inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+            other => panic!("expected LeaseGranted, got {other:?}"),
+        }
+    };
+
+    let e_timeout = acquire_excl(sess_a1, 5, f_timeout);
+    let e_progress = acquire_excl(sess_a1, 6, f_progress);
+    let e_release = acquire_excl(sess_a1, 7, f_release);
+
+    // At t0: Job B contends on all three leases -> recalls issued with silence_deadline = t0 + S.
+    for (seq, inode) in [(1, f_timeout), (2, f_progress), (3, f_release)] {
+        assert!(matches!(
+            call(
+                &svc,
+                sess_b,
+                seq,
+                VolumeRequest::AcquireLease {
+                    inode,
+                    mode: LeaseMode::Exclusive,
+                },
+            )
+            .unwrap(),
+            VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+        ));
+    }
+
+    // Job A announces a pause until T (far later) under epoch 2.
+    let pause_until = t0 + 60_000;
+    call(
+        &svc,
+        sess_a1,
+        8,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: pause_until,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        svc.pause_entry(job_a),
+        Some((pause_until, PlacementEpoch(2)))
+    );
+
+    // Time advances past t0 + S to t1 (still well before T).
+    clock.advance_ms(silence_ms + 10_000);
+    let t1 = clock.now_unix_ms();
+    assert!(t1 > t0 + silence_ms);
+    assert!(t1 + silence_ms < pause_until);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "pause must keep leases alive while paused past t0 + S"
+    );
+
+    // At t1, Job A opens a session at a newer epoch (3 > 2), re-presenting all three leases.
+    let held = vec![
+        HeldLease::File {
+            inode: f_timeout,
+            mode: LeaseMode::Exclusive,
+            epoch: e_timeout,
+        },
+        HeldLease::File {
+            inode: f_progress,
+            mode: LeaseMode::Exclusive,
+            epoch: e_progress,
+        },
+        HeldLease::File {
+            inode: f_release,
+            mode: LeaseMode::Exclusive,
+            epoch: e_release,
+        },
+    ];
+    let (sess_a2, _, revoked) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(3), held)
+        .unwrap();
+    assert!(
+        revoked.is_empty(),
+        "re-presented leases must still be valid on resume OpenSession"
+    );
+    assert_eq!(
+        svc.pause_entry(job_a),
+        None,
+        "newer-epoch OpenSession must clear job_a's pause"
+    );
+
+    // Tick at t1: leases MUST still be held (not immediately revoked).
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain recalled leases at t1"
+    );
+
+    // Advance to t1 + S - 1: leases MUST still be held.
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(clock.now_unix_ms(), t1 + silence_ms - 1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain recalled leases at t1 + S - 1"
+    );
+
+    // Within [t1, t1 + S), ReportRecallProgress on f_progress and ReleaseLease on f_release work.
+    assert_eq!(
+        call(
+            &svc,
+            sess_a2,
+            1,
+            VolumeRequest::ReportRecallProgress {
+                inode: f_progress,
+                epoch: e_progress,
+                bytes_remaining: 4096,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    );
+    assert_eq!(
+        call(
+            &svc,
+            sess_a2,
+            2,
+            VolumeRequest::ReleaseLease {
+                inode: f_release,
+                epoch: e_release,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    );
+    // B can immediately acquire the released lease.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            4,
+            VolumeRequest::AcquireLease {
+                inode: f_release,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+
+    // Advance 1 ms to t1 + S (still well before T): f_timeout is revoked, f_progress is kept.
+    clock.advance_ms(1);
+    assert_eq!(clock.now_unix_ms(), t1 + silence_ms);
+    assert!(clock.now_unix_ms() < pause_until);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "without progress or release, f_timeout must be revoked at t1 + S (not T)"
+    );
+    // B can now acquire f_timeout, while f_progress is still held by A (extended by progress).
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            5,
+            VolumeRequest::AcquireLease {
+                inode: f_timeout,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            6,
+            VolumeRequest::AcquireLease {
+                inode: f_progress,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
+    // f_progress expires at (t1 + S - 1) + S = t1 + 2*S - 1.
+    clock.advance_ms(silence_ms - 2);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 1);
+
+    // An OpenSession for a job with NO pause must NOT extend its pending recall deadline.
+    let (sess_c1, _, _) = svc
+        .open_session(vol_id, 0, job_c, PlacementEpoch(1), vec![])
+        .unwrap();
+    let e_no_pause = acquire_excl(sess_c1, 1, f_no_pause);
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            7,
+            VolumeRequest::AcquireLease {
+                inode: f_no_pause,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_c
+    ));
+    clock.advance_ms(silence_ms - 100);
+    let (_sess_c2, _, revoked_c) = svc
+        .open_session(
+            vol_id,
+            0,
+            job_c,
+            PlacementEpoch(2),
+            vec![HeldLease::File {
+                inode: f_no_pause,
+                mode: LeaseMode::Exclusive,
+                epoch: e_no_pause,
+            }],
+        )
+        .unwrap();
+    assert!(revoked_c.is_empty());
+    clock.advance_ms(100);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "OpenSession without a pause must not extend pending recall deadlines"
+    );
+
+    // Directory lease pending recall gets the same one-interval extension when a pause ends.
+    let d_resume = match call(
+        &svc,
+        sess_a2,
+        3,
+        VolumeRequest::Mkdir {
+            parent: ROOT_INODE,
+            name: "resume_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let ep_d = match call(
+        &svc,
+        sess_a2,
+        4,
+        VolumeRequest::AcquireDirLease {
+            dir_inode: d_resume,
+            reserved_ino_count: 8,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::DirLeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected DirLeaseGranted, got {other:?}"),
+    };
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            8,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: d_resume,
+                reserved_ino_count: 8,
+            },
+        ),
+        Ok(VolumeResponse::DirLeasePendingRecall { holder_job_id }) if holder_job_id == job_a
+    ));
+    let dir_pause_until = clock.now_unix_ms() + 60_000;
+    call(
+        &svc,
+        sess_a2,
+        5,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: dir_pause_until,
+        },
+    )
+    .unwrap();
+    clock.advance_ms(silence_ms + 5_000);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    let (_sess_a3, _, revoked_d) = svc
+        .open_session(
+            vol_id,
+            0,
+            job_a,
+            PlacementEpoch(4),
+            vec![HeldLease::Dir {
+                dir_inode: d_resume,
+                epoch: ep_d,
+            }],
+        )
+        .unwrap();
+    assert!(revoked_d.is_empty());
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "dir lease recall must expire at resume + recall_silence_ms"
     );
 }

@@ -307,6 +307,17 @@ impl VolumeRaftStateMachine {
         self.core.pause_count()
     }
 
+    /// Return the pending recall's `silence_deadline_ms` for `(volume_id, inode, job_id)`, if any.
+    pub fn file_recall_silence_deadline(
+        &self,
+        volume_id: crate::VolumeId,
+        inode: crate::InodeId,
+        job_id: rvisor_protocol::JobId,
+    ) -> Option<u64> {
+        self.core
+            .file_recall_silence_deadline(volume_id, inode, job_id)
+    }
+
     /// Monotonic counter of Raft log payload bytes applied to this state machine.
     pub fn applied_bytes_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.applied_bytes)

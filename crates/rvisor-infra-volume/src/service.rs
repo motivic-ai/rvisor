@@ -440,6 +440,7 @@ enum LogCommand {
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,
+        now_unix_ms: u64,
         held_leases: Vec<HeldLease>,
     },
     SessionOp {
@@ -538,6 +539,7 @@ impl LogCommand {
                 job_id,
                 placement_epoch,
                 client_instance,
+                now_unix_ms,
                 held_leases,
             } => {
                 w.put_u8(2);
@@ -546,6 +548,7 @@ impl LogCommand {
                 w.put_job_id(*job_id);
                 w.put_u64(placement_epoch.0);
                 w.put_u64(*client_instance);
+                w.put_u64(*now_unix_ms);
                 w.put_len(held_leases.len())?;
                 for l in held_leases {
                     encode_held_lease(&mut w, l);
@@ -740,6 +743,7 @@ impl LogCommand {
                 let job_id = r.get_job_id()?;
                 let placement_epoch = PlacementEpoch(r.get_u64()?);
                 let client_instance = r.get_u64()?;
+                let now_unix_ms = r.get_u64()?;
                 let n = r.get_len(17)?;
                 let mut held_leases = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -751,6 +755,7 @@ impl LogCommand {
                     job_id,
                     placement_epoch,
                     client_instance,
+                    now_unix_ms,
                     held_leases,
                 }
             }
@@ -1527,6 +1532,23 @@ impl VolumeService {
     pub fn pause_count(&self) -> usize {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.pauses.len()
+    }
+
+    /// Return the pending recall's `silence_deadline_ms` for `(volume_id, inode, job_id)`, if any.
+    pub fn file_recall_silence_deadline(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .volumes
+            .get(&volume_id)
+            .and_then(|v| v.file_leases.get(&inode))
+            .and_then(|holders| holders.get(&job_id))
+            .and_then(|l| l.recall.as_ref())
+            .map(|r| r.silence_deadline_ms)
     }
 
     fn tick_timeouts_locked(&self, state: &mut ServiceState) -> Result<usize, VolumeError> {
@@ -2308,6 +2330,7 @@ impl VolumeService {
             });
         }
 
+        let now_unix_ms = self.clock.now_unix_ms();
         let (_, mut resp) = self.append_and_apply_locked(
             state,
             LogCommand::OpenSession {
@@ -2316,6 +2339,7 @@ impl VolumeService {
                 job_id,
                 placement_epoch,
                 client_instance,
+                now_unix_ms,
                 held_leases,
             },
         )?;
@@ -3385,6 +3409,7 @@ fn apply_log_command(
             job_id,
             placement_epoch,
             client_instance,
+            now_unix_ms,
             held_leases,
         } => {
             let vol = match state.volumes.get(&volume_id) {
@@ -3449,23 +3474,30 @@ fn apply_log_command(
 
             // A job resuming at a placement epoch strictly newer than the one its pause was
             // announced under ends that pause; reopen at the same epoch keeps the pause.
+            // Opening a session is hearing from the job, so every pending recall on a lease
+            // it still holds gets one normal recall interval from the resume time.
             if state
                 .pauses
                 .get(&job_id)
                 .is_some_and(|p| placement_epoch > p.announced_epoch)
             {
                 state.pauses.remove(&job_id);
+                let resumed_deadline = now_unix_ms.saturating_add(config.recall_silence_ms);
+                let pauses = &state.pauses;
+                let leader_grace_until_ms = state.leader_grace_until_ms;
                 let mut rescheduled = Vec::new();
-                for (&vid, v) in &state.volumes {
-                    for (&inode, holders) in &v.file_leases {
-                        if let Some(lease) = holders.get(&job_id)
-                            && let Some(recall) = &lease.recall
+                for (&vid, v) in &mut state.volumes {
+                    for (&inode, holders) in &mut v.file_leases {
+                        if let Some(lease) = holders.get_mut(&job_id)
+                            && let Some(recall) = &mut lease.recall
                         {
+                            recall.silence_deadline_ms =
+                                recall.silence_deadline_ms.max(resumed_deadline);
                             let eff_deadline = effective_recall_deadline(
                                 recall,
                                 job_id,
-                                &state.pauses,
-                                state.leader_grace_until_ms,
+                                pauses,
+                                leader_grace_until_ms,
                             );
                             rescheduled.push((
                                 eff_deadline,
@@ -3478,15 +3510,17 @@ fn apply_log_command(
                             ));
                         }
                     }
-                    for (&dir_inode, dl) in &v.dir_leases {
+                    for (&dir_inode, dl) in &mut v.dir_leases {
                         if dl.job_id == job_id
-                            && let Some(recall) = &dl.recall
+                            && let Some(recall) = &mut dl.recall
                         {
+                            recall.silence_deadline_ms =
+                                recall.silence_deadline_ms.max(resumed_deadline);
                             let eff_deadline = effective_recall_deadline(
                                 recall,
                                 job_id,
-                                &state.pauses,
-                                state.leader_grace_until_ms,
+                                pauses,
+                                leader_grace_until_ms,
                             );
                             rescheduled.push((
                                 eff_deadline,
@@ -6131,6 +6165,21 @@ impl VolumeStateMachineCore {
 
     pub(crate) fn pause_count(&self) -> usize {
         self.state.pauses.len()
+    }
+
+    pub(crate) fn file_recall_silence_deadline(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        self.state
+            .volumes
+            .get(&volume_id)
+            .and_then(|v| v.file_leases.get(&inode))
+            .and_then(|holders| holders.get(&job_id))
+            .and_then(|l| l.recall.as_ref())
+            .map(|r| r.silence_deadline_ms)
     }
 
     pub(crate) fn apply_committed(

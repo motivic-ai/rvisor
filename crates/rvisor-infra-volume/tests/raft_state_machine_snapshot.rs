@@ -20,7 +20,7 @@ use rvisor_infra_log::raft::{
     Role, Snapshot as RaftSnapshot, StateMachine, WalDurability,
 };
 use rvisor_infra_volume::{
-    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, ListenEndpoint,
+    EXTENT_ALIGN, ExtentBacking, ExtentDelta, HeldLease, InodeId, LeaseMode, ListenEndpoint,
     LocalWalVolumeLog, LockKind, LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog,
     SessionId, SystemClock, TREE_SHARD_FANOUT, VOLUME_PROTO_VERSION, VOLUME_RAFT_SNAPSHOT_MAGIC,
     VOLUME_RAFT_SNAPSHOT_VERSION, VolumeClient, VolumeConfig, VolumeError, VolumeId, VolumeLog,
@@ -1385,6 +1385,7 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
     bad_tenant_open.extend_from_slice(&job(88).to_le_bytes());
     bad_tenant_open.extend_from_slice(&1u64.to_le_bytes()); // placement_epoch
     bad_tenant_open.extend_from_slice(&0u64.to_le_bytes()); // client_instance
+    bad_tenant_open.extend_from_slice(&0u64.to_le_bytes()); // now_unix_ms
     bad_tenant_open.extend_from_slice(&0u32.to_le_bytes()); // held_leases len = 0
     let det_receipt = node.propose(bad_tenant_open).unwrap();
     assert_eq!(det_receipt.response.first().copied(), Some(1));
@@ -2711,6 +2712,8 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
 
 #[test]
 fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snapshot() {
+    use rvisor_infra_volume::Clock;
+
     let mut cluster = StatefulVolumeCluster::start("pause-3node", 3, WalDurability::WriteOnly);
     let leader1 = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
     let leader1_id = leader1.node_id();
@@ -2718,14 +2721,17 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
     assert_eq!(followers.len(), 2);
     let follower_c_id = followers[1].node_id();
 
-    let clock = Arc::new(ManualClock::new(100_000));
+    let t0 = 100_000u64;
+    let clock = Arc::new(ManualClock::new(t0));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
     let leader1_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&leader1)));
     let svc1 = VolumeService::open(
         cluster.blob_store.clone(),
         leader1_log.clone(),
         clock.clone(),
         None,
-        VolumeServiceConfig::default(),
+        cfg,
     )
     .unwrap();
 
@@ -2741,27 +2747,76 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
         .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
         .unwrap();
 
+    // Job A creates a file and acquires an Exclusive lease at t0; Job B contends to trigger a
+    // recall with initial silence_deadline = t0 + S.
+    let f1 = match svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sess_a,
+            seq: 1,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "raft_pause_recall.bin".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let e1 = match svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sess_a,
+            seq: 2,
+            request: VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected LeaseGranted, got {other:?}"),
+    };
+    assert!(matches!(
+        svc1.execute(VolumeRequestEnvelope {
+            session_id: sess_b,
+            seq: 1,
+            request: VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
     // Announce pause for job_a at epoch 5 (until 160_000) and job_b at epoch 1 (until 105_000).
+    let pause_until_a = t0 + 60_000;
+    let pause_until_b = t0 + 5_000;
     svc1.execute(VolumeRequestEnvelope {
         session_id: sess_a,
-        seq: 1,
+        seq: 3,
         request: VolumeRequest::AnnouncePause {
             job_id: job_a,
-            until_unix_ms: 160_000,
+            until_unix_ms: pause_until_a,
         },
     })
     .unwrap();
     svc1.execute(VolumeRequestEnvelope {
         session_id: sess_b,
-        seq: 1,
+        seq: 2,
         request: VolumeRequest::AnnouncePause {
             job_id: job_b,
-            until_unix_ms: 105_000,
+            until_unix_ms: pause_until_b,
         },
     })
     .unwrap();
 
-    // Same-epoch OpenSession for job_a MUST keep its pause.
+    // Same-epoch OpenSession for job_a MUST keep its pause and original recall silence deadline.
     let _ = svc1
         .open_session(vol_id, 0, job_a, PlacementEpoch(5), vec![])
         .unwrap();
@@ -2771,19 +2826,36 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
         wait_applied(f, idx1, CATCHUP_TIMEOUT);
     }
 
-    assert_eq!(svc1.pause_entry(job_a), Some((160_000, PlacementEpoch(5))));
-    assert_eq!(svc1.pause_entry(job_b), Some((105_000, PlacementEpoch(1))));
+    assert_eq!(
+        svc1.pause_entry(job_a),
+        Some((pause_until_a, PlacementEpoch(5)))
+    );
+    assert_eq!(
+        svc1.pause_entry(job_b),
+        Some((pause_until_b, PlacementEpoch(1)))
+    );
+    assert_eq!(
+        svc1.file_recall_silence_deadline(vol_id, f1, job_a),
+        Some(t0 + silence_ms)
+    );
     for f in &followers {
         assert_eq!(
             f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
-            Some((160_000, PlacementEpoch(5))),
+            Some((pause_until_a, PlacementEpoch(5))),
             "follower {} must preserve job_a pause across same-epoch OpenSession",
             f.node_id()
         );
         assert_eq!(
             f.query_state(move |sm| sm.pause_entry(job_b)).unwrap(),
-            Some((105_000, PlacementEpoch(1))),
+            Some((pause_until_b, PlacementEpoch(1))),
             "follower {} must replicate job_b pause",
+            f.node_id()
+        );
+        assert_eq!(
+            f.query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+                .unwrap(),
+            Some(t0 + silence_ms),
+            "follower {} must keep original silence deadline across same-epoch OpenSession",
             f.node_id()
         );
     }
@@ -2796,11 +2868,11 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
     fresh_sm.restore_from_bytes(&snap_bytes).unwrap();
     assert_eq!(
         fresh_sm.pause_entry(job_a),
-        Some((160_000, PlacementEpoch(5)))
+        Some((pause_until_a, PlacementEpoch(5)))
     );
     assert_eq!(
         fresh_sm.pause_entry(job_b),
-        Some((105_000, PlacementEpoch(1)))
+        Some((pause_until_b, PlacementEpoch(1)))
     );
     assert_eq!(fresh_sm.pause_count(), 2);
 
@@ -2821,13 +2893,13 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
         follower_c
             .query_state(move |sm| sm.pause_entry(job_a))
             .unwrap(),
-        Some((160_000, PlacementEpoch(5)))
+        Some((pause_until_a, PlacementEpoch(5)))
     );
     assert_eq!(
         follower_c
             .query_state(move |sm| sm.pause_entry(job_b))
             .unwrap(),
-        Some((105_000, PlacementEpoch(1)))
+        Some((pause_until_b, PlacementEpoch(1)))
     );
 
     // Advance clock to 105_000 (job_b's pause expired, job_a's still active) and tick on leader.
@@ -2843,7 +2915,10 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
         wait_applied(f, prune_idx, CATCHUP_TIMEOUT);
     }
     assert_eq!(svc1.pause_entry(job_b), None);
-    assert_eq!(svc1.pause_entry(job_a), Some((160_000, PlacementEpoch(5))));
+    assert_eq!(
+        svc1.pause_entry(job_a),
+        Some((pause_until_a, PlacementEpoch(5)))
+    );
     for f in &all_followers {
         assert_eq!(
             f.query_state(move |sm| sm.pause_entry(job_b)).unwrap(),
@@ -2853,27 +2928,120 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
         );
         assert_eq!(
             f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
-            Some((160_000, PlacementEpoch(5))),
+            Some((pause_until_a, PlacementEpoch(5))),
             "follower {} must retain unexpired job_a pause",
             f.node_id()
         );
     }
 
-    // Newer-epoch OpenSession for job_a (epoch 6 > 5) clears job_a's pause on leader & followers.
-    let _ = svc1
-        .open_session(vol_id, 0, job_a, PlacementEpoch(6), vec![])
+    // Advance past t0 + S to t1 = 110_000 (still well before pause_until_a = 160_000).
+    // Newer-epoch OpenSession for job_a (epoch 6 > 5) re-presenting f1 clears job_a's pause
+    // and resets the pending recall deadline to t1 + S identically on leader & followers.
+    clock.advance_ms(5_000);
+    let t1 = clock.now_unix_ms();
+    assert!(t1 > t0 + silence_ms);
+    let expected_resumed_deadline = t1 + silence_ms;
+    assert!(expected_resumed_deadline < pause_until_a);
+
+    let (_sess_a2, _, revoked) = svc1
+        .open_session(
+            vol_id,
+            0,
+            job_a,
+            PlacementEpoch(6),
+            vec![HeldLease::File {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+                epoch: e1,
+            }],
+        )
         .unwrap();
+    assert!(revoked.is_empty());
     let clear_idx = leader1_log.last_index();
     for f in &all_followers {
         wait_applied(f, clear_idx, CATCHUP_TIMEOUT);
     }
     assert_eq!(svc1.pause_entry(job_a), None);
     assert_eq!(svc1.pause_count(), 0);
+    assert_eq!(
+        svc1.file_recall_silence_deadline(vol_id, f1, job_a),
+        Some(expected_resumed_deadline)
+    );
     for f in &all_followers {
         assert_eq!(
             f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
             None
         );
         assert_eq!(f.query_state(|sm| sm.pause_count()).unwrap(), 0);
+        assert_eq!(
+            f.query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+                .unwrap(),
+            Some(expected_resumed_deadline),
+            "follower {} must agree on resumed recall deadline t1 + S",
+            f.node_id()
+        );
     }
+
+    // Verify the resumed recall deadline survives RVVR snapshot encode/restore AND
+    // InstallSnapshot to lagging follower C.
+    let snap2_bytes = leader1
+        .query_state(|sm| sm.encode_snapshot().unwrap())
+        .unwrap();
+    let mut fresh_sm2 = VolumeRaftStateMachine::new();
+    fresh_sm2.restore_from_bytes(&snap2_bytes).unwrap();
+    assert_eq!(
+        fresh_sm2.file_recall_silence_deadline(vol_id, f1, job_a),
+        Some(expected_resumed_deadline)
+    );
+
+    drop(all_followers);
+    cluster.kill_node(follower_c_id);
+    let (sess_b2, _, _) = svc1
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+    let compact2_idx = leader1_log.last_index();
+    leader1_log.compact_up_to(compact2_idx).unwrap();
+    wait_snapshot_index(&leader1, compact2_idx, CATCHUP_TIMEOUT);
+
+    let follower_c = cluster.restart_node(follower_c_id);
+    wait_applied(&follower_c, compact2_idx, CATCHUP_TIMEOUT);
+    wait_snapshot_index(&follower_c, compact2_idx, CATCHUP_TIMEOUT);
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+            .unwrap(),
+        Some(expected_resumed_deadline),
+        "resumed recall deadline must survive InstallSnapshot to lagging follower"
+    );
+
+    // Tick at t1 and t1 + S - 1 keeps the lease; tick at t1 + S revokes it (not pause_until_a).
+    assert_eq!(svc1.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc1.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(clock.now_unix_ms(), expected_resumed_deadline);
+    assert_eq!(svc1.tick_timeouts().unwrap(), 1);
+
+    let revoke_idx = leader1_log.last_index();
+    let all_followers = cluster.followers_of(leader1_id);
+    for f in &all_followers {
+        wait_applied(f, revoke_idx, CATCHUP_TIMEOUT);
+        assert_eq!(
+            f.query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+                .unwrap(),
+            None
+        );
+    }
+    assert!(matches!(
+        svc1.execute(VolumeRequestEnvelope {
+            session_id: sess_b2,
+            seq: 1,
+            request: VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
 }
