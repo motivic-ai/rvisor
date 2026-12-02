@@ -1700,3 +1700,6 @@ fn ram_restore_pager_restart_with_different_fetch_unit() {
     drop(resolver);
     daemon2.shutdown();
 }
+
+#[path = "vivid_snapshot/restore.rs"]
+mod vivid_snapshot;
