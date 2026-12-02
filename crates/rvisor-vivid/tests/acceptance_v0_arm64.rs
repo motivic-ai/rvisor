@@ -26,7 +26,7 @@ use rvisor_vivid::arm64::layout::{
 };
 use rvisor_vivid::arm64::{
     AgentChannelConfig, Arm64Machine, ConsoleConfig, ExtraDevices, MAX_VIRTIO_DEVICES,
-    MachineConfig, MachineExit,
+    MachineConfig, MachineExit, Mapped,
 };
 use rvisor_vivid::block::{
     Block, BlockBackend, FileBlockBackend, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
@@ -2142,8 +2142,8 @@ fn linux_guest_maps_a_file_as_persistent_memory() {
     let extra = ExtraDevices {
         disks: vec![file_disk(open_disk(&disk_path, false), true)],
         mapped: vec![
-            open_disk(&mapped_path, false),
-            open_disk(&small_path, false),
+            open_disk(&mapped_path, false).into(),
+            open_disk(&small_path, false).into(),
         ],
     };
 
@@ -2180,10 +2180,60 @@ fn linux_guest_maps_a_file_as_persistent_memory() {
     assert_eq!(disk_line(&small_path, 0), "host-pmem1-0\n");
 }
 
-/// A mapped file the guest cannot map or the machine cannot place is refused at start, and a
-/// machine with a mapped file is refused by save and by restore until those carry its memory.
+/// What `save_mapped` handed over for one device, in the order given.
+type Captured = Vec<(u64, Vec<u8>)>;
+
+/// Runs `save_mapped` on a paused machine and checks the shape of what it hands over: whole host
+/// pages inside the device, in ascending order.
+fn capture_mapped(machine: &Arm64Machine, index: usize, len: u64) -> Captured {
+    let page = dirty_page_bytes();
+    let mut captured = Captured::new();
+    let mut end = 0;
+    machine
+        .save_mapped(index, &mut |offset, bytes| {
+            let bytes_len = bytes.len() as u64;
+            assert!(
+                offset >= end
+                    && offset.is_multiple_of(page)
+                    && bytes_len != 0
+                    && bytes_len.is_multiple_of(page)
+                    && offset + bytes_len <= len,
+                "save_mapped gave {offset:#x}+{bytes_len:#x} after {end:#x} of {len:#x}"
+            );
+            end = offset + bytes_len;
+            captured.push((offset, bytes.to_vec()));
+            Ok(())
+        })
+        .expect("save_mapped");
+    captured
+}
+
+/// The memory of the `index`th mapped device of a machine whose devices are `lens` long.
+fn read_mapped(machine: &Arm64Machine, lens: &[u64], index: usize) -> Vec<u8> {
+    let start = device_memory_start(GUEST_RAM_BYTES).expect("device memory start");
+    let before: u64 = lens[..index].iter().sum();
+    let mut memory = vec![0u8; lens[index] as usize];
+    machine
+        .read_guest_memory(
+            start.checked_add(before).expect("mapped device address"),
+            &mut memory,
+        )
+        .expect("read a mapped device's memory");
+    memory
+}
+
+fn mapped_cfg(root: File, mapped: Vec<Mapped>) -> MachineConfig {
+    let extra = ExtraDevices {
+        mapped,
+        ..Default::default()
+    };
+    linux_config(root, None, extra)
+}
+
+/// A mapped file the guest cannot map or the machine cannot place is refused by a start and by a
+/// restore, and a save keeps nothing of mapped memory that was only read.
 #[test]
-fn machine_with_a_mapped_file_is_not_saved_or_restored() {
+fn mapped_file_length_is_checked_and_memory_only_read_is_not_saved() {
     const BAD_LENGTH: Error =
         Error::Device("a mapped file's length is not a non-zero multiple of 2 MiB");
     const TOO_LONG: Error =
@@ -2196,7 +2246,7 @@ fn machine_with_a_mapped_file_is_not_saved_or_restored() {
         return;
     };
 
-    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-file-refusals");
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-file-checks");
     let root_path = tmp.path().join("rootfs.ext4");
     let mapped_path = tmp.path().join("mapped.img");
     File::create_new(&mapped_path).expect("create the mapped file");
@@ -2208,62 +2258,77 @@ fn machine_with_a_mapped_file_is_not_saved_or_restored() {
                 .write_all_at(b"host-mapped-0\n", 0)
                 .expect("mark the mapped file");
         }
-        let extra = ExtraDevices {
-            mapped: vec![mapped],
-            ..Default::default()
-        };
-        linux_config(root, None, extra)
+        mapped_cfg(root, vec![mapped.into()])
     };
 
-    for len in [0, 4096, PMEM_ALIGN - 4096, PMEM_ALIGN + 4096] {
-        let mut kernel = File::open(&image_path).expect("open Image");
-        let started = Arm64Machine::start(make_cfg(open_disk(&root_path, true), len), &mut kernel);
-        assert_eq!(started.err(), Some(BAD_LENGTH), "length {len}");
-    }
-
-    // A file that would end above the guest's physical address limit is refused by name, before
-    // any of it is mapped. The file is sparse: it takes no space on the host.
+    // Refused for what the configuration asks: by a start, and by a restore before the saved
+    // state or RAM is looked at. The last length would end above the guest's physical address
+    // limit; that file is sparse and takes no space on the host.
     let start = device_memory_start(GUEST_RAM_BYTES).expect("device memory start");
     let too_long = IPA_LIMIT - start.raw() + PMEM_ALIGN;
-    let mut kernel = File::open(&image_path).expect("open Image");
-    let started = Arm64Machine::start(make_cfg(open_disk(&root_path, true), too_long), &mut kernel);
-    assert_eq!(started.err(), Some(TOO_LONG));
+    for (len, refusal) in [
+        (0, BAD_LENGTH),
+        (4096, BAD_LENGTH),
+        (PMEM_ALIGN - 4096, BAD_LENGTH),
+        (PMEM_ALIGN + 4096, BAD_LENGTH),
+        (too_long, TOO_LONG),
+    ] {
+        let mut kernel = File::open(&image_path).expect("open Image");
+        let started = Arm64Machine::start(make_cfg(open_disk(&root_path, true), len), &mut kernel);
+        assert_eq!(started.err().as_ref(), Some(&refusal), "length {len}");
 
-    // Refused for what the configuration asks, before the saved state or RAM is looked at.
-    let mut ram = CountingReader::new(&[0u8; 16]);
-    let restored = Arm64Machine::restore(
-        make_cfg(open_disk(&root_path, true), PMEM_ALIGN),
-        b"not a saved machine",
-        &mut ram,
-    );
-    assert_eq!(restored.err(), Some(Error::MappedFileNotSaved));
-    assert_eq!(ram.bytes_read, 0);
-    let restored = Arm64Machine::restore_mapped(
-        make_cfg(open_disk(&root_path, true), PMEM_ALIGN),
-        b"not a saved machine",
-        &[],
-    );
-    assert_eq!(restored.err(), Some(Error::MappedFileNotSaved));
+        let mut ram = CountingReader::new(&[0u8; 16]);
+        let restored = Arm64Machine::restore(
+            make_cfg(open_disk(&root_path, true), len),
+            b"not a saved machine",
+            &mut ram,
+        );
+        assert_eq!(restored.err().as_ref(), Some(&refusal), "length {len}");
+        assert_eq!(ram.bytes_read, 0);
+        let restored = Arm64Machine::restore_mapped(
+            make_cfg(open_disk(&root_path, true), len),
+            b"not a saved machine",
+            &[],
+        );
+        assert_eq!(restored.err().as_ref(), Some(&refusal), "length {len}");
+    }
 
     let mut kernel = File::open(&image_path).expect("open Image");
     let t0 = Instant::now();
     let mut machine = Arm64Machine::start(make_cfg(rootfs_file, PMEM_ALIGN), &mut kernel)
-        .expect("Arm64Machine::start (mapped file refusals)");
-    if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + LINUX_BOOT_DEADLINE) {
-        guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
-    }
+        .expect("Arm64Machine::start (mapped file checks)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"echo \"RE\"\"AD:L=$(head -n 1 /dev/pmem0):END\"\n",
+        deadline,
+    );
+    let read = wait_console_line_containing(&mut machine, "READ:", ":END", deadline, "read marker");
+    assert_eq!(extract_field(&read, "L="), "host-mapped-0");
+
     // A device may be handed a buffer in the mapped file's memory, so the monitor reads it like
     // RAM, at the address the layout gives the first mapped file.
-    let mut line = [0u8; 14];
-    machine
-        .read_guest_memory(start, &mut line)
-        .expect("read the mapped file's memory");
-    assert_eq!(&line, b"host-mapped-0\n");
+    let memory = read_mapped(&machine, &[PMEM_ALIGN], 0);
+    assert_eq!(&memory[..14], b"host-mapped-0\n");
+
+    let refused = machine.save_mapped(0, &mut |_, _| panic!("handed a page while running"));
+    assert_eq!(refused, Err(Error::NotPaused));
     machine.pause().expect("pause");
-    assert_eq!(machine.save_state().err(), Some(Error::MappedFileNotSaved));
-    let mut out = Vec::new();
-    assert_eq!(machine.save_ram(&mut out), Err(Error::MappedFileNotSaved));
-    assert!(out.is_empty());
+    let refused = machine.save_mapped(1, &mut |_, _| panic!("handed a page of no device"));
+    assert_eq!(
+        refused,
+        Err(Error::Device("no mapped device at this index"))
+    );
+    // The guest's driver, the guest's read and the monitor's read all left the pages the file's
+    // own, so there is nothing to keep, and the machine saves like any other.
+    assert_eq!(capture_mapped(&machine, 0, PMEM_ALIGN), Captured::new());
+    machine.save_state().expect("save_state");
     machine.resume();
     machine.stop();
 }
