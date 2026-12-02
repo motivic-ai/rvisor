@@ -269,6 +269,86 @@ fn cross_domain_isolation_with_attach_ticket() {
 }
 
 #[test]
+fn issuer_signature_verifies_externally_over_domain_and_not_bare_bytes() {
+    let key = DataGrantKeyPair::generate(17).unwrap();
+    let issuer = DataGrantIssuer::new(key);
+    let pub_key = issuer.active_public_key();
+
+    let grant = sample_grant(1_760_000_060_000);
+    let bytes = issuer.issue(&grant).expect("issue grant");
+    let (decoded, signed_bytes, signature) = DataGrant::decode(&bytes).expect("decode grant");
+    assert_eq!(decoded.kid, 17);
+
+    let mut domain_input = Vec::with_capacity(DATA_GRANT_DOMAIN.len() + signed_bytes.len());
+    domain_input.extend_from_slice(DATA_GRANT_DOMAIN);
+    domain_input.extend_from_slice(signed_bytes);
+
+    let ring_pubkey = UnparsedPublicKey::new(&ED25519, &pub_key.public_key);
+    ring_pubkey
+        .verify(&domain_input, signature)
+        .expect("issuer signature must verify over DATA_GRANT_DOMAIN || signed_bytes");
+    assert!(
+        ring_pubkey.verify(signed_bytes, signature).is_err(),
+        "issuer signature must not verify over bare signed_bytes without domain prefix"
+    );
+}
+
+#[test]
+fn verifier_accepts_hand_signed_domain_prefixed_grant() {
+    let material = Ed25519KeyMaterial::generate().unwrap();
+    let ring_kp = Ed25519KeyPair::from_pkcs8(material.pkcs8_der()).unwrap();
+    let pub_key = DataGrantPublicKey {
+        kid: 23,
+        public_key: *material.public_key(),
+    };
+    let verifier = DataGrantVerifier::new([pub_key]);
+
+    let mut grant = sample_grant(1_760_000_060_000);
+    grant.kid = 23;
+    let signed_bytes = grant.encode_signed_bytes().unwrap();
+
+    let mut domain_input = Vec::with_capacity(DATA_GRANT_DOMAIN.len() + signed_bytes.len());
+    domain_input.extend_from_slice(DATA_GRANT_DOMAIN);
+    domain_input.extend_from_slice(&signed_bytes);
+    let sig = ring_kp.sign(&domain_input);
+
+    let mut raw = Vec::with_capacity(signed_bytes.len() + DATA_GRANT_SIGNATURE_LEN);
+    raw.extend_from_slice(&signed_bytes);
+    raw.extend_from_slice(sig.as_ref());
+
+    assert_eq!(verifier.verify(&raw, 1_760_000_000_000), Ok(grant));
+}
+
+#[test]
+fn verifier_rejects_hand_signed_bare_grant_without_domain() {
+    let material = Ed25519KeyMaterial::generate().unwrap();
+    let ring_kp = Ed25519KeyPair::from_pkcs8(material.pkcs8_der()).unwrap();
+    let pub_key = DataGrantPublicKey {
+        kid: 29,
+        public_key: *material.public_key(),
+    };
+    let verifier = DataGrantVerifier::new([pub_key]);
+
+    let mut grant = sample_grant(1_760_000_060_000);
+    grant.kid = 29;
+    let signed_bytes = grant.encode_signed_bytes().unwrap();
+
+    let bare_sig = ring_kp.sign(&signed_bytes);
+    UnparsedPublicKey::new(&ED25519, &pub_key.public_key)
+        .verify(&signed_bytes, bare_sig.as_ref())
+        .expect("bare signature must be valid over bare signed_bytes");
+
+    let mut raw = Vec::with_capacity(signed_bytes.len() + DATA_GRANT_SIGNATURE_LEN);
+    raw.extend_from_slice(&signed_bytes);
+    raw.extend_from_slice(bare_sig.as_ref());
+
+    assert_eq!(
+        verifier.verify(&raw, 1_760_000_000_000),
+        Err(DataGrantError::InvalidSignature)
+    );
+}
+
+#[test]
 fn key_file_parser_accepts_valid_files_and_refuses_errors_with_line_numbers() {
     let kp1 = DataGrantKeyPair::generate(1).unwrap();
     let kp2 = DataGrantKeyPair::generate(42).unwrap();
@@ -315,6 +395,11 @@ fn key_file_parser_accepts_valid_files_and_refuses_errors_with_line_numbers() {
         ("plus-signed kid", format!("+1:{hex64}"), 1),
         ("negative kid", format!("-1:{hex64}"), 1),
         ("kid overflow u32", format!("4294967296:{hex64}"), 1),
+        (
+            "kid longer than 10 digits",
+            format!("00000000001:{hex64}"),
+            1,
+        ),
         ("space before colon", format!("1 :{hex64}"), 1),
         ("space after colon", format!("1: {hex64}"), 1),
         (
@@ -357,5 +442,78 @@ fn key_file_parser_accepts_valid_files_and_refuses_errors_with_line_numbers() {
             }
             other => panic!("case '{name}': expected InvalidKeyFile, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn key_file_parser_bounds_error_messages_on_oversized_fields() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let hex64 = "a".repeat(64);
+
+    let cases: &[(&str, String, usize, bool)] = &[
+        (
+            "1 MiB numeric kid on line 2",
+            format!("# header\n{}:{hex64}\n", "9".repeat(ONE_MIB)),
+            2,
+            true,
+        ),
+        (
+            "1 MiB non-numeric kid on line 3",
+            format!("# header\n\n{}:{hex64}\n", "x".repeat(ONE_MIB)),
+            3,
+            true,
+        ),
+        (
+            "1 MiB hex field on line 4",
+            format!("# header\n7:{hex64}\n\n8:{}\n", "a".repeat(ONE_MIB)),
+            4,
+            true,
+        ),
+        (
+            "1 MiB line without colon on line 2",
+            format!("# header\n{}\n", "z".repeat(ONE_MIB)),
+            2,
+            false,
+        ),
+    ];
+
+    let one_mib_str = ONE_MIB.to_string();
+    for (name, input, expected_line, expect_len_in_msg) in cases {
+        let err = parse_data_grant_key_file(input).expect_err(&format!("case '{name}' must fail"));
+        match err {
+            DataGrantError::InvalidKeyFile { line, message } => {
+                assert_eq!(line, *expected_line, "case '{name}': wrong line number");
+                assert!(
+                    message.len() < 200,
+                    "case '{name}': message too long ({} bytes)",
+                    message.len()
+                );
+                if *expect_len_in_msg {
+                    assert!(
+                        message.contains(&one_mib_str),
+                        "case '{name}': expected length {ONE_MIB} in message: {message}"
+                    );
+                }
+            }
+            other => panic!("case '{name}': expected InvalidKeyFile, got {other:?}"),
+        }
+    }
+
+    // Short non-numeric kid also reports length rather than echoing contents.
+    let err = parse_data_grant_key_file(&format!("secret!:{hex64}")).unwrap_err();
+    match err {
+        DataGrantError::InvalidKeyFile { line, message } => {
+            assert_eq!(line, 1);
+            assert!(message.len() < 200);
+            assert!(
+                !message.contains("secret!"),
+                "message must not echo raw kid contents: {message}"
+            );
+            assert!(
+                message.contains('7'),
+                "message must report kid length: {message}"
+            );
+        }
+        other => panic!("expected InvalidKeyFile, got {other:?}"),
     }
 }

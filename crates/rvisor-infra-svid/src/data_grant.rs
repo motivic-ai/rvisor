@@ -277,17 +277,33 @@ pub fn parse_data_grant_key_file(
                 message: "expected '<kid>:<64 hex characters>'".into(),
             });
         };
-        if kid_str.is_empty() || !kid_str.bytes().all(|b| b.is_ascii_digit()) {
+        const MAX_KID_DIGITS: usize = 10; // u32::MAX is 4_294_967_295 (10 decimal digits)
+        if kid_str.is_empty() {
             return Err(DataGrantError::InvalidKeyFile {
                 line: line_no,
-                message: format!("invalid key id '{kid_str}'"),
+                message: "empty key id (0 bytes)".into(),
+            });
+        }
+        if kid_str.len() > MAX_KID_DIGITS {
+            return Err(DataGrantError::InvalidKeyFile {
+                line: line_no,
+                message: format!(
+                    "key id too long: {} bytes (max {MAX_KID_DIGITS} decimal digits)",
+                    kid_str.len()
+                ),
+            });
+        }
+        if !kid_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DataGrantError::InvalidKeyFile {
+                line: line_no,
+                message: format!("invalid non-numeric key id ({} bytes)", kid_str.len()),
             });
         }
         let kid: u32 = kid_str
             .parse()
             .map_err(|_| DataGrantError::InvalidKeyFile {
                 line: line_no,
-                message: format!("key id '{kid_str}' out of u32 range"),
+                message: format!("key id out of u32 range ({} digits)", kid_str.len()),
             })?;
         let public_key =
             decode_hex_32(hex_str).map_err(|message| DataGrantError::InvalidKeyFile {
