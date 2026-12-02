@@ -851,3 +851,295 @@ fn ram_restore_rejects_peer_size_mismatch_oob_and_v1_mismatch() {
     v2_client.unpin_blob(blob_id).unwrap();
     server.join().expect("mock v1 server thread panicked");
 }
+
+// ---------------------------------------------------------------------------
+// 6. Shared data blob with blob_offset > 0 & unit clipping over real PagerDaemon
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ram_restore_shared_blob_nonzero_offsets_over_real_daemon() {
+    let tmp = TempDir::new("shared-blob");
+    let unit = 64 * 1024usize;
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    let ram_len = 8 * unit; // 512 KiB
+    let mut ram = vec![0u8; ram_len];
+    let layouts: [(usize, usize, u8); 7] = [
+        (0, 16 * 1024, 51),
+        (64 * 1024, 20 * 1024, 52),
+        (192 * 1024, 64 * 1024, 53),
+        (320 * 1024, 28 * 1024, 54),
+        (384 * 1024, 20 * 1024, 55),
+        (448 * 1024, 28 * 1024, 56),
+        (480 * 1024, 16 * 1024, 57),
+    ];
+    for &(off, len, seed) in &layouts {
+        ram[off..off + len].copy_from_slice(&non_zero_pattern(len, seed));
+    }
+    let hot_ranges: Vec<(u64, u64)> = layouts
+        .iter()
+        .map(|&(off, len, _)| (off as u64, len as u64))
+        .collect();
+
+    let (tree, _) =
+        ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &hot_ranges).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+
+    let runs = tree.all_runs();
+    assert_eq!(runs.len(), 7);
+    let ExtentSource::Blob {
+        blob_id: shared_blob,
+        blob_offset: 0,
+    } = runs[0].source
+    else {
+        panic!("expected shared Blob run");
+    };
+    assert!(
+        runs.iter()
+            .skip(1)
+            .all(|r| matches!(r.source, ExtentSource::Blob { blob_id, blob_offset } if blob_id == shared_blob && blob_offset > 0)),
+        "all subsequent runs must share one blob with blob_offset > 0"
+    );
+
+    // Pre-warm ONLY unit 0 ([0..64K)) in the real daemon cache.
+    daemon
+        .cache()
+        .prefetch_range(shared_blob, 0, unit as u64)
+        .unwrap();
+    backing.reset_counters();
+
+    let mut client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let mut plan = RamRestorePlan::build(&tree, ram_len as u64, &mut client).unwrap();
+    assert_eq!(backing.total_fetch_calls(), 0);
+
+    let resident: Vec<(u64, u64, u64)> = plan
+        .pieces()
+        .iter()
+        .filter_map(|p| match *p {
+            RamPiece::Resident {
+                image_offset,
+                file_offset,
+                len,
+                ..
+            } => Some((image_offset, file_offset, len)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resident,
+        vec![
+            (0, 0, 16 * 1024),
+            (64 * 1024, 16 * 1024, 20 * 1024),
+            (192 * 1024, 36 * 1024, 28 * 1024),
+        ]
+    );
+
+    let region = Arc::new(TestRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+    let applied = plan.apply_resident(&region).unwrap();
+    assert_eq!(applied.bytes_mapped, (16 + 20 + 28) * 1024);
+    assert_eq!(backing.total_fetch_calls(), 0);
+    assert!(region.image()[220 * 1024..ram_len].iter().all(|&b| b == 0));
+
+    let resolver =
+        RamRestoreResolver::from_plan(tree, &plan, client, Arc::clone(&region), 16).unwrap();
+
+    // Fault one page inside Run F (blob [148K..176K), interior to unit 2 [128K..192K)).
+    resolver
+        .on_missing(448 * 1024 + 8192, EXTENT_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(backing.get_range_calls(), 1);
+    assert_eq!(
+        backing.ranges_fetched(),
+        vec![(shared_blob, (2 * unit) as u64, unit)]
+    );
+    let img = region.image();
+    assert_eq!(&img[448 * 1024..476 * 1024], &ram[448 * 1024..476 * 1024]);
+    // Neighboring runs E and G in the same fetch unit must remain zero until faulted.
+    assert!(img[384 * 1024..448 * 1024].iter().all(|&b| b == 0));
+    assert!(img[476 * 1024..ram_len].iter().all(|&b| b == 0));
+
+    // Faulting Run E and Run G hits the already-cached unit 2 with 0 new backing store fetches.
+    resolver
+        .on_missing(384 * 1024 + 4096, EXTENT_PAGE_SIZE)
+        .unwrap();
+    resolver
+        .on_missing(480 * 1024 + 4096, EXTENT_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(backing.get_range_calls(), 1);
+
+    // Fault Run C's missing tail ([220K..256K), blob [64K..100K)) and Run D ([320K..348K)).
+    resolver
+        .on_missing(220 * 1024 + 4096, EXTENT_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(backing.get_range_calls(), 2);
+    assert!(
+        region.image()[320 * 1024..348 * 1024]
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    resolver
+        .on_missing(320 * 1024 + 4096, EXTENT_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(backing.get_range_calls(), 2);
+    assert_eq!(region.image(), ram);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Deduplicated runs and multi-unit/multi-run/zero-gap fault over real PagerDaemon
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ram_restore_dedup_runs_and_multi_run_zero_gap_over_real_daemon() {
+    let tmp = TempDir::new("dedup-multi");
+    let unit = 64 * 1024usize;
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    // Part A: Two adjacent deduplicated runs pointing to the exact same (blob_id, blob_offset = 16K).
+    let mut blob_bytes = vec![0u8; unit];
+    blob_bytes[0..16 * 1024].copy_from_slice(&non_zero_pattern(16 * 1024, 61));
+    let shared_slice = non_zero_pattern(32 * 1024, 62);
+    blob_bytes[16 * 1024..48 * 1024].copy_from_slice(&shared_slice);
+    blob_bytes[48 * 1024..64 * 1024].copy_from_slice(&non_zero_pattern(16 * 1024, 63));
+    let (dedup_blob, _) = backing.put_data(&blob_bytes).unwrap();
+
+    let dedup_len = 96 * 1024usize;
+    let dedup_leaf = ExtentTreeNode::Leaf {
+        bucket_index: 0,
+        runs: vec![
+            ExtentRun {
+                guest_offset: 0,
+                len: 32 * 1024,
+                source: ExtentSource::Blob {
+                    blob_id: dedup_blob,
+                    blob_offset: 16 * 1024,
+                },
+            },
+            ExtentRun {
+                guest_offset: 32 * 1024,
+                len: 32 * 1024,
+                source: ExtentSource::Blob {
+                    blob_id: dedup_blob,
+                    blob_offset: 16 * 1024,
+                },
+            },
+        ],
+    };
+    let (dedup_root, _) = backing
+        .put_index(&dedup_leaf.to_envelope().unwrap())
+        .unwrap();
+    let dedup_tree = ExtentTree::load(backing.as_ref(), dedup_root, dedup_len as u64).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &dedup_tree);
+
+    let mut expected_dedup = vec![0u8; dedup_len];
+    expected_dedup[0..32 * 1024].copy_from_slice(&shared_slice);
+    expected_dedup[32 * 1024..64 * 1024].copy_from_slice(&shared_slice);
+
+    // Cold fault: only 1 backing range fetch, each run resolved at its own guest offset.
+    backing.reset_counters();
+    let client_cold = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region_cold = Arc::new(TestRamRegion::new(dedup_len, EXTENT_PAGE_SIZE));
+    let (_plan_cold, res_cold) = RamRestoreResolver::prepare(
+        dedup_tree.clone(),
+        dedup_len as u64,
+        client_cold,
+        Arc::clone(&region_cold),
+        8,
+    )
+    .unwrap();
+    res_cold.on_missing(4096, EXTENT_PAGE_SIZE).unwrap();
+    assert_eq!(backing.get_range_calls(), 1);
+    assert_eq!(&region_cold.image()[0..32 * 1024], &shared_slice[..]);
+    assert!(region_cold.image()[32 * 1024..].iter().all(|&b| b == 0));
+
+    res_cold
+        .on_missing(32 * 1024 + 4096, EXTENT_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(backing.get_range_calls(), 1);
+    assert_eq!(region_cold.image(), expected_dedup);
+    drop(res_cold);
+
+    // Warm plan: blob is now cached in daemon; adjacent deduplicated runs MUST NOT coalesce.
+    backing.reset_counters();
+    let mut client_warm = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let mut plan_warm =
+        RamRestorePlan::build(&dedup_tree, dedup_len as u64, &mut client_warm).unwrap();
+    assert_eq!(backing.total_fetch_calls(), 0);
+    assert_eq!(plan_warm.resident_pieces(), 2);
+    let region_warm = Arc::new(TestRamRegion::new(dedup_len, EXTENT_PAGE_SIZE));
+    plan_warm.apply_resident(&region_warm).unwrap();
+    assert_eq!(region_warm.image(), expected_dedup);
+    drop(client_warm);
+
+    // Part B: Single on_missing spanning multiple fetch units, multiple adjacent runs, and a zero gap.
+    let b1_data = non_zero_pattern(2 * unit, 64);
+    let (b1, _) = backing.put_data(&b1_data).unwrap();
+    let b2_data = non_zero_pattern(unit, 65);
+    let (b2, _) = backing.put_data(&b2_data).unwrap();
+    let b3_data = non_zero_pattern(unit, 66);
+    let (b3, _) = backing.put_data(&b3_data).unwrap();
+
+    let multi_len = 320 * 1024usize;
+    let multi_leaf = ExtentTreeNode::Leaf {
+        bucket_index: 0,
+        runs: vec![
+            ExtentRun {
+                guest_offset: 0,
+                len: (2 * unit) as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b1,
+                    blob_offset: 0,
+                },
+            },
+            ExtentRun {
+                guest_offset: (2 * unit) as u64,
+                len: 32 * 1024,
+                source: ExtentSource::Blob {
+                    blob_id: b2,
+                    blob_offset: 16 * 1024,
+                },
+            },
+            ExtentRun {
+                guest_offset: 224 * 1024,
+                len: unit as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b3,
+                    blob_offset: 0,
+                },
+            },
+        ],
+    };
+    let (multi_root, _) = backing
+        .put_index(&multi_leaf.to_envelope().unwrap())
+        .unwrap();
+    let multi_tree = ExtentTree::load(backing.as_ref(), multi_root, multi_len as u64).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &multi_tree);
+
+    let mut expected_multi = vec![0u8; multi_len];
+    expected_multi[0..2 * unit].copy_from_slice(&b1_data);
+    expected_multi[2 * unit..2 * unit + 32 * 1024].copy_from_slice(&b2_data[16 * 1024..48 * 1024]);
+    expected_multi[224 * 1024..288 * 1024].copy_from_slice(&b3_data);
+
+    // Keep daemon alive explicitly across both sub-tests.
+    let _ = daemon.cache().stats();
+    backing.reset_counters();
+    let client_multi = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region_multi = Arc::new(TestRamRegion::new(multi_len, EXTENT_PAGE_SIZE));
+    let (_plan_multi, res_multi) = RamRestoreResolver::prepare(
+        multi_tree,
+        multi_len as u64,
+        client_multi,
+        Arc::clone(&region_multi),
+        8,
+    )
+    .unwrap();
+
+    res_multi.on_missing(4096, 260 * 1024).unwrap();
+    assert_eq!(region_multi.image(), expected_multi);
+    let c = res_multi.counters();
+    assert_eq!(c.faults_resolved, 1);
+    let expected_bytes = (2 * unit + 32 * 1024 + unit) as u64;
+    assert_eq!(c.bytes_fetched_by_faults, expected_bytes);
+    assert_eq!(c.bytes_mapped + c.bytes_filled, expected_bytes);
+    assert_eq!(backing.get_calls(), 0);
+}

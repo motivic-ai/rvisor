@@ -1266,6 +1266,7 @@ mod tests {
     struct MemoryRamRegion {
         page_size: u64,
         inner: Mutex<(Vec<u8>, Vec<RegionOp>)>,
+        fail_next: Mutex<Option<usize>>,
     }
 
     impl MemoryRamRegion {
@@ -1273,7 +1274,25 @@ mod tests {
             Self {
                 page_size,
                 inner: Mutex::new((vec![0u8; ram_bytes], Vec::new())),
+                fail_next: Mutex::new(None),
             }
+        }
+
+        /// Inject a single `io::Error` after `skip` successful `map_piece`/`fill` calls.
+        fn fail_after(&self, skip: usize) {
+            *self.fail_next.lock().unwrap() = Some(skip);
+        }
+
+        fn check_injected_error(&self) -> io::Result<()> {
+            let mut guard = self.fail_next.lock().unwrap();
+            if let Some(remaining) = *guard {
+                if remaining == 0 {
+                    *guard = None;
+                    return Err(io::Error::other("injected region failure"));
+                }
+                *guard = Some(remaining - 1);
+            }
+            Ok(())
         }
 
         fn image(&self) -> Vec<u8> {
@@ -1298,6 +1317,7 @@ mod tests {
             file_offset: u64,
             len: u64,
         ) -> io::Result<()> {
+            self.check_injected_error()?;
             assert!(
                 image_offset.is_multiple_of(self.page_size)
                     && file_offset.is_multiple_of(self.page_size)
@@ -1328,6 +1348,7 @@ mod tests {
         }
 
         fn fill(&self, image_offset: u64, bytes: &[u8]) -> io::Result<()> {
+            self.check_injected_error()?;
             let mut guard = self.inner.lock().unwrap();
             let start = image_offset as usize;
             let end = start + bytes.len();
@@ -2157,5 +2178,639 @@ mod tests {
         assert_eq!(region2.ops().len(), ops_before2);
         assert_eq!(&region2.image()[4096..8192], &dirty[..]);
         assert_eq!(plan2.counters().bytes_mapped, unit as u64);
+    }
+
+    #[test]
+    fn shared_blob_nonzero_blob_offsets_and_unit_clipping_in_build_and_on_missing() {
+        let unit = 64 * 1024usize;
+        let ram_len = 8 * unit; // 512 KiB
+        let mut ram = vec![0u8; ram_len];
+
+        // Seven non-zero runs separated by zero gaps, packed into ONE shared 192 KiB blob (3 units):
+        //   Run A: guest [0..16K)     -> blob [0..16K)     (unit 0 head)
+        //   Run B: guest [64K..84K)   -> blob [16K..36K)   (strictly interior to unit 0)
+        //   Run C: guest [192K..256K) -> blob [36K..100K)  (straddles unit 0 and unit 1)
+        //   Run D: guest [320K..348K) -> blob [100K..128K) (unit 1 tail)
+        //   Run E: guest [384K..404K) -> blob [128K..148K) (unit 2 head)
+        //   Run F: guest [448K..476K) -> blob [148K..176K) (strictly interior to unit 2)
+        //   Run G: guest [480K..496K) -> blob [176K..192K) (unit 2 tail)
+        let layouts: [(usize, usize, u8); 7] = [
+            (0, 16 * 1024, 31),
+            (64 * 1024, 20 * 1024, 32),
+            (192 * 1024, 64 * 1024, 33),
+            (320 * 1024, 28 * 1024, 34),
+            (384 * 1024, 20 * 1024, 35),
+            (448 * 1024, 28 * 1024, 36),
+            (480 * 1024, 16 * 1024, 37),
+        ];
+        for &(off, len, seed) in &layouts {
+            ram[off..off + len].copy_from_slice(&pattern_bytes(len, seed));
+        }
+        let hot_ranges: Vec<(u64, u64)> = layouts
+            .iter()
+            .map(|&(off, len, _)| (off as u64, len as u64))
+            .collect();
+
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) =
+            ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &hot_ranges).unwrap();
+
+        // Confirm all 7 runs were packed into one shared blob with the expected non-zero offsets.
+        let runs = tree.all_runs();
+        assert_eq!(runs.len(), 7);
+        let shared_blob = match runs[0].source {
+            ExtentSource::Blob { blob_id, .. } => blob_id,
+            other => panic!("expected Blob run, got {other:?}"),
+        };
+        let expected_blob_offsets = [
+            0u32,
+            16 * 1024,
+            36 * 1024,
+            100 * 1024,
+            128 * 1024,
+            148 * 1024,
+            176 * 1024,
+        ];
+        for (run, &exp_boff) in runs.iter().zip(&expected_blob_offsets) {
+            assert_eq!(
+                run.source,
+                ExtentSource::Blob {
+                    blob_id: shared_blob,
+                    blob_offset: exp_boff,
+                }
+            );
+        }
+
+        // --- Subcase 1: Warm ONLY unit 0 ([0..64K)) at plan time ---
+        let mut source1 = InMemorySource::new("shared-u0", Arc::clone(&store), unit as u64);
+        source1.warm_unit(shared_blob, 0);
+        let mut plan1 = RamRestorePlan::build(&tree, ram_len as u64, &mut source1).unwrap();
+
+        // Resident pieces must be clipped strictly to Run A, Run B, and Run C's [0..28K) prefix.
+        let resident_summary: Vec<(u64, u64, u64)> = plan1
+            .pieces()
+            .iter()
+            .filter_map(|p| match *p {
+                RamPiece::Resident {
+                    image_offset,
+                    file_offset,
+                    len,
+                    ..
+                } => Some((image_offset, file_offset, len)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resident_summary,
+            vec![
+                (0, 0, 16 * 1024),
+                (64 * 1024, 16 * 1024, 20 * 1024),
+                (192 * 1024, 36 * 1024, 28 * 1024),
+            ]
+        );
+        assert_eq!(
+            plan1.missing_ranges(),
+            vec![
+                (220 * 1024, 36 * 1024),
+                (320 * 1024, 28 * 1024),
+                (384 * 1024, 20 * 1024),
+                (448 * 1024, 28 * 1024),
+                (480 * 1024, 16 * 1024),
+            ]
+        );
+
+        let region1 = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        plan1.apply_resident(&region1).unwrap();
+        let img1 = region1.image();
+        assert_eq!(&img1[0..16 * 1024], &ram[0..16 * 1024]);
+        assert!(img1[16 * 1024..64 * 1024].iter().all(|&b| b == 0));
+        assert_eq!(&img1[64 * 1024..84 * 1024], &ram[64 * 1024..84 * 1024]);
+        assert!(img1[84 * 1024..192 * 1024].iter().all(|&b| b == 0));
+        assert_eq!(&img1[192 * 1024..220 * 1024], &ram[192 * 1024..220 * 1024]);
+        assert!(img1[220 * 1024..ram_len].iter().all(|&b| b == 0));
+
+        let resolver1 =
+            RamRestoreResolver::from_plan(tree.clone(), &plan1, source1, Arc::clone(&region1), 16)
+                .unwrap();
+
+        // Fault one 4 KiB page inside Run F (blob [148K..176K), interior to unit 2 [128K..192K)):
+        // unit 2 extends before Run F (into Run E) and after Run F (into Run G), so on_missing
+        // must place ONLY Run F at [448K..476K) and leave Run E and Run G untouched (zeros).
+        resolver1
+            .on_missing(448 * 1024 + 8192, EXTENT_PAGE_SIZE)
+            .unwrap();
+        let img1 = region1.image();
+        assert_eq!(&img1[448 * 1024..476 * 1024], &ram[448 * 1024..476 * 1024]);
+        assert!(img1[384 * 1024..448 * 1024].iter().all(|&b| b == 0));
+        assert!(img1[476 * 1024..ram_len].iter().all(|&b| b == 0));
+
+        // Fault inside Run C's cold tail ([220K..256K), blob [64K..100K) inside unit 1 [64K..128K)):
+        // clipped_blob_start (64K) > run_blob_start (36K) and unit 1 extends into Run D.
+        resolver1
+            .on_missing(220 * 1024 + 4096, EXTENT_PAGE_SIZE)
+            .unwrap();
+        let img1 = region1.image();
+        assert_eq!(&img1[192 * 1024..256 * 1024], &ram[192 * 1024..256 * 1024]);
+        assert!(img1[320 * 1024..348 * 1024].iter().all(|&b| b == 0));
+
+        // Fault the remaining runs (D, E, G) and verify the entire image matches byte-for-byte.
+        resolver1
+            .resolve_in_order(&[
+                (320 * 1024, EXTENT_PAGE_SIZE),
+                (384 * 1024, EXTENT_PAGE_SIZE),
+                (480 * 1024, EXTENT_PAGE_SIZE),
+            ])
+            .unwrap();
+        assert_eq!(region1.image(), ram);
+
+        // --- Subcase 2: Warm ONLY unit 1 ([64K..128K)) at plan time ---
+        // On Run C (blob [36K..100K)), query_present returns [64K..128K): hit_start (64K) >
+        // cur_blob (36K) and hit_start - run_blob_start == 28K, exercising the missing-prefix
+        // + offset-shifted resident-suffix path in RamRestorePlan::build.
+        let mut source2 = InMemorySource::new("shared-u1", Arc::clone(&store), unit as u64);
+        source2.warm_unit(shared_blob, 1);
+        let region2 = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        let (plan2, resolver2) =
+            RamRestoreResolver::prepare(tree, ram_len as u64, source2, Arc::clone(&region2), 16)
+                .unwrap();
+
+        let resident2: Vec<(u64, u64, u64)> = plan2
+            .pieces()
+            .iter()
+            .filter_map(|p| match *p {
+                RamPiece::Resident {
+                    image_offset,
+                    file_offset,
+                    len,
+                    ..
+                } => Some((image_offset, file_offset, len)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resident2,
+            vec![
+                (220 * 1024, 64 * 1024, 36 * 1024),
+                (320 * 1024, 100 * 1024, 28 * 1024),
+            ]
+        );
+        let img2 = region2.image();
+        assert_eq!(&img2[220 * 1024..256 * 1024], &ram[220 * 1024..256 * 1024]);
+        assert_eq!(&img2[320 * 1024..348 * 1024], &ram[320 * 1024..348 * 1024]);
+        assert!(img2[0..220 * 1024].iter().all(|&b| b == 0));
+
+        // Fault all remaining missing pieces and confirm full equality.
+        for (off, len) in plan2.missing_ranges() {
+            resolver2.on_missing(off, len).unwrap();
+        }
+        assert_eq!(region2.image(), ram);
+    }
+
+    #[test]
+    fn deduplicated_runs_same_blob_and_offset_not_coalesced_and_resolve_independently() {
+        let unit = 64 * 1024usize;
+        let store = Arc::new(MemoryStore::new());
+        // Single 64 KiB blob with distinct slices in [0..16K), [16K..48K), [48K..64K).
+        let mut blob_bytes = vec![0u8; unit];
+        blob_bytes[0..16 * 1024].copy_from_slice(&pattern_bytes(16 * 1024, 41));
+        let shared_slice = pattern_bytes(32 * 1024, 42);
+        blob_bytes[16 * 1024..48 * 1024].copy_from_slice(&shared_slice);
+        blob_bytes[48 * 1024..64 * 1024].copy_from_slice(&pattern_bytes(16 * 1024, 43));
+        let (blob_id, _) = store.put_data(&blob_bytes).unwrap();
+
+        // Two adjacent guest runs [0..32K) and [32K..64K) plus a third at [96K..128K), all
+        // pointing to the exact same (blob_id, blob_offset = 16 KiB).
+        let ram_len = 128 * 1024usize;
+        let leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs: vec![
+                ExtentRun {
+                    guest_offset: 0,
+                    len: 32 * 1024,
+                    source: ExtentSource::Blob {
+                        blob_id,
+                        blob_offset: 16 * 1024,
+                    },
+                },
+                ExtentRun {
+                    guest_offset: 32 * 1024,
+                    len: 32 * 1024,
+                    source: ExtentSource::Blob {
+                        blob_id,
+                        blob_offset: 16 * 1024,
+                    },
+                },
+                ExtentRun {
+                    guest_offset: 96 * 1024,
+                    len: 32 * 1024,
+                    source: ExtentSource::Blob {
+                        blob_id,
+                        blob_offset: 16 * 1024,
+                    },
+                },
+            ],
+        };
+        let (root, _) = store.put_index(&leaf.to_envelope().unwrap()).unwrap();
+        let tree = ExtentTree::load(store.as_ref(), root, ram_len as u64).unwrap();
+
+        let mut expected = vec![0u8; ram_len];
+        expected[0..32 * 1024].copy_from_slice(&shared_slice);
+        expected[32 * 1024..64 * 1024].copy_from_slice(&shared_slice);
+        expected[96 * 1024..128 * 1024].copy_from_slice(&shared_slice);
+
+        // Warm path: PlanBuilder::push_resident MUST NOT coalesce the two adjacent runs!
+        let mut warm_source = InMemorySource::new("dedup-warm", Arc::clone(&store), unit as u64);
+        warm_source.warm_unit(blob_id, 0);
+        let mut warm_plan = RamRestorePlan::build(&tree, ram_len as u64, &mut warm_source).unwrap();
+        let res_pieces: Vec<(u64, u64, u64)> = warm_plan
+            .pieces()
+            .iter()
+            .filter_map(|p| match *p {
+                RamPiece::Resident {
+                    image_offset,
+                    file_offset,
+                    len,
+                    ..
+                } => Some((image_offset, file_offset, len)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            res_pieces,
+            vec![
+                (0, 16 * 1024, 32 * 1024),
+                (32 * 1024, 16 * 1024, 32 * 1024),
+                (96 * 1024, 16 * 1024, 32 * 1024),
+            ]
+        );
+        assert_eq!(warm_plan.resident_pieces(), 3);
+        let warm_region = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        warm_plan.apply_resident(&warm_region).unwrap();
+        assert_eq!(warm_region.image(), expected);
+
+        // Cold path: faulting run 1 places only [0..32K), leaving runs 2 and 3 untouched until
+        // faulted individually.
+        let cold_source = InMemorySource::new("dedup-cold", Arc::clone(&store), unit as u64);
+        let cold_region = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        let (_plan, resolver) = RamRestoreResolver::prepare(
+            tree,
+            ram_len as u64,
+            cold_source,
+            Arc::clone(&cold_region),
+            8,
+        )
+        .unwrap();
+
+        resolver.on_missing(4096, EXTENT_PAGE_SIZE).unwrap();
+        let img = cold_region.image();
+        assert_eq!(&img[0..32 * 1024], &shared_slice[..]);
+        assert!(img[32 * 1024..ram_len].iter().all(|&b| b == 0));
+
+        resolver
+            .on_missing(32 * 1024 + 4096, EXTENT_PAGE_SIZE)
+            .unwrap();
+        let img = cold_region.image();
+        assert_eq!(&img[32 * 1024..64 * 1024], &shared_slice[..]);
+        assert!(img[64 * 1024..ram_len].iter().all(|&b| b == 0));
+
+        resolver
+            .on_missing(96 * 1024 + 8192, EXTENT_PAGE_SIZE)
+            .unwrap();
+        assert_eq!(cold_region.image(), expected);
+    }
+
+    #[test]
+    fn single_on_missing_spans_multiple_units_multiple_runs_and_zero_gap() {
+        let unit = 64 * 1024usize;
+        let store = Arc::new(MemoryStore::new());
+
+        // Blob 1: 128 KiB (2 fetch units) -> Run 1 at guest [0..128K)
+        let b1_data = pattern_bytes(2 * unit, 51);
+        let (b1, _) = store.put_data(&b1_data).unwrap();
+        // Blob 2: 64 KiB -> Run 2 at guest [128K..160K) (immediately adjacent to Run 1!), blob_offset = 16K
+        let b2_data = pattern_bytes(unit, 52);
+        let (b2, _) = store.put_data(&b2_data).unwrap();
+        // Zero gap: guest [160K..224K) (64 KiB)
+        // Blob 3: 64 KiB -> Run 3 at guest [224K..288K), blob_offset = 0
+        let b3_data = pattern_bytes(unit, 53);
+        let (b3, _) = store.put_data(&b3_data).unwrap();
+        // Trailing zero: guest [288K..320K)
+
+        let ram_len = 320 * 1024usize;
+        let leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs: vec![
+                ExtentRun {
+                    guest_offset: 0,
+                    len: (2 * unit) as u64,
+                    source: ExtentSource::Blob {
+                        blob_id: b1,
+                        blob_offset: 0,
+                    },
+                },
+                ExtentRun {
+                    guest_offset: (2 * unit) as u64,
+                    len: 32 * 1024,
+                    source: ExtentSource::Blob {
+                        blob_id: b2,
+                        blob_offset: 16 * 1024,
+                    },
+                },
+                ExtentRun {
+                    guest_offset: 224 * 1024,
+                    len: unit as u64,
+                    source: ExtentSource::Blob {
+                        blob_id: b3,
+                        blob_offset: 0,
+                    },
+                },
+            ],
+        };
+        let (root, _) = store.put_index(&leaf.to_envelope().unwrap()).unwrap();
+        let tree = ExtentTree::load(store.as_ref(), root, ram_len as u64).unwrap();
+
+        let mut expected = vec![0u8; ram_len];
+        expected[0..2 * unit].copy_from_slice(&b1_data);
+        expected[2 * unit..2 * unit + 32 * 1024].copy_from_slice(&b2_data[16 * 1024..48 * 1024]);
+        expected[224 * 1024..288 * 1024].copy_from_slice(&b3_data);
+
+        let source = InMemorySource::new("multi-span", Arc::clone(&store), unit as u64);
+        let region = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        let (_plan, resolver) =
+            RamRestoreResolver::prepare(tree, ram_len as u64, source, Arc::clone(&region), 8)
+                .unwrap();
+
+        // One single on_missing spanning unit 0 + unit 1 of Run 1, adjacent Run 2, the zero gap,
+        // and into Run 3.
+        resolver.on_missing(4096, 260 * 1024).unwrap();
+
+        assert_eq!(region.image(), expected);
+        let c = resolver.counters();
+        assert_eq!(c.faults_resolved, 1);
+        assert_eq!(resolver.first_touch_order(), vec![(4096, 260 * 1024)]);
+        let expected_data_bytes = (2 * unit + 32 * 1024 + unit) as u64;
+        assert_eq!(c.bytes_fetched_by_faults, expected_data_bytes);
+        assert_eq!(c.bytes_mapped + c.bytes_filled, expected_data_bytes);
+    }
+
+    #[test]
+    fn mid_fault_source_and_region_errors_then_clean_retry() {
+        let unit = 64 * 1024usize;
+        let ram = pattern_bytes(2 * unit, 61);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+
+        // --- Subcase A: Source fails mid-fault (on 2nd resolve_range call) ---
+        struct FailOnceOnCallSource {
+            inner: InMemorySource,
+            fail_on_resolve_call: Option<u64>,
+            calls: u64,
+        }
+        impl BlobRangeSource for FailOnceOnCallSource {
+            fn query_present(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                self.inner.query_present(blob_id, offset, len)
+            }
+            fn resolve_range(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                self.calls += 1;
+                if self.fail_on_resolve_call == Some(self.calls) {
+                    self.fail_on_resolve_call = None;
+                    return Err(PagerError::Io(io::Error::other("injected source failure")));
+                }
+                // Return at most one fetch unit per resolve_range so a 2-unit fault makes 2 calls.
+                let capped = len.min(self.inner.unit_bytes - (offset % self.inner.unit_bytes));
+                self.inner.resolve_range(blob_id, offset, capped)
+            }
+        }
+
+        // Wait: on_missing requests [req_blob_start..req_blob_end) for the whole run (2 units),
+        // so use two distinct 1-unit runs so on_missing makes two separate resolve_range calls!
+        let b1_data = pattern_bytes(unit, 62);
+        let b2_data = pattern_bytes(unit, 63);
+        let (b1, _) = store.put_data(&b1_data).unwrap();
+        let (b2, _) = store.put_data(&b2_data).unwrap();
+        let two_run_leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs: vec![
+                ExtentRun {
+                    guest_offset: 0,
+                    len: unit as u64,
+                    source: ExtentSource::Blob {
+                        blob_id: b1,
+                        blob_offset: 0,
+                    },
+                },
+                ExtentRun {
+                    guest_offset: unit as u64,
+                    len: unit as u64,
+                    source: ExtentSource::Blob {
+                        blob_id: b2,
+                        blob_offset: 0,
+                    },
+                },
+            ],
+        };
+        let (two_root, _) = store
+            .put_index(&two_run_leaf.to_envelope().unwrap())
+            .unwrap();
+        let two_tree = ExtentTree::load(store.as_ref(), two_root, (2 * unit) as u64).unwrap();
+
+        let src_a = FailOnceOnCallSource {
+            inner: InMemorySource::new("mid-src-err", Arc::clone(&store), unit as u64),
+            fail_on_resolve_call: Some(2),
+            calls: 0,
+        };
+        let reg_a = Arc::new(MemoryRamRegion::new(2 * unit, EXTENT_PAGE_SIZE));
+        let (_plan_a, res_a) = RamRestoreResolver::prepare(
+            two_tree.clone(),
+            (2 * unit) as u64,
+            src_a,
+            Arc::clone(&reg_a),
+            8,
+        )
+        .unwrap();
+
+        let err = res_a.on_missing(0, (2 * unit) as u64).unwrap_err();
+        assert!(matches!(err, PagerError::Io(_)));
+        // Run 1 succeeded and is in place; run 2 is still zeros; fault did not finish.
+        assert_eq!(&reg_a.image()[0..unit], &b1_data[..]);
+        assert!(reg_a.image()[unit..2 * unit].iter().all(|&b| b == 0));
+        let ca = res_a.counters();
+        assert_eq!(ca.faults_resolved, 0);
+        assert_eq!(ca.bytes_fetched_by_faults, unit as u64);
+        assert_eq!(ca.bytes_mapped, unit as u64);
+        assert!(res_a.first_touch_order().is_empty());
+
+        // Modify a page in run 1 to verify clean retry does NOT re-apply or overwrite run 1.
+        let guest_mod = vec![0xABu8; 4096];
+        reg_a.write_guest_bytes(0, &guest_mod);
+        let ops_before_retry = reg_a.ops().len();
+        res_a.on_missing(0, (2 * unit) as u64).unwrap();
+        assert_eq!(&reg_a.image()[0..4096], &guest_mod[..]);
+        assert_eq!(&reg_a.image()[unit..2 * unit], &b2_data[..]);
+        assert_eq!(reg_a.ops().len(), ops_before_retry + 1);
+        let ca2 = res_a.counters();
+        assert_eq!(ca2.faults_resolved, 1);
+        assert_eq!(ca2.bytes_fetched_by_faults, (2 * unit) as u64);
+        assert_eq!(ca2.bytes_mapped, (2 * unit) as u64);
+
+        // --- Subcase B: Region fails mid-fault (on 2nd map_piece call) ---
+        let src_b = InMemorySource::new("mid-reg-err", Arc::clone(&store), unit as u64);
+        let reg_b = Arc::new(MemoryRamRegion::new(2 * unit, EXTENT_PAGE_SIZE));
+        let (_plan_b, res_b) =
+            RamRestoreResolver::prepare(two_tree, (2 * unit) as u64, src_b, Arc::clone(&reg_b), 8)
+                .unwrap();
+        reg_b.fail_after(1); // Run 1 succeeds, run 2 fails in map_piece.
+
+        let err = res_b.on_missing(0, (2 * unit) as u64).unwrap_err();
+        assert!(matches!(err, PagerError::Io(_)));
+        assert_eq!(&reg_b.image()[0..unit], &b1_data[..]);
+        assert!(reg_b.image()[unit..2 * unit].iter().all(|&b| b == 0));
+        let cb = res_b.counters();
+        assert_eq!(cb.faults_resolved, 0);
+        assert_eq!(cb.bytes_fetched_by_faults, unit as u64);
+        assert_eq!(cb.bytes_mapped, unit as u64);
+
+        // Clean retry must apply ONLY run 2 (proving run 2 was NOT inserted into in_place on Err).
+        let ops_before_retry_b = reg_b.ops().len();
+        res_b.on_missing(0, (2 * unit) as u64).unwrap();
+        assert_eq!(&reg_b.image()[0..unit], &b1_data[..]);
+        assert_eq!(&reg_b.image()[unit..2 * unit], &b2_data[..]);
+        assert_eq!(reg_b.ops().len(), ops_before_retry_b + 1);
+        let cb2 = res_b.counters();
+        assert_eq!(cb2.faults_resolved, 1);
+        assert_eq!(cb2.bytes_fetched_by_faults, (2 * unit) as u64);
+        assert_eq!(cb2.bytes_mapped, (2 * unit) as u64);
+
+        // --- Subcase C: Region fails on the very first unit, then retry succeeds ---
+        let src_c = InMemorySource::new("first-reg-err", Arc::clone(&store), unit as u64);
+        let reg_c = Arc::new(MemoryRamRegion::new(2 * unit, EXTENT_PAGE_SIZE));
+        let (_plan_c, res_c) =
+            RamRestoreResolver::prepare(tree, (2 * unit) as u64, src_c, Arc::clone(&reg_c), 8)
+                .unwrap();
+        reg_c.fail_after(0);
+        assert!(matches!(res_c.on_missing(0, 4096), Err(PagerError::Io(_))));
+        assert!(reg_c.image().iter().all(|&b| b == 0));
+        res_c.on_missing(0, 4096).unwrap();
+        assert_eq!(&reg_c.image()[0..unit], &ram[0..unit]);
+    }
+
+    #[test]
+    fn rejects_non_covering_and_zero_length_spans_in_build_and_on_missing() {
+        let dir = TempDir::new("bad-spans");
+        let blob_path = dir.0.join("blob.bin");
+        let blob_data = pattern_bytes(64 * 1024, 71);
+        fs::write(&blob_path, &blob_data).unwrap();
+
+        let store = Arc::new(MemoryStore::new());
+        let (blob_id, _) = store.put_data(&blob_data).unwrap();
+        // Single 16 KiB run at blob_offset = 16 KiB (blob range [16K..32K)).
+        let leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs: vec![ExtentRun {
+                guest_offset: 0,
+                len: 16 * 1024,
+                source: ExtentSource::Blob {
+                    blob_id,
+                    blob_offset: 16 * 1024,
+                },
+            }],
+        };
+        let (root, _) = store.put_index(&leaf.to_envelope().unwrap()).unwrap();
+        let tree = ExtentTree::load(store.as_ref(), root, 16 * 1024).unwrap();
+
+        struct FixedSpanSource {
+            path: PathBuf,
+            total_len: u64,
+            query_span: Option<(u64, u64)>,
+            resolve_span: (u64, u64),
+        }
+        impl BlobRangeSource for FixedSpanSource {
+            fn query_present(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                match self.query_span {
+                    None => Ok(None),
+                    Some((present_offset, present_len)) => Ok(Some(ResolvedRange {
+                        file: File::open(&self.path)?,
+                        present_offset,
+                        present_len,
+                        total_len: self.total_len,
+                    })),
+                }
+            }
+            fn resolve_range(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                let (present_offset, present_len) = self.resolve_span;
+                Ok(ResolvedRange {
+                    file: File::open(&self.path)?,
+                    present_offset,
+                    present_len,
+                    total_len: self.total_len,
+                })
+            }
+        }
+
+        // build() rejects zero-length, non-overlapping (before/after), and overflowing spans.
+        for bad_query in [
+            (16 * 1024, 0),     // zero-length
+            (0, 16 * 1024),     // strictly before [16K..32K)
+            (32 * 1024, 4096),  // strictly after [16K..32K)
+            (u64::MAX - 8, 16), // overflowing end
+        ] {
+            let mut src = FixedSpanSource {
+                path: blob_path.clone(),
+                total_len: blob_data.len() as u64,
+                query_span: Some(bad_query),
+                resolve_span: (0, 0),
+            };
+            let err = RamRestorePlan::build(&tree, 16 * 1024, &mut src).unwrap_err();
+            assert!(
+                matches!(err, PagerError::Protocol(_)),
+                "build should reject query span {bad_query:?}, got {err:?}"
+            );
+        }
+
+        // on_missing() rejects zero-length, non-covering (starts after / ends before), and
+        // overflowing spans for a fault on [4K..12K) (blob range [20K..28K)).
+        for bad_resolve in [
+            (20 * 1024, 0),         // zero-length
+            (24 * 1024, 8192),      // starts after req_blob_start (20K)
+            (16 * 1024, 8192),      // ends at 24K < req_blob_end (28K)
+            (0, 16 * 1024),         // completely disjoint before
+            (32 * 1024, 16 * 1024), // completely disjoint after
+            (u64::MAX - 8, 16),     // overflowing end
+        ] {
+            let src = FixedSpanSource {
+                path: blob_path.clone(),
+                total_len: blob_data.len() as u64,
+                query_span: None,
+                resolve_span: bad_resolve,
+            };
+            let region = Arc::new(MemoryRamRegion::new(16 * 1024, EXTENT_PAGE_SIZE));
+            let (_plan, resolver) =
+                RamRestoreResolver::prepare(tree.clone(), 16 * 1024, src, region, 8).unwrap();
+            let err = resolver.on_missing(4096, 8192).unwrap_err();
+            assert!(
+                matches!(err, PagerError::Protocol(_)),
+                "on_missing should reject resolve span {bad_resolve:?}, got {err:?}"
+            );
+        }
     }
 }
