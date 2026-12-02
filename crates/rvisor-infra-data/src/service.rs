@@ -40,7 +40,7 @@ use crate::proto::{
     negotiate_data_version,
 };
 use crate::queue::{FrozenQueue, QueueObject};
-use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
+use crate::raft_log::{DataRaftStateMachine, RaftDataLog, Stopped};
 use crate::replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth, RemoteRegionPool};
 use crate::ring::{AsyncRingWaiter, FrozenRing, MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
@@ -886,6 +886,8 @@ pub struct DataService {
     cfg: DataServiceConfig,
     durable_timing: DurableTimingCounters,
     log: Arc<dyn DataLog>,
+    /// Only the Raft actor's private service has a local stop latch.
+    pub(crate) actor_stop: Option<Arc<OnceLock<Stopped>>>,
     spiller: BlobSpiller,
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
@@ -918,6 +920,8 @@ pub struct DataService {
 impl DataService {
     /// Open or initialize a [`DataService`], restoring any compacted state snapshot and replaying
     /// all committed tail records from `log`.
+    /// For a node running [`DataRaftStateMachine`], bind its log with [`RaftDataLog::from_node`].
+    /// The generic adapter cannot report a stopped state machine.
     pub fn open(
         cfg: DataServiceConfig,
         log: Arc<dyn DataLog>,
@@ -937,6 +941,7 @@ impl DataService {
             cfg,
             durable_timing: DurableTimingCounters::default(),
             log,
+            actor_stop: None,
             spiller,
             clock,
             catalog: RwLock::new(CatalogState {
@@ -988,6 +993,8 @@ impl DataService {
     /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
     ///
     /// `RaftDataLog` handles quorum consensus and `InstallSnapshot` transfer natively.
+    /// For a node running [`DataRaftStateMachine`], bind its log with [`RaftDataLog::from_node`].
+    /// The generic adapter cannot report a stopped state machine.
     pub fn with_raft_log<L: ReplicatedLog + ?Sized + 'static>(
         cfg: DataServiceConfig,
         raft_log: Arc<RaftDataLog<L>>,
@@ -1011,6 +1018,8 @@ impl DataService {
     }
 
     /// Construct a [`DataService`] backed by any generic [`ReplicatedLog`] implementation.
+    /// For a node running [`DataRaftStateMachine`], bind its log with [`RaftDataLog::from_node`].
+    /// The generic adapter cannot report a stopped state machine.
     pub fn from_replicated_log<L: ReplicatedLog + ?Sized + 'static>(
         cfg: DataServiceConfig,
         log: Arc<L>,
@@ -2278,7 +2287,11 @@ impl DataService {
             BlobSpiller,
         ) -> Result<AsyncRingWaiter, E>,
     {
-        if self.log.is_replicated() && (flags & FLAG_STALE_OK) == 0 {
+        // Opening the serving service has already initialized the node's shared stop handle.
+        // A stopped fetch goes through dispatch so a handoff can run on the connection worker.
+        if self.log.is_replicated()
+            && ((flags & FLAG_STALE_OK) == 0 || self.log.check_state().is_err())
+        {
             return Ok(Ok(TryRingFetch::FallbackToWorker));
         }
         let mut r = BinReader::new(payload);
@@ -2409,7 +2422,7 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
-        if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
+        if !self.log.is_replicated() {
             return self.dispatch_frame_inner(
                 conn_id,
                 caller,
@@ -2422,10 +2435,15 @@ impl DataService {
         }
         // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
         // object) was judged on local state, which a deposed leader may hold stale.
-        CONFIRMED.set(false);
-        let (res, payload) =
+        let mutation = is_replicated_mutating_opcode(opcode);
+        if mutation {
+            CONFIRMED.set(false);
+        }
+        let (mut res, payload) =
             self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
-        if !CONFIRMED.get()
+        let confirmed = mutation && CONFIRMED.get();
+        if mutation
+            && !confirmed
             && !matches!(
                 res,
                 Err(DataError::NotLeader { .. } | DataError::Draining(_))
@@ -2433,6 +2451,17 @@ impl DataService {
             && let Err(err) = self.log.linearize_barrier()
         {
             out.clear();
+            res = Err(err);
+        }
+        if let Err(stop) = self.log.check_state() {
+            out.clear();
+            let err = match res {
+                Err(err) if confirmed && err.outcome_unknown() => err,
+                Ok(()) if confirmed => {
+                    DataError::Timeout(format!("request may have committed: {stop}"))
+                }
+                _ => stop,
+            };
             return (Err(err), payload);
         }
         (res, payload)
@@ -6298,7 +6327,7 @@ impl DataService {
                     w.write_str(subscriber_id);
                     w.write_u64(delivery_id);
                     self.commit_wal_bytes(w.as_slice())?;
-                    fut.commit_subscriber(subscriber_id.to_owned(), delivery_id);
+                    fut.commit_subscriber(subscriber_id.to_owned(), delivery_id)?;
                     (delivery_id, false)
                 }
             }
@@ -6610,6 +6639,13 @@ impl DataService {
         total
     }
 
+    fn check_snapshot_state(&self) -> Result<(), DataError> {
+        match &self.actor_stop {
+            Some(stopped) => stopped.get().map_or(Ok(()), |stop| Err(stop.error.clone())),
+            None => self.log.check_state(),
+        }
+    }
+
     /// Capture a point-in-time frozen snapshot of the full durable catalog, all logged primitive
     /// bodies, and the session table with O(1) `Arc::clone` payload handles.
     ///
@@ -6621,6 +6657,15 @@ impl DataService {
     /// backing [`BlobStore`] retaining those blobs until [`FrozenDataSnapshot::encode`] finishes
     /// (guaranteed for `DataRaftStateMachine`'s private non-GC `MemoryStore`).
     pub fn capture_frozen_snapshot(
+        &self,
+        last_applied_index: u64,
+        last_applied_term: LeaderTerm,
+    ) -> Result<FrozenDataSnapshot, DataError> {
+        self.check_snapshot_state()?;
+        self.capture_snapshot_state(last_applied_index, last_applied_term)
+    }
+
+    pub(crate) fn capture_snapshot_state(
         &self,
         last_applied_index: u64,
         last_applied_term: LeaderTerm,
@@ -6741,6 +6786,7 @@ impl DataService {
     /// Replace this service's catalog and primitive state from a snapshot produced by
     /// [`Self::encode_snapshot`], returning `(last_applied_index, last_applied_term)`.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+        self.check_snapshot_state()?;
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let (idx, term) = self.restore_snapshot_unlocked(bytes)?;
         *applied_guard = idx;
@@ -6966,6 +7012,9 @@ impl DataService {
         match cmd {
             WAL_CMD_CREATE_OBJECT => {
                 let object_id = r.read_u64()?;
+                let next_object_id = object_id
+                    .checked_add(1)
+                    .ok_or_else(|| DataError::InvalidFrame("object ID has no successor".into()))?;
                 let req = CreateOrOpenReq::decode(&mut r)?;
                 let read_token = r.read_u128()?;
                 let write_token = r.read_u128()?;
@@ -6981,9 +7030,7 @@ impl DataService {
                 let ephemeral = req.name.is_empty();
                 let session_id = if ephemeral { req.session_id } else { 0 };
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                if object_id >= cat.next_object_id {
-                    cat.next_object_id = object_id + 1;
-                }
+                cat.next_object_id = cat.next_object_id.max(next_object_id);
                 if cat.by_id.contains_key(&object_id) {
                     return Ok(());
                 }
@@ -7156,6 +7203,9 @@ impl DataService {
                 let first_seq = r.read_u64()?;
                 let expire_at_ms = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
+                first_seq.checked_add(count as u64).ok_or_else(|| {
+                    DataError::InvalidFrame("queue sequence range overflows".into())
+                })?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
@@ -7271,7 +7321,8 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
-                    let _ = d.merge_delta(deltas, &self.spiller);
+                    d.merge_delta(deltas, &self.spiller)
+                        .map_err(WalApplyError::Storage)?;
                 }
             }
             WAL_CMD_DICT_TX => {
@@ -7426,7 +7477,8 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
-                    f.replay_subscriber(subscriber_id, delivery_id);
+                    f.replay_subscriber(subscriber_id, delivery_id)
+                        .map_err(WalApplyError::Rejected)?;
                 }
             }
             WAL_CMD_FUTURE_ACK => {

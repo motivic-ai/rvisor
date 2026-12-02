@@ -99,6 +99,12 @@ pub struct DataLogEntry {
 
 /// Abstract append-only replicated log mirroring `rvisor-infra-log::raft::ReplicatedLog`.
 pub trait DataLog: Send + Sync {
+    /// Check whether this member's state machine can still serve requests.
+    /// After open, direct ring responders also use this check on the connection thread.
+    fn check_state(&self) -> Result<(), DataError> {
+        Ok(())
+    }
+
     /// Append a single serialized state-machine command and return its 1-based index.
     fn append(&self, payload: &[u8]) -> Result<u64, DataError>;
 

@@ -1653,8 +1653,24 @@ mod undecodable {
         drop(wal);
         check_open(Arc::new(open()), index);
     }
-    #[test]
-    fn replay_retries_a_blob_write_error() {
+
+    fn append_create(wal: &LocalWalDataLog, id: u64, kind: ObjectKind) {
+        let mut w = BinWriter::new();
+        w.write_u8(1);
+        w.write_u64(id);
+        let mut req = CreateOrOpenReq::named(kind, "ns", format!("object-{id}"));
+        req.consistency = Consistency::Regional;
+        req.durable_default = true;
+        req.encode(&mut w);
+        w.write_u128(0);
+        w.write_u128(0);
+        wal.append(w.as_slice()).unwrap();
+    }
+
+    fn replay_with_store_failure(
+        kind: ObjectKind,
+        prepare: impl FnOnce(&LocalWalDataLog, &mut BinWriter),
+    ) -> (TempDirGuard, DataService) {
         let dir = TempDirGuard::new("wal-blob-error");
         let root = dir.path().join("blobs");
         let store = rvisor_blob::LocalDirStore::open(&root).unwrap();
@@ -1669,12 +1685,10 @@ mod undecodable {
             Arc::new(ManualClock::new(0)),
         )
         .unwrap();
+        append_create(&wal, 1, kind);
+        svc.sync_from_log().unwrap();
         let mut record = BinWriter::new();
-        record.write_u8(3);
-        record.write_u64(1);
-        record.write_u32(1);
-        record.write_u8(0);
-        record.write_bytes(b"value");
+        prepare(&wal, &mut record);
         let index = wal.append(record.as_slice()).unwrap();
         let backup = dir.path().join("backup");
         fs::rename(&root, &backup).unwrap();
@@ -1687,5 +1701,74 @@ mod undecodable {
         fs::remove_file(&root).unwrap();
         fs::rename(backup, &root).unwrap();
         assert_eq!(svc.sync_from_log().unwrap(), index);
+        (dir, svc)
+    }
+
+    fn dispatch(svc: &DataService, opcode: rvisor_infra_data::Opcode, body: Vec<u8>) -> Vec<u8> {
+        let mut out = BinWriter::new();
+        svc.dispatch_frame(opcode, 0, 1, body, &mut out).0.unwrap();
+        out.into_vec()
+    }
+
+    #[test]
+    fn replay_retries_a_blob_write_error() {
+        use rvisor_infra_data::{BinReader, Opcode};
+        let (_dir, svc) = replay_with_store_failure(ObjectKind::Ring, |wal, record| {
+            append_create(wal, 2, ObjectKind::Counter);
+            let mut add = BinWriter::new();
+            add.write_u8(12);
+            add.write_u64(2);
+            add.write_i64(1);
+            wal.append(add.as_slice()).unwrap();
+            record.write_u8(3);
+            record.write_u64(1);
+            record.write_u32(1);
+            record.write_u8(0);
+            record.write_bytes(b"value");
+        });
+        let counter = dispatch(&svc, Opcode::CounterGet, 2u64.to_le_bytes().to_vec());
+        assert_eq!(i64::from_le_bytes(counter.try_into().unwrap()), 1);
+        let mut fetch = BinWriter::new();
+        fetch.write_u64(1);
+        fetch.write_str("");
+        fetch.write_u64(0);
+        fetch.write_u32(10);
+        fetch.write_u32(0);
+        fetch.write_u32(0);
+        let page = dispatch(&svc, Opcode::RingFetch, fetch.into_vec());
+        let mut r = BinReader::new(&page);
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_u32().unwrap(), 1);
+        assert_eq!(r.read_u64().unwrap(), 0);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"value");
+        r.finish().unwrap();
+    }
+
+    #[test]
+    fn replay_retries_dict_delta_after_blob_write_error() {
+        use rvisor_infra_data::{BinReader, Opcode};
+        let (_dir, svc) = replay_with_store_failure(ObjectKind::Dict, |_, record| {
+            record.write_u8(9);
+            record.write_u64(1);
+            record.write_u32(1);
+            record.write_bytes(b"key");
+            record.write_u8(0);
+            record.write_u64(100);
+            record.write_u32(0);
+            record.write_u32(2);
+            record.write_bytes(b"value");
+        });
+        let mut get = BinWriter::new();
+        get.write_u64(1);
+        get.write_u32(1);
+        get.write_bytes(b"key");
+        let page = dispatch(&svc, Opcode::DictGet, get.into_vec());
+        let mut r = BinReader::new(&page);
+        assert_eq!(r.read_u32().unwrap(), 1);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        r.read_u64().unwrap();
+        assert_eq!(r.read_bytes_slice().unwrap(), b"value");
+        r.finish().unwrap();
     }
 }

@@ -26,12 +26,13 @@ use crate::service::{
 };
 use crate::util::ManualClock;
 
+type StateCheck = Box<dyn Fn(bool) -> Result<(), DataError> + Send + Sync>;
 type SnapshotProvider = Box<dyn Fn() -> Result<(u64, Vec<u8>), DataError> + Send + Sync>;
 type CompactionStatusProvider = Box<dyn Fn() -> (u64, u64, u64) + Send + Sync>;
 type EstimatedSnapshotBytesProvider = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
-struct Stopped {
-    error: DataError,
+pub(crate) struct Stopped {
+    pub(crate) error: DataError,
     transfer_term: AtomicU64,
 }
 
@@ -87,19 +88,21 @@ impl DataRaftStateMachine {
             region_id,
             ..DataServiceConfig::default()
         };
-        let state = DataService::open(
+        let mut state = DataService::open(
             cfg,
             Arc::new(LocalWalDataLog::in_memory()),
             Arc::new(MemoryStore::new()),
             Arc::new(ManualClock::new(0)),
         )
         .expect("in-memory state machine DataService init cannot fail");
+        let stopped = Arc::default();
+        state.actor_stop = Some(Arc::clone(&stopped));
         Self {
             state,
             last_applied_index: 0,
             last_applied_term: LeaderTerm(0),
             applied_bytes: Arc::new(AtomicU64::new(0)),
-            stopped: Arc::default(),
+            stopped,
             #[cfg(test)]
             truncate_record: None,
         }
@@ -134,9 +137,6 @@ impl DataRaftStateMachine {
     /// Capture a point-in-time [`FrozenDataSnapshot`] with O(1) `Arc::clone` payload handles so
     /// encoding and CRC32C can run off the Raft actor thread.
     pub fn capture_frozen_snapshot(&self) -> Result<FrozenDataSnapshot, DataError> {
-        if let Some(stop) = self.stopped.get() {
-            return Err(stop.error.clone());
-        }
         self.state
             .capture_frozen_snapshot(self.last_applied_index, self.last_applied_term)
     }
@@ -207,9 +207,6 @@ impl StateMachine for DataRaftStateMachine {
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if let Some(stop) = self.stopped.get() {
-            return Err(stop.error.to_string());
-        }
         let (applied_idx, applied_term) = self
             .state
             .restore_snapshot(bytes)
@@ -231,7 +228,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     log: Arc<L>,
     peer_addrs: RwLock<HashMap<NodeId, String>>,
     snapshot_provider: Option<SnapshotProvider>,
-    state_check: Option<Box<dyn Fn() -> Result<(), DataError> + Send + Sync>>,
+    state_check: Option<StateCheck>,
     compaction_status_provider: Option<CompactionStatusProvider>,
     estimated_snapshot_bytes_provider: Option<EstimatedSnapshotBytesProvider>,
 }
@@ -251,6 +248,8 @@ impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
 
 impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
     /// Wrap any [`ReplicatedLog`] replica as a [`DataLog`].
+    /// A node running [`DataRaftStateMachine`] must use [`RaftDataLog::from_node`].
+    /// The generic log cannot report a stopped state machine.
     pub fn new(log: Arc<L>) -> Self {
         Self {
             log,
@@ -334,8 +333,10 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         self.log.kill();
     }
 
-    fn check_state(&self) -> Result<(), DataError> {
-        self.state_check.as_ref().map_or(Ok(()), |check| check())
+    fn check_state_and_transfer(&self) -> Result<(), DataError> {
+        self.state_check
+            .as_ref()
+            .map_or(Ok(()), |check| check(true))
     }
 
     fn resolve_leader_addr(&self, leader_hint: Option<NodeId>) -> String {
@@ -472,7 +473,7 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
         });
         let state_node = Arc::clone(&node);
         let stopped = OnceLock::new();
-        let state_check = Box::new(move || {
+        let state_check = Box::new(move |attempt_transfer| {
             let shared = match stopped.get() {
                 Some(shared) => shared,
                 None => {
@@ -484,7 +485,7 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
             };
             if let Some(stop) = shared.get() {
                 let term = state_node.leader_term().0;
-                if state_node.is_leader() && stop.claim_transfer(term) {
+                if attempt_transfer && state_node.is_leader() && stop.claim_transfer(term) {
                     let _ = state_node.transfer_leadership(None, Duration::from_secs(1));
                 }
                 return Err(stop.error.clone());
@@ -519,13 +520,19 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
 }
 
 impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
+    fn check_state(&self) -> Result<(), DataError> {
+        self.state_check
+            .as_ref()
+            .map_or(Ok(()), |check| check(false))
+    }
+
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
         self.check_leader()?;
         let receipt = self
             .log
             .propose(payload.to_vec())
             .map_err(|e| self.map_propose_error(e))?;
-        self.check_state()
+        self.check_state_and_transfer()
             .map_err(|err| DataError::Timeout(format!("proposal committed: {err}")))?;
         Ok(receipt.index)
     }
@@ -539,7 +546,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .log
             .propose_batch(payloads.to_vec())
             .map_err(|e| self.map_propose_error(e))?;
-        self.check_state()
+        self.check_state_and_transfer()
             .map_err(|err| DataError::Timeout(format!("batch committed: {err}")))?;
         Ok(receipts.into_iter().map(|r| r.index).collect())
     }
@@ -549,7 +556,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .log
             .replay_from(from_index)
             .map_err(|e| self.map_raft_error(e))?;
-        self.check_state()?;
+        self.check_state_and_transfer()?;
         Ok(entries
             .into_iter()
             .map(|e| DataLogEntry {
@@ -592,7 +599,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn check_leader(&self) -> Result<(), DataError> {
-        self.check_state()?;
+        self.check_state_and_transfer()?;
         if self.log.is_leader() {
             Ok(())
         } else {
@@ -606,12 +613,12 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         } else {
             self.read_index()
         };
-        self.check_state()?;
+        self.check_state_and_transfer()?;
         index
     }
 
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
-        self.check_state()?;
+        self.check_state_and_transfer()?;
         match &self.snapshot_provider {
             Some(provider) => Ok(Some(provider()?)),
             None => Ok(None),

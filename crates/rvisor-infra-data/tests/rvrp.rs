@@ -985,3 +985,87 @@ fn stale_ok_direct_parked_ring_fetch_reaps_on_replicated_follower() {
     assert_eq!(got[&5], Err(RpcStatus::Cancelled as u32));
     assert!(got[&7].is_ok());
 }
+
+#[test]
+fn undecodable_member_refuses_ready_and_parked_direct_ring_fetches() {
+    use rvisor_infra_data::DataRaftStateMachine;
+    use rvisor_infra_log::raft::{
+        BoundRaftNode, ClusterConfig, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
+    };
+    let bound = BoundRaftNode::bind_ephemeral().unwrap();
+    let cfg = RaftConfig::new(
+        1,
+        ClusterConfig::voters_only(vec![(1, bound.addr)]),
+        WalDurability::InMemory,
+        None,
+    );
+    let node =
+        Arc::new(RaftNode::spawn(cfg, DataRaftStateMachine::default(), Some(bound)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !node.is_leader() || node.read_index().is_err() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let svc = DataService::from_raft_node(
+        DataServiceConfig::default(),
+        node.clone(),
+        HashMap::new(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(SystemClock::new()),
+    )
+    .unwrap();
+    let server = start(svc);
+    let mut c = connect(&server);
+    let ring = create(&mut c, ObjectKind::Ring, "direct");
+    let mut items = BinWriter::new();
+    items.write_u64(ring);
+    items.write_u32(2);
+    items.write_bytes(b"prefix");
+    items.write_bytes(b"second");
+    call(&mut c, Opcode::RingAppend, items.as_slice(), false).unwrap();
+    let fetch = |from, wait| {
+        let mut w = BinWriter::new();
+        w.write_u64(ring);
+        w.write_str("");
+        w.write_u64(from);
+        w.write_u32(1);
+        w.write_u32(0);
+        w.write_u32(wait);
+        w.into_vec()
+    };
+
+    let mut raw = RawConn::connect(&server);
+    raw.open(
+        1,
+        Opcode::RingFetch,
+        FLAG_STALE_OK,
+        &fetch(ring_tail(&mut c, ring), 2000),
+    );
+    // The same connection parses this ping only after registering the waiter.
+    raw.frame(FRAME_PING, 0, 0, 0, 42, &[]);
+    raw.send();
+    let (ack, _) = raw.read();
+    assert_eq!(
+        (ack.frame_type, ack.flags & FLAG_ACK),
+        (FRAME_PING, FLAG_ACK)
+    );
+
+    let bad = node.propose(vec![255]).unwrap().index;
+    let ready = c
+        .call_unary_slice(
+            method_id(Opcode::RingFetch),
+            &fetch(0, 0),
+            &CallOptions::default().with_stale_ok(true),
+        )
+        .map(<[u8]>::to_vec)
+        .map_err(from_rpc_error);
+    let parked = raw.replies(&[1], false).remove(&1).unwrap();
+    assert!(
+        ready.is_err() && parked.is_err(),
+        "ready {ready:?}, parked {parked:?}"
+    );
+    assert!(
+        matches!(ready, Err(DataError::Draining(ref msg)) if msg.contains(&format!("index {bad}:")))
+    );
+    assert_eq!(parked, Err(RpcStatus::Draining as u32));
+}

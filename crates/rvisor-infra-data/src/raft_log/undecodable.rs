@@ -8,9 +8,13 @@ fn create_counter(min: Option<i64>, max: Option<i64>, consistency: Consistency) 
     req.min_val = min;
     req.max_val = max;
     req.consistency = consistency;
+    create_record(1, req)
+}
+
+fn create_record(id: u64, req: CreateOrOpenReq) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.write_u8(1);
-    w.write_u64(1);
+    w.write_u64(id);
     req.encode(&mut w);
     w.write_u128(0);
     w.write_u128(0);
@@ -71,8 +75,28 @@ fn malformed_fields_freeze_the_prefix_and_all_snapshot_paths() {
         assert_eq!(sm.last_applied_term(), LeaderTerm(1));
         assert_eq!(sm.applied_bytes(), lock.len() as u64);
         assert_eq!(
-            sm.service().encode_snapshot(5, LeaderTerm(1)).unwrap(),
+            sm.service()
+                .capture_snapshot_state(5, LeaderTerm(1))
+                .unwrap()
+                .encode()
+                .unwrap(),
             previous
+        );
+        check_reason(
+            &sm.service()
+                .encode_snapshot(7, LeaderTerm(2))
+                .unwrap_err()
+                .to_string(),
+            7,
+            reason,
+        );
+        check_reason(
+            &sm.service()
+                .restore_snapshot(&previous)
+                .unwrap_err()
+                .to_string(),
+            7,
+            reason,
         );
         check_reason(&sm.encode_snapshot().unwrap_err(), 7, reason);
         assert!(sm.begin_async_snapshot().is_none());
@@ -302,14 +326,219 @@ fn snapshot_request_on_stopped_leader_attempts_handoff() {
     wait_for(|| (node.is_leader() && node.read_index().is_ok()).then_some(()));
     let index = node.propose(vec![255]).unwrap().index;
     let log = RaftDataLog::from_node(node.clone());
+    let stop = node.query_state(|sm| sm.stopped.clone()).unwrap();
+    check_reason(
+        &log.check_state().unwrap_err().to_string(),
+        index,
+        "unknown WAL command",
+    );
+    assert_eq!(stop.get().unwrap().transfer_term.load(Ordering::Relaxed), 0);
     check_reason(
         &log.state_snapshot().unwrap_err().to_string(),
         index,
         "unknown WAL command",
     );
-    let stop = node.query_state(|sm| sm.stopped.clone()).unwrap();
     assert_eq!(
         stop.get().unwrap().transfer_term.load(Ordering::Relaxed),
         node.leader_term().0
     );
+}
+
+fn create_kind(kind: ObjectKind, id: u64) -> Vec<u8> {
+    create_record(id, CreateOrOpenReq::named(kind, "ns", "object"))
+}
+
+fn stops_at_second_record(kind: ObjectKind, record: &[u8], reason: &str) {
+    let mut sm = DataRaftStateMachine::default();
+    assert!(sm.apply(1, LeaderTerm(1), &create_kind(kind, 1)).is_empty());
+    let response = sm.apply(2, LeaderTerm(2), record);
+    assert_eq!(response.first(), Some(&1));
+    check_reason(std::str::from_utf8(&response[1..]).unwrap(), 2, reason);
+    assert_eq!(sm.apply(3, LeaderTerm(2), &[255]), response);
+    assert_eq!(sm.last_applied_index(), 1);
+    assert_eq!(sm.last_applied_term(), LeaderTerm(1));
+}
+
+#[test]
+fn blob_reference_requires_a_valid_tag() {
+    for tag in [0x01, 0x02, 0x11] {
+        let mut w = BinWriter::new();
+        w.write_u8(3);
+        w.write_u64(1);
+        w.write_u32(1);
+        w.write_u8(1);
+        w.write_u8(tag);
+        w.write_raw(&[0; 32]);
+        w.write_u32(1);
+        if tag == 0x01 {
+            let mut sm = DataRaftStateMachine::default();
+            sm.apply(1, LeaderTerm(1), &create_kind(ObjectKind::Ring, 1));
+            assert!(sm.apply(2, LeaderTerm(2), w.as_slice()).is_empty());
+            assert_eq!(sm.last_applied_index(), 2);
+        } else {
+            stops_at_second_record(ObjectKind::Ring, w.as_slice(), "blob_tag");
+        }
+    }
+}
+
+#[test]
+fn create_requires_representable_successor() {
+    stops_at_second_record(
+        ObjectKind::Counter,
+        &create_kind(ObjectKind::Ring, u64::MAX),
+        "object ID",
+    );
+}
+
+#[test]
+fn future_requires_representable_delivery_successor() {
+    let mut w = BinWriter::new();
+    w.write_u8(18);
+    w.write_u64(1);
+    w.write_str("subscriber");
+    w.write_u64(u64::MAX);
+    let mut sm = DataRaftStateMachine::default();
+    assert!(
+        sm.apply(1, LeaderTerm(1), &create_kind(ObjectKind::Future, 1))
+            .is_empty()
+    );
+    let previous = sm.service().encode_snapshot(1, LeaderTerm(1)).unwrap();
+    let response = sm.apply(2, LeaderTerm(1), w.as_slice());
+    assert_eq!(response.first(), Some(&1));
+    assert!(
+        std::str::from_utf8(&response[1..])
+            .unwrap()
+            .contains("delivery ID")
+    );
+    assert_eq!(sm.last_applied_index(), 2);
+    assert_eq!(
+        sm.service().encode_snapshot(1, LeaderTerm(1)).unwrap(),
+        previous
+    );
+    assert!(
+        sm.apply(3, LeaderTerm(1), &create_kind(ObjectKind::Ring, 2))
+            .is_empty()
+    );
+}
+
+#[test]
+fn queue_requires_representable_end_sequence() {
+    let mut w = BinWriter::new();
+    w.write_u8(25);
+    w.write_u64(1);
+    w.write_u64(u64::MAX);
+    w.write_u64(0);
+    w.write_u32(1);
+    w.write_u8(0);
+    w.write_bytes(b"item");
+    stops_at_second_record(ObjectKind::Queue, w.as_slice(), "sequence");
+}
+
+fn serving_ring() -> (Node, Arc<DataService>) {
+    let node = nodes(1, &[]).pop().unwrap();
+    wait_for(|| (node.is_leader() && node.read_index().is_ok()).then_some(()));
+    node.propose(create_kind(ObjectKind::Ring, 1)).unwrap();
+    let svc = service(Arc::new(RaftDataLog::from_node(node.clone())));
+    (node, Arc::new(svc))
+}
+
+#[test]
+fn serving_snapshots_refuse_the_failed_index() {
+    let (node, svc) = serving_ring();
+    let term = node.leader_term();
+    let replacement = svc.encode_snapshot(node.applied_index() + 2, term).unwrap();
+    let bad = node.propose(vec![255]).unwrap().index;
+    let capture = svc
+        .capture_frozen_snapshot(node.applied_index(), term)
+        .map(drop);
+    let encode = svc.encode_snapshot(node.applied_index(), term).map(drop);
+    let restore = svc.restore_snapshot(&replacement);
+    assert!(
+        capture.is_err() && encode.is_err() && restore.is_err(),
+        "capture {capture:?}, encode {encode:?}, restore {restore:?}"
+    );
+    for err in [
+        capture.unwrap_err(),
+        encode.unwrap_err(),
+        restore.unwrap_err(),
+    ] {
+        check_reason(&err.to_string(), bad, "unknown WAL command");
+    }
+}
+
+#[test]
+fn parked_dispatch_refuses_a_stop_after_admission() {
+    let (node, svc) = serving_ring();
+    let mut w = BinWriter::new();
+    w.write_u64(1);
+    w.write_str("");
+    w.write_u64(0);
+    w.write_u32(1);
+    w.write_u32(0);
+    w.write_u32(2000);
+    let waiter = std::thread::spawn({
+        let svc = svc.clone();
+        move || {
+            let mut out = BinWriter::new();
+            let (result, _) = svc.dispatch_frame(Opcode::RingFetch, 0, 41, w.into_vec(), &mut out);
+            (result, out.into_vec())
+        }
+    });
+    wait_for(|| (svc.inflight_streams_with_id(41) == 1).then_some(()));
+    let bad = node.propose(vec![255]).unwrap().index;
+    wait_for(|| waiter.is_finished().then_some(()));
+    let (result, body) = waiter.join().unwrap();
+    check_reason(&result.unwrap_err().to_string(), bad, "unknown WAL command");
+    assert!(body.is_empty());
+}
+
+#[test]
+fn dispatch_keeps_a_stopped_proposal_ambiguous() {
+    let node = nodes(1, &counter_command(12, 7)).pop().unwrap();
+    wait_for(|| (node.is_leader() && node.read_index().is_ok()).then_some(()));
+    node.propose(create_counter(None, None, Consistency::Global))
+        .unwrap();
+    let svc = service(Arc::new(RaftDataLog::from_node(node.clone())));
+    let mut w = BinWriter::new();
+    w.write_u64(1);
+    w.write_i64(7);
+    let mut out = BinWriter::new();
+    let err = svc
+        .dispatch_frame(Opcode::CounterAdd, 0, 1, w.into_vec(), &mut out)
+        .0
+        .unwrap_err();
+    assert!(err.outcome_unknown(), "{err}");
+    check_reason(&err.to_string(), node.last_index(), "truncated");
+}
+
+#[test]
+fn parked_subscription_reports_ambiguous_commit_after_stop() {
+    let node = nodes(1, &[]).pop().unwrap();
+    wait_for(|| (node.is_leader() && node.read_index().is_ok()).then_some(()));
+    node.propose(create_kind(ObjectKind::Future, 1)).unwrap();
+    let svc = Arc::new(service(Arc::new(RaftDataLog::from_node(node.clone()))));
+    let mut w = BinWriter::new();
+    w.write_u64(1);
+    w.write_u128(0);
+    w.write_str("subscriber");
+    w.write_u32(2000);
+    let waiter = std::thread::spawn({
+        let svc = svc.clone();
+        move || {
+            svc.dispatch_frame(
+                Opcode::FutureSubscribe,
+                0,
+                42,
+                w.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        }
+    });
+    wait_for(|| (svc.inflight_streams_with_id(42) == 1).then_some(()));
+    let bad = node.propose(vec![255]).unwrap().index;
+    wait_for(|| waiter.is_finished().then_some(()));
+    let err = waiter.join().unwrap().unwrap_err();
+    assert!(err.outcome_unknown(), "{err}");
+    check_reason(&err.to_string(), bad, "unknown WAL command");
 }
