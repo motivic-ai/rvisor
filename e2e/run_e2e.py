@@ -1462,8 +1462,15 @@ def run_m3_tier(
             started.append(clone)
             if clone.id in (plain.id, kept.id):
                 raise AssertionError(f"a clone of a terminated job's snapshot took its id: {clone.id}")
+
+            # Terminating a paused sandbox ends it too: what was resumable no longer is.
+            paused = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+            started.append(paused)
+            paused.pause()
+            paused.terminate(grace_ms=0)
+            refusals += refused(paused, snapshotted=True)
             return (
-                f"terminated={plain.id},{kept.id}: resume refused ({', '.join(refusals)}); "
+                f"terminated={plain.id},{kept.id},{paused.id}: resume refused ({', '.join(refusals)}); "
                 f"the snapshot of {kept.id} starts {clone.id}"
             )
         finally:

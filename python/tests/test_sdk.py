@@ -717,6 +717,16 @@ class _MockControlPlane:
                             if sb is None:
                                 self._send_json(404, {"error": "not_found", "message": "missing resume target"})
                                 return
+                            if sb["state"] != "stopped":
+                                self._send_json(
+                                    409,
+                                    {
+                                        "error": "resume_conflict",
+                                        "message": f"job {jid} is {sb['state']}, not stopped",
+                                    },
+                                    force_close=force_close,
+                                )
+                                return
                             sb["state"] = "running"
                             sb["attempt"] = sb.get("attempt", 1) + 1
                             sb.pop("exit", None)
@@ -1541,9 +1551,11 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             term2 = sb1.terminate()
             self.assertEqual(term2.status, TerminateOutcome.ALREADY_EXITED)
 
-            resumed = rvisor.Sandbox.resume(sb1.id)
-            self.assertEqual(resumed.id, sb1.id)
-            self.assertEqual(resumed.state, "running")
+            # Termination is final for the id: only a stopped sandbox is resumed.
+            with self.assertRaises(rvisor.ApiError) as final:
+                rvisor.Sandbox.resume(sb1.id)
+            self.assertEqual((final.exception.status, final.exception.code), (409, "resume_conflict"))
+            self.assertEqual(sb1.status().state, "exited")
 
             # 404 raises NotFoundError.
             with self.assertRaises(rvisor.NotFoundError) as ctx:
