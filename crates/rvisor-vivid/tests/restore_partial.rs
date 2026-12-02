@@ -293,10 +293,12 @@ fn build_fail_touch_guest_elf(target_addr: u64) -> Vec<u8> {
 }
 
 fn boot_and_save_guest(elf: &[u8], ram_path: &Path) -> Vec<u8> {
-    let mut orig = StopOnDrop(
-        X86_64Machine::start(make_cfg(MIN_RAM_BYTES), &mut Cursor::new(elf))
-            .expect("start setup guest"),
-    );
+    boot_and_save_guest_on(make_cfg(MIN_RAM_BYTES), elf, ram_path)
+}
+
+fn boot_and_save_guest_on(config: MachineConfig, elf: &[u8], ram_path: &Path) -> Vec<u8> {
+    let mut orig =
+        StopOnDrop(X86_64Machine::start(config, &mut Cursor::new(elf)).expect("start setup guest"));
     assert!(
         orig.0.wait_serial(b"R", Instant::now() + DEADLINE),
         "setup guest did not emit ready marker"
@@ -947,12 +949,26 @@ fn emit_store32(code: &mut Vec<u8>, addr: u64, val: u32) {
 
 const TX_TEXT: &[u8; 4] = b"tx-1";
 
-/// Hand-assembled guest that drives the console as a driver would. It maps the console's
-/// registers (the boot page tables stop at 1 GiB), readies both queues with one transmit chain
-/// whose buffer is at `buf_addr`, emits `R` and waits on `[SEG_BASE + TRIGGER_OFF]`. Then it
-/// makes the chain available, notifies the device and spins. After the wait it does not touch
-/// the buffer's page.
-fn build_console_tx_guest_elf(buf_addr: u64) -> Vec<u8> {
+/// What the hand-assembled virtio guest drives: the device in virtio-mmio slot `slot`, with
+/// `queues` queues, each three pages at [`queue_base`] (descriptors, available ring, used
+/// ring). `stores` are the descriptors and buffers it writes before it waits; queue `notify`
+/// is the one it then makes available, with descriptor 0 as the head, and notifies.
+struct VirtioGuest<'a> {
+    slot: u32,
+    queues: u32,
+    notify: u32,
+    stores: &'a [(u64, u32)],
+}
+
+const fn queue_base(queue: u32) -> u64 {
+    READ_BASE + queue as u64 * 0x3000
+}
+
+/// Hand-assembled guest that drives one virtio device as a driver would. It maps the device's
+/// registers (the boot page tables stop at 1 GiB), readies the queues, writes `stores`, emits
+/// `R` and waits on `[SEG_BASE + TRIGGER_OFF]`. Then it makes one chain available, notifies the
+/// device and spins. After the wait it touches the available ring and the registers only.
+fn build_virtio_guest_elf(guest: &VirtioGuest<'_>) -> Vec<u8> {
     use rvisor_vivid::mmio::{
         REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_QUEUE_DESC_LOW, REG_QUEUE_DEVICE_LOW,
         REG_QUEUE_DRIVER_LOW, REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_READY, REG_QUEUE_SEL,
@@ -960,12 +976,10 @@ fn build_console_tx_guest_elf(buf_addr: u64) -> Vec<u8> {
     };
     use rvisor_vivid::x86_64::layout::{PDPT_ADDR, virtio_mmio_addr};
 
-    // Each queue: descriptors, available ring, used ring, a page apart.
-    const RX_DESC: u64 = READ_BASE;
-    const TX_DESC: u64 = READ_BASE + 0x3000;
     const PAGE_DIRECTORY: u64 = READ_BASE + 0x6000;
+    assert!(guest.queues <= 2 && guest.notify < guest.queues);
 
-    let regs = virtio_mmio_addr(0).expect("console slot").raw();
+    let regs = virtio_mmio_addr(guest.slot).expect("device slot").raw();
     let mut code = Vec::new();
 
     // One present, writable 2 MiB page for the registers, under a page directory of its own.
@@ -988,9 +1002,10 @@ fn build_console_tx_guest_elf(buf_addr: u64) -> Vec<u8> {
         (REG_DRIVER_FEATURES, 1),
         (REG_STATUS, driver | STATUS_FEATURES_OK),
     ];
-    for (queue, desc) in [(console::RX_QUEUE, RX_DESC), (console::TX_QUEUE, TX_DESC)] {
+    for queue in 0..guest.queues {
+        let desc = queue_base(queue);
         writes.extend([
-            (REG_QUEUE_SEL, queue as u32),
+            (REG_QUEUE_SEL, queue),
             (REG_QUEUE_NUM, 8),
             (REG_QUEUE_DESC_LOW, desc as u32),
             (REG_QUEUE_DRIVER_LOW, (desc + 0x1000) as u32),
@@ -1002,11 +1017,9 @@ fn build_console_tx_guest_elf(buf_addr: u64) -> Vec<u8> {
     for (offset, val) in writes {
         emit_store32(&mut code, regs + offset, val);
     }
-
-    // Descriptor 0 of the transmit queue is the buffer; the ring's entries are all 0.
-    emit_store32(&mut code, TX_DESC, buf_addr as u32);
-    emit_store32(&mut code, TX_DESC + 8, TX_TEXT.len() as u32);
-    emit_store32(&mut code, buf_addr, u32::from_le_bytes(*TX_TEXT));
+    for &(addr, val) in guest.stores {
+        emit_store32(&mut code, addr, val);
+    }
 
     emit_serial_imm(&mut code, b'R');
     emit_mov_r64_imm64(&mut code, 0xbb, SEG_BASE + TRIGGER_OFF as u64);
@@ -1014,29 +1027,33 @@ fn build_console_tx_guest_elf(buf_addr: u64) -> Vec<u8> {
     code.extend_from_slice(&[0x84, 0xc0]); // test al, al
     code.extend_from_slice(&[0x74, 0xfa]); // jz -6
 
-    emit_mov_r64_imm64(&mut code, 0xbb, TX_DESC + 0x1000 + 2); // the available ring's index
+    // The available ring's index: its entries are all 0, so the chain is descriptor 0's.
+    emit_mov_r64_imm64(&mut code, 0xbb, queue_base(guest.notify) + 0x1000 + 2);
     code.extend_from_slice(&[0x66, 0xc7, 0x03, 0x01, 0x00]); // mov word [rbx], 1
-    emit_store32(&mut code, regs + REG_QUEUE_NOTIFY, console::TX_QUEUE as u32);
+    emit_store32(&mut code, regs + REG_QUEUE_NOTIFY, guest.notify);
     code.extend_from_slice(&[0xeb, 0xfe]); // jmp -2
 
     wrap_single_segment_elf(&code)
 }
 
-/// The guest hands the console a transmit buffer in a missing page and does not touch the page
-/// itself, so the device thread is the one that reaches it. When the resolver supplies the page
-/// the console sends the bytes. When the resolver fails the machine ends with
-/// `MachineExit::DeviceError` for the console's slot, carrying the platform error, and nothing is
-/// sent.
-#[test]
-fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
-    if !require_kvm() {
-        return;
-    }
-
+/// Boots `guest` on a machine of `config`, saves it at its wait, and restores it twice with
+/// the page at `FAIL_ADDR` missing. The guest hands the device a queue buffer in that page and
+/// does not touch the page itself, so the device's thread is the one that reaches it.
+///
+/// With a resolver that supplies the page, `served` checks the device did its work. With one
+/// that fails, the machine must end with `MachineExit::DeviceError` for the device's slot,
+/// carrying the platform error, and `refused` checks the device did none.
+fn device_thread_reaches_a_missing_page(
+    tag: &str,
+    config: &dyn Fn() -> MachineConfig,
+    guest: &VirtioGuest<'_>,
+    served: &dyn Fn(&mut X86_64Machine),
+    refused: &dyn Fn(&mut X86_64Machine),
+) {
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("device-thread");
+    let tmp = TempDir::new(tag);
     let img_path = tmp.path().join("ram.img");
-    let state = boot_and_save_guest(&build_console_tx_guest_elf(FAIL_ADDR), &img_path);
+    let state = boot_and_save_guest_on(config(), &build_virtio_guest_elf(guest), &img_path);
     let img_file = Arc::new(File::open(&img_path).expect("open ram.img"));
 
     for fail in [false, true] {
@@ -1044,38 +1061,34 @@ fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
         let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
         let asked_cb = Arc::clone(&asked);
         let missing = [(FAIL_ADDR, ps)];
-        let Some(prepared) =
-            restore_partial_or_skip(make_cfg(MIN_RAM_BYTES), &state, &missing, move |handle| {
+        let Some(prepared) = restore_partial_or_skip(config(), &state, &missing, move |handle| {
+            handle
+                .map_piece(0, img_p.as_fd(), 0, FAIL_ADDR)
+                .map_err(io::Error::other)?;
+            handle
+                .map_piece(
+                    FAIL_ADDR + ps,
+                    img_p.as_fd(),
+                    FAIL_ADDR + ps,
+                    MIN_RAM_BYTES - (FAIL_ADDR + ps),
+                )
+                .map_err(io::Error::other)?;
+            Ok(move |image_offset: u64, len: u64| {
+                asked_cb.lock().expect("asked lock").push(image_offset);
+                if fail {
+                    return Err(io::Error::other("injected missing-page fetch failure"));
+                }
                 handle
-                    .map_piece(0, img_p.as_fd(), 0, FAIL_ADDR)
-                    .map_err(io::Error::other)?;
-                handle
-                    .map_piece(
-                        FAIL_ADDR + ps,
-                        img_p.as_fd(),
-                        FAIL_ADDR + ps,
-                        MIN_RAM_BYTES - (FAIL_ADDR + ps),
-                    )
-                    .map_err(io::Error::other)?;
-                Ok(move |image_offset: u64, len: u64| {
-                    asked_cb.lock().expect("asked lock").push(image_offset);
-                    if fail {
-                        return Err(io::Error::other("injected missing-page fetch failure"));
-                    }
-                    handle
-                        .map_piece(image_offset, img_p.as_fd(), image_offset, len)
-                        .map_err(io::Error::other)
-                })
+                    .map_piece(image_offset, img_p.as_fd(), image_offset, len)
+                    .map_err(io::Error::other)
             })
-        else {
+        }) else {
             return;
         };
 
-        let mut machine = StopOnDrop(prepared.start().expect("start console guest"));
-        let console = machine.0.console_output();
-        let sent = console.wait_for(TX_TEXT, Instant::now() + DEADLINE);
+        let mut machine = StopOnDrop(prepared.start().expect("start the restored guest"));
         if !fail {
-            assert!(sent, "the console did not send the buffer");
+            served(&mut machine.0);
             assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
             assert_eq!(machine.0.stop(), MachineExit::Stopped);
             continue;
@@ -1089,14 +1102,171 @@ fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
         assert_eq!(
             exit,
             MachineExit::DeviceError {
-                device: 0,
+                device: guest.slot,
                 error: PlatformError::Backend(14),
             }
         );
-        assert!(!sent && console.snapshot().is_empty());
         assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
+        refused(&mut machine.0);
         assert_eq!(machine.0.stop(), exit);
     }
+}
+
+/// The console's transmit buffer is in the missing page: supplied, the console sends the
+/// bytes; refused, the machine ends at the console's thread and nothing was sent.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
+    if !require_kvm() {
+        return;
+    }
+    let tx = queue_base(console::TX_QUEUE as u32);
+    let guest = VirtioGuest {
+        slot: 0,
+        queues: 2,
+        notify: console::TX_QUEUE as u32,
+        stores: &[
+            (tx, FAIL_ADDR as u32),
+            (tx + 8, TX_TEXT.len() as u32),
+            (FAIL_ADDR, u32::from_le_bytes(*TX_TEXT)),
+        ],
+    };
+    device_thread_reaches_a_missing_page(
+        "device-thread-console",
+        &|| make_cfg(MIN_RAM_BYTES),
+        &guest,
+        &|machine| {
+            assert!(
+                machine
+                    .console_output()
+                    .wait_for(TX_TEXT, Instant::now() + DEADLINE),
+                "the console did not send the buffer"
+            );
+        },
+        &|machine| assert!(machine.console_output().snapshot().is_empty()),
+    );
+}
+
+/// The agent channel has a loop of its own. Its transmit buffer is in the missing page:
+/// supplied, the bytes reach the host's end of the channel; refused, the machine ends at the
+/// channel's thread.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_at_the_agent_channels_thread() {
+    use std::io::Read;
+
+    if !require_kvm() {
+        return;
+    }
+    let tx = queue_base(console::TX_QUEUE as u32);
+    let guest = VirtioGuest {
+        slot: 1,
+        queues: 2,
+        notify: console::TX_QUEUE as u32,
+        stores: &[
+            (tx, FAIL_ADDR as u32),
+            (tx + 8, TX_TEXT.len() as u32),
+            (FAIL_ADDR, u32::from_le_bytes(*TX_TEXT)),
+        ],
+    };
+    device_thread_reaches_a_missing_page(
+        "device-thread-agent",
+        &|| MachineConfig {
+            agent_channel: Some(Default::default()),
+            ..make_cfg(MIN_RAM_BYTES)
+        },
+        &guest,
+        &|machine| {
+            let mut host = machine
+                .take_agent_channel()
+                .expect("the channel's host end");
+            host.set_read_timeout(Some(DEADLINE)).expect("read timeout");
+            let mut got = [0u8; 4];
+            host.read_exact(&mut got)
+                .expect("the agent channel did not send the buffer");
+            assert_eq!(&got, TX_TEXT);
+        },
+        // The machine closes the channel's host end when it ends.
+        &|_| {},
+    );
+}
+
+/// A block request's header is in the missing page: supplied, the device reads the first
+/// sector into the guest's buffer; refused, the machine ends at the block device's thread.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_at_the_block_devices_thread() {
+    const DATA: u64 = READ_BASE + 0x7000;
+    const STATUS: u64 = DATA + 0x1000;
+    const SECTOR: usize = 512;
+
+    if !require_kvm() {
+        return;
+    }
+    let tmp = TempDir::new("device-thread-block-disk");
+    let disk_path = tmp.path().join("disk.img");
+    let sector: Vec<u8> = (0..SECTOR).map(|i| (i % 251) as u8 + 1).collect();
+    fs::write(&disk_path, [sector.as_slice(), &[0u8; 7 * SECTOR]].concat()).expect("write disk");
+
+    // The header (a read of sector 0: sixteen bytes of zero), 512 bytes for the device to
+    // write, and the status byte. Only the header is in the missing page.
+    let desc = queue_base(0);
+    let guest = VirtioGuest {
+        slot: 1,
+        queues: 1,
+        notify: 0,
+        stores: &[
+            (desc, FAIL_ADDR as u32),
+            (desc + 8, 16),
+            (desc + 12, 0x0001_0001), // NEXT, next = 1
+            (desc + 16, DATA as u32),
+            (desc + 24, SECTOR as u32),
+            (desc + 28, 0x0002_0003), // NEXT | WRITE, next = 2
+            (desc + 32, STATUS as u32),
+            (desc + 40, 1),
+            (desc + 44, 0x0000_0002), // WRITE
+            (STATUS, 0xff),
+        ],
+    };
+    device_thread_reaches_a_missing_page(
+        "device-thread-block",
+        &|| {
+            let file = File::open(&disk_path).expect("open disk");
+            let backend = FileBlockBackend::new(file).expect("FileBlockBackend::new");
+            MachineConfig {
+                root_disk: Some(
+                    Block::new(Box::new(backend) as Box<dyn BlockBackend>, true, 16)
+                        .expect("Block::new"),
+                ),
+                ..make_cfg(MIN_RAM_BYTES)
+            }
+        },
+        &guest,
+        &|machine| {
+            let deadline = Instant::now() + DEADLINE;
+            let mut status = [0xffu8];
+            while status[0] == 0xff {
+                assert!(Instant::now() < deadline, "the block device did not answer");
+                thread::sleep(Duration::from_millis(2));
+                machine
+                    .read_guest_memory(GuestAddress(STATUS), &mut status)
+                    .expect("read the status byte");
+            }
+            assert_eq!(status[0], 0, "the request's status");
+            let mut data = vec![0u8; SECTOR];
+            machine
+                .read_guest_memory(GuestAddress(DATA), &mut data)
+                .expect("read the data buffer");
+            assert!(
+                data == sector,
+                "the first sector was not read into the buffer"
+            );
+        },
+        &|machine| {
+            let mut status = [0u8];
+            machine
+                .read_guest_memory(GuestAddress(STATUS), &mut status)
+                .expect("read the status byte");
+            assert_eq!(status[0], 0xff, "the request was answered");
+        },
+    );
 }
 
 /// Refuses empty, misaligned, out-of-image, and overlapping `missing` ranges before KVM is opened
