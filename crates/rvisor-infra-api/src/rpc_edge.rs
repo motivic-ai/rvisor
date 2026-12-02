@@ -437,7 +437,11 @@ impl ApiRpcHandler {
                         memory_mib,
                         exit_code: exit.map_or(0, |e| e.exit_code),
                         exit_count,
-                        name: normalized_name.unwrap_or_default(),
+                        name: self
+                            .state
+                            .aliases
+                            .alias_for_job(effective_tenant_id, outcome.job_id)
+                            .unwrap_or_default(),
                         last_snapshot: [0; 32],
                         exit_reason: to_rpc_exit_reason(exit.map(|e| e.reason)),
                     }

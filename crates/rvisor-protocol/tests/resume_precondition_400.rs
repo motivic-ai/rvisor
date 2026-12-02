@@ -55,8 +55,9 @@ fn base_create_request() -> JobCreateRequest {
             CreateMode::Create,
             JobTier::OnDemand,
             PreemptionOutcome::Move,
-            false,
-        ),
+            true,
+        )
+        .with_sensitive(true),
         policy_id: 7,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,

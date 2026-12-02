@@ -1380,12 +1380,17 @@ def run_m3_tier(
     def case_stop_snapshot_and_resume() -> str:
         sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
         job_id = sb.id
-        terminated = False
+
+        def same_job(what: str, got: str) -> None:
+            if got != job_id:
+                raise AssertionError(f"{what} changed job_id: {got} != {job_id}")
+
         try:
             snap = sb.pause()
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid stop snapshot: {snap}")
             status = sb.status()
+            same_job("status", sb.id)
             if status.state != "stopped":
                 raise AssertionError(
                     f"expected state='stopped' after stop snapshot, got {status.state!r}"
@@ -1396,24 +1401,20 @@ def run_m3_tier(
                 )
             if sb.resume(wait_ready=True) is not sb or sb.state == "stopped":
                 raise AssertionError(f"handle failed to resume in place: {sb!r}")
+            same_job("resume by handle", sb.id)
             sb.pause()
             with rvisor.Client(os.environ.get("RVISOR_RPC_URL") or None) as client:
-                resumed = rvisor.Sandbox.resume(sb.id, client=client, wait_ready=True)
-                try:
-                    if resumed.id != job_id:
-                        raise AssertionError(f"resume changed job_id: {resumed.id} != {job_id}")
-                    if resumed.state != "running":
-                        raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
-                    return (
-                        f"stopped={sb.id} (last_snapshot={snap.manifest_digest[:12]}...) "
-                        f"-> resumed={resumed.id} (state={resumed.state})"
-                    )
-                finally:
-                    resumed.terminate()
-                    terminated = resumed.id == job_id
+                resumed = rvisor.Sandbox.resume(job_id, client=client, wait_ready=True)
+                same_job("resume by id", resumed.id)
+                if resumed.state != "running":
+                    raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
+                return (
+                    f"stopped={job_id} (last_snapshot={snap.manifest_digest[:12]}...) "
+                    f"-> resumed={resumed.id} (state={resumed.state})"
+                )
         finally:
-            if not terminated:
-                sb.terminate()
+            with rvisor.Client() as cleanup:
+                cleanup.terminate_sandbox(job_id)
 
     def case_terminate_is_final() -> str:
         """A terminated job is not started again under its id, by id or by handle (#2122),

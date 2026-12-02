@@ -119,7 +119,7 @@ fields = [
   { name = "exit_code", ty = "i32" },
   { name = "exit_count", ty = "u64" },
   { name = "name", ty = "string" },
-  # The job's last stop snapshot; all zero when it has none.
+  # The job's last stop snapshot, or all zero if absent or unknown.
   { name = "last_snapshot", ty = "bytes32" },
   { name = "exit_reason", ty = "SandboxExitReason" },
 ]
@@ -175,7 +175,7 @@ fields = [
 name = "RestoreSandboxResponse"
 fields = [
   { name = "deduplicated", ty = "bool" },
-  { name = "sandbox", ty = "SandboxRecord" },
+  { name = "sandbox", ty = "SandboxRecord" }, # If the API cannot read the job after accepting the restore, this record reflects what it knew then and last_snapshot is all zero regardless of any snapshot recorded since.
 ]
 
 # `Fork` keeps the sandbox running; `Stop` stops it once the snapshot commits.

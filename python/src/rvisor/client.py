@@ -593,7 +593,11 @@ class Client(WorkflowsMixin):
         disk_mib: int | None = None,
         sensitive: bool | None = None,
     ) -> SandboxInfo:
-        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`."""
+        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`.
+
+        If the API cannot read the sandbox after accepting a resume or clone, the returned info
+        reflects what it knew at acceptance and a later `get_sandbox` gives the current snapshot.
+        """
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         mode_enum = CreateMode.coerce(mode)
         runtime_enum: JobRuntime | None = None

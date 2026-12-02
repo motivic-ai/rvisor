@@ -443,6 +443,8 @@ impl Client {
     ///
     /// Automatically generates a fresh 16-byte `request_id` if none was set on `req`,
     /// sending it both in the JSON payload and as the `Idempotency-Key` header.
+    /// If the API cannot read the sandbox after accepting a resume or clone, the returned info
+    /// reflects what it knew at acceptance and a later [`Self::get_sandbox`] gives the current snapshot.
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
         req.validate()?;
         let request_id = req.request_id.unwrap_or_else(generate_request_id);

@@ -32,9 +32,9 @@ use rvisor_protocol::{
     WorkerMessage,
 };
 use rvisor_rpc::edge::{
-    EdgeServiceClient, GetSandboxRequest, JobTier as RpcTier, ListSandboxesRequest,
-    PreemptionOutcome as RpcPreemption, RestoreMode, RestoreSandboxRequest, SandboxState,
-    SnapshotMode as RpcSnapshotMode, SnapshotSandboxRequest,
+    CreateSandboxRequest, EdgeServiceClient, GetSandboxRequest, JobTier as RpcTier,
+    ListSandboxesRequest, PreemptionOutcome as RpcPreemption, RestoreMode, RestoreSandboxRequest,
+    SandboxExitReason, SandboxState, SnapshotMode as RpcSnapshotMode, SnapshotSandboxRequest,
 };
 use rvisor_rpc::{CallOptions, ClientConn, ClientConnectConfig, StatusCode};
 
@@ -1770,6 +1770,27 @@ impl InterceptingLogServer {
     fn set_hook(&self, hook: Option<OnLogMsg>) {
         *self.on_msg.lock().unwrap() = hook;
     }
+
+    fn on_query_after_wait(
+        &self,
+        during_wait: impl Fn(&SharedShardLog, JobId) + Send + Sync + 'static,
+        query: OnLogMsg,
+    ) {
+        let waited = AtomicBool::new(false);
+        self.set_hook(Some(Box::new(move |log, msg| {
+            match msg {
+                ControlMessage::WaitReady { job_id, .. } => {
+                    during_wait(log, *job_id);
+                    waited.store(true, Ordering::Relaxed);
+                }
+                ControlMessage::QueryJob { .. } if waited.load(Ordering::Relaxed) => {
+                    return query(log, msg);
+                }
+                _ => {}
+            }
+            InterceptAction::Pass
+        })));
+    }
 }
 
 impl Drop for InterceptingLogServer {
@@ -1840,16 +1861,36 @@ fn clone_request() -> RestoreSandboxRequest {
 #[test]
 fn rvrp_accepted_restore_survives_a_dropped_status_read() {
     let stack = Stack::start();
-    let source = stack.create_running(
-        r#"{"tier":"spot","preemption_outcome":"stop","cpu_millis":1500,"memory_mib":300}"#,
-    );
-    let (status, body) = stack.post(
-        &format!("/v1/sandboxes/{source}/snapshot"),
-        r#"{"mode":"stop"}"#,
-    );
-    assert_eq!(status, 200, "{body}");
     let (server, _api, client) = restore_front(&stack, false);
     let opts = CallOptions::default().with_deadline(Duration::from_secs(5));
+    let created = client
+        .create_sandbox(
+            &CreateSandboxRequest {
+                request_id: [0x30; 16],
+                spec_digest: [0; 32],
+                image_digest: [0; 32],
+                tier: RpcTier::Spot,
+                preemption: RpcPreemption::Stop,
+                wait_ready: false,
+                cpu_millis: 1500,
+                memory_mib: 300,
+                name: "Anchor".into(),
+            },
+            &opts,
+        )
+        .unwrap();
+    let source = JobId::new(created.job_shard, created.job_seq);
+    stack.run(source, 1);
+    client
+        .snapshot_sandbox(
+            &SnapshotSandboxRequest {
+                job_shard: source.shard,
+                job_seq: source.sequence,
+                mode: RpcSnapshotMode::Stop,
+            },
+            &opts,
+        )
+        .unwrap();
     let restore = |req: &RestoreSandboxRequest| {
         server.on_query_after_append(Box::new(|_, _| InterceptAction::DropConn));
         let reply = client.restore_sandbox(req, &opts);
@@ -1868,7 +1909,7 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
         manifest_digest: [0; 32],
         tier: RpcTier::OnDemand,
         preemption: RpcPreemption::Move,
-        name: "Resume".into(),
+        name: String::new(),
         ..clone_request()
     };
     for req in [&clone, &resume] {
@@ -1879,11 +1920,13 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
         let incarnation = stack.log.query_job(job).incarnation;
         assert_eq!(stack.log.list_jobs().len(), 2);
         if req.mode == RestoreMode::Clone {
+            assert_eq!(record.name, "clone");
             assert_ne!(job, source);
             assert_eq!(incarnation, 1);
             assert_eq!(record.preemption, RpcPreemption::Terminate);
             assert_eq!((record.cpu_millis, record.memory_mib), (750, 256));
         } else {
+            assert_eq!(record.name, "anchor");
             assert_eq!(job, source);
             assert_eq!(incarnation, 2);
             assert_eq!(record.preemption, RpcPreemption::Stop);
@@ -1891,7 +1934,6 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
         }
         assert_eq!(record.tier, RpcTier::Spot);
         assert_eq!(record.state, SandboxState::Pending);
-        assert_eq!(record.name, req.name.to_ascii_lowercase());
         let get = GetSandboxRequest {
             job_shard: job.shard,
             job_seq: job.sequence,
@@ -1902,18 +1944,10 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
     assert_eq!(stack.log.query_job(source).incarnation, 2);
     assert_eq!(stack.log.list_jobs().len(), 2);
 
-    let appended = AtomicBool::new(false);
-    server.set_hook(Some(Box::new(move |log, msg| {
-        match msg {
-            ControlMessage::AppendCreate { .. } => appended.store(true, Ordering::Relaxed),
-            ControlMessage::WaitReady { job_id, .. } => run_job(log, *job_id, 1),
-            ControlMessage::QueryJob { .. } if appended.load(Ordering::Relaxed) => {
-                return InterceptAction::DropConn;
-            }
-            _ => {}
-        }
-        InterceptAction::Pass
-    })));
+    server.on_query_after_wait(
+        |log, job| run_job(log, job, 1),
+        Box::new(|_, _| InterceptAction::DropConn),
+    );
     let waited = RestoreSandboxRequest {
         request_id: [0x32; 16],
         wait_ready: true,
@@ -1924,6 +1958,52 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
     assert_eq!(ready.state, SandboxState::Running);
     assert_eq!(ready.worker_id, WORKER);
     assert_eq!(stack.log.list_jobs().len(), 3);
+
+    server.on_query_after_wait(
+        |log, job_id| {
+            run_job(log, job_id, 9);
+            log.append_exit(
+                TERM,
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id,
+                    reason: ExitReason::Killed,
+                    worker_id: WORKER,
+                    epoch: PlacementEpoch(9),
+                    attempt: Attempt(1),
+                    exit_code: 137,
+                    exited_at_unix_ms: 2_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+            )
+            .unwrap();
+        },
+        Box::new(|_, _| InterceptAction::DropConn),
+    );
+    let killed = client
+        .restore_sandbox(
+            &RestoreSandboxRequest {
+                request_id: [0x33; 16],
+                ..waited
+            },
+            &opts,
+        )
+        .unwrap()
+        .sandbox;
+    server.set_hook(None);
+    assert_eq!(killed.state, SandboxState::Exited);
+    assert_eq!(killed.exit_reason, SandboxExitReason::Killed);
+    assert_eq!((killed.exit_code, killed.exit_count), (137, 1));
+    assert_eq!(
+        (killed.worker_id, killed.attempt, killed.epoch),
+        (WORKER, 1, 9)
+    );
+    let get = GetSandboxRequest {
+        job_shard: killed.job_shard,
+        job_seq: killed.job_seq,
+    };
+    assert_eq!(killed, client.get_sandbox(&get, &opts).unwrap());
 }
 
 #[test]
@@ -1933,7 +2013,7 @@ fn rvrp_tenant_restore_checks_the_owner_and_reads_again_after_waiting() {
     let (server, _api, client) = restore_front(&stack, true);
     let opts = CallOptions::with_auth(KEY_A).with_deadline(Duration::from_secs(5));
     let mut req = clone_request();
-    server.on_query_after_append(Box::new(|log, msg| {
+    let foreign_owner = |log: &SharedShardLog, msg: &ControlMessage| {
         let mut reply = log.handle_control_message(msg.clone()).unwrap();
         if let ControlMessage::QueryJobReply {
             create_request: Some(create),
@@ -1943,24 +2023,30 @@ fn rvrp_tenant_restore_checks_the_owner_and_reads_again_after_waiting() {
             create.tenant_id = TENANT_B;
         }
         InterceptAction::Reply(Box::new(reply))
-    }));
+    };
+    server.on_query_after_append(Box::new(foreign_owner));
     assert_eq!(
         client.restore_sandbox(&req, &opts).unwrap_err().code,
         StatusCode::NotFound
     );
     assert_eq!(stack.log.list_jobs().len(), 2);
 
-    server.set_hook(Some(Box::new(move |_, msg| {
-        if let ControlMessage::WaitReady { job_id, .. } = msg {
-            stack.run(*job_id, 1);
-        }
-        InterceptAction::Pass
-    })));
+    server.on_query_after_wait(
+        |log, job| run_job(log, job, 1),
+        Box::new(|_, _| InterceptAction::Pass),
+    );
     req.wait_ready = true;
     let reply = client.restore_sandbox(&req, &opts).unwrap();
     assert!(reply.deduplicated);
     assert_eq!(reply.sandbox.state, SandboxState::Running);
     assert_eq!(reply.sandbox.worker_id, WORKER);
+
+    req.request_id = [0x32; 16];
+    server.on_query_after_wait(|log, job| run_job(log, job, 1), Box::new(foreign_owner));
+    assert_eq!(
+        client.restore_sandbox(&req, &opts).unwrap_err().code,
+        StatusCode::NotFound
+    );
 }
 
 struct InterceptingStack {
