@@ -22,11 +22,12 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     DNS_TYPE_A, DnsMessage, EgressBlock, EgressPolicy, HostSocketUplink, HostUplinkConfig,
-    HostUplinkStats, InMemoryAliasDirectory, InMemoryLocationDirectory, NicPort, RateLimits,
-    SandboxRegistration, SharedMemNicPort, ShmNicError, Switch, SwitchConfig, SystemMonotonicClock,
-    UdpTunnelTransport, UpstreamResolver, WardenNicDriver, WardenShmNicPump, build_dns_query,
+    HostUplinkStats, InMemoryAliasDirectory, InMemoryLocationDirectory, NicPort, RCODE_NOERROR,
+    RCODE_NXDOMAIN, RateLimits, SandboxRegistration, SharedMemNicPort, ShmNicError, Switch,
+    SwitchConfig, SystemMonotonicClock, UdpTunnelTransport, UpstreamResolver, WardenNicDriver,
+    WardenShmNicPump, build_dns_query, encode_dns_name,
 };
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const REGION: u16 = 1;
 pub const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
@@ -431,4 +432,57 @@ impl Drop for World {
             let _ = h.join();
         }
     }
+}
+
+/// Extract the single `AAAA` answer IPv6 address from a `NOERROR` DNS reply.
+pub fn parse_single_aaaa_answer(msg: &DnsMessage) -> Ipv6Addr {
+    assert_eq!(msg.rcode(), RCODE_NOERROR);
+    assert_eq!(msg.answers.len(), 1);
+    let octets: [u8; 16] = msg.answers[0]
+        .rdata
+        .as_slice()
+        .try_into()
+        .expect("AAAA rdata must be 16 bytes");
+    Ipv6Addr::from(octets)
+}
+
+/// Verify a negative DNS reply matches a reply for an unknown name byte-for-byte apart from the
+/// 2-byte query id and the echoed question name.
+pub fn assert_same_negative_dns_reply(
+    actual_name: &str,
+    actual_wire: &[u8],
+    actual_msg: &DnsMessage,
+    unknown_name: &str,
+    unknown_wire: &[u8],
+    unknown_msg: &DnsMessage,
+) {
+    assert_eq!(unknown_msg.rcode(), RCODE_NXDOMAIN);
+    assert!(unknown_msg.answers.is_empty());
+    assert!(unknown_msg.authorities.is_empty());
+    assert!(unknown_msg.additional.is_empty());
+
+    assert_eq!(actual_msg.rcode(), unknown_msg.rcode());
+    assert_eq!(actual_msg.flags, unknown_msg.flags);
+    assert_eq!(actual_msg.answers, unknown_msg.answers);
+    assert_eq!(actual_msg.authorities, unknown_msg.authorities);
+    assert_eq!(actual_msg.additional, unknown_msg.additional);
+
+    let mut encoded_actual = Vec::new();
+    encode_dns_name(&mut encoded_actual, actual_name);
+    let mut encoded_unknown = Vec::new();
+    encode_dns_name(&mut encoded_unknown, unknown_name);
+
+    assert_eq!(&actual_wire[2..12], &unknown_wire[2..12]);
+    assert_eq!(
+        &actual_wire[12..12 + encoded_actual.len()],
+        encoded_actual.as_slice()
+    );
+    assert_eq!(
+        &unknown_wire[12..12 + encoded_unknown.len()],
+        encoded_unknown.as_slice()
+    );
+    assert_eq!(
+        &actual_wire[12 + encoded_actual.len()..],
+        &unknown_wire[12 + encoded_unknown.len()..]
+    );
 }
