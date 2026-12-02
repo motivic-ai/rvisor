@@ -4297,6 +4297,7 @@ mod tests {
             icmp(2, &tcp(other_edge, ip_a, tcp_flags::ACK, &[]), 8 + 40),
             icmp(2, &tcp(ingress_addr, ip_b, tcp_flags::ACK, &[]), 8 + 40),
             icmp(2, &quoted_icmp(1), 8 + 41),
+            icmp(2, &quoted_icmp(137), 8 + 41),
         ] {
             let before = router.metrics().edge_ingress_reply_drops;
             let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
