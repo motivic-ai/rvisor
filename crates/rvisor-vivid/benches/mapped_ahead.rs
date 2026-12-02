@@ -1,11 +1,13 @@
 //! Benchmark: a Linux guest whose root filesystem is fetched as it is first read, by how much
 //! one fetch brings, on mapped memory and on a virtio-blk disk. One vCPU.
 //!
-//! Every fetch is held back for the same delay. A fetch brings the aligned window around what
-//! was asked for: one page (nothing supplied ahead), 64 KiB, or 2 MiB. On mapped memory the
+//! Every fetch is held back for the same delay, and with `RVISOR_VIVID_ORIGIN_MBIT` set, for
+//! its bytes at that rate as well. A fetch brings the aligned window around what was asked
+//! for: one page (nothing supplied ahead), 64 KiB, 2 MiB, or 8 MiB. On mapped memory the
 //! root is `/dev/pmem0` mounted with `dax` and a fetch is a call to the device's resolver; on
 //! the disk the root is `/dev/vda` and a fetch is a read that reaches a window for the first
-//! time. Two more arms hold nothing back: a plain mapped file and a plain disk.
+//! time. Two more arms hold nothing back: a plain mapped file and a plain disk. The order of
+//! the arms rotates by one each trial.
 //!
 //! Each run boots, runs a first command, and then four pieces of work beside a shell loop that
 //! notes its own longest pause: programs it has not run, a walk of a directory tree, the small
@@ -49,16 +51,18 @@ mod bench {
 
     const TRIALS_ENV: &str = "RVISOR_VIVID_TRIALS";
     const DELAY_ENV: &str = "RVISOR_VIVID_ORIGIN_DELAY_MS";
+    const RATE_ENV: &str = "RVISOR_VIVID_ORIGIN_MBIT";
     const DEFAULT_TRIALS: usize = 3;
     const DEFAULT_DELAY_MS: u64 = 20;
     const GUEST_RAM_BYTES: u64 = 256 * 1024 * 1024;
     const DEADLINE: Duration = Duration::from_secs(900);
     const PAGE: u64 = 4096;
     /// What one fetch brings, by arm; `None` holds nothing back.
-    const WINDOWS: [(&str, Option<u64>); 4] = [
+    const WINDOWS: [(&str, Option<u64>); 5] = [
         ("4K", Some(PAGE)),
         ("64K", Some(64 * 1024)),
         ("2M", Some(2 * 1024 * 1024)),
+        ("8M", Some(8 * 1024 * 1024)),
         ("all", None),
     ];
     const PHASES: [&str; 4] = ["exec", "meta", "files", "read"];
@@ -97,20 +101,34 @@ mod bench {
         }
     }
 
-    /// Where the image comes from: each window is fetched once, and a fetch takes `delay`.
+    /// What a fetch costs: `delay`, and its bytes at `mbit` megabits a second unless that is 0.
+    #[derive(Clone, Copy)]
+    struct Cost {
+        delay: Duration,
+        mbit: u64,
+    }
+
+    impl Cost {
+        fn of(self, bytes: u64) -> Duration {
+            let transfer = (bytes * 8000).checked_div(self.mbit).unwrap_or(0);
+            self.delay + Duration::from_nanos(transfer)
+        }
+    }
+
+    /// Where the image comes from: each window is fetched once, and a fetch takes its `cost`.
     struct Origin {
         window: u64,
-        delay: Duration,
+        cost: Cost,
         fetched: Mutex<BTreeSet<u64>>,
         requests: AtomicU64,
         bytes: AtomicU64,
     }
 
     impl Origin {
-        fn new(window: u64, delay: Duration) -> Arc<Self> {
+        fn new(window: u64, cost: Cost) -> Arc<Self> {
             Arc::new(Self {
                 window,
-                delay,
+                cost,
                 fetched: Mutex::default(),
                 requests: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
@@ -127,7 +145,7 @@ mod bench {
             if new != 0 {
                 self.requests.fetch_add(1, Ordering::AcqRel);
                 self.bytes.fetch_add(new * self.window, Ordering::AcqRel);
-                thread::sleep(self.delay);
+                thread::sleep(self.cost.of(new * self.window));
             }
         }
 
@@ -359,10 +377,10 @@ mod bench {
         image: &Path,
         mapped: bool,
         window: Option<u64>,
-        delay: Duration,
+        cost: Cost,
         scratch: &Path,
     ) -> Option<Run> {
-        let origin = window.map(|window| Origin::new(window, delay));
+        let origin = window.map(|window| Origin::new(window, cost));
         let image_len = fs::metadata(image).expect("image").len();
         let (root_disk, extra, cmdline) = if mapped {
             let device = match &origin {
@@ -374,7 +392,8 @@ mod bench {
                         resolve: Box::new(move |memory: &MappedMemory<'_>, offset: u64, _: u64| {
                             let unit = offset - offset % origin.window;
                             origin.fetch(offset, PAGE);
-                            memory.map_piece(unit, file.as_fd(), unit, origin.window)
+                            let len = origin.window.min(image_len - unit);
+                            memory.map_piece(unit, file.as_fd(), unit, len)
                         }),
                     })
                 }
@@ -491,7 +510,10 @@ mod bench {
 
     pub fn run() {
         let trials = env_number(TRIALS_ENV, DEFAULT_TRIALS as u64, 20) as usize;
-        let delay = Duration::from_millis(env_number(DELAY_ENV, DEFAULT_DELAY_MS, 1000));
+        let cost = Cost {
+            delay: Duration::from_millis(env_number(DELAY_ENV, DEFAULT_DELAY_MS, 1000)),
+            mbit: env_number(RATE_ENV, 0, 1_000_000),
+        };
         match Kvm::open() {
             Ok(_) => {}
             Err(PlatformError::Unsupported) => {
@@ -521,9 +543,15 @@ mod bench {
         let corpus = add_corpus(&vmlinux, &root, &image);
 
         println!(
-            "mapped_ahead: trials={trials} origin_delay_ms={} ram_mib={} image_mib={} vcpus=1 \
-             (override with {TRIALS_ENV}=<n>, {DELAY_ENV}=<n>)",
-            delay.as_millis(),
+            "mapped_ahead: trials={trials} origin_delay_ms={} origin_mbit={} ram_mib={} \
+             image_mib={} vcpus=1 (override with {TRIALS_ENV}=<n>, {DELAY_ENV}=<n>, \
+             {RATE_ENV}=<n>)",
+            cost.delay.as_millis(),
+            if cost.mbit == 0 {
+                String::from("unlimited")
+            } else {
+                cost.mbit.to_string()
+            },
             GUEST_RAM_BYTES >> 20,
             image_len >> 20
         );
@@ -535,8 +563,10 @@ mod bench {
             .collect();
         let mut runs: Vec<Vec<Run>> = arms.iter().map(|_| Vec::new()).collect();
         for trial in 0..trials {
-            for (index, &(mapped, label, window)) in arms.iter().enumerate() {
-                let Some(run) = run_one(&vmlinux, &image, mapped, window, delay, &scratch) else {
+            for step in 0..arms.len() {
+                let index = (trial + step) % arms.len();
+                let (mapped, label, window) = arms[index];
+                let Some(run) = run_one(&vmlinux, &image, mapped, window, cost, &scratch) else {
                     println!("mapped_ahead: no kernel-mode userfaultfd on this host");
                     return;
                 };
