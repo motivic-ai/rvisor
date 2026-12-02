@@ -118,6 +118,7 @@ fn guest_agent_serves_on_the_second_console() {
     let config = MachineConfig {
         ram_bytes: 256 << 20,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: "init=/sbin/vivid-init rvisor.agent=/dev/hvc1".into(),
         console: ConsoleConfig {
             output_capacity: 64 << 10,
