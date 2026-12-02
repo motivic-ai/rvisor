@@ -29,7 +29,7 @@ use crate::platform_ops::PlatformOps;
 use crate::trampoline::{TrampolineConfig, resolve_and_validate_trampoline};
 use crate::types::{
     AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, Madvise, MappingFlags,
-    MappingKind, MappingRow, VmaInfo, align_down, align_up, prot_from_abi,
+    MappingKind, MappingRow, NamedVmaInfo, VmaInfo, VmaOrigin, align_down, align_up, prot_from_abi,
 };
 use crate::vma::{VmaEntry, VmaIndex, validate_and_align_len, validate_user_range};
 
@@ -672,6 +672,8 @@ impl<P: Platform> MmManager<P> {
                 tramp_prot,
                 MappingKind::Trampoline,
                 tramp_flags,
+                0,
+                None,
             );
             for (page, _) in &extras {
                 if res.is_err() {
@@ -686,6 +688,8 @@ impl<P: Platform> MmManager<P> {
                     page.prot,
                     page.kind,
                     tramp_flags,
+                    0,
+                    None,
                 );
             }
             res
@@ -961,9 +965,7 @@ impl<P: Platform> MmManager<P> {
                         .vma_index
                         .try_write()
                         .expect("mapping_lock guarantees exclusivity");
-                    let e = &mut idx.entries_mut()[ext_i];
-                    e.end = new_mapped_end;
-                    (e.handle, e.to_row())
+                    idx.set_end(ext_i, new_mapped_end)
                 };
                 *self.mapping_row.write(
                     &mut map_w,
@@ -981,6 +983,8 @@ impl<P: Platform> MmManager<P> {
                     brk_prot,
                     MappingKind::Brk,
                     brk_flags,
+                    0,
+                    None,
                 )
                 .is_err()
             {
@@ -1044,7 +1048,23 @@ impl<P: Platform> MmManager<P> {
         prot: Prot,
         flags: u32,
     ) -> Result<u64, MmError> {
-        self.mmap_placed(thread, as_handle, addr, len, prot, flags, None)
+        self.mmap_placed(thread, as_handle, addr, len, prot, flags, None, None)
+    }
+
+    /// [`Self::mmap_anonymous`] attaching optional `/proc/<pid>/maps` [`VmaOrigin`] metadata
+    /// (for example `/dev/zero`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_anonymous_with_origin(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        flags: u32,
+        origin: Option<Arc<VmaOrigin>>,
+    ) -> Result<u64, MmError> {
+        self.mmap_placed(thread, as_handle, addr, len, prot, flags, None, origin)
     }
 
     /// Anonymous placement of a new VMA; with `device`, a [`MappingKind::Device`] VMA whose
@@ -1059,10 +1079,11 @@ impl<P: Platform> MmManager<P> {
         prot: Prot,
         flags: u32,
         device: Option<DeviceInstall>,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
-        let (kind, extra) = match &device {
-            Some(d) => (MappingKind::Device, d.flags),
-            None => (MappingKind::Anonymous, MappingFlags::ANONYMOUS),
+        let (kind, extra, file_offset) = match &device {
+            Some(d) => (MappingKind::Device, d.flags, d.map.offset),
+            None => (MappingKind::Anonymous, MappingFlags::ANONYMOUS, 0),
         };
         let aligned_len = validate_and_align_len(&self.layout, len)?;
 
@@ -1115,7 +1136,16 @@ impl<P: Platform> MmManager<P> {
                     return Err(MmError::Exists);
                 }
                 self.insert_vma_locked(
-                    thread, &mut map_w, &slot, start, end, prot, kind, vma_flags,
+                    thread,
+                    &mut map_w,
+                    &slot,
+                    start,
+                    end,
+                    prot,
+                    kind,
+                    vma_flags,
+                    file_offset,
+                    origin,
                 )?;
                 map_w.write(&self.mapping_meta).mapping_seq =
                     map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
@@ -1137,9 +1167,18 @@ impl<P: Platform> MmManager<P> {
                     (false, Vec::new())
                 }
             };
-            if let Err(e) =
-                self.insert_vma_locked(thread, &mut map_w, &slot, start, end, prot, kind, vma_flags)
-            {
+            if let Err(e) = self.insert_vma_locked(
+                thread,
+                &mut map_w,
+                &slot,
+                start,
+                end,
+                prot,
+                kind,
+                vma_flags,
+                file_offset,
+                origin,
+            ) {
                 if had_overlap {
                     self.finish_fixed_unmap_on_error(
                         thread,
@@ -1224,6 +1263,8 @@ impl<P: Platform> MmManager<P> {
             prot,
             kind,
             vma_flags,
+            file_offset,
+            origin,
         )?;
         let meta = map_w.write(&self.mapping_meta);
         if !used_hint {
@@ -1332,6 +1373,22 @@ impl<P: Platform> MmManager<P> {
     ) -> Result<u64, MmError> {
         let prot = prot_from_abi(prot_bits)?;
         self.mmap_anonymous(thread, as_handle, addr, len, prot, flags)
+    }
+
+    /// Convenience wrapper over [`Self::mmap_anonymous_with_origin`] accepting raw Linux `PROT_*` bits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_anonymous_abi_with_origin(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        origin: Option<Arc<VmaOrigin>>,
+    ) -> Result<u64, MmError> {
+        let prot = prot_from_abi(prot_bits)?;
+        self.mmap_anonymous_with_origin(thread, as_handle, addr, len, prot, flags, origin)
     }
 
     /// Linux `munmap(2)`: unmap `[addr, align_up(addr + len))`, trimming or splitting
@@ -1657,6 +1714,36 @@ impl<P: Platform> MmManager<P> {
         init_bytes: &[u8],
         eager_map: bool,
     ) -> Result<GuestRange, MmError> {
+        self.map_initial_segment_with_origin(
+            thread,
+            as_handle,
+            start,
+            mem_len,
+            prot,
+            init_offset,
+            init_bytes,
+            eager_map,
+            0,
+            None,
+        )
+    }
+
+    /// [`Self::map_initial_segment`] attaching `file_offset` and optional `/proc/<pid>/maps`
+    /// [`VmaOrigin`] metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_initial_segment_with_origin(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        start: u64,
+        mem_len: u64,
+        prot: Prot,
+        init_offset: usize,
+        init_bytes: &[u8],
+        eager_map: bool,
+        file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
+    ) -> Result<GuestRange, MmError> {
         let range = validate_user_range(&self.layout, start, mem_len)?;
         let end = range.start + range.len;
         let end_init = init_offset
@@ -1716,6 +1803,8 @@ impl<P: Platform> MmManager<P> {
             prot,
             MappingKind::ElfLoad,
             flags,
+            file_offset,
+            origin,
         ) {
             drop(map_w);
             let _ = self.pool.release_range(slice);
@@ -1780,13 +1869,14 @@ impl<P: Platform> MmManager<P> {
             .checked_sub(aligned_len)
             .ok_or(MmError::RuleH2Violation)?;
         let range = validate_user_range(&self.layout, start, aligned_len)?;
-        let _ = self.mmap_anonymous(
+        let _ = self.mmap_anonymous_with_origin(
             thread,
             as_handle,
             range.start,
             range.len,
             Prot::READ.union(Prot::WRITE),
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_FIXED_NOREPLACE,
+            Some(VmaOrigin::stack()),
         )?;
         Ok(range)
     }
@@ -1844,6 +1934,8 @@ impl<P: Platform> MmManager<P> {
             prot,
             MappingKind::PrivateExtent,
             flags,
+            0,
+            None,
         ) {
             drop(map_w);
             let _ = self.pool.release_range(shared_slice);
@@ -1972,7 +2064,7 @@ impl<P: Platform> MmManager<P> {
                 }
             };
             let meta = *parent_map_r.read(&self.mapping_meta);
-            let mut user_vmas = Vec::new();
+            let mut user_vmas: Vec<(VmaEntry, Option<Arc<VmaOrigin>>)> = Vec::new();
             let mut shared_vmas = Vec::new();
             {
                 let idx = parent_slot
@@ -1980,9 +2072,9 @@ impl<P: Platform> MmManager<P> {
                     .try_read()
                     .expect("mapping_lock guarantees reader safety");
                 // Device mappings are not inherited (as `MADV_DONTFORK`): the child has a hole.
-                for &e in idx.entries() {
+                for (e, origin) in idx.entries_with_origins() {
                     if !e.flags.is_immutable() && e.kind != MappingKind::Device {
-                        user_vmas.push(e);
+                        user_vmas.push((e, origin.cloned()));
                         // Only anonymous MAP_SHARED VMAs need eager zero-frame materialization;
                         // file-backed MAP_SHARED VMAs share backing directly through FileContent.
                         if e.flags.is_shared() && !e.is_file_backed() {
@@ -2220,7 +2312,7 @@ impl<P: Platform> MmManager<P> {
             }
 
             let mut file_vmas_inserted: Vec<VmaEntry> = Vec::new();
-            for e in user_vmas {
+            for (e, origin) in user_vmas {
                 let inserted = if e.is_file_backed() {
                     self.insert_file_vma_locked(
                         thread,
@@ -2232,6 +2324,7 @@ impl<P: Platform> MmManager<P> {
                         e.flags,
                         e.file_content,
                         e.file_offset,
+                        origin,
                     )
                 } else {
                     self.insert_vma_locked(
@@ -2243,6 +2336,8 @@ impl<P: Platform> MmManager<P> {
                         e.prot,
                         e.kind,
                         e.flags,
+                        e.file_offset,
+                        origin,
                     )
                 };
                 match inserted {
@@ -3270,6 +3365,48 @@ impl<P: Platform> MmManager<P> {
         Ok(idx.to_infos())
     }
 
+    /// Snapshot all VMAs together with their optional [`VmaOrigin`] metadata in
+    /// ascending virtual-address order (for `/proc/<pid>/maps`).
+    pub fn list_vmas_with_origins(
+        &self,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<Vec<NamedVmaInfo>, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        let _map_r = self
+            .mapping_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let idx = slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees reader safety");
+        Ok(idx.to_named_infos())
+    }
+
+    /// Attach restored [`VmaOrigin`] metadata to VMAs matching exact `(start, end)` ranges.
+    pub fn restore_vma_origins(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        origins: &[(u64, u64, Arc<VmaOrigin>)],
+    ) -> Result<(), MmError> {
+        if origins.is_empty() {
+            return Ok(());
+        }
+        let slot = self.get_slot(as_handle)?;
+        let _map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let mut idx = slot
+            .vma_index
+            .try_write()
+            .expect("mapping_lock guarantees exclusivity");
+        for (start, end, origin) in origins {
+            let _ = idx.set_origin_exact(*start, *end, Arc::clone(origin));
+        }
+        Ok(())
+    }
+
     /// Bytes of private writable mappings other than stacks: Linux `mm->data_vm`,
     /// what `RLIMIT_DATA` limits.
     pub fn data_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
@@ -3991,7 +4128,7 @@ impl<P: Platform> MmManager<P> {
             .try_write()
             .expect("mapping_lock guarantees exclusivity");
         if let Some(pos) = idx.entries().iter().position(|e| e.handle == vma_handle) {
-            idx.entries_mut().remove(pos);
+            idx.remove_at(pos);
         }
     }
 
@@ -4010,6 +4147,8 @@ impl<P: Platform> MmManager<P> {
         prot: Prot,
         kind: MappingKind,
         flags: MappingFlags,
+        file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<Handle<Mapping>, MmError> {
         self.insert_vma_inner_locked(
             thread,
@@ -4021,7 +4160,8 @@ impl<P: Platform> MmManager<P> {
             kind,
             flags,
             Handle::INVALID,
-            0,
+            file_offset,
+            origin,
         )
     }
 
@@ -4037,6 +4177,7 @@ impl<P: Platform> MmManager<P> {
         flags: MappingFlags,
         file_content: Handle<FileContent>,
         file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<Handle<Mapping>, MmError> {
         self.insert_vma_inner_locked(
             thread,
@@ -4049,6 +4190,7 @@ impl<P: Platform> MmManager<P> {
             flags,
             file_content,
             file_offset,
+            origin,
         )
     }
 
@@ -4065,6 +4207,7 @@ impl<P: Platform> MmManager<P> {
         flags: MappingFlags,
         file_content: Handle<FileContent>,
         file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<Handle<Mapping>, MmError> {
         let (pos, prev_handle, next_handle) = {
             let idx = slot
@@ -4083,6 +4226,8 @@ impl<P: Platform> MmManager<P> {
 
         let row = if file_content.is_valid() {
             MappingRow::new_file(start, end - start, prot, flags, file_content, file_offset)
+        } else if file_offset != 0 {
+            MappingRow::new_with_offset(start, end - start, prot, kind, flags, file_offset)
         } else {
             MappingRow::new(start, end - start, prot, kind, flags)
         };
@@ -4137,6 +4282,7 @@ impl<P: Platform> MmManager<P> {
                 file_content,
                 file_offset,
             ),
+            origin,
         );
         Ok(handle)
     }
@@ -4158,7 +4304,7 @@ impl<P: Platform> MmManager<P> {
         start: u64,
         end: u64,
     ) -> Result<(bool, Vec<PendingRmapUnpin>), MmError> {
-        let (ov_range, overlaps): (core::ops::Range<usize>, Vec<VmaEntry>) = {
+        let (ov_range, overlaps) = {
             let idx = slot
                 .vma_index
                 .try_read()
@@ -4167,7 +4313,11 @@ impl<P: Platform> MmManager<P> {
                 return Err(MmError::ImmutableMapping);
             }
             let r = idx.overlapping_range(start, end);
-            (r.clone(), idx.entries()[r].to_vec())
+            let entries: Vec<_> = r
+                .clone()
+                .map(|i| (idx.entries()[i], idx.origin_at(i).cloned()))
+                .collect();
+            (r, entries)
         };
 
         if overlaps.is_empty() {
@@ -4177,8 +4327,8 @@ impl<P: Platform> MmManager<P> {
         let mut pending_unpins: Vec<PendingRmapUnpin> = Vec::new();
 
         // Special case: single VMA strictly encloses `[start, end)` -> split into left + right!
-        if overlaps.len() == 1 && overlaps[0].start < start && overlaps[0].end > end {
-            let orig = overlaps[0];
+        if overlaps.len() == 1 && overlaps[0].0.start < start && overlaps[0].0.end > end {
+            let orig = overlaps[0].0;
             // Pre-allocate right half row before mutating left half so OOM is atomic.
             let right_draft_entry = orig.trimmed(end, orig.end, Handle::INVALID);
             let mut right_draft = self.mapping_table.alloc_draft(thread)?;
@@ -4251,16 +4401,15 @@ impl<P: Platform> MmManager<P> {
                 .vma_index
                 .try_write()
                 .expect("mapping_lock guarantees exclusivity");
-            idx.entries_mut()[ov_range.start] = left_entry;
-            idx.entries_mut().insert(ov_range.start + 1, right_entry);
+            idx.replace_with_split(ov_range.start, left_entry, right_entry);
             return Ok((true, pending_unpins));
         }
 
         // General case: 0..=1 left trim, 0..=N full removals, 0..=1 right trim.
-        let mut replacement: Vec<VmaEntry> = Vec::with_capacity(2);
+        let mut replacement: Vec<(VmaEntry, Option<Arc<VmaOrigin>>)> = Vec::with_capacity(2);
         let mut head = map_w.read(&self.mapping_meta).mappings;
 
-        for entry in overlaps {
+        for (entry, origin) in overlaps {
             if entry.start < start {
                 // Trim right tail of left boundary VMA: keep [entry.start, start),
                 // unmap [start, entry.end).
@@ -4285,7 +4434,7 @@ impl<P: Platform> MmManager<P> {
                 {
                     pending_unpins.push(unpin);
                 }
-                replacement.push(trimmed);
+                replacement.push((trimmed, origin));
             } else if entry.end > end {
                 // Trim left head of right boundary VMA: keep [end, entry.end) (advances file_offset!),
                 // unmap [entry.start, end).
@@ -4309,7 +4458,7 @@ impl<P: Platform> MmManager<P> {
                 {
                     pending_unpins.push(unpin);
                 }
-                replacement.push(trimmed);
+                replacement.push((trimmed, origin));
             } else {
                 // Completely covered: replace rmap entry with temporary unpin, unlink, and free row.
                 if entry.is_file_backed()
@@ -4342,7 +4491,7 @@ impl<P: Platform> MmManager<P> {
             .vma_index
             .try_write()
             .expect("mapping_lock guarantees exclusivity");
-        idx.entries_mut().splice(ov_range, replacement);
+        idx.splice_range(ov_range, replacement);
         Ok((true, pending_unpins))
     }
 
@@ -4391,14 +4540,7 @@ impl<P: Platform> MmManager<P> {
                 .vma_index
                 .try_write()
                 .expect("mapping_lock guarantees exclusivity");
-            let r = idx.overlapping_range(start, end);
-            let mut out = Vec::with_capacity(r.len());
-            for entry in &mut idx.entries_mut()[r] {
-                debug_assert!(entry.start >= start && entry.end <= end);
-                entry.prot = new_prot;
-                out.push(*entry);
-            }
-            out
+            idx.set_prot_in_range(start, end, new_prot)
         };
 
         for entry in targets {
@@ -4502,8 +4644,7 @@ impl<P: Platform> MmManager<P> {
             .vma_index
             .try_write()
             .expect("mapping_lock guarantees exclusivity");
-        idx.entries_mut()[pos] = left_entry;
-        idx.entries_mut().insert(pos + 1, right_entry);
+        idx.replace_with_split(pos, left_entry, right_entry);
         Ok(())
     }
 
