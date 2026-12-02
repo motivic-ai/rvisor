@@ -1,5 +1,7 @@
 //! `GET /v1/internal/locations/<job_id>`, against an API over an embedded shard log.
 
+#![forbid(unsafe_code)]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
