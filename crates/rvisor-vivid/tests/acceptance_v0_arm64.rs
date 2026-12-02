@@ -2759,7 +2759,9 @@ fn lazy_mapped_device_watches_only_its_missing_ranges() {
     let parts = fs::read(&parts_path).expect("read the parts file");
     let page = dirty_page_bytes();
     if page != 4096 {
-        eprintln!("skipping arm64 Vivid lazy ranges test: written for 4 KiB host pages, not {page}");
+        eprintln!(
+            "skipping arm64 Vivid lazy ranges test: written for 4 KiB host pages, not {page}"
+        );
         return;
     }
     let pages_of = |kept: &Captured| -> Captured {
@@ -2986,8 +2988,7 @@ fn lazy_mapped_device_watches_only_its_missing_ranges() {
     // The device's memory is its parts with what was written: zeroes where nothing was
     // placed, whatever the file holds there.
     let mut base = vec![0u8; LEN as usize];
-    base[MIB as usize..3 * MIB as usize]
-        .copy_from_slice(&parts[MIB as usize..3 * MIB as usize]);
+    base[MIB as usize..3 * MIB as usize].copy_from_slice(&parts[MIB as usize..3 * MIB as usize]);
     let mut expect = base.clone();
     expect[FILLED_AT as usize..][..14].copy_from_slice(b"host-filled-0\n");
     expect[8192..][..13].copy_from_slice(b"guest-hole-0\n");
