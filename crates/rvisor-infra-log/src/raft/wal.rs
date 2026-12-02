@@ -1006,6 +1006,12 @@ fn read_record(raw: &[u8], offset: usize, seeds: Seeds) -> Option<(u64, &[u8], u
 /// records do not overlap, so the work is one pass over the tail plus each later record once,
 /// and no payload can add to it or decide the outcome.
 ///
+/// The body is required on purpose. A verified prefix alone already shows that the writer began
+/// a later group, but taking it as evidence would let a payload turn a torn tail into a refusal
+/// with one 32-bit guess per forged prefix; with the body it takes two. What that gives up is a
+/// double fault: a durable record damaged so that a sector reads zero, followed by a later
+/// group of which no whole record survives, is cut as a torn tail.
+///
 /// Damage to reserved space is judged by where it is: non-zero bytes where the next record's
 /// prefix would be are refused, and non-zero bytes further on, in a sector of their own, are
 /// cut off as a torn tail.
@@ -2426,6 +2432,24 @@ mod tests {
             Err(other) => panic!("{other:?}"),
             Ok((_, rec)) => panic!("opened with {} entries", rec.entries.len()),
         }
+    }
+
+    #[test]
+    fn wal_does_not_take_a_later_prefix_without_its_body_as_evidence() {
+        // The record of the test above with its body lost: the prefix still verifies under the
+        // file's salt, and the tail is cut as a torn one all the same.
+        let (mut image, entries) = tail_packed_with_forged_prefixes();
+        let later = 200_151;
+        let ctx = GroupCtx {
+            seeds: Seeds::from_salt(&image[24..32]),
+            group_start: later as u64,
+        };
+        let mut record = Vec::new();
+        encode_truncate_record(&mut record, ctx, 1);
+        image[later..later + REC_PREFIX_LEN].copy_from_slice(&record[..REC_PREFIX_LEN]);
+        assert!(written_prefix(&image, later, ctx.seeds).is_some());
+        let (_dir, opened) = recover_image(&image);
+        assert_eq!(opened.unwrap().1.entries, entries);
     }
 
     /// The orchestrator's fixture from the review of #2025: the ordinary writer, one synced
