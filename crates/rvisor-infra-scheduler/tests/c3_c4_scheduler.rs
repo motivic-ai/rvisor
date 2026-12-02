@@ -71,6 +71,7 @@ fn make_request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
