@@ -40,6 +40,9 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// its leading bytes have started arriving, and write timeout for outbound frames.
 pub const ACTIVE_FRAME_DEADLINE: Duration = Duration::from_secs(10);
 
+/// A frame whose write takes this long is logged: a lease renewal's reply can be queued behind it.
+const SLOW_FRAME_WRITE: Duration = Duration::from_secs(1);
+
 /// Maximum number of queued outbound frames per worker before disconnecting the stalled peer.
 pub const MAX_OUTBOUND_FRAMES: usize = 256;
 
@@ -166,7 +169,19 @@ fn run_outbound_writer(mut stream: TcpStream, outbound: Arc<WorkerOutbound>) {
             }
         };
 
-        if write_all_retry(&mut stream, &frame).is_err() {
+        let started = Instant::now();
+        let written = write_all_retry(&mut stream, &frame);
+        let took = started.elapsed();
+        if took >= SLOW_FRAME_WRITE {
+            let peer = stream
+                .peer_addr()
+                .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
+            eprintln!(
+                "rvisor-infra-scheduler: writing a frame of {} bytes to the worker at {peer} took {took:?}; replies queued behind it waited",
+                frame.len()
+            );
+        }
+        if written.is_err() {
             // Shut down socket immediately on any write error so partial bytes
             // can never corrupt subsequent framing.
             outbound.shutdown();

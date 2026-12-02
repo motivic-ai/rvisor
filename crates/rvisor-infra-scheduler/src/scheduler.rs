@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::Location;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -81,6 +82,9 @@ const EMBEDDED_POLL_WAIT_MS: u64 = 500;
 const REMOTE_POLL_WAIT_MS: u64 = 50;
 const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
 const SESSION_BACKLOG_FRAMES: usize = 4_096;
+/// A wait this long on the path of a lease renewal is logged. A worker renews half way through
+/// its lease, so a few of these in a row are a worker that fences itself.
+const SLOW_RENEWAL_PATH: Duration = Duration::from_secs(1);
 /// Maximum number of refused job entries retained for [`SchedulerServer::refused_job_reason`]
 /// lookups so long-lived schedulers never grow memory unboundedly on repeated invalid creates.
 pub const MAX_REFUSED_JOBS_HISTORY: usize = 16_384;
@@ -746,6 +750,8 @@ struct SchedulerState {
     refused_jobs: HashMap<JobId, (u64, RefusalKind)>,
     refused_job_order: VecDeque<JobId>,
     pending_queue: VecDeque<JobId>,
+    /// When and where this state was last locked, for a lease renewal that had to wait for it.
+    taken: (Instant, &'static Location<'static>),
     batch_backlog: BatchBacklog,
     batch_room_shards: u16,
     batch_fill_after: Option<Instant>,
@@ -775,6 +781,7 @@ impl SchedulerState {
             refused_jobs: HashMap::new(),
             refused_job_order: VecDeque::new(),
             pending_queue: VecDeque::new(),
+            taken: (Instant::now(), Location::caller()),
             batch_backlog: BatchBacklog::new(),
             batch_room_shards: 1,
             batch_fill_after: None,
@@ -1489,8 +1496,30 @@ struct SchedulerShared {
 }
 
 impl SchedulerShared {
+    #[track_caller]
     fn lock_state(&self) -> MutexGuard<'_, SchedulerState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.taken = (Instant::now(), Location::caller());
+        state
+    }
+
+    /// [`Self::lock_state`] for a lease renewal, which says so when it waited
+    /// [`SLOW_RENEWAL_PATH`], and where the state was last taken before it.
+    #[track_caller]
+    fn lock_state_for_renewal(&self, worker_id: WorkerId) -> MutexGuard<'_, SchedulerState> {
+        let asked = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let waited = now.duration_since(asked);
+        if waited >= SLOW_RENEWAL_PATH {
+            let (since, site) = state.taken;
+            eprintln!(
+                "rvisor-infra-scheduler: worker {worker_id}: a lease renewal waited {waited:?} for the scheduler's state, last taken {:?} earlier at {site}",
+                now.duration_since(since)
+            );
+        }
+        state.taken = (now, Location::caller());
+        state
     }
 
     fn next_correlation_id(&self) -> u64 {
@@ -3445,8 +3474,23 @@ fn handle_worker_connection(
         let corr = frame_hdr.correlation_id;
         if let WorkerMessage::LeaseRenewRequest(req) = msg {
             handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
-        } else if tx.send((corr, msg)).is_err() {
+            continue;
+        }
+        // A full backlog stops this thread, and no other reads this worker's renewals.
+        let frame = match tx.try_send((corr, msg)) {
+            Ok(()) => continue,
+            Err(mpsc::TrySendError::Full(frame)) => frame,
+            Err(mpsc::TrySendError::Disconnected(_)) => break,
+        };
+        let full_since = Instant::now();
+        if tx.send(frame).is_err() {
             break;
+        }
+        let waited = full_since.elapsed();
+        if waited >= SLOW_RENEWAL_PATH {
+            eprintln!(
+                "rvisor-infra-scheduler: worker {worker_id}: its session backlog of {SESSION_BACKLOG_FRAMES} frames was full for {waited:?}; no lease renewal was read meanwhile"
+            );
         }
     }
 
@@ -3699,7 +3743,7 @@ fn handle_lease_renew_request(
     req: LeaseRenewRequest,
 ) {
     let renewed = {
-        let mut state = shared.lock_state();
+        let mut state = shared.lock_state_for_renewal(worker_id);
         let now = Instant::now();
         let expires_at = now.checked_add(Duration::from_millis(shared.lease_duration_ms));
         let worker = state.workers.get_mut(&worker_id).filter(|w| {
@@ -4716,6 +4760,14 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                     membership_shards,
                     now,
                 );
+                let held = now.elapsed();
+                if held >= SLOW_RENEWAL_PATH {
+                    eprintln!(
+                        "rvisor-infra-scheduler: a placement pass held the scheduler's state for {held:?} ({} dispatches, {} jobs pending); lease renewals waited",
+                        dispatches.len(),
+                        state.pending_queue.len()
+                    );
+                }
                 if !dispatches.is_empty() || !timed_out_exits.is_empty() {
                     break (dispatches, timed_out_exits);
                 }
