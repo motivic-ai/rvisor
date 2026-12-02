@@ -624,17 +624,17 @@ pub struct FetchedImageRanges {
 /// Fetch what backs `ranges` of `tree`'s image, each `(image_offset, len)`, and return when it is
 /// in the cache, so that a [`RamRestorePlan`] built next on the same source finds it resident.
 ///
-/// A range in a zero run or a hole needs nothing; an empty range or list does nothing. The source
-/// rounds each request out to its fetch units.
+/// A range in a zero run or a hole needs nothing; an empty list, or an empty range within the
+/// image, does nothing. The source rounds each request out to its fetch units.
 ///
 /// With a [`PagerClient`] every blob touched is pinned and charged to the job, as in
 /// [`RamRestorePlan::build`], and budget eviction skips a pinned blob. Build the plan on the same
 /// client and session: an unpin, a disconnect, a pager restart or a cache file the pager replaces
 /// in between can leave a fetched range missing in the plan.
 ///
-/// An error stops the walk where it comes: no retry, no later request, and what was fetched
-/// before it stays fetched and pinned. A plan built after an error can fail the same way; a quota
-/// error recurs when the plan charges the blob.
+/// An error stops the walk where it comes: no retry, no later request, and earlier resolves are
+/// left as they are. A plan built after an error can fail the same way; a quota error can recur
+/// when the plan charges the blob.
 pub fn fetch_image_ranges<S: BlobRangeSource + ?Sized>(
     tree: &ExtentTree,
     ranges: &[(u64, u64)],
@@ -4431,10 +4431,10 @@ mod tests {
         let replies = [
             ((4096, 4096, total), true),
             ((0, total, total), true),
-            ((4096, 2048, total), false),     // ends early
-            ((6144, 4096, total), false),     // starts late
-            ((4096, 4096, 0), false),         // past the blob's end
-            ((4096, u64::MAX, total), false), // overflows
+            ((4096, 2048, total), false),        // ends early
+            ((6144, 4096, total), false),        // starts late
+            ((4096, 4096, 0), false),            // past the blob's end
+            ((4096, u64::MAX, u64::MAX), false), // overflows
         ];
         for (reply, covers) in replies {
             let mut source = RecordingSource {
