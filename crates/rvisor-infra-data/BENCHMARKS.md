@@ -11221,71 +11221,71 @@ queue_get_one_call clients=64  ops/s=    7451 client mean_us=    8589 p50_us=   
 What the change to the single-node durable burst path costs a burst on one counter: the admission check moves from prepare to under the object's gate, and a burst that owns slots tries a gate before it blocks on it.
 
 - **Command**, run in each tree: `RVRP_BENCH_CASE='P=16 fdatasync' RVRP_BENCH_TRIALS=1 cargo bench -p rvisor-infra-data --bench rvrp -- rvdt_vs_rvrp_same_run`. Sixteen connections each send sixteen pipelined durable adds per round to one counter on a group-commit WAL; `RVDT` is the direct connection the burst path serves, the other two rows go through the relay.
-- **Commits**: base `aa0bdee0` and this change `07e1b204`, each built in its own directory on the same machine, invoked alternately (base, head, three times). The build copies carry no Git metadata, so the benchmark prints `commit: unknown`.
+- **Commits**: base `bbe412ef` (#2035's head) and this change `fe5dcb6b` (the fix round, which sends a counter run without headroom to the serial path under the gate, merged with that base), each built in its own directory on the same machine, invoked alternately (base, head, three times). The build copies carry no Git metadata, so the benchmark prints `commit: unknown`.
 - **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo's bench profile.
-- **Machine**: shared x86_64 Linux 7.0 host, Intel Xeon 6975P-C, 96 logical CPUs, load average 13 to 18 from other builds and tests during the runs (the figure before each invocation is in the output).
+- **Machine**: shared x86_64 Linux 7.0 host, Intel Xeon 6975P-C, 96 logical CPUs, load average 26 to 27 from other builds and tests during the runs (the figure before each invocation is in the output).
 
 | transport | base, three runs (ops/s) | this change, three runs (ops/s) |
 |---|---|---|
-| RVDT | 53,917 / 47,657 / 53,523 | 49,500 / 53,375 / 48,632 |
-| RVRP | 50,399 / 51,838 / 51,972 | 50,981 / 47,919 / 45,112 |
-| RVRP-worker | 11,080 / 43,289 / 48,110 | 40,551 / 30,867 / 46,067 |
+| RVDT | 44,447 / 68,653 / 63,864 | 50,193 / 53,314 / 49,718 |
+| RVRP | 54,824 / 47,283 / 44,784 | 49,980 / 60,786 / 56,422 |
+| RVRP-worker | 63,229 / 47,471 / 38,573 | 39,727 / 59,857 / 41,717 |
 
 **Decided**: nothing about throughput. The two ranges overlap for every transport and the spread within each tree is wider than any gap between them, on a host that was busy. The change is made for correctness (the logged record is what was applied; no wait on a gate while owning a slot) and its cost is counted from the source in #2159's pull request: per run of counter adds, one read of the counter under the gate where there was one per frame before it, and one atomic load.
 
 ```text
-base 1 (load 13.46)
+base 1 (load 25.85)
 commit: unknown (git unavailable)
-  CounterAdd 16c P=16 fdatasync          RVDT                  53917 ops/s   p50=  3708.9us p99=   8539.7us
-  CounterAdd 16c P=16 fdatasync          RVRP                  50399 ops/s   p50=  4310.0us p99=   8851.3us
-  CounterAdd 16c P=16 fdatasync          RVRP-worker           11080 ops/s   p50= 13217.5us p99=  63071.7us
-  CounterAdd 16c P=16 fdatasync          RVDT                 53917-53917       ops/s
-  CounterAdd 16c P=16 fdatasync          RVRP                 50399-50399       ops/s   ratio 0.93-0.93 (median 0.93) ahead 0/1
-  CounterAdd 16c P=16 fdatasync          RVRP-worker          11080-11080       ops/s   ratio 0.21-0.21 (median 0.21) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVDT                  44447 ops/s   p50=  3811.2us p99=   8876.4us
+  CounterAdd 16c P=16 fdatasync          RVRP                  54824 ops/s   p50=  3489.1us p99=   8383.0us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           63229 ops/s   p50=  3429.3us p99=   7098.8us
+  CounterAdd 16c P=16 fdatasync          RVDT                 44447-44447       ops/s
+  CounterAdd 16c P=16 fdatasync          RVRP                 54824-54824       ops/s   ratio 1.23-1.23 (median 1.23) ahead 1/1
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          63229-63229       ops/s   ratio 1.42-1.42 (median 1.42) ahead 1/1
   exit 0
-head 1 (load 13.19)
+head 1 (load 26.90)
 commit: unknown (git unavailable)
-  CounterAdd 16c P=16 fdatasync          RVDT                  49500 ops/s   p50=  3910.4us p99=   9460.6us
-  CounterAdd 16c P=16 fdatasync          RVRP                  50981 ops/s   p50=  4138.9us p99=  10914.1us
-  CounterAdd 16c P=16 fdatasync          RVRP-worker           40551 ops/s   p50=  4539.6us p99=  11804.5us
-  CounterAdd 16c P=16 fdatasync          RVDT                 49500-49500       ops/s
-  CounterAdd 16c P=16 fdatasync          RVRP                 50981-50981       ops/s   ratio 1.03-1.03 (median 1.03) ahead 1/1
-  CounterAdd 16c P=16 fdatasync          RVRP-worker          40551-40551       ops/s   ratio 0.82-0.82 (median 0.82) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVDT                  50193 ops/s   p50=  3635.2us p99=   8312.6us
+  CounterAdd 16c P=16 fdatasync          RVRP                  49980 ops/s   p50=  3782.0us p99=  10073.5us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           39727 ops/s   p50=  5477.3us p99=   9710.1us
+  CounterAdd 16c P=16 fdatasync          RVDT                 50193-50193       ops/s
+  CounterAdd 16c P=16 fdatasync          RVRP                 49980-49980       ops/s   ratio 1.00-1.00 (median 1.00) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          39727-39727       ops/s   ratio 0.79-0.79 (median 0.79) ahead 0/1
   exit 0
-base 2 (load 16.30)
+base 2 (load 26.97)
 commit: unknown (git unavailable)
-  CounterAdd 16c P=16 fdatasync          RVDT                  47657 ops/s   p50=  4230.0us p99=  10366.2us
-  CounterAdd 16c P=16 fdatasync          RVRP                  51838 ops/s   p50=  3889.6us p99=  10468.3us
-  CounterAdd 16c P=16 fdatasync          RVRP-worker           43289 ops/s   p50=  4113.6us p99=  10662.8us
-  CounterAdd 16c P=16 fdatasync          RVDT                 47657-47657       ops/s
-  CounterAdd 16c P=16 fdatasync          RVRP                 51838-51838       ops/s   ratio 1.09-1.09 (median 1.09) ahead 1/1
-  CounterAdd 16c P=16 fdatasync          RVRP-worker          43289-43289       ops/s   ratio 0.91-0.91 (median 0.91) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVDT                  68653 ops/s   p50=  3609.2us p99=   6704.8us
+  CounterAdd 16c P=16 fdatasync          RVRP                  47283 ops/s   p50=  4116.5us p99=  11756.6us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           47471 ops/s   p50=  4583.2us p99=   9442.2us
+  CounterAdd 16c P=16 fdatasync          RVDT                 68653-68653       ops/s
+  CounterAdd 16c P=16 fdatasync          RVRP                 47283-47283       ops/s   ratio 0.69-0.69 (median 0.69) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          47471-47471       ops/s   ratio 0.69-0.69 (median 0.69) ahead 0/1
   exit 0
-head 2 (load 16.04)
+head 2 (load 26.97)
 commit: unknown (git unavailable)
-  CounterAdd 16c P=16 fdatasync          RVDT                  53375 ops/s   p50=  3948.9us p99=   9176.9us
-  CounterAdd 16c P=16 fdatasync          RVRP                  47919 ops/s   p50=  3891.0us p99=   8256.6us
-  CounterAdd 16c P=16 fdatasync          RVRP-worker           30867 ops/s   p50=  6154.9us p99=  24118.4us
-  CounterAdd 16c P=16 fdatasync          RVDT                 53375-53375       ops/s
-  CounterAdd 16c P=16 fdatasync          RVRP                 47919-47919       ops/s   ratio 0.90-0.90 (median 0.90) ahead 0/1
-  CounterAdd 16c P=16 fdatasync          RVRP-worker          30867-30867       ops/s   ratio 0.58-0.58 (median 0.58) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVDT                  53314 ops/s   p50=  3475.2us p99=   8366.8us
+  CounterAdd 16c P=16 fdatasync          RVRP                  60786 ops/s   p50=  3538.6us p99=   7957.7us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           59857 ops/s   p50=  3516.6us p99=   9132.9us
+  CounterAdd 16c P=16 fdatasync          RVDT                 53314-53314       ops/s
+  CounterAdd 16c P=16 fdatasync          RVRP                 60786-60786       ops/s   ratio 1.14-1.14 (median 1.14) ahead 1/1
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          59857-59857       ops/s   ratio 1.12-1.12 (median 1.12) ahead 1/1
   exit 0
-base 3 (load 16.04)
+base 3 (load 26.97)
 commit: unknown (git unavailable)
-  CounterAdd 16c P=16 fdatasync          RVDT                  53523 ops/s   p50=  3880.7us p99=  10103.3us
-  CounterAdd 16c P=16 fdatasync          RVRP                  51972 ops/s   p50=  3843.5us p99=   8974.5us
-  CounterAdd 16c P=16 fdatasync          RVRP-worker           48110 ops/s   p50=  3934.1us p99=   9381.8us
-  CounterAdd 16c P=16 fdatasync          RVDT                 53523-53523       ops/s
-  CounterAdd 16c P=16 fdatasync          RVRP                 51972-51972       ops/s   ratio 0.97-0.97 (median 0.97) ahead 0/1
-  CounterAdd 16c P=16 fdatasync          RVRP-worker          48110-48110       ops/s   ratio 0.90-0.90 (median 0.90) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVDT                  63864 ops/s   p50=  3486.4us p99=   7633.7us
+  CounterAdd 16c P=16 fdatasync          RVRP                  44784 ops/s   p50=  4252.4us p99=  10074.5us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           38573 ops/s   p50=  6480.4us p99=   9382.0us
+  CounterAdd 16c P=16 fdatasync          RVDT                 63864-63864       ops/s
+  CounterAdd 16c P=16 fdatasync          RVRP                 44784-44784       ops/s   ratio 0.70-0.70 (median 0.70) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          38573-38573       ops/s   ratio 0.60-0.60 (median 0.60) ahead 0/1
   exit 0
-head 3 (load 16.04)
+head 3 (load 26.25)
 commit: unknown (git unavailable)
-  CounterAdd 16c P=16 fdatasync          RVDT                  48632 ops/s   p50=  3868.6us p99=   8168.1us
-  CounterAdd 16c P=16 fdatasync          RVRP                  45112 ops/s   p50=  4094.1us p99=  10663.8us
-  CounterAdd 16c P=16 fdatasync          RVRP-worker           46067 ops/s   p50=  4068.3us p99=  11025.0us
-  CounterAdd 16c P=16 fdatasync          RVDT                 48632-48632       ops/s
-  CounterAdd 16c P=16 fdatasync          RVRP                 45112-45112       ops/s   ratio 0.93-0.93 (median 0.93) ahead 0/1
-  CounterAdd 16c P=16 fdatasync          RVRP-worker          46067-46067       ops/s   ratio 0.95-0.95 (median 0.95) ahead 0/1
+  CounterAdd 16c P=16 fdatasync          RVDT                  49718 ops/s   p50=  3850.5us p99=  12081.5us
+  CounterAdd 16c P=16 fdatasync          RVRP                  56422 ops/s   p50=  3739.9us p99=   9921.6us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           41717 ops/s   p50=  4957.6us p99=  12706.6us
+  CounterAdd 16c P=16 fdatasync          RVDT                 49718-49718       ops/s
+  CounterAdd 16c P=16 fdatasync          RVRP                 56422-56422       ops/s   ratio 1.13-1.13 (median 1.13) ahead 1/1
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          41717-41717       ops/s   ratio 0.84-0.84 (median 0.84) ahead 0/1
   exit 0
 ```
