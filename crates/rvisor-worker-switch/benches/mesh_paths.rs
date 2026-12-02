@@ -14,7 +14,8 @@
 //! RVISOR_NET_ROLE=b RVISOR_NET_PEER_ADDR=<ip>:<port> cargo bench -p rvisor-worker-switch --bench mesh_paths
 //! ```
 //!
-//! Environment knobs:
+//! Environment knobs (read by single-host mode and role `a`; ignored on role `b`, which takes the
+//! loop mode from role `a`'s `HELLO`):
 //! - `RVISOR_BENCH_ROUNDS`: rounds per invocation (default `5`).
 //! - `RVISOR_BENCH_SECS`: seconds per one-way throughput window (default `3`, max `60`).
 //! - `RVISOR_BENCH_RTT_ITERS`: closed-loop RTT samples per round after warm-up (default `20000`).
@@ -23,7 +24,7 @@
 
 use std::env;
 use std::fmt::Display;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -81,12 +82,19 @@ const TARGET_WIRE_MTU: usize = 1400;
 
 const RTT_PAYLOAD: usize = 64;
 const INNER_RTT_LEN: usize = INNER_IPV6_UDP_HDR + RTT_PAYLOAD;
+const TUNNEL_RTT_UDP_LEN: usize = INNER_RTT_LEN + TUNNEL_OVERHEAD;
+const TUNNEL_RTT_WIRE_V4: usize = TUNNEL_RTT_UDP_LEN + OUTER_IPV4_UDP_HDR;
+const TUNNEL_RTT_WIRE_V6: usize = TUNNEL_RTT_UDP_LEN + OUTER_IPV6_UDP_HDR;
+const NATIVE_RTT_WIRE_V4: usize = RTT_PAYLOAD + OUTER_IPV4_UDP_HDR;
+const NATIVE_RTT_WIRE_V6: usize = RTT_PAYLOAD + OUTER_IPV6_UDP_HDR;
 const BULK_PAYLOAD: usize =
     TARGET_WIRE_MTU - OUTER_IPV4_UDP_HDR - TUNNEL_OVERHEAD - INNER_IPV6_UDP_HDR;
 const INNER_BULK_LEN: usize = INNER_IPV6_UDP_HDR + BULK_PAYLOAD;
 const TUNNEL_BULK_UDP_LEN: usize = INNER_BULK_LEN + TUNNEL_OVERHEAD;
 const TUNNEL_BULK_WIRE_V4: usize = TUNNEL_BULK_UDP_LEN + OUTER_IPV4_UDP_HDR;
 const TUNNEL_BULK_WIRE_V6: usize = TUNNEL_BULK_UDP_LEN + OUTER_IPV6_UDP_HDR;
+const NATIVE_BULK_WIRE_V4: usize = BULK_PAYLOAD + OUTER_IPV4_UDP_HDR;
+const NATIVE_BULK_WIRE_V6: usize = BULK_PAYLOAD + OUTER_IPV6_UDP_HDR;
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(600);
 const LOCAL_CONNECT_DEADLINE: Duration = Duration::from_secs(10);
@@ -94,12 +102,19 @@ const ACCEPT_DEADLINE: Duration = Duration::from_secs(900);
 const IDLE_DEADLINE: Duration = Duration::from_secs(300);
 const PHASE_DEADLINE: Duration = Duration::from_secs(180);
 const RTT_TIMEOUT: Duration = Duration::from_millis(200);
+const RTT_MAX_ATTEMPTS: u64 = 3;
 const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 const QUIET_WINDOW: Duration = Duration::from_millis(100);
 const POLL_STEP: Duration = Duration::from_millis(20);
 const SPIN_IDLE: Duration = Duration::from_millis(10);
 
 const COLS: [&str; 3] = ["same-worker", "cross-worker", "native"];
+const BENCH_ENV_KNOBS: [&str; 4] = [
+    "RVISOR_BENCH_BUSY_POLL",
+    "RVISOR_BENCH_ROUNDS",
+    "RVISOR_BENCH_SECS",
+    "RVISOR_BENCH_RTT_ITERS",
+];
 
 type Res<T> = Result<T, String>;
 
@@ -113,16 +128,34 @@ impl<T, E: Display> Ctx<T> for Result<T, E> {
     }
 }
 
+fn warn_ignored_role_b_knobs() {
+    let set: Vec<&str> = BENCH_ENV_KNOBS
+        .into_iter()
+        .filter(|k| env::var_os(k).is_some())
+        .collect();
+    if !set.is_empty() {
+        println!(
+            "role=b: ignoring {} (role=a decides measurement knobs)",
+            set.join(", ")
+        );
+    }
+}
+
 fn main() -> ExitCode {
     let role = env::var("RVISOR_NET_ROLE").unwrap_or_default();
-    let result = Params::from_env().and_then(|p| match role.as_str() {
-        "" => single_host(&p),
-        "a" => env_addr("RVISOR_LISTEN")
-            .and_then(|a| TcpListener::bind(a).ctx("bind RVISOR_LISTEN"))
-            .and_then(|l| run_role_a(l, ACCEPT_DEADLINE, "two-host", true, &p)),
-        "b" => env_addr("RVISOR_NET_PEER_ADDR").and_then(|a| run_role_b(a, CONNECT_DEADLINE, true)),
+    let result = match role.as_str() {
+        "" => Params::from_env().and_then(|p| single_host(&p)),
+        "a" => Params::from_env().and_then(|p| {
+            env_addr("RVISOR_LISTEN")
+                .and_then(|a| TcpListener::bind(a).ctx("bind RVISOR_LISTEN"))
+                .and_then(|l| run_role_a(l, ACCEPT_DEADLINE, "two-host", true, &p))
+        }),
+        "b" => {
+            warn_ignored_role_b_knobs();
+            env_addr("RVISOR_NET_PEER_ADDR").and_then(|a| run_role_b(a, CONNECT_DEADLINE, true))
+        }
         other => Err(format!("unknown RVISOR_NET_ROLE `{other}` (expected a|b)")),
-    });
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -282,14 +315,48 @@ fn loop_mode_label(busy_poll: bool) -> &'static str {
     }
 }
 
-fn udp_socket(ip: IpAddr) -> Res<UdpSocket> {
+fn udp_socket(ip: IpAddr) -> Res<(UdpSocket, usize, usize)> {
     let s = UdpSocket::bind((ip, 0)).ctx("bind udp")?;
-    configure_udp_socket_buffers(
+    let (rcv, snd) = configure_udp_socket_buffers(
         &s,
         DEFAULT_UDP_SOCKET_BUF_BYTES,
         DEFAULT_UDP_SOCKET_BUF_BYTES,
     );
-    Ok(s)
+    Ok((s, rcv, snd))
+}
+
+fn set_udp_recv_mode(sock: &UdpSocket, busy_poll: bool, timeout: Duration, label: &str) -> Res<()> {
+    sock.set_nonblocking(busy_poll).ctx(label)?;
+    if !busy_poll {
+        sock.set_read_timeout(Some(timeout)).ctx(label)?;
+    }
+    Ok(())
+}
+
+// Waits until `counter()` reaches `target` (if any) or stays unchanged for `QUIET_WINDOW`,
+// returning `false` if `DRAIN_DEADLINE` elapses first.
+fn wait_counter_quiet(
+    mut counter: impl FnMut() -> u64,
+    target: Option<u64>,
+    step: Duration,
+) -> bool {
+    let mut prev = counter();
+    let end = Instant::now() + DRAIN_DEADLINE;
+    let mut quiet_since = Instant::now();
+    while Instant::now() < end {
+        if target.is_some_and(|t| prev >= t) {
+            return true;
+        }
+        thread::sleep(step);
+        let now = counter();
+        if now != prev {
+            prev = now;
+            quiet_since = Instant::now();
+        } else if quiet_since.elapsed() >= QUIET_WINDOW {
+            return true;
+        }
+    }
+    false
 }
 
 // MTU of the link the kernel routes `peer` over (longest-prefix match in `/proc/net/route`), so
@@ -323,24 +390,44 @@ fn link_mtu(peer: IpAddr) -> usize {
         .map_or(0, |(_, iface)| mtu_of(&iface))
 }
 
-// Cumulative kernel receive-buffer drop counters for UDP sockets bound to `port` from
-// `/proc/net/udp{,6}`.
-fn udp_kernel_drops(port: u16) -> Option<u64> {
-    let want = format!(":{port:04X}");
-    let drops: Vec<u64> = ["/proc/net/udp", "/proc/net/udp6"]
-        .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .flat_map(|text| {
-            text.lines()
-                .skip(1)
-                .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    f.get(1)?.ends_with(&want).then(|| f.last()?.parse().ok())?
-                })
-                .collect::<Vec<u64>>()
-        })
-        .collect();
-    (!drops.is_empty()).then(|| drops.iter().sum())
+// Cumulative kernel receive-buffer drop counter for the UDP socket bound to exact local `addr`
+// from `/proc/net/udp` (IPv4) or `/proc/net/udp6` (IPv6).
+fn udp_kernel_drops(addr: SocketAddr) -> Option<u64> {
+    let (path, want) = match addr {
+        SocketAddr::V4(v4) => (
+            "/proc/net/udp",
+            format!(
+                "{:08X}:{:04X}",
+                u32::from_ne_bytes(v4.ip().octets()),
+                v4.port()
+            ),
+        ),
+        SocketAddr::V6(v6) => {
+            let o = v6.ip().octets();
+            let w = |i: usize| u32::from_ne_bytes([o[i], o[i + 1], o[i + 2], o[i + 3]]);
+            (
+                "/proc/net/udp6",
+                format!(
+                    "{:08X}{:08X}{:08X}{:08X}:{:04X}",
+                    w(0),
+                    w(4),
+                    w(8),
+                    w(12),
+                    v6.port()
+                ),
+            )
+        }
+    };
+    let text = std::fs::read_to_string(path).ok()?;
+    let (mut found, mut sum) = (false, 0u64);
+    for l in text.lines().skip(1) {
+        let mut f = l.split_whitespace();
+        if f.nth(1) == Some(want.as_str()) {
+            sum += f.last()?.parse::<u64>().ok()?;
+            found = true;
+        }
+    }
+    found.then_some(sum)
 }
 
 // ---------------------------------------------------------------------------
@@ -571,9 +658,18 @@ impl RouteCounters {
         Ok(Self::from_array(arr))
     }
 
-    fn summary_str(&self) -> String {
+    fn summary_str(&self, show_unsent: bool) -> String {
+        let unsent = if show_unsent {
+            format!(
+                " unsent={}",
+                self.mesh_forwarded_frames
+                    .saturating_sub(self.tunnel_tx_datagrams)
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "local={} mesh={} tun_tx={} tun_rx={} drops(tenant={} auth={} epoch={} rate={} lease={} rx_err={})",
+            "local={} mesh={} tun_tx={}{unsent} tun_rx={} drops(tenant={} auth={} epoch={} rate={} lease={} rx_err={})",
             self.local_forwarded_frames,
             self.mesh_forwarded_frames,
             self.tunnel_tx_datagrams,
@@ -904,12 +1000,7 @@ struct NativeEchoThread {
 
 impl NativeEchoThread {
     fn spawn(sock: UdpSocket, busy_poll: bool) -> Res<Self> {
-        if busy_poll {
-            sock.set_nonblocking(true).ctx("native echo nonblocking")?;
-        } else {
-            sock.set_read_timeout(Some(POLL_STEP))
-                .ctx("native echo timeout")?;
-        }
+        set_udp_recv_mode(&sock, busy_poll, POLL_STEP, "native echo mode")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::Builder::new()
@@ -946,32 +1037,28 @@ impl Drop for NativeEchoThread {
 }
 
 struct NativeBulkSink {
-    port: u16,
+    addr: SocketAddr,
     drops_before: Option<u64>,
+    stop: Arc<AtomicBool>,
     finish: Arc<AtomicBool>,
     handle: Option<JoinHandle<(u64, u64, Option<u64>)>>,
 }
 
 impl NativeBulkSink {
     fn spawn(local_ip: IpAddr, busy_poll: bool) -> Res<Self> {
-        let sock = udp_socket(local_ip)?;
-        let port = sock.local_addr().ctx("native bulk sink local_addr")?.port();
-        if busy_poll {
-            sock.set_nonblocking(true)
-                .ctx("native bulk sink nonblocking")?;
-        } else {
-            sock.set_read_timeout(Some(POLL_STEP))
-                .ctx("native bulk sink timeout")?;
-        }
-        let drops_before = udp_kernel_drops(port);
+        let (sock, _, _) = udp_socket(local_ip)?;
+        let addr = sock.local_addr().ctx("native bulk sink local_addr")?;
+        set_udp_recv_mode(&sock, busy_poll, POLL_STEP, "native bulk sink mode")?;
+        let drops_before = udp_kernel_drops(addr);
+        let stop = Arc::new(AtomicBool::new(false));
         let finish = Arc::new(AtomicBool::new(false));
-        let finish_bg = Arc::clone(&finish);
+        let (stop_bg, finish_bg) = (Arc::clone(&stop), Arc::clone(&finish));
         let handle = thread::Builder::new()
             .name("mesh-native-sink".into())
             .spawn(move || {
                 let mut buf = [0u8; 2048];
                 let mut state = BulkSinkState::default();
-                loop {
+                while !stop_bg.load(Ordering::Acquire) {
                     match sock.recv(&mut buf) {
                         Ok(n) => state.on_packet(n == BULK_PAYLOAD),
                         Err(_) => {
@@ -982,14 +1069,15 @@ impl NativeBulkSink {
                     }
                 }
                 let (received, span_ns) = state.finish();
-                let drops_after = udp_kernel_drops(port);
+                let drops_after = udp_kernel_drops(addr);
                 drop(sock);
                 (received, span_ns, drops_after)
             })
             .ctx("spawn native bulk sink")?;
         Ok(Self {
-            port,
+            addr,
             drops_before,
+            stop,
             finish,
             handle: Some(handle),
         })
@@ -1003,16 +1091,17 @@ impl NativeBulkSink {
             .ok_or_else(|| "native bulk sink missing".to_owned())?
             .join()
             .map_err(|_| "native bulk sink panicked".to_owned())?;
-        let drops_delta = match (self.drops_before, drops_after) {
-            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
-            _ => None,
-        };
+        let drops_delta = self
+            .drops_before
+            .zip(drops_after)
+            .map(|(a, b)| b.saturating_sub(a));
         Ok((received, span_ns, drops_delta))
     }
 }
 
 impl Drop for NativeBulkSink {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         self.finish.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -1056,7 +1145,8 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
 
     let transport =
         UdpTunnelTransport::bind(SocketAddr::new(local_ip, 0)).ctx("bind switch 2 tunnel")?;
-    let sw2_tunnel_port = transport.local_addr().port();
+    let sw2_tunnel_addr = transport.local_addr();
+    let sw2_tunnel_port = sw2_tunnel_addr.port();
     let sw2_gso = u8::from(transport.gso_enabled());
     let (sw2_rcv, sw2_snd) = transport.effective_socket_buffer_sizes();
 
@@ -1076,7 +1166,7 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
     let (_ip_b_remote, b_remote_nic) =
         register_mesh_sandbox(&sw2, JOB_B_REMOTE, NET_B_REMOTE, mesh, busy_poll)?;
 
-    let native_echo_sock = udp_socket(local_ip)?;
+    let (native_echo_sock, nat_b_rcv, nat_b_snd) = udp_socket(local_ip)?;
     let native_echo_port = native_echo_sock
         .local_addr()
         .ctx("native echo local_addr")?
@@ -1087,7 +1177,7 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
     let _native_echo = NativeEchoThread::spawn(native_echo_sock, busy_poll)?;
 
     ctl.send(&format!(
-        "READY {sw2_tunnel_port} {native_echo_port} {sw2_rcv} {sw2_snd} {} {sw2_gso}",
+        "READY {sw2_tunnel_port} {native_echo_port} {sw2_rcv} {sw2_snd} {} {sw2_gso} {nat_b_rcv} {nat_b_snd}",
         link_mtu(peer_ctl.ip())
     ))?;
 
@@ -1109,7 +1199,7 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
             "MESH_BULK_START" => {
                 b_responder.start_bulk()?;
                 let before = RouteCounters::from_stats(&sw2.stats());
-                let kdrops = udp_kernel_drops(sw2_tunnel_port);
+                let kdrops = udp_kernel_drops(sw2_tunnel_addr);
                 mesh_bulk_before = Some((before, kdrops));
                 ctl.send("OK")?;
             }
@@ -1118,27 +1208,13 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
                     .take()
                     .ok_or_else(|| "MESH_BULK_STOP without MESH_BULK_START".to_owned())?;
                 // Wait for Switch 2 tunnel RX to settle, then drain B_remote's ring.
-                let mut prev_rx = sw2.stats().tunnel_rx_datagrams;
-                let settle_end = Instant::now() + DRAIN_DEADLINE;
-                let mut quiet_start = Instant::now();
-                while Instant::now() < settle_end {
-                    thread::sleep(POLL_STEP);
-                    let now_rx = sw2.stats().tunnel_rx_datagrams;
-                    if now_rx != prev_rx {
-                        prev_rx = now_rx;
-                        quiet_start = Instant::now();
-                    } else if quiet_start.elapsed() >= QUIET_WINDOW {
-                        break;
-                    }
-                }
+                wait_counter_quiet(|| sw2.stats().tunnel_rx_datagrams, None, POLL_STEP);
                 let (received, span_ns) = b_responder.finish_bulk()?;
                 let after = RouteCounters::from_stats(&sw2.stats());
                 let delta = RouteCounters::delta(before, after);
-                let (k_present, k_delta) = match (kdrops_before, udp_kernel_drops(sw2_tunnel_port))
-                {
-                    (Some(a), Some(b)) => (1u64, b.saturating_sub(a)),
-                    _ => (0u64, 0u64),
-                };
+                let (k_present, k_delta) = kdrops_before
+                    .zip(udp_kernel_drops(sw2_tunnel_addr))
+                    .map_or((0u64, 0u64), |(a, b)| (1, b.saturating_sub(a)));
                 ctl.send(&format!(
                     "MESH_BULK_DONE {received} {span_ns} {k_present} {k_delta} {}",
                     delta.format_fields()
@@ -1146,7 +1222,7 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
             }
             "NATIVE_BULK_START" => {
                 let sink = NativeBulkSink::spawn(local_ip, busy_poll)?;
-                let port = sink.port;
+                let port = sink.addr.port();
                 native_sink = Some(sink);
                 ctl.send(&format!("NATIVE_BULK_READY {port}"))?;
             }
@@ -1155,10 +1231,7 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
                     .take()
                     .ok_or_else(|| "NATIVE_BULK_STOP without NATIVE_BULK_START".to_owned())?;
                 let (received, span_ns, kdrops) = sink.finish()?;
-                let (k_present, k_delta) = match kdrops {
-                    Some(d) => (1u64, d),
-                    None => (0u64, 0u64),
-                };
+                let (k_present, k_delta) = kdrops.map_or((0u64, 0u64), |d| (1, d));
                 ctl.send(&format!(
                     "NATIVE_BULK_DONE {received} {span_ns} {k_present} {k_delta}"
                 ))?;
@@ -1240,13 +1313,14 @@ fn run_role_a(
     let ready = ctl.call(
         &format!("HELLO {sw1_tunnel_port} {}", u8::from(p.busy_poll)),
         "READY",
-        6,
+        8,
     )?;
     let sw2_tunnel_addr = SocketAddr::new(host_b_ip, ready[0] as u16);
     let native_echo_addr = SocketAddr::new(host_b_ip, ready[1] as u16);
     let (sw2_rcv, sw2_snd) = (ready[2] as usize, ready[3] as usize);
     let host_b_mtu = ready[4] as usize;
     let sw2_gso = ready[5] == 1;
+    let (nat_b_rcv, nat_b_snd) = (ready[6] as usize, ready[7] as usize);
 
     locations.upsert(LocationEntry {
         job_id: JOB_B_REMOTE,
@@ -1281,16 +1355,18 @@ fn run_role_a(
     let _sw1_thread = SwitchThread::spawn(&sw1, p.busy_poll, "mesh-sw1")?;
     let b_local_responder = SandboxResponder::spawn(nic_b_local, p.busy_poll, "mesh-b-local")?;
 
-    let native_rtt_sock = udp_socket(local_ip)?;
-    let native_bulk_tx = udp_socket(local_ip)?;
+    let (native_rtt_sock, nat_a_rtt_rcv, nat_a_rtt_snd) = udp_socket(local_ip)?;
+    let (native_bulk_tx, nat_a_bulk_rcv, nat_a_bulk_snd) = udp_socket(local_ip)?;
 
     let outer_hdr = if local_ip.is_ipv6() {
         OUTER_IPV6_UDP_HDR
     } else {
         OUTER_IPV4_UDP_HDR
     };
-    let tunnel_wire = TUNNEL_BULK_UDP_LEN + outer_hdr;
-    let native_wire = BULK_PAYLOAD + outer_hdr;
+    let tunnel_rtt_wire = TUNNEL_RTT_UDP_LEN + outer_hdr;
+    let native_rtt_wire = RTT_PAYLOAD + outer_hdr;
+    let tunnel_bulk_wire = TUNNEL_BULK_UDP_LEN + outer_hdr;
+    let native_bulk_wire = BULK_PAYLOAD + outer_hdr;
     let host_a_mtu = link_mtu(host_b_ip);
     let cpus = thread::available_parallelism().map_or(0, |n| n.get());
 
@@ -1314,9 +1390,15 @@ fn run_role_a(
         build_profile(),
     );
     println!(
-        "payloads: rtt={RTT_PAYLOAD} B UDP (inner IPv6/UDP={INNER_RTT_LEN} B); bulk={BULK_PAYLOAD} B UDP (inner IPv6/UDP={INNER_BULK_LEN} B, tunnel UDP={TUNNEL_BULK_UDP_LEN} B [+{RVTN}B RVTN +{HMAC}B HMAC], on-wire={tunnel_wire} B [IPv4={TUNNEL_BULK_WIRE_V4} B, IPv6={TUNNEL_BULK_WIRE_V6} B], native on-wire={native_wire} B)",
+        "payloads: rtt={RTT_PAYLOAD} B UDP (same-worker ring={INNER_RTT_LEN} B, cross-worker on-wire={tunnel_rtt_wire} B [IPv4={TUNNEL_RTT_WIRE_V4} B, IPv6={TUNNEL_RTT_WIRE_V6} B], native on-wire={native_rtt_wire} B [IPv4={NATIVE_RTT_WIRE_V4} B, IPv6={NATIVE_RTT_WIRE_V6} B])"
+    );
+    println!(
+        "          bulk={BULK_PAYLOAD} B UDP (same-worker ring={INNER_BULK_LEN} B, cross-worker on-wire={tunnel_bulk_wire} B [IPv4={TUNNEL_BULK_WIRE_V4} B, IPv6={TUNNEL_BULK_WIRE_V6} B, tunnel UDP={TUNNEL_BULK_UDP_LEN} B: +{RVTN}B RVTN +{HMAC}B HMAC], native on-wire={native_bulk_wire} B [IPv4={NATIVE_BULK_WIRE_V4} B, IPv6={NATIVE_BULK_WIRE_V6} B])",
         RVTN = TunnelHeader::WIRE_LEN,
         HMAC = HMAC_TRAILER_LEN,
+    );
+    println!(
+        "bulk senders: switch batches tunnel datagrams with UDP_SEGMENT when available; native sender makes one send per datagram"
     );
     println!(
         "tunnel: intra-region HMAC-SHA256 enabled; switch1 UDP_SEGMENT={}, switch2 UDP_SEGMENT={}",
@@ -1324,22 +1406,31 @@ fn run_role_a(
         if sw2_gso { "available" } else { "unavailable" },
     );
     println!(
-        "socket buffers rcv/snd bytes (kernel-reported): switch1 {sw1_rcv}/{sw1_snd}, switch2 {sw2_rcv}/{sw2_snd}"
+        "socket buffers rcv/snd bytes (kernel-reported): switch1 {sw1_rcv}/{sw1_snd}, switch2 {sw2_rcv}/{sw2_snd}, native_a(rtt {nat_a_rtt_rcv}/{nat_a_rtt_snd}, bulk {nat_a_bulk_rcv}/{nat_a_bulk_snd}), native_b {nat_b_rcv}/{nat_b_snd}"
     );
-    if [sw1_rcv, sw1_snd, sw2_rcv, sw2_snd]
-        .iter()
-        .any(|&b| b < 2 * DEFAULT_UDP_SOCKET_BUF_BYTES)
-    {
+    let bufs = [
+        sw1_rcv,
+        sw1_snd,
+        sw2_rcv,
+        sw2_snd,
+        nat_a_rtt_rcv,
+        nat_a_rtt_snd,
+        nat_a_bulk_rcv,
+        nat_a_bulk_snd,
+        nat_b_rcv,
+        nat_b_snd,
+    ];
+    if bufs.iter().any(|&b| b < 2 * DEFAULT_UDP_SOCKET_BUF_BYTES) {
         println!(
-            "WARNING: a tunnel socket buffer was clamped below the {DEFAULT_UDP_SOCKET_BUF_BYTES} B request; raise net.core.rmem_max and net.core.wmem_max"
+            "WARNING: a UDP socket buffer was clamped below the {DEFAULT_UDP_SOCKET_BUF_BYTES} B request; raise net.core.rmem_max and net.core.wmem_max"
         );
     }
     println!(
-        "mtu: host_a={host_a_mtu}, host_b={host_b_mtu} (the link each host routes the other over; 0 = unknown); tunnel bulk datagram={tunnel_wire} B"
+        "mtu: host_a={host_a_mtu}, host_b={host_b_mtu} (the link each host routes the other over; 0 = unknown); tunnel bulk datagram={tunnel_bulk_wire} B"
     );
-    if host_a_mtu > 0 && host_b_mtu > 0 && host_a_mtu.min(host_b_mtu) < tunnel_wire {
+    if host_a_mtu > 0 && host_b_mtu > 0 && host_a_mtu.min(host_b_mtu) < tunnel_bulk_wire {
         println!(
-            "WARNING: link MTU is below the {tunnel_wire} B tunnel bulk datagram; cross-worker bulk will fragment"
+            "WARNING: link MTU is below the {tunnel_bulk_wire} B tunnel bulk datagram; cross-worker bulk will fragment"
         );
     }
 
@@ -1355,8 +1446,7 @@ fn run_role_a(
         let echoed_before = b_local_responder.echoed_count();
         let sw_rtt = sandbox_rtt(&mut nic_a, ip_a, ip_b_local, p)?;
         if sw_rtt.timeouts > 0 {
-            thread::sleep(QUIET_WINDOW);
-            drain_nic_rx(&mut nic_a);
+            quiet_drain_nic(&mut nic_a);
         }
         let sw1_after = RouteCounters::from_stats(&sw1.stats());
         let echoed_delta = b_local_responder
@@ -1385,12 +1475,12 @@ fn run_role_a(
         print_rtt_line(COLS[0], &sw_rtt);
         println!(
             "    route[same-worker rtt]:  sw1({})",
-            d_sw_rtt.summary_str()
+            d_sw_rtt.summary_str(false)
         );
         print_bulk_line(COLS[0], &sw_bulk);
         println!(
             "    route[same-worker bulk]: sw1({})",
-            d_sw_bulk.summary_str()
+            d_sw_bulk.summary_str(false)
         );
 
         // =====================================================================
@@ -1400,8 +1490,7 @@ fn run_role_a(
         let sw1_before = RouteCounters::from_stats(&sw1.stats());
         let cw_rtt = sandbox_rtt(&mut nic_a, ip_a, ip_b_remote, p)?;
         if cw_rtt.timeouts > 0 {
-            thread::sleep(QUIET_WINDOW);
-            drain_nic_rx(&mut nic_a);
+            quiet_drain_nic(&mut nic_a);
         }
         let sw1_after = RouteCounters::from_stats(&sw1.stats());
         let (b_echo_after, sw2_after) = fetch_remote_stats(&mut ctl)?;
@@ -1423,7 +1512,17 @@ fn run_role_a(
             build_ipv6_udp_packet(ip_a, ip_b_remote, SRC_PORT, DST_PORT, &[0xA5; BULK_PAYLOAD]);
         let sent_remote = sandbox_blast(&mut nic_a, &bulk_pkt_remote, p.bulk_secs, p.busy_poll)?;
         wait_switch_mesh_forwarded(&sw1, sw1_before.mesh_forwarded_frames, sent_remote)?;
-        wait_switch_tunnel_tx_drained(&sw1, sw1_before.tunnel_tx_datagrams, sent_remote)?;
+        if !wait_counter_quiet(
+            || {
+                sw1.stats()
+                    .tunnel_tx_datagrams
+                    .saturating_sub(sw1_before.tunnel_tx_datagrams)
+            },
+            Some(sent_remote),
+            Duration::from_millis(5),
+        ) {
+            return Err("switch 1 tunnel TX did not drain within drain deadline".to_owned());
+        }
         let sw1_after = RouteCounters::from_stats(&sw1.stats());
         let d_cw1_bulk = RouteCounters::delta(sw1_before, sw1_after);
 
@@ -1450,14 +1549,14 @@ fn run_role_a(
         print_rtt_line(COLS[1], &cw_rtt);
         println!(
             "    route[cross-worker rtt]:  sw1({}) | sw2({})",
-            d_cw1_rtt.summary_str(),
-            d_cw2_rtt.summary_str()
+            d_cw1_rtt.summary_str(true),
+            d_cw2_rtt.summary_str(true)
         );
         print_bulk_line(COLS[1], &cw_bulk);
         println!(
             "    route[cross-worker bulk]: sw1({}) | sw2({}, gro_deliv={})",
-            d_cw1_bulk.summary_str(),
-            d_cw2_bulk.summary_str(),
+            d_cw1_bulk.summary_str(true),
+            d_cw2_bulk.summary_str(true),
             d_cw2_bulk.gro_frames_delivered
         );
 
@@ -1465,6 +1564,12 @@ fn run_role_a(
         // Column 3: native (plain UDP between the same two endpoints)
         // =====================================================================
         let nat_rtt = native_udp_rtt(&native_rtt_sock, native_echo_addr, p)?;
+        if nat_rtt.timeouts > 0 {
+            thread::sleep(QUIET_WINDOW);
+            let _ = native_rtt_sock.set_nonblocking(true);
+            let mut scratch = [0u8; 2048];
+            while native_rtt_sock.recv(&mut scratch).is_ok() {}
+        }
         let sink_port = ctl.call("NATIVE_BULK_START", "NATIVE_BULK_READY", 1)?[0] as u16;
         let sent_native = native_udp_blast(
             &native_bulk_tx,
@@ -1522,29 +1627,10 @@ fn wait_switch_mesh_forwarded(sw: &Switch, before: u64, expected: u64) -> Res<()
     ))
 }
 
-fn drain_nic_rx(nic: &mut WardenShmNicHandle) {
+fn quiet_drain_nic(nic: &mut WardenShmNicHandle) {
+    thread::sleep(QUIET_WINDOW);
     let mut scratch = Vec::new();
     while nic.try_recv_into(&mut scratch).is_ok() {}
-}
-
-fn wait_switch_tunnel_tx_drained(sw: &Switch, before: u64, expected: u64) -> Res<()> {
-    let mut prev = sw.stats().tunnel_tx_datagrams;
-    let end = Instant::now() + DRAIN_DEADLINE;
-    let mut quiet_since = Instant::now();
-    while Instant::now() < end {
-        if prev.saturating_sub(before) >= expected {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(5));
-        let now = sw.stats().tunnel_tx_datagrams;
-        if now != prev {
-            prev = now;
-            quiet_since = Instant::now();
-        } else if quiet_since.elapsed() >= QUIET_WINDOW {
-            return Ok(());
-        }
-    }
-    Err("switch 1 tunnel TX did not drain within drain deadline".to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,97 +1784,121 @@ fn verify_cross_worker_bulk(
 // Workloads: RTT and one-way bulk UDP
 // ---------------------------------------------------------------------------
 
+fn run_rtt_probes<S>(
+    label: &str,
+    p: &Params,
+    mut prepare: impl FnMut(u64) -> Res<S>,
+    mut attempt_once: impl FnMut(&mut S, u64) -> Res<bool>,
+) -> Res<RttMetrics> {
+    let total = p.rtt_warmup + p.rtt_iters;
+    let mut samples = Vec::with_capacity(p.rtt_iters);
+    let (mut sent, mut received, mut timeouts) = (0u64, 0u64, 0u64);
+    let phase_end = Instant::now() + PHASE_DEADLINE;
+    let deadline_err = |n: usize, t: u64| {
+        Err(format!(
+            "{label}: phase deadline after {n} samples, {t} timeouts"
+        ))
+    };
+
+    for i in 0..total as u64 {
+        if Instant::now() > phase_end {
+            return deadline_err(samples.len(), timeouts);
+        }
+        let mut state = prepare(i)?;
+        let t0 = Instant::now();
+        let mut got = false;
+        for attempt in 0..RTT_MAX_ATTEMPTS {
+            if attempt > 0 && Instant::now() > phase_end {
+                return deadline_err(samples.len(), timeouts);
+            }
+            sent += 1;
+            if attempt_once(&mut state, attempt)? {
+                received += 1;
+                got = true;
+                break;
+            }
+            timeouts += 1;
+        }
+        if !got && Instant::now() > phase_end {
+            return deadline_err(samples.len(), timeouts);
+        }
+        if i >= p.rtt_warmup as u64 {
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+    }
+
+    rtt_metrics(samples, sent, received, timeouts)
+}
+
 fn sandbox_rtt(
     nic: &mut WardenShmNicHandle,
     src_ip: Ipv6Addr,
     dst_ip: Ipv6Addr,
     p: &Params,
 ) -> Res<RttMetrics> {
-    let total = p.rtt_warmup + p.rtt_iters;
-    let mut samples = Vec::with_capacity(p.rtt_iters);
     let mut recv_buf = Vec::with_capacity(2048);
-    let mut sent = 0u64;
-    let mut timeouts = 0u64;
-    let phase_end = Instant::now() + PHASE_DEADLINE;
-
-    for i in 0..total as u64 {
-        let mut payload = [0x5Au8; RTT_PAYLOAD];
-        payload[..8].copy_from_slice(&i.to_le_bytes());
-        let pkt = build_ipv6_udp_packet(src_ip, dst_ip, SRC_PORT, DST_PORT, &payload);
-        let meta = NicFrameMeta::new(0, 0, pkt.len() as u32);
-        let expected_seq = i.to_le_bytes();
-
-        loop {
-            if Instant::now() > phase_end {
-                return Err(format!(
-                    "sandbox rtt: phase deadline after {} samples, {timeouts} timeouts",
-                    samples.len()
-                ));
+    run_rtt_probes(
+        "sandbox rtt",
+        p,
+        |i| {
+            let mut payload = [0x5Au8; RTT_PAYLOAD];
+            payload[..8].copy_from_slice(&i.to_le_bytes());
+            payload[8..16].copy_from_slice(&0u64.to_le_bytes());
+            let pkt = build_ipv6_udp_packet(src_ip, dst_ip, SRC_PORT, DST_PORT, &payload);
+            Ok((payload, pkt))
+        },
+        |(payload, pkt), attempt| {
+            if attempt > 0 {
+                payload[8..16].copy_from_slice(&attempt.to_le_bytes());
+                *pkt = build_ipv6_udp_packet(src_ip, dst_ip, SRC_PORT, DST_PORT, payload);
             }
-            let t0 = Instant::now();
+            let meta = NicFrameMeta::new(0, 0, pkt.len() as u32);
             if p.busy_poll {
-                while let Err(e) = nic.tx_send_meta(meta, &pkt) {
+                while let Err(e) = nic.tx_send_meta(meta, pkt) {
                     if !e.is_would_block() {
                         return Err(format!("sandbox rtt tx: {e}"));
                     }
                     std::hint::spin_loop();
                 }
             } else {
-                nic.send_meta_blocking(meta, &pkt, Some(RTT_TIMEOUT))
+                nic.send_meta_blocking(meta, pkt, Some(RTT_TIMEOUT))
                     .ctx("sandbox rtt tx")?;
             }
-            sent += 1;
-
             let try_end = Instant::now() + RTT_TIMEOUT;
-            let got = loop {
-                if p.busy_poll {
-                    match nic.try_recv_into(&mut recv_buf) {
-                        Ok(_)
-                            if recv_buf.len() == INNER_RTT_LEN
-                                && recv_buf[INNER_IPV6_UDP_HDR..INNER_IPV6_UDP_HDR + 8]
-                                    == expected_seq =>
-                        {
-                            break true;
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.is_would_block() => {
-                            if Instant::now() >= try_end {
-                                break false;
-                            }
-                            std::hint::spin_loop();
-                        }
-                        Err(e) => return Err(format!("sandbox rtt rx: {e}")),
-                    }
+            loop {
+                let r = if p.busy_poll {
+                    nic.try_recv_into(&mut recv_buf)
                 } else {
-                    let Some(rem) = try_end.checked_duration_since(Instant::now()) else {
-                        break false;
-                    };
-                    match nic.recv_blocking_into(&mut recv_buf, Some(rem)) {
-                        Ok(_)
-                            if recv_buf.len() == INNER_RTT_LEN
-                                && recv_buf[INNER_IPV6_UDP_HDR..INNER_IPV6_UDP_HDR + 8]
-                                    == expected_seq =>
-                        {
-                            break true;
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.is_would_block() || e.is_timed_out() => break false,
-                        Err(e) => return Err(format!("sandbox rtt rx: {e}")),
+                    let rem = try_end.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(false);
                     }
+                    nic.recv_blocking_into(&mut recv_buf, Some(rem))
+                };
+                match r {
+                    Ok(_)
+                        if recv_buf.len() == INNER_RTT_LEN
+                            && recv_buf[INNER_IPV6_UDP_HDR..INNER_IPV6_UDP_HDR + 16]
+                                == payload[..16] =>
+                    {
+                        return Ok(true);
+                    }
+                    Ok(_) if Instant::now() >= try_end => return Ok(false),
+                    Ok(_) => {}
+                    Err(e) if p.busy_poll && e.is_would_block() => {
+                        if Instant::now() >= try_end {
+                            return Ok(false);
+                        }
+                        std::hint::spin_loop();
+                    }
+                    Err(e) if !p.busy_poll && (e.is_would_block() || e.is_timed_out()) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(format!("sandbox rtt rx: {e}")),
                 }
-            };
-
-            if got {
-                if i >= p.rtt_warmup as u64 {
-                    samples.push(t0.elapsed().as_nanos() as u64);
-                }
-                break;
             }
-            timeouts += 1;
-        }
-    }
-
-    rtt_metrics(samples, sent, total as u64, timeouts)
+        },
+    )
 }
 
 fn sandbox_blast(nic: &mut WardenShmNicHandle, pkt: &[u8], secs: u64, busy_poll: bool) -> Res<u64> {
@@ -1818,62 +1928,65 @@ fn sandbox_blast(nic: &mut WardenShmNicHandle, pkt: &[u8], secs: u64, busy_poll:
 }
 
 fn native_udp_rtt(sock: &UdpSocket, dst: SocketAddr, p: &Params) -> Res<RttMetrics> {
-    if p.busy_poll {
-        sock.set_nonblocking(true).ctx("native rtt nonblocking")?;
-    } else {
-        sock.set_nonblocking(false).ctx("native rtt blocking")?;
-        sock.set_read_timeout(Some(RTT_TIMEOUT))
-            .ctx("native rtt timeout")?;
-    }
-    let total = p.rtt_warmup + p.rtt_iters;
-    let mut samples = Vec::with_capacity(p.rtt_iters);
+    set_udp_recv_mode(sock, p.busy_poll, RTT_TIMEOUT, "native rtt mode")?;
     let mut recv_buf = [0u8; 2048];
-    let mut sent = 0u64;
-    let mut timeouts = 0u64;
-    let phase_end = Instant::now() + PHASE_DEADLINE;
-
-    for i in 0..total as u64 {
-        let mut pkt = [0x5Au8; RTT_PAYLOAD];
-        pkt[..8].copy_from_slice(&i.to_le_bytes());
-        let expected_seq = i.to_le_bytes();
-
-        loop {
-            if Instant::now() > phase_end {
-                return Err(format!(
-                    "native rtt: phase deadline after {} samples, {timeouts} timeouts",
-                    samples.len()
-                ));
+    let timeout_dirty = std::cell::Cell::new(false);
+    let restore_timeout = || -> Res<()> {
+        if timeout_dirty.replace(false) {
+            sock.set_read_timeout(Some(RTT_TIMEOUT))
+                .ctx("native rtt restore timeout")?;
+        }
+        Ok(())
+    };
+    run_rtt_probes(
+        "native rtt",
+        p,
+        |i| {
+            restore_timeout()?;
+            let mut pkt = [0x5Au8; RTT_PAYLOAD];
+            pkt[..8].copy_from_slice(&i.to_le_bytes());
+            pkt[8..16].copy_from_slice(&0u64.to_le_bytes());
+            Ok(pkt)
+        },
+        |pkt, attempt| {
+            if attempt > 0 {
+                restore_timeout()?;
+                pkt[8..16].copy_from_slice(&attempt.to_le_bytes());
             }
-            let t0 = Instant::now();
-            sock.send_to(&pkt, dst).ctx("native rtt send")?;
-            sent += 1;
-
+            sock.send_to(pkt, dst).ctx("native rtt send")?;
             let try_end = Instant::now() + RTT_TIMEOUT;
-            let got = loop {
+            loop {
                 match sock.recv(&mut recv_buf) {
-                    Ok(n) if n == RTT_PAYLOAD && recv_buf[..8] == expected_seq => break true,
-                    Ok(_) => {}
-                    Err(e) if p.busy_poll && e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Ok(n) if n == RTT_PAYLOAD && recv_buf[..16] == pkt[..16] => return Ok(true),
+                    Err(e) if p.busy_poll && e.kind() == ErrorKind::WouldBlock => {
                         if Instant::now() >= try_end {
-                            break false;
+                            return Ok(false);
                         }
                         std::hint::spin_loop();
+                        continue;
                     }
-                    Err(_) => break false,
+                    Err(e)
+                        if !p.busy_poll
+                            && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        return Ok(false);
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(format!("native rtt rx: {e}")),
                 }
-            };
-
-            if got {
-                if i >= p.rtt_warmup as u64 {
-                    samples.push(t0.elapsed().as_nanos() as u64);
+                let rem = try_end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Ok(false);
                 }
-                break;
+                if !p.busy_poll {
+                    sock.set_read_timeout(Some(rem.max(Duration::from_micros(1))))
+                        .ctx("native rtt remaining timeout")?;
+                    timeout_dirty.set(true);
+                }
             }
-            timeouts += 1;
-        }
-    }
-
-    rtt_metrics(samples, sent, total as u64, timeouts)
+        },
+    )
 }
 
 fn native_udp_blast(sock: &UdpSocket, dst: SocketAddr, secs: u64) -> Res<u64> {
@@ -1904,6 +2017,11 @@ fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
 fn rtt_metrics(mut samples: Vec<u64>, sent: u64, received: u64, timeouts: u64) -> Res<RttMetrics> {
     if samples.is_empty() {
         return Err("no RTT samples collected".to_owned());
+    }
+    if received == 0 {
+        return Err(format!(
+            "no RTT replies received ({sent} sent, {timeouts} timeouts)"
+        ));
     }
     samples.sort_unstable();
     Ok(RttMetrics {
@@ -1983,43 +2101,40 @@ fn print_summary(p: &Params, all: &Collected) {
     println!("| Metric | same-worker | cross-worker | native |");
     println!("|---|---:|---:|---:|");
 
-    let rtt_row = |label: &str, f: fn(&RttMetrics) -> f64| {
-        let cells: Vec<String> = (0..3)
-            .map(|c| {
-                let v: Vec<f64> = all.rtt[c].iter().map(f).collect();
-                spread(&v, 2)
-            })
-            .collect();
-        println!("| {label} | {} | {} | {} |", cells[0], cells[1], cells[2]);
-    };
-    rtt_row("RTT p50 (us)", |r| r.p50_us);
-    rtt_row("RTT p90 (us)", |r| r.p90_us);
-    rtt_row("RTT p99 (us)", |r| r.p99_us);
-    rtt_row("RTT p99.9 (us)", |r| r.p999_us);
-    rtt_row("RTT max (us)", |r| r.max_us);
+    fn print_row<T>(label: &str, prec: usize, cols: &[Vec<T>; 3], f: fn(&T) -> f64) {
+        let c: [String; 3] = std::array::from_fn(|i| {
+            let v: Vec<f64> = cols[i].iter().map(f).collect();
+            spread(&v, prec)
+        });
+        println!("| {label} | {} | {} | {} |", c[0], c[1], c[2]);
+    }
+    print_row("RTT p50 (us)", 2, &all.rtt, |r| r.p50_us);
+    print_row("RTT p90 (us)", 2, &all.rtt, |r| r.p90_us);
+    print_row("RTT p99 (us)", 2, &all.rtt, |r| r.p99_us);
+    print_row("RTT p99.9 (us)", 2, &all.rtt, |r| r.p999_us);
+    print_row("RTT max (us)", 2, &all.rtt, |r| r.max_us);
+    print_row("Bulk recv (pps)", 0, &all.bulk, |b| b.pps);
+    print_row("Bulk recv (Mbit/s)", 2, &all.bulk, |b| b.mbps);
+    print_row("Bulk loss (%)", 2, &all.bulk, |b| b.loss_pct);
 
-    let bulk_row = |label: &str, prec: usize, f: fn(&BulkMetrics) -> f64| {
-        let cells: Vec<String> = (0..3)
-            .map(|c| {
-                let v: Vec<f64> = all.bulk[c].iter().map(f).collect();
-                spread(&v, prec)
-            })
-            .collect();
-        println!("| {label} | {} | {} | {} |", cells[0], cells[1], cells[2]);
-    };
-    bulk_row("Bulk recv (pps)", 0, |b| b.pps);
-    bulk_row("Bulk recv (Mbit/s)", 2, |b| b.mbps);
-    bulk_row("Bulk loss (%)", 2, |b| b.loss_pct);
+    let to: [u64; 3] = std::array::from_fn(|c| all.rtt[c].iter().map(|r| r.timeouts).sum());
+    println!(
+        "RTT cumulative timeouts across {} rounds: {}={}, {}={}, {}={}",
+        p.rounds, COLS[0], to[0], COLS[1], to[1], COLS[2], to[2]
+    );
 
     println!(
         "\n=== cumulative route counters verified across {} rounds ===",
         p.rounds
     );
-    println!("  same-worker:  sw1({})", all.same_worker_sw1.summary_str());
+    println!(
+        "  same-worker:  sw1({})",
+        all.same_worker_sw1.summary_str(false)
+    );
     println!(
         "  cross-worker: sw1({}) | sw2({})",
-        all.cross_worker_sw1.summary_str(),
-        all.cross_worker_sw2.summary_str()
+        all.cross_worker_sw1.summary_str(true),
+        all.cross_worker_sw2.summary_str(true)
     );
     println!("  native:       plain UDP socket (no switch, no tunnel)");
 }
