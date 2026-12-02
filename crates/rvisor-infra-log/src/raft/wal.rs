@@ -2377,12 +2377,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wal_tail_scan_reads_no_body_behind_a_prefix_this_file_did_not_write() {
-        // A torn group whose surviving sectors are packed with prefixes that each claim a large
-        // body inside the file and name an offset a later group could start at. Their checksums
-        // are right for the format but not under this file's salt, so no body is checksummed:
-        // the tail is read once and the log opens. Read behind each, it is about 3.4 GiB.
+    /// One synced group, then a torn group whose surviving sectors are packed with prefixes that
+    /// each claim a large body inside the file and name an offset a later group could start at.
+    /// Their checksums are right for the format but not under this file's salt. Read behind
+    /// each, it is about 3.4 GiB.
+    fn tail_packed_with_forged_prefixes() -> (Vec<u8>, Vec<LogEntry>) {
         let (images, entries) = committed_images(&[&[40]]);
         let mut image = images[1].clone();
         let end = image.iter().rposition(|&b| b != 0).unwrap() + 1;
@@ -2392,10 +2391,41 @@ mod tests {
         for at in (start..100_000).step_by(REC_PREFIX_LEN) {
             image[at..at + REC_PREFIX_LEN].copy_from_slice(&fake);
         }
+        (image, entries)
+    }
+
+    #[test]
+    fn wal_tail_scan_reads_no_body_behind_a_prefix_this_file_did_not_write() {
+        // No forged prefix verifies, so no body is checksummed: the tail is read once and the
+        // log opens.
+        let (image, entries) = tail_packed_with_forged_prefixes();
         let begun = std::time::Instant::now();
         let (_dir, opened) = recover_image(&image);
         assert_eq!(opened.unwrap().1.entries, entries);
         assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn wal_finds_a_later_group_behind_prefixes_this_file_did_not_write() {
+        // The same tail with one record of a later group that this file's writer wrote, at an
+        // offset on no boundary: the forged prefixes before it do not hide it.
+        let (mut image, _) = tail_packed_with_forged_prefixes();
+        let later = 200_151;
+        let ctx = GroupCtx {
+            seeds: Seeds::from_salt(&image[24..32]),
+            group_start: later as u64,
+        };
+        let mut record = Vec::new();
+        encode_truncate_record(&mut record, ctx, 1);
+        image[later..later + record.len()].copy_from_slice(&record);
+        let (_dir, opened) = recover_image(&image);
+        match opened {
+            Err(RaftError::Corruption(msg)) => {
+                assert!(msg.contains("offset 200151 was written after it"), "{msg}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok((_, rec)) => panic!("opened with {} entries", rec.entries.len()),
+        }
     }
 
     /// The orchestrator's fixture from the review of #2025: the ordinary writer, one synced
