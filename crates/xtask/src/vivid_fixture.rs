@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1022,7 +1022,7 @@ fn build_rootfs(
         let path = work_dir.join(name);
         fs::write(&path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
-    let debugfs_script = format_debugfs_commands(&image_paths, SOURCE_DATE_EPOCH);
+    let debugfs_script = format_debugfs_commands(&work_dir, &image_paths, SOURCE_DATE_EPOCH);
     fs::write(&debugfs_cmds_path, debugfs_script)
         .map_err(|e| format!("failed to write {}: {e}", debugfs_cmds_path.display()))?;
 
@@ -1056,7 +1056,6 @@ fn build_rootfs(
         run_checked(&mut mkfs, "mke2fs -t ext4 (Vivid rootfs)")?;
 
         let out = Command::new(&tools.debugfs)
-            .current_dir(&work_dir)
             .env("E2FSPROGS_FAKE_TIME", &fake_time)
             .arg("-w")
             .arg("-f")
@@ -1085,13 +1084,7 @@ fn build_rootfs(
     })?;
 
     write_file_atomic(&rootfs_dst.with_file_name(QUOTA_IMAGE), |tmp_img| {
-        run_checked(
-            Command::new("cp")
-                .arg("--sparse=always")
-                .arg(rootfs_dst)
-                .arg(tmp_img),
-            "copy sparse Vivid rootfs",
-        )?;
+        copy_sparse(rootfs_dst, tmp_img)?;
         run_checked(
             Command::new(&tools.tune2fs)
                 .env("E2FSPROGS_FAKE_TIME", &fake_time)
@@ -1100,6 +1093,33 @@ fn build_rootfs(
             "enable Vivid rootfs quotas",
         )
     })
+}
+
+/// Copies `src` to `dst`, leaving a hole wherever a block of `src` is all zeroes.
+fn copy_sparse(src: &Path, dst: &Path) -> Result<(), String> {
+    let failed = |what: &str, path: &Path, e: std::io::Error| {
+        format!("failed to {what} {}: {e}", path.display())
+    };
+    let mut input = File::open(src).map_err(|e| failed("open", src, e))?;
+    let mut output = File::create(dst).map_err(|e| failed("create", dst, e))?;
+    let mut block = vec![0u8; 64 * 1024];
+    let mut len = 0u64;
+    loop {
+        let n = input
+            .read(&mut block)
+            .map_err(|e| failed("read", src, e))?;
+        if n == 0 {
+            break;
+        }
+        let written = if block[..n].iter().all(|&byte| byte == 0) {
+            output.seek(SeekFrom::Current(n as i64)).map(drop)
+        } else {
+            output.write_all(&block[..n])
+        };
+        written.map_err(|e| failed("write", dst, e))?;
+        len += n as u64;
+    }
+    output.set_len(len).map_err(|e| failed("size", dst, e))
 }
 
 fn capability_xattr() -> Vec<u8> {
@@ -1127,9 +1147,12 @@ fn acl_xattr() -> Vec<u8> {
     acl
 }
 
-fn format_debugfs_commands(image_paths: &[String], epoch: u64) -> String {
+/// `values_dir` holds the attribute values that `ROOT_ATTRIBUTE_COMMANDS` names.
+fn format_debugfs_commands(values_dir: &Path, image_paths: &[String], epoch: u64) -> String {
     let mut script = String::with_capacity(image_paths.len() * 192);
-    script.push_str(ROOT_ATTRIBUTE_COMMANDS);
+    script.push_str(
+        &ROOT_ATTRIBUTE_COMMANDS.replace("-f ", &format!("-f {}/", values_dir.display())),
+    );
     for path in image_paths {
         script.push_str(&format!(
             "set_inode_field {path} uid 0\n\
@@ -1735,6 +1758,22 @@ not_a_config_line
     }
 
     #[test]
+    fn copy_sparse_keeps_the_bytes_and_the_length() {
+        let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-sparse"));
+        let _guard = RemoveDirOnDrop(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+
+        // Data, then zeroes across several blocks, then data that ends inside a block of zeroes.
+        let mut bytes = vec![0u8; 300 * 1024];
+        bytes[..5].copy_from_slice(b"first");
+        bytes[200 * 1024 + 7..][..4].copy_from_slice(b"last");
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        fs::write(&src, &bytes).unwrap();
+        copy_sparse(&src, &dst).unwrap();
+        assert!(fs::read(&dst).unwrap() == bytes);
+    }
+
+    #[test]
     fn check_host_tools_names_missing_cross_toolchain_host_gcc_and_libelf_only_when_needed() {
         let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-tools"));
         let _guard = RemoveDirOnDrop(dir.clone());
@@ -1805,7 +1844,7 @@ not_a_config_line
     #[test]
     fn format_debugfs_commands_sets_owner_and_timestamps() {
         let paths = vec!["/".to_owned(), "/bin/sh".to_owned()];
-        let script = format_debugfs_commands(&paths, 1_795_392_000);
+        let script = format_debugfs_commands(Path::new("/work"), &paths, 1_795_392_000);
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(
             lines,
@@ -1813,8 +1852,8 @@ not_a_config_line
                 "set_inode_field /cap/sh mode 0100755",
                 "set_inode_field /mode-file mode 0100600",
                 "set_inode_field /acl-file mode 0100640",
-                "ea_set -f capability /cap/sh security.capability",
-                "ea_set -f acl /acl-file system.posix_acl_access",
+                "ea_set -f /work/capability /cap/sh security.capability",
+                "ea_set -f /work/acl /acl-file system.posix_acl_access",
                 "set_inode_field / uid 0",
                 "set_inode_field / gid 0",
                 "set_inode_field / atime @1795392000",
