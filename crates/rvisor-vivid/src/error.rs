@@ -183,7 +183,7 @@ pub enum Error {
     Io(io::ErrorKind),
     /// Requested vCPU count was zero or above the architecture's maximum.
     InvalidVcpuCount,
-    /// Initial RAM disk did not fit in guest RAM beside the kernel. One that fits can still leave
+    /// Initial RAM disk did not fit in low RAM beside the kernel. One that fits can still leave
     /// the guest kernel too little memory to boot.
     InitrdTooLarge,
     /// Kernel command line exceeded the maximum permitted byte length.
@@ -497,7 +497,7 @@ impl fmt::Display for Error {
             Self::CmdlineTooLong { len, max } => {
                 write!(f, "kernel command line length {len} exceeds maximum {max}")
             }
-            Self::InitrdTooLarge => write!(f, "initial RAM disk does not fit in guest RAM"),
+            Self::InitrdTooLarge => write!(f, "initial RAM disk does not fit in low RAM"),
             Self::CmdlineNotAscii => write!(f, "kernel command line must be ASCII"),
             Self::CmdlineContainsNul => write!(f, "kernel command line must not contain NUL"),
             Self::InvalidKernelRange { start, end, entry } => write!(
