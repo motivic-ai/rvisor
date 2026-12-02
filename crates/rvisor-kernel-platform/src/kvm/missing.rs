@@ -10,7 +10,7 @@ use rvisor_kernel_core::PlatformError;
 use super::eventfd::EventFd;
 use super::guest_ram::RamMapping;
 use super::sys::{
-    EACCES, EAGAIN, EEXIST, ENODEV, ENOENT, ENOSYS, EPERM, MAP_FAILED, MAP_PRIVATE, PROT_NONE,
+    EACCES, EAGAIN, EEXIST, EIO, ENODEV, ENOENT, ENOSYS, EPERM, MAP_FAILED, MAP_PRIVATE, PROT_NONE,
     PROT_READ, PROT_WRITE, errno_to_platform_error, last_errno, mmap,
 };
 
@@ -164,10 +164,12 @@ pub(super) struct WatchInner {
 ///
 /// Dropping `MissingWatch` (or calling [`Self::stop`]) signals and joins the
 /// handler thread, stops watching, and closes the `userfaultfd` descriptor.
-/// A page that was never supplied, because its resolver failed or because the
-/// watch went away first, is left inaccessible (`PROT_NONE`): a later access
-/// fails (`EFAULT` from `KVM_RUN`, `SIGSEGV` for a monitor accessor) and never
-/// reads zero or stale bytes. Keep the watch for as long as the region is used.
+/// A page that was never supplied, because its resolver failed or panicked or
+/// because the watch went away first, is left inaccessible (`PROT_NONE`) and
+/// whoever waits on it is woken: the access fails (`EFAULT` from `KVM_RUN`,
+/// `SIGSEGV` for a monitor accessor) and never reads zero or stale bytes.
+/// Keep the watch for as long as the region is used. The callback must
+/// return: `stop` and drop wait for a call in progress.
 pub struct MissingWatch {
     mapping: Arc<RamMapping>,
     inner: Arc<WatchInner>,
@@ -180,9 +182,10 @@ const _: () = {
 };
 
 impl MissingWatch {
-    /// Returns the first error reported by the fault callback (or
-    /// [`PlatformError::InvalidArgument`] if the callback returned `Ok(())`
-    /// without supplying the faulting page), if any has occurred.
+    /// Returns the first error reported by the fault callback, if any:
+    /// [`PlatformError::InvalidArgument`] stands for a callback that returned
+    /// `Ok(())` without supplying the faulting page, and `Backend(EIO)` for a
+    /// watcher thread that ended on its own (the callback panicked).
     pub fn error(&self) -> Option<PlatformError> {
         self.inner
             .state
@@ -201,36 +204,34 @@ impl MissingWatch {
     }
 
     fn stop_inner(&mut self) -> Option<PlatformError> {
-        if self.thread.is_none() {
+        let Some(handle) = self.thread.take() else {
             return self.error();
-        }
+        };
         self.inner.stop_requested.store(true, Ordering::Release);
         let _ = self.inner.stop_ev.signal();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-        self.mapping.clear_watch(&self.inner);
+        let _ = handle.join();
         let base = self.mapping.userspace_addr() as usize;
-        let mut state = self
+        // The watcher did this as it ended; repeated here it changes nothing.
+        self.inner.end(base, None);
+        let registered = self
             .inner
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.stopped = true;
-        let page_size = state.page_size;
-        for &(off, len) in &state.registered {
-            let runs = state.missing_runs(off as usize / page_size, len as usize / page_size);
-            for (page, count) in runs {
-                make_inaccessible(base + page * page_size, count * page_size);
-            }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .registered
+            .clone();
+        // Best effort: a range that now holds a mapped piece cannot be unregistered as a whole
+        // and stays registered until the descriptor closes. Nothing can wait on it any more.
+        for (off, len) in registered {
             uffdio_unregister(
                 self.inner.uffd.as_raw_fd(),
                 base + off as usize,
                 len as usize,
             );
         }
-        state.missing.fill(0);
-        state.first_error
+        // Last, so that until here `map_piece` and `fill` see the stopped watch and are refused.
+        self.mapping.clear_watch(&self.inner);
+        self.error()
     }
 }
 
@@ -367,27 +368,29 @@ fn uffdio_wake(uffd: RawFd, start: usize, len: usize) {
     let _ = unsafe { crate::sys::ioctl(uffd, UFFDIO_WAKE, (&raw mut range) as usize) };
 }
 
+// Returns how many bytes from the start are in place (copied, or found present) with the outcome.
 fn uffdio_copy_range(
     uffd: RawFd,
     dst_base: usize,
-    src: &[u8],
+    src: *const u8,
+    len: usize,
     page_size: usize,
-) -> Result<(), PlatformError> {
+) -> (usize, Result<(), PlatformError>) {
     let mut done = 0usize;
     let mut single_page = false;
-    while done < src.len() {
-        let remaining = src.len() - done;
+    while done < len {
+        let remaining = len - done;
         let chunk = if single_page { page_size } else { remaining };
         let mut cp = UffdioCopy {
             dst: (dst_base + done) as u64,
-            src: (src.as_ptr() as usize + done) as u64,
+            src: (src as usize + done) as u64,
             len: chunk as u64,
             mode: 0,
             copy: 0,
         };
-        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner`, `[dst, dst + chunk)` lies
-        // within the live `RamMapping` reservation, and `src[done..done + chunk]` is readable for
-        // the duration of the ioctl.
+        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner` and `[dst, dst + chunk)`
+        // lies within the live `RamMapping` reservation, into which only atomic references are
+        // formed. The kernel reads the source itself and fails with `EFAULT` where it cannot.
         let res = unsafe { crate::sys::ioctl(uffd, UFFDIO_COPY, (&raw mut cp) as usize) };
         match res {
             Ok(_) => {
@@ -421,41 +424,80 @@ fn uffdio_copy_range(
                     single_page = false;
                 }
             }
-            Err(err) => return Err(errno_to_platform_error(err)),
+            Err(err) => return (done, Err(errno_to_platform_error(err))),
         }
     }
-    Ok(())
+    (done, Ok(()))
 }
 
 impl WatchInner {
+    // Ends the watch: every page still missing becomes inaccessible and its waiters are woken.
+    fn end(&self, base: usize, err: Option<PlatformError>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(err) = err {
+            state.first_error.get_or_insert(err);
+        }
+        if state.stopped {
+            return;
+        }
+        state.stopped = true;
+        let page_size = state.page_size;
+        for idx in 0..state.registered.len() {
+            let (off, len) = state.registered[idx];
+            let runs = state.missing_runs(off as usize / page_size, len as usize / page_size);
+            for (page, count) in runs {
+                let addr = base + page * page_size;
+                make_inaccessible(addr, count * page_size);
+                uffdio_wake(self.uffd.as_raw_fd(), addr, count * page_size);
+            }
+        }
+        state.missing.fill(0);
+    }
+
     pub(super) fn fill_range(
         &self,
         base: usize,
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), PlatformError> {
+        self.fill_range_raw(base, offset, bytes.as_ptr(), bytes.len())
+    }
+
+    // Takes the source as a pointer so that a test can pass one the kernel cannot read to the end.
+    pub(super) fn fill_range_raw(
+        &self,
+        base: usize,
+        offset: usize,
+        src: *const u8,
+        len: usize,
+    ) -> Result<(), PlatformError> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stopped {
-            return Ok(());
+            return Err(PlatformError::InvalidArgument);
         }
         let page_size = state.page_size;
         let start_page = offset / page_size;
-        let page_count = bytes.len() / page_size;
+        let page_count = len / page_size;
         let runs = state.missing_runs(start_page, page_count);
         for (run_start_page, run_pages) in runs {
             let rel_off = (run_start_page - start_page) * page_size;
-            let run_len = run_pages * page_size;
             let dst = base + run_start_page * page_size;
-            uffdio_copy_range(
+            let (done, res) = uffdio_copy_range(
                 self.uffd.as_raw_fd(),
                 dst,
-                &bytes[rel_off..rel_off + run_len],
+                src.wrapping_add(rel_off),
+                run_pages * page_size,
                 page_size,
-            )?;
-            state.clear_missing_range(run_start_page, run_pages);
+            );
+            // Pages in place are no longer missing even when a later one failed.
+            state.clear_missing_range(run_start_page, done / page_size);
+            res?;
         }
         Ok(())
     }
@@ -473,7 +515,7 @@ impl WatchInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stopped {
-            return Ok(());
+            return Err(PlatformError::InvalidArgument);
         }
         let page_size = state.page_size;
         let start_page = offset / page_size;
@@ -587,6 +629,18 @@ where
     let region_len = mapping.len();
     let page_size = crate::sys::host_page_size();
     let page_mask = !(page_size as u64 - 1);
+
+    // However this thread ends (a stop, an error, a panic in `on_fault`), nobody may be left
+    // waiting on a page that will never be supplied.
+    struct EndOnExit<'a>(&'a WatchInner, usize);
+    impl Drop for EndOnExit<'_> {
+        fn drop(&mut self) {
+            let on_its_own = !self.0.stop_requested.load(Ordering::Acquire);
+            self.0
+                .end(self.1, on_its_own.then_some(PlatformError::Backend(EIO)));
+        }
+    }
+    let _end = EndOnExit(&inner, base as usize);
 
     let mut fds = [
         crate::sys::PollFd {

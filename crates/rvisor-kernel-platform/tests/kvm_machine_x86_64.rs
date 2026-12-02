@@ -6524,3 +6524,48 @@ fn machine_x86_64_missing_failing_resolver_unblocks_vcpu_and_reports_error() {
         }
     });
 }
+
+#[test]
+fn machine_x86_64_missing_panicking_resolver_unblocks_vcpu_and_reports_error() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        let ram = GuestRam::reserve((8 * PAGE) as u64).expect("reserve");
+        let code: &[u8] = &[
+            0xa0, 0x00, 0x40, // mov al, [0x4000]
+            0xe6, 0x80, // out 0x80, al (must never be reached!)
+            0xf4, // hlt
+        ];
+        ram.write(0x1000, code).expect("write code");
+
+        let Some(watch) = try_watch_missing(&ram, &[(0x4000, (2 * PAGE) as u64)], move |_, _| {
+            panic!("the resolver panics (this test expects it)")
+        }) else {
+            return;
+        };
+
+        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build");
+        machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: None,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run into the missing page".into());
+        assert_eq!(machine.vcpus[0].run(), Err(PlatformError::Backend(14)));
+        assert_eq!(watch.error(), Some(PlatformError::Backend(5)));
+        // The watch ended with its thread: the page nobody touched cannot be supplied any more.
+        assert_eq!(
+            ram.fill(0x5000, &vec![0u8; PAGE]),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(watch.stop(), Err(PlatformError::Backend(5)));
+        assert_eq!(machine.vcpus[0].run(), Err(PlatformError::Backend(14)));
+    });
+}

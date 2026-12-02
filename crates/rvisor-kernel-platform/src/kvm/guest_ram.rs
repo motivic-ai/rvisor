@@ -437,14 +437,18 @@ impl GuestRam {
     /// releasing any guest vCPU or monitor thread blocked on them.
     ///
     /// Refuses a non-reserved region, an unaligned `offset`, a `bytes.len()`
-    /// that is not a multiple of the host page size, or a range outside the
-    /// region. A zero-length slice at a valid page-aligned offset is a no-op.
+    /// that is not a multiple of the host page size, a range outside the
+    /// region, and a region with no active [`MissingWatch`] (none was started,
+    /// or it has stopped): without one nothing is missing, and bytes copied
+    /// in would overwrite the guest's. A zero-length slice at a valid
+    /// page-aligned offset is a no-op.
     ///
     /// Idempotent: pages that are already present (previously filled, mapped
-    /// via [`Self::map_piece`], never declared missing, or when no
-    /// [`MissingWatch`] is active) are left untouched and the call succeeds,
-    /// so duplicate or overlapping resolutions cannot clobber guest writes.
-    /// Does not mark pages in the monitor-written dirty bitmap.
+    /// via [`Self::map_piece`], or never declared missing) are left untouched
+    /// and the call succeeds, so duplicate or overlapping resolutions cannot
+    /// clobber guest writes. If it fails part way, the pages already copied
+    /// stay in place and count as present. Does not mark pages in the
+    /// monitor-written dirty bitmap.
     ///
     /// Safe to call from the [`MissingWatch`] callback or any other thread
     /// concurrently with accessors, running vCPUs, [`Self::map_piece`], and
@@ -472,10 +476,10 @@ impl GuestRam {
             return Ok(());
         }
         let off_usize = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
-        if let Some(watch) = self.mapping.active_watch() {
-            watch.fill_range(self.mapping.base as usize, off_usize, bytes)?;
-        }
-        Ok(())
+        let Some(watch) = self.mapping.active_watch() else {
+            return Err(PlatformError::InvalidArgument);
+        };
+        watch.fill_range(self.mapping.base as usize, off_usize, bytes)
     }
 
     /// Populates host page-table entries for `[offset, offset + len)` for read
@@ -2179,6 +2183,57 @@ mod tests {
             status.signal(),
             Some(11),
             "a read of a page nobody supplied must fault, got {status}"
+        );
+    }
+
+    #[test]
+    fn missing_watch_fill_that_fails_part_way_keeps_the_pages_it_placed() {
+        use std::os::fd::AsFd;
+
+        let ps = crate::sys::host_page_size();
+        let ps_u64 = ps as u64;
+        let ram = GuestRam::reserve(4 * ps_u64).expect("reserve");
+        let Some(watch) = try_watch_missing(&ram, &[(0, 4 * ps_u64)], |_, _| {
+            Err(PlatformError::Backend(5))
+        }) else {
+            return;
+        };
+
+        // A source whose second half the kernel cannot read: two pages are copied, then `EFAULT`.
+        let src = alloc_anon_ram(4 * ps).expect("source mapping");
+        // SAFETY: `src` is a fresh private four-page mapping that nothing else refers to.
+        unsafe {
+            core::ptr::write_bytes(src as *mut u8, 0x55, 2 * ps);
+            crate::sys::mprotect(src + 2 * ps, 2 * ps, 0).expect("protect the source's tail");
+        }
+        let inner = ram.mapping.active_watch().expect("active watch");
+        let res = inner.fill_range_raw(ram.mapping.base as usize, 0, src as *const u8, 4 * ps);
+        drop(inner);
+        unmap_ram(src, 4 * ps);
+        assert!(res.is_err(), "the fill must report the unreadable tail");
+
+        // Pages 0 and 1 are in place, so a write to one survives a second resolution of the range.
+        ram.write(0, b"guest").expect("write page 0");
+        let tmp = TempDir::new("partial-fill");
+        let (path, file_bytes) = write_pattern_file(&tmp, "img.bin", 4);
+        let file = std::fs::File::open(&path).expect("open image");
+        ram.map_piece(0, file.as_fd(), 0, 4 * ps_u64)
+            .expect("map_piece over the range");
+        let mut got = [0u8; 5];
+        ram.read(0, &mut got).expect("read page 0");
+        assert_eq!(&got, b"guest");
+        let mut byte = [0u8; 1];
+        ram.read(ps_u64 + 100, &mut byte).expect("read page 1");
+        assert_eq!(byte[0], 0x55);
+        let mut tail = vec![0u8; 2 * ps];
+        ram.read(2 * ps_u64, &mut tail).expect("read pages 2 and 3");
+        assert_eq!(tail, file_bytes[2 * ps..]);
+        watch.stop().expect("no fault reached the resolver");
+
+        // With the watch gone nothing is missing, and `fill` is refused instead of doing nothing.
+        assert_eq!(
+            ram.fill(0, &vec![0u8; ps]),
+            Err(PlatformError::InvalidArgument)
         );
     }
 
