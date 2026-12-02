@@ -5033,3 +5033,99 @@ fn raft_3node_a_compare_and_set_waits_for_a_write_whose_outcome_is_unknown() {
         50
     );
 }
+
+/// From the orchestrator's fleet run on #1991. The only put to a queue is answered `Timeout` and
+/// commits later; nothing touches the queue on the leader in between. A long poll must find the
+/// message, not come back empty and leave it for the next call.
+#[test]
+fn long_poll_consumes_a_late_put_already_applied_on_a_follower() {
+    let (cluster, leader, followers) = cluster_with_short_write_wait("late-put-long-poll");
+    let mut cli = cluster.replicas[&leader].client();
+    let q = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "late", "lonely"))
+        .expect("create queue")
+        .object_id;
+    let term = cluster.replicas[&leader].raft.leader_term();
+    let applied = cluster.replicas[&leader].raft.applied_index();
+    set_partitioned(&cluster, &followers, true);
+    assert!(matches!(
+        cli.queue_put_batch(q, &["only"], true),
+        Err(DataError::Timeout(_))
+    ));
+    reconnect_and_wait(&cluster, &followers, applied, 1);
+    assert!(cluster.replicas[&leader].raft.is_leader());
+    assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
+    let held = cluster.replicas[&followers[0]]
+        .client()
+        .queue_peek(q, None, 10, 64, true)
+        .expect("stale peek on a follower");
+    assert_eq!(held.entries[0].preview.as_slice(), b"only");
+
+    let first = cli
+        .queue_get(q, "single-reader", 1, 300, 60_000, true)
+        .expect("long poll");
+    let second = cli
+        .queue_get(q, "single-reader", 1, 0, 60_000, true)
+        .expect("immediate get");
+    let bodies = |items: Vec<rvisor_infra_data::QueueDelivery>| {
+        items.into_iter().map(|i| i.payload).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (bodies(first), bodies(second)),
+        (vec![b"only".to_vec()], vec![])
+    );
+}
+
+/// A consumer already asleep in a long poll when a put answered `Timeout` commits is woken with
+/// the message, by one-call removal (`auto_ack`) and by claim.
+fn waiting_consumer_wakes_when_a_timed_out_put_commits(label: &str, auto_ack: bool) {
+    let (cluster, leader, followers) = cluster_with_short_write_wait(label);
+    let mut cli = cluster.replicas[&leader].client();
+    let q = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "late",
+            "future-message",
+        ))
+        .expect("create queue")
+        .object_id;
+    let term = cluster.replicas[&leader].raft.leader_term();
+    let applied = cluster.replicas[&leader].raft.applied_index();
+    set_partitioned(&cluster, &followers, true);
+    assert!(matches!(
+        cli.queue_put_batch(q, &["only"], true),
+        Err(DataError::Timeout(_))
+    ));
+
+    let mut consumer = cluster.replicas[&leader].client();
+    let (started, running) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        started.send(()).unwrap();
+        consumer.queue_get(q, "only-reader", 1, 1500, 60_000, auto_ack)
+    });
+    running.recv().unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert!(!waiter.is_finished());
+
+    reconnect_and_wait(&cluster, &followers, applied, 1);
+    let got = waiter
+        .join()
+        .expect("consumer thread")
+        .expect("long poll across the reconnection");
+    assert!(cluster.replicas[&leader].raft.is_leader());
+    assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
+    assert_eq!(
+        got.into_iter().map(|i| i.payload).collect::<Vec<_>>(),
+        vec![b"only".to_vec()]
+    );
+}
+
+#[test]
+fn a_waiting_consumer_wakes_when_a_timed_out_put_commits() {
+    waiting_consumer_wakes_when_a_timed_out_put_commits("late-put-wake-sleeper", true);
+}
+
+#[test]
+fn a_waiting_claim_wakes_when_a_timed_out_put_commits() {
+    waiting_consumer_wakes_when_a_timed_out_put_commits("late-put-wake-claim", false);
+}

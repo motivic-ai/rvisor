@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -291,6 +292,7 @@ struct ApplyQueueInner {
     next_order_key: u64,
     slots: VecDeque<PendingApplySlot>,
     waiters: usize,
+    resolver_running: bool,
 }
 
 /// Per-object ordered post-sync apply queue enabling local WAL group-commit and Raft pipelining
@@ -310,6 +312,7 @@ impl DurableApplyQueue {
                 next_order_key: 1,
                 slots: VecDeque::new(),
                 waiters: 0,
+                resolver_running: false,
             }),
             pending_count: AtomicUsize::new(0),
             cv: Condvar::new(),
@@ -398,13 +401,43 @@ impl DurableApplyQueue {
     }
 
     /// Leave a write whose wait ran out in its place, with the means to learn its outcome.
-    fn park(&self, order_key: u64, parked: ParkedWrite) {
+    ///
+    /// Nobody may touch the object again before the write commits, and a consumer may already
+    /// be asleep waiting for it, so a thread asks for the outcome until no slot is parked.
+    fn park(self: &Arc<Self>, order_key: u64, parked: ParkedWrite) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = guard.slots.iter_mut().find(|s| s.order_key == order_key) {
             slot.status = ApplySlotStatus::Parked;
             slot.parked = Some(parked);
         }
         self.drain_front(&mut guard, 0);
+        if guard.resolver_running || !Self::any_parked(&guard) {
+            return;
+        }
+        let queue = Arc::clone(self);
+        guard.resolver_running = thread::Builder::new()
+            .name("data-parked-write".into())
+            .spawn(move || queue.resolve_parked())
+            .is_ok();
+    }
+
+    fn any_parked(guard: &ApplyQueueInner) -> bool {
+        guard
+            .slots
+            .iter()
+            .any(|s| s.status == ApplySlotStatus::Parked)
+    }
+
+    fn resolve_parked(&self) {
+        loop {
+            thread::sleep(Duration::from_millis(1));
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_front(&mut guard, 0);
+            if !Self::any_parked(&guard) {
+                guard.resolver_running = false;
+                return;
+            }
+        }
     }
 
     /// One-shot monotonic drain for logs with monotonic `sync_tok` (`LocalWalDataLog`):
@@ -701,7 +734,7 @@ struct ObjectEntry {
     /// Untouched on non-durable hot paths (`durable == false`).
     durable_gate: Mutex<()>,
     /// Ordered post-sync apply queue for local WAL group-commit and Raft pipelining.
-    pending_applies: DurableApplyQueue,
+    pending_applies: Arc<DurableApplyQueue>,
     body: PrimitiveBody,
 }
 
@@ -720,7 +753,7 @@ impl ObjectEntry {
             logged_in_wal_fast: AtomicBool::new(logged),
             wal_create_mu: Mutex::new(logged),
             durable_gate: Mutex::new(()),
-            pending_applies: DurableApplyQueue::new(),
+            pending_applies: Arc::new(DurableApplyQueue::new()),
             body,
         }
     }
