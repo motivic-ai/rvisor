@@ -79,6 +79,98 @@ exit_counters[256]: mmio_exits_median=439.5 queue_notify_exits_median=0.0
 exit_counters[16]: mmio_exits_median=440.0 queue_notify_exits_median=0.0
 ```
 
+## Guest kernel with quota, overlayfs and EROFS: boot against the kernel before (`console_probe`)
+
+The x86-64 guest fixture's kernel gained `CONFIG_QUOTA`, `CONFIG_QFMT_V2`, `CONFIG_OVERLAY_FS`, `CONFIG_MISC_FILESYSTEMS` and `CONFIG_EROFS_FS` (`fixtures/vivid/x86_64.config`), for the root-disk comparison of issue #1971. The fixture is the control of that comparison and of every Vivid boot number, so this checks that its boot did not move. The existing `console_probe` benchmark boots the fixture to `VIVID-FIXTURE-READY`; here it ran against the fixture built from the fragment as it was before the change and against the one built from the fragment after it.
+
+### Environment
+
+- **Machine:** Intel Xeon 6975P-C, 96 online vCPUs, 743 GiB RAM; KVM virtual machine with nested VT-x; shared with other builds, nothing pinned
+- **OS:** Ubuntu 24.04, Linux `7.0.0-1017-aws` x86_64
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
+- **Commit:** the commit that added this section. Kernel "before": `cargo xtask fixtures --vivid --arch x86_64` at `main` `8443e011`. Kernel "after": the same command at this commit. Both are Linux 6.1.193; `bzImage` is 2,950,144 bytes before and 3,040,256 after, and the resolved configuration has 568 and 576 symbols set.
+
+### Command
+
+```sh
+RVISOR_VIVID_FIXTURE=<fixture directory> cargo bench -p rvisor-vivid --bench console_probe
+```
+
+Six invocations back to back with one binary, alternating the two fixture directories, before first. Each boots 12 pairs (24 boots).
+
+### Decision
+
+**Nothing moved that these runs can show.** With the default receive queue (16), the median wall time to `VIVID-FIXTURE-READY` was 147.01, 148.84 and 155.53 ms before and 149.82, 152.99 and 149.10 ms after: the three invocations of one kernel differ by more (8.5 ms before) than the two kernels do, in either direction. The sum of the captured initcalls was 4.84 to 4.94 ms before and 4.85 to 5.05 ms after, again overlapping; if the three added filesystems cost anything at boot it is of the order of 0.1 ms and not resolved here. The MMIO exit counts are the same (437.5 to 442 before, 433 to 443 after).
+
+### Not measured
+
+A host that is not shared; the arm64 fixture, whose fragment this change does not touch; memory use of the guest kernel; anything after `VIVID-FIXTURE-READY`.
+
+### Raw output
+
+```text
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 14.38 11.46 10.77)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=155.87 min=149.86 max=162.43
+wall_time_ms[16]: median=147.01 min=143.61 max=157.89
+wall_time_pair_diff_ms[256-16]: median=+8.58 min=-5.33 max=+16.27 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9267.0 us (8977..9554) | [16] median=2116.5 us (2026..2382) | delta=+7150.5 us (+7.15 ms)
+initcall_sum_us[256]: median=12334.0 (12.33 ms, range 12025..13418)
+initcall_sum_us[16]: median=4894.0 (4.89 ms, range 4638..7076)
+exit_counters[256]: mmio_exits_median=449.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=440.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 13.47 11.32 10.73)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=155.77 min=151.18 max=164.81
+wall_time_ms[16]: median=149.82 min=142.84 max=158.14
+wall_time_pair_diff_ms[256-16]: median=+7.47 min=-4.57 max=+12.99 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9753.0 us (9561..10368) | [16] median=2195.5 us (2090..2362) | delta=+7557.5 us (+7.56 ms)
+initcall_sum_us[256]: median=12562.5 (12.56 ms, range 12186..13248)
+initcall_sum_us[16]: median=4853.5 (4.85 ms, range 4693..5147)
+exit_counters[256]: mmio_exits_median=436.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=443.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 12.71 11.20 10.70)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=154.73 min=149.15 max=165.40
+wall_time_ms[16]: median=148.84 min=138.25 max=151.89
+wall_time_pair_diff_ms[256-16]: median=+6.20 min=-1.19 max=+15.38 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9155.5 us (8906..9912) | [16] median=2152.0 us (1993..2388) | delta=+7003.5 us (+7.00 ms)
+initcall_sum_us[256]: median=12271.5 (12.27 ms, range 11869..16057)
+initcall_sum_us[16]: median=4836.5 (4.84 ms, range 4547..7110)
+exit_counters[256]: mmio_exits_median=440.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=437.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 12.34 11.14 10.68)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=162.89 min=151.36 max=182.25
+wall_time_ms[16]: median=152.99 min=142.27 max=164.93
+wall_time_pair_diff_ms[256-16]: median=+11.46 min=+0.87 max=+17.54 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9830.0 us (9337..10613) | [16] median=2201.5 us (2132..2343) | delta=+7628.5 us (+7.63 ms)
+initcall_sum_us[256]: median=13135.0 (13.13 ms, range 12148..14781)
+initcall_sum_us[16]: median=5027.5 (5.03 ms, range 4814..6154)
+exit_counters[256]: mmio_exits_median=438.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=433.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 11.91 11.08 10.66)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=159.85 min=152.05 max=173.00
+wall_time_ms[16]: median=155.53 min=145.75 max=179.60
+wall_time_pair_diff_ms[256-16]: median=+4.64 min=-17.13 max=+15.83 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9293.5 us (9086..9990) | [16] median=2115.5 us (2024..2736) | delta=+7178.0 us (+7.18 ms)
+initcall_sum_us[256]: median=12456.0 (12.46 ms, range 12059..15806)
+initcall_sum_us[16]: median=4935.0 (4.93 ms, range 4725..5591)
+exit_counters[256]: mmio_exits_median=445.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=442.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 11.35 10.97 10.63)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=160.73 min=150.02 max=182.08
+wall_time_ms[16]: median=149.10 min=143.45 max=187.55
+wall_time_pair_diff_ms[256-16]: median=+8.69 min=-5.47 max=+13.39 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9614.0 us (9358..10106) | [16] median=2220.0 us (2109..2530) | delta=+7394.0 us (+7.39 ms)
+initcall_sum_us[256]: median=12348.5 (12.35 ms, range 12052..13001)
+initcall_sum_us[16]: median=5048.0 (5.05 ms, range 4710..7560)
+exit_counters[256]: mmio_exits_median=437.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=438.0 queue_notify_exits_median=0.0
+```
+
 ## Guest RAM restore: eager copy against a private file mapping (`restore_ram`)
 
 Four ways to restore a paused x86-64 machine with one vCPU and 256 MiB of RAM from a RAM image file that `save_ram` wrote, in one invocation:
