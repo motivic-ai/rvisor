@@ -2043,6 +2043,7 @@ impl DataService {
         // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
         let durable_flag = (flags & FLAG_DURABLE) != 0 || self.log.is_replicated();
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
+        let mut follower_read = false;
 
         if self.log.is_replicated() {
             if is_replicated_mutating_opcode(opcode) {
@@ -2070,6 +2071,7 @@ impl DataService {
                     if let Err(err) = self.sync_from_log() {
                         return (Err(err), req_payload);
                     }
+                    follower_read = true;
                 } else if let Err(err) = self.log.check_leader() {
                     return (Err(err), req_payload);
                 }
@@ -2108,7 +2110,7 @@ impl DataService {
             Opcode::BlobRoots => authorize_blob_roots(caller)
                 .and_then(|()| self.handle_blob_roots(&req_payload, out)),
             Opcode::OpenObject => self.handle_open_object(caller, &req_payload, out),
-            Opcode::ObjectScan => self.handle_object_scan(caller, &req_payload, out),
+            Opcode::ObjectScan => self.handle_object_scan(caller, follower_read, &req_payload, out),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
@@ -2129,8 +2131,12 @@ impl DataService {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
             Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
-            Opcode::QueueStatsV2 => self.handle_queue_stats(caller, flags, &req_payload, out),
-            Opcode::QueuePeek => self.handle_queue_peek(caller, flags, &req_payload, out),
+            Opcode::QueueStatsV2 => {
+                self.handle_queue_stats(caller, flags, follower_read, &req_payload, out)
+            }
+            Opcode::QueuePeek => {
+                self.handle_queue_peek(caller, flags, follower_read, &req_payload, out)
+            }
 
             Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
             Opcode::DictPut => self.handle_dict_put(caller, flags, durable_flag, &req_payload, out),
@@ -3740,6 +3746,7 @@ impl DataService {
     fn handle_object_scan(
         &self,
         caller: Caller,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3852,8 +3859,9 @@ impl DataService {
             let count = match &entry.body {
                 PrimitiveBody::Dict(d) => d.len(),
                 PrimitiveBody::Queue(q) => {
-                    let now = *now_ms.get_or_insert_with(|| self.clock.now_ms());
-                    q.live_count_readonly(now)
+                    let eval_clock = (!follower_read)
+                        .then(|| *now_ms.get_or_insert_with(|| self.clock.now_ms()));
+                    q.live_count_readonly(eval_clock)
                 }
                 PrimitiveBody::Ring(r) => r.stats().len,
                 PrimitiveBody::Counter(_) | PrimitiveBody::Lock(_) | PrimitiveBody::Future(_) => 0,
@@ -4502,6 +4510,7 @@ impl DataService {
         &self,
         caller: Caller,
         flags: u16,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -4519,7 +4528,12 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let st = queue.stats(self.clock.now_ms());
+        let now_ms = self.clock.now_ms();
+        let st = if follower_read {
+            queue.stats_readonly(now_ms)
+        } else {
+            queue.stats(now_ms)
+        };
         out.write_u64(st.queued);
         out.write_u64(st.in_flight);
         out.write_u64(st.total_enqueued);
@@ -4535,6 +4549,7 @@ impl DataService {
         &self,
         caller: Caller,
         flags: u16,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -4560,6 +4575,7 @@ impl DataService {
             limit,
             preview_bytes,
             self.clock.now_ms(),
+            !follower_read,
             &self.spiller,
             out,
         )
