@@ -1,76 +1,146 @@
 #![forbid(unsafe_code)]
 
-//! The standalone `rvisor-infra-edge service-router` binary fails closed (issue 278 ask 2):
-//! no auth flags denies every request, `--public` must be explicit, and contradictory auth
-//! flags refuse to start. Every child is killed and reaped by a guard; ports are `0`.
+//! CLI tests for the standalone `rvisor-infra-edge service-router` binary:
+//! - fail-closed auth defaults (`--public`, `--bearer-token`, `--api`),
+//! - flag validation (contradictory flags, `--cold-start-timeout-ms` ceiling, `--backend`
+//!   refused with `--api-host-check`),
+//! - directory-owned membership with `--api ADDR --api-host-check` and zero `--backend`:
+//!   warm first request without wake, live member swap at higher version, member removal,
+//!   and `--scale-from-zero` cold start followed by removal.
+//!
+//! Every child and background thread is reaped by an RAII guard; every listener binds `127.0.0.1:0`.
+
+mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-struct RouterChild(Child);
+use support::{MockApiServer, MockHttpResponse};
 
-impl Drop for RouterChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+struct JoinGuard<T>(Option<JoinHandle<T>>);
+
+impl<T> JoinGuard<T> {
+    fn join(&mut self) -> T {
+        self.0
+            .take()
+            .expect("join guard already joined")
+            .join()
+            .expect("helper thread panicked")
     }
 }
 
-fn base_args(backend: SocketAddr) -> Vec<String> {
+impl<T> Drop for JoinGuard<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct RouterChild {
+    child: Child,
+    _reserved_ports: Vec<DeadPort>,
+}
+
+impl Drop for RouterChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A loopback TCP port reserved for the lifetime of this guard without calling `listen()`, so
+/// no concurrent test can reuse the port while every connect gets an immediate `ECONNREFUSED`.
+struct DeadPort(tokio::net::TcpSocket);
+
+impl DeadPort {
+    fn reserve() -> Self {
+        let sock = tokio::net::TcpSocket::new_v4().expect("create dead-port socket");
+        sock.bind("127.0.0.1:0".parse().unwrap())
+            .expect("bind dead-port socket");
+        Self(sock)
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.0.local_addr().expect("dead-port local_addr")
+    }
+}
+
+fn base_args_no_backend() -> Vec<String> {
     [
         "service-router",
         "--listen",
         "127.0.0.1:0",
         "--service-id",
         "cli",
-        "--backend",
-        &backend.to_string(),
     ]
     .iter()
     .map(|s| s.to_string())
     .collect()
 }
 
-/// A loopback port with nothing listening: the router's upstream connect fails, so a request
-/// that passes the gate comes back `502`.
-fn dead_backend() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+fn base_args(backend: SocketAddr) -> Vec<String> {
+    let mut args = base_args_no_backend();
+    args.push("--backend".to_owned());
+    args.push(backend.to_string());
+    args
 }
 
-fn spawn_router(extra: &[&str]) -> (RouterChild, SocketAddr) {
-    let mut args = base_args(dead_backend());
-    args.extend(extra.iter().map(|s| s.to_string()));
-    let mut child = RouterChild(
-        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(&args)
+fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) {
+    let mut child = RouterChild {
+        child: Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn service-router"),
-    );
+        _reserved_ports: Vec::new(),
+    };
+    let stdout = child.child.stdout.take().unwrap();
+    let stderr = child.child.stderr.take().unwrap();
     let mut line = String::new();
-    BufReader::new(child.0.stdout.take().unwrap())
+    let n = BufReader::new(stdout)
         .read_line(&mut line)
         .expect("ready line");
+    if n == 0 {
+        let mut err_buf = String::new();
+        let _ = BufReader::new(stderr).read_to_string(&mut err_buf);
+        let status = child.child.try_wait().ok().flatten();
+        panic!("service-router exited before ready (status={status:?}): {err_buf}");
+    }
     let addr = line
         .split_whitespace()
         .find_map(|w| w.strip_prefix("listen="))
         .unwrap_or_else(|| panic!("no listen= in {line:?}"))
         .parse()
         .unwrap();
+    (child, addr, line)
+}
+
+fn spawn_router(extra: &[&str]) -> (RouterChild, SocketAddr) {
+    let dead = DeadPort::reserve();
+    let mut args = base_args(dead.addr());
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let (mut child, addr, ready) = spawn_router_with_args(&args);
+    child._reserved_ports.push(dead);
+    assert!(
+        ready.contains("backends=1"),
+        "static router ready line must report backends=1, got: {ready:?}"
+    );
     (child, addr)
 }
 
-fn status(router: SocketAddr, authorization: Option<&str>) -> u16 {
-    let mut s = TcpStream::connect_timeout(&router, Duration::from_secs(2)).expect("connect");
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut req = "GET / HTTP/1.1\r\nHost: cli.local\r\nConnection: close\r\n".to_owned();
+fn http_get(router: SocketAddr, host: &str, authorization: Option<&str>) -> (u16, String) {
+    let mut s = TcpStream::connect_timeout(&router, Duration::from_secs(5)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(a) = authorization {
         req.push_str(&format!("Authorization: {a}\r\n"));
     }
@@ -78,11 +148,324 @@ fn status(router: SocketAddr, authorization: Option<&str>) -> u16 {
     s.write_all(req.as_bytes()).unwrap();
     let mut raw = Vec::new();
     let _ = s.read_to_end(&mut raw);
-    let head = String::from_utf8_lossy(&raw);
-    head.split_whitespace()
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code = head
+        .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse().ok())
-        .unwrap_or_else(|| panic!("bad response: {head}"))
+        .unwrap_or_else(|| panic!("bad response: {text:?}"));
+    (code, body.to_owned())
+}
+
+fn status(router: SocketAddr, authorization: Option<&str>) -> u16 {
+    http_get(router, "cli.local", authorization).0
+}
+
+fn wait_until(limit: Duration, what: &str, mut pred: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !pred() {
+        assert!(start.elapsed() < limit, "{what}: timed out after {limit:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Minimal HTTP/1.1 backend on `127.0.0.1:0` counting every accepted TCP connection.
+struct CountingBackend {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+    conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl CountingBackend {
+    fn start(tag: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting backend");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let accepted_bg = Arc::clone(&accepted);
+        let stop_bg = Arc::clone(&stop);
+        let conns_bg = Arc::clone(&conn_threads);
+
+        let accept_thread = thread::Builder::new()
+            .name(format!("test-backend-{tag}"))
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                break;
+                            }
+                            accepted_bg.fetch_add(1, Ordering::AcqRel);
+                            let jh = thread::spawn(move || {
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                                let mut buf = Vec::with_capacity(1024);
+                                let mut chunk = [0u8; 512];
+                                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16384
+                                {
+                                    match stream.read(&mut chunk) {
+                                        Ok(0) => break,
+                                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                            continue;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tag}",
+                                    tag.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(Shutdown::Both);
+                            });
+                            let mut conns = conns_bg.lock().unwrap();
+                            conns.retain(|h| !h.is_finished());
+                            conns.push(jh);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn counting backend");
+
+        Self {
+            addr,
+            accepted,
+            stop,
+            accept_thread: Some(accept_thread),
+            conn_threads,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for CountingBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let handles = std::mem::take(&mut *self.conn_threads.lock().unwrap());
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+struct DirSnapshot {
+    version: u64,
+    scale_from_zero: bool,
+    hold_timeout_ms: Option<u64>,
+    replicas: Vec<(&'static str, SocketAddr, &'static str)>,
+    stopped: bool,
+}
+
+struct MockDirectoryState {
+    service_id: &'static str,
+    tenant_id: u64,
+    network_id: u64,
+    host: &'static str,
+    snap: Mutex<DirSnapshot>,
+    cv: Condvar,
+    auth_polls: AtomicUsize,
+    lookup_count: AtomicUsize,
+    wake_count: AtomicUsize,
+    version_poll_count: AtomicUsize,
+}
+
+struct MockDirectoryApi {
+    state: Arc<MockDirectoryState>,
+    server: Option<MockApiServer>,
+}
+
+impl MockDirectoryApi {
+    fn start(
+        service_id: &'static str,
+        tenant_id: u64,
+        network_id: u64,
+        host: &'static str,
+        initial: DirSnapshot,
+    ) -> Self {
+        let state = Arc::new(MockDirectoryState {
+            service_id,
+            tenant_id,
+            network_id,
+            host,
+            snap: Mutex::new(initial),
+            cv: Condvar::new(),
+            auth_polls: AtomicUsize::new(0),
+            lookup_count: AtomicUsize::new(0),
+            wake_count: AtomicUsize::new(0),
+            version_poll_count: AtomicUsize::new(0),
+        });
+        let st = Arc::clone(&state);
+        let server = MockApiServer::start(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/internal/ingress/service-auth") => {
+                    st.auth_polls.fetch_add(1, Ordering::AcqRel);
+                    let ver = st.snap.lock().unwrap().version;
+                    MockHttpResponse::json(
+                        200,
+                        "OK",
+                        format!(
+                            r#"{{"auth_mode":"public","auth_required":false,"directory_version":{ver},"max_age_ms":60000,"service_id":"{}","tenant_id":{},"token_hash":"rvisor-service-token-v1","token_version":1,"tokens":[]}}"#,
+                            st.service_id, st.tenant_id
+                        ),
+                    )
+                }
+                ("GET", "/v1/ingress/lookup") => {
+                    st.lookup_count.fetch_add(1, Ordering::AcqRel);
+                    let requested = req.query_param("host").unwrap_or_default();
+                    let guard = st.snap.lock().unwrap();
+                    if requested != st.host {
+                        return MockHttpResponse::json(
+                            404,
+                            "Not Found",
+                            format!(
+                                r#"{{"error":"not_found","directory_version":{}}}"#,
+                                guard.version
+                            ),
+                        );
+                    }
+                    let reps: Vec<String> = guard
+                        .replicas
+                        .iter()
+                        .map(|(jid, ep, state)| {
+                            format!(r#"{{"job_id":"{jid}","endpoint":"{ep}","state":"{state}"}}"#)
+                        })
+                        .collect();
+                    let hold_field = match guard.hold_timeout_ms {
+                        Some(ms) => format!(r#","hold_timeout_ms":{ms}"#),
+                        None => String::new(),
+                    };
+                    let body = format!(
+                        r#"{{
+                        "routable": true,
+                        "hostname": "{}",
+                        "directory_version": {},
+                        "tenant_id": {},
+                        "domain_kind": "platform_wildcard",
+                        "exposure_mode": "shared_proxy",
+                        "cert_id": null,
+                        "cert_tenant_id": null,
+                        "ownership_state": "platform_wildcard",
+                        "target": {{
+                            "kind": "replica_pool",
+                            "service_id": "{}",
+                            "tenant_id": {},
+                            "network_id": {},
+                            "balancing_policy": "round_robin",
+                            "scale_from_zero": {},
+                            "drain_timeout_ms": 5000{}
+                            ,"replicas": [{}]
+                        }}
+                    }}"#,
+                        st.host,
+                        guard.version,
+                        st.tenant_id,
+                        st.service_id,
+                        st.tenant_id,
+                        st.network_id,
+                        guard.scale_from_zero,
+                        hold_field,
+                        reps.join(",")
+                    );
+                    MockHttpResponse::json(200, "OK", body)
+                }
+                ("POST", "/v1/internal/ingress/wakeup") => {
+                    st.wake_count.fetch_add(1, Ordering::AcqRel);
+                    let ver = st.snap.lock().unwrap().version;
+                    MockHttpResponse::json(
+                        202,
+                        "Accepted",
+                        format!(r#"{{"directory_version":{ver}}}"#),
+                    )
+                }
+                ("GET", "/v1/internal/ingress/version") => {
+                    st.version_poll_count.fetch_add(1, Ordering::AcqRel);
+                    let after = req
+                        .query_param("after")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let timeout_ms = req
+                        .query_param("timeout_ms")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1_000)
+                        .min(5_000);
+                    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                    let mut guard = st.snap.lock().unwrap();
+                    while !guard.stopped && guard.version <= after {
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        if left.is_zero() {
+                            break;
+                        }
+                        let (g, _) = st.cv.wait_timeout(guard, left).unwrap();
+                        guard = g;
+                    }
+                    let ver = guard.version;
+                    MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                }
+                _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+            }
+        }));
+        Self {
+            state,
+            server: Some(server),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.server.as_ref().unwrap().addr()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut DirSnapshot)) {
+        let mut guard = self.state.snap.lock().unwrap();
+        f(&mut guard);
+        self.state.cv.notify_all();
+    }
+
+    fn wait_auth_ready(&self) {
+        // Two polls guarantees the first snapshot was parsed and installed in HashedServiceAuth.
+        wait_until(
+            Duration::from_secs(5),
+            "service-auth feed to ingest initial snapshot",
+            || self.state.auth_polls.load(Ordering::Acquire) >= 2,
+        );
+    }
+}
+
+impl Drop for MockDirectoryApi {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.snap.lock().unwrap();
+            guard.stopped = true;
+            self.state.cv.notify_all();
+        }
+        drop(self.server.take());
+    }
 }
 
 #[test]
@@ -99,7 +482,8 @@ fn cli_router_denies_by_default_and_opens_only_on_explicit_public() {
     assert_eq!(status(at, None), 502, "--public admits a tokenless request");
 
     // `--api` with nothing listening: no snapshot ever lands, so everything is denied.
-    let api = dead_backend().to_string();
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
     let (_g, at) = spawn_router(&["--api", &api, "--tenant-id", "7"]);
     assert_eq!(status(at, None), 401);
     assert_eq!(status(at, Some("Bearer rvst_00.11")), 401);
@@ -107,27 +491,41 @@ fn cli_router_denies_by_default_and_opens_only_on_explicit_public() {
 
 #[test]
 fn cli_router_refuses_contradictory_auth_flags() {
-    let api = dead_backend().to_string();
-    for extra in [
-        vec!["--public", "--bearer-token", "x"],
-        vec!["--bearer-token", "x", "--public"],
-        vec!["--api", api.as_str(), "--public"],
-        vec!["--api", api.as_str(), "--bearer-token", "x"],
-        vec!["--api-host-check"],
-        vec!["--scale-from-zero"],
-        vec!["--tls-remote-signer"],
-        vec!["--api", api.as_str(), "--tls-remote-signer"],
-        vec!["--tls-cert", "demo.apps.rvisor.local=1:/nonexistent.pem"],
-        vec![
-            "--api",
-            api.as_str(),
-            "--router-token",
-            "rvrt_a.b",
-            "--api-token",
-            "signer-tok",
-        ],
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
+    for (with_backend, extra) in [
+        (true, vec!["--public", "--bearer-token", "x"]),
+        (true, vec!["--bearer-token", "x", "--public"]),
+        (true, vec!["--api", api.as_str(), "--public"]),
+        (true, vec!["--api", api.as_str(), "--bearer-token", "x"]),
+        (false, vec!["--api-host-check"]),
+        (false, vec!["--scale-from-zero"]),
+        (true, vec!["--tls-remote-signer"]),
+        (true, vec!["--api", api.as_str(), "--tls-remote-signer"]),
+        (
+            true,
+            vec!["--tls-cert", "demo.apps.rvisor.local=1:/nonexistent.pem"],
+        ),
+        (
+            true,
+            vec![
+                "--api",
+                api.as_str(),
+                "--router-token",
+                "rvrt_a.b",
+                "--api-token",
+                "signer-tok",
+            ],
+        ),
     ] {
-        let mut args = base_args(dead_backend());
+        let _dead_backend;
+        let mut args = if with_backend {
+            _dead_backend = Some(DeadPort::reserve());
+            base_args(_dead_backend.as_ref().unwrap().addr())
+        } else {
+            _dead_backend = None;
+            base_args_no_backend()
+        };
         args.extend(extra.iter().map(|s| s.to_string()));
         let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
             .args(&args)
@@ -141,21 +539,61 @@ fn cli_router_refuses_contradictory_auth_flags() {
 }
 
 #[test]
+fn cli_router_refuses_backend_with_api_host_check() {
+    let dead_api = DeadPort::reserve();
+    let dead_backend = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
+    let mut args = base_args(dead_backend.addr());
+    args.extend(
+        ["--api", api.as_str(), "--api-host-check"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run service-router");
+    assert!(
+        !out.status.success(),
+        "--backend with --api-host-check must refuse to start"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
+    assert!(
+        stderr.contains("--backend") && stderr.contains("--api-host-check"),
+        "stderr must name --backend and --api-host-check, got: {stderr}"
+    );
+}
+
+#[test]
 fn cli_router_refuses_cold_start_timeout_above_ceiling() {
-    let api = dead_backend().to_string();
-    for extra in [
-        vec!["--public", "--cold-start-timeout-ms", "60001"],
-        vec![
-            "--api",
-            api.as_str(),
-            "--api-host-check",
-            "--scale-from-zero",
-            "--cold-start-timeout-ms",
-            "60001",
-        ],
-        vec!["--public", "--cold-start-timeout-ms", "0"],
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
+    for (with_backend, extra) in [
+        (true, vec!["--public", "--cold-start-timeout-ms", "60001"]),
+        (
+            false,
+            vec![
+                "--api",
+                api.as_str(),
+                "--api-host-check",
+                "--scale-from-zero",
+                "--cold-start-timeout-ms",
+                "60001",
+            ],
+        ),
+        (true, vec!["--public", "--cold-start-timeout-ms", "0"]),
     ] {
-        let mut args = base_args(dead_backend());
+        let _dead_backend;
+        let mut args = if with_backend {
+            _dead_backend = Some(DeadPort::reserve());
+            base_args(_dead_backend.as_ref().unwrap().addr())
+        } else {
+            _dead_backend = None;
+            base_args_no_backend()
+        };
         args.extend(extra.iter().map(|s| s.to_string()));
         let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
             .args(&args)
@@ -179,8 +617,9 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
 
 #[test]
 fn cli_router_scale_from_zero_requires_api_host_check() {
-    let api = dead_backend().to_string();
-    let mut args = base_args(dead_backend());
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
+    let mut args = base_args_no_backend();
     args.extend(
         ["--api", api.as_str(), "--scale-from-zero"]
             .into_iter()
@@ -202,4 +641,464 @@ fn cli_router_scale_from_zero_requires_api_host_check() {
         stderr.contains("--api-host-check"),
         "stderr must name --api-host-check, got: {stderr}"
     );
+}
+
+#[test]
+fn cli_router_api_host_check_warm_service_routes_first_request_without_wake() {
+    let backend = CountingBackend::start("warm-member");
+    let api = MockDirectoryApi::start(
+        "svc-warm",
+        7,
+        10,
+        "warm.apps.rvisor.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: true,
+            hold_timeout_ms: None,
+            replicas: vec![("1:1", backend.addr(), "healthy")],
+            stopped: false,
+        },
+    );
+
+    // Warm start with --scale-from-zero and --known-host (and zero --backend).
+    let args_sfz: Vec<String> = [
+        "service-router",
+        "--listen",
+        "127.0.0.1:0",
+        "--service-id",
+        "svc-warm",
+        "--tenant-id",
+        "7",
+        "--api",
+        &api.addr().to_string(),
+        "--api-host-check",
+        "--scale-from-zero",
+        "--known-host",
+        "warm.apps.rvisor.local",
+        "--auth-poll-ms",
+        "50",
+        "--host-cache-ttl-ms",
+        "200",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (_router_sfz, addr_sfz, ready_sfz) = spawn_router_with_args(&args_sfz);
+    assert!(
+        ready_sfz.contains("members=api") && !ready_sfz.contains("backends="),
+        "expected members=api in ready line, got: {ready_sfz:?}"
+    );
+    api.wait_auth_ready();
+
+    let (code, body) = http_get(addr_sfz, "warm.apps.rvisor.local", None);
+    assert_eq!(code, 200, "warm first request must succeed, body={body:?}");
+    assert_eq!(body, "warm-member");
+    assert_eq!(backend.accepted(), 1);
+    assert_eq!(
+        api.state.wake_count.load(Ordering::Acquire),
+        0,
+        "warm service must not send any wake request"
+    );
+    assert!(api.state.lookup_count.load(Ordering::Acquire) >= 1);
+}
+
+#[test]
+fn cli_router_api_host_check_warm_service_without_scale_from_zero_routes_first_request() {
+    let backend = CountingBackend::start("warm-member");
+    let api = MockDirectoryApi::start(
+        "svc-warm",
+        7,
+        10,
+        "warm.apps.rvisor.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: true,
+            hold_timeout_ms: None,
+            replicas: vec![("1:1", backend.addr(), "healthy")],
+            stopped: false,
+        },
+    );
+
+    // Warm start with --scale-from-zero OFF (and zero --backend).
+    let args_plain: Vec<String> = [
+        "service-router",
+        "--listen",
+        "127.0.0.1:0",
+        "--service-id",
+        "svc-warm",
+        "--tenant-id",
+        "7",
+        "--api",
+        &api.addr().to_string(),
+        "--api-host-check",
+        "--auth-poll-ms",
+        "50",
+        "--host-cache-ttl-ms",
+        "200",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (_router_plain, addr_plain, ready_plain) = spawn_router_with_args(&args_plain);
+    assert!(
+        ready_plain.contains("members=api") && !ready_plain.contains("backends="),
+        "expected members=api in ready line, got: {ready_plain:?}"
+    );
+    api.wait_auth_ready();
+
+    let (code, body) = http_get(addr_plain, "warm.apps.rvisor.local", None);
+    assert_eq!(
+        code, 200,
+        "warm non-sfz request must succeed, body={body:?}"
+    );
+    assert_eq!(body, "warm-member");
+    assert_eq!(backend.accepted(), 1);
+    assert_eq!(api.state.wake_count.load(Ordering::Acquire), 0);
+    assert!(api.state.lookup_count.load(Ordering::Acquire) >= 1);
+}
+
+#[test]
+fn cli_router_api_host_check_follows_directory_swap_and_removal() {
+    let backend_a = CountingBackend::start("member-a");
+    let backend_b = CountingBackend::start("member-b");
+    let api = MockDirectoryApi::start(
+        "svc-dir",
+        7,
+        10,
+        "dir.apps.rvisor.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            replicas: vec![("1:1", backend_a.addr(), "healthy")],
+            stopped: false,
+        },
+    );
+
+    let args: Vec<String> = [
+        "service-router",
+        "--listen",
+        "127.0.0.1:0",
+        "--service-id",
+        "svc-dir",
+        "--tenant-id",
+        "7",
+        "--api",
+        &api.addr().to_string(),
+        "--api-host-check",
+        "--auth-poll-ms",
+        "50",
+        "--host-cache-ttl-ms",
+        "50",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (_router, router_addr, ready) = spawn_router_with_args(&args);
+    assert!(
+        ready.contains("members=api"),
+        "expected members=api, got: {ready:?}"
+    );
+    api.wait_auth_ready();
+
+    // Initially routes to member-a.
+    let (code, body) = http_get(router_addr, "dir.apps.rvisor.local", None);
+    assert_eq!(code, 200);
+    assert_eq!(body, "member-a");
+    assert_eq!(backend_a.accepted(), 1);
+    assert_eq!(backend_b.accepted(), 0);
+
+    // Directory swaps to member-b at version 2.
+    let b_addr = backend_b.addr();
+    api.update(|s| {
+        s.version = 2;
+        s.replicas = vec![("1:2", b_addr, "healthy")];
+    });
+
+    // Bounded poll until host cache expires and the router reconciles member-b.
+    wait_until(
+        Duration::from_secs(5),
+        "router to switch from member-a to member-b after host cache TTL",
+        || {
+            let (c, b) = http_get(router_addr, "dir.apps.rvisor.local", None);
+            c == 200 && b == "member-b"
+        },
+    );
+
+    // After switching, requests go exclusively to member-b; member-a receives none.
+    let a_after_swap = backend_a.accepted();
+    let b_after_swap = backend_b.accepted();
+    for _ in 0..5 {
+        let (c, b) = http_get(router_addr, "dir.apps.rvisor.local", None);
+        assert_eq!(c, 200);
+        assert_eq!(b, "member-b");
+    }
+    assert_eq!(
+        backend_a.accepted(),
+        a_after_swap,
+        "old member-a must receive zero new connections after directory swap"
+    );
+    assert_eq!(backend_b.accepted(), b_after_swap + 5);
+
+    // Directory removes all members at version 3 (scale-from-zero off).
+    api.update(|s| {
+        s.version = 3;
+        s.replicas.clear();
+    });
+
+    // Bounded poll until host cache expires and router returns its "no ready replicas" 503.
+    wait_until(
+        Duration::from_secs(5),
+        "router to return 503 no ready replicas after member removal",
+        || {
+            let (c, b) = http_get(router_addr, "dir.apps.rvisor.local", None);
+            c == 503 && b.contains("no ready replicas")
+        },
+    );
+
+    // Further requests return 503 and open zero connections to either old member.
+    let a_after_remove = backend_a.accepted();
+    let b_after_remove = backend_b.accepted();
+    for _ in 0..3 {
+        let (c, b) = http_get(router_addr, "dir.apps.rvisor.local", None);
+        assert_eq!(c, 503);
+        assert!(
+            b.contains("no ready replicas"),
+            "expected no ready replicas message, got: {b:?}"
+        );
+    }
+    assert_eq!(backend_a.accepted(), a_after_remove);
+    assert_eq!(backend_b.accepted(), b_after_remove);
+    assert_eq!(api.state.wake_count.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn cli_router_api_host_check_scale_from_zero_wake_and_subsequent_removal() {
+    let backend = CountingBackend::start("woken-member");
+    let api = MockDirectoryApi::start(
+        "svc-cold",
+        7,
+        10,
+        "cold.apps.rvisor.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(8_000),
+            replicas: Vec::new(),
+            stopped: false,
+        },
+    );
+
+    let args: Vec<String> = [
+        "service-router",
+        "--listen",
+        "127.0.0.1:0",
+        "--service-id",
+        "svc-cold",
+        "--tenant-id",
+        "7",
+        "--api",
+        &api.addr().to_string(),
+        "--api-host-check",
+        "--scale-from-zero",
+        "--auth-poll-ms",
+        "50",
+        "--host-cache-ttl-ms",
+        "50",
+        "--cold-start-timeout-ms",
+        "8000",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    // Declared before `_router` so on panic `_router` is killed first, closing the client socket
+    // before `req_guard` joins the helper thread.
+    let mut req_guard: JoinGuard<(u16, String)> = JoinGuard(None);
+    let (_router, router_addr, ready) = spawn_router_with_args(&args);
+    assert!(
+        ready.contains("members=api"),
+        "expected members=api, got: {ready:?}"
+    );
+    api.wait_auth_ready();
+
+    // Send a cold request in a helper thread so the router holds it and posts a wake.
+    req_guard.0 = Some(thread::spawn(move || {
+        http_get(router_addr, "cold.apps.rvisor.local", None)
+    }));
+
+    // Gate on the wakeup POST and version long-poll arriving at the mock API.
+    wait_until(
+        Duration::from_secs(5),
+        "cold request to trigger wakeup and version poll",
+        || {
+            api.state.wake_count.load(Ordering::Acquire) >= 1
+                && api.state.version_poll_count.load(Ordering::Acquire) >= 1
+        },
+    );
+    assert_eq!(backend.accepted(), 0);
+
+    // Member becomes ready at version 2; wake the version long-poll so the held request releases.
+    let ep = backend.addr();
+    api.update(|s| {
+        s.version = 2;
+        s.replicas = vec![("1:10", ep, "healthy")];
+    });
+
+    let (code, body) = req_guard.join();
+    assert_eq!(code, 200, "held cold request must succeed, body={body:?}");
+    assert_eq!(body, "woken-member");
+    assert_eq!(backend.accepted(), 1);
+
+    // Now the directory removes the member at version 3. Keep a generous 3 s hold so a 1 s
+    // scheduling stall in either process cannot expire the hold before `ensure_replica` posts the
+    // new wake, and observe `wake_count` rising while the request is held.
+    let wakes_before_remove = api.state.wake_count.load(Ordering::Acquire);
+    api.update(|s| {
+        s.version = 3;
+        s.replicas.clear();
+        s.hold_timeout_ms = Some(3_000);
+    });
+
+    // Poll until a request misses the 50 ms host cache, reconciles v3 (empty pool), and enters
+    // the 3 s cold-start hold; it returns 503 when that hold times out.
+    req_guard.0 = Some(thread::spawn(move || {
+        loop {
+            let (code, body) = http_get(router_addr, "cold.apps.rvisor.local", None);
+            if code != 200 {
+                return (code, body);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }));
+
+    wait_until(
+        Duration::from_secs(5),
+        "cold request after member removal to post a new wake",
+        || api.state.wake_count.load(Ordering::Acquire) > wakes_before_remove,
+    );
+
+    // Once the new wake has arrived, v3 has reconciled and `req_guard` is held on the empty pool;
+    // neither the held request nor a subsequent request may connect to the removed member.
+    let accepted_after_remove = backend.accepted();
+    let (code_after, _) = http_get(router_addr, "cold.apps.rvisor.local", None);
+    let (code_held, _) = req_guard.join();
+    assert_eq!(code_held, 503);
+    assert_eq!(code_after, 503);
+    assert_eq!(
+        backend.accepted(),
+        accepted_after_remove,
+        "removed member must receive zero new connections"
+    );
+}
+
+#[test]
+fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
+    let backend_a = CountingBackend::start("member-a");
+    let backend_b = CountingBackend::start("member-b");
+    let a_addr = backend_a.addr();
+    let b_addr = backend_b.addr();
+    let api = MockDirectoryApi::start(
+        "svc-health",
+        7,
+        10,
+        "health.apps.rvisor.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            replicas: vec![("1:1", a_addr, "healthy"), ("1:2", b_addr, "healthy")],
+            stopped: false,
+        },
+    );
+
+    let args: Vec<String> = [
+        "service-router",
+        "--listen",
+        "127.0.0.1:0",
+        "--service-id",
+        "svc-health",
+        "--tenant-id",
+        "7",
+        "--api",
+        &api.addr().to_string(),
+        "--api-host-check",
+        "--auth-poll-ms",
+        "50",
+        "--host-cache-ttl-ms",
+        "50",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (_router, router_addr, ready) = spawn_router_with_args(&args);
+    assert!(
+        ready.contains("members=api"),
+        "expected members=api, got: {ready:?}"
+    );
+    api.wait_auth_ready();
+
+    // Both healthy siblings serve traffic under round-robin.
+    for _ in 0..4 {
+        let (code, _) = http_get(router_addr, "health.apps.rvisor.local", None);
+        assert_eq!(code, 200);
+    }
+    assert_eq!(backend_a.accepted(), 2);
+    assert_eq!(backend_b.accepted(), 2);
+
+    // Mark member-a draining at version 2 while member-b stays healthy.
+    api.update(|s| {
+        s.version = 2;
+        s.replicas = vec![("1:1", a_addr, "draining"), ("1:2", b_addr, "healthy")];
+    });
+
+    // Two consecutive member-b responses prove v2 has reconciled (v1 strictly alternates).
+    wait_until(
+        Duration::from_secs(5),
+        "router to stop selecting draining member-a",
+        || {
+            let r1 = http_get(router_addr, "health.apps.rvisor.local", None);
+            let r2 = http_get(router_addr, "health.apps.rvisor.local", None);
+            r1 == (200, "member-b".to_owned()) && r2 == (200, "member-b".to_owned())
+        },
+    );
+
+    let a_during_drain = backend_a.accepted();
+    let b_during_drain = backend_b.accepted();
+    for _ in 0..6 {
+        let (code, body) = http_get(router_addr, "health.apps.rvisor.local", None);
+        assert_eq!(code, 200);
+        assert_eq!(body, "member-b");
+    }
+    assert_eq!(
+        backend_a.accepted(),
+        a_during_drain,
+        "draining member-a must receive zero new requests"
+    );
+    assert_eq!(backend_b.accepted(), b_during_drain + 6);
+
+    // Mark member-b unhealthy and restore member-a healthy at version 3.
+    api.update(|s| {
+        s.version = 3;
+        s.replicas = vec![("1:1", a_addr, "healthy"), ("1:2", b_addr, "unhealthy")];
+    });
+
+    wait_until(
+        Duration::from_secs(5),
+        "router to skip unhealthy member-b and select healthy member-a",
+        || http_get(router_addr, "health.apps.rvisor.local", None) == (200, "member-a".to_owned()),
+    );
+
+    let a_after_unhealthy = backend_a.accepted();
+    let b_after_unhealthy = backend_b.accepted();
+    for _ in 0..6 {
+        let (code, body) = http_get(router_addr, "health.apps.rvisor.local", None);
+        assert_eq!(code, 200);
+        assert_eq!(body, "member-a");
+    }
+    assert_eq!(
+        backend_b.accepted(),
+        b_after_unhealthy,
+        "unhealthy member-b must receive zero new requests"
+    );
+    assert_eq!(backend_a.accepted(), a_after_unhealthy + 6);
 }
