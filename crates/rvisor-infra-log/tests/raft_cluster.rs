@@ -1443,18 +1443,23 @@ fn fresh_voters(
     (nodes, leader, cluster_cfg)
 }
 
-/// The leader's capability probe has a short timeout, so on a busy host it may need another try.
+/// The leader's capability probe has a short timeout, so on a busy host it may need another
+/// try, and a leader refuses a membership change until its own first entry has committed.
 fn add_learner_once_probed(leader: &ReplicatedShardLog, id: NodeId, addr: SocketAddr) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match leader.add_learner(id, addr) {
             Ok(index) => return index,
-            Err(err) if is_unsupported_capability(&err) && Instant::now() < deadline => {
+            Err(err) if may_pass_on_another_try(&err) && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
             Err(err) => panic!("a current learner must be admitted: {err:?}"),
         }
     }
+}
+
+fn may_pass_on_another_try(err: &RaftError) -> bool {
+    is_unsupported_capability(err) || matches!(err, RaftError::ConfChangeInProgress)
 }
 
 fn is_unsupported_capability(err: &RaftError) -> bool {
@@ -1594,6 +1599,12 @@ fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
         leader.promote_learner(id).expect("promote");
         cfg.voters.push(id);
         cfg.addrs.push((id, addr));
+        let membership = leader.node().membership().expect("membership");
+        assert_eq!(membership.voters, cfg.voters, "voters after promoting {id}");
+        assert!(
+            membership.learners.is_empty(),
+            "learners after promoting {id}"
+        );
     }
 
     let created = leader

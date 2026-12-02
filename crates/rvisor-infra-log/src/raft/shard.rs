@@ -940,7 +940,7 @@ impl ReplicatedShardLog {
     /// The state machine starts at `supported_version`, whatever the size of the group, so
     /// every voter of a group must support the same version: a group is not run with
     /// replicas of different versions. [`Self::add_learner`] and [`Self::promote_learner`]
-    /// refuse a replica that supports less.
+    /// refuse a replica that reports less; nothing checks what a replica is then started with.
     pub fn spawn_with_version(
         shard_id: ShardId,
         config: RaftConfig,
