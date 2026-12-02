@@ -389,7 +389,7 @@ pub enum SpawnBuildError {
     ImageBuildNonFreshMode(CreateMode),
     /// `JobKind::ImageBuild` create record carried a non-zero `manifest_digest`.
     ImageBuildManifestNotAllowed,
-    /// Job carried a [`JobRuntime`] that no worker runs yet.
+    /// Job carried a [`JobRuntime`] unsupported for its job kind.
     UnsupportedRuntime(JobRuntime),
 }
 
@@ -412,7 +412,7 @@ impl fmt::Display for SpawnBuildError {
             }
             Self::UnsupportedRuntime(runtime) => write!(
                 f,
-                "unsupported runtime `{}`: reserved, and no worker runs it yet",
+                "unsupported runtime `{}` for this job kind",
                 runtime.as_str()
             ),
         }
@@ -463,9 +463,8 @@ pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJ
 /// Validate that `req` can be scheduled and converted into a worker [`SpawnItem`].
 fn validate_create_request_for_placement(req: &JobCreateRequest) -> Result<(), SpawnBuildError> {
     validate_schedulable_kind(req.kind).map_err(SpawnBuildError::UnsupportedJobKind)?;
-    match req.runtime {
-        JobRuntime::Rvisor | JobRuntime::Bare => {}
-        JobRuntime::Vivid => return Err(SpawnBuildError::UnsupportedRuntime(req.runtime)),
+    if !crate::stages::supports_runtime(req) {
+        return Err(SpawnBuildError::UnsupportedRuntime(req.runtime));
     }
     if req.kind == JobKind::ImageBuild {
         if req.spec_digest == [0u8; 32] {
@@ -4061,17 +4060,15 @@ fn handle_exit_report(
 
     let mut result = (!report.result.is_zero()).then_some(report.result);
 
-    // Image builds are never moved; record a `Moved` report for one as `Failed`
-    // with exit code `-1` and no result so it commits, releases capacity, and acks.
+    // An image build and a Vivid job are never moved; record a `Moved` report for one as
+    // `Failed` with exit code `-1` and no result so it commits, releases capacity, and acks.
     if rec.reason == ExitReason::Moved {
-        let is_image_build = shared
-            .lock_state()
-            .jobs
-            .get(&rec.job_id)
-            .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
-        if is_image_build {
+        let cannot_move = shared.lock_state().jobs.get(&rec.job_id).is_some_and(|j| {
+            j.request.kind == JobKind::ImageBuild || j.request.runtime == JobRuntime::Vivid
+        });
+        if cannot_move {
             eprintln!(
-                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {} from worker {}",
+                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for non-checkpointable job {} from worker {}",
                 rec.job_id, session_worker_id
             );
             rec.reason = ExitReason::Failed;
@@ -4776,12 +4773,13 @@ pub fn build_spawn_item(
             };
             let source = match req.runtime {
                 JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
-                JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
-                    manifest: BlobId::new(req.blob_tag, req.manifest_digest),
-                    spec: spec_blob,
-                },
-                JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
-                JobRuntime::Vivid => return Err(SpawnBuildError::UnsupportedRuntime(req.runtime)),
+                JobRuntime::Rvisor | JobRuntime::Vivid if req.manifest_digest != [0u8; 32] => {
+                    SpawnSource::Manifest {
+                        manifest: BlobId::new(req.blob_tag, req.manifest_digest),
+                        spec: spec_blob,
+                    }
+                }
+                JobRuntime::Rvisor | JobRuntime::Vivid => SpawnSource::ColdBoot { spec: spec_blob },
             };
             let mode = match req.flags.mode() {
                 CreateMode::Create => SpawnMode::Clone,
@@ -4879,6 +4877,48 @@ mod tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+        }
+    }
+
+    #[test]
+    fn vivid_spawn_preserves_runtime_mode_and_snapshot_source() {
+        let mut req = JobCreateRequest {
+            runtime: JobRuntime::Vivid,
+            ..sample_create_request(JobKind::Sandbox)
+        };
+        let spec = BlobId::new(req.blob_tag, req.spec_digest);
+        let build = |req: &JobCreateRequest| {
+            build_spawn_item(JobId::new(0, 8), req, Attempt(1), PlacementEpoch(1))
+        };
+        for (mode, expected_mode) in [
+            (CreateMode::Create, SpawnMode::Clone),
+            (CreateMode::Resume, SpawnMode::Resume),
+        ] {
+            req.flags =
+                CreateFlags::new(mode, JobTier::OnDemand, PreemptionOutcome::Terminate, false);
+            for digest in [[0; 32], [0x98; 32]] {
+                req.manifest_digest = digest;
+                let item = build(&req).unwrap();
+                assert_eq!(item.runtime, JobRuntime::Vivid);
+                assert_eq!(item.mode, expected_mode);
+                assert_eq!(
+                    item.source,
+                    if digest == [0; 32] {
+                        SpawnSource::ColdBoot { spec }
+                    } else {
+                        SpawnSource::Manifest {
+                            manifest: BlobId::new(req.blob_tag, digest),
+                            spec,
+                        }
+                    }
+                );
+            }
+        }
+        for kind in [JobKind::Function, JobKind::ImageBuild] {
+            assert_eq!(
+                build(&JobCreateRequest { kind, ..req }),
+                Err(SpawnBuildError::UnsupportedRuntime(JobRuntime::Vivid))
+            );
         }
     }
 
@@ -4999,7 +5039,7 @@ mod tests {
 
         let vivid_req = JobCreateRequest {
             runtime: JobRuntime::Vivid,
-            ..sample_create_request(JobKind::Sandbox)
+            ..sample_create_request(JobKind::Function)
         };
         let err = build_spawn_item(JobId::new(0, 8), &vivid_req, Attempt(1), PlacementEpoch(1))
             .unwrap_err();

@@ -21,6 +21,7 @@ fn base_constraints() -> JobPlacementConstraints {
     JobPlacementConstraints {
         tier: JobTier::OnDemand,
         runtime: JobRuntime::Rvisor,
+        restoring: false,
         vcpus_requested_millis: 1_000,
         vcpus_limit_millis: 1_000,
         ram_requested_mib: 1_024,
@@ -39,6 +40,8 @@ fn base_constraints() -> JobPlacementConstraints {
 
 fn make_worker_profile(worker_id: WorkerId) -> WorkerHardwareProfile {
     WorkerHardwareProfile {
+        vivid: false,
+        vivid_partial_restore: false,
         worker_id,
         arch: HostArch::X86_64,
         cpu_caps: cpu_caps::X86_BASELINE,

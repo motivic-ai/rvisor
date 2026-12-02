@@ -80,6 +80,7 @@ impl std::error::Error for ConstraintError {}
 pub struct JobPlacementConstraints {
     pub tier: JobTier,
     pub runtime: JobRuntime,
+    pub restoring: bool,
     /// Guaranteed/baseline CPU in milli-vCPUs (`>= 125`).
     pub vcpus_requested_millis: u32,
     /// Burst ceiling CPU in milli-vCPUs (`>= vcpus_requested_millis`).
@@ -113,6 +114,7 @@ impl Default for JobPlacementConstraints {
         Self {
             tier: JobTier::OnDemand,
             runtime: JobRuntime::Rvisor,
+            restoring: false,
             vcpus_requested_millis: MIN_VCPUS_MILLIS,
             vcpus_limit_millis: MIN_VCPUS_MILLIS,
             ram_requested_mib: MIN_RAM_MIB,
@@ -516,6 +518,8 @@ impl UsageEstimator for EqPeakHoldEstimator {
 /// Static + dynamic hardware profile of a worker tracked by [`WorkerCapacityLedger`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerHardwareProfile {
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub worker_id: WorkerId,
     pub arch: HostArch,
     pub cpu_caps: u64,
@@ -625,7 +629,7 @@ pub enum FeasibilityReject {
         required_mib: u64,
         free_mib: u64,
     },
-    /// The job's runtime is one no worker runs yet.
+    /// The worker cannot run this job or restore its snapshot.
     UnsupportedRuntime(JobRuntime),
 }
 
@@ -878,10 +882,14 @@ impl WorkerCapacityLedger {
             }
         }
 
-        match constraints.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare => Ok(snap),
-            JobRuntime::Vivid => Err(FeasibilityReject::UnsupportedRuntime(constraints.runtime)),
-        }
+        crate::stages::check_runtime(
+            constraints.runtime,
+            constraints.restoring,
+            self.profile.vivid,
+            self.profile.vivid_partial_restore,
+        )
+        .map_err(|_| FeasibilityReject::UnsupportedRuntime(constraints.runtime))?;
+        Ok(snap)
     }
 
     /// Places a job onto this worker after enforcing [`Self::check_hard_feasibility`].

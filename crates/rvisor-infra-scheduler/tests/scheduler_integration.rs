@@ -2145,7 +2145,7 @@ fn refuses_workflow_job_kind_by_name_without_spawning_or_blocking_sandboxes() {
 }
 
 #[test]
-fn refuses_reserved_vivid_runtime_by_name_without_spawning_or_blocking_sandboxes() {
+fn vivid_function_is_refused_without_blocking_sandboxes() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
         .expect("start scheduler");
     let shared_log = sched.shared_log().expect("embedded log").clone();
@@ -2158,6 +2158,7 @@ fn refuses_reserved_vivid_runtime_by_name_without_spawning_or_blocking_sandboxes
     let now = now_unix_ms();
 
     let mut vivid_req = make_create([0xD1; 16], JobTier::OnDemand, now + 60_000);
+    vivid_req.kind = JobKind::Function;
     vivid_req.runtime = rvisor_protocol::JobRuntime::Vivid;
     let vivid_job = shared_log
         .append_create(None, vivid_req, now)
@@ -2194,6 +2195,76 @@ fn refuses_reserved_vivid_runtime_by_name_without_spawning_or_blocking_sandboxes
         build_spawn_item(vivid_job, &vivid_req, Attempt(1), PlacementEpoch(1)),
         Err(expected)
     );
+}
+
+#[test]
+fn vivid_sandbox_waits_for_capable_worker_and_cannot_report_a_checkpointed_move() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).unwrap();
+    let log = sched.shared_log().unwrap();
+    let probe = default_probe(HostArch::X86_64, false);
+    let (_plain, plain) = join_worker(sched.local_addr(), "plain", probe.clone());
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+    let now = now_unix_ms();
+    let mut req = make_create([0xd8; 16], JobTier::Spot, now + 60_000);
+    req.runtime = rvisor_protocol::JobRuntime::Vivid;
+    req.affinity_hint.worker_id = plain.worker_id;
+    let id = log.append_create(None, req, now).unwrap().job_id;
+    assert_eq!(
+        sched
+            .place_batch(&[BatchPlacementRequest::new(id, req)])
+            .decisions[0]
+            .worker_id,
+        None
+    );
+    let (mut worker, join) = join_worker(
+        sched.local_addr(),
+        "vivid",
+        HostProbe {
+            has_kvm: true,
+            vivid: true,
+            ..probe
+        },
+    );
+    let WorkerMessage::SpawnBatch(batch) = read_frame(&mut worker) else {
+        panic!("expected spawn");
+    };
+    let item = batch.items[0];
+    assert_eq!(item.job_id, id);
+    assert_eq!(item.runtime, req.runtime);
+    let manifest = BlobId::new(req.blob_tag, [42; 32]);
+    send_frame(
+        &mut worker,
+        &WorkerMessage::ExitReport(ExitReport {
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: id,
+                worker_id: join.worker_id,
+                epoch: item.epoch,
+                attempt: item.attempt,
+                exit_code: 0,
+                reason: ExitReason::Moved,
+                exited_at_unix_ms: now + 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+            lease_term: join.lease_term,
+            result: manifest,
+        }),
+        50,
+    );
+    assert_eq!(
+        read_frame(&mut worker),
+        WorkerMessage::ExitAck {
+            job_id: id,
+            attempt: item.attempt,
+            epoch: item.epoch
+        }
+    );
+    let status = log.query_job(id);
+    let exit = status.exit.unwrap();
+    assert_eq!((exit.reason, exit.exit_code), (ExitReason::Failed, -1));
+    assert_eq!(status.last_snapshot, None);
+    assert!(!log.manifest_owned(req.tenant_id, &manifest.digest));
 }
 
 #[test]
