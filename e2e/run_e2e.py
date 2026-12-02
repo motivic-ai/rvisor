@@ -1418,10 +1418,31 @@ def run_m3_tier(
         started: list[rvisor.Sandbox] = []
         expected_over = "rvrp" if os.environ.get("RVISOR_RPC_URL", "").strip() else "http"
 
+        def create(image: rvisor.Image | rvisor.Snapshot | None, ready: bool | None) -> rvisor.Sandbox:
+            request_id = rvisor.generate_request_id()
+            try:
+                sb = rvisor.Sandbox(image=image, request_id=request_id, wait_ready=ready)
+            except Exception:
+                try:
+                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait_ready=False))
+                except Exception as exc:
+                    raise AssertionError(f"could not recover create {request_id}: {exc}") from exc
+                raise
+            started.append(sb)
+            return sb
+
+        def terminate(sb: rvisor.Sandbox) -> rvisor.SandboxInfo:
+            try:
+                sb.terminate(grace_ms=0)
+                final = sb.wait(timeout=10.0)
+            except Exception as exc:
+                raise AssertionError(f"could not terminate {sb.id}: {exc}") from exc
+            if final.state != "exited" or final.exit is None:
+                raise AssertionError(f"expected {sb.id} to have exited, got {final}")
+            return final
+
         def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
-            final = sb.wait(timeout=10.0, poll_interval=0.005)
-            if final.exit is None or final.state == "stopped":
-                raise AssertionError(f"expected a terminal job, got {final}")
+            final = terminate(sb)
             if (final.last_snapshot is not None) != snapshotted:
                 raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
             ways = [
@@ -1441,46 +1462,43 @@ def run_m3_tier(
                 try:
                     started.append(resume())
                 except rvisor.ApiError as exc:
-                    if not 400 <= exc.status < 500 or exc.status == 404:
+                    over = "rvrp" if exc.message.startswith("rvrp:") else "http"
+                    expected = expected_over if how == "with its snapshot" else "http"
+                    code = "failed_precondition" if expected == "rvrp" else "resume_conflict"
+                    if (over, exc.status, exc.code) != (expected, 409, code):
                         raise AssertionError(
-                            f"resume {how} of a terminated job: expected a refusal of the request, "
-                            f"got {exc.status}/{exc.code}"
+                            f"resume {how} of {sb.id}: expected 409/{code} over {expected}, "
+                            f"got {exc.status}/{exc.code} over {over}"
                         ) from exc
-                    over = "rvrp" if "rvrp:" in str(exc) else "http"
-                    if how == "with its snapshot" and over != expected_over:
-                        raise AssertionError(f"resume {how} went over {over}: {exc}") from exc
                     refusals.append(f"{exc.status}/{exc.code} {over}")
                 else:
                     raise AssertionError(
                         f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
                         f"{sb.id} is {started[-1].state}"
                     )
-            after = sb.status()
-            if after.exit is None or after.state == "stopped":
-                raise AssertionError(f"a refused resume changed the job: {after}")
+                after = sb.status()
+                if after != final:
+                    raise AssertionError(f"refused resume {how} changed {sb.id}: {final} -> {after}")
+            if len(refusals) != (3 if snapshotted else 2):
+                raise AssertionError(f"incomplete resume coverage for {sb.id}: {refusals}")
             return refusals
 
         try:
-            plain = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
-            started.append(plain)
-            plain.terminate(grace_ms=0)
+            plain = create(guest, wait_ready)
             refusals = refused(plain, snapshotted=False)
 
-            kept = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
-            started.append(kept)
+            kept = create(guest, wait_ready)
             snap = kept.snapshot(mode=rvisor.SnapshotMode.FORK)
-            kept.terminate(grace_ms=0)
             refusals += refused(kept, snapshotted=True)
-            clone = rvisor.Sandbox(image=snap, wait_ready=wait_ready)
-            started.append(clone)
+            clone = create(snap, True)
             if clone.id in (plain.id, kept.id):
                 raise AssertionError(f"a clone of a terminated job's snapshot took its id: {clone.id}")
+            if clone.state != "running":
+                raise AssertionError(f"expected clone {clone.id} to be running, got {clone.state}")
 
             # Terminating a paused sandbox ends it too: what was resumable no longer is.
-            paused = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
-            started.append(paused)
+            paused = create(guest, wait_ready)
             paused.pause()
-            paused.terminate(grace_ms=0)
             refusals += refused(paused, snapshotted=True)
             return (
                 f"terminated={plain.id},{kept.id},{paused.id}: {len(refusals)} resumes refused "
@@ -1488,11 +1506,14 @@ def run_m3_tier(
                 f"the snapshot of {kept.id} starts {clone.id}"
             )
         finally:
+            errors = []
             for handle in started:
                 try:
-                    handle.terminate()
-                except Exception:
-                    pass
+                    terminate(handle)
+                except Exception as exc:
+                    errors.append(str(exc))
+            if errors:
+                raise AssertionError("cleanup failed: " + "; ".join(errors))
 
     def case_delete_snapshot_lifecycle() -> str:
         with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
