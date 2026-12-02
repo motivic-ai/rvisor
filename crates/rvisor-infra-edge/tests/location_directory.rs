@@ -88,6 +88,15 @@ impl Harness {
         self.request(seq).send(placed(epoch)).unwrap();
         self.settled(|s| s.fetches_ok == before + 1);
     }
+
+    fn unplaced(&self, seq: u64) {
+        let before = self.dir.stats().fetches_not_found;
+        assert_eq!(self.lookup(seq), LookupResult::Pending);
+        self.request(seq)
+            .send(MockHttpResponse::json(404, "Not Found", ""))
+            .unwrap();
+        self.settled(|s| s.fetches_not_found == before + 1);
+    }
 }
 
 fn placed(epoch: u64) -> MockHttpResponse {
@@ -329,21 +338,133 @@ fn invalidate_discards_a_cached_answer_and_an_in_flight_refresh() {
 }
 
 #[test]
-fn silent_server_times_out_and_drop_joins_blocked_fetch_workers() {
+fn a_full_cache_evicts_a_remembered_404_before_an_older_location() {
+    let h = Harness::configured(
+        LocationDirectoryConfig {
+            max_entries: 2,
+            ..Default::default()
+        },
+        WAIT,
+    );
+    h.place(1, 1);
+    h.advance(1);
+    h.unplaced(2);
+    h.advance(1);
+    h.unplaced(3);
+    assert_eq!(h.dir.stats().entries_held, 2);
+    assert_eq!(h.lookup(1), found(1, 1));
+    assert_eq!(h.lookup(3), LookupResult::NotFound);
+    assert_eq!(h.lookup(2), LookupResult::Pending);
+}
+
+#[test]
+fn limits_that_could_never_answer_are_refused() {
+    let zero = Duration::ZERO;
+    let base = LocationDirectoryConfig::default;
+    for (what, config) in [
+        (
+            "max_entries",
+            LocationDirectoryConfig {
+                max_entries: 0,
+                ..base()
+            },
+        ),
+        (
+            "max_pending",
+            LocationDirectoryConfig {
+                max_pending: 0,
+                ..base()
+            },
+        ),
+        (
+            "fetch_threads",
+            LocationDirectoryConfig {
+                fetch_threads: 0,
+                ..base()
+            },
+        ),
+        (
+            "negative_ttl",
+            LocationDirectoryConfig {
+                negative_ttl: zero,
+                ..base()
+            },
+        ),
+        (
+            "error_backoff",
+            LocationDirectoryConfig {
+                error_backoff: zero,
+                ..base()
+            },
+        ),
+        (
+            "max_stale",
+            LocationDirectoryConfig {
+                refresh_after: zero,
+                positive_ttl: zero,
+                max_stale: zero,
+                ..base()
+            },
+        ),
+        (
+            "refresh_after > positive_ttl",
+            LocationDirectoryConfig {
+                refresh_after: base().positive_ttl + Duration::from_millis(1),
+                ..base()
+            },
+        ),
+        (
+            "positive_ttl > max_stale",
+            LocationDirectoryConfig {
+                positive_ttl: base().max_stale + Duration::from_millis(1),
+                ..base()
+            },
+        ),
+    ] {
+        let unused = ApiClientConfig::new("127.0.0.1:1".parse().unwrap());
+        let refused = ApiLocationDirectory::new(unused, config).err();
+        assert_eq!(
+            refused.map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput),
+            "{what}"
+        );
+    }
+    let config = LocationDirectoryConfig {
+        refresh_after: zero,
+        positive_ttl: zero,
+        ..base()
+    };
+    let h = Harness::configured(config, WAIT);
+    h.place(1, 1);
+    assert_eq!(h.lookup(1), found(1, 1));
+    assert_eq!(h.dir.stats().stale_hits, 1);
+    h.request(1).send(placed(2)).unwrap();
+    h.settled(|s| s.fetches_ok == 2);
+    assert_eq!(h.lookup(1), found(1, 2));
+}
+
+#[test]
+fn silent_server_times_out_as_a_failed_fetch() {
     let h = Harness::configured(
         LocationDirectoryConfig::default(),
         Duration::from_millis(200),
     );
     assert_eq!(h.lookup(1), LookupResult::Pending);
-    let silent = h.request(1);
+    let _silent = h.request(1);
     h.settled(|s| s.fetches_failed == 1);
     assert_eq!(h.lookup(1), LookupResult::NotFound);
-    drop(silent);
+}
+
+// The I/O timeout and the mock's own give-up are both far beyond `WAIT`, so only the
+// shutdown of the registered socket can let the drop return in time.
+#[test]
+fn drop_cancels_a_fetch_blocked_on_a_silent_server_and_joins_its_workers() {
+    let h = Harness::configured(LocationDirectoryConfig::default(), Duration::from_secs(60));
     assert_eq!(h.lookup(2), LookupResult::Pending);
+    let silent = h.request(2);
     let workers_clock = Arc::downgrade(&h.clock_ms);
     drop(h.clock_ms);
     thread::scope(|scope| {
-        let (_req, silent) = h.requests.recv_timeout(WAIT).unwrap();
         let (done, joined) = mpsc::channel();
         scope.spawn(move || {
             drop(h.dir);

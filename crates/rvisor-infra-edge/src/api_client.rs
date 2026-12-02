@@ -4063,6 +4063,7 @@ pub(crate) mod json {
     pub(crate) enum JsonNumber {
         Uint(u64),
         Int(i64),
+        /// Any other literal, an integer outside both ranges included; infinite beyond `f64`.
         Float(f64),
     }
 
@@ -4350,6 +4351,9 @@ pub(crate) mod json {
                 .bytes
                 .get(self.pos..self.pos + 4)
                 .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
+            if !slice.iter().all(u8::is_ascii_hexdigit) {
+                return Err(self.err("invalid hex in \\uXXXX escape"));
+            }
             let hex =
                 std::str::from_utf8(slice).map_err(|_| self.err("non-ASCII \\uXXXX escape"))?;
             let v = u16::from_str_radix(hex, 16)
@@ -4410,18 +4414,20 @@ pub(crate) mod json {
 
             let raw = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| self.err("invalid UTF-8 in number"))?;
-            if is_float {
-                let f: f64 = raw.parse().map_err(|_| self.err("invalid float"))?;
-                if !f.is_finite() {
-                    return Err(self.err("non-finite JSON float"));
-                }
-                Ok(JsonNumber::Float(f))
+            // Range is the accessor's business, so a number no caller reads cannot fail a body.
+            let exact = if is_float {
+                None
             } else if negative {
-                let i: i64 = raw.parse().map_err(|_| self.err("i64 overflow"))?;
-                Ok(JsonNumber::Int(i))
+                raw.parse().ok().map(JsonNumber::Int)
             } else {
-                let u: u64 = raw.parse().map_err(|_| self.err("u64 overflow"))?;
-                Ok(JsonNumber::Uint(u))
+                raw.parse().ok().map(JsonNumber::Uint)
+            };
+            match exact {
+                Some(number) => Ok(number),
+                None => raw
+                    .parse()
+                    .map(JsonNumber::Float)
+                    .map_err(|_| self.err("invalid float")),
             }
         }
     }
@@ -4532,7 +4538,14 @@ mod tests {
             }
         }
         for key in ["worker_id", "region_id", "epoch", "network_id"] {
-            for bad in [r#""42""#, "-1", "1.5", "1e1", "18446744073709551616"] {
+            for bad in [
+                r#""42""#,
+                "-1",
+                "1.5",
+                "1e1",
+                "18446744073709551616",
+                "1e999",
+            ] {
                 assert!(
                     parse_location(id, location_body(key, Some(bad)).as_bytes()).is_err(),
                     "{key}: {bad}"
@@ -4576,7 +4589,7 @@ mod tests {
         let id = JobId::new(3, 4);
         let base = location_body("", None);
         let loc = parse_location(id, base.as_bytes()).unwrap();
-        let extra = r#""job_id":[],"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5]"#;
+        let extra = r#""job_id":18446744073709551616,"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5,-9223372036854775809,1e999,-1e999]"#;
         let body = format!("{},{extra}}}", base.trim_end_matches('}'));
         assert_eq!(parse_location(id, body.as_bytes()).unwrap(), loc);
         assert_eq!(loc.job_id, id);
@@ -4594,6 +4607,14 @@ mod tests {
             &[0xff],
         ] {
             assert!(parse_location(JobId::new(3, 4), body).is_err());
+        }
+        let base = location_body("", None);
+        for unread in [r#""\u+041""#, r#""\u00g1""#, "01", "1e", "+1", "nul"] {
+            let body = format!(r#"{},"unread":{unread}}}"#, base.trim_end_matches('}'));
+            assert!(
+                parse_location(JobId::new(3, 4), body.as_bytes()).is_err(),
+                "{unread}"
+            );
         }
     }
 

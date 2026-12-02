@@ -258,7 +258,7 @@ impl MockApiServer {
                 return MockHttpResponse::drop_connection();
             }
             response
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap_or_else(|_| MockHttpResponse::drop_connection())
         }));
         (server, received)

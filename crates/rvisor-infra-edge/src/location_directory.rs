@@ -22,7 +22,8 @@ pub const DEFAULT_MAX_STALE: Duration = Duration::from_secs(60);
 pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(1);
 /// Minimum retry interval after a failure or a regressing epoch.
 pub const DEFAULT_ERROR_BACKOFF: Duration = Duration::from_millis(500);
-/// Maximum number of cached jobs, including negative answers and failures.
+/// Maximum number of cached jobs, including negative answers and failures. A new record evicts
+/// an expired one first, then the oldest remembered 404 or failure, then the oldest location.
 pub const DEFAULT_MAX_ENTRIES: usize = 4096;
 /// Maximum number of distinct jobs queued or being fetched.
 pub const DEFAULT_MAX_PENDING: usize = 1024;
@@ -102,8 +103,12 @@ impl Entry {
         self.pause.is_some_and(|(since, ttl)| now - since < ttl)
     }
 
-    fn usable(&self, now: Instant, cfg: &LocationDirectoryConfig) -> bool {
-        self.location.is_some() && now - self.observed < cfg.max_stale
+    fn keep_rank(&self, now: Instant, cfg: &LocationDirectoryConfig) -> u8 {
+        if self.location.is_some() && now - self.observed < cfg.max_stale {
+            2
+        } else {
+            u8::from(self.paused(now))
+        }
     }
 }
 
@@ -167,7 +172,7 @@ impl State {
             let (&victim, _) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| (e.usable(now, cfg) || e.paused(now), e.observed))
+                .min_by_key(|(_, e)| (e.keep_rank(now, cfg), e.observed))
                 .unwrap();
             self.invalidate(victim);
         }
@@ -257,13 +262,18 @@ impl ApiLocationDirectory {
         now: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> io::Result<Self> {
         if config.max_entries == 0
+            || config.max_pending == 0
             || config.fetch_threads == 0
+            || config.max_stale.is_zero()
+            || config.negative_ttl.is_zero()
+            || config.error_backoff.is_zero()
             || config.refresh_after > config.positive_ttl
             || config.positive_ttl > config.max_stale
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "need cache entries, fetch workers, and refresh_after <= positive_ttl <= max_stale",
+                "need non-zero max_entries, max_pending, fetch_threads, max_stale, negative_ttl \
+                 and error_backoff, and refresh_after <= positive_ttl <= max_stale",
             ));
         }
         let workers = config.fetch_threads;
