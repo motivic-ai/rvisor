@@ -31,7 +31,7 @@ use crate::proto::{
 pub const VOLUME_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVS";
 
 /// Current [`VolumeMountSnapshot`] binary schema version.
-pub const VOLUME_SNAPSHOT_VERSION: u16 = 1;
+pub const VOLUME_SNAPSHOT_VERSION: u16 = 2;
 
 /// Snapshot record of an active file lease held at checkpoint time.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -121,6 +121,9 @@ impl VolumeMountSnapshot {
         for b in VOLUME_SNAPSHOT_MAGIC {
             w.put_u8(b);
         }
+        if self.version != VOLUME_SNAPSHOT_VERSION {
+            return Err(WireError::UnsupportedVersion(self.version));
+        }
         w.put_u16(self.version);
         w.put_u64(self.volume_id);
         w.put_job_id(self.job_id);
@@ -142,6 +145,7 @@ impl VolumeMountSnapshot {
             w.put_u64(dl.epoch);
             w.put_u64(dl.next_ino);
             w.put_u64(dl.ino_end);
+            crate::proto::encode_ownership_map(&mut w, &dl.ownership);
             w.put_len(dl.nested_dirs.len())?;
             for &nd in &dl.nested_dirs {
                 w.put_u64(nd);
@@ -155,7 +159,7 @@ impl VolumeMountSnapshot {
         w.put_len(self.dirty_inodes.len())?;
         for di in &self.dirty_inodes {
             w.put_u64(di.inode);
-            encode_inode_attr(&mut w, &di.attr);
+            encode_inode_attr(&mut w, &di.attr)?;
             w.put_u64(di.local_size);
             w.put_opt_u64(di.dirty_mtime_unix_ms);
             w.put_len(di.dirty_extents.len())?;
@@ -230,6 +234,7 @@ impl VolumeMountSnapshot {
             let epoch = r.get_u64()?;
             let next_ino = r.get_u64()?;
             let ino_end = r.get_u64()?;
+            let ownership = crate::proto::decode_ownership_map(&mut r)?;
             let n_nested = r.get_len(8)?;
             let mut nested_dirs = Vec::with_capacity(n_nested);
             for _ in 0..n_nested {
@@ -245,6 +250,7 @@ impl VolumeMountSnapshot {
                 epoch,
                 next_ino,
                 ino_end,
+                ownership,
                 nested_dirs,
                 pending_ops,
             });
