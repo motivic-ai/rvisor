@@ -662,7 +662,7 @@ impl RestoreSandboxRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestoreSandboxResponse {
     pub deduplicated: bool,
-    /// If the API cannot read the job after accepting the restore, this record reflects what it knew then and last_snapshot is all zero regardless of any snapshot recorded since.
+    /// If the API cannot read the job after accepting the restore, this record holds the accepted request and what a readiness wait observed, and last_snapshot is all zero whatever snapshot is recorded.
     pub sandbox: SandboxRecord,
 }
 

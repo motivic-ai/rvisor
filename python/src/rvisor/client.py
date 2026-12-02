@@ -595,8 +595,9 @@ class Client(WorkflowsMixin):
     ) -> SandboxInfo:
         """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`.
 
-        If the API cannot read the sandbox after accepting a resume or clone, the returned info
-        reflects what it knew at acceptance and a later `get_sandbox` gives the current snapshot.
+        If a resume or clone over RVRP is accepted and the API then cannot read the sandbox, the
+        returned info holds what the readiness wait observed (pending without a wait) and its
+        `last_snapshot` is `None` even if one exists; `get_sandbox` gives the current value.
         """
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         mode_enum = CreateMode.coerce(mode)
