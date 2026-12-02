@@ -2952,10 +2952,8 @@ fn compute_unit_range(
         return Ok(None);
     }
     if len == 0 {
-        if offset == total_len {
-            return Ok(None);
-        }
-        let u = (offset / unit_bytes) as u32;
+        // An empty request names the unit at its offset; at the end of the blob, the last unit.
+        let u = (offset.min(total_len - 1) / unit_bytes) as u32;
         return Ok(Some((u, u)));
     }
     let first_unit = (offset / unit_bytes) as u32;
@@ -3308,6 +3306,30 @@ mod tests {
         // Replaced every time it is opened, the file is given up on rather than chased for ever.
         quarantine_at(&cache, blob, Step::Opened, usize::MAX);
         assert!(cache.resolve(job, blob, 0, 4096).is_err());
+    }
+
+    #[test]
+    fn an_empty_request_at_the_end_of_a_blob_resolves_its_last_unit() {
+        let dir = TempDir::new("empty-at-end");
+        let (cache, blob, data) = cache_with_blob(&dir, 2);
+        let job = JobId::new(1, 8);
+        // Cold, then warm.
+        for _ in 0..2 {
+            let resolved = cache.resolve(job, blob, 2 * UNIT, 0).unwrap();
+            assert_eq!(
+                (
+                    resolved.present_offset,
+                    resolved.present_len,
+                    resolved.total_len
+                ),
+                (UNIT, UNIT, 2 * UNIT)
+            );
+            assert_eq!(read(&resolved.file, UNIT, UNIT), data[UNIT as usize..]);
+        }
+        assert!(matches!(
+            cache.resolve(job, blob, 2 * UNIT + 1, 0),
+            Err(PagerError::OutOfBounds { .. })
+        ));
     }
 
     #[test]
