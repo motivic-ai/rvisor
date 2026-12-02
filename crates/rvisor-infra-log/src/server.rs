@@ -4577,6 +4577,7 @@ mod group_commit_tests {
                         PlacementEpoch(1),
                         1,
                         1,
+                        0,
                     ),
                 )
             })
