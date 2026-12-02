@@ -8,7 +8,9 @@
 //! `&dyn Platform` and `RegionId`-keyed extents) stays mechanical and confined
 //! to this file.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_arch::AddressSpaceLayout;
 use rvisor_kernel_core::{
@@ -20,12 +22,22 @@ use rvisor_kernel_core::{
 /// memory-mapping operations needed by `rvisor-kernel-mm`.
 pub(crate) struct PlatformOps<P: Platform> {
     inner: Arc<P>,
+    refused: Arc<Refused>,
+}
+
+/// Spaces on which the platform refused an `unmap` or `protect`: what it maps there
+/// no longer matches what the memory manager recorded.
+#[derive(Default)]
+struct Refused {
+    any: AtomicBool,
+    by_space: Mutex<HashMap<SpaceId, PlatformError>>,
 }
 
 impl<P: Platform> Clone for PlatformOps<P> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            refused: Arc::clone(&self.refused),
         }
     }
 }
@@ -33,7 +45,10 @@ impl<P: Platform> Clone for PlatformOps<P> {
 impl<P: Platform> PlatformOps<P> {
     #[inline]
     pub(crate) fn new(platform: Arc<P>) -> Self {
-        Self { inner: platform }
+        Self {
+            inner: platform,
+            refused: Arc::default(),
+        }
     }
 
     #[inline]
@@ -58,7 +73,45 @@ impl<P: Platform> PlatformOps<P> {
 
     #[inline]
     pub(crate) fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        if self.refused.any.load(Ordering::Acquire) {
+            let mut by_space = self
+                .refused
+                .by_space
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            by_space.remove(&space);
+            self.refused
+                .any
+                .store(!by_space.is_empty(), Ordering::Release);
+        }
         self.inner.destroy_address_space(space)
+    }
+
+    /// The first `unmap` or `protect` the platform refused on `space`, if any.
+    #[inline]
+    pub(crate) fn refusal(&self, space: SpaceId) -> Option<PlatformError> {
+        if !self.refused.any.load(Ordering::Acquire) {
+            return None;
+        }
+        let by_space = self
+            .refused
+            .by_space
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        by_space.get(&space).copied()
+    }
+
+    fn note(&self, space: SpaceId, res: Result<(), PlatformError>) -> Result<(), PlatformError> {
+        if let Err(err) = res {
+            let mut by_space = self
+                .refused
+                .by_space
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            by_space.entry(space).or_insert(err);
+            self.refused.any.store(true, Ordering::Release);
+        }
+        res
     }
 
     #[inline]
@@ -90,11 +143,11 @@ impl<P: Platform> PlatformOps<P> {
         at: GuestRange,
         prot: Prot,
     ) -> Result<(), PlatformError> {
-        self.inner.protect(space, at, prot)
+        self.note(space, self.inner.protect(space, at, prot))
     }
 
     #[inline]
     pub(crate) fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
-        self.inner.unmap(space, at)
+        self.note(space, self.inner.unmap(space, at))
     }
 }

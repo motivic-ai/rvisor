@@ -122,6 +122,9 @@ pub struct MachineConfig {
     pub output_capacity: usize,
     /// Optional second virtio console (`/dev/hvc1`) carrying bytes between the guest and the
     /// embedder's Unix stream socket, the device after the console and the root disk.
+    ///
+    /// The embedder has to take the socket and read it: guest output waits in the socket, and
+    /// the guest's writes block once it is full.
     pub agent_channel: Option<AgentChannelConfig>,
     /// Devices after those above; empty by default.
     pub extra: ExtraDevices,
@@ -1413,7 +1416,9 @@ impl<A: private::VividArch> PreparedMachine<A> {
     /// Takes the embedder's Unix stream socket for the agent channel (`/dev/hvc1`).
     ///
     /// Returns `Some` at most once when the machine was configured with an agent channel, and
-    /// `None` otherwise or after it has already been taken.
+    /// `None` otherwise or after it has already been taken. Until it is taken the machine holds
+    /// the socket open and nothing reads it. Closing it ends the channel for the guest: unread
+    /// guest output is lost and later output is discarded.
     pub fn take_agent_channel(&self) -> Option<UnixStream> {
         lock_unpoison(&self.shared.agent_channel_peer).take()
     }
@@ -1593,6 +1598,8 @@ impl<A: private::VividArch> Machine<A> {
     ///
     /// Returns `Some` at most once when the machine was configured with an agent channel, and
     /// `None` otherwise or after it has already been taken (including from [`PreparedMachine`]).
+    /// Until it is taken the machine holds the socket open and nothing reads it. Closing it ends
+    /// the channel for the guest: unread guest output is lost and later output is discarded.
     pub fn take_agent_channel(&self) -> Option<UnixStream> {
         lock_unpoison(&self.shared.agent_channel_peer).take()
     }
