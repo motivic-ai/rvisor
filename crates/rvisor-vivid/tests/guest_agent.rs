@@ -1,5 +1,5 @@
 //! The guest agent (`rvisor-vivid-agent`, from `rvisor-guest`) served over the agent channel of a
-//! booted x86-64 Linux guest. Needs a fixture built with `--vivid-agent`.
+//! booted x86-64 Linux guest. Disk boots need `--vivid-agent`, and the cpio boot needs `--vivid-initrd`.
 
 #![forbid(unsafe_code)]
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -8,13 +8,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rvisor_blob::MemoryStore;
 use rvisor_guest::agent::{Client, ClientError};
+use rvisor_image::{build_root_lower, build_root_upper, ingest_single_binary};
 use rvisor_protocol::{LifecycleEvent, WardenExec, WardenExecResult};
 use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
-use rvisor_vivid::x86_64::{ConsoleConfig, MachineConfig, MachineExit, X86_64Machine};
+use rvisor_vivid::x86_64::{
+    ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, X86_64Machine,
+};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -72,7 +77,7 @@ fn all_bytes<R: Read, W: Write>(client: &mut Client<R, W>) {
     assert_eq!(client.exec(req).unwrap(), exited(0, &bytes, b""));
 }
 
-fn boot(cmdline: &str) -> Option<(TempDir, X86_64Machine, UnixStream)> {
+fn fixture() -> Option<PathBuf> {
     match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
         Err(err)
             if matches!(
@@ -85,10 +90,18 @@ fn boot(cmdline: &str) -> Option<(TempDir, X86_64Machine, UnixStream)> {
         }
         result => drop(result.expect("open /dev/kvm")),
     }
-    let named = std::env::var_os("RVISOR_VIVID_FIXTURE").map(PathBuf::from);
-    let fixture = named.clone().unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid")
-    });
+    Some(
+        std::env::var_os("RVISOR_VIVID_FIXTURE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid")
+            }),
+    )
+}
+
+fn boot(cmdline: &str) -> Option<(TempDir, X86_64Machine, UnixStream)> {
+    let fixture = fixture()?;
+    let named = std::env::var_os("RVISOR_VIVID_FIXTURE");
     let manifest = match fs::read_to_string(fixture.join("MANIFEST")) {
         Err(err) if err.kind() == io::ErrorKind::NotFound && named.is_none() => {
             eprintln!("skipping guest agent test: no fixture has been built");
@@ -109,33 +122,51 @@ fn boot(cmdline: &str) -> Option<(TempDir, X86_64Machine, UnixStream)> {
     let tmp = TempDir::new();
     let image = tmp.0.join("rootfs.ext4");
     fs::copy(fixture.join("rootfs.ext4"), &image).unwrap();
+    let (machine, socket) = start(&fixture, cmdline, None, block(&image, false), Vec::new());
+    Some((tmp, machine, socket))
+}
+
+fn block(path: &Path, read_only: bool) -> Block<Box<dyn BlockBackend>> {
     let disk = OpenOptions::new()
         .read(true)
-        .write(true)
-        .open(image)
+        .write(!read_only)
+        .open(path)
         .unwrap();
-    let backend = Box::new(FileBlockBackend::new(disk).unwrap()) as Box<dyn BlockBackend>;
+    let backend: Box<dyn BlockBackend> = Box::new(FileBlockBackend::new(disk).unwrap());
+    Block::new(backend, read_only, 256).unwrap()
+}
+
+fn start(
+    fixture: &Path,
+    cmdline: &str,
+    initrd: Option<Vec<u8>>,
+    root_disk: Block<Box<dyn BlockBackend>>,
+    disks: Vec<Block<Box<dyn BlockBackend>>>,
+) -> (X86_64Machine, UnixStream) {
     let config = MachineConfig {
         ram_bytes: 256 << 20,
         vcpus: 1,
-        initrd: None,
+        initrd,
         extra_cmdline: cmdline.into(),
         console: ConsoleConfig {
             output_capacity: 64 << 10,
             input_capacity: 4096,
             input_queue_size: rvisor_vivid::console::DEFAULT_INPUT_QUEUE_SIZE,
         },
-        root_disk: Some(Block::new(backend, false, 256).unwrap()),
+        root_disk: Some(root_disk),
         output_capacity: 64 << 10,
         agent_channel: Some(Default::default()),
-        extra: Default::default(),
+        extra: ExtraDevices {
+            disks,
+            ..Default::default()
+        },
     };
     let mut kernel = File::open(fixture.join("vmlinux")).unwrap();
     let prepared = X86_64Machine::build(config, &mut kernel).unwrap();
     let socket = prepared.take_agent_channel().unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
     socket.set_write_timeout(Some(WAIT)).unwrap();
-    Some((tmp, prepared.start().unwrap(), socket))
+    (prepared.start().unwrap(), socket)
 }
 
 fn hello(machine: &X86_64Machine, socket: UnixStream) -> Client<UnixStream, UnixStream> {
@@ -340,4 +371,124 @@ fn pid_one_reports_the_failed_mount_and_halts() {
         None
     );
     assert_eq!(machine.stop(), MachineExit::Stopped);
+}
+
+fn find_debugfs() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RVISOR_VIVID_DEBUGFS") {
+        return Some(PathBuf::from(path));
+    }
+    ["/usr/sbin/debugfs", "/sbin/debugfs", "/usr/bin/debugfs"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+fn debugfs(tool: &Path, image: &Path, request: &str) -> Vec<u8> {
+    let output = Command::new(tool)
+        .args(["-R", request])
+        .arg(image)
+        .output()
+        .expect("run debugfs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn guest_agent_switches_from_initrd_to_overlay_root() {
+    let Some(fixture) = fixture() else { return };
+    for name in ["vmlinux", "initrd.cpio"] {
+        if !fixture.join(name).try_exists().unwrap() {
+            eprintln!("skipping guest agent test: fixture has no {name}");
+            return;
+        }
+    }
+    let Some(tool) = find_debugfs() else {
+        eprintln!("skipping guest agent test: no debugfs found (set RVISOR_VIVID_DEBUGFS)");
+        return;
+    };
+    let initrd = fs::read(fixture.join("initrd.cpio")).unwrap();
+    let tmp = TempDir::new();
+    let lower = tmp.0.join("lower.erofs");
+    let upper = tmp.0.join("upper.ext4");
+    let busybox = debugfs(&tool, &fixture.join("rootfs.ext4"), "cat /bin/busybox");
+    assert!(
+        busybox.starts_with(b"\x7fELF"),
+        "fixture has no BusyBox binary"
+    );
+    let store = MemoryStore::new();
+    let image = ingest_single_binary(
+        &store,
+        "/busybox",
+        &busybox,
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    build_root_lower(&store, &image.image_id, &lower).unwrap();
+    build_root_upper(64 << 20, &upper).unwrap();
+    let before = fs::read(&lower).unwrap();
+
+    let (mut machine, socket) = start(
+        &fixture,
+        "rvisor.lower=/dev/vda rvisor.upper=/dev/vdb",
+        Some(initrd),
+        block(&lower, true),
+        vec![block(&upper, false)],
+    );
+    assert!(
+        machine.wait_console(b"Run /init as init process", Instant::now() + WAIT),
+        "kernel did not start /init: {}",
+        String::from_utf8_lossy(&machine.console_output().snapshot()),
+    );
+    let mut client = hello(&machine, socket);
+    let mut exec = |args: &[&str]| client.exec(command(args)).unwrap();
+    assert_eq!(
+        exec(&[
+            "/busybox",
+            "grep",
+            "-q",
+            "^overlay / overlay ",
+            "/proc/1/mounts"
+        ]),
+        exited(0, b"", b""),
+        "PID 1 must have the overlay as its root",
+    );
+    assert_eq!(
+        exec(&["/busybox", "echo", "from lower"]),
+        exited(0, b"from lower\n", b"")
+    );
+    assert_eq!(
+        exec(&[
+            "/busybox",
+            "sh",
+            "-c",
+            "echo from-upper > /written && /busybox sync"
+        ]),
+        exited(0, b"", b"")
+    );
+    assert_eq!(
+        exec(&["/busybox", "cat", "/written"]),
+        exited(0, b"from-upper\n", b"")
+    );
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    assert_eq!(
+        debugfs(&tool, &upper, "cat /upper/written"),
+        b"from-upper\n",
+        "write must reach the ext4 upper"
+    );
+    let entries = String::from_utf8(debugfs(&tool, &upper, "ls /upper")).unwrap();
+    assert!(
+        entries.split_whitespace().any(|name| name == "written"),
+        "{entries}"
+    );
+    assert!(
+        !entries.split_whitespace().any(|name| name == "busybox"),
+        "BusyBox must exist only on the lower: {entries}"
+    );
+    assert!(before == fs::read(&lower).unwrap(), "EROFS lower changed");
+    eprintln!("cpio /init served from the overlay root; lower exec and ext4 write verified");
 }
