@@ -362,6 +362,7 @@ class ModalPilot(unittest.TestCase):
             "repos/org/repo/actions/variables/RVISOR_CI_PROVIDER": None,
             "repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100": {"jobs": self.jobs, "total_count": 1},
             "repos/org/repo/pulls/7": self.pr,
+            "repos/org/repo/actions/workflows/9/runs?per_page=100&page=1": {"workflow_runs": []},
         }
 
     def select(self):
@@ -435,6 +436,53 @@ class ModalPilot(unittest.TestCase):
             self.routes[prefix + "status=queued&per_page=100&page=1"] = {"workflow_runs":[]}
             self.assertEqual(scan(),([],0))
             self.assertEqual(seen,{})
+
+    def test_a_waiting_run_that_only_the_plain_listing_holds_gets_its_runner(self):
+        self.routes["repos/org/repo/actions/variables/RVISOR_CI_PROVIDER"] = {"value":"modal"}
+        self.routes["repos/org/repo/actions/workflows/ci.yml"] = {"id":9}
+        self.jobs.append({"id":82, "name":"Linux (x86_64)", "status":"queued", "labels":["rvisor-modal-11-2-x86_64"]})
+        self.routes["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"]["total_count"] = 2
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status in runners.ACTIVE:
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {"workflow_runs":[]}
+        ended = dict(self.run, id=12, status="completed")
+        held = dict(self.run, id=13, status="waiting")
+        self.routes[prefix + "per_page=100&page=1"] = {"workflow_runs":[ended, self.run, held] + [ended]*97}
+        api = Mock(side_effect=lambda path, **kw: self.routes[path])
+        future = Mock()
+        future.done.return_value = False
+        pool = Mock()
+        pool.__enter__ = Mock(return_value=pool)
+        pool.__exit__ = Mock(return_value=False)
+        pool.submit.return_value = future
+        args = Mock(repo="org/repo", run=None, heartbeat=False, restore="filesystem", max_runners=3, shards=False)
+        with patch.object(runners,"gh",api), patch.object(runners,"load_images",return_value=(1,{})), \
+             patch.object(runners,"refresh_images",return_value=(1,{})), patch.object(runners,"ThreadPoolExecutor",return_value=pool), \
+             patch("time.sleep",side_effect=[None, KeyboardInterrupt]), patch("builtins.print"):
+            with self.assertRaises(KeyboardInterrupt):
+                runners.serve(args, None)
+        self.assertEqual(sorted(call.args[4]["id"] for call in pool.submit.call_args_list), [81, 82])
+        asked = [call.args[0] for call in api.call_args_list]
+        # One scan with nothing to do is four listings; this run adds the routing variable and its jobs, once.
+        self.assertEqual(sum(path.startswith(prefix) for path in asked), 8)
+        self.assertEqual(asked.count(prefix + "per_page=100&page=1"), 2)
+        self.assertNotIn(prefix + "per_page=100&page=2", asked)
+        self.assertEqual([path for path in asked if "/attempts/" in path],
+                         ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
+        self.assertEqual(len(asked), 1 + 8 + 2 + 1)
+
+    def test_the_plain_listing_does_not_replace_what_a_listing_by_status_said(self):
+        self.pr["labels"] = [{"name":"ci:modal"}]
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status, runs in (("pending",[]),("queued",[self.run]),("in_progress",[])):
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {"workflow_runs":runs}
+        self.routes[prefix + "per_page=100&page=1"] = {"workflow_runs":[
+            dict(self.run, run_attempt=1), dict(self.run, status="completed", run_attempt=3)]}
+        with patch.object(runners,"gh",side_effect=lambda path, **kw:self.routes[path]) as api:
+            jobs,_=runners.queued("org/repo",None,9)
+        self.assertEqual([j["id"] for j, _, _ in jobs],[81])
+        self.assertEqual([c.args[0] for c in api.call_args_list if "/attempts/" in c.args[0]],
+                         ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
 
     def serve(self, scan, future=None, heartbeat=None, api=None):
         args = Mock(repo="org/repo", run=None, heartbeat=heartbeat is not None, restore="filesystem", max_runners=2, shards=False)
