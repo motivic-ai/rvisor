@@ -2654,6 +2654,7 @@ impl Filesystem {
         }
         // Check `expected_seq` and the pending mark before Phase 1 so a stale
         // revalidation cannot purge cached descendants of a renamed directory.
+        let mut expected_name = None;
         if depth == 0 {
             let Some(parent_guard) = self.dentry_lock.read(&self.dentries, parent) else {
                 return false;
@@ -2671,19 +2672,21 @@ impl Filesystem {
             let Some(c_seq) = self.dentry_seq.get(&pin, &self.dentries, child) else {
                 return false;
             };
+            let name_h = c_cold.name.load(Ordering::Acquire);
+            let Some(cname) = self.strings.read_to_vec(&pin, name_h) else {
+                return false;
+            };
             if let Some(stamp) = expected_seq
                 && !c_seq.read_validate(stamp)
             {
                 return false;
             }
-            if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0 {
-                let name_h = c_cold.name.load(Ordering::Acquire);
-                if let Some(cname) = self.strings.read_to_vec(&pin, name_h)
-                    && self.pending_names.contains(parent, &cname)
-                {
-                    return true;
-                }
+            if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0
+                && self.pending_names.contains(parent, &cname)
+            {
+                return true;
             }
+            expected_name = Some(cname);
         }
         // Phase 1: Snapshot immediate cached children under shared read lock on `child`.
         let grandchildren: Vec<Handle<Dentry>> = {
@@ -2707,6 +2710,9 @@ impl Filesystem {
             out
         };
 
+        // Detaching a grandchild moves `child`'s sequence, so after that the stamp
+        // cannot tell a rename of `child` from this walk's own work; its name can.
+        let stamp_still_meaningful = grandchildren.is_empty();
         for gc in grandchildren {
             let _ = self.purge_stale_subtree(thread, child, gc, None, depth + 1);
         }
@@ -2741,18 +2747,25 @@ impl Filesystem {
                 .dentry_seq
                 .get_guarded(&self.dentries, child)
                 .expect("locked child must exist");
-            if let Some(stamp) = expected_seq
+            if stamp_still_meaningful
+                && let Some(stamp) = expected_seq
                 && !c_seq.read_validate(stamp)
             {
                 return false;
             }
             let name_h = c_cold.name.load(Ordering::Acquire);
-            if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0 {
-                if depth > 0 && self.pending_names.contains(parent, PENDING_SELF_NAME) {
+            let pending = (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0;
+            if pending && depth > 0 && self.pending_names.contains(parent, PENDING_SELF_NAME) {
+                return false;
+            }
+            if pending || expected_name.is_some() {
+                let pin = thread.pin();
+                let cname = self.strings.read_to_vec(&pin, name_h);
+                if expected_name.is_some() && cname != expected_name {
                     return false;
                 }
-                let pin = thread.pin();
-                if let Some(cname) = self.strings.read_to_vec(&pin, name_h)
+                if pending
+                    && let Some(cname) = cname
                     && self.pending_names.contains(parent, &cname)
                 {
                     return true;
