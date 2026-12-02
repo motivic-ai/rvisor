@@ -352,9 +352,13 @@ struct CachedLocation {
 /// immediate eviction on worker departure (`on_worker_departed`), and a
 /// configurable TTL backstop.
 ///
-/// An expired entry is the same as no entry, for every method. Expired entries are dropped as
-/// new ones are stored, so the cache holds at most twice its unexpired entries, or
-/// [`LocationCache::SWEEP_FLOOR`] if that is more.
+/// An expired entry is the same as no entry, for every method. Expired entries are dropped by
+/// a sweep, which runs when the number of entries stored reaches a mark; the mark is then set
+/// to twice what the sweep kept, [`LocationCache::SWEEP_FLOOR`] at least. So what is stored
+/// never exceeds twice the entries that were unexpired at the last sweep (or the floor). That
+/// is not a bound in terms of what is unexpired now: after a burst, the burst's entries stay
+/// once expired until the number stored reaches the mark the burst left, which traffic to a
+/// few destinations never does.
 pub struct LocationCache {
     entries: HashMap<JobId, CachedLocation>,
     ttl_ms: u64,
@@ -640,6 +644,26 @@ mod tests {
             assert!(cache.get(JobId::new(1, i), 100_000).is_some(), "{i}");
         }
         assert_eq!(cache.export_fresh(100_000).len(), 999);
+    }
+
+    #[test]
+    fn a_burst_stays_once_expired_until_the_mark_it_left_is_reached() {
+        let mut cache = LocationCache::new(10);
+        let burst = 2 * LocationCache::SWEEP_FLOOR as u64;
+        for i in 0..burst {
+            assert!(cache.upsert(entry_at(JobId::new(1, i), 10, 1), 0));
+        }
+        for _ in 0..100 {
+            assert!(cache.upsert(entry_at(JobId::new(2, 0), 10, 1), 20));
+        }
+        assert_eq!(cache.len() as u64, burst + 1);
+        assert_eq!(cache.export_fresh(20).len(), 1);
+
+        for i in 1..burst {
+            assert!(cache.upsert(entry_at(JobId::new(2, i), 10, 1), 20));
+        }
+        assert_eq!(cache.len() as u64, burst);
+        assert_eq!(cache.export_fresh(20).len() as u64, burst);
     }
 
     #[test]
