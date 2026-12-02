@@ -8984,6 +8984,7 @@ mod tests {
             ephemeral_kinds: 0,
             audience: "a".into(),
             namespace: "ns".into(),
+            holder: "spiffe://t/region/r/worker/w".into(),
             entries: Vec::new(),
         }
     }

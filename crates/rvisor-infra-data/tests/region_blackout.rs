@@ -1566,6 +1566,7 @@ fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
         );
     }
     let job = JobId::new(2, 9);
+    const HOLDER: &str = "spiffe://rvisor.test/region/r/worker/w-1";
     let signed = |epoch: u64| {
         issuer
             .issue(&DataGrant {
@@ -1579,6 +1580,7 @@ fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
                 ephemeral_kinds: 0,
                 audience: "aud".into(),
                 namespace: "ns".into(),
+                holder: HOLDER.into(),
                 entries: Vec::new(),
             })
             .unwrap()
