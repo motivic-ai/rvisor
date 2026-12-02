@@ -155,6 +155,14 @@ fn parse_queue_put_payload(payload: &[u8]) -> Result<ParsedQueuePut, DataError> 
     })
 }
 
+fn encode_counter_add_wal(object_id: u64, delta: i64) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(17);
+    w.write_u8(WAL_CMD_COUNTER_ADD);
+    w.write_u64(object_id);
+    w.write_i64(delta);
+    w.into_vec()
+}
+
 fn encode_queue_expire_seqs_wal(object_id: u64, seqs: &[u64]) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(13 + seqs.len() * 8);
     w.write_u8(WAL_CMD_QUEUE_EXPIRE_SEQS);
@@ -3908,7 +3916,7 @@ impl DataService {
 
     fn prepare_burst_run_under_gate<'e>(
         &self,
-        entry: &'e ObjectEntry,
+        entry: &'e Arc<ObjectEntry>,
         run: &mut Vec<PreparedBurstItem>,
         pending_drains: &mut Vec<PendingBurstDrain<'_>>,
         max_sync_tok: &mut u64,
@@ -3932,24 +3940,22 @@ impl DataService {
         if counter.is_safe_to_pipeline_add_with_pending(0, pending) {
             return Ok(Some(gate));
         }
-        if pending != 0 && !pending_drains.is_empty() {
+        if !pending_drains.is_empty() {
             drop(gate);
             self.commit_burst_drains(pending_drains, max_sync_tok, outputs);
             gate = self.durable_gate(entry)?;
         }
-        entry.pending_applies.wait_empty(self)?;
-        let mut preview = counter.preview_burst();
-        run.retain(|item| {
+        for item in run.drain(..) {
             let BurstOpAction::CounterAdd { delta } = item.action else {
                 unreachable!()
             };
-            if let Err(err) = preview(delta) {
-                outputs.lock().unwrap_or_else(|e| e.into_inner())[item.slot_idx] = Some(Err(err));
-                return false;
-            }
-            true
-        });
-        Ok(Some(gate))
+            let wal = encode_counter_add_wal(entry.meta.object_id, delta);
+            let reply = self
+                .serial_counter_add(entry, &mut gate, counter, delta, &wal)
+                .map(|value| value.to_le_bytes().to_vec());
+            outputs.lock().unwrap_or_else(|e| e.into_inner())[item.slot_idx] = Some(reply);
+        }
+        Ok(None)
     }
 
     fn enqueue_same_object_burst_run<'a>(
@@ -4030,11 +4036,7 @@ impl DataService {
         let mut pending_counter_delta: Option<i64> = None;
         let flush_counter_delta = |pending: &mut Option<i64>, out: &mut Vec<Vec<u8>>| {
             if let Some(d) = pending.take() {
-                let mut w = BinWriter::with_capacity(17);
-                w.write_u8(WAL_CMD_COUNTER_ADD);
-                w.write_u64(object_id);
-                w.write_i64(d);
-                out.push(w.into_vec());
+                out.push(encode_counter_add_wal(object_id, d));
             }
         };
 
@@ -6896,6 +6898,25 @@ impl DataService {
     // Counter (0x04xx)
     // -----------------------------------------------------------------------
 
+    fn serial_counter_add(
+        &self,
+        entry: &Arc<ObjectEntry>,
+        gate: &mut DurableGate,
+        counter: &CounterObject,
+        delta: i64,
+        wal: &[u8],
+    ) -> Result<i64, DataError> {
+        entry.pending_applies.wait_empty(self)?;
+        counter.validate_add(delta)?;
+        self.ensure_object_logged(entry)?;
+        self.commit_serial(entry, gate, wal, move |body| {
+            let PrimitiveBody::Counter(counter) = body else {
+                unreachable!()
+            };
+            counter.add(delta)
+        })?
+    }
+
     fn handle_counter_add(
         &self,
         caller: Caller<'_>,
@@ -6927,10 +6948,7 @@ impl DataService {
 
         let durable = durable_flag || entry.meta.durable_default;
         let val = if durable {
-            let mut w = BinWriter::with_capacity(24);
-            w.write_u8(WAL_CMD_COUNTER_ADD);
-            w.write_u64(object_id);
-            w.write_i64(delta);
+            let wal = encode_counter_add_wal(object_id, delta);
             let mut gate = self.durable_gate(&entry)?;
             if counter
                 .is_safe_to_pipeline_add_with_pending(delta, entry.pending_applies.pending_count())
@@ -6941,7 +6959,7 @@ impl DataService {
                     gate,
                     PipelinedWalPayload {
                         prefix: &[],
-                        payload: w.as_slice(),
+                        payload: &wal,
                     },
                     move || {
                         let PrimitiveBody::Counter(ref c) = entry_clone.body else {
@@ -6952,15 +6970,7 @@ impl DataService {
                 )?;
                 self.finish_pipelined_commit(&entry, enqueued)??
             } else {
-                entry.pending_applies.wait_empty(self)?;
-                counter.validate_add(delta)?;
-                self.ensure_object_logged(&entry)?;
-                self.commit_serial(&entry, &mut gate, w.as_slice(), move |body| {
-                    let PrimitiveBody::Counter(counter) = body else {
-                        unreachable!()
-                    };
-                    counter.add(delta)
-                })??
+                self.serial_counter_add(&entry, &mut gate, counter, delta, &wal)?
             }
         } else {
             counter.add(delta)?
@@ -9158,6 +9168,13 @@ mod tests {
         counter: u64,
     }
 
+    fn fixture_client(srv: &DataServerHandle) -> DataClient {
+        let client = DataClient::connect(srv.bound_addr()).unwrap();
+        let timeout = Some(Duration::from_secs(8));
+        client.set_timeouts(timeout, timeout).unwrap();
+        client
+    }
+
     fn start(dir: &Path) -> Node {
         let log =
             Arc::new(LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
@@ -9171,7 +9188,7 @@ mod tests {
         let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(svc))
             .unwrap()
             .spawn();
-        let mut client = DataClient::connect(srv.bound_addr()).unwrap();
+        let mut client = fixture_client(&srv);
         let req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "c");
         let counter = client.create_or_open(&req).unwrap().object_id;
         Node {
@@ -9191,25 +9208,36 @@ mod tests {
             self.srv.shutdown();
             drop(self.log);
             let mut node = start(dir);
-            let value = node.counter();
+            let value = node.client.counter_get(self.counter, false).unwrap();
             node.srv.shutdown();
             value
         }
 
         /// Durable `CounterAdd`s pipelined in one write; returns each reply's status.
         fn pipelined_adds(&self, deltas: &[i64]) -> Vec<StatusCode> {
+            self.pipelined_counter_adds(deltas.iter().map(|&delta| (self.counter, delta)))
+                .into_iter()
+                .map(|r| r.map_or_else(|e| e, |_| StatusCode::Ok))
+                .collect()
+        }
+
+        fn pipelined_counter_adds(
+            &self,
+            adds: impl ExactSizeIterator<Item = (u64, i64)>,
+        ) -> Vec<Result<i64, StatusCode>> {
             let BoundAddress::Tcp(addr) = self.srv.bound_addr() else {
                 panic!("tcp listener");
             };
-            let mut stream = TcpStream::connect(addr).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
+            let timeout = Duration::from_secs(8);
+            let mut stream = TcpStream::connect_timeout(addr, timeout).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            stream.set_write_timeout(Some(timeout)).unwrap();
+            let count = adds.len();
             let mut wire = Vec::new();
-            for (stream_id, delta) in (1..).zip(deltas) {
+            for (stream_id, (object_id, delta)) in (1..).zip(adds) {
                 let mut w = BinWriter::with_capacity(16);
-                w.write_u64(self.counter);
-                w.write_i64(*delta);
+                w.write_u64(object_id);
+                w.write_i64(delta);
                 let hdr = FrameHeader::request(
                     Opcode::CounterAdd,
                     FLAG_DURABLE,
@@ -9219,15 +9247,18 @@ mod tests {
                 write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
             }
             stream.write_all(&wire).unwrap();
-            deltas
-                .iter()
+            (0..count)
                 .map(|_| {
                     let mut raw = [0u8; FRAME_HEADER_LEN];
                     stream.read_exact(&mut raw).unwrap();
                     let hdr = RawFrameHeader::decode(&raw).validate(true).unwrap();
                     let mut body = vec![0u8; hdr.payload_len as usize];
                     stream.read_exact(&mut body).unwrap();
-                    hdr.status
+                    if hdr.status == StatusCode::Ok {
+                        Ok(BinReader::new(&body).read_i64().unwrap())
+                    } else {
+                        Err(hdr.status)
+                    }
                 })
                 .collect()
         }

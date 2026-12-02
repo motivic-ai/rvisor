@@ -1,4 +1,8 @@
 use super::*;
+use std::sync::mpsc;
+use std::thread;
+
+const PROGRESS: Duration = Duration::from_secs(3);
 
 fn until(condition: impl Fn() -> bool, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
@@ -6,167 +10,187 @@ fn until(condition: impl Fn() -> bool, timeout: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
     true
 }
 
-#[derive(Default)]
+// Run a second client's operation at the gate, before the burst continues.
+fn at_gate<T: Send + 'static>(
+    svc: &DataService,
+    target: u64,
+    action: impl FnOnce() -> T + Send + 'static,
+) -> mpsc::Receiver<T> {
+    let (send, recv) = mpsc::channel();
+    let action = Mutex::new(Some(action));
+    assert!(
+        svc.before_burst_gate
+            .set(Box::new(move |id, _| {
+                if id == target {
+                    let once = action.lock().unwrap().take();
+                    if let Some(once) = once {
+                        let _ = send.send(once());
+                    }
+                }
+            }))
+            .is_ok()
+    );
+    recv
+}
+
 struct Pause {
-    arrivals: AtomicUsize,
-    release: AtomicBool,
+    arrivals: Arc<AtomicUsize>,
+    release: Arc<AtomicBool>,
 }
 
 impl Pause {
-    fn arrive(&self) {
-        self.arrivals.fetch_add(1, Ordering::Release);
-        until(
-            || self.release.load(Ordering::Acquire),
-            Duration::from_secs(10),
-        );
-    }
-
-    fn wait(&self, count: usize) {
+    fn install(
+        svc: &DataService,
+        park: impl Fn(u64, bool) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let pause = Self {
+            arrivals: Arc::default(),
+            release: Arc::default(),
+        };
+        let arrivals = pause.arrivals.clone();
+        let release = pause.release.clone();
         assert!(
-            until(
-                || self.arrivals.load(Ordering::Acquire) == count,
-                Duration::from_secs(3)
-            ),
-            "burst did not reach its gate"
+            svc.before_burst_gate
+                .set(Box::new(move |id, pending| {
+                    if park(id, pending) {
+                        arrivals.fetch_add(1, Ordering::Release);
+                        until(|| release.load(Ordering::Acquire), Duration::from_secs(15));
+                    }
+                }))
+                .is_ok()
         );
+        pause
     }
 
-    fn resume(&self) {
+    fn reached(&self, count: usize) -> bool {
+        until(|| self.arrivals.load(Ordering::Acquire) == count, PROGRESS)
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
         self.release.store(true, Ordering::Release);
     }
+}
+
+fn has_waiter(entry: &ObjectEntry) -> bool {
+    entry
+        .pending_applies
+        .inner
+        .try_lock()
+        .is_ok_and(|g| g.waiters > 0)
+}
+
+fn finished_in_time(svc: &DataService, finished: impl Fn() -> bool) -> bool {
+    let done = until(finished, PROGRESS);
+    if !done {
+        svc.signal_shutdown();
+    }
+    done
 }
 
 #[test]
 fn admission_after_a_set_matches_the_reopened_wal() {
     let dir = fresh_dir("burst-set");
-    let node = start(&dir.0);
-    let pause = Arc::new(Pause::default());
-    let parked = pause.clone();
-    assert!(
-        node.srv
-            .service()
-            .before_burst_gate
-            .set(Box::new(move |_, _| parked.arrive()))
-            .is_ok()
-    );
-    let mut setter = DataClient::connect(node.srv.bound_addr()).unwrap();
-    setter
-        .set_timeouts(Some(Duration::from_secs(3)), Some(Duration::from_secs(3)))
-        .unwrap();
+    let mut node = start(&dir.0);
+    let mut setter = fixture_client(&node.srv);
     let id = node.counter;
-    let writer = std::thread::spawn(move || (node.pipelined_adds(&[1, 1]), node));
-    pause.wait(1);
-    assert_eq!(
-        setter.counter_set(id, i64::MAX - 1, true).unwrap().1,
-        i64::MAX - 1
-    );
-    pause.resume();
-    assert!(until(|| writer.is_finished(), Duration::from_secs(3)));
-    let (replies, mut node) = writer.join().unwrap();
-    let live = node.counter();
-    let replayed = node.counter_after_restart(&dir.0);
-    assert_eq!(
-        (replies, live, replayed),
-        (
-            vec![StatusCode::Ok, StatusCode::BoundViolated],
-            i64::MAX,
-            i64::MAX
-        )
-    );
+    let set = at_gate(node.srv.service(), id, move || {
+        setter.counter_set(id, i64::MAX - 1, true)
+    });
+    let replies = node.pipelined_adds(&[1, 1]);
+    assert_eq!(set.try_recv().unwrap().unwrap().1, i64::MAX - 1);
+    assert_eq!(replies, [StatusCode::Ok, StatusCode::BoundViolated]);
+    assert_eq!(node.counter(), i64::MAX);
+    assert_eq!(node.counter_after_restart(&dir.0), i64::MAX);
 }
 
-fn burst_writer(svc: Arc<DataService>, ids: Vec<u64>) -> std::thread::JoinHandle<Vec<StatusCode>> {
-    std::thread::spawn(move || {
-        let mut frames = Vec::new();
-        for (stream, oid) in (1..).zip(ids) {
-            let mut w = BinWriter::new();
-            w.write_u64(oid);
-            w.write_i64(1);
-            frames.push(BufferedBurstFrame {
-                hdr: FrameHeader::request(Opcode::CounterAdd, FLAG_DURABLE, stream, w.len() as u32),
-                payload: w.into_vec(),
-            });
-        }
-        let mut replies = Vec::new();
-        svc.dispatch_durable_burst(1, Caller::None, &mut frames, &mut replies);
-        replies
-            .into_iter()
-            .map(|(_, r)| r.map_or_else(|e| e.status_code(), |_| StatusCode::Ok))
-            .collect()
-    })
+fn burst_adds(svc: &DataService, ids: &[u64]) -> Vec<StatusCode> {
+    let mut frames = Vec::new();
+    for (stream, &oid) in (1..).zip(ids) {
+        let mut w = BinWriter::new();
+        w.write_u64(oid);
+        w.write_i64(1);
+        frames.push(BufferedBurstFrame {
+            hdr: FrameHeader::request(Opcode::CounterAdd, FLAG_DURABLE, stream, w.len() as u32),
+            payload: w.into_vec(),
+        });
+    }
+    let mut replies = Vec::new();
+    svc.dispatch_durable_burst(1, Caller::None, &mut frames, &mut replies);
+    replies
+        .into_iter()
+        .map(|(_, r)| r.map_or_else(|e| e.status_code(), |_| StatusCode::Ok))
+        .collect()
 }
 
 fn burst_with_waiting_deletes(opposing: bool) {
     let dir = fresh_dir("burst-delete");
     let mut node = start(&dir.0);
-    let svc = node.srv.service().clone();
+    let svc = node.srv.service();
     let a = node.counter;
     let b = node
         .client
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b"))
         .unwrap()
         .object_id;
-    let pause = Arc::new(Pause::default());
-    let parked = pause.clone();
-    assert!(
-        svc.before_burst_gate
-            .set(Box::new(move |id, pending| {
-                if pending && (opposing || id == b) {
-                    parked.arrive();
-                }
-            }))
-            .is_ok()
-    );
+    let mut clients = vec![];
+    for id in [a, b].into_iter().take(if opposing { 2 } else { 1 }) {
+        clients.push((
+            id,
+            fixture_client(&node.srv),
+            svc.lookup_object_unchecked(id).unwrap(),
+        ));
+    }
 
-    let mut writers = vec![burst_writer(
-        svc.clone(),
-        if opposing { vec![a, b] } else { vec![a, b, a] },
-    )];
-    if opposing {
-        writers.push(burst_writer(svc.clone(), vec![b, a]));
-    }
-    pause.wait(writers.len());
-    let mut deletes = Vec::new();
-    for id in [a, b].into_iter().take(writers.len()) {
-        let mut client = DataClient::connect(node.srv.bound_addr()).unwrap();
-        client
-            .set_timeouts(Some(Duration::from_secs(8)), Some(Duration::from_secs(8)))
-            .unwrap();
-        let e = svc.lookup_object_unchecked(id).unwrap();
-        deletes.push(std::thread::spawn(move || client.delete_object(id)));
-        assert!(
-            until(
-                || e.pending_applies.inner.lock().unwrap().waiters > 0,
-                Duration::from_secs(3)
-            ),
-            "delete did not wait on its entry's slot"
-        );
-    }
-    pause.resume();
-    // Local wait_empty times out after five seconds. Both requests must make progress
-    // before that timeout, without an independent drainer.
+    let (parked, waited, done, replies, deleted) = thread::scope(|scope| {
+        let pause = Pause::install(svc, move |id, pending| pending && (opposing || id == b));
+        let mut writers = vec![scope.spawn(move || {
+            if opposing {
+                burst_adds(svc, &[a, b])
+            } else {
+                burst_adds(svc, &[a, b, a])
+            }
+        })];
+        if opposing {
+            writers.push(scope.spawn(move || burst_adds(svc, &[b, a])));
+        }
+        let parked = pause.reached(writers.len());
+        let mut deletes = vec![];
+        let mut waited = true;
+        for (id, mut client, entry) in clients {
+            deletes.push(scope.spawn(move || client.delete_object(id)));
+            waited &= until(|| has_waiter(&entry), PROGRESS);
+        }
+        drop(pause);
+        let done = finished_in_time(svc, || {
+            writers.iter().all(|w| w.is_finished()) && deletes.iter().all(|d| d.is_finished())
+        });
+        let replies: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+        let deleted: Vec<_> = deletes.into_iter().map(|d| d.join()).collect();
+        (parked, waited, done, replies, deleted)
+    });
+    assert!(parked, "burst did not reach its gate");
+    assert!(waited, "delete did not wait on its entry's slot");
     assert!(
-        until(
-            || writers.iter().all(|w| w.is_finished()) && deletes.iter().all(|d| d.is_finished()),
-            Duration::from_secs(3)
-        ),
+        done,
         "burst and delete are waiting for the burst's own apply slot"
     );
-    for writer in writers {
-        let replies = writer.join().unwrap();
-        assert_eq!(replies[0], StatusCode::Ok);
-        assert_eq!(replies.last(), Some(&StatusCode::NotFound));
+    for r in replies {
+        let r = r.unwrap();
+        assert_eq!(r[0], StatusCode::Ok);
+        assert_eq!(r.last(), Some(&StatusCode::NotFound));
         if !opposing {
-            assert_eq!(replies[1], StatusCode::Ok);
+            assert_eq!(r[1], StatusCode::Ok);
         }
     }
-    for delete in deletes {
-        assert!(delete.join().unwrap().unwrap());
+    for d in deleted {
+        assert!(d.unwrap().unwrap());
     }
 }
 
@@ -214,17 +238,25 @@ fn bounded_counter_drains_its_earlier_run_before_admission() {
     req.consistency = Consistency::Global;
     req.max_val = Some(1);
     let bounded = node.client.create_or_open(&req).unwrap().object_id;
-    let writer = burst_writer(
-        node.srv.service().clone(),
-        vec![bounded, node.counter, bounded],
-    );
+    let c = node
+        .client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "last"))
+        .unwrap()
+        .object_id;
+    let b = node.counter;
+    let mut reader = fixture_client(&node.srv);
+    let earlier = at_gate(node.srv.service(), c, move || reader.counter_get(b, false));
+    let started = Instant::now();
+    let replies =
+        node.pipelined_counter_adds([(bounded, 1), (b, 1), (bounded, 1), (c, 1)].into_iter());
     assert!(
-        until(|| writer.is_finished(), Duration::from_secs(3)),
+        started.elapsed() < PROGRESS,
         "counter waited for its own preceding run"
     );
+    assert_eq!(earlier.try_recv().unwrap().unwrap(), 1);
     assert_eq!(
-        writer.join().unwrap(),
-        [StatusCode::Ok, StatusCode::Ok, StatusCode::BoundViolated]
+        replies,
+        [Ok(1), Ok(1), Err(StatusCode::BoundViolated), Ok(1)]
     );
 }
 
@@ -232,45 +264,72 @@ fn bounded_counter_drains_its_earlier_run_before_admission() {
 fn admission_waits_for_another_bursts_pending_add() {
     let dir = fresh_dir("burst-pending");
     let mut node = start(&dir.0);
-    let svc = node.srv.service().clone();
+    let svc = node.srv.service();
     let a = node.counter;
-    node.client.counter_set(a, i64::MAX - 1, true).unwrap();
     let b = node
         .client
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b"))
         .unwrap()
         .object_id;
     let entry = svc.lookup_object_unchecked(a).unwrap();
-    let pause = Arc::new(Pause::default());
-    let parked = pause.clone();
-    assert!(
-        svc.before_burst_gate
-            .set(Box::new(move |id, _| {
-                if id == b {
-                    parked.arrive();
-                }
-            }))
-            .is_ok()
-    );
-    let first = burst_writer(svc.clone(), vec![a, b]);
-    pause.wait(1);
-    let second = burst_writer(svc, vec![a, a]);
-    let waited = until(
-        || entry.pending_applies.inner.lock().unwrap().waiters > 0 || second.is_finished(),
-        Duration::from_secs(3),
-    ) && !second.is_finished();
-    pause.resume();
-    assert!(until(
-        || first.is_finished() && second.is_finished(),
-        Duration::from_secs(3)
-    ));
-    assert_eq!(first.join().unwrap(), [StatusCode::Ok; 2]);
-    assert_eq!(second.join().unwrap(), [StatusCode::BoundViolated; 2]);
+    let (parked, set, waited, done, first, second) = thread::scope(|scope| {
+        let pause = Pause::install(svc, move |id, _| id == b);
+        let first = scope.spawn(move || burst_adds(svc, &[a, b]));
+        let parked = pause.reached(1);
+        // The first add owns a fast-path slot. Move A near the limit so the second
+        // burst must wait for that slot before validating either frame.
+        let set = node.client.counter_set(a, i64::MAX - 1, false);
+        let second = scope.spawn(move || burst_adds(svc, &[a, a]));
+        let waited =
+            until(|| has_waiter(&entry) || second.is_finished(), PROGRESS) && !second.is_finished();
+        drop(pause);
+        let done = finished_in_time(svc, || first.is_finished() && second.is_finished());
+        (parked, set, waited, done, first.join(), second.join())
+    });
+    assert!(parked);
+    assert_eq!(set.unwrap().1, i64::MAX - 1);
     assert!(waited, "second burst admitted against stale applied state");
+    assert!(done);
+    assert_eq!(first.unwrap(), [StatusCode::Ok; 2]);
+    assert_eq!(second.unwrap(), [StatusCode::BoundViolated; 2]);
     assert_eq!(
         node.log.last_index(),
-        5,
+        4,
         "only the first two adds reached the WAL"
+    );
+}
+
+#[test]
+fn bounded_adds_settle_before_a_net_zero_volatile_write() {
+    let dir = fresh_dir("burst-volatile");
+    let mut node = start(&dir.0);
+    let b = node.counter;
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", 0);
+    req.consistency = Consistency::Global;
+    req.max_val = Some(2);
+    let a = node.client.create_or_open(&req).unwrap().object_id;
+    let mut other = fixture_client(&node.srv);
+    let increment = at_gate(node.srv.service(), b, move || {
+        other.counter_add(a, 1, false)
+    });
+    let replies = node.pipelined_counter_adds([(a, 1), (a, 1), (b, 1)].into_iter());
+    let increment = increment.try_recv().unwrap();
+    if increment.is_ok() {
+        node.client.counter_add(a, -1, false).unwrap();
+    }
+    node.counter = a;
+    let live = node.counter();
+    let reopened = node.counter_after_restart(&dir.0);
+    assert_eq!((replies, live, reopened), (vec![Ok(1), Ok(2), Ok(1)], 2, 2));
+    assert!(
+        matches!(
+            increment,
+            Err(DataError::BoundViolated {
+                current_value: 2,
+                ..
+            })
+        ),
+        "{increment:?}"
     );
 }
 
@@ -278,31 +337,21 @@ fn admission_waits_for_another_bursts_pending_add() {
 fn retired_prepared_entry_cannot_write_to_its_replacement() {
     let dir = fresh_dir("burst-retired");
     let mut node = start(&dir.0);
-    let svc = node.srv.service().clone();
-    let pause = Arc::new(Pause::default());
-    let parked = pause.clone();
-    assert!(
-        svc.before_burst_gate
-            .set(Box::new(move |_, _| parked.arrive()))
-            .is_ok()
-    );
+    let mut other = fixture_client(&node.srv);
     let id = node.counter;
-    let writer = burst_writer(svc, vec![id, id]);
-    pause.wait(1);
-    node.client
-        .set_timeouts(Some(Duration::from_secs(3)), Some(Duration::from_secs(3)))
-        .unwrap();
-    assert!(node.client.delete_object(id).unwrap());
-    let replacement = node
-        .client
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "c"))
-        .unwrap()
-        .object_id;
+    let log = node.log.clone();
+    let replacement = at_gate(node.srv.service(), id, move || -> Result<_, DataError> {
+        let deleted = other.delete_object(id)?;
+        let replacement = other
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "c"))?
+            .object_id;
+        Ok((deleted, replacement, log.last_index()))
+    });
+    let replies = node.pipelined_adds(&[1, 1]);
+    let (deleted, replacement, before) = replacement.try_recv().unwrap().unwrap();
+    assert!(deleted);
     assert_ne!(id, replacement);
-    let before = node.log.last_index();
-    pause.resume();
-    assert!(until(|| writer.is_finished(), Duration::from_secs(3)));
-    assert_eq!(writer.join().unwrap(), [StatusCode::NotFound; 2]);
+    assert_eq!(replies, [StatusCode::NotFound; 2]);
     assert_eq!(node.log.last_index(), before);
     assert_eq!(node.client.counter_get(replacement, false).unwrap(), 0);
 }
@@ -322,24 +371,22 @@ fn large_deltas_cannot_use_the_small_delta_headroom() {
 }
 
 #[test]
-fn failed_sync_only_answers_admitted_frames() {
+fn failed_sync_leaves_both_near_limit_adds_at_the_applied_value() {
     let dir = fresh_dir("burst-partial-sync");
     let mut node = start(&dir.0);
     node.client
         .counter_set(node.counter, i64::MAX - 1, true)
         .unwrap();
     node.log.fail_next_syncs(1);
-    // The first sync fails. The poisoned log refuses the next enqueue immediately.
-    for _ in 0..2 {
-        assert_eq!(
-            node.pipelined_adds(&[2, 1, 1]),
-            [
-                StatusCode::BoundViolated,
-                StatusCode::InternalError,
-                StatusCode::BoundViolated
-            ]
-        );
-    }
-    assert_eq!(node.counter(), i64::MAX - 1);
-    assert_eq!(node.counter_after_restart(&dir.0), i64::MAX - 1);
+    let replies = node.pipelined_adds(&[1, 1]);
+    let live = node.counter();
+    let reopened = node.counter_after_restart(&dir.0);
+    assert_eq!(
+        (replies, live, reopened),
+        (
+            vec![StatusCode::InternalError; 2],
+            i64::MAX - 1,
+            i64::MAX - 1
+        )
+    );
 }
