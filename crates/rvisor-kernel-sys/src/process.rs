@@ -234,6 +234,8 @@ pub struct Kernel {
     /// Thread group -> the thread running `execve` in it. Every other thread of
     /// that group, including one cloned during the exec, is being killed.
     execing: Mutex<HashMap<Handle<ThreadGroup>, Handle<Task>>>,
+    /// Set by `kill_all` before it scans: a task that starts afterwards never runs.
+    killed: AtomicBool,
     /// Task -> unshared `FdTable` installed by `execve` when `CLONE_FILES` was active.
     unshared_files: Mutex<HashMap<Handle<Task>, Arc<FdTable>>>,
     /// Tasks whose `FdTable` is shared with another process via `clone(CLONE_FILES)`
@@ -307,6 +309,7 @@ impl Kernel {
             vforks: Mutex::new(HashMap::new()),
             task_fd_tables: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
+            killed: AtomicBool::new(false),
             unshared_files: Mutex::new(HashMap::new()),
             shared_files_tasks: Mutex::new(HashSet::new()),
             exec_count: AtomicUsize::new(0),
@@ -498,6 +501,7 @@ impl Kernel {
 
     /// Publish fatal group exit, signal every live group and kick every vCPU.
     pub fn kill_all(&self, thread: &RegisteredThread) {
+        self.killed.store(true, Ordering::SeqCst);
         let mut groups = HashSet::new();
         for t in self.tasks.alive_tasks() {
             if let Some(meta) = self.tasks.task_meta(thread, t)
@@ -865,8 +869,8 @@ pub fn run_guest_task(
         fs_ctx,
     } = task;
     let handle = owner.handle();
-    // Created by a clone that raced init's death: `kill_all` may have missed it.
-    if kernel.init_exit().is_some() {
+    // Published around `kill_all`'s scan, or by a clone that raced init's death.
+    if kernel.killed.load(Ordering::SeqCst) || kernel.init_exit().is_some() {
         let killed = TaskExit::Signaled {
             signo: SIGKILL,
             core_dump: false,

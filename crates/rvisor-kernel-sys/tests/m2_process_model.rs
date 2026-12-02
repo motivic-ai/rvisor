@@ -760,6 +760,27 @@ fn kill_all_publishes_sigkill_to_every_group_before_tasks_run() {
     env.teardown(init);
 }
 
+/// A fork that was already under way when `kill_all` scanned publishes its child afterwards,
+/// in a group the scan never saw. The child must not reach the platform.
+#[test]
+fn process_forked_after_kill_all_never_runs() {
+    let (mut env, mut init) = Env::new(ArchKind::X86_64);
+    env.kernel().kill_all(&env.thread);
+    ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+    let child = env.take_spawned();
+    assert!(!env.tasks.is_group_exiting(child.thread_group));
+    let mut thread = env._quiescence.register();
+    let exit = run_guest_task(env.kernel(), child, VcpuId(9), &mut thread);
+    let killed = TaskExit::Signaled {
+        signo: SIGKILL,
+        core_dump: false,
+    };
+    assert!(matches!(exit, Ok(e) if e == killed), "{exit:?}");
+    assert!(env.kernel().fatal_error().is_none());
+    drop(thread);
+    env.teardown(init);
+}
+
 #[test]
 fn clone_thread_shares_address_space_and_sets_tids() {
     for arch in ARCHES {
