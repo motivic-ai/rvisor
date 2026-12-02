@@ -805,7 +805,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .ok_or_else(|| "`mode` must be a string".to_owned())?;
         (out.mode, out.clone) = parse_create_mode(s)?;
     }
-    if let Some(v) = get_non_null(obj, "job_id").or_else(|| get_non_null(obj, "sandbox_id")) {
+    if let Some(v) = get_non_null(obj, "job_id") {
         let s = v
             .as_str()
             .ok_or_else(|| "`job_id` must be a `<shard>:<sequence>` string".to_owned())?;
@@ -942,7 +942,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     if let Some(s) = kv.get("mode") {
         (out.mode, out.clone) = parse_create_mode(s)?;
     }
-    if let Some(s) = kv.get("job_id").or_else(|| kv.get("sandbox_id")) {
+    if let Some(s) = kv.get("job_id") {
         out.job_id = Some(parse_job_id(s)?);
     }
     if let Some(s) = kv.get("spec_digest").or_else(|| kv.get("spec")) {
@@ -2628,7 +2628,7 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
             let w_state = if w.draining { "draining" } else { "ready" };
             let _ = writeln!(
                 out,
-                "worker_id={} state={} endpoint={} arch={} active_sandboxes={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
+                "worker_id={} state={} endpoint={} arch={} active_jobs={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
                 w.worker_id,
                 w_state,
                 w.listen_addr,
@@ -2662,7 +2662,7 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
             let w_state = if w.draining { "draining" } else { "ready" };
             let _ = writeln!(
                 out,
-                "worker_id={} state={} endpoint={} arch={} active_sandboxes={} lease_term={} identity={}",
+                "worker_id={} state={} endpoint={} arch={} active_jobs={} lease_term={} identity={}",
                 w.worker_id,
                 w_state,
                 w.listen_addr,
@@ -3738,7 +3738,7 @@ pub(crate) fn membership_worker_to_json(w: &MembershipWorkerView) -> JsonValue {
         "memory_mib_available".into(),
         JsonValue::from(w.free_memory_mib),
     );
-    obj.insert("active_sandboxes".into(), JsonValue::from(w.active_jobs));
+    obj.insert("active_jobs".into(), JsonValue::from(w.active_jobs));
     if !w.identity.is_empty() {
         obj.insert("identity".into(), JsonValue::from(w.identity.as_str()));
     }
@@ -3774,7 +3774,7 @@ pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
         "memory_mib_available".into(),
         JsonValue::from(w.free_memory_mib),
     );
-    obj.insert("active_sandboxes".into(), JsonValue::from(w.active_jobs));
+    obj.insert("active_jobs".into(), JsonValue::from(w.active_jobs));
     obj.insert("lease_term".into(), JsonValue::from(w.lease_term.0));
     if !w.identity.is_empty() {
         obj.insert("identity".into(), JsonValue::from(w.identity.as_str()));

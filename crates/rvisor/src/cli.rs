@@ -1738,7 +1738,7 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 .reclaimable
                 .map_or_else(|| "-".to_owned(), |b| b.to_string());
             let active = w
-                .active_sandboxes
+                .active_jobs
                 .map_or_else(|| "-".to_owned(), |n| n.to_string());
             println!(
                 "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
@@ -1935,7 +1935,7 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                     .reclaimable
                     .map_or_else(|| "-".to_owned(), |b| b.to_string());
                 let active = w
-                    .active_sandboxes
+                    .active_jobs
                     .map_or_else(|| "-".to_owned(), |n| n.to_string());
                 println!(
                     "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",

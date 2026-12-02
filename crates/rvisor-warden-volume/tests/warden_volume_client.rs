@@ -3832,6 +3832,175 @@ fn flush_dir_batch_sets_snapshot_barrier_for_concurrent_writes_before_rebase() {
 }
 
 #[test]
+fn flush_all_and_release_idle_flushes_dirs_publishes_dirty_and_releases_leases() {
+    let srv = MockVolumeServer::new(105);
+    let blobs = MockBlobStore::new();
+    let cfg = MountConfig::new(105, JobId::new(0, 1), PlacementEpoch(1))
+        .with_fsync_mode(VolumeFsyncMode::LocalOnly);
+    let mount_a = SharedVolumeMount::mount(
+        cfg,
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create a subdirectory and hold directory leases on both root and subdir.
+    let sub = mount_a.mkdir(ROOT_INODE, "sub", 0o755, 0, 0).unwrap();
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let root_file = mount_a.create(ROOT_INODE, "root.txt", 0o644, 0, 0).unwrap();
+    let hr = mount_a
+        .open(root_file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(hr, 0, b"from-root-lease").unwrap();
+    mount_a.close(hr).unwrap();
+
+    mount_a.acquire_dir_lease(sub.inode).unwrap();
+    let sub_file = mount_a.create(sub.inode, "sub.txt", 0o644, 0, 0).unwrap();
+    let hs = mount_a
+        .open(sub_file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(hs, 0, b"from-sub-lease").unwrap();
+    mount_a.close(hs).unwrap();
+
+    // Also create a standalone file outside a dir lease so it holds a file write lease + dirty data.
+    let extra = mount_a
+        .create(ROOT_INODE, "extra.txt", 0o644, 0, 0)
+        .unwrap();
+    mount_a.flush_dir_batch(ROOT_INODE).unwrap();
+    let he = mount_a
+        .open(extra.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(he, 0, b"extra-dirty").unwrap();
+    mount_a.close(he).unwrap();
+
+    let before = mount_a.export_mount_state();
+    assert_eq!(before.held_dir_leases.len(), 2);
+    assert!(!before.dirty_inodes.is_empty());
+
+    mount_a.flush_all_and_release_idle().unwrap();
+
+    let after = mount_a.export_mount_state();
+    assert!(after.held_dir_leases.is_empty(), "{after:?}");
+    assert!(after.held_file_leases.is_empty(), "{after:?}");
+    assert!(after.dirty_inodes.is_empty(), "{after:?}");
+    assert!(after.open_handles.is_empty(), "{after:?}");
+
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(105, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    for (parent, name, expected) in [
+        (ROOT_INODE, "root.txt", b"from-root-lease".as_slice()),
+        (sub.inode, "sub.txt", b"from-sub-lease".as_slice()),
+        (ROOT_INODE, "extra.txt", b"extra-dirty".as_slice()),
+    ] {
+        let attr = mount_b.lookup(parent, name).unwrap();
+        let h = mount_b.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+        let got = mount_b.read(h, 0, expected.len()).unwrap();
+        mount_b.close(h).unwrap();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn flush_all_and_release_idle_reports_rpc_failure() {
+    use std::sync::atomic::AtomicBool;
+
+    struct FailReleaseTransport {
+        inner: Arc<MockVolumeServer>,
+        fail_release_dir: AtomicBool,
+        fail_publish: AtomicBool,
+        fail_release_file: AtomicBool,
+    }
+
+    impl VolumeTransport for FailReleaseTransport {
+        fn send_request(
+            &self,
+            envelope: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            if matches!(envelope.request, VolumeRequest::ReleaseDirLease { .. })
+                && self.fail_release_dir.load(Ordering::Relaxed)
+            {
+                return Err(VolumeClientError::Remote {
+                    code: rvisor_warden_volume::wire_code::IO,
+                    message: "injected release-dir failure".into(),
+                });
+            }
+            if matches!(envelope.request, VolumeRequest::Publish { .. })
+                && self.fail_publish.load(Ordering::Relaxed)
+            {
+                return Err(VolumeClientError::Remote {
+                    code: rvisor_warden_volume::wire_code::IO,
+                    message: "injected publish failure".into(),
+                });
+            }
+            if matches!(envelope.request, VolumeRequest::ReleaseLease { .. })
+                && self.fail_release_file.load(Ordering::Relaxed)
+            {
+                return Err(VolumeClientError::Remote {
+                    code: rvisor_warden_volume::wire_code::IO,
+                    message: "injected release-file failure".into(),
+                });
+            }
+            self.inner.send_request(envelope)
+        }
+    }
+
+    let srv = MockVolumeServer::new(106);
+    let blobs = MockBlobStore::new();
+    let transport = Arc::new(FailReleaseTransport {
+        inner: Arc::clone(&srv),
+        fail_release_dir: AtomicBool::new(true),
+        fail_publish: AtomicBool::new(false),
+        fail_release_file: AtomicBool::new(false),
+    });
+    let cfg = MountConfig::new(106, JobId::new(0, 1), PlacementEpoch(1))
+        .with_fsync_mode(VolumeFsyncMode::LocalOnly);
+    let mount = SharedVolumeMount::mount(
+        cfg,
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let f = mount.create(ROOT_INODE, "a.txt", 0o644, 0, 0).unwrap();
+    let h = mount.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount.write(h, 0, b"abc").unwrap();
+    mount.close(h).unwrap();
+
+    let err = mount.flush_all_and_release_idle().unwrap_err();
+    assert!(matches!(err, VolumeClientError::Remote { .. }), "{err:?}");
+
+    transport.fail_release_dir.store(false, Ordering::Relaxed);
+    mount.flush_all_and_release_idle().unwrap();
+    assert!(mount.export_mount_state().held_dir_leases.is_empty());
+
+    // Leave a closed file with dirty data + held file lease by failing Publish on close,
+    // then verify flush_all_and_release_idle reports ReleaseLease failure and succeeds on retry.
+    let h2 = mount.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount.write(h2, 0, b"xyz").unwrap();
+    transport.fail_publish.store(true, Ordering::Relaxed);
+    assert!(mount.close(h2).is_err());
+    transport.fail_publish.store(false, Ordering::Relaxed);
+    transport.fail_release_file.store(true, Ordering::Relaxed);
+
+    let err = mount.flush_all_and_release_idle().unwrap_err();
+    assert!(matches!(err, VolumeClientError::Remote { .. }), "{err:?}");
+
+    transport.fail_release_file.store(false, Ordering::Relaxed);
+    mount.flush_all_and_release_idle().unwrap();
+    let state = mount.export_mount_state();
+    assert!(state.held_file_leases.is_empty());
+    assert!(state.dirty_inodes.is_empty());
+}
+
+#[test]
 fn poll_recalls_skipped_when_no_leases_held_and_active_while_leased() {
     struct DrainCountingTransport {
         inner: Arc<MockVolumeServer>,

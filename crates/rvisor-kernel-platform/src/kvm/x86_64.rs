@@ -93,11 +93,11 @@ use uapi::{
     KVM_CAP_EXT_CPUID, KVM_CAP_SYNC_REGS, KVM_CAP_XCRS, KVM_CAP_XSAVE, KVM_GET_FPU, KVM_GET_MSRS,
     KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_VCPU_EVENTS, KVM_GET_XSAVE, KVM_RUN_MIN_SYNC_MMAP_SIZE,
     KVM_RUN_OFF_DIRTY_REGS, KVM_RUN_OFF_IO_PORT, KVM_RUN_OFF_SYNC_REGS, KVM_RUN_OFF_SYNC_SREGS,
-    KVM_RUN_OFF_VALID_REGS, KVM_SET_FPU, KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_MSRS, KVM_SET_REGS,
-    KVM_SET_SREGS, KVM_SET_TSS_ADDR, KVM_SET_VCPU_EVENTS, KVM_SET_XCRS, KVM_SET_XSAVE,
-    KVM_SYNC_X86_REGS, KVM_SYNC_X86_SREGS, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET,
-    KVM_XSAVE_MAX_SIZE, KvmCpuidEntry2, KvmDtable, KvmFpu, KvmMsrEntry, KvmMsrs, KvmRegs,
-    KvmSegment, KvmSregs, KvmVcpuEvents, KvmXcr, KvmXcrs, KvmXsave,
+    KVM_RUN_OFF_VALID_REGS, KVM_SET_DEBUGREGS, KVM_SET_FPU, KVM_SET_IDENTITY_MAP_ADDR,
+    KVM_SET_MSRS, KVM_SET_REGS, KVM_SET_SREGS, KVM_SET_TSS_ADDR, KVM_SET_VCPU_EVENTS, KVM_SET_XCRS,
+    KVM_SET_XSAVE, KVM_SYNC_X86_REGS, KVM_SYNC_X86_SREGS, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET,
+    KVM_XSAVE_MAX_SIZE, KvmCpuidEntry2, KvmDebugregs, KvmDtable, KvmFpu, KvmMsrEntry, KvmMsrs,
+    KvmRegs, KvmSegment, KvmSregs, KvmVcpuEvents, KvmXcr, KvmXcrs, KvmXsave,
 };
 
 // ---------------------------------------------------------------------------
@@ -174,6 +174,10 @@ const SCRATCH_OFF_RDX: usize = 0x10;
 const SCRATCH_OFF_FS_BASE: usize = 0x18;
 const SCRATCH_OFF_GS_BASE: usize = 0x20;
 const SCRATCH_OFF_DS_SEL: usize = 0x28;
+const KVM_VCPUEVENT_VALID_NMI_PENDING: u32 = 1 << 0;
+const KVM_VCPUEVENT_VALID_SHADOW: u32 = 1 << 2;
+const DR6_FIXED_1: u64 = 0xffff_0ff0;
+const DR7_FIXED_1: u64 = 0x0400;
 const VCPU_TSS_SIZE: usize = 104;
 const VCPU_GDT_ENTRIES: usize = 9;
 const VCPU_GDT_LIMIT: u16 = (VCPU_GDT_ENTRIES * 8 - 1) as u16;
@@ -3441,6 +3445,87 @@ impl Platform for KvmPlatform {
         Ok(())
     }
 
+    fn reset_vcpu(&self, vcpu_id: VcpuId) -> Result<(), PlatformError> {
+        let vcpu = self.lookup_vcpu(vcpu_id)?;
+        let mut exec = vcpu
+            .exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if vcpu.notify.destroyed.load(Ordering::Acquire) {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        // `rest[1]` high 32 bits are `struct kvm_vcpu_events::flags`.
+        let mut ev = KvmVcpuEvents::default();
+        ev.rest[1] = u64::from(KVM_VCPUEVENT_VALID_SHADOW | KVM_VCPUEVENT_VALID_NMI_PENDING) << 32;
+        kvm_ioctl(
+            vcpu.fd.as_raw_fd(),
+            KVM_SET_VCPU_EVENTS,
+            (&raw const ev) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+
+        let dbg = KvmDebugregs {
+            db: [0; 4],
+            dr6: DR6_FIXED_1,
+            dr7: DR7_FIXED_1,
+            flags: 0,
+            reserved: [0; 9],
+        };
+        kvm_ioctl(
+            vcpu.fd.as_raw_fd(),
+            KVM_SET_DEBUGREGS,
+            (&raw const dbg) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+
+        if exec.kernel_gs_base_unsettled {
+            vcpu.ioctl_set_msr(MSR_KERNEL_GS_BASE, vcpu_scratch_va(vcpu.sys_page_idx))?;
+            exec.kernel_gs_base_unsettled = false;
+        }
+
+        // Zero the scratch area and Ring-0 exception stack; GDT (0x000) and TSS (0x100) are invariant.
+        let page_host = self.sys_ram_base + vcpu.sys_page_idx * PAGE_SIZE_USIZE;
+        // SAFETY: `vcpu.sys_page_idx < SYS_RAM_PAGES` and `VCPU_SCRATCH_OFFSET < PAGE_SIZE_USIZE`,
+        // and holding `vcpu.exec` guarantees no guest execution accesses this Slot-0 page.
+        unsafe {
+            core::ptr::write_bytes(
+                (page_host + VCPU_SCRATCH_OFFSET) as *mut u8,
+                0,
+                PAGE_SIZE_USIZE - VCPU_SCRATCH_OFFSET,
+            );
+        }
+
+        exec.at_sysret_stub = false;
+        exec.sregs_ring3_synced = false;
+        exec.cached_space = None;
+        exec.loaded_space = None;
+        exec.loaded_tlb_gen = 0;
+        exec.loaded_fs_base = 0;
+        exec.loaded_gs_base = 0;
+        exec.loaded_ds_sel = 0;
+        exec.loaded_es_sel = 0;
+        exec.loaded_fs_sel = 0;
+        exec.loaded_gs_sel = 0;
+        exec.base_sregs.cr3 = 0;
+        exec.base_sregs.ds = user_ds_segment(0, 0);
+        exec.base_sregs.es = user_ds_segment(0, 0);
+        exec.base_sregs.fs = user_ds_segment(0, 0);
+        exec.base_sregs.gs = user_ds_segment(0, 0);
+
+        vcpu.notify.kick_pending.store(false, Ordering::SeqCst);
+        vcpu.notify.shootdown_pending.store(false, Ordering::SeqCst);
+        vcpu.notify.running_tlb_gen.store(0, Ordering::Release);
+        vcpu.notify
+            .immediate_exit_atomic()
+            .store(0, Ordering::SeqCst);
+        if self.has_sync_regs {
+            vcpu.set_dirty_regs(0);
+        }
+
+        Ok(())
+    }
+
     fn map(
         &self,
         space: SpaceId,
@@ -5871,6 +5956,205 @@ mod tests {
 
         kvm.destroy_vcpu(vcpu_id).expect("destroy_vcpu");
         kvm.destroy_address_space(space).expect("destroy_space");
+        host.release_region(backing.id).expect("release backing");
+    }
+
+    #[test]
+    fn reset_vcpu_clears_debugregs_events_caches_scratch_and_unsettled_msr() {
+        use rvisor_kernel_arch::Arch;
+        use uapi::KVM_GET_DEBUGREGS;
+
+        let host = crate::host::LinuxHost::new();
+        let kvm = match KvmPlatform::with_registry(host.registry()) {
+            Ok(k) => k,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping KVM unit test: /dev/kvm unavailable");
+                return;
+            }
+            Err(e) => panic!("unexpected KvmPlatform::with_registry error: {e:?}"),
+        };
+
+        let space_a = kvm.new_address_space().expect("space_a");
+        let space_b = kvm.new_address_space().expect("space_b");
+        let backing = host.alloc_backing(PAGE_SIZE_USIZE).expect("alloc backing");
+        // `nop; mov eax, 39; syscall`
+        let code: [u8; 8] = [0x90, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        // SAFETY: `backing.base` is a fresh writable page of `PAGE_SIZE_USIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), backing.base as *mut u8, code.len());
+        }
+        let code_va = 0x0000_0000_0040_0000u64;
+        for space in [space_a, space_b] {
+            kvm.map(
+                space,
+                GuestRange::new(code_va, PAGE_SIZE),
+                MapSource::Extents(ExtentRun {
+                    region: backing.id,
+                    offset: 0,
+                    len: PAGE_SIZE,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("map code");
+        }
+
+        let vcpu_id = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        // Run with TF=1 so hardware sets DR6.BS, then run cleanly to syscall (setting at_sysret_stub).
+        let mut regs =
+            rvisor_kernel_arch::x86_64::X86_64::init_user_regs(code_va, 0x0000_0000_0050_0000);
+        regs.eflags |= eflags::TF;
+        assert_eq!(
+            kvm.run(vcpu_id, space_a, &mut regs).expect("single-step"),
+            Exit::Signal(SignalInfo {
+                signo: SIGTRAP,
+                code: TRAP_TRACE,
+                addr: code_va + 1,
+            })
+        );
+        regs.eflags &= !eflags::TF;
+        regs.ds = USER_CS;
+        regs.es = USER32_CS;
+        assert_eq!(
+            kvm.run(vcpu_id, space_a, &mut regs).expect("syscall"),
+            Exit::Syscall
+        );
+
+        let vcpu = kvm.lookup_vcpu(vcpu_id).expect("lookup_vcpu");
+        let space_a_handle = kvm.lookup_space_handle(space_a).expect("space_a handle");
+        let strong_before = Arc::strong_count(&space_a_handle);
+
+        // Also dirty hardware breakpoint DR0/DR7 on `code_va + 1`, set MOV-SS interrupt shadow,
+        // and simulate an unsettled `MSR_KERNEL_GS_BASE`.
+        {
+            let mut exec = vcpu
+                .exec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(exec.at_sysret_stub);
+            assert!(exec.cached_space.is_some());
+            assert_eq!(exec.loaded_space, Some(space_a));
+
+            let dbg_dirty = KvmDebugregs {
+                db: [code_va + 1, 0x1000, 0x2000, 0x3000],
+                dr6: DR6_FIXED_1 | (1 << 14) | 1,
+                dr7: DR7_FIXED_1 | 1, // L0 enabled on DR0
+                flags: 0,
+                reserved: [0; 9],
+            };
+            kvm_ioctl(
+                vcpu.fd.as_raw_fd(),
+                KVM_SET_DEBUGREGS,
+                (&raw const dbg_dirty) as c_long,
+            )
+            .expect("KVM_SET_DEBUGREGS dirty");
+
+            let mut ev_dirty = KvmVcpuEvents::default();
+            // `interrupt.shadow` is byte 11 (`rest[0]` bits 24..32), `flags` is `rest[1]` high 32.
+            ev_dirty.rest[0] = 1u64 << 24; // KVM_X86_SHADOW_INT_MOV_SS
+            ev_dirty.rest[1] = u64::from(KVM_VCPUEVENT_VALID_SHADOW) << 32;
+            kvm_ioctl(
+                vcpu.fd.as_raw_fd(),
+                KVM_SET_VCPU_EVENTS,
+                (&raw const ev_dirty) as c_long,
+            )
+            .expect("KVM_SET_VCPU_EVENTS dirty");
+
+            vcpu.ioctl_set_msr(MSR_KERNEL_GS_BASE, 0x0000_0000_1234_0000)
+                .expect("dirty MSR_KERNEL_GS_BASE");
+            exec.kernel_gs_base_unsettled = true;
+        }
+        kvm.kick(vcpu_id).expect("pre-kick");
+
+        kvm.reset_vcpu(vcpu_id).expect("reset_vcpu");
+
+        assert!(
+            Arc::strong_count(&space_a_handle) < strong_before,
+            "reset_vcpu must drop cached SpaceHandle Arc"
+        );
+        {
+            let exec = vcpu
+                .exec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!exec.at_sysret_stub);
+            assert!(!exec.sregs_ring3_synced);
+            assert!(!exec.kernel_gs_base_unsettled);
+            assert!(exec.cached_space.is_none());
+            assert!(exec.loaded_space.is_none());
+            assert_eq!(exec.loaded_tlb_gen, 0);
+            assert_eq!(exec.loaded_fs_base, 0);
+            assert_eq!(exec.loaded_gs_base, 0);
+            assert_eq!(exec.loaded_ds_sel, 0);
+            assert_eq!(exec.loaded_es_sel, 0);
+            assert_eq!(exec.loaded_fs_sel, 0);
+            assert_eq!(exec.loaded_gs_sel, 0);
+            assert_eq!(exec.base_sregs.cr3, 0);
+            assert_eq!(exec.base_sregs.ds.selector, 0);
+            assert_eq!(exec.base_sregs.es.selector, 0);
+            assert_eq!(exec.base_sregs.fs.selector, 0);
+            assert_eq!(exec.base_sregs.gs.selector, 0);
+
+            let mut dbg_after = KvmDebugregs::default();
+            kvm_ioctl(
+                vcpu.fd.as_raw_fd(),
+                KVM_GET_DEBUGREGS,
+                (&raw mut dbg_after) as c_long,
+            )
+            .expect("KVM_GET_DEBUGREGS after reset");
+            assert_eq!(dbg_after.db, [0; 4], "DR0..3 must be cleared");
+            assert_eq!(
+                dbg_after.dr6 & 0x400f,
+                0,
+                "DR6.BS and DR6.B0..B3 must be clear"
+            );
+            assert_eq!(dbg_after.dr7, DR7_FIXED_1, "DR7 must be reset default");
+
+            let mut ev_after = KvmVcpuEvents::default();
+            kvm_ioctl(
+                vcpu.fd.as_raw_fd(),
+                KVM_GET_VCPU_EVENTS,
+                (&raw mut ev_after) as c_long,
+            )
+            .expect("KVM_GET_VCPU_EVENTS after reset");
+            assert_eq!(ev_after.exception_injected, 0);
+            assert_eq!(ev_after.exception_pending, 0);
+            assert_eq!(
+                (ev_after.rest[0] >> 24) & 0xff,
+                0,
+                "interrupt.shadow must be 0"
+            );
+
+            let msr_after = vcpu
+                .ioctl_get_msr(MSR_KERNEL_GS_BASE)
+                .expect("get MSR_KERNEL_GS_BASE");
+            assert_eq!(msr_after, vcpu_scratch_va(vcpu.sys_page_idx));
+
+            let page_host = kvm.sys_ram_base + vcpu.sys_page_idx * PAGE_SIZE_USIZE;
+            for off in (VCPU_SCRATCH_OFFSET..PAGE_SIZE_USIZE).step_by(8) {
+                assert_eq!(
+                    read_u64_le(page_host, off),
+                    0,
+                    "per-vCPU Slot-0 scratch/stack offset {off:#x} must be zeroed"
+                );
+            }
+        }
+        assert!(!vcpu.notify.kick_pending.load(Ordering::Acquire));
+
+        // Running in space_b must NOT hit DR0 breakpoint at `code_va + 1` or Exit::Kicked.
+        let mut regs_b =
+            rvisor_kernel_arch::x86_64::X86_64::init_user_regs(code_va, 0x0000_0000_0050_0000);
+        assert_eq!(
+            kvm.run(vcpu_id, space_b, &mut regs_b)
+                .expect("run in space_b after reset"),
+            Exit::Syscall
+        );
+        assert_eq!(regs_b.orig_rax, 39);
+
+        drop(space_a_handle);
+        drop(vcpu);
+        kvm.destroy_vcpu(vcpu_id).expect("destroy_vcpu");
+        kvm.destroy_address_space(space_b).expect("destroy_space_b");
+        kvm.destroy_address_space(space_a).expect("destroy_space_a");
         host.release_region(backing.id).expect("release backing");
     }
 }
