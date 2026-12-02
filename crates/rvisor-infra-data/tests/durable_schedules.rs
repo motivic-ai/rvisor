@@ -60,6 +60,8 @@ struct ScheduledLog {
     entered: AtomicBool,
     release: AtomicBool,
     subsequent_submit: AtomicBool,
+    fail_serial: AtomicBool,
+    clock_ms: AtomicU64,
     hold_dependent: AtomicBool,
     dependent_entered: AtomicBool,
     release_dependent: AtomicBool,
@@ -100,12 +102,12 @@ impl rvisor_infra_data::Clock for ScheduledLog {
     fn now_ms(&self) -> u64 {
         if matches!(
             thread::current().name(),
-            Some("prepared-dict-put" | "prepared-create")
+            Some("prepared-dict-put" | "prepared-create" | "prepared-tick")
         ) {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
         }
-        1000
+        1000 + self.clock_ms.load(Ordering::Acquire)
     }
 }
 
@@ -132,7 +134,7 @@ impl DataLog for ScheduledLog {
     }
     fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
         self.park_serial();
-        if term != self.leader_term() {
+        if term != self.leader_term() || self.fail_serial.swap(false, Ordering::AcqRel) {
             return Err(DataError::NotLeader {
                 leader_addr: String::new(),
                 msg: "stale term".into(),
@@ -236,6 +238,17 @@ impl DataLog for ScheduledLog {
         Ok(self.leader_term())
     }
     fn is_replicated(&self) -> bool {
+        // On a thread of this name, the fifth call of a durable one-call `QueueGet` is the one
+        // in `enqueue_pipelined_under_gate`: after the messages are selected, before the slot.
+        thread_local! { static CALLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+        if thread::current().name() == Some("after-selection") {
+            let n = CALLS.get() + 1;
+            CALLS.set(n);
+            if n == 5 {
+                self.snapshot_taken.store(true, Ordering::Release);
+                hold(&self.release_snapshot);
+            }
+        }
         if HOLD_INDEX.replace(false) {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
@@ -289,6 +302,14 @@ fn setup_catalog(
     kind: ObjectKind,
     snapshots: bool,
 ) -> (Arc<ScheduledLog>, DataServerHandle, DataClient, u64) {
+    setup_server(kind, snapshots, true)
+}
+
+fn setup_server(
+    kind: ObjectKind,
+    snapshots: bool,
+    reaper: bool,
+) -> (Arc<ScheduledLog>, DataServerHandle, DataClient, u64) {
     let log = Arc::new(ScheduledLog::default());
     log.term.store(1, Ordering::Release);
     log.snapshot.store(snapshots, Ordering::Release);
@@ -303,6 +324,7 @@ fn setup_catalog(
     );
     let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
         .unwrap()
+        .with_reaper(reaper)
         .spawn();
     let mut c = client(&server);
     let oid = c
@@ -724,4 +746,228 @@ fn parked_write_pre_submit_unwind_releases_the_reservation() {
     }));
     assert!(panic.is_err());
     assert_eq!(client.counter_set(id, 7, true).unwrap(), (0, 7));
+}
+
+#[test]
+fn a_write_without_a_predecessor_is_not_refused_for_another_objects_refusal() {
+    let (log, server, mut y, counter_y) = setup(ObjectKind::Counter);
+    let mut x = client(&server);
+    let counter_x = x
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "test",
+            "other",
+        ))
+        .unwrap()
+        .object_id;
+    // Y has read the refusal count and is about to submit.
+    *log.next_action.lock().unwrap() = Action::HoldBeforeAppend;
+    let add_y = thread::spawn(move || y.counter_add(counter_y, 1, true));
+    wait_for(&log.entered);
+    // X is refused meanwhile.
+    let refused_before = log.refusal_generation();
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let add_x = thread::spawn(move || x.counter_add(counter_x, 1, true));
+    let until = Instant::now() + Duration::from_secs(8);
+    while log.refusal_generation() == refused_before {
+        assert!(Instant::now() < until, "the refusal never reached the log");
+        thread::sleep(Duration::from_millis(1));
+    }
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(add_x), Err(DataError::NotLeader { .. })));
+    assert_eq!(join(add_y).expect("a write with nothing ahead of it"), 1);
+    server.shutdown();
+}
+
+#[test]
+fn a_tick_admitted_in_one_term_closes_no_session_in_the_next() {
+    // No reaper thread: the only tick is the one this test parks.
+    let (log, server, mut c, _) = setup_server(ObjectKind::Counter, false, false);
+    let (session, _) = c.open_session(10, "s").unwrap();
+    log.clock_ms.store(100, Ordering::Release);
+    let end = log.last_index();
+    let svc = server.service().clone();
+    let tick = thread::Builder::new()
+        .name("prepared-tick".into())
+        .spawn(move || svc.tick_reaper())
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    join(tick);
+    assert_eq!(
+        log.last_index(),
+        end,
+        "a close was logged in a term the tick did not see"
+    );
+    // Back before the expiry, so that the heartbeat is refused only if the session is gone.
+    log.clock_ms.store(0, Ordering::Release);
+    c.heartbeat_session(session, 60_000)
+        .expect("the session is still open");
+    server.shutdown();
+}
+
+#[test]
+fn a_failed_create_takes_no_acknowledged_write_with_it() {
+    let (log, server, _, _) = setup(ObjectKind::Dict);
+    log.hold_serial.store(true, Ordering::Release);
+    let mut creator = client(&server);
+    let create = thread::spawn(move || {
+        creator.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"))
+    });
+    wait_for(&log.entered);
+    // The entry is in the catalog and its CREATE is in flight. A writer finds it and queues
+    // at its gate.
+    let mut writer = client(&server);
+    let oid = writer
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"))
+        .unwrap()
+        .object_id;
+    let put = thread::spawn(move || {
+        let res = writer.dict_put(oid, &[("k", "v")], true);
+        (res, writer)
+    });
+    thread::sleep(Duration::from_millis(200));
+    log.fail_serial.store(true, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(create), Err(DataError::NotLeader { .. })));
+    let (res, mut writer) = join(put);
+    match res {
+        // The writer logged the object itself: it exists, with the write.
+        Ok(_) => assert_eq!(writer.dict_len(oid, false).unwrap(), 1),
+        Err(err) => assert!(matches!(err, DataError::NotFound(_)), "{err:?}"),
+    }
+    server.shutdown();
+}
+
+#[test]
+fn a_get_that_selected_past_a_refused_one_is_refused_though_it_drained_first() {
+    let (log, server, mut first, q) = setup(ObjectKind::Queue);
+    first
+        .queue_put_batch(q, &["first", "second"], true)
+        .unwrap();
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let a = thread::spawn(move || first.queue_get(q, "a", 1, 0, 60000, true));
+    wait_for(&log.entered);
+    let svc = server.service().clone();
+    let b = thread::Builder::new()
+        .name("after-selection".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(q);
+            req.write_str("b");
+            req.write_u32(1);
+            req.write_u32(0);
+            req.write_u64(60000);
+            req.write_u8(1);
+            svc.dispatch_frame(
+                Opcode::QueueGet,
+                rvisor_infra_data::FLAG_DURABLE,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap();
+    // B has selected the second message and has no slot yet. The refused get drains.
+    wait_for(&log.snapshot_taken);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(a), Err(DataError::NotLeader { .. })));
+    log.release_snapshot.store(true, Ordering::Release);
+    let second = join(b);
+    server.shutdown();
+    assert!(
+        matches!(second, Err(DataError::NotLeader { .. })),
+        "second get: {second:?}"
+    );
+}
+
+#[test]
+fn a_put_prepared_before_a_takeover_does_not_enter_the_new_term() {
+    let (log, server, _, oid) = setup(ObjectKind::Dict);
+    let pending = prepared_dict_put(&server, oid);
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    let end = recover(&server);
+    log.release.store(true, Ordering::Release);
+    let result = join(pending);
+    server.shutdown();
+    assert!(
+        matches!(result, Err(DataError::NotLeader { .. })),
+        "{result:?}"
+    );
+    assert_eq!(log.last_index(), end);
+}
+
+#[test]
+fn a_create_called_without_dispatch_is_pinned_to_its_term() {
+    let (log, server, _, _) = setup_catalog(ObjectKind::Dict, true);
+    let svc = server.service().clone();
+    let end = log.last_index();
+    log.hold_serial.store(true, Ordering::Release);
+    let create = thread::spawn(move || {
+        svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "test", "term-one"))
+    });
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let result = join(create);
+    server.shutdown();
+    assert!(
+        matches!(result, Err(DataError::NotLeader { .. })),
+        "{result:?}"
+    );
+    assert_eq!(log.last_index(), end);
+}
+
+#[test]
+fn an_empty_counter_delta_returns_a_value_not_behind_a_committed_add() {
+    let (log, server, mut c, oid) = setup_catalog(ObjectKind::Counter, true);
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let add = thread::spawn(move || c.counter_add(oid, 1, true));
+    wait_for(&log.entered);
+    let timer = release_soon(&log);
+    let value = client(&server)
+        .sync_counter_delta("test", "obj", 2, &[])
+        .unwrap();
+    join(timer);
+    join(add).unwrap();
+    server.shutdown();
+    assert_eq!(value, 1);
+}
+
+#[test]
+fn an_explicit_sync_on_a_leader_returns_an_index_its_objects_have_reached() {
+    let (log, server, mut first, oid) = setup(ObjectKind::Counter);
+    let mut second = client(&server);
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let a = thread::spawn(move || first.counter_add(oid, 1, true));
+    wait_for(&log.entered);
+    // The second add's receipt publishes its index while its apply waits behind the first.
+    let b = thread::spawn(move || second.counter_add(oid, 1, true));
+    let until = Instant::now() + Duration::from_secs(8);
+    while !log.subsequent_submit.load(Ordering::Acquire) {
+        assert!(Instant::now() < until, "the second add was never submitted");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let timer = release_soon(&log);
+    let svc = server.service().clone();
+    let index = svc.sync_from_log().unwrap();
+    let mut out = BinWriter::new();
+    svc.dispatch_frame(
+        Opcode::CounterGet,
+        FLAG_STALE_OK,
+        1,
+        oid.to_le_bytes().to_vec(),
+        &mut out,
+    )
+    .0
+    .unwrap();
+    let value = BinReader::new(out.as_slice()).read_i64().unwrap();
+    join(timer);
+    join(a).unwrap();
+    join(b).unwrap();
+    server.shutdown();
+    assert_eq!((index, value), (log.last_index(), 2));
 }

@@ -4477,6 +4477,21 @@ fn raft_3node_counter_cas_racing_pipelined_adds_overwrites_no_add() {
         .expect("create counter")
         .object_id;
 
+    // One swap that must succeed and one that must not, before anything races: the race below
+    // may legitimately end without a successful swap.
+    let mut cli = cluster.replicas[&leader].client();
+    let seen = cli.counter_get(counter, false).expect("counter_get");
+    let alone = cli
+        .counter_cas(counter, seen, seen + STEP, true)
+        .expect("counter_cas alone");
+    assert!(alone.swapped, "a swap with no writer beside it");
+    let seen = cli.counter_get(counter, false).expect("counter_get");
+    cli.counter_add(counter, 1, true).expect("counter_add");
+    let stale = cli
+        .counter_cas(counter, seen, seen + STEP, true)
+        .expect("counter_cas after an add");
+    assert!(!stale.swapped, "a swap against a value an add has replaced");
+
     let stop = Arc::new(AtomicBool::new(false));
     let adders: Vec<_> = (0..ADDERS)
         .map(|_| {
@@ -4512,22 +4527,23 @@ fn raft_3node_counter_cas_racing_pipelined_adds_overwrites_no_add() {
 
     thread::sleep(Duration::from_millis(1_500));
     stop.store(true, Ordering::Relaxed);
-    let adds: i64 = adders
+    let raced_adds: i64 = adders
         .into_iter()
         .map(|h| h.join().expect("adder thread"))
         .sum();
-    let swaps: i64 = swappers
+    let raced_swaps: i64 = swappers
         .into_iter()
         .map(|h| h.join().expect("swapper thread"))
         .sum();
+    let (adds, swaps) = (raced_adds + 1, raced_swaps + 1);
 
     let value = cluster.replicas[&leader]
         .client()
         .counter_get(counter, false)
         .expect("final counter_get");
     assert!(
-        adds >= 100 && swaps >= 1,
-        "too little happened to mean anything: {adds} adds, {swaps} swaps"
+        raced_adds >= 100,
+        "too little happened to mean anything: {raced_adds} adds raced {raced_swaps} swaps"
     );
     assert_eq!(
         value,

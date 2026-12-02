@@ -1148,3 +1148,46 @@ fn a_later_write_is_not_applied_ahead_of_one_whose_outcome_is_unknown() {
     assert_eq!(later.join().unwrap().expect("later add"), 111);
     assert_eq!(counter_value(&mut c, cnt), 111);
 }
+
+#[test]
+fn a_log_that_commits_inside_enqueue_has_its_write_applied_once_across_a_takeover() {
+    let log = Arc::new(StepDownLog {
+        inner: LocalWalDataLog::in_memory(),
+        leader: Arc::new(AtomicBool::new(true)),
+    });
+    log.advance_leader_term(LeaderTerm(1)).unwrap();
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(SystemClock::new()),
+    )
+    .unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "replay",
+            "count",
+        ))
+        .unwrap()
+        .object_id;
+    let mut req = BinWriter::new();
+    req.write_u64(oid);
+    req.write_i64(1);
+    let mut out = BinWriter::new();
+    svc.dispatch_frame(Opcode::CounterAdd, 0, 1, req.into_vec(), &mut out)
+        .0
+        .unwrap();
+    assert_eq!(BinReader::new(out.as_slice()).read_i64().unwrap(), 1);
+    log.advance_leader_term(LeaderTerm(2)).unwrap();
+    svc.dispatch_frame(
+        Opcode::CounterGet,
+        0,
+        2,
+        oid.to_le_bytes().to_vec(),
+        &mut out,
+    )
+    .0
+    .unwrap();
+    assert_eq!(BinReader::new(out.as_slice()).read_i64().unwrap(), 1);
+}
