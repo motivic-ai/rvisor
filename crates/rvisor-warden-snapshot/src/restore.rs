@@ -575,10 +575,10 @@ impl SnapshotExtentBacking {
                 let in_entry = logical_page - entry.page_start;
                 let into_unit = (u64::from(blob_offset) / PAGE_SIZE as u64 + in_entry) % unit;
                 let back = into_unit.min(in_entry).min(file_page);
-                (
-                    logical_page - back,
-                    forward_end.min(logical_page + (unit - into_unit)),
-                )
+                let unit_end = logical_page
+                    .checked_add(unit - into_unit)
+                    .ok_or(MmError::BackingIo)?;
+                (logical_page - back, forward_end.min(unit_end))
             }
             _ => (logical_page, forward_end),
         };

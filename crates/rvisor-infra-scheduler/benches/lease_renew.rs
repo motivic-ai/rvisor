@@ -97,6 +97,9 @@ fn create(tag: u64) -> JobCreateRequest {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -119,12 +122,15 @@ fn run(arm: Arm, trial: usize) -> (Vec<Duration>, Duration) {
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: "bench".into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [0x11; 32],
             total_memory_mib: 1 << 30,
             total_cpu_millis: 1 << 30,
             has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: false,
             reclaim_notice_ms: 0,
             gpu_count: 0,
@@ -196,6 +202,8 @@ fn run(arm: Arm, trial: usize) -> (Vec<Duration>, Duration) {
                                     attempt: item.attempt,
                                     exit_code: 0,
                                     exited_at_unix_ms: now_unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 };
                                 let report = ExitReport {
                                     lease_term: joined.lease_term,

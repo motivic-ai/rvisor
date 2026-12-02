@@ -1913,12 +1913,15 @@ mod tests {
             epoch: PlacementEpoch(1),
             source,
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
 
         assert_eq!(
@@ -2067,12 +2070,15 @@ mod tests {
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_id },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
 
         for mode in [

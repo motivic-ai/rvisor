@@ -10014,58 +10014,60 @@ round=6 bin=A load=11.85 | (c) deep 75%-expiring (128-msg interleaved batches, +
   cargo bench -p rvisor-infra-data --bench shared_object
   ```
   Three invocations back to back in one sitting.
-- **Commit:** `de33a2e7` (the benchmark and the timers it reads arrive in that commit; the write path is that of `1939b81e`).
+- **Commit:** `de33a2e7` (the benchmark and the timers it reads arrive in that commit; the write path is that of `1939b81e`). The benchmark has since been changed to read the timers while every client is parked between its warm-up and the measured window; in these runs it read them just after releasing the clients, so up to one write per client is in a row's latencies and not in its timer sums.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo `bench` profile.
-- **Machine:** Linux `7.0.0-1014-aws` x86-64, Intel Xeon Platinum 8488C, 64 logical CPUs. A shared host under heavy load from other work: 1-minute load 8.6 before the first invocation, 23.0 before the second, 11.8 before the third, 32.9 after it.
-- **What runs:** three nodes with Raft and `fdatasync` in one process, loopback, one durable object, closed-loop clients on the leader, 2 s per row after a 0.3 s warm-up. The leader runs with `time_durable_writes` and reports, per durable write, the wait for the object's gate (`gate_us`) and the time in `DataLog::append` / `append_batch`, which in Raft mode is the whole replicated commit (`commit_us`). `rest_us` is the client's mean minus the two. `counter_add_own_object` is the control: one counter per client, as in `replication`. The two `queue_get` rows run against a queue preloaded with 400,000 messages.
+- **Machine:** Linux `7.0.0-1014-aws` x86-64, Intel Xeon Platinum 8488C, 64 logical CPUs. A shared host under heavy load from other work: 1-minute load 8.6 before the first invocation, 23.0 before the second, 11.8 before the third, 32.9 after it. The three Raft logs are under the system temporary directory, here ext4 (`relatime`) on the NVMe root volume, so every `fdatasync` reaches a disk; on a host whose temporary directory is tmpfs the commit would cost far less and mean something else.
+- **What runs:** three nodes with Raft and `fdatasync` in one process, loopback, one durable object, closed-loop clients on the leader, 2 s per row after a 0.3 s warm-up. The leader runs with `time_durable_writes` and reports, per durable write, the wait for the object's gate (`gate_us`) and the time in `DataLog::append` / `append_batch`, which in Raft mode is the whole replicated commit (`commit_us`). `rest_us` is the client's mean minus the two. The timers cover `DataLog::append` and `append_batch`, which is every durable write these clients send; writes the service enqueues to the log without waiting (the local group-commit path and a pipelined burst on one object) are in neither `commits` nor `commit_us`, and no row goes that way. `counter_add_own_object` is the control: one counter per client, as in `replication`. The two `queue_get` rows run against a queue preloaded with 400,000 messages.
 
 ### Summary (range over the three invocations)
 
-| operation | clients | ops/s | client mean, ms | gate wait, ms | commit, ms |
-|---|---:|---:|---:|---:|---:|
-| `counter_add` | 1 | 203 to 215 | 4.6 to 4.9 | 0.0 to 0.0 | 4.5 to 4.6 |
-| `counter_add` | 4 | 182 to 213 | 18.8 to 22.0 | 14.0 to 16.3 | 4.7 to 5.4 |
-| `counter_add` | 8 | 186 to 216 | 37.0 to 42.9 | 32.3 to 37.4 | 4.6 to 5.3 |
-| `counter_add` | 16 | 196 to 239 | 66.8 to 81.4 | 62.5 to 76.2 | 4.2 to 5.1 |
-| `counter_add` | 64 | 222 to 257 | 248.9 to 289.5 | 245.1 to 285.0 | 4.0 to 4.8 |
-| `counter_add_own_object` | 1 | 192 to 214 | 4.7 to 5.2 | 0.0 to 0.0 | 4.4 to 4.9 |
-| `counter_add_own_object` | 4 | 488 to 540 | 7.4 to 8.2 | 0.0 to 0.0 | 7.1 to 8.0 |
-| `counter_add_own_object` | 8 | 938 to 962 | 8.3 to 8.5 | 0.0 to 0.0 | 8.0 to 8.2 |
-| `counter_add_own_object` | 16 | 1,790 to 2,147 | 7.5 to 8.9 | 0.0 to 0.0 | 7.2 to 8.6 |
-| `counter_add_own_object` | 64 | 6,206 to 7,845 | 8.2 to 10.3 | 0.0 to 0.0 | 8.0 to 10.2 |
-| `dict_put` | 1 | 174 to 205 | 4.9 to 5.7 | 0.0 to 0.0 | 4.5 to 5.4 |
-| `dict_put` | 4 | 186 to 229 | 17.5 to 21.5 | 12.9 to 16.0 | 4.3 to 5.4 |
-| `dict_put` | 8 | 202 to 228 | 35.1 to 39.6 | 30.5 to 34.4 | 4.3 to 4.9 |
-| `dict_put` | 16 | 214 to 223 | 71.9 to 74.7 | 67.3 to 69.7 | 4.5 to 4.6 |
-| `dict_put` | 64 | 227 to 250 | 255.7 to 282.1 | 251.3 to 277.3 | 4.1 to 4.7 |
-| `queue_put` | 1 | 193 to 205 | 4.9 to 5.2 | 0.0 to 0.0 | 4.7 to 4.9 |
-| `queue_put` | 4 | 138 to 211 | 18.9 to 29.1 | 14.0 to 21.8 | 4.6 to 7.2 |
-| `queue_put` | 8 | 107 to 211 | 38.0 to 75.3 | 33.1 to 65.9 | 4.6 to 9.5 |
-| `queue_put` | 16 | 117 to 210 | 76.1 to 137.5 | 71.1 to 128.6 | 4.7 to 8.7 |
-| `queue_put` | 64 | 140 to 208 | 308.1 to 454.3 | 303.5 to 447.4 | 5.0 to 7.8 |
-| `queue_get_ack` | 1 | 81 to 98 | 10.2 to 12.4 | 0.0 to 0.0 | 8.2 to 9.7 |
-| `queue_get_ack` | 4 | 92 to 133 | 30.0 to 43.5 | 18.9 to 27.6 | 7.4 to 10.7 |
-| `queue_get_ack` | 8 | 83 to 141 | 56.6 to 96.7 | 46.2 to 79.3 | 7.0 to 11.7 |
-| `queue_get_ack` | 16 | 81 to 141 | 113.7 to 197.9 | 102.9 to 179.6 | 7.1 to 12.2 |
-| `queue_get_ack` | 64 | 121 to 159 | 402.3 to 530.4 | 392.3 to 517.5 | 6.8 to 9.1 |
-| `queue_get_one_call` | 1 | 113 to 141 | 7.1 to 8.8 | 0.0 to 0.0 | 6.9 to 8.5 |
-| `queue_get_one_call` | 4 | 120 to 136 | 29.4 to 33.3 | 21.9 to 24.8 | 7.3 to 8.3 |
-| `queue_get_one_call` | 8 | 132 to 135 | 59.0 to 60.7 | 51.5 to 52.8 | 7.3 to 7.6 |
-| `queue_get_one_call` | 16 | 103 to 137 | 117.2 to 157.1 | 109.5 to 147.5 | 7.4 to 10.0 |
-| `queue_get_one_call` | 64 | 109 to 149 | 428.4 to 597.7 | 422.2 to 589.0 | 7.3 to 10.7 |
+| operation | clients | ops/s | client mean, ms | gate wait, ms | commit, ms | rest, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| `counter_add` | 1 | 203 to 215 | 4.6 to 4.9 | 0.0 to 0.0 | 4.5 to 4.6 | 0.2 to 0.3 |
+| `counter_add` | 4 | 182 to 213 | 18.8 to 22.0 | 14.0 to 16.3 | 4.7 to 5.4 | 0.2 to 0.3 |
+| `counter_add` | 8 | 186 to 216 | 37.0 to 42.9 | 32.3 to 37.4 | 4.6 to 5.3 | 0.1 to 0.4 |
+| `counter_add` | 16 | 196 to 239 | 66.8 to 81.4 | 62.5 to 76.2 | 4.2 to 5.1 | 0.1 to 0.2 |
+| `counter_add` | 64 | 222 to 257 | 248.9 to 289.5 | 245.1 to 285.0 | 4.0 to 4.8 | -0.4 to -0.2 |
+| `counter_add_own_object` | 1 | 192 to 214 | 4.7 to 5.2 | 0.0 to 0.0 | 4.4 to 4.9 | 0.2 to 0.3 |
+| `counter_add_own_object` | 4 | 488 to 540 | 7.4 to 8.2 | 0.0 to 0.0 | 7.1 to 8.0 | 0.2 to 0.3 |
+| `counter_add_own_object` | 8 | 938 to 962 | 8.3 to 8.5 | 0.0 to 0.0 | 8.0 to 8.2 | 0.3 to 0.3 |
+| `counter_add_own_object` | 16 | 1,790 to 2,147 | 7.5 to 8.9 | 0.0 to 0.0 | 7.2 to 8.6 | 0.3 to 0.3 |
+| `counter_add_own_object` | 64 | 6,206 to 7,845 | 8.2 to 10.3 | 0.0 to 0.0 | 8.0 to 10.2 | 0.1 to 0.2 |
+| `dict_put` | 1 | 174 to 205 | 4.9 to 5.7 | 0.0 to 0.0 | 4.5 to 5.4 | 0.3 to 0.4 |
+| `dict_put` | 4 | 186 to 229 | 17.5 to 21.5 | 12.9 to 16.0 | 4.3 to 5.4 | 0.2 to 0.4 |
+| `dict_put` | 8 | 202 to 228 | 35.1 to 39.6 | 30.5 to 34.4 | 4.3 to 4.9 | 0.2 to 0.3 |
+| `dict_put` | 16 | 214 to 223 | 71.9 to 74.7 | 67.3 to 69.7 | 4.5 to 4.6 | 0.1 to 0.3 |
+| `dict_put` | 64 | 227 to 250 | 255.7 to 282.1 | 251.3 to 277.3 | 4.1 to 4.7 | -0.3 to 0.3 |
+| `queue_put` | 1 | 193 to 205 | 4.9 to 5.2 | 0.0 to 0.0 | 4.7 to 4.9 | 0.2 to 0.4 |
+| `queue_put` | 4 | 138 to 211 | 18.9 to 29.1 | 14.0 to 21.8 | 4.6 to 7.2 | 0.1 to 0.3 |
+| `queue_put` | 8 | 107 to 211 | 38.0 to 75.3 | 33.1 to 65.9 | 4.6 to 9.5 | -0.2 to 0.3 |
+| `queue_put` | 16 | 117 to 210 | 76.1 to 137.5 | 71.1 to 128.6 | 4.7 to 8.7 | 0.1 to 0.3 |
+| `queue_put` | 64 | 140 to 208 | 308.1 to 454.3 | 303.5 to 447.4 | 5.0 to 7.8 | -0.9 to -0.4 |
+| `queue_get_ack` | 1 | 81 to 98 | 10.2 to 12.4 | 0.0 to 0.0 | 8.2 to 9.7 | 1.9 to 2.7 |
+| `queue_get_ack` | 4 | 92 to 133 | 30.0 to 43.5 | 18.9 to 27.6 | 7.4 to 10.7 | 3.8 to 5.2 |
+| `queue_get_ack` | 8 | 83 to 141 | 56.6 to 96.7 | 46.2 to 79.3 | 7.0 to 11.7 | 3.4 to 5.7 |
+| `queue_get_ack` | 16 | 81 to 141 | 113.7 to 197.9 | 102.9 to 179.6 | 7.1 to 12.2 | 3.5 to 6.1 |
+| `queue_get_ack` | 64 | 121 to 159 | 402.3 to 530.4 | 392.3 to 517.5 | 6.8 to 9.1 | 3.2 to 3.8 |
+| `queue_get_one_call` | 1 | 113 to 141 | 7.1 to 8.8 | 0.0 to 0.0 | 6.9 to 8.5 | 0.1 to 0.3 |
+| `queue_get_one_call` | 4 | 120 to 136 | 29.4 to 33.3 | 21.9 to 24.8 | 7.3 to 8.3 | 0.2 to 0.3 |
+| `queue_get_one_call` | 8 | 132 to 135 | 59.0 to 60.7 | 51.5 to 52.8 | 7.3 to 7.6 | 0.1 to 0.3 |
+| `queue_get_one_call` | 16 | 103 to 137 | 117.2 to 157.1 | 109.5 to 147.5 | 7.4 to 10.0 | -0.4 to 0.3 |
+| `queue_get_one_call` | 64 | 109 to 149 | 428.4 to 597.7 | 422.2 to 589.0 | 7.3 to 10.7 | -2.0 to 0.3 |
 
 ### What it shows
 
 - **On one object, throughput does not move with the number of clients:** 182 to 257 `counter_add` per second from 1 to 64 clients; `dict_put` and `queue_put` the same. Removal from a queue is lower, 81 to 159 per second, because its commit takes longer (below).
-- **The time a client waits is the queue for the object's gate:** close to (clients - 1) commits. The commit itself stays at 4 to 5 ms and what is left for transport, dispatch and apply is under half a millisecond.
+- **The time a client waits is the queue for the object's gate:** close to (clients - 1) commits. The commit itself stays at 4 to 5 ms for a write (a removal's is longer, and four `queue_put` rows are slow; both below), and what is left for transport, dispatch and apply is under half a millisecond in every row but those of `queue_get_ack`.
+- **`queue_get_ack` spends 2 to 6 ms outside both timers.** Its two requests are a claim, which takes neither the gate nor a commit (`commits` and `gate_waits` equal the row's operations), and a durable acknowledge. The claim is the rest: 1.9 to 2.7 ms with one client and 3.2 to 6.1 ms with more, on a queue of 400,000 messages. The one-call removal, which claims and removes in one durable request, has a rest of at most 0.3 ms.
 - **The same group batches when the writes are to different objects:** 1,790 to 2,147 per second at 16 clients and 6,206 to 7,845 at 64, with a commit of 7 to 10 ms that carries many writes. One object gets a tenth of that at 16 clients and a thirtieth at 64.
 - The cause is in `commit_ordered_durable_prefixed` and the queue's put, get and acknowledge paths in `src/service.rs`: the object's gate is held from before the write takes its place in the log until it has been applied, so two writes to one object are never in the same commit.
 
 ### Not explained, and what the load did
 
 - A removal's commit (`queue_get_ack`, `queue_get_one_call`) takes 7 to 12 ms where a put's takes 5. Those rows run on a queue holding 400,000 messages; whether the size of the log or of the queue is the reason was not looked at.
-- `queue_put` at 4 to 64 clients spans 107 to 211 ops/s across the invocations. The low values are from the first invocation, where the median client latency was 8 to 11 ms and the 99th percentile 0.5 to 2.7 s: one client kept taking the gate while the others starved (the gate is a plain mutex and is not fair). The other two invocations show 198 to 211.
-- "rest" comes out slightly below zero in some 16- and 64-client rows: the two timers and the client's clock disagree by under one percent of a 100 to 600 ms mean.
+- Why a claim on a queue of 400,000 messages costs 2 to 6 ms was not looked at.
+- `queue_put` at 4 to 64 clients spans 107 to 211 ops/s across the invocations. The low values are from the first invocation, where the median client latency was 8 to 11 ms and the 99th percentile 0.5 to 2.7 s: one client kept taking the gate while the others starved (the gate is a plain mutex and is not fair). The other two invocations show 198 to 211. The starvation accounts for the shape of the latencies, not for the throughput: in those four rows the commit itself took 7.2 to 9.5 ms against 4.6 to 5.4 in every other `queue_put` row, and 1 / 9.5 ms is 105 per second. The two `queue_get_one_call` rows of the third invocation with a median far below the mean (16 and 64 clients) show the same pair, a commit of 10.0 and 10.7 ms against 6.9 to 8.5 in the other rows of that operation. Why the commit is slower in the rows where one client holds the gate was not looked at.
+- "rest" comes out slightly below zero in some rows with 8 or more clients: the two timers and the client's clock disagree by under one percent of a 75 to 600 ms mean.
 - Every number is from a loaded shared host. The comparison that matters, one object against many in the same invocation, is a factor of 8 to 30, far outside the spread.
 
 ### Decision
@@ -10868,4 +10870,90 @@ queue_get_one_call clients=8   ops/s=    1050 client mean_us=    7621 p50_us=   
 queue_get_one_call clients=16  ops/s=    2064 client mean_us=    7750 p50_us=   7342 p99_us=  11857 | gate_us=      42 commit_us=   7246 rest_us=    462 | commits=4135 gate_waits=4135 errors=0
 queue_get_one_call clients=64  ops/s=    7289 client mean_us=    8779 p50_us=   8675 p99_us=  13241 | gate_us=     355 commit_us=   7614 rest_us=    810 | commits=14610 gate_waits=14594 errors=0
 === END | load average: 7.59 7.11 7.17 ===
+```
+
+## What checking a job's grant costs (`job_grant`, #1606)
+
+### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+Three parts. Each compares its variants inside one invocation, a round at a time in an order that rotates, and prints the median of the rounds with the fastest and the slowest round. `--rounds <n>` changes the number of rounds (30 by default).
+
+- **(a) The check alone**, in process: one read of the service clock and one `JobGrant::check_object` for `DictGet`, 2,000,000 a round, for a grant of 1 entry and one of 64 (the most a grant holds), beside the clock read by itself.
+- **(b) A request** over loopback mTLS, 5,000 a round on one connection per variant: `DictGet` of one 64-byte value and `RingAppend` of 64 bytes, sent by an `api` peer (no grant and no check) and by a `worker` peer under a grant of 2 entries and of 64.
+- **(c) Taking up a job**, 50 a round: `GrantPresent` on a connection that is already open, against a new mTLS connection and a `Ping`, which is what one connection per job would cost in place of a handle.
+
+### Environment
+
+- **Commit**: `6ef5325b` (the tree the three invocations below ran at; this record is the commit after it).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (the optimised `release` profile).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs, 248 GiB of memory). The host is shared, so the command was run three times back to back and all three outputs are below.
+
+### Decided
+
+1. **The grant is checked on every request, clock included.** The check adds 3 ns to a request for a grant of one entry and 23 ns for a grant of 64 (37.8 to 38.8 ns and 57.7 to 59.2 ns against 34.6 to 35.4 ns for the clock read, over the three runs). The clock read is the larger part, 35 ns, and it is what makes a grant stop at its expiry without being presented again. Together that is under 60 ns on a request that takes 25 µs over loopback.
+2. **Over the wire the check cannot be seen.** In (b) a request under a grant is between 5.4% faster and 6.4% slower than the same request from a peer with no grant, the sign changes from run to run and from row to row, and in every pair the ranges of the rounds overlap. Nothing is decided by (b) beyond that the cost is below what this host resolves.
+3. **A handle on a shared connection, not a connection per job.** Presenting a grant takes 65 to 75 µs at the median (a signature check and one exchange). A new mTLS connection with one `Ping` takes 5.1 ms, about seventy times as long, and would be paid for every job at every data endpoint, with a server thread held per job. The handle costs four bytes a request and the lookup counted in (a) and (b).
+
+### Not measured
+
+- **arm64**, and a host that is not shared.
+- **A real network.** Loopback makes the request as short as it gets, so the check's share is at its largest here.
+- **The relay's side.** Nothing presents grants yet outside the tests; what a worker pays to keep handles for its jobs comes with that change.
+- **Many grants on one connection.** A presentation scans the connection's grants for the job (at most 4,096); (c) presents 50 a round on a connection that grows to about 1,500, and its slowest rounds are in the output.
+
+### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.4 to 35.3]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.8 ns  [37.6 to 38.5]  +8.8% of the first row's median
+  clock + check, grant of 64 entries                 57.7 ns  [57.2 to 58.6]  +66.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.9 us  [24.4 to 33.9]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.5 us  [24.6 to 39.5]  -5.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        28.4 us  [25.1 to 37.8]  +5.4% of the first row's median
+  RingAppend, api peer, no grant                     25.9 us  [14.2 to 35.5]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       25.5 us  [24.4 to 34.8]  -1.5% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.5 us  [14.7 to 32.8]  -1.3% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 74.9 us  [66.5 to 101.3]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5122.2 us  [5056.3 to 5156.6]  +6737.9% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               35.4 ns  [34.6 to 37.2]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    38.8 ns  [37.7 to 40.2]  +9.6% of the first row's median
+  clock + check, grant of 64 entries                 59.2 ns  [57.5 to 60.9]  +67.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.5 us  [24.6 to 49.1]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         26.3 us  [25.1 to 35.4]  -0.8% of the first row's median
+  DictGet, worker under a grant of 64 entries        25.1 us  [24.6 to 30.5]  -5.4% of the first row's median
+  RingAppend, api peer, no grant                     25.4 us  [24.6 to 33.0]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       27.0 us  [25.0 to 39.2]  +6.4% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.7 us  [24.7 to 39.0]  +1.0% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 65.5 us  [54.8 to 108.4]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5119.6 us  [5065.3 to 5135.9]  +7721.9% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.6 ns  [34.4 to 35.4]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.9 ns  [37.6 to 38.5]  +9.4% of the first row's median
+  clock + check, grant of 64 entries                 57.7 ns  [57.2 to 58.3]  +66.5% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        25.4 us  [24.7 to 33.4]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.4 us  [24.6 to 35.2]  -0.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        26.8 us  [24.4 to 33.8]  +5.5% of the first row's median
+  RingAppend, api peer, no grant                     25.4 us  [24.9 to 31.0]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       25.9 us  [24.9 to 35.2]  +1.7% of the first row's median
+  RingAppend, worker under a grant of 64 entries       26.8 us  [24.7 to 38.8]  +5.3% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 69.1 us  [65.8 to 107.8]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5116.3 us  [5054.4 to 5144.9]  +7305.8% of the first row's median
 ```

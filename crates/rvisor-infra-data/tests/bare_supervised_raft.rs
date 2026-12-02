@@ -22,9 +22,9 @@ use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, LockMode, ObjectKind};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
-    JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
-    ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus,
-    WardenControlMessage, WardenTerminate, WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION,
+    PlacementEpoch, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
+    TerminateStatus, WardenControlMessage, WardenTerminate, WorkerMessage,
 };
 
 const LEASE_MS: u64 = 60_000;
@@ -348,12 +348,15 @@ impl BareRaftStack {
             epoch: PlacementEpoch(1),
             source: SpawnSource::Bare { spec },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Bare,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }
     }
 

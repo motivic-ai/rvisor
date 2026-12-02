@@ -22,9 +22,9 @@ use rvisor_protocol::console::{
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, ConsoleAttachRequest, ConsoleReadRequest, ConsoleStatus, ExitReason,
-    FrameHeader, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    WorkerMessage,
+    FrameHeader, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse,
+    LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, WorkerMessage,
 };
 use rvisor_worker::WorkerConfig;
 
@@ -261,12 +261,15 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
                 epoch: EPOCH,
                 source: SpawnSource::ColdBoot { spec },
                 mode: SpawnMode::Clone,
+                runtime: JobRuntime::Rvisor,
                 limits: JobLimits {
                     cpu_millis: 100,
                     memory_mib: 64,
                 },
                 deadline_unix_ms: 4_000_000_000_000,
                 tenant_id: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             }],
         }),
         7,

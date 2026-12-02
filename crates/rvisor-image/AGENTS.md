@@ -20,3 +20,26 @@ target/release/examples/serve-contexts --store <dir> --listen <addr>
 Once bound it prints `listening=<ip:port>` on stdout and serves against `<dir>` until killed.
 It is not a production control-plane service and is expected to be replaced by whatever transport
 and endpoint design issue #1366 settles on.
+
+## Root disks (`vivid_disk`, `ext4_writer`)
+
+`build_root_disk` has two writers behind `RootDiskOptions.writer`: the e2fsprogs tools over a
+staged tree (the default), and `ext4_writer`, which lays the file system out itself. They give the
+same tree and other bytes, and `root_disk_key` carries the choice. A change to what the native
+writer lays out changes the bytes under one key: change the `native-ext4-v2` tag with it.
+
+What holds the native writer:
+
+- `e2fsck -fn` on most of the disks its tests build. It is necessary and not enough: it reads an attribute
+  block entry by entry where the kernel searches it in sorted order, and it checks a hash tree's
+  ranges without looking a name up through it. The order of a block's attributes is held by a
+  unit test, and the directory hash by one against `debugfs`.
+- `debugfs -R "dx_hash -h 4 -s <uuid> <name>"` is the unsigned half-MD4. This `debugfs` (1.47.0)
+  does not know the name `half_md4_unsigned` and prints another hash for it without an error.
+- `debugfs ea_get` returns a POSIX ACL with id 0 where an entry has none; `getxattr` gives
+  0xffffffff there.
+- A relative path that climbs above the current directory by more components than the place it
+  is resolved from has leads to the same file from both, so a test of relative paths needs a
+  directory deeper than the current one.
+- `benches/root_disk_control.rs` runs both writers in one invocation; its record is in
+  `BENCHMARKS.md`.

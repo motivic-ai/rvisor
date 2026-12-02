@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use rvisor_protocol::{
-    DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_FRAME_VERSION, FrameHeader, JobId, LeaderTerm, LeaseTerm,
-    MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS, PROTOCOL_VERSION, PlacementEpoch,
+    DEFAULT_EXEC_TIMEOUT_MS, FrameHeader, JobId, LeaderTerm, LeaseTerm, MAX_EXEC_ENTRIES,
+    MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS, PROTOCOL_VERSION, PlacementEpoch,
     WardenControlMessage, WardenExec, WardenExecResult, WireError, WorkerExecRequest,
     WorkerExecResponse, WorkerMessage,
 };
@@ -47,10 +47,13 @@ fn exec_round_trips_and_signs_placement_replay_and_arguments() {
     let msg = WorkerMessage::ExecRequest(req.clone());
     let bytes = msg.encode_frame_with_version(PROTOCOL_VERSION, 73).unwrap();
     assert_eq!(WorkerMessage::decode_frame(&bytes).unwrap().1, msg);
-    assert_eq!(
-        msg.encode_frame_with_version(DEFAULT_FRAME_VERSION, 73),
-        Err(WireError::UnsupportedVersion(DEFAULT_FRAME_VERSION))
-    );
+    assert_eq!(msg.encode_frame(73).unwrap(), bytes);
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            msg.encode_frame_with_version(old_ver, 73),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
 
     let mac = msg.peer_auth_input().unwrap();
     let mut changed = req.clone();
@@ -100,10 +103,13 @@ fn warden_result_preserves_binary_stdout_and_bounds_each_stream() {
         WardenControlMessage::decode_frame(&bytes).unwrap().1,
         result
     );
-    assert_eq!(
-        result.encode_frame_with_version(DEFAULT_FRAME_VERSION, 4),
-        Err(WireError::UnsupportedVersion(DEFAULT_FRAME_VERSION))
-    );
+    assert_eq!(result.encode_frame(4).unwrap(), bytes);
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            result.encode_frame_with_version(old_ver, 4),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
     let too_large = WardenControlMessage::ExecResult(WardenExecResult::Exited {
         exit_code: 0,
         stdout: vec![],

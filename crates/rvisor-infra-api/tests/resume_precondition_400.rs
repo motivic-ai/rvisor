@@ -165,6 +165,12 @@ impl Stack {
     }
 
     fn place_and_stop(&self, job_id: JobId, epoch: u64, manifest: Digest) {
+        self.place(job_id, epoch);
+        self.shared.record_manifest_owner(job_id, manifest).unwrap();
+        self.exit(job_id, epoch, ExitReason::Moved);
+    }
+
+    fn place(&self, job_id: JobId, epoch: u64) {
         let term = LeaderTerm(1);
         self.shared
             .append_placement(
@@ -178,13 +184,16 @@ impl Stack {
                     epoch: PlacementEpoch(epoch),
                     network_id: 0,
                     egress_block: 0,
+                    placed_at_unix_ms: 0,
                 },
             )
             .unwrap();
-        self.shared.record_manifest_owner(job_id, manifest).unwrap();
+    }
+
+    fn exit(&self, job_id: JobId, epoch: u64, reason: ExitReason) {
         self.shared
             .append_exit(
-                term,
+                LeaderTerm(1),
                 ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
@@ -192,8 +201,10 @@ impl Stack {
                     attempt: Attempt(1),
                     epoch: PlacementEpoch(epoch),
                     exit_code: 0,
-                    reason: ExitReason::Moved,
+                    reason,
                     exited_at_unix_ms: 2_000 + epoch,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .unwrap();
@@ -249,8 +260,7 @@ fn job_id_of(body: &str) -> JobId {
     let needle = r#""job_id":""#;
     let start = body.find(needle).expect("job_id in response") + needle.len();
     let end = body[start..].find('"').unwrap() + start;
-    let (shard, seq) = body[start..end].split_once(':').unwrap();
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+    body[start..end].parse::<JobId>().expect("job id text")
 }
 
 #[test]
@@ -286,15 +296,16 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
                         exit_code: 0,
                         reason: ExitReason::Killed,
                         exited_at_unix_ms: 3_000,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                 )
                 .unwrap();
         });
 
     let resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}:{}","manifest_digest":"{}","request_id":"00000000000000000000000000000402"}}"#,
-        job_id.shard,
-        job_id.sequence,
+        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000402"}}"#,
+        job_id,
         hex(&m1),
     );
     let (status, body) = stack.post("/v1/sandboxes", &resume_body);
@@ -302,10 +313,7 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
 
     // The cancelled sandbox must remain exited with reason=killed.
-    let (status, view) = stack.get(&format!(
-        "/v1/sandboxes/{}:{}",
-        job_id.shard, job_id.sequence
-    ));
+    let (status, view) = stack.get(&format!("/v1/sandboxes/{}", job_id));
     assert_eq!(status, 200, "{view}");
     assert!(view.contains(r#""state":"exited""#), "{view}");
     assert!(view.contains(r#""reason":"killed""#), "{view}");
@@ -364,6 +372,7 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                         epoch: PlacementEpoch(2),
                         network_id: 0,
                         egress_block: 0,
+                        placed_at_unix_ms: 0,
                     },
                 )
                 .unwrap();
@@ -380,15 +389,16 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                         exit_code: 0,
                         reason: ExitReason::Moved,
                         exited_at_unix_ms: 3_200,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                 )
                 .unwrap();
         });
 
     let stale_resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}:{}","manifest_digest":"{}","request_id":"00000000000000000000000000000412"}}"#,
-        job_id.shard,
-        job_id.sequence,
+        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000412"}}"#,
+        job_id,
         hex(&m1),
     );
     let (status, body) = stack.post("/v1/sandboxes", &stale_resume_body);
@@ -401,4 +411,58 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
     assert_eq!(q.incarnation, 2);
     assert_eq!(q.last_snapshot, Some(m2));
     assert_eq!(q.exit.unwrap().reason, ExitReason::Moved);
+}
+
+/// The API reads a running sandbox, and the sandbox ends for good before the resume reaches
+/// the log. The log decides: the resume is refused and nothing starts under the old id.
+#[test]
+fn a_terminal_exit_that_lands_while_a_resume_is_on_its_way_wins() {
+    let stack = Stack::start();
+    let (status, body) = stack.post(
+        "/v1/sandboxes",
+        r#"{"request_id":"00000000000000000000000000000421"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let job_id = job_id_of(&body);
+    stack.place(job_id, 1);
+
+    let shared_for_hook = stack.shared.clone();
+    stack
+        .proxy
+        .as_ref()
+        .unwrap()
+        .arm_before_resume_append(move || {
+            shared_for_hook
+                .append_exit(
+                    LeaderTerm(1),
+                    ExitRecord {
+                        record_version: RECORD_VERSION,
+                        job_id,
+                        worker_id: 7,
+                        attempt: Attempt(1),
+                        epoch: PlacementEpoch(1),
+                        exit_code: 0,
+                        reason: ExitReason::Killed,
+                        exited_at_unix_ms: 3_000,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
+                    },
+                )
+                .unwrap();
+        });
+
+    let (status, body) = stack.post(
+        "/v1/sandboxes",
+        &format!(
+            r#"{{"mode":"resume","job_id":"{job_id}","request_id":"00000000000000000000000000000422"}}"#
+        ),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
+
+    let (status, view) = stack.get(&format!("/v1/sandboxes/{job_id}"));
+    assert_eq!(status, 200, "{view}");
+    assert!(view.contains(r#""state":"exited""#), "{view}");
+    assert!(view.contains(r#""reason":"killed""#), "{view}");
+    assert_eq!(stack.shared.query_job(job_id).incarnation, 1);
 }

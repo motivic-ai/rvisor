@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use rvisor_protocol::{JobId, WorkerId};
+use rvisor_protocol::{JobId, WorkerId, format_worker_id};
 
 use crate::filter::AffinityTier;
 use crate::stages::FilterReject;
@@ -262,15 +262,14 @@ impl BatchDecisionTrace {
                 s.push(',');
             }
             let chosen = match r.chosen_worker_id {
-                Some(wid) => wid.to_string(),
+                Some(wid) => format!("\"{}\"", format_worker_id(wid)),
                 None => "null".to_owned(),
             };
             let sr = r.stage_rejections;
             s.push_str(&format!(
-                "{{\"request_index\":{},\"job_id\":\"{}:{}\",\"candidates_evaluated\":{},\"stage_rejections\":{{\"page_size\":{},\"va_width\":{},\"draining\":{},\"shape_class\":{},\"job_tier\":{},\"capacity\":{},\"excluded\":{},\"region_pinned\":{},\"other_filter\":{}}},\"chosen_worker_id\":{},\"affinity_tier\":\"{}\",\"score\":{},\"fallback_reason\":\"{}\"}}",
+                "{{\"request_index\":{},\"job_id\":\"{}\",\"candidates_evaluated\":{},\"stage_rejections\":{{\"page_size\":{},\"va_width\":{},\"draining\":{},\"shape_class\":{},\"job_tier\":{},\"capacity\":{},\"excluded\":{},\"region_pinned\":{},\"other_filter\":{}}},\"chosen_worker_id\":{},\"affinity_tier\":\"{}\",\"score\":{},\"fallback_reason\":\"{}\"}}",
                 r.request_index,
-                r.job_id.shard,
-                r.job_id.sequence,
+                r.job_id,
                 r.candidates_evaluated,
                 sr.page_size,
                 sr.va_width,
@@ -545,10 +544,15 @@ mod tests {
 
         let json = trace.to_json();
         assert!(json.contains("\"plugin_name\":\"pack\""));
+        assert!(json.contains("\"job_id\":\"job-000g000000000007\""));
+        assert_eq!(
+            "job-000g000000000007".parse::<JobId>().ok(),
+            Some(JobId::new(1, 7))
+        );
         assert!(json.contains("\"fuel_consumed\":4200"));
         assert!(json.contains("\"affinity_tier\":\"vpc\""));
         assert!(json.contains("\"job_tier\":1"));
-        assert!(json.contains("\"chosen_worker_id\":42"));
+        assert!(json.contains("\"chosen_worker_id\":\"worker-000000000001a\""));
 
         // Trailing bytes rejected.
         let mut with_trailing = bin.clone();

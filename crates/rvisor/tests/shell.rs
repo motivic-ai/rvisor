@@ -339,7 +339,7 @@ fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
     let stack = Stack::start();
     // A create that does not wait for the sandbox to be ready can return before it is
     // placed, and an attach then is refused; `rvisor shell` waits.
-    let id = rvisor_sdk::format_job_id(create(&stack, false));
+    let id = (create(&stack, false)).to_string();
     let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
     assert_eq!(status, Some(1));
     assert!(stderr.contains("409"), "{stderr}");
@@ -379,14 +379,14 @@ fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
     let (status, stdout, stderr) = run_piped(&stack, &["attach", &id], b"");
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(stdout, [&said[..], b"sim$ "].concat());
-    let (status, _, _) = run_piped(&stack, &["attach", "9:999"], b"");
+    let (status, _, _) = run_piped(&stack, &["attach", "job-004g0000000000z7"], b"");
     assert_eq!(status, Some(3));
 }
 
 #[test]
 fn attach_with_kill_on_close_ends_the_sandbox_when_the_client_dies() {
     let stack = Stack::start();
-    let id = rvisor_sdk::format_job_id(create(&stack, true));
+    let id = (create(&stack, true)).to_string();
     let pty = Pty::open(24, 80);
     let screen = pty.screen();
     let mut child = pty.spawn(&mut stack.rvisor(&["attach", &id, "--kill-on-close"]));
@@ -467,7 +467,7 @@ fn tilde_dot_at_the_start_of_a_line_leaves_and_tilde_tilde_sends_a_tilde() {
 #[test]
 fn tilde_dot_detaches_an_attach_and_leaves_the_sandbox_running() {
     let stack = Stack::start();
-    let id = rvisor_sdk::format_job_id(create(&stack, true));
+    let id = (create(&stack, true)).to_string();
     let mut pty = Pty::open(24, 80);
     let before = pty.termios();
     let screen = pty.screen();
@@ -487,7 +487,7 @@ fn tilde_dot_detaches_an_attach_and_leaves_the_sandbox_running() {
 #[test]
 fn refused_console_requests_are_retried_or_explained() {
     let stack = Stack::start();
-    let id = rvisor_sdk::format_job_id(create(&stack, true));
+    let id = (create(&stack, true)).to_string();
 
     stack.sim.refuse_console(2, 503, "worker_unavailable");
     let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");

@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
-    JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch, ReadyOutcome,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot, WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch,
+    ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot,
+    WorkerMessage,
 };
 use rvisor_worker::{EgressUplinkMode, NetConfig, WorkerConfig};
 use rvisor_worker_switch::{AddressConfig, IpCidr, SharedMemNicPort, format_sandbox_internal_name};
@@ -531,7 +532,7 @@ impl ControlPlane {
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
         cp.send(
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 3,
+                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                 worker_id: 41,
                 lease_term: cp.lease_term,
                 lease_duration_ms: 120_000,
@@ -545,7 +546,9 @@ impl ControlPlane {
     }
 
     fn send(&mut self, msg: &WorkerMessage, corr: u64) {
-        let frame = msg.encode_frame_with_version(3, corr).unwrap();
+        let frame = msg
+            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+            .unwrap();
         self.conn.write_all(&frame).expect("write to worker");
     }
 
@@ -593,9 +596,11 @@ impl ControlPlane {
                         fence_margin_ms: 5_000,
                         accepted: true,
                     });
-                    let _ = self
-                        .conn
-                        .write_all(&resp.encode_frame_with_version(3, corr).unwrap());
+                    let _ = self.conn.write_all(
+                        &resp
+                            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+                            .unwrap(),
+                    );
                 }
                 Ok((_, WorkerMessage::ExitReport(rep))) => {
                     let ack = WorkerMessage::ExitAck {
@@ -603,9 +608,10 @@ impl ControlPlane {
                         attempt: rep.record.attempt,
                         epoch: rep.record.epoch,
                     };
-                    let _ = self
-                        .conn
-                        .write_all(&ack.encode_frame_with_version(3, 0).unwrap());
+                    let _ = self.conn.write_all(
+                        &ack.encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 0)
+                            .unwrap(),
+                    );
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return,
@@ -674,12 +680,15 @@ impl ControlPlane {
             epoch: PlacementEpoch(1),
             source,
             mode,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
@@ -1230,7 +1239,7 @@ fn attach_stage_us(trace: &Path, shard: u16) -> Vec<f64> {
         let (Some(stage), Some(job), Some(ns)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
-        if !job.starts_with(&format!("{shard}:")) {
+        if !job.parse::<JobId>().is_ok_and(|id| id.shard == shard) {
             continue;
         }
         let ns: u64 = ns.parse().unwrap_or(0);

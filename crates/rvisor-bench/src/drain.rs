@@ -21,9 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, DrainRequest, ExitReason, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage, negotiate_protocol_version,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse,
+    LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason,
+    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage,
+    negotiate_protocol_version,
 };
 
 use crate::null_worker::{NullWorkerConfig, NullWorkerState, OutboundFrame};
@@ -546,12 +547,15 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 0,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         });
     }
 
@@ -1239,12 +1243,15 @@ fn run_mock_drain_cp(
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: spawn_deadline_unix_ms,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         });
     }
     send_worker_frame(
@@ -1359,12 +1366,15 @@ fn run_mock_drain_cp(
                 epoch: PlacementEpoch(1),
                 source: SpawnSource::ColdBoot { spec: spec_blob },
                 mode: SpawnMode::Resume,
+                runtime: JobRuntime::Rvisor,
                 limits: JobLimits {
                     cpu_millis: 100,
                     memory_mib: 64,
                 },
                 deadline_unix_ms: spawn_deadline_unix_ms,
                 tenant_id: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             }],
         }),
     )?;

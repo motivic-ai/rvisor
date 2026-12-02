@@ -47,8 +47,7 @@ pub const CURRENT_SHARD_SM_VERSION: ShardStateMachineVersion = SHARD_SM_VERSION_
 pub struct ShardCapabilities {
     /// Highest state-machine version supported by this replica's binary.
     pub supported_version: ShardStateMachineVersion,
-    /// Active state-machine version gated by the minimum across all current voters
-    /// (or the configured version for a single-node [`ShardLog`]).
+    /// The state-machine version this replica runs at.
     pub effective_version: ShardStateMachineVersion,
 }
 
@@ -1082,8 +1081,9 @@ impl ShardLog {
     /// - Refuses requests (including retries) when `now_unix_ms > deadline_unix_ms`.
     /// - For `CreateMode::Create`, allocates a monotonic shard-local `JobId { shard, sequence }`
     ///   independent of `log_index`.
-    /// - For `CreateMode::Resume`, rejects shard mismatches and already-live jobs, and
-    ///   re-activates stopped/exited jobs while preserving `JobId` and `next_epoch`.
+    /// - For `CreateMode::Resume`, rejects shard mismatches, already-live jobs and jobs whose
+    ///   last exit is not a stop, and re-activates a stopped job while preserving `JobId` and
+    ///   `next_epoch`.
     pub fn append_create(
         &mut self,
         leader_term: LeaderTerm,
@@ -1093,7 +1093,6 @@ impl ShardLog {
         let validated = validate_create_against(
             self.shard_id,
             self.leader_term,
-            self.state_machine_version,
             self.next_sequence,
             self.log_index,
             |req_id| self.dedup.get(req_id).copied(),
@@ -1195,6 +1194,7 @@ impl ShardLog {
             network_id,
             egress_block,
             attempt,
+            placed_at_unix_ms: 0,
         };
         self.append_placement(leader_term, intent).map(|o| o.record)
     }
@@ -2211,7 +2211,7 @@ impl ShardLog {
         let mut job_entries: Vec<&JobEntry> = self.jobs.values().collect();
         job_entries.sort_unstable_by_key(|e| e.job_id);
 
-        let estimated_payload = 44 + dedup_entries.len() * 34 + job_entries.len() * 320;
+        let estimated_payload = 44 + dedup_entries.len() * 34 + job_entries.len() * 384;
         let mut out = Vec::with_capacity(SNAPSHOT_HEADER_LEN + estimated_payload);
         out.resize(SNAPSHOT_HEADER_LEN, 0);
 
@@ -2373,7 +2373,6 @@ fn check_leader_term_against(current: LeaderTerm, got: LeaderTerm) -> Result<(),
 fn validate_create_against<'a, D, J>(
     shard_id: ShardId,
     current_term: LeaderTerm,
-    state_machine_version: ShardStateMachineVersion,
     next_sequence: u64,
     log_index: u64,
     dedup_get: D,
@@ -2438,15 +2437,6 @@ where
                 return Err(LogError::InvalidJobId(target));
             }
             let existing = job_get(target.sequence).ok_or(LogError::JobNotFound(target))?;
-            if (request.expected_incarnation != 0 || request.flags.resume_require_stopped())
-                && state_machine_version < SHARD_SM_VERSION_V2
-            {
-                return Err(LogError::UnsupportedCapability {
-                    feature: "resume_precondition",
-                    required: SHARD_SM_VERSION_V2,
-                    effective: state_machine_version,
-                });
-            }
             if existing.state.is_live() {
                 return Err(LogError::JobAlreadyLive(target));
             }
@@ -2474,10 +2464,12 @@ where
                     last_exit_reason: existing.last_exit.map(|e| e.reason),
                 });
             }
-            if request.flags.resume_require_stopped()
-                && !existing
-                    .last_exit
-                    .is_some_and(|e| e.reason == ExitReason::Moved)
+            // Only a stop is resumed: any other exit is final for this id, and its snapshots
+            // start new jobs. A stop is recorded only at state machine version 2, so before
+            // that nothing is resumed.
+            if !existing
+                .last_exit
+                .is_some_and(|e| e.reason == ExitReason::Moved)
             {
                 return Err(LogError::ResumePreconditionFailed {
                     job_id: target,
@@ -2774,7 +2766,6 @@ impl<'a> StagedBatch<'a> {
         let validated = validate_create_against(
             self.log.shard_id,
             self.log.leader_term,
-            self.log.state_machine_version,
             self.next_sequence,
             self.log_index,
             |req_id| {
@@ -3272,6 +3263,9 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         }
     }
 
@@ -3295,7 +3289,15 @@ mod tests {
                 .job_id;
             log.append_placement(
                 term,
-                PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+                PlacementRecord::assigned(
+                    job_id,
+                    10,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    1,
+                    1_001,
+                    1_000,
+                ),
             )
             .unwrap();
             let exit = ExitRecord {
@@ -3307,6 +3309,8 @@ mod tests {
                 exit_code: 0,
                 reason: *reason,
                 exited_at_unix_ms: 1_002,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             let log_res = log.append_exit_with_result(term, exit, *result);
             match expected {
@@ -3342,6 +3346,7 @@ mod tests {
                             PlacementEpoch(1),
                             1,
                             1_001,
+                            1_000,
                         ),
                     )
                     .unwrap();
@@ -3354,6 +3359,8 @@ mod tests {
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: 1_002,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 stop_log
                     .append_exit_with_result(term, stop_exit, None)
@@ -3400,7 +3407,15 @@ mod tests {
                 .job_id;
             log.append_placement(
                 term,
-                PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+                PlacementRecord::assigned(
+                    job_id,
+                    10,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    1,
+                    1_001,
+                    1_000,
+                ),
             )
             .unwrap();
             let first = ExitRecord {
@@ -3412,6 +3427,8 @@ mod tests {
                 exit_code: -9,
                 reason: ExitReason::Killed,
                 exited_at_unix_ms: 1_002,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             assert!(matches!(
                 log.append_exit_with_result(term, first, None).unwrap(),
@@ -3453,7 +3470,7 @@ mod tests {
             .job_id;
         log.append_placement(
             term,
-            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001, 1_000),
         )
         .unwrap();
 
@@ -3466,6 +3483,8 @@ mod tests {
             exit_code: 0,
             reason: ExitReason::Moved,
             exited_at_unix_ms: 1_002,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let wrong_class = BlobId::new(
             BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),

@@ -30,6 +30,8 @@ const FILES_PER_WIDE_DIR: u64 = 8192;
 const HARD_LINK_EVERY: u64 = 512;
 const XATTR_EVERY: u64 = 1024;
 const MIN_FILES: u64 = 16;
+/// Far past any corpus worth writing, and small enough that no layout arithmetic can overflow.
+const MAX_FILES: u64 = 1 << 32;
 const PAYLOAD_FILES: u64 = 2000;
 const DEEP_LEVELS: u32 = 32;
 const KIB: u64 = 1 << 10;
@@ -102,12 +104,14 @@ pub struct CorpusManifest {
 }
 
 impl CorpusSpec {
-    /// `files-<n>` with `n` of at least 16, or `payload`.
+    /// `files-<n>` with `n` from 16 to 2^32, or `payload`.
     pub fn parse(name: &str, seed: u64) -> Option<Self> {
         let kind = match name.strip_prefix("files-") {
-            Some(n) if !n.starts_with('0') => {
-                CorpusKind::Files(n.parse().ok().filter(|n| *n >= MIN_FILES)?)
-            }
+            Some(n) if !n.starts_with('0') => CorpusKind::Files(
+                n.parse()
+                    .ok()
+                    .filter(|n| (MIN_FILES..=MAX_FILES).contains(n))?,
+            ),
             Some(_) => return None,
             None if name == "payload" => CorpusKind::Payload,
             None => return None,
@@ -540,13 +544,22 @@ mod tests {
 
     #[test]
     fn names_parse_and_round_trip() {
-        for name in ["files-1000", "files-2000000", "payload"] {
+        for name in [
+            "files-16",
+            "files-1000",
+            "files-2000000",
+            "files-4294967296",
+            "payload",
+        ] {
             assert_eq!(CorpusSpec::parse(name, 7).unwrap().name(), name);
         }
         for bad in [
             "files-",
             "files-15",
             "files-0100",
+            "files-4294967297",
+            "files-18446744073709551615",
+            "files-18446744073709551616",
             "files-x",
             "payload-2",
             "",

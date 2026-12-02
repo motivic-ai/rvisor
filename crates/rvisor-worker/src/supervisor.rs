@@ -88,8 +88,20 @@ struct SandboxControlInner {
     terminated: bool,
     closed: bool,
     stop_manifest: Option<BlobId>,
+    stop_publishing: bool,
+    stop_voided: bool,
     exit_finalized: bool,
     exit_reason: Option<ExitReason>,
+}
+
+impl SandboxControlInner {
+    /// Give up a committed stop whose exit is not recorded yet: that exit is terminal,
+    /// also when the warden ended the stopped sandbox by itself and reports `Moved`.
+    fn void_stop(&mut self) {
+        if !self.exit_finalized {
+            self.stop_voided |= self.stop_manifest.take().is_some();
+        }
+    }
 }
 
 /// Shared handle allowing `TerminateRequest`, `LeaseRenewResponse`, and
@@ -159,9 +171,8 @@ impl SandboxControl {
         }
     }
 
-    /// Initiate optional `Hello` protocol-version negotiation on a re-attached
-    /// warden (framed at v1 so older v1 wardens decode it cleanly and stay at v1
-    /// if they ignore or reject `Hello`, while v2 wardens upgrade upon `HelloAck`).
+    /// Initiate `Hello` protocol-version negotiation on a warden control session
+    /// (framed at [`MIN_SUPPORTED_PROTOCOL_VERSION`]).
     pub fn send_hello_negotiate(&self, max_version: u16) -> bool {
         let clamped_max = max_version.clamp(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION);
         self.max_negotiable_version
@@ -227,9 +238,8 @@ impl SandboxControl {
     /// still starting) and arm the hard-kill grace deadline.
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.exit_finalized {
-            guard.stop_manifest = None;
-        }
+        guard.void_stop();
+        self.changed.notify_all();
         if guard.closed || guard.exit_finalized {
             return TerminateDelivery::AlreadyGone;
         }
@@ -275,9 +285,8 @@ impl SandboxControl {
     pub fn mark_force_fence_killed(&self) {
         self.force_fence_killed.store(true, Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.exit_finalized {
-            guard.stop_manifest = None;
-        }
+        guard.void_stop();
+        self.changed.notify_all();
         if guard.closed || guard.exit_finalized {
             return;
         }
@@ -402,19 +411,46 @@ impl SandboxControl {
         self.changed.notify_all();
     }
 
-    /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0), attach `manifest`
-    /// to be carried on the resulting [`ExitReason::Moved`] report, and mark its coming
-    /// forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
+    /// A `Stop`/`Move` snapshot committed: attach `manifest` to the sandbox's coming exit,
+    /// which is then recorded as [`ExitReason::Moved`] (the job continues from the
+    /// manifest), and hold that record back until [`Self::finish_stop`]. The warden ends a
+    /// stopped sandbox by itself after its hold, which can be before the commit is published.
     /// Returns `false`, changing nothing, if the sandbox is already being terminated
     /// or is gone: that exit is someone else's and must not be rewritten.
-    pub fn stop_after_snapshot(&self, manifest: BlobId) -> bool {
+    pub fn begin_stop(&self, manifest: BlobId) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed || guard.terminated {
             return false;
         }
         guard.stop_manifest = Some(manifest);
-        self.terminate_locked(&mut guard, 0);
+        guard.stop_publishing = true;
         true
+    }
+
+    /// The commit of a stop begun with [`Self::begin_stop`] is published: let its exit be
+    /// recorded, and kill the sandbox (grace 0) unless the warden has already ended it.
+    /// Returns `false` if a terminate or a fence took the exit meanwhile.
+    pub fn finish_stop(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop_publishing = false;
+        self.changed.notify_all();
+        if guard.stop_manifest.is_none() {
+            return false;
+        }
+        if !guard.closed {
+            self.terminate_locked(&mut guard, 0);
+        }
+        true
+    }
+
+    /// Wait while a committed stop is being published, so its exit is not recorded first.
+    /// A terminate or a fence that takes the exit ends the wait.
+    pub(crate) fn wait_stop_published(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .changed
+            .wait_while(guard, |g| g.stop_publishing && g.stop_manifest.is_some())
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     /// Give up on a stop whose exit did not arrive in time: unless the exit is
@@ -423,7 +459,7 @@ impl SandboxControl {
     pub fn abandon_stop(&self, finish_wait: Duration) -> Option<ExitReason> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.exit_finalized {
-            guard.stop_manifest = None;
+            guard.void_stop();
             return None;
         }
         let (guard, _) = self
@@ -447,6 +483,9 @@ impl SandboxControl {
         {
             record.reason = ExitReason::Moved;
             return (!manifest.is_zero()).then_some(manifest);
+        }
+        if guard.stop_voided && record.reason == ExitReason::Moved {
+            record.reason = ExitReason::Killed;
         }
         None
     }
@@ -1144,8 +1183,8 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         is_image_build: matches!(spec.item.source, SpawnSource::ImageBuild { .. }),
     };
 
-    // Upgrade fresh rvisor wardens above DEFAULT_FRAME_VERSION (e.g. v2 -> v3 for
-    // ConsoleResize) via v1-framed Hello; older wardens ignore it or reply with their max.
+    // Negotiate up to max_warden_protocol_version via Hello when above the initial
+    // session frame version.
     if active_rec.runtime == JobRuntime::Rvisor
         && spec.max_warden_protocol_version > spec.warden_protocol_version
     {
@@ -1816,6 +1855,8 @@ fn synthesized_exit(
         attempt: active.attempt,
         exit_code,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -1880,6 +1921,8 @@ mod tests {
             attempt: active.attempt,
             exit_code: 37,
             exited_at_unix_ms: 1_700_000_123_456,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         let server = thread::spawn(move || {
@@ -2020,7 +2063,13 @@ mod tests {
             attempt: Attempt(1),
             exit_code: 9,
             exited_at_unix_ms: 0,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
+    }
+
+    fn stop_after_snapshot(control: &SandboxControl, manifest: BlobId) -> bool {
+        control.begin_stop(manifest) && control.finish_stop()
     }
 
     fn sample_stop_manifest() -> BlobId {
@@ -2037,7 +2086,7 @@ mod tests {
     fn stop_after_snapshot_leaves_an_earlier_terminate_alone() {
         let control = SandboxControl::new();
         let _ = control.request_terminate(5_000);
-        assert!(!control.stop_after_snapshot(sample_stop_manifest()));
+        assert!(!stop_after_snapshot(&control, sample_stop_manifest()));
         let mut rec = killed_record();
         assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
@@ -2046,7 +2095,7 @@ mod tests {
     #[test]
     fn terminate_after_stop_after_snapshot_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(sample_stop_manifest()));
+        assert!(stop_after_snapshot(&control, sample_stop_manifest()));
         assert_eq!(
             control.request_terminate(1_000),
             TerminateDelivery::Delivered
@@ -2059,7 +2108,7 @@ mod tests {
     #[test]
     fn terminate_after_close_before_finalize_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(sample_stop_manifest()));
+        assert!(stop_after_snapshot(&control, sample_stop_manifest()));
         control.mark_closed();
         assert_eq!(
             control.request_terminate(1_000),
@@ -2073,14 +2122,14 @@ mod tests {
     #[test]
     fn force_fence_kill_after_stop_after_snapshot_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(sample_stop_manifest()));
+        assert!(stop_after_snapshot(&control, sample_stop_manifest()));
         control.mark_force_fence_killed();
         let mut rec = killed_record();
         assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
 
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(sample_stop_manifest()));
+        assert!(stop_after_snapshot(&control, sample_stop_manifest()));
         control.mark_closed();
         control.mark_force_fence_killed();
         let mut rec = killed_record();
@@ -2089,10 +2138,88 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_whose_warden_ended_by_itself_while_the_commit_was_published_keeps_its_manifest() {
+        let manifest = sample_stop_manifest();
+        let control = SandboxControl::new();
+        assert!(control.begin_stop(manifest));
+        control.mark_closed();
+        assert!(control.finish_stop());
+        let mut rec = ExitRecord {
+            reason: ExitReason::Moved,
+            ..killed_record()
+        };
+        assert_eq!(control.finalize_exit(&mut rec), Some(manifest));
+        assert_eq!(rec.reason, ExitReason::Moved);
+    }
+
+    #[test]
+    fn the_exit_of_a_stop_is_not_recorded_while_its_commit_is_published() {
+        let control = Arc::new(SandboxControl::new());
+        assert!(control.begin_stop(sample_stop_manifest()));
+        control.mark_closed();
+        let (tx, rx) = mpsc::channel();
+        let waiter = {
+            let control = Arc::clone(&control);
+            thread::spawn(move || {
+                control.wait_stop_published();
+                tx.send(()).unwrap();
+            })
+        };
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert!(control.finish_stop());
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn a_terminate_or_a_fence_while_the_commit_is_published_takes_the_exit() {
+        for (fence, closed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let control = Arc::new(SandboxControl::new());
+            assert!(control.begin_stop(sample_stop_manifest()));
+            if closed {
+                control.mark_closed();
+            }
+            let (tx, rx) = mpsc::channel();
+            let waiter = {
+                let control = Arc::clone(&control);
+                thread::spawn(move || {
+                    control.wait_stop_published();
+                    tx.send(()).unwrap();
+                })
+            };
+            if fence {
+                control.mark_force_fence_killed();
+            } else {
+                let _ = control.request_terminate(1_000);
+            }
+            rx.recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("exit still held: fence={fence} closed={closed}"));
+            waiter.join().unwrap();
+            assert!(!control.finish_stop(), "fence={fence} closed={closed}");
+            // The warden's own record of a stopped sandbox it ended says `Moved`.
+            for reason in [ExitReason::Moved, ExitReason::Killed] {
+                let mut rec = ExitRecord {
+                    reason,
+                    ..killed_record()
+                };
+                assert_eq!(control.finalize_exit(&mut rec), None);
+                assert_eq!(
+                    rec.reason,
+                    ExitReason::Killed,
+                    "fence={fence} closed={closed}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn terminate_after_finalize_returns_already_gone() {
         let manifest = sample_stop_manifest();
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(manifest));
+        assert!(stop_after_snapshot(&control, manifest));
         let mut rec = killed_record();
         assert_eq!(control.finalize_exit(&mut rec), Some(manifest));
         assert_eq!(rec.reason, ExitReason::Moved);
@@ -2106,14 +2233,14 @@ mod tests {
     fn abandoned_stop_records_the_late_exit_as_killed() {
         let manifest = sample_stop_manifest();
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(manifest));
+        assert!(stop_after_snapshot(&control, manifest));
         assert_eq!(control.abandon_stop(Duration::from_millis(1)), None);
         let mut rec = killed_record();
         assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
 
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(manifest));
+        assert!(stop_after_snapshot(&control, manifest));
         let mut rec = killed_record();
         assert_eq!(control.finalize_exit(&mut rec), Some(manifest));
         control.mark_exited(rec.reason);
@@ -2135,7 +2262,7 @@ mod tests {
 
         // Non-kill exit (e.g. guest Exited on its own during stop) does not get manifest.
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot(sample_stop_manifest()));
+        assert!(stop_after_snapshot(&control, sample_stop_manifest()));
         let mut rec = ExitRecord {
             reason: ExitReason::Exited,
             exit_code: 0,

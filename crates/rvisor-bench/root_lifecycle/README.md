@@ -28,6 +28,7 @@ new directory under `TMPDIR` (a socket path has to stay short) and is removed at
 
 Tests: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s crates/rvisor-bench/root_lifecycle`.
 The driver's tests run the real probe against directory trees and need Linux; elsewhere they skip.
+`cargo xtask e2e` runs them too, which is how CI does.
 
 ## The corpus and the image (`layout.py`)
 
@@ -35,8 +36,10 @@ The trees are storage's: `rvisor-image`'s `root-disk-corpus` example writes a ro
 and a manifest (`rvisor-root-disk-corpus/1`) for `files-<n>` and `payload`, and this workload reads
 only that manifest: the first, middle and last file and the sample, each with path, size, SHA-256,
 mode, owner, time and link count. Where the manifest also gives a file's second name (`link_name`)
-and a symlink (`symlink`), those are checked too, the two names for being one inode; where it does
-not, the row says `unavailable`.
+and a symlink (`symlink`), those are checked too: the two names for being one inode, the symlink
+for its target text and, when it leads to a file the manifest describes, for that file's content
+read through it. Where the manifest does not give them, the row says `unavailable`. The file the
+symlink leads to is never one of the files a repeat changes.
 
 A corpus holds nothing a guest can run, so `layout.py` writes an OCI image layout of two layers:
 the corpus tar, byte for byte, as the first (its layer digest is the manifest's `tar_sha256`, and a
@@ -50,13 +53,13 @@ size needs.
 |---|---|---|
 | create a sandbox from the image and run the probe once | `create`, `create_to_first_exec` | the probe answers |
 | read the first, middle and last file | `first_corpus_bytes` | content digest, mode, owner, size, link count and time against the manifest |
-| read every file the manifest describes | `sample` | the same, the symlink's target, and that a file's two names are one inode |
+| read every file the manifest describes | `sample` | the same, the symlink's target and the content read through it, and that a file's two names are one inode |
 | create, write, flush, append, read back and remove a file in `/` | | `root_is_writable`, with the root's line of the guest's mount table; a read-only root is a failed row |
 | a new file, an unlink, a rename, a partial overwrite, a hardlink, a mode and time change, on five described files that are plain, writable and not one of the corpus's one-off names | `mutate` | `parent_has_its_changes`: the state the client expects for every touched path. The client has no file content, so for the partial overwrite the probe checks the bytes on both sides of it and reports the new digest, which the clones are then held to |
 | `snapshot(mode="fork")`, the parent keeps running | `snapshot_fork` | |
-| two clones from that snapshot | `restore`, `restore_to_first_exec` | `clone_has_parent_tree` (the sample and the changes), `root_is_writable` |
+| two clones from that snapshot | `restore`, `restore_to_first_exec` | `clone_has_parent_tree` (the sample and the changes; one inode for the corpus's two names and for the two the hardlink step left), `root_is_writable` |
 | a second set of changes in clone A | | `clone_a_has_its_changes`; `unchanged_by_sibling_writes` in the parent and in clone B |
-| `snapshot(mode="stop")` of the parent, one restore from it | `snapshot_stop`, `restore` | `stop_restore_has_parent_tree`, `root_is_writable` |
+| `snapshot(mode="stop")` of the parent, one restore from it | `snapshot_stop`, `restore` | `stop_restore_has_parent_tree` (as for a clone, the inodes included), `root_is_writable` |
 
 The probe starts two processes per file it describes, so `sample` and the checks time the guest's
 process starts as much as its disk; the phases to read across layouts are the SDK calls and
