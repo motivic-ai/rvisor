@@ -67,7 +67,7 @@ pub const DENTRY_FLAG_PARENT_PINNED: u32 = 1 << 31;
 /// or replaced by `rename`, preventing a racing `create` from inserting children into a
 /// dead directory (Hazard O:D2.4).
 pub const DIR_STATE_DEAD: u32 = 1 << 0;
-// Upper 24 bits of `DentryDirState::flags` count in-flight backing creates in that directory.
+// Upper 24 bits of `DentryDirState::flags` count in-flight backing mutations in that directory.
 const DIR_STATE_PENDING_UNIT: u32 = 1 << 8;
 const DIR_STATE_PENDING_MASK: u32 = !0xFF;
 
@@ -899,26 +899,28 @@ type DeadDentryTriple = (Handle<Dentry>, Handle<FrozenStr>, Handle<Inode>);
 type RenameCleanup = (Option<Handle<FrozenStr>>, Option<DeadDentryTriple>);
 
 /// Result of [`Filesystem::precheck_rename_for_backing`].
-enum RenamePrecheck {
+enum RenamePrecheck<'a> {
     /// Proceed with `rename_entry_in_backing(old_parent_ino, ..., new_parent_ino, ...)`.
-    Proceed(u64, u64),
+    Proceed(u64, u64, PendingRenameGuard<'a>),
     /// POSIX self-rename or same-inode no-op: return `Ok(())` without mutating backing or cache.
     Noop,
-    /// Destination `(new_dir, new_name)` has a backing create in flight; wait outside locks and retry.
-    WaitPending,
+    /// Source `(old_dir, old_name)` has a backing mutation in flight; wait outside locks and retry.
+    WaitOld,
+    /// Destination `(new_dir, new_name)` has a backing mutation in flight; wait outside locks and retry.
+    WaitNew,
 }
 
-type PendingCreateEntry = (Handle<Dentry>, Box<[u8]>);
+type PendingNameEntry = (Handle<Dentry>, Box<[u8]>);
 
 #[derive(Default)]
-struct PendingCreates {
+struct PendingNames {
     // Leaf lock (never acquires LockLevel::*).
-    entries: Mutex<Vec<PendingCreateEntry>>,
+    entries: Mutex<Vec<PendingNameEntry>>,
     cv: Condvar,
 }
 
-impl PendingCreates {
-    fn has(entries: &[PendingCreateEntry], parent: Handle<Dentry>, name: &[u8]) -> bool {
+impl PendingNames {
+    fn has(entries: &[PendingNameEntry], parent: Handle<Dentry>, name: &[u8]) -> bool {
         entries.iter().any(|(p, n)| *p == parent && &**n == name)
     }
 
@@ -950,21 +952,21 @@ impl PendingCreates {
     }
 }
 
-struct PendingCreateGuard<'a> {
+struct PendingNameGuard<'a> {
     fs: &'a Filesystem,
     parent: Handle<Dentry>,
     name: &'a [u8],
     active: bool,
 }
 
-impl<'a> PendingCreateGuard<'a> {
+impl<'a> PendingNameGuard<'a> {
     fn enter(
         fs: &'a Filesystem,
         parent_guard: &mut RowWriteGuard<'_, Dentry>,
         name: &'a [u8],
     ) -> Self {
         let parent = parent_guard.handle();
-        fs.pending_creates
+        fs.pending_names
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -984,13 +986,13 @@ impl<'a> PendingCreateGuard<'a> {
         }
         self.active = false;
         if let Some(g) = locked {
-            self.fs.pending_creates.remove(self.parent, self.name);
+            self.fs.pending_names.remove(self.parent, self.name);
             g.write(&self.fs.dir_state).flags -= DIR_STATE_PENDING_UNIT;
         } else if let Some(mut g) = self.fs.dentry_lock.write(&self.fs.dentries, self.parent) {
-            self.fs.pending_creates.remove(self.parent, self.name);
+            self.fs.pending_names.remove(self.parent, self.name);
             g.write(&self.fs.dir_state).flags -= DIR_STATE_PENDING_UNIT;
         } else {
-            self.fs.pending_creates.remove(self.parent, self.name);
+            self.fs.pending_names.remove(self.parent, self.name);
         }
     }
 
@@ -999,9 +1001,55 @@ impl<'a> PendingCreateGuard<'a> {
     }
 }
 
-impl Drop for PendingCreateGuard<'_> {
+impl Drop for PendingNameGuard<'_> {
     fn drop(&mut self) {
         self.release(None);
+    }
+}
+
+struct PendingRenameGuard<'a> {
+    old: PendingNameGuard<'a>,
+    new: PendingNameGuard<'a>,
+}
+
+impl<'a> PendingRenameGuard<'a> {
+    fn enter_same_dir(
+        fs: &'a Filesystem,
+        dir_guard: &mut RowWriteGuard<'_, Dentry>,
+        old_name: &'a [u8],
+        new_name: &'a [u8],
+    ) -> Self {
+        Self {
+            old: PendingNameGuard::enter(fs, dir_guard, old_name),
+            new: PendingNameGuard::enter(fs, dir_guard, new_name),
+        }
+    }
+
+    fn enter_two_dirs(
+        fs: &'a Filesystem,
+        old_guard: &mut RowWriteGuard<'_, Dentry>,
+        old_name: &'a [u8],
+        new_guard: &mut RowWriteGuard<'_, Dentry>,
+        new_name: &'a [u8],
+    ) -> Self {
+        Self {
+            old: PendingNameGuard::enter(fs, old_guard, old_name),
+            new: PendingNameGuard::enter(fs, new_guard, new_name),
+        }
+    }
+
+    fn finish_same_dir(self, dir_guard: &mut RowWriteGuard<'_, Dentry>) {
+        self.old.finish(dir_guard);
+        self.new.finish(dir_guard);
+    }
+
+    fn finish_two_dirs(
+        self,
+        old_guard: &mut RowWriteGuard<'_, Dentry>,
+        new_guard: &mut RowWriteGuard<'_, Dentry>,
+    ) {
+        self.old.finish(old_guard);
+        self.new.finish(new_guard);
     }
 }
 
@@ -1021,7 +1069,7 @@ pub struct Filesystem {
     needs_revalidate: bool,
     has_dynamic_symlinks: bool,
     has_backing_mutations: bool,
-    pending_creates: PendingCreates,
+    pending_names: PendingNames,
 
     // --- Table<Dentry> and its columns ---
     pub(crate) dentries: Table<Dentry>,
@@ -1192,7 +1240,7 @@ impl Filesystem {
             needs_revalidate,
             has_dynamic_symlinks,
             has_backing_mutations,
-            pending_creates: PendingCreates::default(),
+            pending_names: PendingNames::default(),
             dentries,
             dentry_cold,
             dentry_pin,
@@ -2164,66 +2212,78 @@ impl Filesystem {
         let name_hash = hash_name(name);
         let key_hash = hash_parent_name(parent, name_hash);
 
-        // Fast locked path: shared read lock on parent.
-        let cached_hit = {
-            let guard = self
-                .dentry_lock
-                .read(&self.dentries, parent)
-                .ok_or(Errno::ENOENT)?;
-            let dir_flags = guard.read(&self.dir_state).flags;
-            if (dir_flags & DIR_STATE_DEAD) != 0 {
-                return Err(Errno::ENOENT);
-            }
-            let pin = thread.pin();
-            let parent_inode = self
-                .dentry_cold
-                .get(&pin, &self.dentries, parent)
-                .ok_or(Errno::ENOENT)?
-                .inode
-                .load(Ordering::Acquire);
-            let pmode = self
-                .inode_mode_lockfree(&pin, parent_inode)
-                .ok_or(Errno::ENOENT)?;
-            if !is_dir(pmode) {
-                return Err(Errno::ENOTDIR);
-            }
-
-            if let Some(child) =
-                self.find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash)
-                && self.try_pin_dentry(&pin, child)
-            {
-                let child_inode = self
-                    .dentry_cold
-                    .get(&pin, &self.dentries, child)
-                    .map_or(Handle::INVALID, |c| c.inode.load(Ordering::Acquire));
-                Some((child, child_inode))
-            } else {
-                if (dir_flags & DIR_STATE_PENDING_MASK) != 0
-                    && self.pending_creates.contains(parent, name)
-                {
+        loop {
+            // Fast locked path: shared read lock on parent.
+            let cached_hit = {
+                let guard = self
+                    .dentry_lock
+                    .read(&self.dentries, parent)
+                    .ok_or(Errno::ENOENT)?;
+                let dir_flags = guard.read(&self.dir_state).flags;
+                if (dir_flags & DIR_STATE_DEAD) != 0 {
                     return Err(Errno::ENOENT);
                 }
-                None
-            }
-        };
+                let pin = thread.pin();
+                let parent_inode = self
+                    .dentry_cold
+                    .get(&pin, &self.dentries, parent)
+                    .ok_or(Errno::ENOENT)?
+                    .inode
+                    .load(Ordering::Acquire);
+                let pmode = self
+                    .inode_mode_lockfree(&pin, parent_inode)
+                    .ok_or(Errno::ENOENT)?;
+                if !is_dir(pmode) {
+                    return Err(Errno::ENOTDIR);
+                }
 
-        if let Some((child, child_inode)) = cached_hit {
-            if !self.needs_revalidate {
-                return Ok(child);
-            }
-            let valid = if let Some(backing) = &self.backing {
-                self.read_inode_meta(child_inode)
-                    .is_ok_and(|m| backing.revalidate(thread, m.ino))
-            } else {
-                true
+                let pending = (dir_flags & DIR_STATE_PENDING_MASK) != 0
+                    && self.pending_names.contains(parent, name);
+                if let Some(child) =
+                    self.find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash)
+                    && self.try_pin_dentry(&pin, child)
+                {
+                    if pending {
+                        return Ok(child);
+                    }
+                    let child_inode = self
+                        .dentry_cold
+                        .get(&pin, &self.dentries, child)
+                        .map_or(Handle::INVALID, |c| c.inode.load(Ordering::Acquire));
+                    let child_seq = self
+                        .dentry_seq
+                        .get(&pin, &self.dentries, child)
+                        .map(|s| s.read_begin());
+                    Some((child, child_inode, child_seq))
+                } else {
+                    if pending {
+                        return Err(Errno::ENOENT);
+                    }
+                    None
+                }
             };
-            if valid {
-                return Ok(child);
+
+            if let Some((child, child_inode, child_seq)) = cached_hit {
+                if !self.needs_revalidate {
+                    return Ok(child);
+                }
+                let valid = if let Some(backing) = &self.backing {
+                    self.read_inode_meta(child_inode)
+                        .is_ok_and(|m| backing.revalidate(thread, m.ino))
+                } else {
+                    true
+                };
+                if valid {
+                    return Ok(child);
+                }
+                // Stale dynamic entry (e.g. exited PID or closed FD in procfs): drop our
+                // pin, purge the stale cached subtree, and fall through to backing lookup.
+                self.unpin_dentry(thread, child);
+                if self.purge_stale_subtree(thread, parent, child, child_seq, 0) {
+                    continue;
+                }
             }
-            // Stale dynamic entry (e.g. exited PID or closed FD in procfs): drop our
-            // pin, purge the stale cached subtree, and fall through to backing lookup.
-            self.unpin_dentry(thread, child);
-            self.purge_stale_subtree(thread, parent, child, 0);
+            break;
         }
 
         // If no read-through backing store, authoritatively ENOENT.
@@ -2296,8 +2356,7 @@ impl Filesystem {
         if backing.is_hidden_in_backing(parent_ino, name) {
             return Err(Errno::ENOENT);
         }
-        if (dir_flags & DIR_STATE_PENDING_MASK) != 0 && self.pending_creates.contains(parent, name)
-        {
+        if (dir_flags & DIR_STATE_PENDING_MASK) != 0 && self.pending_names.contains(parent, name) {
             return Err(Errno::ENOENT);
         }
 
@@ -2411,24 +2470,26 @@ impl Filesystem {
 
     /// Bottom-up detach of a stale cached dentry (and any cached descendants) for
     /// dynamic filesystems whose `FsBacking::revalidate` returned `false`.
+    /// Returns `true` if `(parent, child)` was skipped because it is marked pending.
     fn purge_stale_subtree(
         &self,
         thread: &RegisteredThread,
         parent: Handle<Dentry>,
         child: Handle<Dentry>,
+        expected_seq: Option<SeqStamp>,
         depth: usize,
-    ) {
+    ) -> bool {
         if depth > 8 || parent == child {
-            return;
+            return false;
         }
         // Phase 1: Snapshot immediate cached children under shared read lock on `child`.
         let grandchildren: Vec<Handle<Dentry>> = {
             let Some(guard) = self.dentry_lock.read(&self.dentries, child) else {
-                return;
+                return false;
             };
             let ds = guard.read(&self.dir_state);
-            if ds.mount_refcount > 0 || (ds.flags & DIR_STATE_DEAD) != 0 {
-                return;
+            if ds.mount_refcount > 0 || ds.flags != 0 {
+                return false;
             }
             let mut out = Vec::with_capacity(ds.children.len() as usize);
             let mut cur = ds.children.head;
@@ -2444,16 +2505,16 @@ impl Filesystem {
         };
 
         for gc in grandchildren {
-            self.purge_stale_subtree(thread, child, gc, depth + 1);
+            let _ = self.purge_stale_subtree(thread, child, gc, None, depth + 1);
         }
 
         // Phase 2: Acquire parent -> child write locks and detach `child` from `parent`.
         let deferred = {
             let Some(mut parent_guard) = self.dentry_lock.write(&self.dentries, parent) else {
-                return;
+                return false;
             };
             if self.parent_owner.owner_of(&self.dentries, child) != Some(parent) {
-                return;
+                return false;
             }
             let Some(mut child_guard) = self
                 .dentry_lock
@@ -2461,22 +2522,36 @@ impl Filesystem {
                 .ok()
                 .flatten()
             else {
-                return;
+                return false;
             };
             let cds = child_guard.read(&self.dir_state);
-            if cds.mount_refcount > 0
-                || !cds.children.is_empty()
-                || (cds.flags & DIR_STATE_DEAD) != 0
-            {
-                return;
+            if cds.mount_refcount > 0 || !cds.children.is_empty() || cds.flags != 0 {
+                return false;
             }
             let Some(c_cold) = self.dentry_cold.get_guarded(&self.dentries, child) else {
-                return;
+                return false;
             };
             if c_cold.parent.load(Ordering::Acquire) != parent {
-                return;
+                return false;
+            }
+            let c_seq = self
+                .dentry_seq
+                .get_guarded(&self.dentries, child)
+                .expect("locked child must exist");
+            if let Some(stamp) = expected_seq
+                && !c_seq.read_validate(stamp)
+            {
+                return false;
             }
             let name_h = c_cold.name.load(Ordering::Acquire);
+            if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0 {
+                let pin = thread.pin();
+                if let Some(cname) = self.strings.read_to_vec(&pin, name_h)
+                    && self.pending_names.contains(parent, &cname)
+                {
+                    return true;
+                }
+            }
             let name_hash = c_cold.name_hash.load(Ordering::Acquire);
             let inode_h = c_cold.inode.load(Ordering::Acquire);
             let key_hash = hash_parent_name(parent, name_hash);
@@ -2485,10 +2560,6 @@ impl Filesystem {
                 .dentry_seq
                 .get_guarded(&self.dentries, parent)
                 .expect("locked parent must exist");
-            let c_seq = self
-                .dentry_seq
-                .get_guarded(&self.dentries, child)
-                .expect("locked child must exist");
             let killed = {
                 let _pg = p_seq.write_begin();
                 let _cg = c_seq.write_begin();
@@ -2512,6 +2583,7 @@ impl Filesystem {
         if let Some((ch, nh, ih)) = deferred {
             self.finish_free_dead_dentry(thread, ch, nh, ih);
         }
+        false
     }
 
     /// Helper searching `child_hash` while the caller holds at least a read lock on `parent`
@@ -2623,10 +2695,10 @@ impl Filesystem {
                     return Err(Errno::ENOENT);
                 }
                 if (dir_flags & DIR_STATE_PENDING_MASK) != 0
-                    && self.pending_creates.contains(parent, name)
+                    && self.pending_names.contains(parent, name)
                 {
                     drop(parent_guard);
-                    self.pending_creates.wait(parent, name);
+                    self.pending_names.wait(parent, name);
                     continue;
                 }
                 let parent_inode = {
@@ -2651,7 +2723,7 @@ impl Filesystem {
                     }
                     p_ino_h
                 };
-                pending_create = Some(PendingCreateGuard::enter(self, &mut parent_guard, name));
+                pending_create = Some(PendingNameGuard::enter(self, &mut parent_guard, name));
                 drop(parent_guard);
                 break self.read_inode_meta(parent_inode)?.ino;
             };
@@ -2794,13 +2866,25 @@ impl Filesystem {
             }
         }
 
-        let mut parent_guard = self
-            .dentry_lock
-            .write(&self.dentries, parent)
-            .ok_or(Errno::ENOENT)?;
-        if (parent_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
-            return Err(Errno::ENOENT);
-        }
+        let mut parent_guard = loop {
+            let guard = self
+                .dentry_lock
+                .write(&self.dentries, parent)
+                .ok_or(Errno::ENOENT)?;
+            let dir_flags = guard.read(&self.dir_state).flags;
+            if (dir_flags & DIR_STATE_DEAD) != 0 {
+                return Err(Errno::ENOENT);
+            }
+            if self.has_backing_mutations
+                && (dir_flags & DIR_STATE_PENDING_MASK) != 0
+                && self.pending_names.contains(parent, name)
+            {
+                drop(guard);
+                self.pending_names.wait(parent, name);
+                continue;
+            }
+            break guard;
+        };
 
         let parent_inode = {
             let pin = thread.pin();
@@ -3015,11 +3099,16 @@ impl Filesystem {
             thread: &'a RegisteredThread,
             dentry: Option<Handle<Dentry>>,
         }
-        impl Drop for DentryPinGuard<'_> {
-            fn drop(&mut self) {
+        impl DentryPinGuard<'_> {
+            fn clear(&mut self) {
                 if let Some(d) = self.dentry.take() {
                     self.fs.unpin_dentry(self.thread, d);
                 }
+            }
+        }
+        impl Drop for DentryPinGuard<'_> {
+            fn drop(&mut self) {
+                self.clear();
             }
         }
         let mut _pinned_child = DentryPinGuard {
@@ -3027,146 +3116,124 @@ impl Filesystem {
             thread,
             dentry: None,
         };
+        // Declared before the second `parent_guard` so early returns drop `parent_guard` first.
+        let mut pending_remove = None;
 
-        // For read-through / overlay filesystems, ensure an uncached backing target is
-        // materialized (and its base-child list prepared for `rmdir`) outside `DentryRow` lock.
-        if self.supports_lookup_miss
-            && let Ok(ch) = self.lookup_child_pinned(thread, parent, name)
-        {
-            _pinned_child.dentry = Some(ch);
-            if expect_dir && let Some(backing) = &self.backing {
-                let ch_ino_h = {
-                    let pin = thread.pin();
-                    self.dentry_cold
-                        .get(&pin, &self.dentries, ch)
-                        .map(|c| c.inode.load(Ordering::Acquire))
-                };
-                if let Some(ih) = ch_ino_h
-                    && let Ok(meta) = self.read_inode_meta(ih)
-                    && is_dir(meta.mode)
-                {
-                    backing.prepare_dir_emptiness(meta.ino)?;
+        loop {
+            // For read-through / overlay filesystems, ensure an uncached backing target is
+            // materialized (and its base-child list prepared for `rmdir`) outside `DentryRow` lock.
+            if self.supports_lookup_miss
+                && let Ok(ch) = self.lookup_child_pinned(thread, parent, name)
+            {
+                _pinned_child.dentry = Some(ch);
+                if expect_dir && let Some(backing) = &self.backing {
+                    let ch_ino_h = {
+                        let pin = thread.pin();
+                        self.dentry_cold
+                            .get(&pin, &self.dentries, ch)
+                            .map(|c| c.inode.load(Ordering::Acquire))
+                    };
+                    if let Some(ih) = ch_ino_h
+                        && let Ok(meta) = self.read_inode_meta(ih)
+                        && is_dir(meta.mode)
+                    {
+                        backing.prepare_dir_emptiness(meta.ino)?;
+                    }
                 }
             }
-        }
 
-        // For RPC-backed filesystems, validate local preconditions under a brief lock,
-        // release all locks and epoch pins, and invoke `remove_entry_in_backing` before
-        // mutating local tables.
-        #[derive(Clone, Copy)]
-        struct Prechecked {
-            child: Handle<Dentry>,
-            parent_inode: Handle<Inode>,
-            child_inode: Handle<Inode>,
-            child_is_dir: bool,
-        }
-        let mut prechecked: Option<Prechecked> = None;
-        if self.has_backing_mutations
-            && let Some(backing) = &self.backing
-        {
-            let (parent_ino, removed) = {
-                let parent_guard = self
-                    .dentry_lock
-                    .write(&self.dentries, parent)
-                    .ok_or(Errno::ENOENT)?;
-                if (parent_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
-                    return Err(Errno::ENOENT);
-                }
-                let (parent_inode, child_h) = {
-                    let pin = thread.pin();
-                    let p_ino = self
-                        .dentry_cold
-                        .get(&pin, &self.dentries, parent)
-                        .ok_or(Errno::ENOENT)?
-                        .inode
-                        .load(Ordering::Acquire);
-                    let pmode = self.inode_mode_lockfree(&pin, p_ino).ok_or(Errno::ENOENT)?;
-                    if !is_dir(pmode) {
-                        return Err(Errno::ENOTDIR);
-                    }
-                    let child = self
-                        .find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash)
+            // For RPC-backed filesystems, validate local preconditions under a brief lock,
+            // mark `(parent, name)` pending, release all locks and epoch pins, and invoke
+            // `remove_entry_in_backing` before mutating local tables.
+            if self.has_backing_mutations
+                && let Some(backing) = &self.backing
+            {
+                let parent_ino = {
+                    let mut parent_guard = self
+                        .dentry_lock
+                        .write(&self.dentries, parent)
                         .ok_or(Errno::ENOENT)?;
-                    (p_ino, child)
-                };
-                let child_guard = self
-                    .dentry_lock
-                    .try_write_child_checked(&self.dentries, &parent_guard, child_h)
-                    .expect("parent-before-child lock order must hold")
-                    .ok_or(Errno::ENOENT)?;
-                if child_guard.read(&self.dir_state).mount_refcount > 0 {
-                    return Err(Errno::EBUSY);
-                }
-                let (child_inode, child_is_dir) = {
-                    let pin = thread.pin();
-                    let ino_h = self
-                        .dentry_cold
-                        .get(&pin, &self.dentries, child_h)
-                        .ok_or(Errno::ENOENT)?
-                        .inode
-                        .load(Ordering::Acquire);
-                    let mode = self.inode_mode_lockfree(&pin, ino_h).ok_or(Errno::ENOENT)?;
-                    (ino_h, is_dir(mode))
-                };
-                if expect_dir {
-                    if !child_is_dir {
-                        return Err(Errno::ENOTDIR);
+                    let dir_flags = parent_guard.read(&self.dir_state).flags;
+                    if (dir_flags & DIR_STATE_DEAD) != 0 {
+                        return Err(Errno::ENOENT);
                     }
-                    if !child_guard.read(&self.dir_state).children.is_empty() {
-                        return Err(Errno::ENOTEMPTY);
+                    let (parent_inode, child_h) = {
+                        let pin = thread.pin();
+                        let p_ino = self
+                            .dentry_cold
+                            .get(&pin, &self.dentries, parent)
+                            .ok_or(Errno::ENOENT)?
+                            .inode
+                            .load(Ordering::Acquire);
+                        let pmode = self.inode_mode_lockfree(&pin, p_ino).ok_or(Errno::ENOENT)?;
+                        if !is_dir(pmode) {
+                            return Err(Errno::ENOTDIR);
+                        }
+                        let child = self
+                            .find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash)
+                            .ok_or(Errno::ENOENT)?;
+                        (p_ino, child)
+                    };
+                    if (dir_flags & DIR_STATE_PENDING_MASK) != 0
+                        && self.pending_names.contains(parent, name)
+                    {
+                        drop(parent_guard);
+                        _pinned_child.clear();
+                        self.pending_names.wait(parent, name);
+                        continue;
                     }
-                    if self.supports_lookup_miss {
-                        let ch_ino = self.read_inode_meta(child_inode)?.ino;
-                        if backing.dir_has_live_backing_children(ch_ino)? {
+                    let child_guard = self
+                        .dentry_lock
+                        .try_write_child_checked(&self.dentries, &parent_guard, child_h)
+                        .expect("parent-before-child lock order must hold")
+                        .ok_or(Errno::ENOENT)?;
+                    if child_guard.read(&self.dir_state).mount_refcount > 0 {
+                        return Err(Errno::EBUSY);
+                    }
+                    let (child_inode, child_is_dir) = {
+                        let pin = thread.pin();
+                        let ino_h = self
+                            .dentry_cold
+                            .get(&pin, &self.dentries, child_h)
+                            .ok_or(Errno::ENOENT)?
+                            .inode
+                            .load(Ordering::Acquire);
+                        let mode = self.inode_mode_lockfree(&pin, ino_h).ok_or(Errno::ENOENT)?;
+                        (ino_h, is_dir(mode))
+                    };
+                    if expect_dir {
+                        if !child_is_dir {
+                            return Err(Errno::ENOTDIR);
+                        }
+                        if !child_guard.read(&self.dir_state).children.is_empty() {
                             return Err(Errno::ENOTEMPTY);
                         }
+                        if self.supports_lookup_miss {
+                            let ch_ino = self.read_inode_meta(child_inode)?.ino;
+                            if backing.dir_has_live_backing_children(ch_ino)? {
+                                return Err(Errno::ENOTEMPTY);
+                            }
+                        }
+                    } else if child_is_dir {
+                        return Err(Errno::EISDIR);
                     }
-                } else if child_is_dir {
-                    return Err(Errno::EISDIR);
-                }
-                drop(child_guard);
-                drop(parent_guard);
-                (
-                    self.read_inode_meta(parent_inode)?.ino,
-                    Prechecked {
-                        child: child_h,
-                        parent_inode,
-                        child_inode,
-                        child_is_dir,
-                    },
-                )
-            };
-            backing.remove_entry_in_backing(thread, parent_ino, name, expect_dir)?;
-            prechecked = Some(removed);
-        }
-        // The backing entry is gone: if the local child was purged or replaced meanwhile,
-        // the removal still counts once against the prechecked inodes. A replaced name
-        // belongs to its new entry, so the backing hears nothing about it.
-        let account_prechecked = |name_is_free: bool| {
-            if let Some(p) = prechecked {
-                let (parent_ino, child_ino) =
-                    self.account_removed_entry(p.parent_inode, p.child_inode, p.child_is_dir);
-                if name_is_free && let Some(backing) = &self.backing {
-                    backing.on_entry_removed(parent_ino, name, child_ino, p.child_is_dir);
-                }
+                    let parent_ino = self.read_inode_meta(parent_inode)?.ino;
+                    pending_remove = Some(PendingNameGuard::enter(self, &mut parent_guard, name));
+                    drop(child_guard);
+                    drop(parent_guard);
+                    parent_ino
+                };
+                backing.remove_entry_in_backing(thread, parent_ino, name, expect_dir)?;
             }
-        };
+            break;
+        }
 
         let deferred_free = {
-            let mut parent_guard = match self.dentry_lock.write(&self.dentries, parent) {
-                Some(g) => g,
-                None if prechecked.is_some() => {
-                    account_prechecked(true);
-                    return Ok(());
-                }
-                None => return Err(Errno::ENOENT),
-            };
+            let mut parent_guard = self
+                .dentry_lock
+                .write(&self.dentries, parent)
+                .ok_or(Errno::ENOENT)?;
             if (parent_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
-                if prechecked.is_some() {
-                    drop(parent_guard);
-                    account_prechecked(true);
-                    return Ok(());
-                }
                 return Err(Errno::ENOENT);
             }
 
@@ -3182,17 +3249,10 @@ impl Filesystem {
                 if !is_dir(pmode) {
                     return Err(Errno::ENOTDIR);
                 }
-                let child =
-                    self.find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash);
-                match (child, prechecked) {
-                    (Some(ch), Some(p)) if ch == p.child => (p_ino, ch),
-                    (Some(ch), None) => (p_ino, ch),
-                    (replaced, Some(_)) => {
-                        account_prechecked(replaced.is_none());
-                        return Ok(());
-                    }
-                    (None, None) => return Err(Errno::ENOENT),
-                }
+                let child = self
+                    .find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash)
+                    .ok_or(Errno::ENOENT)?;
+                (p_ino, child)
             };
 
             let mut child_guard = self
@@ -3267,6 +3327,10 @@ impl Filesystem {
                 self.account_removed_entry(parent_inode, child_inode, child_is_dir);
             if let Some(backing) = &self.backing {
                 backing.on_entry_removed(parent_ino, name, child_ino, child_is_dir);
+            }
+            drop(child_guard);
+            if let Some(guard) = pending_remove.take() {
+                guard.finish(&mut parent_guard);
             }
 
             if killed {
@@ -3413,6 +3477,7 @@ impl Filesystem {
             thread,
             dentry: None,
         };
+        let mut pending_rename = None;
 
         // Pre-allocate the replacement FrozenStr before calling backing or taking locks
         // so OOM never leaves partial mutations in the backing store or local cache.
@@ -3448,8 +3513,9 @@ impl Filesystem {
             }
 
             // For RPC-backed filesystems, validate all local preconditions under a brief locked
-            // pre-check, release all locks and epoch pins, and invoke `rename_entry_in_backing`
-            // before mutating the local dentry cache.
+            // pre-check, mark both `(old_dir, old_name)` and `(new_dir, new_name)` pending,
+            // release all locks and epoch pins, and invoke `rename_entry_in_backing` before
+            // mutating the local dentry cache.
             if self.has_backing_mutations
                 && let Some(backing) = &self.backing
             {
@@ -3471,13 +3537,20 @@ impl Filesystem {
                         self.strings.free(thread, new_frozen_name);
                         return Ok(());
                     }
-                    Ok(RenamePrecheck::WaitPending) => {
+                    Ok(RenamePrecheck::WaitOld) => {
                         _pinned_src.clear();
                         _pinned_dst.clear();
-                        self.pending_creates.wait(new_dir, new_name);
+                        self.pending_names.wait(old_dir, old_name);
                         continue;
                     }
-                    Ok(RenamePrecheck::Proceed(old_parent_ino, new_parent_ino)) => {
+                    Ok(RenamePrecheck::WaitNew) => {
+                        _pinned_src.clear();
+                        _pinned_dst.clear();
+                        self.pending_names.wait(new_dir, new_name);
+                        continue;
+                    }
+                    Ok(RenamePrecheck::Proceed(old_parent_ino, new_parent_ino, guard)) => {
+                        pending_rename = Some(guard);
                         if let Err(e) = backing.rename_entry_in_backing(
                             thread,
                             old_parent_ino,
@@ -3513,6 +3586,7 @@ impl Filesystem {
             flags,
             old_trailing_slash,
             new_trailing_slash,
+            &mut pending_rename,
         );
 
         match result {
@@ -3539,26 +3613,26 @@ impl Filesystem {
     /// All locks (`FsRename`, `DentryRow`, `InodeMeta`) and epoch pins are dropped before
     /// returning.
     #[allow(clippy::too_many_arguments)]
-    fn precheck_rename_for_backing(
-        &self,
+    fn precheck_rename_for_backing<'a>(
+        &'a self,
         thread: &RegisteredThread,
         old_dir: Handle<Dentry>,
-        old_name: &[u8],
+        old_name: &'a [u8],
         old_name_hash: u64,
         old_key_hash: u64,
         new_dir: Handle<Dentry>,
-        new_name: &[u8],
+        new_name: &'a [u8],
         new_name_hash: u64,
         new_key_hash: u64,
         flags: u32,
         old_trailing_slash: bool,
         new_trailing_slash: bool,
-    ) -> Result<RenamePrecheck, Errno> {
+    ) -> Result<RenamePrecheck<'a>, Errno> {
         let _rename_guard = self.rename_lock.write();
         let exchange = flags & RENAME_EXCHANGE != 0;
 
         if old_dir == new_dir {
-            let dir_guard = self
+            let mut dir_guard = self
                 .dentry_lock
                 .write(&self.dentries, old_dir)
                 .ok_or(Errno::ENOENT)?;
@@ -3597,11 +3671,13 @@ impl Filesystem {
                 (d_ino, src, dst)
             };
 
-            if dst_opt.is_none()
-                && (dir_flags & DIR_STATE_PENDING_MASK) != 0
-                && self.pending_creates.contains(new_dir, new_name)
-            {
-                return Ok(RenamePrecheck::WaitPending);
+            if (dir_flags & DIR_STATE_PENDING_MASK) != 0 {
+                if self.pending_names.contains(old_dir, old_name) {
+                    return Ok(RenamePrecheck::WaitOld);
+                }
+                if self.pending_names.contains(new_dir, new_name) {
+                    return Ok(RenamePrecheck::WaitNew);
+                }
             }
 
             if dst_opt.is_some() && (flags & RENAME_NOREPLACE) != 0 {
@@ -3674,8 +3750,11 @@ impl Filesystem {
             )? {
                 return Ok(RenamePrecheck::Noop);
             }
+            drop((src_guard, dst_guard));
             let dir_ino = self.read_inode_meta(dir_inode)?.ino;
-            return Ok(RenamePrecheck::Proceed(dir_ino, dir_ino));
+            let guard =
+                PendingRenameGuard::enter_same_dir(self, &mut dir_guard, old_name, new_name);
+            return Ok(RenamePrecheck::Proceed(dir_ino, dir_ino, guard));
         }
 
         if old_dir.index == new_dir.index {
@@ -3689,7 +3768,7 @@ impl Filesystem {
             self.is_ancestor_under_rename_lock(thread, new_dir, old_dir)
         };
 
-        let (old_guard, new_guard) = if old_anc_of_new {
+        let (mut old_guard, mut new_guard) = if old_anc_of_new {
             let og = self
                 .dentry_lock
                 .write(&self.dentries, old_dir)
@@ -3724,10 +3803,9 @@ impl Filesystem {
             }
         };
 
+        let old_flags = old_guard.read(&self.dir_state).flags;
         let new_flags = new_guard.read(&self.dir_state).flags;
-        if (old_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0
-            || (new_flags & DIR_STATE_DEAD) != 0
-        {
+        if (old_flags & DIR_STATE_DEAD) != 0 || (new_flags & DIR_STATE_DEAD) != 0 {
             return Err(Errno::ENOENT);
         }
 
@@ -3763,11 +3841,15 @@ impl Filesystem {
             (o_ino, n_ino, src, dst)
         };
 
-        if dst_opt.is_none()
-            && (new_flags & DIR_STATE_PENDING_MASK) != 0
-            && self.pending_creates.contains(new_dir, new_name)
+        if (old_flags & DIR_STATE_PENDING_MASK) != 0
+            && self.pending_names.contains(old_dir, old_name)
         {
-            return Ok(RenamePrecheck::WaitPending);
+            return Ok(RenamePrecheck::WaitOld);
+        }
+        if (new_flags & DIR_STATE_PENDING_MASK) != 0
+            && self.pending_names.contains(new_dir, new_name)
+        {
+            return Ok(RenamePrecheck::WaitNew);
         }
 
         if dst_opt.is_some() && (flags & RENAME_NOREPLACE) != 0 {
@@ -3815,9 +3897,17 @@ impl Filesystem {
             return Ok(RenamePrecheck::Noop);
         }
 
+        drop((src_guard, dst_guard));
         let old_dir_ino = self.read_inode_meta(old_dir_inode)?.ino;
         let new_dir_ino = self.read_inode_meta(new_dir_inode)?.ino;
-        Ok(RenamePrecheck::Proceed(old_dir_ino, new_dir_ino))
+        let guard = PendingRenameGuard::enter_two_dirs(
+            self,
+            &mut old_guard,
+            old_name,
+            &mut new_guard,
+            new_name,
+        );
+        Ok(RenamePrecheck::Proceed(old_dir_ino, new_dir_ino, guard))
     }
 
     /// Validate locked `src` and optional `dst` dentries for [`Self::precheck_rename_for_backing`].
@@ -3928,6 +4018,7 @@ impl Filesystem {
         flags: u32,
         old_trailing_slash: bool,
         new_trailing_slash: bool,
+        pending: &mut Option<PendingRenameGuard<'_>>,
     ) -> Result<RenameCleanup, Errno> {
         // Step 1: Acquire per-FS FsRename lock (level 10) to serialize cross-directory
         // ancestry checks and rename_seq updates.
@@ -3995,6 +4086,9 @@ impl Filesystem {
                     }
                 }
                 // POSIX: renaming a file to itself is a successful no-op.
+                if let Some(p) = pending.take() {
+                    p.finish_same_dir(&mut dir_guard);
+                }
                 return Ok((Some(new_frozen_name), None));
             }
 
@@ -4036,8 +4130,8 @@ impl Filesystem {
                 }
             };
 
-            if let (true, Some(dst_guard)) = (exchange, dst_guard.as_ref()) {
-                return self.commit_exchange_locked(
+            let res = if let (true, Some(dst_guard)) = (exchange, dst_guard.as_ref()) {
+                self.commit_exchange_locked(
                     thread,
                     &mut dir_guard,
                     None,
@@ -4050,25 +4144,33 @@ impl Filesystem {
                     new_frozen_name,
                     old_trailing_slash,
                     new_trailing_slash,
-                );
+                )
+            } else {
+                self.commit_rename_locked(
+                    thread,
+                    &mut dir_guard,
+                    None,
+                    dir_inode,
+                    dir_inode,
+                    &src_guard,
+                    dst_guard.as_mut(),
+                    old_name,
+                    new_name,
+                    old_key_hash,
+                    new_key_hash,
+                    new_name_hash,
+                    new_frozen_name,
+                    old_trailing_slash,
+                    new_trailing_slash,
+                )
+            };
+            drop((src_guard, dst_guard));
+            if res.is_ok()
+                && let Some(p) = pending.take()
+            {
+                p.finish_same_dir(&mut dir_guard);
             }
-            return self.commit_rename_locked(
-                thread,
-                &mut dir_guard,
-                None,
-                dir_inode,
-                dir_inode,
-                &src_guard,
-                dst_guard.as_mut(),
-                old_name,
-                new_name,
-                old_key_hash,
-                new_key_hash,
-                new_name_hash,
-                new_frozen_name,
-                old_trailing_slash,
-                new_trailing_slash,
-            );
+            return res;
         }
 
         // Distinct handles sharing the same table slot index means at least one
@@ -4204,8 +4306,8 @@ impl Filesystem {
             None => None,
         };
 
-        if let (true, Some(dst_guard)) = (exchange, dst_guard.as_ref()) {
-            return self.commit_exchange_locked(
+        let res = if let (true, Some(dst_guard)) = (exchange, dst_guard.as_ref()) {
+            self.commit_exchange_locked(
                 thread,
                 &mut old_guard,
                 Some(&mut new_guard),
@@ -4218,25 +4320,33 @@ impl Filesystem {
                 new_frozen_name,
                 old_trailing_slash,
                 new_trailing_slash,
-            );
+            )
+        } else {
+            self.commit_rename_locked(
+                thread,
+                &mut old_guard,
+                Some(&mut new_guard),
+                old_dir_inode,
+                new_dir_inode,
+                &src_guard,
+                dst_guard.as_mut(),
+                old_name,
+                new_name,
+                old_key_hash,
+                new_key_hash,
+                new_name_hash,
+                new_frozen_name,
+                old_trailing_slash,
+                new_trailing_slash,
+            )
+        };
+        drop((src_guard, dst_guard));
+        if res.is_ok()
+            && let Some(p) = pending.take()
+        {
+            p.finish_two_dirs(&mut old_guard, &mut new_guard);
         }
-        self.commit_rename_locked(
-            thread,
-            &mut old_guard,
-            Some(&mut new_guard),
-            old_dir_inode,
-            new_dir_inode,
-            &src_guard,
-            dst_guard.as_mut(),
-            old_name,
-            new_name,
-            old_key_hash,
-            new_key_hash,
-            new_name_hash,
-            new_frozen_name,
-            old_trailing_slash,
-            new_trailing_slash,
-        )
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4977,6 +5087,9 @@ impl Filesystem {
                 let Some(mut parent_guard) = self.dentry_lock.write(&self.dentries, parent) else {
                     continue;
                 };
+                if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0 {
+                    continue;
+                }
                 // CRITICAL lock-order validation: while holding `parent_guard`, verify
                 // `child` is STILL directly owned by `parent` BEFORE locking `child`.
                 // Because moving/detaching `child` from `parent` requires `parent_guard`,

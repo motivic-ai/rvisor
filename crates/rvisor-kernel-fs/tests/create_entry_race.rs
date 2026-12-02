@@ -4,8 +4,9 @@
 //! `remove_entry`) unlocked backing-mutation windows (issue #1653).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Barrier, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -13,8 +14,8 @@ use rvisor_kernel_core::kind::{Dentry, FsContext, Inode};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, FdTable, FileKind, FileOpContext, FileOps,
-    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, RENAME_NOREPLACE, S_IFDIR,
-    S_IFMT, S_IFREG, Stat, TmpFs, TmpFsConfig, Vfs,
+    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, RENAME_EXCHANGE,
+    RENAME_NOREPLACE, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, TmpFs, TmpFsConfig, Vfs,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -134,33 +135,48 @@ type VoidHook = Box<dyn FnOnce() + Send>;
 struct BackingState {
     entries: HashMap<(u64, Vec<u8>), BackingEntry>,
     entry_meta: HashMap<u64, Option<Handle<Inode>>>,
+    cached_paths: HashMap<u64, (u64, Vec<u8>)>,
     known_inos: HashMap<u64, u64>,
+    local_symlinks: HashSet<u64>,
+    local_symlink_names: HashMap<(u64, Vec<u8>), u64>,
     created_calls: Vec<(u64, Vec<u8>, u64)>,
     materialized_calls: Vec<(u64, Handle<Inode>)>,
     recorded_errors: Vec<String>,
     fail_next_create: Option<Errno>,
+    fail_next_rename: Option<Errno>,
+    panic_next_rename: bool,
 }
 
 struct RaceBacking {
     next_ino: AtomicU64,
+    supports_lookup_miss: bool,
     revalidate_enabled: bool,
     state: Mutex<BackingState>,
     after_create_hook: Mutex<Option<VoidHook>>,
+    before_create_fail_hook: Mutex<Option<VoidHook>>,
     on_create_eexist_hook: Mutex<Option<VoidHook>>,
     after_remove_hook: Mutex<Option<VoidHook>>,
     before_lookup_hook: Mutex<Option<VoidHook>>,
+    before_revalidate_hook: Mutex<Option<VoidHook>>,
+    before_rename_hook: Mutex<Option<VoidHook>>,
+    after_rename_hook: Mutex<Option<VoidHook>>,
 }
 
 impl RaceBacking {
-    fn new(revalidate_enabled: bool) -> Arc<Self> {
+    fn new_with_lookup_miss(supports_lookup_miss: bool, revalidate_enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             next_ino: AtomicU64::new(5000),
+            supports_lookup_miss,
             revalidate_enabled,
             state: Mutex::new(BackingState::default()),
             after_create_hook: Mutex::new(None),
+            before_create_fail_hook: Mutex::new(None),
             on_create_eexist_hook: Mutex::new(None),
             after_remove_hook: Mutex::new(None),
             before_lookup_hook: Mutex::new(None),
+            before_revalidate_hook: Mutex::new(None),
+            before_rename_hook: Mutex::new(None),
+            after_rename_hook: Mutex::new(None),
         })
     }
 
@@ -216,7 +232,7 @@ impl RaceBacking {
 
 impl FsBacking for RaceBacking {
     fn supports_lookup_miss(&self) -> bool {
-        true
+        self.supports_lookup_miss
     }
     fn has_backing_mutations(&self) -> bool {
         true
@@ -229,14 +245,16 @@ impl FsBacking for RaceBacking {
     }
 
     fn revalidate(&self, _: &RegisteredThread, ino: u64) -> bool {
-        ino == 1
-            || self
-                .state
-                .lock()
-                .unwrap()
-                .entries
-                .values()
-                .any(|e| e.ino == ino)
+        if ino == 1 {
+            return true;
+        }
+        Self::fire_hook(&self.before_revalidate_hook);
+        let st = self.state.lock().unwrap();
+        st.local_symlinks.contains(&ino)
+            || st
+                .cached_paths
+                .get(&ino)
+                .is_some_and(|key| st.entries.get(key).is_some_and(|e| e.ino == ino))
     }
 
     fn lookup_with_thread(
@@ -253,6 +271,9 @@ impl FsBacking for RaceBacking {
         };
         st.known_inos.insert(entry.ino, entry.ino);
         st.entry_meta.entry(entry.ino).or_insert(None);
+        st.cached_paths
+            .entry(entry.ino)
+            .or_insert_with(|| (parent_ino, name.to_vec()));
         let extra = BackingMetaExtra {
             evictable: Some(true),
             ..BackingMetaExtra::default()
@@ -274,9 +295,15 @@ impl FsBacking for RaceBacking {
         spec: &CreateInodeSpec,
     ) -> Result<Option<BackingEntry>, Errno> {
         assert_eq!(held_lock_count(), 0);
+        if (spec.mode & S_IFMT) == S_IFLNK {
+            Self::fire_hook(&self.after_create_hook);
+            return Ok(None);
+        }
         let entry = {
             let mut st = self.state.lock().unwrap();
             if let Some(err) = st.fail_next_create.take() {
+                drop(st);
+                Self::fire_hook(&self.before_create_fail_hook);
                 return Err(err);
             }
             let key = (parent_ino, name.to_vec());
@@ -321,15 +348,19 @@ impl FsBacking for RaceBacking {
         _: bool,
     ) -> Result<(), Errno> {
         assert_eq!(held_lock_count(), 0);
-        if self
-            .state
-            .lock()
-            .unwrap()
-            .entries
-            .remove(&(parent_ino, name.to_vec()))
-            .is_none()
         {
-            return Err(Errno::ENOENT);
+            let mut st = self.state.lock().unwrap();
+            if st
+                .local_symlink_names
+                .contains_key(&(parent_ino, name.to_vec()))
+            {
+                drop(st);
+                Self::fire_hook(&self.after_remove_hook);
+                return Ok(());
+            }
+            if st.entries.remove(&(parent_ino, name.to_vec())).is_none() {
+                return Err(Errno::ENOENT);
+            }
         }
         Self::fire_hook(&self.after_remove_hook);
         Ok(())
@@ -345,24 +376,41 @@ impl FsBacking for RaceBacking {
         flags: u32,
     ) -> Result<(), Errno> {
         assert_eq!(held_lock_count(), 0);
-        let mut st = self.state.lock().unwrap();
-        let dst_key = (new_parent_ino, new_name.to_vec());
-        if let Some(existing) = st.entries.get(&dst_key) {
-            if (flags & RENAME_NOREPLACE) != 0 {
-                return Err(Errno::EEXIST);
+        Self::fire_hook(&self.before_rename_hook);
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.panic_next_rename {
+                st.panic_next_rename = false;
+                drop(st);
+                panic!("injected backing rename panic");
             }
-            if st.entry_meta.get(&existing.ino) == Some(&None) {
-                let ino = existing.ino;
-                st.recorded_errors.push(format!(
-                    "rename clobbered un-materialized backing ino {ino}"
-                ));
+            if let Some(err) = st.fail_next_rename.take() {
+                return Err(err);
+            }
+            let src_key = (old_parent_ino, old_name.to_vec());
+            let dst_key = (new_parent_ino, new_name.to_vec());
+            if (flags & RENAME_EXCHANGE) != 0 {
+                let src_entry = st.entries.remove(&src_key).ok_or(Errno::ENOENT)?;
+                let dst_entry = st.entries.remove(&dst_key).ok_or(Errno::ENOENT)?;
+                st.entries.insert(dst_key, src_entry);
+                st.entries.insert(src_key, dst_entry);
+            } else {
+                if let Some(existing) = st.entries.get(&dst_key) {
+                    if (flags & RENAME_NOREPLACE) != 0 {
+                        return Err(Errno::EEXIST);
+                    }
+                    if st.entry_meta.get(&existing.ino) == Some(&None) {
+                        let ino = existing.ino;
+                        st.recorded_errors.push(format!(
+                            "rename clobbered un-materialized backing ino {ino}"
+                        ));
+                    }
+                }
+                let entry = st.entries.remove(&src_key).ok_or(Errno::ENOENT)?;
+                st.entries.insert(dst_key, entry);
             }
         }
-        let entry = st
-            .entries
-            .remove(&(old_parent_ino, old_name.to_vec()))
-            .ok_or(Errno::ENOENT)?;
-        st.entries.insert(dst_key, entry);
+        Self::fire_hook(&self.after_rename_hook);
         Ok(())
     }
 
@@ -372,10 +420,16 @@ impl FsBacking for RaceBacking {
         name: &[u8],
         child_ino: u64,
         child_inode: Handle<Inode>,
-        _: u32,
+        mode: u32,
         _: u64,
     ) {
         let mut st = self.state.lock().unwrap();
+        if (mode & S_IFMT) == S_IFLNK {
+            st.local_symlinks.insert(child_ino);
+            st.local_symlink_names
+                .insert((parent_ino, name.to_vec()), child_ino);
+            return;
+        }
         st.created_calls
             .push((parent_ino, name.to_vec(), child_ino));
         if let Some(slot) = st.entry_meta.get_mut(&child_ino) {
@@ -385,6 +439,8 @@ impl FsBacking for RaceBacking {
                 return;
             }
             *slot = Some(child_inode);
+            st.cached_paths
+                .insert(child_ino, (parent_ino, name.to_vec()));
         } else if st.known_inos.contains_key(&child_ino) {
             st.recorded_errors
                 .push(format!("on_entry_created on removed ino {child_ino}"));
@@ -402,22 +458,39 @@ impl FsBacking for RaceBacking {
         }
     }
 
-    fn on_entry_removed(&self, _: u64, _: &[u8], child_ino: u64, _: bool) {
-        self.state.lock().unwrap().entry_meta.remove(&child_ino);
+    fn on_entry_removed(&self, parent_ino: u64, name: &[u8], child_ino: u64, _: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.local_symlink_names.remove(&(parent_ino, name.to_vec()));
+        if st.local_symlinks.remove(&child_ino) {
+            return;
+        }
+        st.entry_meta.remove(&child_ino);
+        st.cached_paths.remove(&child_ino);
     }
 
     fn on_entry_renamed(
         &self,
         _: u64,
         _: &[u8],
-        _: u64,
-        _: &[u8],
-        _: u64,
+        new_parent_ino: u64,
+        new_name: &[u8],
+        moved_ino: u64,
         replaced_ino: Option<u64>,
         _: bool,
     ) {
+        let mut st = self.state.lock().unwrap();
         if let Some(r_ino) = replaced_ino {
-            self.state.lock().unwrap().entry_meta.remove(&r_ino);
+            if r_ino == moved_ino {
+                st.recorded_errors.push(format!(
+                    "on_entry_renamed treated moved ino {moved_ino} as replaced"
+                ));
+            }
+            st.entry_meta.remove(&r_ino);
+            st.cached_paths.remove(&r_ino);
+        }
+        if !st.local_symlinks.contains(&moved_ino) {
+            st.cached_paths
+                .insert(moved_ino, (new_parent_ino, new_name.to_vec()));
         }
     }
 
@@ -433,6 +506,7 @@ impl FsBacking for RaceBacking {
         let mut st = self.state.lock().unwrap();
         if st.entry_meta.get(&ino) == Some(&Some(inode)) {
             st.entry_meta.remove(&ino);
+            st.cached_paths.remove(&ino);
         }
         if !st.entry_meta.contains_key(&ino) {
             st.known_inos.remove(&ino);
@@ -451,6 +525,10 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(revalidate_enabled: bool) -> Self {
+        Self::new_with_lookup_miss(true, revalidate_enabled)
+    }
+
+    fn new_with_lookup_miss(supports_lookup_miss: bool, revalidate_enabled: bool) -> Self {
         ensure_host();
         let q = QuiescenceDomain::new();
         let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
@@ -469,7 +547,7 @@ impl TestEnv {
         let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
         vfs.mkdir(&thread, fs_ctx, b"/vol", 0o755).unwrap();
 
-        let backing = RaceBacking::new(revalidate_enabled);
+        let backing = RaceBacking::new_with_lookup_miss(supports_lookup_miss, revalidate_enabled);
         let vol_fs = Filesystem::new(
             Arc::clone(&q),
             &thread,
@@ -530,6 +608,46 @@ impl TestEnv {
         RaceBacking::set_hook(&self.backing.after_create_hook, move || {
             run_on_other_thread(&vfs, |t2| f(&vfs, t2, fs_ctx));
         });
+    }
+
+    fn on_after_rename(
+        &self,
+        f: impl FnOnce(&Vfs, &RegisteredThread, Handle<FsContext>) + Send + 'static,
+    ) {
+        let vfs = Arc::clone(&self.vfs);
+        let fs_ctx = self.fs_ctx;
+        RaceBacking::set_hook(&self.backing.after_rename_hook, move || {
+            run_on_other_thread(&vfs, |t2| f(&vfs, t2, fs_ctx));
+        });
+    }
+
+    fn lookup_dir_dentry(&self, name: &[u8]) -> Handle<Dentry> {
+        self.vol_fs
+            .lookup_child_pinned(&self.thread, self.vol_fs.root_dentry(), name)
+            .unwrap()
+    }
+
+    fn assert_dir_synced(
+        &self,
+        dir_dentry: Handle<Dentry>,
+        dir_ino: u64,
+        expected: &[(&[u8], u64)],
+    ) {
+        let want: BTreeMap<Vec<u8>, u64> =
+            expected.iter().map(|(n, ino)| (n.to_vec(), *ino)).collect();
+        assert_eq!(self.local_names(dir_dentry), want);
+        assert_eq!(self.backing.backing_names(dir_ino), want);
+        assert!(
+            self.backing
+                .state
+                .lock()
+                .unwrap()
+                .recorded_errors
+                .is_empty(),
+            "recorded errors: {:?}",
+            self.backing.state.lock().unwrap().recorded_errors
+        );
+        assert_eq!(held_lock_count(), 0);
     }
 
     fn local_names(&self, dir_dentry: Handle<Dentry>) -> BTreeMap<Vec<u8>, u64> {
@@ -594,14 +712,15 @@ fn run_on_other_thread<F: FnOnce(&RegisteredThread) + Send>(vfs: &Arc<Vfs>, f: F
 
 const WINDOW: Duration = Duration::from_millis(200);
 
-/// Runs `first` and, once its backing create has returned, starts `second` on another
-/// thread and holds the create window open for `WINDOW`: `second` must not finish in it.
-fn second_waits_out_create_window<R: Send>(
+/// Runs `first` and, once `hook_slot` fires inside its backing window, starts `second`
+/// on another thread and holds the window open for `WINDOW`: `second` must not finish in it.
+fn second_waits_out_window<R: Send>(
     env: &TestEnv,
+    hook_slot: &Mutex<Option<VoidHook>>,
     second: impl FnOnce(&Vfs, &RegisteredThread, Handle<FsContext>) -> R + Send,
     first: impl FnOnce(),
 ) -> R {
-    let (created_tx, created_rx) = mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let vfs = Arc::clone(&env.vfs);
     let q = Arc::clone(env.vfs.quiescence());
@@ -609,17 +728,17 @@ fn second_waits_out_create_window<R: Send>(
     std::thread::scope(|s| {
         let b = s.spawn(move || {
             let t2 = q.register();
-            created_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             let out = second(&vfs, &t2, fs_ctx);
             let _ = done_tx.send(());
             out
         });
-        RaceBacking::set_hook(&env.backing.after_create_hook, move || {
-            created_tx.send(()).unwrap();
+        RaceBacking::set_hook(hook_slot, move || {
+            entered_tx.send(()).unwrap();
             assert_eq!(
                 done_rx.recv_timeout(WINDOW),
                 Err(mpsc::RecvTimeoutError::Timeout),
-                "the second operation finished inside the create window"
+                "the second operation finished inside the backing window"
             );
         });
         first();
@@ -627,14 +746,12 @@ fn second_waits_out_create_window<R: Send>(
     })
 }
 
-fn purge_after_backing_remove(env: &TestEnv, path: &'static [u8]) {
-    let vfs = Arc::clone(&env.vfs);
-    let fs_ctx = env.fs_ctx;
-    RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
-        run_on_other_thread(&vfs, |t2| {
-            assert_eq!(vfs.stat(t2, fs_ctx, path).unwrap_err(), Errno::ENOENT);
-        });
-    });
+fn second_waits_out_create_window<R: Send>(
+    env: &TestEnv,
+    second: impl FnOnce(&Vfs, &RegisteredThread, Handle<FsContext>) -> R + Send,
+    first: impl FnOnce(),
+) -> R {
+    second_waits_out_window(env, &env.backing.after_create_hook, second, first)
 }
 
 #[test]
@@ -880,39 +997,64 @@ fn create_entry_race_unrelated_name_unaffected() {
 }
 
 #[test]
+fn create_entry_race_second_creator_proceeds_after_first_fails() {
+    let env = TestEnv::new(false);
+    env.backing.state.lock().unwrap().fail_next_create = Some(Errno::EIO);
+
+    let mut first_res = None;
+    let second_ino = second_waits_out_window(
+        &env,
+        &env.backing.before_create_fail_hook,
+        |vfs, t2, ctx| {
+            let fds = FdTable::new(16);
+            let fd = open_excl_on(vfs, t2, ctx, &fds, b"/vol/retry").unwrap();
+            let ino = vfs.fstat(t2, &fds, fd).unwrap().ino;
+            vfs.close(t2, &fds, fd).unwrap();
+            ino
+        },
+        || first_res = Some(env.open_excl(b"/vol/retry")),
+    );
+    assert_eq!(first_res, Some(Err(Errno::EIO)));
+    assert_eq!(env.stat_ino(b"/vol/retry"), Ok(second_ino));
+    assert_eq!(env.created_count(), 1);
+    env.assert_root_synced(&[(b"retry", second_ino)], 2);
+}
+
+#[test]
 fn remove_entry_race_concurrent_revalidate_and_recreate() {
     let mut env = TestEnv::new(true);
     let fd = env.open_excl(b"/vol/foo").unwrap();
     assert_eq!(env.fstat_ino(fd), 5000);
     env.close(fd);
 
-    // During unlink's unlocked window, revalidate purges stale dentry 5000 and creates 5001.
-    let vfs = Arc::clone(&env.vfs);
-    let fs_ctx = env.fs_ctx;
-    RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
-        run_on_other_thread(&vfs, |t2| {
-            assert_eq!(
-                vfs.stat(t2, fs_ctx, b"/vol/foo").unwrap_err(),
-                Errno::ENOENT
-            );
+    // During unlink's backing window, a concurrent create waits for unlink to finish
+    // locally before creating 5001.
+    let created_ino = second_waits_out_window(
+        &env,
+        &env.backing.after_remove_hook,
+        |vfs, t2, ctx| {
             let fds = FdTable::new(16);
-            let fd_new = open_excl_on(&vfs, t2, fs_ctx, &fds, b"/vol/foo").unwrap();
-            assert_eq!(vfs.fstat(t2, &fds, fd_new).unwrap().ino, 5001);
+            let fd_new = open_excl_on(vfs, t2, ctx, &fds, b"/vol/foo").unwrap();
+            let ino = vfs.fstat(t2, &fds, fd_new).unwrap().ino;
             vfs.close(t2, &fds, fd_new).unwrap();
-        });
-    });
-    env.vfs.unlink(&env.thread, fs_ctx, b"/vol/foo").unwrap();
+            ino
+        },
+        || {
+            env.vfs
+                .unlink(&env.thread, env.fs_ctx, b"/vol/foo")
+                .unwrap();
+        },
+    );
+    assert_eq!(created_ino, 5001);
     env.vol_fs.reclaim_memory(&mut env.thread);
     env.assert_root_synced(&[(b"foo", 5001)], 2);
 
-    // Revalidate-only (no recreate): unlink still returns Ok(()) rather than bogus ENOENT.
+    // Concurrent stat during unlink sees the pre-remove dentry without purging it.
     let vfs2 = Arc::clone(&env.vfs);
+    let fs_ctx = env.fs_ctx;
     RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
         run_on_other_thread(&vfs2, |t2| {
-            assert_eq!(
-                vfs2.stat(t2, fs_ctx, b"/vol/foo").unwrap_err(),
-                Errno::ENOENT
-            );
+            assert_eq!(vfs2.stat(t2, fs_ctx, b"/vol/foo").unwrap().ino, 5001);
         });
     });
     env.vfs.unlink(&env.thread, fs_ctx, b"/vol/foo").unwrap();
@@ -929,14 +1071,26 @@ fn remove_entry_race_revalidate_purge_still_accounts_the_removal() {
     env.vfs
         .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
         .unwrap();
+    let sub_ino = env.stat_ino(b"/vol/sub").unwrap();
     assert_eq!(nlink(&env, b"/vol"), 3);
-    purge_after_backing_remove(&env, b"/vol/sub");
+    let vfs = Arc::clone(&env.vfs);
+    let fs_ctx = env.fs_ctx;
+    RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
+        run_on_other_thread(&vfs, |t2| {
+            assert_eq!(vfs.stat(t2, fs_ctx, b"/vol/sub").unwrap().ino, sub_ino);
+        });
+    });
     env.vfs.rmdir(&env.thread, env.fs_ctx, b"/vol/sub").unwrap();
     assert_eq!(nlink(&env, b"/vol"), 2);
 
     let fd = env.open_excl(b"/vol/foo").unwrap();
     let foo = env.fstat_ino(fd);
-    purge_after_backing_remove(&env, b"/vol/foo");
+    let vfs2 = Arc::clone(&env.vfs);
+    RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
+        run_on_other_thread(&vfs2, |t2| {
+            assert_eq!(vfs2.stat(t2, fs_ctx, b"/vol/foo").unwrap().ino, foo);
+        });
+    });
     env.vfs
         .unlink(&env.thread, env.fs_ctx, b"/vol/foo")
         .unwrap();
@@ -954,4 +1108,506 @@ fn remove_entry_race_revalidate_purge_still_accounts_the_removal() {
     env.close(fd);
     env.vol_fs.reclaim_memory(&mut env.thread);
     env.assert_root_synced(&[], 1);
+}
+
+#[test]
+fn remove_entry_race_local_symlink_double_unlink() {
+    let mut env = TestEnv::new(true);
+    env.vfs
+        .symlink(&env.thread, env.fs_ctx, b"target", b"/vol/sym")
+        .unwrap();
+
+    let mut first_res = None;
+    let second_res = second_waits_out_window(
+        &env,
+        &env.backing.after_remove_hook,
+        |vfs, t2, ctx| vfs.unlink(t2, ctx, b"/vol/sym"),
+        || first_res = Some(env.vfs.unlink(&env.thread, env.fs_ctx, b"/vol/sym")),
+    );
+    assert_eq!(first_res, Some(Ok(())));
+    assert_eq!(second_res, Err(Errno::ENOENT));
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    env.assert_root_synced(&[], 1);
+}
+
+#[test]
+fn rename_race_case1_lookup_new_name_during_window() {
+    let mut env = TestEnv::new(true);
+    let fd_a = env.open_excl(b"/vol/a").unwrap();
+    let a_ino = env.fstat_ino(fd_a);
+    env.close(fd_a);
+
+    // 1a. Absent destination under RENAME_NOREPLACE: lookup of new name gets ENOENT
+    // without materializing a duplicate dentry, so rename succeeds (not bogus EEXIST).
+    env.backing.clear_logs();
+    env.on_after_rename(|vfs, t2, ctx| {
+        assert_eq!(vfs.stat(t2, ctx, b"/vol/b").unwrap_err(), Errno::ENOENT);
+    });
+    env.vfs
+        .rename(
+            &env.thread,
+            env.fs_ctx,
+            b"/vol/a",
+            b"/vol/b",
+            RENAME_NOREPLACE,
+        )
+        .unwrap();
+    assert_eq!(env.stat_ino(b"/vol/a"), Err(Errno::ENOENT));
+    assert_eq!(env.stat_ino(b"/vol/b"), Ok(a_ino));
+    assert_eq!(env.materialized_count(), 0);
+    env.assert_root_synced(&[(b"b", a_ino)], 2);
+
+    // 1b. Cold lookup that missed cache *before* rename started (paused inside
+    // lookup_with_thread) must still get ENOENT under parent_guard without materializing.
+    env.backing.clear_logs();
+    let (b_in_lookup_tx, b_in_lookup_rx) = mpsc::channel();
+    let (a_renamed_tx, a_renamed_rx) = mpsc::channel();
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    RaceBacking::set_hook(&env.backing.before_lookup_hook, move || {
+        b_in_lookup_tx.send(()).unwrap();
+        a_renamed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
+    let fs_ctx = env.fs_ctx;
+    std::thread::scope(|s| {
+        let b = s.spawn(move || {
+            let err = vfs.stat(&q.register(), fs_ctx, b"/vol/c").unwrap_err();
+            b_done_tx.send(()).unwrap();
+            err
+        });
+        b_in_lookup_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        RaceBacking::set_hook(&env.backing.after_rename_hook, move || {
+            a_renamed_tx.send(()).unwrap();
+            b_done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        env.vfs
+            .rename(&env.thread, env.fs_ctx, b"/vol/b", b"/vol/c", 0)
+            .unwrap();
+        assert_eq!(b.join().unwrap(), Errno::ENOENT);
+    });
+    assert_eq!(env.stat_ino(b"/vol/c"), Ok(a_ino));
+    assert_eq!(env.materialized_count(), 0);
+    env.assert_root_synced(&[(b"c", a_ino)], 2);
+
+    // 1c. Existing destination: concurrent lookup of new name sees the old target (never
+    // ENOENT and never a second materialized dentry) until rename commits locally.
+    let fd_d = env.open_excl(b"/vol/d").unwrap();
+    let d_ino = env.fstat_ino(fd_d);
+    env.close(fd_d);
+    env.backing.clear_logs();
+    env.on_after_rename(move |vfs, t2, ctx| {
+        assert_eq!(vfs.stat(t2, ctx, b"/vol/d").unwrap().ino, d_ino);
+    });
+    env.vfs
+        .rename(&env.thread, env.fs_ctx, b"/vol/c", b"/vol/d", 0)
+        .unwrap();
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    assert_eq!(env.stat_ino(b"/vol/c"), Err(Errno::ENOENT));
+    assert_eq!(env.stat_ino(b"/vol/d"), Ok(a_ino));
+    assert_eq!(env.materialized_count(), 0);
+    env.assert_root_synced(&[(b"d", a_ino)], 2);
+}
+
+#[test]
+fn rename_race_case2_lookup_old_name_revalidate_during_window() {
+    let env = TestEnv::new(true);
+    let fd_a = env.open_excl(b"/vol/a").unwrap();
+    let a_ino = env.fstat_ino(fd_a);
+    env.close(fd_a);
+
+    // 2a. Fresh lookup of old name during window returns the existing local dentry without
+    // revalidating/purging it, so rename_inner moves it cleanly.
+    env.on_after_rename(move |vfs, t2, ctx| {
+        assert_eq!(vfs.stat(t2, ctx, b"/vol/a").unwrap().ino, a_ino);
+    });
+    env.vfs
+        .rename(&env.thread, env.fs_ctx, b"/vol/a", b"/vol/b", 0)
+        .unwrap();
+    assert_eq!(env.stat_ino(b"/vol/a"), Err(Errno::ENOENT));
+    assert_eq!(env.stat_ino(b"/vol/b"), Ok(a_ino));
+    env.assert_root_synced(&[(b"b", a_ino)], 2);
+
+    // 2b. Lookup that passed the read lock *before* rename started (paused inside
+    // revalidate): revalidate returns false after backing rename, but purge_stale_subtree
+    // refuses to purge the marked old name and lookup retries to see the pre-rename entry.
+    let (b_in_reval_tx, b_in_reval_rx) = mpsc::channel();
+    let (a_renamed_tx, a_renamed_rx) = mpsc::channel();
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    RaceBacking::set_hook(&env.backing.before_revalidate_hook, move || {
+        b_in_reval_tx.send(()).unwrap();
+        a_renamed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
+    let fs_ctx = env.fs_ctx;
+    std::thread::scope(|s| {
+        let b = s.spawn(move || {
+            let res = vfs.stat(&q.register(), fs_ctx, b"/vol/b").map(|s| s.ino);
+            b_done_tx.send(()).unwrap();
+            res
+        });
+        b_in_reval_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        RaceBacking::set_hook(&env.backing.after_rename_hook, move || {
+            a_renamed_tx.send(()).unwrap();
+            b_done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        env.vfs
+            .rename(&env.thread, env.fs_ctx, b"/vol/b", b"/vol/c", 0)
+            .unwrap();
+        assert_eq!(b.join().unwrap(), Ok(a_ino));
+    });
+    assert_eq!(env.stat_ino(b"/vol/b"), Err(Errno::ENOENT));
+    assert_eq!(env.stat_ino(b"/vol/c"), Ok(a_ino));
+    env.assert_root_synced(&[(b"c", a_ino)], 2);
+}
+
+#[test]
+fn rename_race_case3_mutations_during_window() {
+    let mut env = TestEnv::new(true);
+    let fd_a = env.open_excl(b"/vol/a").unwrap();
+    let a_ino = env.fstat_ino(fd_a);
+    env.close(fd_a);
+
+    // 3a. Precheck-before-create order (#1784 reviewer's race): rename finished precheck
+    // before create_entry of destination started; create waits out rename and gets EEXIST.
+    let create_res = second_waits_out_window(
+        &env,
+        &env.backing.before_rename_hook,
+        |vfs, t2, ctx| open_excl_on(vfs, t2, ctx, &FdTable::new(16), b"/vol/b"),
+        || {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/a", b"/vol/b", 0)
+                .unwrap();
+        },
+    );
+    assert_eq!(create_res, Err(Errno::EEXIST));
+    env.assert_root_synced(&[(b"b", a_ino)], 2);
+
+    // 3b. Create of old_name during rename window waits, then creates a fresh entry.
+    let recreated_ino = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| {
+            let fds = FdTable::new(16);
+            let fd = open_excl_on(vfs, t2, ctx, &fds, b"/vol/b").unwrap();
+            let ino = vfs.fstat(t2, &fds, fd).unwrap().ino;
+            vfs.close(t2, &fds, fd).unwrap();
+            ino
+        },
+        || {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/b", b"/vol/c", 0)
+                .unwrap();
+        },
+    );
+    assert_ne!(recreated_ino, a_ino);
+    env.assert_root_synced(&[(b"b", recreated_ino), (b"c", a_ino)], 3);
+
+    // 3c. Unlink of old_name during rename window waits, then sees ENOENT.
+    let unlink_old = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| vfs.unlink(t2, ctx, b"/vol/c"),
+        || {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/c", b"/vol/d", 0)
+                .unwrap();
+        },
+    );
+    assert_eq!(unlink_old, Err(Errno::ENOENT));
+    env.assert_root_synced(&[(b"b", recreated_ino), (b"d", a_ino)], 3);
+
+    // 3d. Unlink of existing new_name during replacing rename waits, then unlinks the moved file.
+    let unlink_new = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| vfs.unlink(t2, ctx, b"/vol/b"),
+        || {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/d", b"/vol/b", 0)
+                .unwrap();
+        },
+    );
+    assert_eq!(unlink_new, Ok(()));
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    env.assert_root_synced(&[], 1);
+
+    // 3e. Cross-directory rename: concurrent create of destination and concurrent rename of
+    // source both wait out the cross-directory rename window.
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/d1", 0o755)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/d2", 0o755)
+        .unwrap();
+    let d1_ino = env.stat_ino(b"/vol/d1").unwrap();
+    let d2_ino = env.stat_ino(b"/vol/d2").unwrap();
+    let fd_x = env.open_excl(b"/vol/d1/x").unwrap();
+    let x_ino = env.fstat_ino(fd_x);
+    env.close(fd_x);
+
+    let cross_create = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| open_excl_on(vfs, t2, ctx, &FdTable::new(16), b"/vol/d2/y"),
+        || {
+            env.vfs
+                .rename(
+                    &env.thread,
+                    env.fs_ctx,
+                    b"/vol/d1/x",
+                    b"/vol/d2/y",
+                    RENAME_NOREPLACE,
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(cross_create, Err(Errno::EEXIST));
+
+    let cross_rename_src = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| vfs.rename(t2, ctx, b"/vol/d2/y", b"/vol/d1/other", 0),
+        || {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/d2/y", b"/vol/d1/z", 0)
+                .unwrap();
+        },
+    );
+    assert_eq!(cross_rename_src, Err(Errno::ENOENT));
+
+    let d1_h = env.lookup_dir_dentry(b"d1");
+    let d2_h = env.lookup_dir_dentry(b"d2");
+    env.assert_dir_synced(d1_h, d1_ino, &[(b"z", x_ino)]);
+    env.assert_dir_synced(d2_h, d2_ino, &[]);
+    env.vol_fs.unpin_dentry(&env.thread, d1_h);
+    env.vol_fs.unpin_dentry(&env.thread, d2_h);
+}
+
+#[test]
+fn rename_race_crossed_ab_ba_no_deadlock() {
+    let mut env = TestEnv::new(true);
+
+    // 1. Same-directory forced interleaving: a -> b holds window while b -> a waits.
+    let fd_a = env.open_excl(b"/vol/a").unwrap();
+    let a_ino = env.fstat_ino(fd_a);
+    env.close(fd_a);
+    let fd_b = env.open_excl(b"/vol/b").unwrap();
+    env.close(fd_b);
+
+    let ba_res = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| vfs.rename(t2, ctx, b"/vol/b", b"/vol/a", 0),
+        || {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/a", b"/vol/b", 0)
+                .unwrap();
+        },
+    );
+    assert_eq!(ba_res, Ok(()));
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    env.assert_root_synced(&[(b"a", a_ino)], 2);
+
+    // 2. Cross-directory forced interleaving: d1/x -> d2/y against d2/y -> d1/x.
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/d1", 0o755)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/d2", 0o755)
+        .unwrap();
+    let d1_ino = env.stat_ino(b"/vol/d1").unwrap();
+    let d2_ino = env.stat_ino(b"/vol/d2").unwrap();
+    let fd_x = env.open_excl(b"/vol/d1/x").unwrap();
+    let x_ino = env.fstat_ino(fd_x);
+    env.close(fd_x);
+    let fd_y = env.open_excl(b"/vol/d2/y").unwrap();
+    env.close(fd_y);
+
+    let yx_res = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| vfs.rename(t2, ctx, b"/vol/d2/y", b"/vol/d1/x", 0),
+        || {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/d1/x", b"/vol/d2/y", 0)
+                .unwrap();
+        },
+    );
+    assert_eq!(yx_res, Ok(()));
+    let d1_h = env.lookup_dir_dentry(b"d1");
+    let d2_h = env.lookup_dir_dentry(b"d2");
+    env.assert_dir_synced(d1_h, d1_ino, &[(b"x", x_ino)]);
+    env.assert_dir_synced(d2_h, d2_ino, &[]);
+    env.vol_fs.unpin_dentry(&env.thread, d1_h);
+    env.vol_fs.unpin_dentry(&env.thread, d2_h);
+
+    // 3. Free-running barrier-synchronized crossed renames: zero deadlock across 50 rounds.
+    let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
+    let fs_ctx = env.fs_ctx;
+    for _ in 0..50 {
+        let fd = env.open_excl(b"/vol/b").unwrap();
+        env.close(fd);
+        let barrier = Arc::new(Barrier::new(2));
+        std::thread::scope(|s| {
+            let b1 = Arc::clone(&barrier);
+            let v1 = Arc::clone(&vfs);
+            let q1 = Arc::clone(&q);
+            let h1 = s.spawn(move || {
+                let t = q1.register();
+                b1.wait();
+                v1.rename(&t, fs_ctx, b"/vol/a", b"/vol/b", 0)
+            });
+            let b2 = Arc::clone(&barrier);
+            let v2 = Arc::clone(&vfs);
+            let q2 = Arc::clone(&q);
+            let h2 = s.spawn(move || {
+                let t = q2.register();
+                b2.wait();
+                v2.rename(&t, fs_ctx, b"/vol/b", b"/vol/a", 0)
+            });
+            assert_eq!(h1.join().unwrap(), Ok(()));
+            assert_eq!(h2.join().unwrap(), Ok(()));
+        });
+        // Whichever won first, exactly one of a or b remains; normalize back to /vol/a.
+        if env.stat_ino(b"/vol/a").is_err() {
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, b"/vol/b", b"/vol/a", 0)
+                .unwrap();
+        }
+    }
+    assert!(env.backing.state.lock().unwrap().recorded_errors.is_empty());
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn rename_race_backing_error_and_panic_release_marks() {
+    let mut env = TestEnv::new(true);
+    let fd_a = env.open_excl(b"/vol/a").unwrap();
+    let a_ino = env.fstat_ino(fd_a);
+    env.close(fd_a);
+
+    // 1. Backing error releases both marks and wakes waiters.
+    env.backing.state.lock().unwrap().fail_next_rename = Some(Errno::EIO);
+    let mut rename_res = None;
+    let b_ino = second_waits_out_window(
+        &env,
+        &env.backing.before_rename_hook,
+        |vfs, t2, ctx| {
+            let fds = FdTable::new(16);
+            let fd = open_excl_on(vfs, t2, ctx, &fds, b"/vol/b").unwrap();
+            let ino = vfs.fstat(t2, &fds, fd).unwrap().ino;
+            vfs.close(t2, &fds, fd).unwrap();
+            ino
+        },
+        || {
+            rename_res = Some(
+                env.vfs
+                    .rename(&env.thread, env.fs_ctx, b"/vol/a", b"/vol/b", 0),
+            )
+        },
+    );
+    assert_eq!(rename_res, Some(Err(Errno::EIO)));
+    env.assert_root_synced(&[(b"a", a_ino), (b"b", b_ino)], 3);
+
+    // 2. Backing panic releases both marks (and decrements dir_state.flags back to 0)
+    // and wakes waiters.
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let fd_s = env.open_excl(b"/vol/sub/x").unwrap();
+    env.close(fd_s);
+
+    env.backing.state.lock().unwrap().panic_next_rename = true;
+    let sub_h = env.lookup_dir_dentry(b"sub");
+    let mut panicked = false;
+    let y_ino = second_waits_out_window(
+        &env,
+        &env.backing.before_rename_hook,
+        |vfs, t2, ctx| {
+            let fds = FdTable::new(16);
+            let fd = open_excl_on(vfs, t2, ctx, &fds, b"/vol/sub/y").unwrap();
+            let ino = vfs.fstat(t2, &fds, fd).unwrap().ino;
+            vfs.close(t2, &fds, fd).unwrap();
+            ino
+        },
+        || {
+            panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _ = env.vol_fs.rename(&env.thread, sub_h, b"x", sub_h, b"y", 0);
+            }))
+            .is_err();
+        },
+    );
+    env.vol_fs.unpin_dentry(&env.thread, sub_h);
+    assert!(panicked);
+    assert_eq!(env.stat_ino(b"/vol/sub/y"), Ok(y_ino));
+
+    // Remove sub's children and verify sub itself can be evicted (proving its
+    // DentryDirState::flags pending count returned cleanly to 0).
+    env.vfs
+        .unlink(&env.thread, env.fs_ctx, b"/vol/sub/x")
+        .unwrap();
+    env.vfs
+        .unlink(&env.thread, env.fs_ctx, b"/vol/sub/y")
+        .unwrap();
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    let evicted = env.vol_fs.evict_unpinned(&env.thread, 64);
+    assert!(
+        evicted.evicted_dentries > 0
+            && !env
+                .local_names(env.vol_fs.root_dentry())
+                .contains_key(b"sub".as_slice()),
+        "sub directory was not evicted after panicked rename (leaked pending count?)"
+    );
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn rename_race_exchange_marks_same_dir_and_releases_count() {
+    let mut env = TestEnv::new_with_lookup_miss(false, false);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let fd_a = env.open_excl(b"/vol/sub/a").unwrap();
+    let a_ino = env.fstat_ino(fd_a);
+    env.close(fd_a);
+    let fd_b = env.open_excl(b"/vol/sub/b").unwrap();
+    let b_ino = env.fstat_ino(fd_b);
+    env.close(fd_b);
+
+    let unlink_res = second_waits_out_window(
+        &env,
+        &env.backing.after_rename_hook,
+        |vfs, t2, ctx| vfs.unlink(t2, ctx, b"/vol/sub/b"),
+        || {
+            env.vfs
+                .rename(
+                    &env.thread,
+                    env.fs_ctx,
+                    b"/vol/sub/a",
+                    b"/vol/sub/b",
+                    RENAME_EXCHANGE,
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(unlink_res, Ok(()));
+    assert_eq!(env.stat_ino(b"/vol/sub/a"), Ok(b_ino));
+    assert_eq!(env.stat_ino(b"/vol/sub/b"), Err(Errno::ENOENT));
+    env.vfs
+        .unlink(&env.thread, env.fs_ctx, b"/vol/sub/a")
+        .unwrap();
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    let _ = env.vol_fs.evict_unpinned(&env.thread, 64);
+    assert!(
+        !env.local_names(env.vol_fs.root_dentry())
+            .contains_key(b"sub".as_slice()),
+        "sub directory was not evicted after RENAME_EXCHANGE (leaked pending count?)"
+    );
+    assert_eq!(a_ino, 5001);
+    assert_eq!(held_lock_count(), 0);
 }
