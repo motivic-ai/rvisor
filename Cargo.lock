@@ -1077,6 +1077,7 @@ dependencies = [
 name = "rvisor-guest"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-protocol",
 ]
 
@@ -1500,6 +1501,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-data",
 ]
@@ -1619,6 +1621,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
 ]
 

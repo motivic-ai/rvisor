@@ -45,6 +45,7 @@ pub use proto::{
 };
 pub use relay_file::WorkerRelayDataFile;
 pub use rvisor_lease::FencingToken;
+pub use rvisor_protocol::JobId;
 pub use rvisor_ring::RingConfig;
 pub use scope::DataScope;
 pub use snapshot::{

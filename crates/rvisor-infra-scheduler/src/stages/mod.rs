@@ -8,7 +8,7 @@
 //! Built-in stages ALWAYS run before any WebAssembly plugin and again during
 //! authoritative host post-validation; no plugin can bypass or swap them.
 
-use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobKind, JobTier};
+use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobKind, JobRuntime, JobTier};
 
 use crate::table::WorkerRow;
 
@@ -36,6 +36,7 @@ pub enum FilterReject {
     RegionPinnedMismatch,
     InsufficientCapacity,
     UnsupportedJobKind,
+    UnsupportedRuntime,
 }
 
 impl FilterReject {
@@ -54,6 +55,7 @@ impl FilterReject {
             Self::RegionPinnedMismatch => 10,
             Self::InsufficientCapacity => 11,
             Self::UnsupportedJobKind => 12,
+            Self::UnsupportedRuntime => 13,
         }
     }
 
@@ -72,6 +74,7 @@ impl FilterReject {
             10 => Some(Self::RegionPinnedMismatch),
             11 => Some(Self::InsufficientCapacity),
             12 => Some(Self::UnsupportedJobKind),
+            13 => Some(Self::UnsupportedRuntime),
             _ => None,
         }
     }
@@ -91,6 +94,7 @@ impl FilterReject {
             Self::RegionPinnedMismatch => "region_pinned_mismatch",
             Self::InsufficientCapacity => "insufficient_capacity",
             Self::UnsupportedJobKind => "unsupported_job_kind",
+            Self::UnsupportedRuntime => "unsupported_runtime",
         }
     }
 }
@@ -146,6 +150,19 @@ pub fn check_host_guardrails(probe: &HostProbe) -> Result<(), FilterReject> {
 
 include!(concat!(env!("OUT_DIR"), "/stages_generated.rs"));
 
+/// Why no worker may take `request`, whatever the worker's state: a kind or a runtime that
+/// nothing places. Exhaustive matches, so a new variant fails to compile until it is handled.
+pub const fn unplaceable(request: &JobCreateRequest) -> Option<FilterReject> {
+    match request.kind {
+        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {}
+        JobKind::Workflow => return Some(FilterReject::UnsupportedJobKind),
+    }
+    match request.runtime {
+        JobRuntime::Rvisor | JobRuntime::Bare => None,
+        JobRuntime::Vivid => Some(FilterReject::UnsupportedRuntime),
+    }
+}
+
 /// Run every generated non-bypassable built-in stage in priority order plus
 /// refusal-exclusion and region-pin invariants.
 ///
@@ -154,13 +171,8 @@ pub fn run_builtin_stages(ctx: &StageContext<'_>) -> Result<(), FilterReject> {
     if ctx.excluded {
         return Err(FilterReject::ExcludedWorker);
     }
-    // Exhaustive match on `JobKind` (no wildcard) so future variants fail to compile
-    // until explicitly handled by placement guardrails.
-    match ctx.request.kind {
-        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {}
-        JobKind::Workflow => {
-            return Err(FilterReject::UnsupportedJobKind);
-        }
+    if let Some(reject) = unplaceable(ctx.request) {
+        return Err(reject);
     }
     for stage in &BUILTIN_STAGES {
         (stage.check)(ctx)?;

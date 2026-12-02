@@ -41,6 +41,7 @@ from .ports import (
 T = TypeVar("T")
 
 WORKLOAD_DICT_RW = "dict_rw"
+WORKLOAD_DICT_HOT = "dict_hot"
 WORKLOAD_QUEUE_MPMC = "queue_mpmc"
 WORKLOAD_QUEUE_REVISIONS = "queue_revisions"
 WORKLOAD_COUNTER_CONTEND = "counter_contend"
@@ -49,6 +50,7 @@ WORKLOAD_RING_FANOUT = "ring_fanout"
 
 ALL_WORKLOADS: tuple[str, ...] = (
     WORKLOAD_DICT_RW,
+    WORKLOAD_DICT_HOT,
     WORKLOAD_QUEUE_MPMC,
     WORKLOAD_QUEUE_REVISIONS,
     WORKLOAD_COUNTER_CONTEND,
@@ -57,11 +59,13 @@ ALL_WORKLOADS: tuple[str, ...] = (
 )
 COMPARABLE_WORKLOADS: tuple[str, ...] = (
     WORKLOAD_DICT_RW,
+    WORKLOAD_DICT_HOT,
     WORKLOAD_QUEUE_MPMC,
     WORKLOAD_QUEUE_REVISIONS,
 )
 WORKLOAD_CAPABILITIES: dict[str, frozenset[str]] = {
     WORKLOAD_DICT_RW: frozenset({CAP_DICT}),
+    WORKLOAD_DICT_HOT: frozenset({CAP_DICT}),
     WORKLOAD_QUEUE_MPMC: frozenset({CAP_QUEUE}),
     WORKLOAD_QUEUE_REVISIONS: frozenset({CAP_QUEUE}),
     WORKLOAD_COUNTER_CONTEND: frozenset({CAP_COUNTER}),
@@ -90,6 +94,7 @@ class WorkloadConfig:
     payload_bytes: int = 64
     seed: int = 1
     keys_per_client: int = 4
+    hot_keys: int = 1
     write_ratio: float = 0.5
     queue_batch_size: int = 1
     queue_get_timeout_s: float = 0.05
@@ -440,6 +445,62 @@ class DictRwClient:
                     break
                 if time.monotonic() >= deadline:
                     raise WorkloadIncomplete(f"dict_rw final_read timed out for key {key!r}")
+                backoff = _backoff_sleep(backoff, self._config, deadline)
+
+
+# ---------------------------------------------------------------------------
+# 1b. dict_hot (comparable, contending writers on shared hot keys)
+# ---------------------------------------------------------------------------
+
+
+class DictHotClient:
+    """Per-operation client for `dict_hot`: every client puts and gets the same hot keys."""
+
+    def __init__(self, adapter: Adapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
+        self._config = config
+        self._client_id = client_id
+        self._dict: DictPort = adapter.open_dict(f"{config.name_prefix}:dict_hot")
+        self._rng = random.Random((config.seed * 10007) ^ (client_index + 31))
+        n_keys = max(1, int(config.hot_keys))
+        self._keys = [f"hk:{slot}" for slot in range(n_keys)]
+        self._next_seq: dict[str, int] = {k: 1 for k in self._keys}
+
+    def step(self, recorder: Any, *, intended_ns: int | None = None) -> str:
+        """Execute one `put` or `get` on a hot key and return its recorded outcome."""
+        key = self._rng.choice(self._keys)
+        if self._rng.random() < self._config.write_ratio:
+            kseq = self._next_seq[key]
+            self._next_seq[key] = kseq + 1
+            val_id = f"{self._client_id}:{key}:{kseq}"
+            payload = encode_item_payload(val_id, self._config.payload_bytes)
+            outcome, _ = _recorded_op(
+                recorder, WORKLOAD_DICT_HOT, self._client_id, "put", key, val_id,
+                lambda: self._dict.put(key, payload), intended_ns=intended_ns,
+            )
+            return outcome
+
+        outcome, _ = _recorded_op(
+            recorder, WORKLOAD_DICT_HOT, self._client_id, "get", key, None,
+            lambda: None if (raw := self._dict.get(key)) is None else decode_item_payload(raw),
+            intended_ns=intended_ns, end_value=lambda v: v,
+        )
+        return outcome
+
+    def final_read(self, recorder: Any) -> None:
+        """Read every hot key until acknowledged (called after all writers finish)."""
+        deadline = time.monotonic() + self._config.final_read_timeout_s
+        for key in self._keys:
+            backoff = self._config.retry_backoff_s
+            while True:
+                outcome, _ = _recorded_op(
+                    recorder, WORKLOAD_DICT_HOT, self._client_id, "final_get", key, None,
+                    lambda k=key: None if (raw := self._dict.get(k)) is None else decode_item_payload(raw),
+                    end_value=lambda v: v,
+                )
+                if outcome == OUTCOME_OK:
+                    break
+                if time.monotonic() >= deadline:
+                    raise WorkloadIncomplete(f"dict_hot final_read timed out for key {key!r}")
                 backoff = _backoff_sleep(backoff, self._config, deadline)
 
 
@@ -1072,6 +1133,13 @@ def run_workload_threaded(
 
     if workload == WORKLOAD_DICT_RW:
         clients = [DictRwClient(adapter, config, f"dict-c{i}", i) for i in range(n)]
+        _run_parallel([lambda c=c: _run_step_loop(c, recorder, config, stop_event) for c in clients])
+        for c in clients:
+            c.final_read(recorder)
+        return
+
+    if workload == WORKLOAD_DICT_HOT:
+        clients = [DictHotClient(adapter, config, f"hot-c{i}", i) for i in range(n)]
         _run_parallel([lambda c=c: _run_step_loop(c, recorder, config, stop_event) for c in clients])
         for c in clients:
             c.final_read(recorder)

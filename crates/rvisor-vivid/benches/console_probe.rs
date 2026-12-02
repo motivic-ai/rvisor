@@ -231,6 +231,7 @@ mod bench {
                 },
                 root_disk: Some(block),
                 output_capacity: CAPTURE_CAPACITY,
+                agent_channel: None,
             },
             &mut kernel,
         )
