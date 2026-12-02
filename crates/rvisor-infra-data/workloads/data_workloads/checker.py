@@ -243,7 +243,10 @@ class _DictTracker:
 
 
 def _find_cycle(adj: Mapping[str, set[str]]) -> list[str] | None:
-    """Return one directed cycle `[v0, v1, ..., v0]` in `adj`, or `None` if acyclic (O(V + E))."""
+    """Return one directed cycle `[v0, v1, ..., v0]` in `adj`, or `None` if acyclic.
+
+    O(V + E) when acyclic; the witness path also sorts the residual nodes so the report is deterministic.
+    """
     nodes: set[str] = set(adj.keys())
     for nbrs in adj.values():
         nodes.update(nbrs)
@@ -435,7 +438,8 @@ class _DictHotTracker:
                 last = self.client_last_val.get((client, k))
                 if last is not None and op_seq > last[0]:
                     self.adj[k][last[1]].add(val)
-                self.client_last_val[(client, k)] = (op_seq, val)
+                if last is None or op_seq > last[0]:
+                    self.client_last_val[(client, k)] = (op_seq, val)
             elif outcome == OUTCOME_AMBIGUOUS and val in self.certainly_applied.get(k, ()):
                 last = self.client_last_val.get((client, k))
                 if last is not None and op_seq > last[0]:
@@ -579,6 +583,7 @@ class _QueueTracker:
         self.ambig_get_known: set[str] = set()
         self.ambig_get_known_examples: dict[str, dict[str, Any]] = {}
         self.ambig_get_unknown_budget = 0
+        self.excused_missing = 0
         self.consumer_prod_max: dict[tuple[str, str], int] = {}
         self.order_inversions = 0
 
@@ -654,6 +659,7 @@ class _QueueTracker:
                         self.ambig_get_known_examples.get(iid),
                     )
         missing = [iid for iid in self.acked_puts if self.delivered_count.get(iid, 0) == 0 and iid not in self.ambig_get_known]
+        self.excused_missing = min(len(missing), self.ambig_get_unknown_budget)
         if len(missing) > self.ambig_get_unknown_budget:
             for iid in sorted(missing)[: len(missing) - self.ambig_get_unknown_budget]:
                 vt.add("queue_dropped_item", f"acked put {iid!r} never delivered{label}", {"item_id": iid})
@@ -664,6 +670,8 @@ class _QueueTracker:
             "ambiguous_puts": len(self.ambig_puts),
             "unique_delivered": len(self.delivered_count),
             "order_inversions": self.order_inversions,
+            "ambig_get_unknown_budget": self.ambig_get_unknown_budget,
+            "excused_missing": self.excused_missing,
         }
 
 
@@ -720,6 +728,8 @@ class _QueueRevisionsTracker:
             "ambiguous_puts": sum(m["ambiguous_puts"] for m in per_q.values()),
             "unique_delivered": sum(m["unique_delivered"] for m in per_q.values()),
             "order_inversions": sum(m["order_inversions"] for m in per_q.values()),
+            "ambig_get_unknown_budget": sum(m["ambig_get_unknown_budget"] for m in per_q.values()),
+            "excused_missing": sum(m["excused_missing"] for m in per_q.values()),
             "queues": per_q,
         }
 

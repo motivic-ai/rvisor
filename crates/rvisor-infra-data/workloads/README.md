@@ -43,7 +43,12 @@ runtimes.
         may have removed and permanently discarded up to `max_items` items
         whose payloads the client never learned; the checker credits up to
         `max_items` toward its ambiguous-removal budget (the same accounting
-        as for `ModalAdapter`). `visibility_timeout_s` reports `0.0` in this
+        as for `ModalAdapter`). The budget is not tied to particular items, so
+        it also excuses an acknowledged put lost for any other reason: the
+        summary's queue metrics report `ambig_get_unknown_budget` and
+        `excused_missing` (acknowledged puts never delivered and excused by the
+        budget), and a green row with `excused_missing` above zero is green
+        only up to that many items. `visibility_timeout_s` reports `0.0` in this
         mode, and `drain()` does not wait out a visibility timeout because
         auto-acknowledged removals leave no claim to expire.
 - **rvisor-only ports**:
@@ -154,8 +159,9 @@ no step ever waits on another client.
       the directed write-order graph per key induced by same-writer sequential
       puts and same-client consecutive observations/writes (for each client's
       `seq`-ordered ops on `k`: `w`'s `ok` puts in order, `prev_ok -> observed_ambig`,
-      and `last_seen_or_put -> next_seen_or_put` when distinct and not targeting
-      a later op's own future put) must be acyclic. Catches cross-client
+      and `last_seen_or_put -> next_seen_or_put`; a `get` adds the edge only
+      when the two values differ, a `put` always, so reading one's own later
+      put also closes a one-node cycle) must be acyclic. Catches cross-client
       disagreement on the order of concurrent writes (e.g., client A sees
       `x -> y` while client B sees `y -> x`).
     - *Final-read agreement and freshness (`dict_final_read_disagreement`,
@@ -169,18 +175,37 @@ no step ever waits on another client.
       already in `P1_cert(k)` (so a final read cannot return a value known to
       be overwritten before Phase 2, including one superseded in its own
       writer's sequence).
-    - *What the checker can miss:* because timestamps are never compared across
-      clients, the checker cannot detect a cross-client real-time overwrite
-      violation in which client A completes `put(k, v1)` then `put(k, v2)` (or
-      client B completes `put(k, v2)` strictly after A's `put(k, v1)` ended)
-      and a fresh client C that has never touched `k` reads `v1` once and never
-      closes a cycle; nor a single silently dropped `put` immediately
-      overwritten by another client with no intervening read. Enforcing
-      cross-client real-time precedence would require either a single shared
-      monotonic clock (possible only when all clients run on one host, or
-      with a bounded-skew synchronised clock recorded in the history) or a
-      driver-recorded causal event order across clients. Under non-linearizable
-      labels (`stale_ok` / `eventual`), only `dict_phantom_value` is enforced.
+    - *What a green `dict_hot` row means, by label:*
+      - Under `stale_ok` / `eventual`, only `dict_phantom_value` runs. A green
+        row says every value read was one written to that key. It says nothing
+        about ordering, freshness, lost acknowledged writes or agreement of the
+        final reads. In a paired table, a green `eventual` row and a green
+        `linearizable` row are not the same claim.
+      - Under `linearizable`, all four rules run, and these still pass:
+        - A cross-client real-time violation that closes no cycle. Timestamps
+          are never compared across clients, so if client A completes
+          `put(k, v1)` then `put(k, v2)` (or client B completes `put(k, v2)`
+          strictly after A's `put(k, v1)` ended) and a client C that has never
+          touched `k` reads `v1` once, nothing is flagged. Seeing it needs one
+          shared monotonic clock (all clients on one host, or a bounded-skew
+          clock recorded in the history) or a causal order recorded by the
+          driver.
+        - An acknowledged `put` that was silently dropped and then overwritten
+          by another client before the dropping client read the key and before
+          the final phase. On a hot key that is the usual case: other writers
+          cover the gap. A dropped write is seen when it is the last write to
+          the key, or when a read follows it closely enough to show an older
+          value.
+        - Among final reads: two `final_get`s that return two different
+          `ambiguous` puts no Phase-1 `get` observed (each may have committed
+          late), and an `ambiguous` put that never became visible.
+      - Measured on the model in `tests/test_dict_hot_and_queue_ack.py`
+        (`DictHotPropertyTests.test_injected_bugs_detected`, fixed seeds, runs
+        in which the fault fired): a value from another key 500 of 500; one
+        stale read 269 of 388; a quarter of reads stale 413 of 465; one dropped
+        acknowledged put 85 of 390; a quarter of acknowledged puts dropped 245
+        of 473. These describe that model's short histories, not a service:
+        longer runs with more readers see more, a write-heavy key sees less.
 - **`queue_mpmc`** (comparable): producers put unique items (`put`/`put_many`);
   consumers remove (`get`/`get_many`) and drain.
   - Invariants: every `ok` put delivered once (unless covered by an ambiguous

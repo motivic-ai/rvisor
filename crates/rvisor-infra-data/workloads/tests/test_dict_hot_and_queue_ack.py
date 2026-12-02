@@ -400,6 +400,41 @@ class DictHotRuleTests(unittest.TestCase):
         self.assertTrue(check_history_records(base + b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:0", "w0:1"))["ok"])
         self.assertTrue(check_history_records(base + b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:0", "w1:1"))["ok"])
 
+    def test_rule4_retried_final_get_counts_only_the_ok_attempt(self) -> None:
+        b = _PairBuilder()
+        base = [
+            _hot_meta("linearizable"),
+            *b.op(WORKLOAD_DICT_HOT, "w0", "put", "hk:0", "w0:1"),
+            *b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:0", None, OUTCOME_REJECTED),
+            *b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:0", None, OUTCOME_AMBIGUOUS),
+        ]
+        self.assertTrue(check_history_records(base + b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:0", "w0:1"))["ok"])
+        s = check_history_records(base + b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:0", None))
+        self.assertIn("dict_stale_final_read", _violation_kinds(s, WORKLOAD_DICT_HOT))
+
+    def test_keys_are_checked_independently(self) -> None:
+        # w0's newest put on hk:0 is read before its oldest on hk:1; r0 and r1 see the two keys in opposite orders.
+        b = _PairBuilder()
+        legal = [
+            _hot_meta("linearizable"),
+            *b.op(WORKLOAD_DICT_HOT, "w0", "put", "hk:1", "w0:hk:1:1"),
+            *b.op(WORKLOAD_DICT_HOT, "w0", "put", "hk:0", "w0:hk:0:1"),
+            *b.op(WORKLOAD_DICT_HOT, "w0", "put", "hk:0", "w0:hk:0:2"),
+            *b.op(WORKLOAD_DICT_HOT, "r0", "get", "hk:0", "w0:hk:0:2"),
+            *b.op(WORKLOAD_DICT_HOT, "r0", "get", "hk:1", "w0:hk:1:1"),
+            *b.op(WORKLOAD_DICT_HOT, "r1", "get", "hk:1", "w0:hk:1:1"),
+            *b.op(WORKLOAD_DICT_HOT, "r1", "get", "hk:0", "w0:hk:0:2"),
+            *b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:0", "w0:hk:0:2"),
+            *b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:1", "w0:hk:1:1"),
+        ]
+        self.assertTrue(check_history_records(legal)["ok"])
+
+        # A rollback on hk:1 is reported for hk:1 and leaves hk:0 clean.
+        s = check_history_records(legal + b.op(WORKLOAD_DICT_HOT, "r0", "final_get", "hk:1", None))
+        violations = s["workloads"][WORKLOAD_DICT_HOT]["violations"]
+        self.assertTrue(violations)
+        self.assertTrue(all("hk:1" in json.dumps(v) and "hk:0" not in json.dumps(v) for v in violations), msg=json.dumps(violations))
+
     def test_bad_history_errors(self) -> None:
         # Missing meta / consistency.
         b = _PairBuilder()
@@ -740,8 +775,7 @@ class DictHotPropertyTests(unittest.TestCase):
         # Phantom value must be caught on 100% of runs where it fired.
         self.assertGreater(rates["phantom_value"][1], int(self.BUG_SEEDS * 0.95), msg=str(rates))
         self.assertEqual(rates["phantom_value"][0], rates["phantom_value"][1], msg=str(rates))
-        # Persistent stale reads and lost writes are caught at a high rate;
-        # single-shot faults are caught whenever per-client / final-read orderings expose them.
+        # Lower bounds on the fixed seeds; the measured counts are in the README ("What a green `dict_hot` row means").
         self.assertGreater(rates["stale_read_once"][0], int(rates["stale_read_once"][1] * 0.40), msg=str(rates))
         self.assertGreater(rates["stale_read_25pct"][0], int(rates["stale_read_25pct"][1] * 0.85), msg=str(rates))
         self.assertGreater(rates["lost_write_once"][0], int(rates["lost_write_once"][1] * 0.10), msg=str(rates))
@@ -897,6 +931,8 @@ class RvisorQueueAutoAckTests(unittest.TestCase):
         s_cf = check_history_records(recs_claim_fail)
         self.assertFalse(s_cf["ok"])
         self.assertIn("queue_dropped_item", _violation_kinds(s_cf, WORKLOAD_QUEUE_MPMC))
+        m_cf = s_cf["workloads"][WORKLOAD_QUEUE_MPMC]["metrics"]
+        self.assertEqual((m_cf["ambig_get_unknown_budget"], m_cf["excused_missing"]), (0, 0))
 
         # One-call mode: ambiguous get_many (claimed_items=None, max_items=2) excuses up to 2 missing items, not 3.
         b2 = _PairBuilder()
@@ -914,7 +950,10 @@ class RvisorQueueAutoAckTests(unittest.TestCase):
                 start_meta={"max_items": 2}, meta={"claimed_items": None},
             ),
         ]
-        self.assertTrue(check_history_records(base_auto)["ok"])
+        s_auto = check_history_records(base_auto)
+        self.assertTrue(s_auto["ok"])
+        m = s_auto["workloads"][WORKLOAD_QUEUE_MPMC]["metrics"]
+        self.assertEqual((m["ambig_get_unknown_budget"], m["excused_missing"]), (2, 2))
         over = base_auto + b2.op(WORKLOAD_QUEUE_MPMC, "q-p0", "put", "q-p0:2", "q-p0:2")
         s_over = check_history_records(over)
         self.assertFalse(s_over["ok"])
