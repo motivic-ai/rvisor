@@ -5458,8 +5458,9 @@ fn dict_scan_is_pure_read_no_version_or_dirty_change() {
         keys.push(k);
     }
 
-    // Drain initial dirty deltas to reg-b.
-    assert_eq!(svc_a.sync_cross_region_once(), 1);
+    // Drain initial dirty deltas to reg-b. The server's reaper thread syncs as well, so this
+    // call or that one sends them; either way nothing is dirty after it.
+    svc_a.sync_cross_region_once();
     assert_eq!(svc_a.sync_cross_region_once(), 0);
 
     let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
@@ -5488,9 +5489,23 @@ fn dict_scan_is_pure_read_no_version_or_dirty_change() {
     let (entries2, _, live2, _) = walk_dict_scan(&mut ca, da.object_id, b"", 11, 32, false);
     assert_eq!(entries2.len(), 41);
     assert_eq!(live2, 41);
-    assert_eq!(svc_a.sync_cross_region_once(), 1);
-    let synced = cb.dict_get(db.object_id, &["dirty-k"], false).unwrap();
-    assert_eq!(synced[0].as_ref().unwrap().value, b"dirty-v");
+    svc_a.sync_cross_region_once();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let synced = loop {
+        match cb
+            .dict_get(db.object_id, &["dirty-k"], false)
+            .unwrap()
+            .remove(0)
+        {
+            Some(entry) => break entry,
+            None => assert!(
+                Instant::now() < deadline,
+                "the dirty delta never reached reg-b"
+            ),
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(synced.value, b"dirty-v");
 }
 
 #[test]
