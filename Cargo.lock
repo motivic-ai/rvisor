@@ -1429,6 +1429,8 @@ version = "0.1.0"
 dependencies = [
  "rvisor-kernel-core",
  "rvisor-kernel-platform",
+ "rvisor-protocol",
+ "rvisor-warden-control",
 ]
 
 [[package]]

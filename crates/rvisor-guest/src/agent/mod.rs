@@ -3,24 +3,36 @@
 //! Speaks the versioned [`WardenControlMessage`] exec framing over any duplex
 //! `Read + Write` byte stream so the worker can drive a Vivid microVM guest
 //! agent with the same exec wire protocol it speaks to an in-process warden.
+//!
+//! Around a pause the host asks first ([`Msg::Quiesce`]): the agent flushes the guest, answers
+//! [`Msg::Quiesced`] and then writes nothing until the host ends it ([`Msg::Lifecycle`]): the
+//! machine runs on, or it was restored as itself or as a clone. Only a restore sets the clock
+//! and is counted for the guest's programs, and after it a command the host before it started
+//! runs on and answers nobody. [`Client`] is the host's end of all of it.
 
+mod client;
 mod exec;
+mod lifecycle;
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use rvisor_protocol::{
-    DEFAULT_FRAME_VERSION, FRAME_MAGIC, FrameHeader, MAX_EXEC_OUTPUT_BYTES, MAX_FRAME_PAYLOAD_LEN,
-    PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExecResult, WireError,
-    negotiate_protocol_version,
+    BINARY_VERSION_TAG, DEFAULT_FRAME_VERSION, FRAME_MAGIC, FrameHeader, LifecycleEvent,
+    MAX_EXEC_OUTPUT_BYTES, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WardenControlMessage as Msg,
+    WardenExecResult, WireError, negotiate_protocol_version,
 };
 
+pub use client::{AgentInfo, Client, ClientError};
 use exec::ActiveExecs;
+pub use lifecycle::{Guest, LinuxGuest};
 
 /// Default limit on concurrently executing commands; mirrors `crates/rvisor-worker/src/worker/exec.rs`.
 pub const DEFAULT_MAX_CONCURRENT_EXECS: usize = 8;
@@ -40,6 +52,9 @@ pub const CONTROL_ERR_PAYLOAD_TOO_LARGE: i32 = -2;
 /// Control error code for unexpected or unsupported messages; mirrors `crates/rvisor-warden-control/src/error.rs`.
 pub const CONTROL_ERR_UNEXPECTED_MESSAGE: i32 = -3;
 
+/// Control error code for a request the agent's state does not allow; mirrors `crates/rvisor-warden-control/src/error.rs`.
+pub const CONTROL_ERR_INVALID_STATE: i32 = -4;
+
 const ERRNO_EBUSY: i32 = -16;
 const READ_CHUNK_SIZE: usize = 8192;
 
@@ -49,11 +64,16 @@ const READ_CHUNK_SIZE: usize = 8192;
 /// overlaid with `WardenExec::env`, with `PATH` falling back to [`DEFAULT_PATH`] if
 /// neither sets it. [`AgentConfig::default`] populates `default_env` with every valid
 /// UTF-8 `(key, value)` entry from the agent process's own environment.
+///
+/// `events_path`, when set, is where the agent keeps the count of the lifecycle events the host
+/// has announced, in the format of `<guest_dir>/events`. [`AgentConfig::default`] leaves it
+/// unset; the binary sets it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentConfig {
     pub max_concurrent_execs: usize,
     pub default_env: BTreeMap<String, String>,
     pub max_frame_payload_len: usize,
+    pub events_path: Option<PathBuf>,
 }
 
 impl Default for AgentConfig {
@@ -65,6 +85,7 @@ impl Default for AgentConfig {
             max_concurrent_execs: DEFAULT_MAX_CONCURRENT_EXECS,
             default_env,
             max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            events_path: None,
         }
     }
 }
@@ -105,10 +126,25 @@ impl From<io::Error> for AgentError {
 }
 
 /// Serve one Vivid guest agent session over `reader` and `writer` until the peer closes.
-pub fn serve<R, W>(mut reader: R, writer: W, config: AgentConfig) -> Result<(), AgentError>
+pub fn serve<R, W>(reader: R, writer: W, config: AgentConfig) -> Result<(), AgentError>
 where
     R: Read,
     W: Write + Send,
+{
+    serve_on(reader, writer, config, &LinuxGuest)
+}
+
+/// [`serve`], with the guest the agent acts on named by the caller.
+pub fn serve_on<R, W, G>(
+    mut reader: R,
+    writer: W,
+    config: AgentConfig,
+    guest: &G,
+) -> Result<(), AgentError>
+where
+    R: Read,
+    W: Write + Send,
+    G: Guest + ?Sized,
 {
     if config.max_concurrent_execs == 0 {
         return Err(AgentError::InvalidConfig(
@@ -121,6 +157,13 @@ where
     let active = Arc::new(ActiveExecs::new());
     let writer = FrameWriter::new(writer, Arc::clone(&active));
     let in_flight = AtomicUsize::new(0);
+    let mut introduced = false;
+    // The operation the guest is quiesced for, the last restore applications were told of, and
+    // the last one applied in full.
+    let mut quiesced = None;
+    let mut counted = 0;
+    let mut restored = 0;
+    let mut events = lifecycle::Counters::default();
 
     thread::scope(|scope| {
         let mut handles: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
@@ -156,19 +199,127 @@ where
                 break Err(err);
             }
             let step = match msg {
+                Msg::Lifecycle {
+                    event: LifecycleEvent::Continued,
+                    operation_id,
+                    ..
+                } => {
+                    // Only the quiesce it names: a release that is late leaves a later one be.
+                    if quiesced == Some(operation_id) {
+                        quiesced = None;
+                    }
+                    writer.send(hdr.version, hdr.correlation_id, &Msg::LifecycleAck)
+                }
+                Msg::Lifecycle { operation_id, .. } if restored == operation_id => {
+                    writer.send(hdr.version, hdr.correlation_id, &Msg::LifecycleAck)
+                }
+                Msg::Lifecycle {
+                    event,
+                    operation_id,
+                    wall_time_unix_ns,
+                } => {
+                    // A restore replaced the machine, whatever it was quiesced for, and the host
+                    // with it: a command from before it answers nobody.
+                    quiesced = None;
+                    writer.set_restore(operation_id);
+                    // A repeat does again only what failed, and is acknowledged once all of it
+                    // has been done.
+                    let clock = guest.set_wall_clock(wall_time_unix_ns);
+                    let told = if counted == operation_id {
+                        Ok(())
+                    } else {
+                        events.record(event, config.events_path.as_deref())
+                    };
+                    if told.is_ok() {
+                        counted = operation_id;
+                    }
+                    if clock.is_ok() && told.is_ok() {
+                        restored = operation_id;
+                    }
+                    match clock
+                        .map_err(|e| format!("wall clock: {e}"))
+                        .and(told.map_err(|e| format!("events file: {e}")))
+                    {
+                        Ok(()) => writer.send(hdr.version, hdr.correlation_id, &Msg::LifecycleAck),
+                        Err(why) => writer.send_error(
+                            hdr.correlation_id,
+                            CONTROL_ERR_INVALID_STATE,
+                            format!("lifecycle event not fully applied: {why}"),
+                        ),
+                    }
+                }
+                Msg::Quiesce { operation_id, .. } if quiesced == Some(operation_id) => {
+                    writer.send(hdr.version, hdr.correlation_id, &Msg::Quiesced)
+                }
+                // The host believes the stream is silent; only a lifecycle event ends that.
+                _ if quiesced.is_some() => writer.send_error(
+                    hdr.correlation_id,
+                    CONTROL_ERR_INVALID_STATE,
+                    "quiesced: the next message must be Lifecycle".into(),
+                ),
+                Msg::Quiesce {
+                    operation_id,
+                    timeout_ms,
+                } => {
+                    // An exec's slot is freed after its result is written, so none in flight
+                    // means nothing of theirs is still on its way to the host.
+                    let refusal = if in_flight.load(Ordering::Acquire) > 0 {
+                        Some("an exec is running".to_owned())
+                    } else {
+                        let (done, flushed) = mpsc::channel();
+                        thread::Builder::new()
+                            .name("vivid-quiesce".into())
+                            .spawn_scoped(scope, move || {
+                                guest.flush();
+                                let _ = done.send(());
+                            })
+                            .map_err(|e| format!("could not start the flush: {e}"))
+                            .and_then(|_| {
+                                flushed
+                                    .recv_timeout(Duration::from_millis(timeout_ms))
+                                    .map_err(|_| {
+                                        format!("the flush did not finish in {timeout_ms} ms")
+                                    })
+                            })
+                            .err()
+                    };
+                    match refusal {
+                        None => {
+                            quiesced = Some(operation_id);
+                            writer.send(hdr.version, hdr.correlation_id, &Msg::Quiesced)
+                        }
+                        Some(why) => writer.send_error(
+                            hdr.correlation_id,
+                            CONTROL_ERR_INVALID_STATE,
+                            format!("quiesce refused: {why}"),
+                        ),
+                    }
+                }
                 Msg::Hello {
                     min_protocol_version,
                     max_protocol_version,
                 } => match negotiate_protocol_version(min_protocol_version, max_protocol_version)
                     .filter(|&v| v >= PROTOCOL_VERSION)
                 {
-                    Some(v) => writer.send(
-                        v,
-                        hdr.correlation_id,
-                        &Msg::HelloAck {
-                            negotiated_protocol_version: v,
-                        },
-                    ),
+                    Some(v) => writer
+                        .send(
+                            v,
+                            hdr.correlation_id,
+                            &Msg::HelloAck {
+                                negotiated_protocol_version: v,
+                            },
+                        )
+                        .and_then(|()| {
+                            if std::mem::replace(&mut introduced, true) {
+                                return Ok(());
+                            }
+                            let about = Msg::AgentInfo {
+                                agent_version: BINARY_VERSION_TAG.to_owned(),
+                                guest_os: std::env::consts::OS.to_owned(),
+                                guest_arch: std::env::consts::ARCH.to_owned(),
+                            };
+                            writer.send(v, 0, &about)
+                        }),
                     None => writer.send_error(
                         hdr.correlation_id,
                         CONTROL_ERR_UNEXPECTED_MESSAGE,
@@ -196,12 +347,15 @@ where
                     } else {
                         let (cfg, w, slots, act) =
                             (&config, &writer, &in_flight, Arc::clone(&active));
+                        let asked_in = writer.restore();
                         match thread::Builder::new()
                             .name(format!("vivid-exec-{corr_id}"))
                             .spawn_scoped(scope, move || {
                                 let _slot = SlotGuard(slots);
                                 if let Some(res) = exec::run_exec(req, cfg, &act) {
-                                    let _ = w.send(reply_ver, corr_id, &Msg::ExecResult(res));
+                                    let done = Msg::ExecResult(res);
+                                    let _ =
+                                        w.send_asked_in(Some(asked_in), reply_ver, corr_id, &done);
                                 }
                             }) {
                             Ok(h) => {
@@ -249,6 +403,8 @@ impl Drop for SlotGuard<'_> {
 struct WriterState<W> {
     inner: W,
     poisoned: Option<(ErrorKind, String)>,
+    /// The restore the host last announced; zero before any.
+    restore: u64,
 }
 
 struct FrameWriter<W> {
@@ -262,9 +418,18 @@ impl<W: Write> FrameWriter<W> {
             state: Mutex::new(WriterState {
                 inner,
                 poisoned: None,
+                restore: 0,
             }),
             active,
         }
+    }
+
+    fn restore(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).restore
+    }
+
+    fn set_restore(&self, operation_id: u64) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).restore = operation_id;
     }
 
     fn poisoned_error(&self) -> Option<AgentError> {
@@ -275,6 +440,19 @@ impl<W: Write> FrameWriter<W> {
     }
 
     fn send(&self, ver: u16, corr_id: u64, msg: &Msg) -> Result<(), AgentError> {
+        self.send_asked_in(None, ver, corr_id, msg)
+    }
+
+    /// [`send`](Self::send), or nothing when the request was made under restore `asked_in`
+    /// and the host has announced another since. Decided under the lock that orders the
+    /// frames, so nothing of the old host's follows the acknowledgement of the restore.
+    fn send_asked_in(
+        &self,
+        asked_in: Option<u64>,
+        ver: u16,
+        corr_id: u64,
+        msg: &Msg,
+    ) -> Result<(), AgentError> {
         let bytes = msg
             .encode_frame_with_version(ver, corr_id)
             .map_err(|e| AgentError::Protocol(format!("failed to encode reply frame: {e}")))?;
@@ -282,6 +460,9 @@ impl<W: Write> FrameWriter<W> {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((kind, msg)) = &g.poisoned {
                 return Err(AgentError::Io(io::Error::new(*kind, msg.clone())));
+            }
+            if asked_in.is_some_and(|restore| restore != g.restore) {
+                return Ok(());
             }
             match g.inner.write_all(&bytes).and_then(|()| g.inner.flush()) {
                 Ok(()) => return Ok(()),
