@@ -14,7 +14,9 @@ use crate::machine::{BootParams, ExitAction, SharedState, VividArch};
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::output::lock_unpoison;
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
-use crate::x86_64::layout::{KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, ram_regions, virtio_mmio_addr};
+use crate::x86_64::layout::{
+    KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, device_memory_start, ram_regions, virtio_mmio_addr,
+};
 
 pub use crate::machine::{
     AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, MachineConfig,
@@ -166,6 +168,10 @@ impl VividArch for X86_64 {
 
     fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {
         virtio_mmio_addr(index)
+    }
+
+    fn device_memory_start(ram_bytes: u64) -> Option<GuestAddress> {
+        device_memory_start(ram_bytes)
     }
 
     fn virtio_irq_line(irqchip: &Self::IrqChip, index: u32) -> Option<u32> {
