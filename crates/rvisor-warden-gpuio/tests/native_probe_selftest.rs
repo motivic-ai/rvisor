@@ -122,6 +122,8 @@ printf '%s' "$FAKE_REPORT"
 exit "$FAKE_PROBE_RC"
 "#;
 
+type Answers<'a> = &'a [(&'a str, &'a str)];
+
 struct FakeTools(PathBuf);
 
 impl FakeTools {
@@ -149,7 +151,7 @@ impl FakeTools {
 
     /// Runs the scrub command against the fake tools, whose answers are the usual ones of an
     /// idle card except for `answers`. Returns its exit status and what it printed.
-    fn scrub(&self, card: &str, answers: &[(&str, &str)]) -> (Option<i32>, String) {
+    fn scrub(&self, card: &str, answers: Answers<'_>) -> (Option<i32>, String) {
         let _ = std::fs::remove_file(self.0.join("scrubbed"));
         let script = format!(
             "{}/../rvisor-warden-gpu/tools/native_gpu_scrub.sh",
@@ -242,7 +244,7 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     assert!(most_pieces.contains("pieces=4095") && most_pieces.contains("words=1073479680"));
     let most_left = report.replace("left_free_kib=1024", "left_free_kib=46632959");
     let usual = clean_line("45104", "45539", "0", "[N/A]");
-    let clean: [(&[(&str, &str)], String); 14] = [
+    let clean: [(Answers<'_>, String); 14] = [
         (&[], usual.clone()),
         (
             &[("FAKE_HEALTH", "0, No")],
@@ -350,7 +352,7 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     let blank_between = format!("{other_busy}\n\n{OTHER_CARD}, 79");
     let blank_first = format!("\n{other_busy}");
     let busy_here = format!("{CARD}, 78");
-    let dirty: [(&str, &[(&str, &str)], &str); 55] = [
+    let dirty: [(&str, Answers<'_>, &str); 55] = [
         ("0", &[], "usage"),
         (&upper, &[], "usage"),
         (OTHER_CARD, &[], "before: nvidia-smi could not look"),
