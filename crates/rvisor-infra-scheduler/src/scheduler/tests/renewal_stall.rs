@@ -118,6 +118,24 @@ fn hold_through_threshold(starts: &mpsc::Receiver<Instant>) {
     thread::sleep((start + SLOW_RENEWAL_PATH).saturating_duration_since(Instant::now()));
 }
 
+const RESPONSE: TerminateResponse = TerminateResponse {
+    job_id: JobId::ZERO,
+    status: TerminateStatus::Delivered,
+};
+
+fn report(peer: &mut TcpStream, corr: u64) {
+    write_worker_frame(peer, &WorkerMessage::TerminateResponse(RESPONSE), corr).unwrap();
+}
+
+/// How many reports fill a session backlog.
+fn full_backlog(shared: &SchedulerShared) -> u64 {
+    let frame = WorkerMessage::TerminateResponse(RESPONSE)
+        .encode_frame_with_version(rvisor_protocol::DEFAULT_FRAME_VERSION, 0)
+        .unwrap();
+    let payload = frame[FrameHeader::WIRE_LEN..].to_vec();
+    (shared.session_backlog_bytes / queued_bytes(&payload)) as u64
+}
+
 fn duration_field(text: &str) {
     let seconds: f64 = text.strip_suffix('s').unwrap().parse().unwrap();
     assert!(seconds >= 1.0, "{text}");
@@ -368,19 +386,15 @@ fn session_backlog() {
         state
             .pending_terminates
             .insert((join.worker_id, join.lease_term, 1), first.clone());
-        let overflow = SESSION_BACKLOG_FRAMES as u64 + 2;
+        let overflow = full_backlog(&shared) + 2;
         let slot = ReplySlot::new();
         state
             .pending_terminates
             .insert((join.worker_id, join.lease_term, overflow), slot.clone());
-        let response = TerminateResponse {
-            job_id: JobId::ZERO,
-            status: TerminateStatus::Delivered,
-        };
         drop(state);
         // The session clones the first waiter, then blocks delivering its reply.
         let pin = first.state.lock().unwrap();
-        write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), 1).unwrap();
+        report(peer, 1);
         let deadline = Instant::now() + LIMIT;
         while Arc::strong_count(&first) != 3 {
             assert!(
@@ -390,20 +404,20 @@ fn session_backlog() {
             thread::yield_now();
         }
         for corr in 2..=overflow {
-            write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), corr).unwrap();
+            report(peer, corr);
         }
         renew(peer, &join);
         hold_through_threshold(&starts);
         drop(pin);
         assert_eq!(
             slot.wait_until(Instant::now() + LIMIT, &shared.stop),
-            Some(response),
+            Some(RESPONSE),
             "overflow frame missing"
         );
         accepted(peer);
         let line = lines.recv_timeout(LIMIT).unwrap().unwrap();
         let prefix = format!(
-            "rvisor-infra-scheduler: worker {}: handing a frame to its full session backlog of 262144 frames took ",
+            "rvisor-infra-scheduler: worker {}: handing a frame to its full session backlog of 16777216 bytes took ",
             join.worker_id
         );
         let wait = line
@@ -424,13 +438,9 @@ fn a_renewal_behind_a_burst_of_reports_is_answered_while_the_session_thread_is_h
             .lock_state()
             .pending_terminates
             .insert((join.worker_id, join.lease_term, 1), first.clone());
-        let response = TerminateResponse {
-            job_id: JobId::ZERO,
-            status: TerminateStatus::Delivered,
-        };
         // The session clones the first waiter, then blocks delivering its reply.
         let pin = first.state.lock().unwrap();
-        write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), 1).unwrap();
+        report(peer, 1);
         let deadline = Instant::now() + LIMIT;
         while Arc::strong_count(&first) != 3 {
             assert!(
@@ -441,10 +451,118 @@ fn a_renewal_behind_a_burst_of_reports_is_answered_while_the_session_thread_is_h
         }
         // More reports than a worker of 12,500 jobs sends when they all exit and are terminated.
         for corr in 2..=32_768 {
-            write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), corr).unwrap();
+            report(peer, corr);
         }
         renew(peer, &join);
         accepted(peer);
+        drop(pin);
+    });
+}
+
+#[test]
+fn stopping_a_scheduler_ends_a_reader_that_waits_for_room_without_queueing_its_frame() {
+    let (shared, _lines, starts) = fixture(|_| {});
+    with_worker(&shared, |peer, join| {
+        starts.recv_timeout(LIMIT).unwrap();
+        let first = ReplySlot::new();
+        shared
+            .lock_state()
+            .pending_terminates
+            .insert((join.worker_id, join.lease_term, 1), first.clone());
+        // The session clones the first waiter, then blocks delivering its reply.
+        let pin = first.state.lock().unwrap();
+        report(peer, 1);
+        let deadline = Instant::now() + LIMIT;
+        while Arc::strong_count(&first) != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "session did not reach first waiter"
+            );
+            thread::yield_now();
+        }
+        for corr in 2..=full_backlog(&shared) + 2 {
+            report(peer, corr);
+        }
+        starts.recv_timeout(LIMIT).expect("reader blocked");
+        shared.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + LIMIT;
+        while shared.lock_state().workers.contains_key(&join.worker_id) {
+            assert!(Instant::now() < deadline, "reader did not leave its wait");
+            thread::yield_now();
+        }
+        // The session now handles what was queued; a frame it never counted would panic it,
+        // and the connection's thread passes that panic on to this test.
+        drop(pin);
+    });
+}
+
+#[test]
+fn a_frame_larger_than_the_backlog_is_queued_alone_and_nothing_is_counted_twice() {
+    let backlog = SessionBacklog::new(100);
+    assert!(backlog.try_add(60));
+    assert!(!backlog.try_add(41));
+    assert!(backlog.try_add(40));
+    assert!(!backlog.try_add(1));
+    assert!(!backlog.add(1, || false), "counted without room");
+    backlog.remove(60);
+    backlog.remove(40);
+    assert!(backlog.try_add(usize::MAX), "a frame alone is refused");
+    assert!(!backlog.try_add(1));
+    backlog.remove(usize::MAX);
+    assert_eq!(*backlog.bytes.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_backlog_is_full_by_its_bytes_however_few_frames_hold_them() {
+    let (shared, _lines, starts) = fixture(|_| {});
+    with_worker(&shared, |peer, join| {
+        starts.recv_timeout(LIMIT).unwrap();
+        let first = ReplySlot::new();
+        shared
+            .lock_state()
+            .pending_terminates
+            .insert((join.worker_id, join.lease_term, 1), first.clone());
+        // The session clones the first waiter, then blocks delivering its reply.
+        let pin = first.state.lock().unwrap();
+        report(peer, 1);
+        let deadline = Instant::now() + LIMIT;
+        while Arc::strong_count(&first) != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "session did not reach first waiter"
+            );
+            thread::yield_now();
+        }
+        let watermark = rvisor_protocol::ShardWatermark {
+            shard_id: 0,
+            last_applied_sequence: 0,
+        };
+        let telemetry = WorkerMessage::TelemetryBatch(rvisor_protocol::TelemetryBatch {
+            worker_id: join.worker_id,
+            lease_term: join.lease_term,
+            region_id: 0,
+            az_id: 0,
+            vpc_id: 0,
+            free_cpu_millis: 0,
+            free_memory_mib: 0,
+            active_jobs: 0,
+            pending_exits: 0,
+            draining: false,
+            drain_deadline_ms: 0,
+            reclaim_notice_received: false,
+            reclaim_deadline_ms: 0,
+            exposure_bytes: 0,
+            drain_rate_bps: 0,
+            watermarks: vec![watermark; 6_000],
+        })
+        .encode_frame_with_version(rvisor_protocol::DEFAULT_FRAME_VERSION, 2)
+        .unwrap();
+        // Each is read into 64 KiB; the 16 MiB of a backlog hold 255 of them.
+        assert!((60_000..65_536).contains(&telemetry.len()));
+        for _ in 0..264 {
+            peer.write_all(&telemetry).unwrap();
+        }
+        starts.recv_timeout(LIMIT).expect("reader blocked");
         drop(pin);
     });
 }
@@ -479,11 +597,7 @@ fn session_backlog_waits_add_up_ahead_of_a_renewal() {
             slot
         });
         let pins = waiters.each_ref().map(|slot| slot.state.lock().unwrap());
-        let response = TerminateResponse {
-            job_id: JobId::ZERO,
-            status: TerminateStatus::Delivered,
-        };
-        write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), 1).unwrap();
+        report(peer, 1);
         let deadline = Instant::now() + LIMIT;
         while Arc::strong_count(&waiters[0]) != 3 {
             assert!(
@@ -494,8 +608,8 @@ fn session_backlog_waits_add_up_ahead_of_a_renewal() {
         }
         // Frames 2.. fill the backlog; the reader blocks on the first that finds it full, and
         // again two frames after the session has moved on to frame 3.
-        for corr in 2..=SESSION_BACKLOG_FRAMES as u64 + 8 {
-            write_worker_frame(peer, &WorkerMessage::TerminateResponse(response), corr).unwrap();
+        for corr in 2..=full_backlog(&shared) + 8 {
+            report(peer, corr);
         }
         renew(peer, &join);
         // Two waits of the reader, a second and more together.
@@ -520,7 +634,7 @@ fn session_backlog_waits_add_up_ahead_of_a_renewal() {
             .unwrap();
         assert!(frames.parse::<u64>().unwrap() >= 2, "{line}");
         duration_field(
-            rest.strip_suffix(" in all for room in its full session backlog of 262144 frames")
+            rest.strip_suffix(" in all for room in its full session backlog of 16777216 bytes")
                 .unwrap(),
         );
     });
