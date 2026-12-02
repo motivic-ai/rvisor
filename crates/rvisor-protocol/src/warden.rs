@@ -12,6 +12,22 @@ use crate::worker::{
 use crate::{DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, WireError, is_supported_version};
 use crate::{WardenExec, WardenExecResult};
 
+/// Maximum UTF-8 byte length of each string field in [`WardenControlMessage::AgentInfo`].
+pub const MAX_AGENT_INFO_STRING_LEN: usize = 128;
+
+/// Maximum permitted quiesce timeout in milliseconds (`5 min`) for
+/// [`WardenControlMessage::Quiesce`].
+pub const MAX_QUIESCE_TIMEOUT_MS: u64 = 300_000;
+
+/// Guest lifecycle event delivered from the host to the Vivid guest agent after
+/// a VM restore or clone.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum LifecycleEvent {
+    Resumed = 0,
+    Cloned = 1,
+}
+
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
 ///
 /// Cold boot names only the spec index blob; the warden resolves the image data
@@ -124,6 +140,36 @@ pub enum WardenControlMessage {
     /// replayed once to clients that connect later (after `HelloAck` or `Status(Running)`).
     /// Always ordered after `Ready` and never sent after `Exited`.
     GuestReady,
+    /// Vivid guest agent: agent-to-host metadata sent
+    /// once, unsolicited (`correlation_id = 0`), immediately after the agent's `HelloAck`.
+    ///
+    /// Each string field is bounded to at most [`MAX_AGENT_INFO_STRING_LEN`] UTF-8 bytes.
+    AgentInfo {
+        agent_version: String,
+        guest_os: String,
+        guest_arch: String,
+    },
+    /// Vivid guest agent: host-to-agent request to
+    /// flush and quiesce the guest before a VM snapshot pause.
+    ///
+    /// `timeout_ms` must be in `1..=MAX_QUIESCE_TIMEOUT_MS`.
+    Quiesce {
+        timeout_ms: u64,
+    },
+    /// Vivid guest agent: agent-to-host acknowledgement
+    /// of [`Self::Quiesce`] under the request's correlation id, written as the last frame
+    /// before a pause. Refusals use [`Self::Error`] under the same correlation id.
+    Quiesced,
+    /// Vivid guest agent: host-to-agent notification
+    /// after a VM restore or clone carrying the event kind and host wall time in Unix
+    /// nanoseconds.
+    Lifecycle {
+        event: LifecycleEvent,
+        wall_time_unix_ns: u64,
+    },
+    /// Vivid guest agent: agent-to-host acknowledgement
+    /// of [`Self::Lifecycle`] under the request's correlation id after acting on the event.
+    LifecycleAck,
 }
 
 impl WardenControlMessage {
@@ -145,6 +191,11 @@ impl WardenControlMessage {
     const MSG_SNAPSHOT_COMMITTED: u16 = 113;
     const MSG_CONSOLE_RESIZE: u16 = 114;
     const MSG_GUEST_READY: u16 = 117;
+    const MSG_AGENT_INFO: u16 = 118;
+    const MSG_QUIESCE: u16 = 119;
+    const MSG_QUIESCED: u16 = 120;
+    const MSG_LIFECYCLE: u16 = 121;
+    const MSG_LIFECYCLE_ACK: u16 = 122;
 
     /// Encode this message at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -250,6 +301,48 @@ impl WardenControlMessage {
                 Self::MSG_CONSOLE_RESIZE
             }
             Self::GuestReady => Self::MSG_GUEST_READY,
+            Self::AgentInfo {
+                agent_version,
+                guest_os,
+                guest_arch,
+            } => {
+                put_bounded_str(
+                    &mut payload,
+                    agent_version,
+                    MAX_AGENT_INFO_STRING_LEN,
+                    "agent_info.agent_version",
+                )?;
+                put_bounded_str(
+                    &mut payload,
+                    guest_os,
+                    MAX_AGENT_INFO_STRING_LEN,
+                    "agent_info.guest_os",
+                )?;
+                put_bounded_str(
+                    &mut payload,
+                    guest_arch,
+                    MAX_AGENT_INFO_STRING_LEN,
+                    "agent_info.guest_arch",
+                )?;
+                Self::MSG_AGENT_INFO
+            }
+            Self::Quiesce { timeout_ms } => {
+                if !(1..=MAX_QUIESCE_TIMEOUT_MS).contains(timeout_ms) {
+                    return Err(WireError::InvalidField("quiesce.timeout_ms"));
+                }
+                put_u64(&mut payload, *timeout_ms);
+                Self::MSG_QUIESCE
+            }
+            Self::Quiesced => Self::MSG_QUIESCED,
+            Self::Lifecycle {
+                event,
+                wall_time_unix_ns,
+            } => {
+                payload.push(*event as u8);
+                put_u64(&mut payload, *wall_time_unix_ns);
+                Self::MSG_LIFECYCLE
+            }
+            Self::LifecycleAck => Self::MSG_LIFECYCLE_ACK,
         };
 
         let payload_len =
@@ -387,6 +480,49 @@ impl WardenControlMessage {
                 cols: cur.get_u16()?,
             },
             Self::MSG_GUEST_READY => Self::GuestReady,
+            Self::MSG_AGENT_INFO => Self::AgentInfo {
+                agent_version: get_bounded_str(
+                    &mut cur,
+                    MAX_AGENT_INFO_STRING_LEN,
+                    "agent_info.agent_version",
+                )?,
+                guest_os: get_bounded_str(
+                    &mut cur,
+                    MAX_AGENT_INFO_STRING_LEN,
+                    "agent_info.guest_os",
+                )?,
+                guest_arch: get_bounded_str(
+                    &mut cur,
+                    MAX_AGENT_INFO_STRING_LEN,
+                    "agent_info.guest_arch",
+                )?,
+            },
+            Self::MSG_QUIESCE => {
+                let timeout_ms = cur.get_u64()?;
+                if !(1..=MAX_QUIESCE_TIMEOUT_MS).contains(&timeout_ms) {
+                    return Err(WireError::InvalidField("quiesce.timeout_ms"));
+                }
+                Self::Quiesce { timeout_ms }
+            }
+            Self::MSG_QUIESCED => Self::Quiesced,
+            Self::MSG_LIFECYCLE => {
+                let event = match cur.get_u8()? {
+                    0 => LifecycleEvent::Resumed,
+                    1 => LifecycleEvent::Cloned,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "lifecycle.event",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                let wall_time_unix_ns = cur.get_u64()?;
+                Self::Lifecycle {
+                    event,
+                    wall_time_unix_ns,
+                }
+            }
+            Self::MSG_LIFECYCLE_ACK => Self::LifecycleAck,
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "warden_control.msg_type",
@@ -399,4 +535,30 @@ impl WardenControlMessage {
         }
         Ok(msg)
     }
+}
+
+fn put_bounded_str(
+    out: &mut Vec<u8>,
+    s: &str,
+    max_len: usize,
+    field: &'static str,
+) -> Result<(), WireError> {
+    if s.len() > max_len {
+        return Err(WireError::InvalidField(field));
+    }
+    put_str(out, s)
+}
+
+fn get_bounded_str(
+    cur: &mut Cursor<'_>,
+    max_len: usize,
+    field: &'static str,
+) -> Result<String, WireError> {
+    let len = cur.get_u16()? as usize;
+    if len > max_len {
+        return Err(WireError::InvalidField(field));
+    }
+    std::str::from_utf8(cur.get_slice(len)?)
+        .map(ToOwned::to_owned)
+        .map_err(|_| WireError::InvalidField(field))
 }

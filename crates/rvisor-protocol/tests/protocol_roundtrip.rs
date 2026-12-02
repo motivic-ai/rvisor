@@ -6,7 +6,8 @@ use rvisor_protocol::{
     DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, GpuClass, GpuSlotClass,
     HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JobCreateRequest, JobId, JobKind,
     JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
-    MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MIN_SUPPORTED_PROTOCOL_VERSION,
+    LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS,
+    MAX_QUIESCE_TIMEOUT_MS, MESH_ID_BIT, MIN_SUPPORTED_PROTOCOL_VERSION,
     MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
     PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
     SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
@@ -1926,6 +1927,96 @@ fn warden_console_resize_roundtrip_and_version_gating() {
             &[24, 0, 80, 0, 99]
         ),
         Err(WireError::TrailingBytes(1))
+    );
+}
+
+#[test]
+fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
+    let info = |len: usize| WardenControlMessage::AgentInfo {
+        agent_version: "0.1.0".to_owned(),
+        guest_os: "g".repeat(len),
+        guest_arch: "x86_64".to_owned(),
+    };
+    let samples = [
+        (118, info(MAX_AGENT_INFO_STRING_LEN)),
+        (119, WardenControlMessage::Quiesce { timeout_ms: 1 }),
+        (
+            119,
+            WardenControlMessage::Quiesce {
+                timeout_ms: MAX_QUIESCE_TIMEOUT_MS,
+            },
+        ),
+        (120, WardenControlMessage::Quiesced),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Resumed,
+                wall_time_unix_ns: 1_700_000_000_123_456_789,
+            },
+        ),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Cloned,
+                wall_time_unix_ns: u64::MAX,
+            },
+        ),
+        (122, WardenControlMessage::LifecycleAck),
+    ];
+    for (msg_type, msg) in &samples {
+        let frame = msg.encode_frame(41).unwrap();
+        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        assert_eq!(
+            (hdr.version, hdr.msg_type, hdr.correlation_id),
+            (PROTOCOL_VERSION, *msg_type, 41)
+        );
+        assert_eq!(&decoded, msg);
+        // One byte more than the message has is refused, not ignored.
+        let mut payload = frame[FrameHeader::WIRE_LEN..].to_vec();
+        payload.push(0);
+        assert_eq!(
+            WardenControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &payload),
+            Err(WireError::TrailingBytes(1))
+        );
+    }
+
+    // A string over the bound is refused by the writer, and by the reader whoever wrote it.
+    assert_eq!(
+        info(MAX_AGENT_INFO_STRING_LEN + 1).encode_frame(0),
+        Err(WireError::InvalidField("agent_info.guest_os"))
+    );
+    let mut long = Vec::new();
+    for field in [
+        "0.1.0".to_owned(),
+        "g".repeat(MAX_AGENT_INFO_STRING_LEN + 1),
+    ] {
+        long.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        long.extend_from_slice(field.as_bytes());
+    }
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 118, &long),
+        Err(WireError::InvalidField("agent_info.guest_os"))
+    );
+
+    for timeout_ms in [0, MAX_QUIESCE_TIMEOUT_MS + 1] {
+        assert_eq!(
+            WardenControlMessage::Quiesce { timeout_ms }.encode_frame(0),
+            Err(WireError::InvalidField("quiesce.timeout_ms"))
+        );
+        assert_eq!(
+            WardenControlMessage::decode_payload(PROTOCOL_VERSION, 119, &timeout_ms.to_le_bytes()),
+            Err(WireError::InvalidField("quiesce.timeout_ms"))
+        );
+    }
+
+    let mut unknown_event = vec![2u8];
+    unknown_event.extend_from_slice(&7u64.to_le_bytes());
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 121, &unknown_event),
+        Err(WireError::InvalidDiscriminant {
+            field: "lifecycle.event",
+            value: 2
+        })
     );
 }
 
