@@ -7934,17 +7934,17 @@ load average: 6.12, 5.75, 6.70
       QUEUE_PEEK_BENCH_SHUFFLED_LARGE=2000 QUEUE_PEEK_BENCH_PAGES=20 QUEUE_PEEK_BENCH_WINDOW_SECS=1 \
       cargo bench -p rvisor-infra-data --bench queue_peek
     ```
-  - Alternating comparison of A (`5c8d90eb`, both on-demand indexes) vs. final tree (`5c8d90eb` plus uncommitted, in-flight index only, direct bounded-heap pass for front): two back-to-back alternating pairs (`A`, `final`, `A`, `final`) using the compiled `bench`-profile binaries (`target/qp_A` and `target/qp_final`).
+  - Alternating comparison of A (`5c8d90eb`, both on-demand indexes) vs. final tree (`2b83ba9f`, in-flight index only, direct bounded-heap pass for front): two back-to-back alternating pairs (`A`, `final`, `A`, `final`) using the compiled `bench`-profile binaries (`target/qp_A` and `target/qp_final`).
   - Unpeeked queue cost (`tests/bench.rs`, release profile; `tests/mtls_bench.rs` has no queue rows): built `cargo test --release -p rvisor-infra-data --test bench --no-run` from the final tree and copied the binary aside to `target/bench_final`; reverse-patched `Cargo.toml` and `src/` to `main` (`6d7595a6`) in the same build directory (no second target directory), built `--test bench --no-run`, copied to `target/bench_main`, restored the final tree, and ran three alternating pairs of `--ignored --nocapture --test-threads=1` (`bench_queue_max_wait` and `bench_tcp_loopback_scoreboard`) followed by three alternating pairs of `bench_queue_max_wait --ignored --nocapture --test-threads=1`.
 - **Commits:**
   - `main` base (unpeeked queue rows): `6d7595a6`
   - A (round 1, both `front_by_seq` and `in_flight_by_seq`): `5c8d90eb`
-  - Final tree (round 2, `in_flight_by_seq` only, bounded-heap `limit + 1` direct pass): `5c8d90eb` plus uncommitted
+  - Final tree (round 2, `in_flight_by_seq` only, bounded-heap `limit + 1` direct pass): `2b83ba9f` (the tree that ran was this commit's, before it was committed). Changed after these runs and not measured again: the comparison that decides when the idle in-flight index is dropped after the clock steps back.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` / `release` profile (`opt-level = 3`, release-optimized).
 - **Machine:** x86-64 Linux (`7.0.0-1014-aws`), Intel Xeon Platinum 8488C (1 socket, 32 cores / 64 threads, 105 MiB L3), 247 GiB RAM. **Shared host:** other jobs were active throughout; 1-minute / 5-minute / 15-minute load averages are recorded with every raw run below (`6.17–13.07` 1-minute load across 64 logical CPUs). On this host, idle TCP loopback series intermittently show whole phases around ~340–425 µs p50 where the same work takes ~53 µs when warm; the same host-level scheduler effect appears across both A and the final tree and in `bench_tcp_loopback_scoreboard`.
 - **Prior one-line variant note:** A prior uncommitted one-line variant B (`5c8d90eb` with `PEEK_INDEX_BUILD_THRESHOLD = usize::MAX`, never building either index) measured 60.8–62.8 µs p50 on the 10,000-redelivered front and 566–2,770 µs p50 on 100,000 in flight; it was uncommitted and is superseded below by the committed alternating A-vs-final runs and the committed in-process `HashMap` model rows.
 
-### Final tree (`5c8d90eb` plus uncommitted): 3 full runs and spread
+### Final tree (`2b83ba9f`): 3 full runs and spread
 
 | Scenario | Run 1 | Run 2 | Run 3 | Spread (min–max) |
 |---|---|---|---|---|
@@ -7970,7 +7970,7 @@ load average: 6.12, 5.75, 6.70
 | Model: unindexed `HashMap` 1M pass p50 (start / mid / end) | 18.249 / 21.291 / 13.072 ms | 18.121 / 20.875 / 12.511 ms | 17.378 / 20.505 / 12.227 ms | 12.227–21.291 ms |
 | Model: threshold sweep `n=64 / 256 / 1024 / 4096 / 16384 / 100k` direct p50 | 1.77 / 7.11 / 12.28 / 22.99 / 96.82 / 606.11 µs | 1.82 / 6.64 / 12.27 / 21.82 / 93.35 / 595.64 µs | 1.80 / 6.84 / 12.29 / 21.77 / 90.99 / 567.60 µs | indexed p50 0.58–2.08 µs; breakeven 0.6–5.4 pages |
 
-### Alternating pairs: A (`5c8d90eb`, both indexes) vs. Final (`5c8d90eb` plus uncommitted, in-flight index only)
+### Alternating pairs: A (`5c8d90eb`, both indexes) vs. Final (`2b83ba9f`, in-flight index only)
 
 | Shared row | A Pair 1 | Final Pair 1 | A Pair 2 | Final Pair 2 | Spread (A vs. Final) |
 |---|---|---|---|---|---|
@@ -7985,11 +7985,11 @@ load average: 6.12, 5.75, 6.70
 | `redel` 4P+4C `tput_ratio` (prod / cons p99 ms w/ viewer) | 0.88x (0.062 / 0.099) | 0.86x (0.065 / 0.105) | 0.88x (0.062 / 0.102) | 0.91x (0.065 / 0.108) | A 0.88x; Final 0.86–0.91x |
 | `model_naive_pass` p50 (start / mid / end) | 5.389 / 5.067 / 4.718 ms | 5.499 / 4.826 / 5.011 ms | 5.552 / 4.921 / 4.871 ms | 5.762 / 5.003 / 4.157 ms | A 4.72–5.55 ms; Final 4.16–5.76 ms |
 
-### Unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`5c8d90eb` plus uncommitted)
+### Unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`2b83ba9f`)
 
 `QueueEntry` size is `64` bytes on both `main` and the final tree. Three alternating pairs of full `--test bench` (load avg `10.35–10.98`) plus three alternating pairs of `bench_queue_max_wait` (load avg `11.46–13.07`):
 
-| Row (`tests/bench.rs`, 64B, B=256) | `main` (`6d7595a6`) spread (min–max) | Final (`5c8d90eb` + uncommitted) spread (min–max) |
+| Row (`tests/bench.rs`, 64B, B=256) | `main` (`6d7595a6`) spread (min–max) | Final (`2b83ba9f`) spread (min–max) |
 |---|---|---|
 | `bench_queue_max_wait` (a) no waits SR put+get (6 runs each) | 1,696,466–3,810,810 msgs/s (median 3,037k) | 2,838,028–3,005,715 msgs/s (median 2,970k) |
 | `bench_queue_max_wait` (a) no waits MR put+get+ack (6 runs each) | 1,451,514–2,004,464 msgs/s (median 1,911k) | 1,298,507–1,885,107 msgs/s (median 1,871k) |
@@ -8005,7 +8005,7 @@ load average: 6.12, 5.75, 6.70
 - **What they show:**
   - **Removing the front index (`A` vs. `Final`):** on an idle 10,000-entry ordered redelivered front (`mr_redelivered`), the direct bounded-heap pass adds ~10 µs over the ~53 µs warm TCP loopback floor (`62.6–64.9 µs` p50 vs. `34.5–53.2 µs` for A) while removing the first-page front-index build (`0.084–0.102 ms` vs. `0.116–0.393 ms`). Under 4P+4C traffic (`redel_with_1_viewer`), consumers drain the 10,000-message front in `162.6–183.2 ms` (`3.3–3.7%` of the 5-second window), and throughput ratios overlap (`0.86–0.91x` Final vs. `0.88x` A).
   - **Shuffled front worst case (`mr_shuf_10000`, `mr_shuf_100000`):** at 10,000 shuffled redelivered entries, warm idle page p50 is `45.6–69.5 µs` (indistinguishable from ordered at this size, with shared-host scheduler spikes to `360–386 µs`). At 100,000 shuffled entries, idle page p50 is `544.6–816.9 µs` (`p99` `723–1266 µs`) at `cursor = start` and `267.7–591.6 µs` at `middle`/`end`.
-  - **Keeping `in_flight_by_seq` under live traffic (`Phase 2b` + `HashMap` models):** with 100,000 messages held in flight under long leases while 4 producers and 4 consumers run on the rest, a continuous viewer walking `8,000–12,600 pages/s` (`p50 58.2–61.2 µs`) keeps combined producer+consumer throughput at `0.75x–0.85x` and producer/consumer p99 at `0.106–0.314 ms` / `0.152–0.487 ms` (vs. `0.038–0.040 ms` / `0.067–0.069 ms` with no viewer). By contrast, even an in-process full scan over a `HashMap` of `100,000` `InFlightEntry`-sized structs keeping the 201 smallest `seq > cursor` (with no mutex, framing, or TCP) costs `0.74–0.90 ms` p50 per page, and `11.1–21.3 ms` p50 at `1,000,000` in flight.
+  - **Keeping `in_flight_by_seq` under live traffic (`Phase 2b` + `HashMap` models):** with 100,000 messages held in flight under long leases while 4 producers and 4 consumers run on the rest, a continuous viewer walking `8,000–12,600 pages/s` (`p50 58.2–61.2 µs`) keeps combined producer+consumer throughput at `0.77x–0.85x` and producer/consumer p99 at `0.106–0.124 ms` / `0.152–0.388 ms` (vs. `0.038–0.040 ms` / `0.067–0.069 ms` with no viewer). By contrast, even an in-process full scan over a `HashMap` of `100,000` `InFlightEntry`-sized structs keeping the 201 smallest `seq > cursor` (with no mutex, framing, or TCP) costs `0.74–0.90 ms` p50 per page, and `11.1–21.3 ms` p50 at `1,000,000` in flight.
   - **Threshold crossover model (`model_threshold`):** in-process, the `BTreeMap` range page stays flat at `0.58–2.46 µs` p50 while the direct `HashMap` scan grows from `1.77 µs` (`n=64`) and `6.64–7.11 µs` (`n=256`) to `12.1–12.6 µs` (`n=1024`), `21.6–23.0 µs` (`n=4096`), `91.0–96.8 µs` (`n=16384`), and `567.6–606.1 µs` (`n=100,000`). Amortizing the `BTreeMap` build takes `0.6–0.8` pages at `n=64..256`, `1.5–1.8` pages at `n=1024`, `3.1–3.4` pages at `n=4096`, and `4.6–5.4` pages at `n=16384..100000`. Relative to a ~53 µs TCP RTT, the direct scan at `n=256` (`~7 µs`) is small (~13% of RTT) and avoids allocating/maintaining a `BTreeMap` for small in-flight sets; at `n >= 4096` (`>= 22 µs`) the direct scan becomes comparable to TCP RTT and lock hold times under contention.
   - **Unpeeked queue cost (`main` vs. Final):** across 6 alternating pairs of `bench_queue_max_wait`, spreads overlap on every row (medians within ~1–4% under load average `10.4–13.1`); the spread on this shared host is wider than any difference between `main` and the final tree, so no regression above noise is shown.
 - **What they do not show:**
@@ -8014,7 +8014,15 @@ load average: 6.12, 5.75, 6.70
   - Performance on an idle dedicated host or on arm64 (shared-host load `6.2–13.1` caused bimodal `~53 µs` vs. `~350 µs` idle cursor phases and made the short un-warmed `bench_tcp_loopback_scoreboard` single-reader row unstable on both `main` and the final tree).
   - The worst-case wall of dead/unswept-expired entries (`PEEK_MAX_SCAN_STEPS = 4,096` per lock hold) or a queue whose `front_unsorted` was expanded by the mixed durable/non-durable put race.
 
-### Raw output, final tree full run 1 (`5c8d90eb` plus uncommitted, load avg `6.17 6.13 6.42`)
+### Decision
+
+- **Adopted.** A page is found without a pass over the queue: a binary search over the ascending part of `ready`, one direct pass over the redelivered messages at its front, and for in-flight messages one direct pass up to 256 of them and an ordered index built on the first peek above that. At 1,000,000 waiting messages a page takes `52.7–56.0 µs` p50 at any cursor in most phases (two phases at `61.9` and `76.6 µs`, and whole phases at `340–364 µs` on this shared host, on both trees), against `4.2–5.9 ms` for a full pass as a model.
+- **Rejected: an index for the front** (`5c8d90eb`). It saves about 10 µs per page at a 10,000-message front (`34.5–53.2 µs` with it, `62.6–64.9 µs` without, alternating pairs) and needs a position per entry that every removal from the middle of `ready` and every compaction invalidates. Without it a front of 100,000 messages in arbitrary order costs `0.27–0.82 ms` per page; `5c8d90eb` was not run at that size.
+- **Rejected: no index for in-flight messages.** As a model, with no lock, framing or TCP, the pass costs `0.74–0.90 ms` per page at 100,000 in flight and `11.1–21.3 ms` at 1,000,000, all of it under the queue's lock in the service. With the index, the first page at 100,000 in flight takes `4.5–5.3 ms` once and later pages are a range read.
+- **Accepted costs, each measured above:** one viewer walking continuously leaves four producers and four consumers at `0.83–0.91` of their throughput, and at `0.77–0.85` while 100,000 messages are in flight and the index is live; a queue nobody peeks shows no difference from `main` outside the spread; a front widened by the mixed durable and non-durable put race is read by the direct pass until it drains.
+- **Not decided here:** the threshold of 256, the 30 s idle period and the cap of 4,096 entries examined per lock hold are first values; the model's crossover table says only that 256 is not too high. Keeping `ready` ascending in the put race by inserting the committed batch at its `seq` position was considered and not taken: it changes the order consumers see in that race.
+
+### Raw output, final tree full run 1 (`2b83ba9f`, load avg `6.17 6.13 6.42`)
 
 ```text
 === rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
@@ -8099,7 +8107,7 @@ NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index 
   model_threshold   n=100000  direct_p50= 606.11 us  indexed_p50=  2.04 us  build_p50= 3065.38 us  breakeven=5.1 pages
 ```
 
-### Raw output, final tree full run 2 (`5c8d90eb` plus uncommitted, load avg `8.35 7.65 6.99`)
+### Raw output, final tree full run 2 (`2b83ba9f`, load avg `8.35 7.65 6.99`)
 
 ```text
 === rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
@@ -8184,7 +8192,7 @@ NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index 
   model_threshold   n=100000  direct_p50= 595.64 us  indexed_p50=  2.07 us  build_p50= 3110.61 us  breakeven=5.2 pages
 ```
 
-### Raw output, final tree full run 3 (`5c8d90eb` plus uncommitted, load avg `9.31 7.42 6.87`)
+### Raw output, final tree full run 3 (`2b83ba9f`, load avg `9.31 7.42 6.87`)
 
 ```text
 === rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
@@ -8269,7 +8277,7 @@ NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index 
   model_threshold   n=100000  direct_p50= 567.60 us  indexed_p50=  2.08 us  build_p50= 3060.14 us  breakeven=5.4 pages
 ```
 
-### Raw output, final tree smoke run (`5c8d90eb` plus uncommitted, load avg `6.25 6.14 6.43`)
+### Raw output, final tree smoke run (`2b83ba9f`, load avg `6.25 6.14 6.43`)
 
 ```text
 === rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
@@ -8352,7 +8360,7 @@ NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index 
   model_threshold   n=4096    direct_p50=  21.56 us  indexed_p50=  1.92 us  build_p50=   66.59 us  breakeven=3.4 pages
 ```
 
-### Raw output, alternating pair 1: A (`5c8d90eb`, load avg `8.08 7.78 7.09`) and Final (`5c8d90eb` plus uncommitted, load avg `8.87 7.97 7.18`)
+### Raw output, alternating pair 1: A (`5c8d90eb`, load avg `8.08 7.78 7.09`) and Final (`2b83ba9f`, load avg `8.87 7.97 7.18`)
 
 ```text
 === ALT PAIR 1: A (5c8d90eb, both indexes) ===
@@ -8483,7 +8491,7 @@ NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index 
   model_threshold   n=100000  direct_p50= 599.83 us  indexed_p50=  2.15 us  build_p50= 3085.28 us  breakeven=5.2 pages
 ```
 
-### Raw output, alternating pair 2: A (`5c8d90eb`, load avg `8.74 8.22 7.33`) and Final (`5c8d90eb` plus uncommitted, load avg `10.58 8.74 7.53`)
+### Raw output, alternating pair 2: A (`5c8d90eb`, load avg `8.74 8.22 7.33`) and Final (`2b83ba9f`, load avg `10.58 8.74 7.53`)
 
 ```text
 === ALT PAIR 2: A (5c8d90eb, both indexes) ===
@@ -8614,7 +8622,7 @@ NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index 
   model_threshold   n=100000  direct_p50= 584.29 us  indexed_p50=  2.46 us  build_p50= 3082.16 us  breakeven=5.3 pages
 ```
 
-### Raw output, unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`5c8d90eb` plus uncommitted)
+### Raw output, unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`2b83ba9f`)
 
 ```text
 === BENCH PAIR 1: MAIN (6d7595a6), load avg 10.98 9.61 8.00 ===

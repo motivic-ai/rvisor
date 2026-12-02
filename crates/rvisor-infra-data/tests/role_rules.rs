@@ -361,6 +361,11 @@ fn mtls_reserved_namespace_role_rules_all_primitives() {
             .queue_stats(queue.object_id)
             .expect_err("worker queue stats"),
     );
+    assert_not_found(
+        &worker
+            .queue_peek(queue.object_id, None, 10, 64, false)
+            .expect_err("worker queue peek"),
+    );
 
     // Dict
     assert_not_found(
@@ -573,6 +578,11 @@ fn mtls_reserved_namespace_role_rules_all_primitives() {
         .queue_stats(queue.object_id)
         .expect("autoscaler queue stats");
     assert_eq!(qs.queued, 1);
+    let qp = autoscaler
+        .queue_peek(queue.object_id, None, 10, 64, false)
+        .expect("autoscaler queue peek");
+    assert_eq!(qp.entries.len(), 1);
+    assert_eq!(qp.entries[0].preview, b"q0");
 
     let dg = autoscaler
         .dict_get(dict.object_id, &["fn-a"], false)

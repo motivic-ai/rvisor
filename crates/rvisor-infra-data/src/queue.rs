@@ -156,9 +156,11 @@ impl QueueInner {
         if self.in_flight_by_seq.is_none() {
             return;
         }
-        if now_ms < self.last_peek_ms {
+        if self.last_peek_ms > now_ms.saturating_add(PEEK_INDEX_IDLE_MS) {
+            // The clock stepped back by more than the idle period: count from now. A caller
+            // that read its time just before a peek is behind by far less and must not rewind it.
             self.last_peek_ms = now_ms;
-        } else if now_ms - self.last_peek_ms >= PEEK_INDEX_IDLE_MS {
+        } else if now_ms.saturating_sub(self.last_peek_ms) >= PEEK_INDEX_IDLE_MS {
             self.in_flight_by_seq = None;
             self.last_peek_ms = 0;
         }
@@ -3836,6 +3838,49 @@ mod tests {
             queue.inner.lock().unwrap().in_flight_by_seq.is_none(),
             "index must drop after idle timeout counted from the stepped-back clock"
         );
+    }
+
+    #[test]
+    fn queue_peek_idle_period_is_not_shortened_by_a_caller_behind_the_last_peek() {
+        let store = Arc::new(MemoryStore::new());
+        let spiller = BlobSpiller::new(store, 1 << 20);
+        let clock = ManualClock::new(100_000);
+        let queue = QueueObject::new(false, 600_000, 0);
+
+        let batch: Vec<StoredValue> = (0..300)
+            .map(|i| StoredValue::from_owned(format!("m-{i}").into_bytes()))
+            .collect();
+        queue.put_batch(batch, 0, &clock);
+        let mut out = BinWriter::new();
+        queue
+            .get_into_writer(
+                "c",
+                300,
+                0,
+                600_000,
+                false,
+                &clock,
+                &spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut out,
+            )
+            .unwrap();
+        out.clear();
+        queue
+            .peek_into_writer(None, 10, 0, 100_000, &spiller, &mut out)
+            .unwrap();
+        let has_index = || queue.inner.lock().unwrap().in_flight_by_seq.is_some();
+        assert!(has_index());
+
+        // Exactly one idle period behind the last peek: not a clock step, so nothing is rewound.
+        queue.tick(100_000 - PEEK_INDEX_IDLE_MS);
+        queue.tick(100_000);
+        assert!(has_index());
+        queue.tick(100_000 + PEEK_INDEX_IDLE_MS - 1);
+        assert!(has_index());
+        queue.tick(100_000 + PEEK_INDEX_IDLE_MS);
+        assert!(!has_index());
     }
 
     #[test]
