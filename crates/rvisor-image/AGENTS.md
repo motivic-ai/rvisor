@@ -65,5 +65,6 @@ What the format asks that a listing does not show:
 What checks it: the reader in `tests/root_lower.rs`, written from `fs/erofs` of Linux 6.1, finds
 names by the kernel's two binary searches and runs on every Linux host. `fsck.erofs` and
 `dump.erofs` run where erofs-utils is installed and the tests print `SKIPPED` where it is not,
-which includes CI's image today. The fixture guest kernel is built without
-`CONFIG_EROFS_FS_XATTR`, so a guest mounts a lower and does not see its attributes.
+which includes CI's image today. A guest sees a lower's attributes only when its kernel has
+`CONFIG_EROFS_FS_XATTR`, with `_POSIX_ACL` and `_SECURITY` for those two kinds
+(`fixtures/vivid/*.config`); without it the lower mounts and shows none.
