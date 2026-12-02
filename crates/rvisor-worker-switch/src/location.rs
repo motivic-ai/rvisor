@@ -271,6 +271,9 @@ impl LocationCache {
     /// routing loops from stale replies). Preserves the cached `tenant_id`,
     /// `environment_id`, `network_id`, and `mesh_ids` if already known; if absent
     /// from the cache, drops/defers so a fresh lookup fetches the authoritative record.
+    /// Renews the entry, so a sender keeps the new location for a full TTL even while the
+    /// directory still has the old one. The cached memberships are renewed with it and can be
+    /// older than one TTL after a move; the destination re-checks the mesh id on every frame.
     pub fn apply_moved(
         &mut self,
         job_id: JobId,
@@ -371,6 +374,40 @@ mod tests {
         // Worker departure evicts immediately even before TTL
         assert_eq!(cache.on_worker_departed(20), 1);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn apply_moved_updates_location_keeps_memberships_and_renews_expiry() {
+        let mut cache = LocationCache::new(10_000);
+        let id = JobId::new(2, 9);
+        let addr1: SocketAddr = "127.0.0.1:4100".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:4101".parse().unwrap();
+        let initial = LocationEntry {
+            job_id: id,
+            worker_id: 10,
+            worker_addr: addr1,
+            region_id: 1,
+            epoch: PlacementEpoch(2),
+            tenant_id: 7,
+            environment_id: 13,
+            network_id: 77,
+            mesh_ids: MeshSet::new(&[MESH_ID_BIT | 11, MESH_ID_BIT | 22]).unwrap(),
+        };
+        assert!(cache.upsert(initial, 1_000));
+
+        assert!(cache.apply_moved(id, 20, addr2, 2, PlacementEpoch(3), 6_000));
+        let moved = cache
+            .get(id, 15_999)
+            .expect("entry lives one TTL from the Moved notice");
+        assert_eq!(moved.worker_id, 20);
+        assert_eq!(moved.worker_addr, addr2);
+        assert_eq!(moved.region_id, 2);
+        assert_eq!(moved.epoch, PlacementEpoch(3));
+        assert_eq!(moved.tenant_id, initial.tenant_id);
+        assert_eq!(moved.environment_id, initial.environment_id);
+        assert_eq!(moved.network_id, initial.network_id);
+        assert_eq!(moved.mesh_ids, initial.mesh_ids);
+        assert!(cache.get(id, 16_000).is_none());
     }
 
     #[test]

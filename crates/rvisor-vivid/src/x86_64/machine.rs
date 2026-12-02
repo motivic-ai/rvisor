@@ -213,6 +213,15 @@ pub struct ExitCounters {
     pub queue_notify_exits: u64,
 }
 
+/// Ring capacities for an [`X86_64Machine`]'s primary virtio console device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsoleConfig {
+    /// Fixed byte capacity of the guest-to-host output ring (must be non-zero).
+    pub output_capacity: usize,
+    /// Fixed byte capacity of the host-to-guest input ring (must be non-zero).
+    pub input_capacity: usize,
+}
+
 /// Configuration for building an x86-64 Vivid machine.
 pub struct MachineConfig {
     /// Total guest RAM in bytes.
@@ -221,8 +230,8 @@ pub struct MachineConfig {
     pub vcpus: u8,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
-    /// Primary virtio console device and its host-side handle.
-    pub console: (Console, ConsoleHandle),
+    /// Ring capacities for the primary virtio console device (`hvc0`).
+    pub console: ConsoleConfig,
     /// Optional virtio block device attached as the root disk (`/dev/vda`).
     pub root_disk: Option<Block<Box<dyn BlockBackend>>>,
     /// Maximum bytes retained in each captured console output buffer.
@@ -1037,6 +1046,10 @@ impl X86_64Machine {
             return Err(Error::InvalidVcpuCount);
         }
         let regions = ram_regions(config.ram_bytes)?;
+        let (console_dev, console_handle) = Console::new(
+            config.console.output_capacity,
+            config.console.input_capacity,
+        )?;
 
         let kvm = Kvm::open().map_err(Error::Platform)?;
         let vcpu_cfgs = vec![X86_64VcpuConfig; usize::from(config.vcpus)];
@@ -1069,7 +1082,6 @@ impl X86_64Machine {
         let mut devices = Vec::with_capacity(2);
         let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(2);
 
-        let (console_dev, console_handle) = config.console;
         let console_base = virtio_mmio_addr(0)
             .ok_or(Error::Device(
                 "no virtio-mmio address available for console",
@@ -1238,6 +1250,28 @@ impl X86_64Machine {
     /// Waits until `needle` appears on the 8250 serial port (`ttyS0`) or `deadline` passes.
     pub fn wait_serial(&self, needle: &[u8], deadline: Instant) -> bool {
         self.shared.serial_output.wait_for(needle, deadline)
+    }
+
+    /// Queues bytes for delivery to the guest's virtio console (`hvc0`) without blocking and
+    /// returns how many bytes were accepted into the bounded input ring.
+    ///
+    /// While paused, accepted bytes wait in the host-side ring and are delivered after
+    /// [`Self::resume`]; they are not guest state. Once the machine has ended, returns `0`.
+    pub fn write_console_input(&self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() || self.shared.control.lifecycle() == Lifecycle::Ended {
+            return 0;
+        }
+        let Some(dev) = self.shared.devices.first() else {
+            return 0;
+        };
+        let Some(handle) = &dev.console_handle else {
+            return 0;
+        };
+        let written = handle.write_input(bytes);
+        if written > 0 {
+            let _ = dev.notify.signal();
+        }
+        written
     }
 
     /// Copies `out.len()` bytes starting at guest physical address `addr` out of guest RAM.
@@ -1787,6 +1821,16 @@ mod tests {
         ring_cap: usize,
         capture_cap: usize,
     ) -> ConsoleLoopFixture {
+        make_console_loop_fixture_with_caps(ram_bytes, q_size, ring_cap, 64, capture_cap)
+    }
+
+    fn make_console_loop_fixture_with_caps(
+        ram_bytes: usize,
+        q_size: u16,
+        ring_cap: usize,
+        in_ring_cap: usize,
+        capture_cap: usize,
+    ) -> ConsoleLoopFixture {
         use crate::mmio::{
             REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
             REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH,
@@ -1803,7 +1847,7 @@ mod tests {
             GuestMemory::new([(GuestAddress(TEST_RAM_BASE), Arc::new(ram))]).expect("GuestMemory"),
         );
 
-        let (console, handle) = Console::new(ring_cap, 64).expect("Console::new");
+        let (console, handle) = Console::new(ring_cap, in_ring_cap).expect("Console::new");
         let mut transport = MmioTransport::new(Box::new(console)).expect("MmioTransport::new");
         let irq = IrqFdInterrupt {
             fd: EventFd::new().expect("irq EventFd"),
@@ -2351,5 +2395,217 @@ mod tests {
                 .expect("used after resume"),
             2
         );
+    }
+
+    #[test]
+    fn build_rejects_zero_console_capacities() {
+        use std::io::Cursor;
+
+        let bad_out = X86_64Machine::build(
+            MachineConfig {
+                ram_bytes: 32 * 1024 * 1024,
+                vcpus: 1,
+                extra_cmdline: String::new(),
+                console: ConsoleConfig {
+                    output_capacity: 0,
+                    input_capacity: 64,
+                },
+                root_disk: None,
+                output_capacity: 0,
+            },
+            &mut Cursor::new(Vec::<u8>::new()),
+        );
+        assert!(matches!(bad_out, Err(Error::Device(_))));
+
+        let bad_in = X86_64Machine::build(
+            MachineConfig {
+                ram_bytes: 32 * 1024 * 1024,
+                vcpus: 1,
+                extra_cmdline: String::new(),
+                console: ConsoleConfig {
+                    output_capacity: 64,
+                    input_capacity: 0,
+                },
+                root_disk: None,
+                output_capacity: 0,
+            },
+            &mut Cursor::new(Vec::<u8>::new()),
+        );
+        assert!(matches!(bad_in, Err(Error::Device(_))));
+    }
+
+    #[test]
+    fn device_loop_delivers_console_input_on_every_path() {
+        use crate::queue::VIRTQ_DESC_F_WRITE;
+
+        const Q_SIZE: u16 = 32;
+        const IN_CAP: usize = 16;
+        const RX_BUF_BASE: u64 = TEST_BUF_BASE;
+        const TX_BUF_BASE: u64 = TEST_BUF_BASE + 0x4000;
+
+        let f = make_console_loop_fixture_with_caps(256 * 1024, Q_SIZE, 16, IN_CAP, 64 * 1024);
+        let write_rx_desc = |idx: u16, addr: u64, len: u32| {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&len.to_le_bytes());
+            raw[12..14].copy_from_slice(&VIRTQ_DESC_F_WRITE.to_le_bytes());
+            f.mem
+                .write(GuestAddress(TEST_RX_DESC + u64::from(idx) * 16), &raw)
+                .expect("write rx desc");
+        };
+        let mut next_rx_avail: u16 = 0;
+        let mut post_rx = |idx: u16, len: u32| -> u64 {
+            let addr = RX_BUF_BASE + u64::from(idx) * 64;
+            f.mem
+                .write(GuestAddress(addr), &vec![0xa5u8; len as usize])
+                .expect("sentinel rx buf");
+            write_rx_desc(idx, addr, len);
+            let slot = next_rx_avail & (Q_SIZE - 1);
+            f.mem
+                .store_u16(
+                    GuestAddress(TEST_RX_AVAIL + 4 + u64::from(slot) * 2),
+                    idx,
+                    Ordering::Relaxed,
+                )
+                .expect("rx avail ring");
+            next_rx_avail = next_rx_avail.wrapping_add(1);
+            f.mem
+                .store_u16(
+                    GuestAddress(TEST_RX_AVAIL + 2),
+                    next_rx_avail,
+                    Ordering::Release,
+                )
+                .expect("rx avail idx");
+            addr
+        };
+        let mut last_rx_used: u16 = 0;
+        let mut wait_rx_bytes = |expected: &[u8], deadline: Instant| {
+            let mut got = Vec::new();
+            while got.len() < expected.len() {
+                let used_idx = f
+                    .mem
+                    .load_u16(GuestAddress(TEST_RX_USED + 2), Ordering::Acquire)
+                    .expect("rx used idx");
+                while last_rx_used != used_idx {
+                    let slot = u64::from(last_rx_used & (Q_SIZE - 1));
+                    let elem = TEST_RX_USED + 4 + slot * 8;
+                    let head = f
+                        .mem
+                        .load_u32(GuestAddress(elem), Ordering::Relaxed)
+                        .expect("rx used id");
+                    let len = f
+                        .mem
+                        .load_u32(GuestAddress(elem + 4), Ordering::Relaxed)
+                        .expect("rx used len") as usize;
+                    let mut chunk = vec![0u8; len];
+                    f.mem
+                        .read(GuestAddress(RX_BUF_BASE + u64::from(head) * 64), &mut chunk)
+                        .expect("read rx payload");
+                    got.extend_from_slice(&chunk);
+                    last_rx_used = last_rx_used.wrapping_add(1);
+                }
+                if got.len() < expected.len() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for RX bytes: got {:?}, expected {:?}",
+                        String::from_utf8_lossy(&got),
+                        String::from_utf8_lossy(expected)
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert_eq!(got.as_slice(), expected);
+        };
+
+        let dev_t = Arc::clone(&f.dev);
+        let ctrl_t = Arc::clone(&f.control);
+        let mem_t = Arc::clone(&f.mem);
+        let out_t = f.output.clone();
+        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let _guard = DeviceLoopGuard {
+            control: Arc::clone(&f.control),
+            dev: Arc::clone(&f.dev),
+            handle: Some(worker),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Path 1: guest already has an RX buffer posted; host writes and signals notify.
+        post_rx(0, 64);
+        assert_eq!(f.handle.write_input(b"already-posted"), 14);
+        f.dev.notify.signal().expect("signal path 1");
+        wait_rx_bytes(b"already-posted", deadline);
+
+        // Path 2: host writes (filling the bounded ring) before guest posts RX buffers.
+        assert_eq!(f.handle.write_input(b"0123456789abcdefOVERFLOW"), IN_CAP);
+        assert_eq!(f.handle.write_input(b"z"), 0);
+        f.dev.notify.signal().expect("signal path 2 before rx");
+        post_rx(1, 8);
+        post_rx(2, 64);
+        f.dev.notify.signal().expect("guest rx queue notify");
+        wait_rx_bytes(b"0123456789abcdef", deadline);
+
+        // Path 3: input arrives while device thread is busy in a TX pass.
+        let tx_payload = vec![b'T'; 512];
+        for i in 0..16u16 {
+            let addr = TX_BUF_BASE + u64::from(i) * 512;
+            f.mem.write(GuestAddress(addr), &tx_payload).expect("tx");
+            write_tx_desc(&f.mem, i, addr, 512);
+            f.mem
+                .store_u16(
+                    GuestAddress(TEST_TX_AVAIL + 4 + u64::from(i) * 2),
+                    i,
+                    Ordering::Relaxed,
+                )
+                .expect("tx avail ring");
+        }
+        f.mem
+            .store_u16(GuestAddress(TEST_TX_AVAIL + 2), 16, Ordering::Release)
+            .expect("tx avail idx");
+        post_rx(3, 64);
+        f.dev.notify.signal().expect("start tx pass");
+        while f.output.total_written() == 0 {
+            assert!(Instant::now() < deadline, "tx pass did not start");
+            thread::yield_now();
+        }
+        assert_eq!(f.handle.write_input(b"mid-pass"), 8);
+        f.dev.notify.signal().expect("signal mid-pass");
+        wait_rx_bytes(b"mid-pass", deadline);
+
+        // Path 4: machine is paused when host writes; nothing arrives until resume.
+        let rx_paused_addr = post_rx(4, 64);
+        assert!(matches!(f.control.begin_pause(), BeginPause::Started));
+        f.dev.notify.signal().expect("wake for pause");
+        assert_eq!(f.control.wait_all_parked(), Ok(()));
+
+        let used_at_pause = f
+            .mem
+            .load_u16(GuestAddress(TEST_RX_USED + 2), Ordering::Acquire)
+            .expect("used at pause");
+        assert_eq!(f.handle.write_input(b"while-paused"), 12);
+        f.dev.notify.signal().expect("signal while paused");
+
+        for sample in 0..3 {
+            thread::sleep(Duration::from_millis(15));
+            assert_eq!(
+                f.mem
+                    .load_u16(GuestAddress(TEST_RX_USED + 2), Ordering::Acquire)
+                    .expect("used parked sample"),
+                used_at_pause,
+                "RX delivered while paused (sample {sample})"
+            );
+            let mut probe = [0u8; 12];
+            f.mem
+                .read(GuestAddress(rx_paused_addr), &mut probe)
+                .expect("read paused sentinel");
+            assert_eq!(
+                probe, [0xa5u8; 12],
+                "RX guest buffer modified while paused (sample {sample})"
+            );
+        }
+
+        // Resume with no further notify signal: queued bytes arrive immediately.
+        f.control.resume();
+        wait_rx_bytes(b"while-paused", Instant::now() + Duration::from_secs(5));
+        assert_eq!(f.handle.input_len(), 0);
     }
 }

@@ -26,6 +26,7 @@ pub mod gpu_broker;
 pub mod hooks;
 pub mod image_build;
 pub mod imds;
+pub mod job_series;
 pub mod journal;
 pub mod live_upgrade;
 pub mod mtls;
@@ -41,9 +42,10 @@ pub mod wire;
 pub mod worker;
 
 pub use cgroup::{
-    CgroupPolicy, CgroupTelemetrySample, CgroupV2Hook, DEFAULT_WARDEN_MEMORY_RESERVE_MIB,
-    EnabledControllers, PsiLine, PsiMetrics, detect_delegated_cgroup_root, job_cgroup_dir_name,
-    parse_psi_pressure, read_cgroup_telemetry,
+    CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupTelemetrySample, CgroupV2Hook,
+    DEFAULT_WARDEN_MEMORY_RESERVE_MIB, EnabledControllers, PsiLine, PsiMetrics,
+    SERIES_READ_BUF_LEN, detect_delegated_cgroup_root, job_cgroup_dir_name,
+    parse_cpu_stat_usage_usec, parse_psi_pressure, read_cgroup_telemetry,
 };
 pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{
@@ -77,6 +79,10 @@ pub use image_build::{
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
+};
+pub use job_series::{
+    AttemptSeries, JobSeriesStore, SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SERIES_MAX_POINTS,
+    SERIES_POINT_INTERVAL, SeriesClock, SeriesColumns, SeriesRead,
 };
 #[cfg(unix)]
 pub use live_upgrade::{
