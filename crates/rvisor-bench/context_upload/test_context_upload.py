@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import socket
 import stat
@@ -34,6 +35,7 @@ from digest_client import (
 )
 from run import (
     ServerProcess,
+    _listen_url,
     _parse_remote_listen,
     _verify_listing,
     format_table,
@@ -1262,6 +1264,79 @@ class ContextUploadUnitTests(unittest.TestCase):
                     except ProcessLookupError:
                         pass
 
+    def test_only_an_ip_and_port_is_taken_for_the_receivers_address(self) -> None:
+        for good in ("127.0.0.1:1", "10.1.2.3:65535", "[::1]:8080", "[fe80::1]:9"):
+            self.assertEqual(_listen_url(good), f"http://{good}", good)
+        for bad in (
+            "",
+            "127.0.0.1",
+            "127.0.0.1:",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:99999999999",
+            "127.0.0.1:80/x",
+            "127.0.0.1:8\u00b2",
+            "/private-host-name",
+            "private-host-name:80",
+            "private..host:80",
+            "user@127.0.0.1:80",
+            "[dead.cafe]:80",
+            "[:::]:80",
+            "[10.20.30.40]:80",
+            "[::1%private-host-name]:80",
+            "::1:80",
+            " 127.0.0.1:80",
+        ):
+            self.assertIsNone(_listen_url(bad), bad)
+
+    def test_start_lines_in_one_write_and_the_time_given_to_stop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-grace-") as td:
+            base = Path(td)
+            marker = base / "cleaned-up"
+
+            def remote(script: str, name: str, **kw: Any) -> ServerProcess:
+                # A stand-in for the remote shell: it runs `script` and ignores the wrapper.
+                return ServerProcess(
+                    "unused",
+                    None,
+                    base / f"{name}.log",
+                    remote_shell=["sh", "-c", script],
+                    remote_listen="127.0.0.1:0",
+                    remote_dir=str(base / "unused"),
+                    **kw,
+                )
+
+            # Both lines arrive in one write; after end of input the stand-in takes 7 s to finish,
+            # as a wrapper removing a large store would, and is left to.
+            both = (
+                "printf 'pid=%s\\nlistening=127.0.0.1:9\\n' \"$$\"; cat >/dev/null; "
+                f"sleep 7; : > {shlex.quote(str(marker))}"
+            )
+            srv = remote(both, "both")
+            t0 = time.monotonic()
+            with srv:
+                self.assertEqual(srv.url, "http://127.0.0.1:9")
+                self.assertIsNotNone(srv.pid)
+                first_pid = srv.pid
+            self.assertTrue(marker.is_file(), "a started wrapper was not given time to clean up")
+            self.assertLess(time.monotonic() - t0, 60.0)
+
+            # The same object can be entered again and starts from nothing.
+            marker.unlink()
+            with srv:
+                self.assertEqual(srv.url, "http://127.0.0.1:9")
+                self.assertNotEqual(srv.pid, first_pid)
+            self.assertTrue(marker.is_file())
+
+            # A shell that never reports and ignores end of input: the deadline, then 5 s, not 120.
+            deaf = remote("exec sleep 120", "deaf", start_timeout=1.0)
+            t0 = time.monotonic()
+            with self.assertRaises(RuntimeError):
+                with deaf:
+                    self.fail("the receiver must not count as started")
+            self.assertLess(time.monotonic() - t0, 30.0)
+            self.assertIsNone(deaf._proc)
+
     def test_receiver_that_never_listens_or_prints_something_else_fails_without_quoting_it(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-start-") as td:
             base = Path(td)
@@ -1270,6 +1345,7 @@ class ContextUploadUnitTests(unittest.TestCase):
             no_dir = self._stand_in_receiver(base, "exec sleep 120\n")
             path_for_address = self._stand_in_receiver(base, "echo listening=/private-host-name\nexec sleep 120\n")
             bad_port = self._stand_in_receiver(base, "echo listening=private-host-name:badport\nexec sleep 120\n")
+            bracketed = self._stand_in_receiver(base, "echo 'listening=[private-host-name.cafe]:80'\nexec sleep 120\n")
             odd_pid = self._stand_in_receiver(base, "echo pid=\u00b2\nexec sleep 120\n")
             gone = self._stand_in_receiver(base, "echo private-host-name >&2\nexit 7\n")
             long_line = self._stand_in_receiver(base, "head -c 20000 /dev/zero | tr '\\0' x\nexec sleep 120\n")
@@ -1281,6 +1357,7 @@ class ContextUploadUnitTests(unittest.TestCase):
                 ("remote directory cannot be made", no_dir, True, silent / "under-a-file", 30.0),
                 ("a path for an address", path_for_address, True, base / "scratch-path", 30.0),
                 ("a port that is not a number", bad_port, False, base / "unused", 30.0),
+                ("brackets around something else", bracketed, False, base / "unused", 30.0),
                 ("a pid that is not ASCII digits", odd_pid, True, base / "scratch-pid", 30.0),
                 ("gone at once, local", gone, False, base / "unused", 30.0),
                 ("gone at once, remote", gone, True, base / "scratch-gone", 30.0),

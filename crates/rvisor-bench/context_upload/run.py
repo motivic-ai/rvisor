@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import select
 import shlex
 import shutil
@@ -186,8 +185,23 @@ def _stop_process(
 
 
 RECEIVER_START_TIMEOUT_S = 60.0
-# `listening=` is followed by host:port and nothing else: an address, a name, or a bracketed IPv6.
-_LISTEN_ADDR_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}")
+
+
+def _listen_url(value: str) -> str | None:
+    """The URL for `ip:port` as the receiver prints it (IPv4, or IPv6 in brackets), else None."""
+    host, sep, port = value.rpartition(":")
+    if not sep or not (port.isascii() and port.isdigit() and len(port) <= 5):
+        return None
+    if not 1 <= int(port) <= 65535 or "%" in host:
+        return None
+    try:
+        if host.startswith("[") and host.endswith("]"):
+            ipaddress.IPv6Address(host[1:-1])
+        else:
+            ipaddress.IPv4Address(host)
+    except ValueError:
+        return None
+    return f"http://{value}"
 
 
 class ServerProcess:
@@ -221,6 +235,7 @@ class ServerProcess:
     def __enter__(self) -> ServerProcess:
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         remote = self._remote_shell is not None
+        self._started, self.url, self.pid = False, "", None
         try:
             if self._remote_shell is not None:
                 assert self._remote_dir is not None and self._remote_listen is not None
@@ -284,7 +299,7 @@ class ServerProcess:
             while not self.url or (remote and self.pid is None):
                 while b"\n" not in pending:
                     left = deadline - time.monotonic()
-                    if left <= 0 or len(pending) > 4096 or not select.select([fd], [], [], left)[0]:
+                    if left <= 0 or len(pending) >= 4096 or not select.select([fd], [], [], left)[0]:
                         raise failed
                     chunk = os.read(fd, 4096)
                     if not chunk:
@@ -294,8 +309,8 @@ class ServerProcess:
                     pending += chunk
                 line, _, pending = pending.partition(b"\n")
                 key, _, value = line.decode("utf-8", errors="replace").strip().partition("=")
-                if key == "listening" and _LISTEN_ADDR_RE.fullmatch(value):
-                    self.url = f"http://{value}"
+                if key == "listening" and _listen_url(value):
+                    self.url = _listen_url(value) or ""
                 elif remote and key == "pid" and value.isascii() and value.isdigit():
                     self.pid = int(value)
                 else:
