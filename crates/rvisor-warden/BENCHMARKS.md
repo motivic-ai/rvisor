@@ -2772,7 +2772,7 @@ backends:       native, systrap, ptrace, kvm
 
 Compares the two pooled `WardenSpawner` modes on `process_churn` (`N ∈ {0, 200, 800}`, 1 warm-up + 5 timed runs per `(column, N)` per invocation), both in one invocation via `--pool threads,default` (`RVISOR_TASK_POOL`):
 - `threads`: park up to `MAX_IDLE_TASK_THREADS` (`8`) finished worker threads; the vCPU is destroyed before parking and each task gets a fresh one (what `default` did before this change).
-- `default`: the parked thread also keeps its vCPU, reset with `Platform::reset_vcpu`, for the next task. On a backend that returns `Unsupported` (`ptrace` here; arm64 by reading) the pool stops asking after the first park and behaves as `threads`.
+- `default`: the parked thread also keeps its vCPU, reset with `Platform::reset_vcpu`, for the next task. On a backend that returns `Unsupported` (x86-64 `ptrace`, the only one today) the pool stops asking after the first park and behaves as `threads`.
 
 - **Command:** `cargo xtask fixtures --arch x86_64`, then three back-to-back invocations of:
   ```text
