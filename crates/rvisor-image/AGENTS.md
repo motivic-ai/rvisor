@@ -30,7 +30,7 @@ writer lays out changes the bytes under one key: change the `native-ext4-v1` tag
 
 What holds the native writer:
 
-- `e2fsck -fn` on every disk a test builds. It is necessary and not enough: it reads an attribute
+- `e2fsck -fn` on the disks its tests build and read back. It is necessary and not enough: it reads an attribute
   block entry by entry where the kernel searches it in sorted order, and it checks a hash tree's
   ranges without looking a name up through it. The order of a block's attributes is held by a
   unit test, and the directory hash by one against `debugfs`.

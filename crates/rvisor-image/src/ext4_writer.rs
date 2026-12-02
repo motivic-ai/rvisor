@@ -33,6 +33,8 @@ const JOURNAL_INO: u32 = 8;
 const LOST_FOUND_INO: u32 = 11;
 const LOST_FOUND_BLOCKS: usize = 4;
 const LINK_MAX: u32 = 65000;
+/// The largest file an extent map of 4 KiB blocks describes: Linux refuses a longer one.
+const MAX_FILE_BYTES: u64 = u32::MAX as u64 * BLOCK;
 const EXTENT_MAX_LEN: u32 = 32768;
 const EXTENTS_PER_BLOCK: usize = (BS - 12) / 12;
 /// Where the checksum entry of a directory leaf starts.
@@ -100,6 +102,11 @@ struct Geometry {
 impl Geometry {
     fn new(size_bytes: u64, min_inodes: u64) -> Result<Self, ImageError> {
         let mut blocks = size_bytes / BLOCK;
+        if blocks > u64::from(u32::MAX) {
+            return Err(invalid(format!(
+                "{size_bytes} bytes is more than this writer lays out (16 TiB)"
+            )));
+        }
         let mut groups = blocks.div_ceil(GROUP_BLOCKS).max(1);
         let gdt_blocks = |groups: u64| (groups * DESC_SIZE as u64).div_ceil(BLOCK);
         // A last group too short to be worth its descriptor stays outside the file system.
@@ -110,7 +117,7 @@ impl Geometry {
         }
         let inodes = min_inodes.max(size_bytes / INODE_RATIO);
         let inodes_per_group = inodes.div_ceil(groups).next_multiple_of(INODES_PER_BLOCK);
-        if inodes_per_group > 8 * BLOCK {
+        if inodes_per_group > 8 * BLOCK || groups * inodes_per_group > u64::from(u32::MAX) {
             return Err(ImageError::RootDiskTooSmall {
                 requested: size_bytes,
                 required: inodes.div_ceil(8 * BLOCK) * GROUP_BLOCKS * BLOCK,
@@ -125,9 +132,10 @@ impl Geometry {
             2048..32768 => 1024,
             32768..0x4_0000 => 4096,
             0x4_0000..0x8_0000 => 8192,
-            0x8_0000..0x40_0000 => 32768,
-            0x40_0000..0x80_0000 => 65536,
-            0x80_0000..0x100_0000 => 131_072,
+            0x8_0000..0x40_0000 => 16384,
+            0x40_0000..0x80_0000 => 32768,
+            0x80_0000..0x100_0000 => 65536,
+            0x100_0000..0x200_0000 => 131_072,
             _ => 262_144,
         };
         Ok(Self {
@@ -276,6 +284,10 @@ impl Plan {
             for (name, &child) in children {
                 names[child] += 1;
                 let is_dir = tree.nodes[child].kind == InodeKind::Directory;
+                let lost_found = dir == 0 && name == b"lost+found";
+                if lost_found && !is_dir {
+                    return Err(invalid("/lost+found is not a directory".into()));
+                }
                 if ino_of[child] != 0 {
                     if is_dir {
                         return Err(invalid(format!(
@@ -285,10 +297,7 @@ impl Plan {
                     }
                     continue;
                 }
-                if dir == 0 && name == b"lost+found" {
-                    if !is_dir {
-                        return Err(invalid("/lost+found is not a directory".into()));
-                    }
+                if lost_found {
                     ino_of[child] = LOST_FOUND_INO;
                     inodes[1].1 = Some(child);
                 } else {
@@ -562,11 +571,12 @@ fn xattr_index(name: &[u8]) -> (u8, &[u8]) {
         (b"system.posix_acl_default", 3),
         (b"system.richacl", 8),
     ];
-    const PREFIX: [(&[u8], u8); 4] = [
+    const PREFIX: [(&[u8], u8); 5] = [
         (b"user.", 1),
         (b"trusted.", 4),
         (b"security.", 6),
         (b"system.", 7),
+        (b"gnu.", 10),
     ];
     if let Some(&(_, index)) = WHOLE.iter().find(|(whole, _)| name == *whole) {
         return (index, b"");
@@ -617,12 +627,41 @@ struct XattrArea<'a> {
     base: usize,
     /// The hash of the entries so far; a block's entries carry hashes, an inode's do not.
     hash: Option<u32>,
+    /// An entry hashed to zero, which leaves the block's hash zero: the kernel never shares it.
+    zero_hash: bool,
+}
+
+const fn xattr_len(name: &[u8], value: &[u8]) -> (usize, usize) {
+    ((16 + name.len() + 3) & !3, (value.len() + 3) & !3)
+}
+
+/// Which of `sizes` to keep in `room` bytes so that the fewest bytes are left for the block.
+fn pick_inside(sizes: &[usize], room: usize) -> Vec<bool> {
+    let mut best = vec![0usize; room + 1];
+    // took[i][r]: the best use of r bytes by the first i + 1 sizes includes size i.
+    let mut took = vec![vec![false; room + 1]; sizes.len()];
+    for (i, &size) in sizes.iter().enumerate() {
+        for r in (size..=room).rev() {
+            if best[r - size] + size > best[r] {
+                best[r] = best[r - size] + size;
+                took[i][r] = true;
+            }
+        }
+    }
+    let mut inside = vec![false; sizes.len()];
+    let mut r = room;
+    for i in (0..sizes.len()).rev() {
+        if took[i][r] {
+            inside[i] = true;
+            r -= sizes[i];
+        }
+    }
+    inside
 }
 
 impl XattrArea<'_> {
     fn put(&mut self, index: u8, name: &[u8], value: &[u8]) -> bool {
-        let entry_len = (16 + name.len() + 3) & !3;
-        let value_len = (value.len() + 3) & !3;
+        let (entry_len, value_len) = xattr_len(name, value);
         // Four zero bytes end the entries.
         if self.entries_at + entry_len + 4 + value_len > self.values_at {
             return false;
@@ -638,6 +677,7 @@ impl XattrArea<'_> {
             let entry = xattr_entry_hash(name, value);
             put32(self.buf, at + 12, entry);
             *hash = hash.rotate_left(16) ^ entry;
+            self.zero_hash |= entry == 0;
         }
         self.buf[at + 16..at + 16 + name.len()].copy_from_slice(name);
         self.entries_at += entry_len;
@@ -680,6 +720,7 @@ fn encode_xattrs(xattrs: &[ImageXattr], body: &mut [u8]) -> Result<Option<Vec<u8
         values_at: end,
         base: 4,
         hash: None,
+        zero_hash: false,
     };
     let mut outside = XattrArea {
         buf: &mut block,
@@ -687,16 +728,29 @@ fn encode_xattrs(xattrs: &[ImageXattr], body: &mut [u8]) -> Result<Option<Vec<u8
         values_at: BS,
         base: 0,
         hash: Some(0),
+        zero_hash: false,
     };
-    for (index, name, value) in &all {
-        if !inside.put(*index, name, value) && !outside.put(*index, name, value) {
+    // An inode's own entries are searched one by one, so any of them may stay there: the choice
+    // that leaves the block the least is the one that fits whenever any does.
+    let sizes: Vec<usize> = all
+        .iter()
+        .map(|(_, name, value)| {
+            let (entry_len, value_len) = xattr_len(name, value);
+            entry_len + value_len
+        })
+        .collect();
+    let stays = pick_inside(&sizes, end.saturating_sub(8));
+    for ((index, name, value), stays) in all.iter().zip(stays) {
+        let area = if stays { &mut inside } else { &mut outside };
+        if !area.put(*index, name, value) {
             return Err(invalid(format!(
                 "the extended attributes of an inode take more than ext4's in-inode space and one block (at {:?})",
                 String::from_utf8_lossy(name)
             )));
         }
     }
-    let (in_inode, in_block, hash) = (inside.entries_at > 4, outside.entries_at > 32, outside.hash);
+    let (in_inode, in_block) = (inside.entries_at > 4, outside.entries_at > 32);
+    let hash = outside.hash.filter(|_| !outside.zero_hash);
     if in_inode {
         put32(body, 0, XATTR_MAGIC);
     }
@@ -1179,6 +1233,11 @@ pub(crate) fn write_ext4<S: BlobStore + ?Sized>(
         let Some(node) = node else { continue };
         let size = match &tree.nodes[node].payload {
             NodePayload::ImageRegular { image_inode, size } => {
+                if *size > MAX_FILE_BYTES {
+                    return Err(invalid(format!(
+                        "a file of {size} bytes is larger than ext4 maps"
+                    )));
+                }
                 let inode = &image.inodes[(image_inode.0 - 1) as usize];
                 let (from, len) = (inode.data_start as usize, inode.data_len as usize);
                 for extent in &image.extents[from..from + len] {
@@ -1436,8 +1495,24 @@ mod tests {
         let big = g(64 << 30, 0).expect("64 GiB");
         assert_eq!(
             (big.groups, big.gdt_blocks, big.journal_blocks),
-            (512, 8, 262_144)
+            (512, 8, 131_072)
         );
+        // The journal mke2fs 1.47.0 gives a disk of each size, in blocks.
+        for (size, journal) in [
+            ((2 << 30) - BLOCK, 8192),
+            (2 << 30, 16384),
+            ((16 << 30) - BLOCK, 16384),
+            (16 << 30, 32768),
+            (32 << 30, 65536),
+            ((128 << 30) - BLOCK, 131_072),
+            (128 << 30, 262_144),
+        ] {
+            assert_eq!(g(size, 0).expect("size").journal_blocks, journal, "{size}");
+        }
+        // 16 TiB is one block more than the superblock's 32-bit counts describe.
+        assert!(g((1 << 44) - BLOCK, 0).is_ok());
+        assert!(matches!(g(1 << 44, 0), Err(ImageError::InvalidFormat(_))));
+        assert!(matches!(g(64 << 40, 0), Err(ImageError::InvalidFormat(_))));
         assert!(matches!(
             g(2 << 30, 1_000_000),
             Err(ImageError::RootDiskTooSmall { .. })
@@ -1517,6 +1592,10 @@ mod tests {
             (6, b"capability".as_slice())
         );
         assert_eq!(xattr_index(b"system.other"), (7, b"other".as_slice()));
+        assert_eq!(
+            xattr_index(b"gnu.translator"),
+            (10, b"translator".as_slice())
+        );
         assert_eq!(xattr_index(b"odd"), (0, b"odd".as_slice()));
 
         // user::rw-, user:1000:r--, other::---
@@ -1597,6 +1676,55 @@ mod tests {
                 .is_none()
         );
         assert!(encode_xattrs(&[x("user.big", 4050)], &mut body).is_err());
+    }
+
+    #[test]
+    fn attributes_that_fit_some_way_round_are_placed_that_way() {
+        // In the block's order `b` comes first and fits the inode, which would leave `aa` and
+        // `zzzz` 16 bytes more than a block holds. `aa` in the inode leaves room for the others.
+        let x = |name: &str, len: usize| ImageXattr::new(name, vec![b'v'; len]);
+        let xattrs = [x("user.aa", 64), x("user.b", 8), x("user.zzzz", 3996)];
+        let mut body = [0u8; INODE_SIZE - 128 - EXTRA_ISIZE];
+        let block = encode_xattrs(&xattrs, &mut body)
+            .expect("encode")
+            .expect("a block");
+        let names = |entries: Vec<(u8, Vec<u8>, Vec<u8>)>| -> Vec<(Vec<u8>, usize)> {
+            entries.into_iter().map(|e| (e.1, e.2.len())).collect()
+        };
+        assert_eq!(names(xattr_entries(&body, 4, 4)), [(b"aa".to_vec(), 64)]);
+        assert_eq!(
+            names(xattr_entries(&block, 32, 0)),
+            [(b"b".to_vec(), 8), (b"zzzz".to_vec(), 3996)]
+        );
+
+        assert_eq!(pick_inside(&[], 88), [false; 0]);
+        assert_eq!(
+            pick_inside(&[92, 40, 48, 36], 88),
+            [false, true, true, false]
+        );
+        assert_eq!(pick_inside(&[24, 24, 24], 88), [true; 3]);
+    }
+
+    #[test]
+    fn a_block_with_an_entry_that_hashes_to_zero_has_the_hash_zero() {
+        // 31 zero words turn the name's hash half round and the last word cancels it.
+        let mut cancels = vec![0u8; 128];
+        cancels[124] = b'a';
+        assert_eq!(xattr_entry_hash(b"a", &cancels), 0);
+        assert_eq!(xattr_entry_hash(b"b", &[0; 128]), 0x62);
+        let header = |xattrs: &[ImageXattr]| {
+            let mut body = [0u8; INODE_SIZE - 128 - EXTRA_ISIZE];
+            let block = encode_xattrs(xattrs, &mut body)
+                .expect("encode")
+                .expect("a block");
+            u32::from_le_bytes(block[12..16].try_into().unwrap())
+        };
+        let (a, b) = (
+            ImageXattr::new("user.a", cancels),
+            ImageXattr::new("user.b", vec![0; 128]),
+        );
+        assert_eq!(header(std::slice::from_ref(&b)), 0x62);
+        assert_eq!(header(&[a, b]), 0);
     }
 
     fn entries(names: &[Vec<u8>]) -> Vec<Entry<'_>> {
@@ -1756,8 +1884,20 @@ mod tests {
                 xattrs: BTreeMap::new(),
             };
 
-            let path =
-                std::env::temp_dir().join(format!("rvisor-ext4-unit-{}.img", std::process::id()));
+            struct Dir(PathBuf);
+            impl Drop for Dir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = Dir(std::env::temp_dir().join(format!(
+                "rvisor-ext4-unit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )));
+            std::fs::create_dir(&dir.0).expect("directory");
+            let path = dir.0.join("disk.img");
             let file = File::create_new(&path).expect("create");
             file.set_len(params.size_bytes).expect("size");
             let written = write_ext4(
@@ -1775,7 +1915,6 @@ mod tests {
                 .args(["-R", "htree_dump /"])
                 .arg(&path)
                 .output();
-            std::fs::remove_file(&path).expect("remove");
             written.expect("write");
             let fsck = fsck.expect("e2fsck");
             assert!(

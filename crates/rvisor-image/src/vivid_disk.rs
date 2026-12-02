@@ -384,11 +384,12 @@ fn build<S: BlobStore + ?Sized>(
     let disk_key = root_disk_key(image_id, opts);
     let Some(tools) = tools else {
         let tmp_out = unique_sibling_tmp_path(out)?;
-        let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&tmp_out)?;
+        // Armed once the file is this build's: a name somebody else holds is left alone.
+        let mut tmp_out_guard = RemoveFileOnDrop::new(tmp_out.clone());
         file.set_len(opts.size_bytes)?;
         let start = Instant::now();
         let written = write_ext4(
@@ -598,6 +599,12 @@ impl MergedTree {
                 InodeKind::Symlink => {
                     let start = inode.data_start as usize;
                     let target = image.string_pool[start..start + inode.data_len as usize].to_vec();
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "image symlink (inode {}) has empty target or embedded NUL byte",
+                            inode.id.0
+                        )));
+                    }
                     NodePayload::Symlink(target)
                 }
                 InodeKind::CharDevice => NodePayload::CharDevice {
