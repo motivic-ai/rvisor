@@ -52,13 +52,15 @@ fn native_gpu_probe_self_test_passes() {
 
 #[test]
 fn native_gpu_probe_script_parses() {
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../rvisor-warden-gpu/tools/native_gpu_probe.sh"
-    );
-    let status = Command::new("bash")
-        .args(["-n", script])
-        .status()
-        .expect("spawn bash -n");
-    assert!(status.success(), "bash -n {script}: {status}");
+    for name in ["native_gpu_probe.sh", "native_gpu_residue.sh"] {
+        let script = format!(
+            "{}/../rvisor-warden-gpu/tools/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let status = Command::new("bash")
+            .args(["-n", &script])
+            .status()
+            .expect("spawn bash -n");
+        assert!(status.success(), "bash -n {script}: {status}");
+    }
 }
