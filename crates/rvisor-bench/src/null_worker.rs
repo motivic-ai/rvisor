@@ -300,6 +300,7 @@ pub struct NullWorkerState {
     // How long the last control-plane frame sat read but unhandled, and how many were behind it.
     inbound_wait: Duration,
     inbound_backlog: usize,
+    sent_frames: u64,
     diagnostics: Diagnostics,
     highest_leader_term: LeaderTerm,
     draining: bool,
@@ -363,6 +364,7 @@ impl NullWorkerState {
             last_renewal: None,
             inbound_wait: Duration::ZERO,
             inbound_backlog: 0,
+            sent_frames: 0,
             diagnostics: Diagnostics::default(),
             highest_leader_term: LeaderTerm(0),
             draining: false,
@@ -457,13 +459,14 @@ impl NullWorkerState {
 
     fn record_self_fence(&mut self, cause: &str, now: Instant) {
         self.diagnostics.record(format_args!(
-            "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={} inbound_wait_ms={} inbound_backlog={}",
+            "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={} inbound_wait_ms={} inbound_backlog={} sent_frames={}",
             now.saturating_duration_since(self.lease_granted_at).as_millis(),
             self.pending_lease_renews.len(),
             optional(self.last_renewal.map(|t| now.saturating_duration_since(t).as_millis())),
             self.active.len(),
             self.inbound_wait.as_millis(),
             self.inbound_backlog,
+            self.sent_frames,
         ));
     }
 
@@ -472,6 +475,11 @@ impl NullWorkerState {
     pub fn note_inbound(&mut self, waited: Duration, backlog: usize) {
         self.inbound_wait = waited;
         self.inbound_backlog = backlog;
+    }
+
+    /// Count frames about to be written to the control plane since the join.
+    pub fn note_sent(&mut self, frames: usize) {
+        self.sent_frames = self.sent_frames.saturating_add(frames as u64);
     }
 
     fn trigger_self_fence(&mut self, cause: &str, now: Instant) {
@@ -714,10 +722,10 @@ impl NullWorkerState {
             }
             let reason = reason.label();
             state.diagnostics.record(format_args!(
-                "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={} inbound_wait_ms={} inbound_backlog={}",
+                "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={} inbound_wait_ms={} inbound_backlog={} sent_frames={}",
                 resp.accepted, resp.worker_id, resp.lease_term.0, state.lease_term.0,
                 resp.lease_duration_ms, resp.fence_margin_ms,
-                state.inbound_wait.as_millis(), state.inbound_backlog,
+                state.inbound_wait.as_millis(), state.inbound_backlog, state.sent_frames,
             ));
         };
         if resp.worker_id != self.worker_id {
@@ -1586,6 +1594,7 @@ fn run_null_worker_with_stderr(
     let (path, io_result) = loop {
         let now = Instant::now();
         state.poll_timers(now, &mut out);
+        state.note_sent(out.len());
         let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
@@ -1637,6 +1646,7 @@ fn run_null_worker_with_stderr(
             InboundEvent::Disconnected => break ("control_closed", Ok(())),
             InboundEvent::Error(e) => break ("control_read", Err(e)),
         };
+        state.note_sent(out.len());
         let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
@@ -2085,7 +2095,7 @@ mod tests {
         assert_eq!(
             st.diagnostics.lines,
             [
-                "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1 inbound_wait_ms=0 inbound_backlog=0"
+                "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1 inbound_wait_ms=0 inbound_backlog=0 sent_frames=0"
             ]
         );
     }
@@ -2113,12 +2123,13 @@ mod tests {
         assert!(!st.is_self_fenced());
         out.clear();
         st.note_inbound(Duration::from_millis(1_234), 7);
+        st.note_sent(3);
         st.poll_timers(now + Duration::from_millis(15_010), &mut out);
         assert!(out.is_empty());
         assert_eq!(
             st.diagnostics.lines,
             [
-                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0 inbound_wait_ms=1234 inbound_backlog=7"
+                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0 inbound_wait_ms=1234 inbound_backlog=7 sent_frames=3"
             ]
         );
     }
