@@ -6,9 +6,11 @@ use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::kvm::x86_64::{
     X86_64, X86_64BootState, X86_64LongMode, X86_64VcpuConfig, X86_64VmConfig,
 };
-use rvisor_kernel_platform::{Kvm, Machine as KvmMachine, MachineArch, SystemEvent, VmExit};
+use rvisor_kernel_platform::{
+    Kvm, Machine as KvmMachine, MachineArch, SystemEvent, VmExit, dirty_page_bytes,
+};
 
-use crate::console::Console;
+use crate::console::{Console, ConsoleHandle};
 use crate::device::VirtioDevice;
 use crate::error::Error;
 use crate::loader::{EM_X86_64, LoadedKernel, load_elf_kernel};
@@ -18,6 +20,7 @@ use crate::machine::{
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::validate_transport_state_against_regions;
 use crate::output::lock_unpoison;
+use crate::ram_image::{RamPiece, plan_ram_pieces};
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
 use crate::x86_64::layout::{KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, ram_regions, virtio_mmio_addr};
 use crate::x86_64::snapshot::{
@@ -270,16 +273,88 @@ fn snapshot_config_from_built(config: &BuiltConfig) -> MachineSnapshotConfig {
     }
 }
 
+struct ValidatedRestore<'a> {
+    regions: Vec<(GuestAddress, u64)>,
+    console_dev: Console,
+    console_handle: ConsoleHandle,
+    decoded: DecodedSnapshot<'a>,
+    vm_cfg: X86_64VmConfig,
+    vcpu_cfgs: Vec<X86_64VcpuConfig>,
+}
+
+fn validate_restore_inputs<'a>(
+    config: &MachineConfig,
+    state: &'a [u8],
+) -> Result<ValidatedRestore<'a>, Error> {
+    if config.vcpus == 0 || config.vcpus > MAX_VCPUS {
+        return Err(Error::InvalidVcpuCount);
+    }
+    let regions = ram_regions(config.ram_bytes)?;
+    let (console_dev, console_handle) = Console::new(
+        config.console.output_capacity,
+        config.console.input_capacity,
+        config.console.input_queue_size,
+    )?;
+    let target_cfg = snapshot_config_from(config);
+
+    let decoded = decode_snapshot(state)?;
+    check_config_match(&decoded.config, &target_cfg)?;
+
+    let (vm_cfg, vcpu_cfgs) =
+        X86_64::decode_config(decoded.platform_config).map_err(Error::Platform)?;
+    if vcpu_cfgs.len() != usize::from(config.vcpus) {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "platform_config.vcpus",
+        });
+    }
+
+    let Some(console_state) = decoded.devices.transports.first() else {
+        return Err(Error::SnapshotMalformed("missing console transport state"));
+    };
+    validate_transport_state_against_regions(
+        console_dev.device_type(),
+        console_dev.features(),
+        console_dev.config_generation(),
+        console_dev.queue_max_sizes(),
+        console_state,
+        &regions,
+    )?;
+    if let Some(block_dev) = config.root_disk.as_ref() {
+        let Some(block_state) = decoded.devices.transports.get(1) else {
+            return Err(Error::SnapshotMalformed("missing block transport state"));
+        };
+        validate_transport_state_against_regions(
+            block_dev.device_type(),
+            block_dev.features(),
+            block_dev.config_generation(),
+            block_dev.queue_max_sizes(),
+            block_state,
+            &regions,
+        )?;
+    }
+
+    Ok(ValidatedRestore {
+        regions,
+        console_dev,
+        console_handle,
+        decoded,
+        vm_cfg,
+        vcpu_cfgs,
+    })
+}
+
 fn restore_into_shared(
     shared: &SharedState<X86_64>,
     decoded: &DecodedSnapshot<'_>,
-    ram: &mut dyn Read,
+    ram: Option<&mut dyn Read>,
 ) -> Result<(), Error> {
     if decoded.devices.transports.len() != shared.devices().len() {
         return Err(Error::SnapshotMalformed("virtio transport count mismatch"));
     }
 
-    shared.mem().fill_all_from(ram, true)?;
+    if let Some(ram) = ram {
+        shared.mem().fill_all_from(ram, true)?;
+    }
     X86_64::restore(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
     lock_unpoison(&shared.serial).restore(decoded.devices.serial)?;
 
@@ -317,58 +392,52 @@ impl crate::machine::Machine<X86_64> {
         state: &[u8],
         ram: &mut dyn Read,
     ) -> Result<PreparedMachine, Error> {
-        if config.vcpus == 0 || config.vcpus > MAX_VCPUS {
-            return Err(Error::InvalidVcpuCount);
-        }
-        let regions = ram_regions(config.ram_bytes)?;
-        let (console_dev, console_handle) = Console::new(
-            config.console.output_capacity,
-            config.console.input_capacity,
-            config.console.input_queue_size,
-        )?;
-        let target_cfg = snapshot_config_from(&config);
-
-        let decoded = decode_snapshot(state)?;
-        check_config_match(&decoded.config, &target_cfg)?;
-
-        let (vm_cfg, vcpu_cfgs) =
-            X86_64::decode_config(decoded.platform_config).map_err(Error::Platform)?;
-        if vcpu_cfgs.len() != usize::from(config.vcpus) {
-            return Err(Error::SnapshotConfigMismatch {
-                field: "platform_config.vcpus",
-            });
-        }
-
-        let Some(console_state) = decoded.devices.transports.first() else {
-            return Err(Error::SnapshotMalformed("missing console transport state"));
-        };
-        validate_transport_state_against_regions(
-            console_dev.device_type(),
-            console_dev.features(),
-            console_dev.config_generation(),
-            console_dev.queue_max_sizes(),
-            console_state,
-            &regions,
-        )?;
-        if let Some(block_dev) = config.root_disk.as_ref() {
-            let Some(block_state) = decoded.devices.transports.get(1) else {
-                return Err(Error::SnapshotMalformed("missing block transport state"));
-            };
-            validate_transport_state_against_regions(
-                block_dev.device_type(),
-                block_dev.features(),
-                block_dev.config_generation(),
-                block_dev.queue_max_sizes(),
-                block_state,
-                &regions,
-            )?;
-        }
+        let validated = validate_restore_inputs(&config, state)?;
 
         let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine = X86_64::build(&kvm, &vm_cfg, &vcpu_cfgs).map_err(Error::Platform)?;
-        let unbooted = build_unbooted(config, console_dev, console_handle, &regions, kvm_machine)?;
+        let kvm_machine = X86_64::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs)
+            .map_err(Error::Platform)?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            &validated.regions,
+            kvm_machine,
+            None,
+        )?;
         let shared = finish_shared(unbooted, String::new());
-        restore_into_shared(&shared, &decoded, ram)?;
+        restore_into_shared(&shared, &validated.decoded, Some(ram))?;
+        Ok(PreparedMachine::from_shared(shared))
+    }
+
+    /// Rebuilds an unbooted x86-64 Vivid machine from `config`, validates `state` and `pieces`
+    /// before opening KVM or reserving memory, maps each piece privately (`MAP_PRIVATE`) into a
+    /// reserved guest RAM region without copying bytes, restores ISA and device state, and returns
+    /// a [`PreparedMachine`] ready to resume execution from the saved point.
+    ///
+    /// Image ranges not covered by any piece read as zero. Guest and monitor writes go to private
+    /// pages and never modify any backing file or sibling machine restored from the same files.
+    pub fn restore_mapped(
+        config: MachineConfig,
+        state: &[u8],
+        pieces: &[RamPiece<'_>],
+    ) -> Result<PreparedMachine, Error> {
+        let validated = validate_restore_inputs(&config, state)?;
+        let planned = plan_ram_pieces(&validated.regions, pieces, dirty_page_bytes())?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let kvm_machine = X86_64::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs)
+            .map_err(Error::Platform)?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            &validated.regions,
+            kvm_machine,
+            Some(&planned),
+        )?;
+        let shared = finish_shared(unbooted, String::new());
+        restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine::from_shared(shared))
     }
 
