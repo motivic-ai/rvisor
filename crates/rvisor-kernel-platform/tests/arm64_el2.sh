@@ -10,7 +10,7 @@
 # Optional `EL2_PACKAGE` selects the workspace crate whose tests are built (default:
 # `rvisor-kernel-platform`; must match `^[a-z][a-z0-9-]*$`).
 # Optional `EL2_FILES` names a host directory whose regular files directly inside it are copied
-# into the guest at `/files`.
+# into the guest at `/files` (a relative path is taken from the repository root).
 # Optional `EL2_GUEST_ENV` holds space-separated `NAME=value` pairs exported by `/init` before
 # running the tests (each pair must match `^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$`).
 set -euo pipefail

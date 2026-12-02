@@ -1564,7 +1564,8 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
         const COUNTER0_ADDR: u64 = RAM_BASE.raw() + 0x8000;
         const COUNTER1_ADDR: u64 = RAM_BASE.raw() + 0x8008;
 
-        // Boot CPU: starts vCPU 1 (MPIDR 1) via PSCI CPU_ON, then spins incrementing COUNTER0.
+        // Boot CPU: starts vCPU 1 via PSCI CPU_ON, then spins incrementing COUNTER0. MPIDR 1 is
+        // what KVM gives vCPU 1; a wrong value fails the wait on COUNTER1 below.
         let mut boot = Asm64::new();
         boot.movz_x(1, 1, 0); // target_mpidr = 1
         boot.mov_u64(2, SEC_ENTRY); // entry_point = SEC_ENTRY
