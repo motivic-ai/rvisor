@@ -1412,6 +1412,67 @@ def run_m3_tier(
                 except Exception:
                     pass
 
+    def case_terminate_is_final() -> str:
+        """A terminated job is not started again under its id, by id or by handle (#2122),
+        whether or not it was snapshotted while it ran. Such a snapshot starts a new job."""
+        started: list[rvisor.Sandbox] = []
+
+        def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
+            final = sb.wait(timeout=10.0, poll_interval=0.005)
+            if final.exit is None or final.state == "stopped":
+                raise AssertionError(f"expected a terminal job, got {final}")
+            if (final.last_snapshot is not None) != snapshotted:
+                raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
+            refusals = []
+            for how, resume in (
+                ("by id", lambda: rvisor.Sandbox.resume(sb.id, wait_ready=wait_ready)),
+                ("by handle", lambda: sb.resume(wait_ready=wait_ready)),
+            ):
+                try:
+                    started.append(resume())
+                except rvisor.ApiError as exc:
+                    if not 400 <= exc.status < 500 or exc.status == 404:
+                        raise AssertionError(
+                            f"resume {how} of a terminated job: expected a refusal of the request, "
+                            f"got {exc.status}/{exc.code}"
+                        ) from exc
+                    refusals.append(f"{exc.status}/{exc.code}")
+                else:
+                    raise AssertionError(
+                        f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
+                        f"{sb.id} is {started[-1].state}"
+                    )
+            after = sb.status()
+            if after.exit is None or after.state == "stopped":
+                raise AssertionError(f"a refused resume changed the job: {after}")
+            return refusals
+
+        try:
+            plain = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+            started.append(plain)
+            plain.terminate(grace_ms=0)
+            refusals = refused(plain, snapshotted=False)
+
+            kept = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+            started.append(kept)
+            snap = kept.snapshot(mode=rvisor.SnapshotMode.FORK)
+            kept.terminate(grace_ms=0)
+            refusals += refused(kept, snapshotted=True)
+            clone = rvisor.Sandbox(image=snap, wait_ready=wait_ready)
+            started.append(clone)
+            if clone.id in (plain.id, kept.id):
+                raise AssertionError(f"a clone of a terminated job's snapshot took its id: {clone.id}")
+            return (
+                f"terminated={plain.id},{kept.id}: resume refused ({', '.join(refusals)}); "
+                f"the snapshot of {kept.id} starts {clone.id}"
+            )
+        finally:
+            for handle in started:
+                try:
+                    handle.terminate()
+                except Exception:
+                    pass
+
     def case_delete_snapshot_lifecycle() -> str:
         with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
             snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
@@ -1434,6 +1495,7 @@ def run_m3_tier(
         ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),
         ("fork_sandbox", case_fork_sandbox),
         ("stop_snapshot_and_resume", case_stop_snapshot_and_resume),
+        ("terminate_is_final", case_terminate_is_final),
         ("delete_snapshot_lifecycle", case_delete_snapshot_lifecycle),
     ]:
         results.append(_run_case("m3", name, fn, strict=strict))
