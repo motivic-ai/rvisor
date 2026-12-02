@@ -993,16 +993,21 @@ fn image_build_create_req(spec_id: Option<BlobId>, req_seq: u64, now_ms: u64) ->
     }
 }
 
-fn image_build_resume_req(job_id: JobId, req_seq: u64, now_ms: u64) -> JobCreateRequest {
+fn image_build_resume_req(
+    job_id: JobId,
+    manifest: BlobId,
+    req_seq: u64,
+    now_ms: u64,
+) -> JobCreateRequest {
     JobCreateRequest {
         record_version: RECORD_VERSION,
-        blob_tag: BlobTag(0),
+        blob_tag: manifest.tag,
         kind: JobKind::ImageBuild,
         runtime: JobRuntime::Rvisor,
         shape_class: 1,
         tenant_id: 7,
         request_id: [req_seq as u8; 16],
-        manifest_digest: [0u8; 32],
+        manifest_digest: manifest.digest,
         spec_digest: [0u8; 32],
         cpu_millis: 1000,
         memory_mib: 256,
@@ -1304,8 +1309,19 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     assert!(store.head(&orphan_id).unwrap().is_none());
 
     // 2. Resuming the job clears `result` in the shard log.
+    let (manifest, _) = store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::Manifest,
+            vec![],
+            b"resume".to_vec(),
+        ))
+        .unwrap();
     log_client
-        .append_create(Some(term), image_build_resume_req(job_id, 33, 3_000), 3_000)
+        .append_create(
+            Some(term),
+            image_build_resume_req(job_id, manifest, 33, 3_000),
+            3_000,
+        )
         .unwrap()
         .expect("resume job");
     assert_eq!(log_client.query_job(job_id).unwrap().result, None);
@@ -1313,7 +1329,7 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
         log_client.live_job_roots().unwrap(),
         vec![LiveJobRoot {
             job_id,
-            manifest_blob: None,
+            manifest_blob: Some(manifest),
             spec_blob: None,
             result_blob: None,
         }]
@@ -1322,7 +1338,8 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     // 3. Within the grace period after release, all 4 blobs stay protected as fresh.
     clock.set(graph.min_written_unix_ms.saturating_add(500));
     let report_within_grace = rpc_gc.collect().unwrap();
-    assert_eq!(report_within_grace.root_count, 0);
+    assert_eq!(report_within_grace.root_count, 1);
+    assert_eq!(report_within_grace.marked_count, 1);
     assert_eq!(report_within_grace.deleted_count, 0);
     assert_eq!(report_within_grace.skipped_fresh_count, 4);
     for blob in graph.all_blobs() {
@@ -1332,9 +1349,10 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     // 4. Once the grace period elapses, the entire released receipt graph is collected.
     clock.set(future_ms);
     let report_reclaimed = rpc_gc.collect().unwrap();
-    assert_eq!(report_reclaimed.root_count, 0);
-    assert_eq!(report_reclaimed.marked_count, 0);
+    assert_eq!(report_reclaimed.root_count, 1);
+    assert_eq!(report_reclaimed.marked_count, 1);
     assert_eq!(report_reclaimed.deleted_count, 4);
+    assert!(store.head(&manifest).unwrap().is_some());
     for blob in graph.all_blobs() {
         assert!(
             store.head(&blob).unwrap().is_none(),

@@ -103,6 +103,8 @@ pub enum LogError {
         actual_incarnation: u64,
         last_exit_reason: Option<ExitReason>,
     },
+    /// A fresh resume of a stopped job named no manifest.
+    ResumeMissingManifest(JobId),
     /// Referenced `JobId` is invalid (for example, sequence 0).
     InvalidJobId(JobId),
     /// Referenced `JobId` does not exist in this shard.
@@ -227,6 +229,12 @@ impl fmt::Display for LogError {
                 "resume precondition failed for {}: expected_incarnation={expected_incarnation}, actual_incarnation={actual_incarnation}, last_exit_reason={last_exit_reason:?}",
                 job_id
             ),
+            Self::ResumeMissingManifest(id) => {
+                write!(
+                    f,
+                    "resume precondition failed for {id}: a resume must name its manifest"
+                )
+            }
             Self::InvalidJobId(id) => {
                 write!(f, "invalid job_id {}", id)
             }
@@ -379,6 +387,10 @@ mod tests {
                     last_exit_reason: Some(ExitReason::Moved),
                 },
                 "resume precondition failed for job-001g000000000005: expected_incarnation=2, actual_incarnation=3, last_exit_reason=Some(Moved)",
+            ),
+            (
+                LogError::ResumeMissingManifest(id),
+                "resume precondition failed for job-001g000000000005: a resume must name its manifest",
             ),
             (
                 LogError::InvalidJobId(id),
