@@ -29,12 +29,13 @@ pub(crate) const SNAPSHOT_FILE_NAME: &str = "snapshot.bin";
 pub(crate) const SNAPSHOT_TMP_NAME: &str = "snapshot.bin.tmp";
 
 pub(crate) const WAL_MAGIC: [u8; 4] = *b"RVWL";
-pub(crate) const WAL_FORMAT_VERSION: u16 = 1;
+/// Version 2 carries v2 fixed-layout log records (256-byte `JobCreateRequest`); version 1 is refused.
+pub(crate) const WAL_FORMAT_VERSION: u16 = 2;
 pub(crate) const WAL_HEADER_LEN: usize = 16; // magic[4] + version[2] + shard_id[2] + initial_leader_term[8]
 
 pub(crate) const SNAPSHOT_MAGIC: [u8; 4] = *b"RVSS";
-/// Version 2 adds the incarnation beside a job's `last_snapshot`; version 1 is refused.
-pub(crate) const SNAPSHOT_FORMAT_VERSION: u16 = 2;
+/// Version 3 carries v2 fixed-layout log records (256-byte `JobCreateRequest`); versions 1 and 2 are refused.
+pub(crate) const SNAPSHOT_FORMAT_VERSION: u16 = 3;
 
 const WAL_KIND_CREATE: u8 = 1;
 const WAL_KIND_PLACEMENT: u8 = 2;
@@ -46,7 +47,10 @@ const WAL_KIND_REMOVE_MANIFEST_OWNER: u8 = 6;
 const WAL_FRAME_PREFIX_LEN: usize = 8; // body_len (u32) + crc32 (u32)
 const WAL_BODY_HEADER_LEN: usize = 12; // log_index (u64) + kind (u8) + reserved ([u8; 3])
 const MAX_WAL_BODY_LEN: usize = 4096;
-const STACK_FRAME_CAP: usize = 256;
+const MAX_WAL_CREATE_FRAME_LEN: usize =
+    WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + JobId::WIRE_LEN + JobCreateRequest::WIRE_LEN;
+const STACK_FRAME_CAP: usize = 320;
+const _: () = assert!(STACK_FRAME_CAP >= MAX_WAL_CREATE_FRAME_LEN);
 
 /// Durability policy for file-backed WAL appends.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -1412,6 +1416,8 @@ mod tests {
             exit_code: 0,
             reason: ExitReason::Exited,
             exited_at_unix_ms: 1_234,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let blob = BlobId::new(
             BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -1489,5 +1495,101 @@ mod tests {
             decode_wal_body(&overlong_some),
             Err(LogError::Corruption(_))
         ));
+    }
+
+    #[test]
+    fn wal_create_frame_size_boundary_fits_stack_cap_and_round_trips() {
+        use rvisor_protocol::{
+            AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, JobKind,
+            JobRuntime, JobTier, MESH_ID_BIT, PreemptionOutcome, RECORD_VERSION,
+        };
+
+        let request = JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 1,
+            tenant_id: 99,
+            request_id: [0xAB; 16],
+            manifest_digest: [0x11; 32],
+            spec_digest: [0x22; 32],
+            cpu_millis: 2000,
+            memory_mib: 1024,
+            deadline_unix_ms: 1_900_000_000_000,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::Spot,
+                PreemptionOutcome::Stop,
+                false,
+            ),
+            policy_id: 3,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+            environment_id: 77,
+            mesh_ids: [
+                MESH_ID_BIT | 1,
+                MESH_ID_BIT | 2,
+                MESH_ID_BIT | 3,
+                MESH_ID_BIT | 4,
+            ],
+            attribution_id: [0xEE; 16],
+        };
+        let rec = WalRecord {
+            log_index: 1,
+            payload: WalPayload::Create {
+                assigned_job_id: JobId::new(4, 123),
+                request,
+            },
+        };
+        let mut frame = [0u8; STACK_FRAME_CAP];
+        let frame_len = encode_wal_frame(&rec, &mut frame).unwrap();
+        assert_eq!(frame_len, MAX_WAL_CREATE_FRAME_LEN);
+        assert_eq!(frame_len, 286);
+        assert!(frame_len <= STACK_FRAME_CAP);
+        assert_eq!(
+            decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..frame_len]).unwrap(),
+            rec
+        );
+
+        // Truncation by 1 byte or trailing 1 byte on a create WAL body is refused.
+        let body = &frame[WAL_FRAME_PREFIX_LEN..frame_len];
+        assert!(matches!(
+            decode_wal_body(&body[..body.len() - 1]),
+            Err(LogError::Corruption(_))
+        ));
+        let mut overlong = body.to_vec();
+        overlong.push(0);
+        assert!(matches!(
+            decode_wal_body(&overlong),
+            Err(LogError::Corruption(_))
+        ));
+
+        // Buffered WalStorage with buf_threshold equal to frame_len writes the 286-byte create
+        // frame cleanly without panicking or losing bytes.
+        let tmp = TempDir::new("rvisor-wal-create-boundary");
+        let wal_path = tmp.0.join(WAL_FILE_NAME);
+        let file = create_fresh_wal(&wal_path, 4, LeaderTerm(1)).unwrap();
+        let mut storage = WalStorage {
+            dir: tmp.0.clone(),
+            shard_id: 4,
+            sync_mode: SyncMode::Buffered,
+            buf_threshold: MAX_WAL_CREATE_FRAME_LEN,
+            buf: Vec::new(),
+            file,
+            committed_file_len: WAL_HEADER_LEN as u64,
+            poisoned: false,
+            sync_count: Arc::new(AtomicU64::new(0)),
+            sync_hook: None,
+            post_wal_rename_hook: None,
+        };
+        storage.append(&rec).unwrap();
+        storage.sync().unwrap();
+        drop(storage);
+
+        let (_, _, loaded, _) = load_existing_wal(&wal_path, 4, LeaderTerm(1)).unwrap();
+        assert_eq!(loaded, vec![rec]);
     }
 }

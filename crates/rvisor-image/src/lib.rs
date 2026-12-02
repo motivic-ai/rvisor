@@ -9,6 +9,7 @@
 
 pub mod build;
 pub mod context_upload;
+pub mod corpus;
 pub mod delta;
 pub mod dockerfile;
 pub mod error;
@@ -22,6 +23,7 @@ pub mod reader;
 pub mod receipt;
 pub mod registry;
 pub mod spec;
+pub mod vivid_disk;
 
 pub use build::{
     BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BUILD_STEP_ENTRY_LEN,
@@ -37,6 +39,11 @@ pub use context_upload::{
     MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult, TarContextResult,
     commit as commit_context, data_blob_id, index_blob_id, ingest_tar as ingest_context_tar,
     listing as context_listing, missing as missing_context_digests, put_files as put_context_files,
+};
+pub use corpus::{
+    CORPUS_MANIFEST_FORMAT, CORPUS_MTIME_EPOCH, CORPUS_SAMPLE_FILES, CORPUS_XATTR_NAME,
+    CorpusContent, CorpusDigest, CorpusFile, CorpusKind, CorpusManifest, CorpusSpec, CorpusSymlink,
+    DEFAULT_CORPUS_SEED,
 };
 pub use delta::{
     DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,
@@ -86,6 +93,11 @@ pub use registry::{
 pub use spec::{
     IMAGE_BUILD_FLAG_NO_CACHE, IMAGE_BUILD_SPEC_HEADER_LEN, IMAGE_BUILD_SPEC_MAGIC,
     IMAGE_BUILD_SPEC_VERSION, ImageBuildBase, ImageBuildSpec, MIN_IMAGE_BUILD_SPEC_VERSION,
+};
+pub use vivid_disk::{
+    DEFAULT_ROOT_DISK_TOOL_TIMEOUT, ROOT_DISK_BLOCK_SIZE, RootDiskOptions, RootDiskOverlayEntry,
+    RootDiskOverlayKind, RootDiskStats, RootDiskTools, build_root_disk, build_root_disk_with_tools,
+    min_root_disk_size, root_disk_key, root_disk_tools, root_disk_tools_in,
 };
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! immediate membership push events, and the group-to-replica-set directory.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use rvisor_infra_log::raft::NodeId;
@@ -127,6 +128,9 @@ pub struct WorkerRecord {
     pub worker_id: WorkerId,
     pub identity: String,
     pub listen_addr: String,
+    /// UDP address (`ip:port`) other workers' switches send tunnelled sandbox traffic to,
+    /// or empty if the worker has no tunnel.
+    pub tunnel_addr: String,
     pub probe: HostProbe,
     pub locality: Locality,
     pub lease_term: LeaseTerm,
@@ -511,4 +515,31 @@ impl MembershipConfig {
         }
         Ok(())
     }
+}
+
+/// Validate a worker's `tunnel_addr` field on join.
+///
+/// Empty is valid (the worker has no tunnel). Non-empty values must parse as a
+/// [`SocketAddr`] with a non-unspecified IP (neither `0.0.0.0`, `::`, nor
+/// IPv4-mapped `::ffff:0.0.0.0`) and a non-zero port.
+pub fn validate_tunnel_addr(tunnel_addr: &str) -> Result<(), &'static str> {
+    if tunnel_addr.is_empty() {
+        return Ok(());
+    }
+    let addr: SocketAddr = tunnel_addr
+        .parse()
+        .map_err(|_| "tunnel_addr must be a valid ip:port socket address")?;
+    let unspecified = match addr.ip() {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+    };
+    if unspecified {
+        return Err("tunnel_addr IP must not be unspecified");
+    }
+    if addr.port() == 0 {
+        return Err("tunnel_addr port must be non-zero");
+    }
+    Ok(())
 }

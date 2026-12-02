@@ -128,7 +128,7 @@ class ConfigTest(unittest.TestCase):
         port = s.getsockname()[1]
         s.close()
         with self.assertRaises(TransportError):
-            Client(f"rvrp://127.0.0.1:{port}").get_sandbox("0:1")
+            Client(f"rvrp://127.0.0.1:{port}").get_sandbox("job-0000000000000001")
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -222,7 +222,7 @@ class LiveApiTest(unittest.TestCase):
         self.assertTrue({created.id, other.id} <= ids)
 
         with self.assertRaises(NotFoundError):
-            c.get_sandbox("0:999999999")
+            c.get_sandbox("job-0000000000xsnjfz")
         with self.assertRaises(ApiError) as unplaced:
             c.terminate_sandbox(created.id, grace_ms=0)
         self.assertEqual(unplaced.exception.status, 409)
@@ -233,7 +233,7 @@ class LiveApiTest(unittest.TestCase):
 
         # Resume without manifest_digest is not expressible over RVRP and stays on HTTP.
         with self.assertRaises(NotFoundError) as resume:
-            c.create_sandbox(mode="resume", job_id="0:999999998", wait_ready=False)
+            c.create_sandbox(mode="resume", job_id="job-0000000000xsnjfy", wait_ready=False)
         self.assertNotIn("rvrp:", str(resume.exception))
 
         # Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
@@ -250,7 +250,7 @@ class LiveApiTest(unittest.TestCase):
         with self.assertRaises(NotFoundError) as resume_manifest_err:
             c.create_sandbox(
                 mode="resume",
-                job_id="0:999999997",
+                job_id="job-0000000000xsnjfx",
                 manifest_digest="ab" * 32,
                 wait_ready=False,
             )
@@ -263,7 +263,7 @@ class LiveApiTest(unittest.TestCase):
         self.assertIn("rvrp:SnapshotSandbox", str(snap_pending.exception))
 
         with self.assertRaises(NotFoundError) as snap_missing:
-            c.snapshot_sandbox("0:999999996", mode="stop")
+            c.snapshot_sandbox("job-0000000000xsnjfw", mode="stop")
         self.assertIn("rvrp:SnapshotSandbox", str(snap_missing.exception))
 
         # Snapshot with template falls back to HTTP (501) on dual client.
@@ -273,7 +273,7 @@ class LiveApiTest(unittest.TestCase):
 
     def test_auth_and_rpc_only(self) -> None:
         with self.assertRaises(ApiError) as bad:
-            self.client(api_key="wrong").get_sandbox("0:1")
+            self.client(api_key="wrong").get_sandbox("job-0000000000000001")
         self.assertEqual(bad.exception.status, 401)
 
         only = Client(self.rpc_url, api_key=_ADMIN)

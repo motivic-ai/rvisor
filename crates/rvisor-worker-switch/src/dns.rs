@@ -1205,7 +1205,6 @@ impl<'a> DnsProxy<'a> {
         network_id: u64,
         mesh_ids: MeshSet,
         mesh_names: &MeshNames,
-        policy: &EgressPolicy,
         resolve_sandbox_network: &F,
     ) -> InternalLookup
     where
@@ -1263,7 +1262,6 @@ impl<'a> DnsProxy<'a> {
             return match resolve_sandbox_network(id) {
                 Some((dst_tenant, dst_env, dst_net, dst_meshes))
                     if dst_net == network_id
-                        || policy.allows_cross_network(dst_net)
                         || (dst_tenant == tenant_id
                             && dst_env == environment_id
                             && mesh_ids.first_shared(&dst_meshes).is_some()) =>
@@ -1412,7 +1410,6 @@ impl<'a> DnsProxy<'a> {
                 network_id,
                 mesh_ids,
                 mesh_names,
-                policy,
                 &resolve_sandbox_network,
             );
 
@@ -1691,6 +1688,9 @@ pub struct TcpDnsOutcome {
     pub learned_allowances: Vec<LearnedAllowance>,
     /// Number of queries in this packet that hit an ambiguous internal short alias.
     pub ambiguous_aliases: u64,
+    /// Number of queries in this packet answered `SERVFAIL` because a needed job location was
+    /// pending.
+    pub pending_servfails: u64,
 }
 
 /// Lightweight per-sandbox TCP/53 responder so guests using TCP DNS (RFC 1035 §4.2.2
@@ -1728,6 +1728,45 @@ impl TcpDnsTable {
     ) -> TcpDnsOutcome
     where
         F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+    {
+        self.handle_tcp_packet_with_pending(
+            parsed,
+            raw_pkt,
+            proxy,
+            tenant_id,
+            environment_id,
+            network_id,
+            mesh_ids,
+            mesh_names,
+            policy,
+            now_ms,
+            resolve_sandbox_network,
+            || false,
+        )
+    }
+
+    /// Like [`Self::handle_tcp_packet`], calling `take_pending()` after each query; if it
+    /// returns `true` (a needed job location was pending), the query is answered with `SERVFAIL`
+    /// instead of a negative answer and counted in [`TcpDnsOutcome::pending_servfails`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_tcp_packet_with_pending<F, P>(
+        &mut self,
+        parsed: &crate::address::ParsedIpPacket,
+        raw_pkt: &[u8],
+        proxy: &DnsProxy<'_>,
+        tenant_id: TenantId,
+        environment_id: u32,
+        network_id: u64,
+        mesh_ids: MeshSet,
+        mesh_names: &MeshNames,
+        policy: &EgressPolicy,
+        now_ms: u64,
+        resolve_sandbox_network: F,
+        mut take_pending: P,
+    ) -> TcpDnsOutcome
+    where
+        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        P: FnMut() -> bool,
     {
         let TransportMeta::Tcp {
             src_port,
@@ -1779,6 +1818,7 @@ impl TcpDnsTable {
                 replies: vec![syn_ack],
                 learned_allowances: Vec::new(),
                 ambiguous_aliases: 0,
+                pending_servfails: 0,
             };
         }
 
@@ -1789,6 +1829,7 @@ impl TcpDnsTable {
         let mut replies = Vec::new();
         let mut all_learned = Vec::new();
         let mut ambiguous_aliases = 0u64;
+        let mut pending_servfails = 0u64;
 
         if payload_len > 0 {
             let data = &raw_pkt[payload_offset..payload_offset + payload_len];
@@ -1807,7 +1848,7 @@ impl TcpDnsTable {
                 let query_wire = sess.rx_buf[2..2 + msg_len].to_vec();
                 sess.rx_buf.drain(..2 + msg_len);
 
-                let outcome = proxy.handle_query(
+                let mut outcome = proxy.handle_query(
                     &query_wire,
                     tenant_id,
                     environment_id,
@@ -1818,6 +1859,18 @@ impl TcpDnsTable {
                     now_ms,
                     &resolve_sandbox_network,
                 );
+                if take_pending() {
+                    let (id, question) = match DnsMessage::parse(&query_wire) {
+                        Ok(req) => (req.id, req.questions.into_iter().next()),
+                        Err(_) => (0, None),
+                    };
+                    outcome = DnsProxyOutcome {
+                        response_wire: build_error_response(id, question, RCODE_SERVFAIL),
+                        learned_allowances: Vec::new(),
+                        ambiguous_alias: false,
+                    };
+                    pending_servfails += 1;
+                }
                 all_learned.extend(outcome.learned_allowances);
                 ambiguous_aliases += u64::from(outcome.ambiguous_alias);
 
@@ -1860,6 +1913,7 @@ impl TcpDnsTable {
             replies,
             learned_allowances: all_learned,
             ambiguous_aliases,
+            pending_servfails,
         }
     }
 }

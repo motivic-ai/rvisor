@@ -23098,3 +23098,203 @@ monitor | uffd_map_piece_256k  |        680.3 |        632.7 |        929.7 |   
 monitor | kvm_exit_4k          |            - |            - |            - |       - | - (KVM exit covers guest accesses only)
 load average at end: 7.54 8.61 8.98
 ```
+
+## x86-64 systrap: one piece of a long `unmap` or `protect` at controlled mapping density (`mm_range_piece`, issue #1939)
+
+On the systrap backend a guest `munmap` or `mprotect` reaches the stub process as RPCs of at most 64 MiB each (`MAX_MM_RANGE_RPC_LEN` on arm64, #1972; the x86-64 counterpart is #1964), and each RPC has a 500 ms deadline: a piece that runs past it ends the sandbox. What one piece costs follows the host mappings and the touched pages inside it, not its length. This benchmark times one `Platform::protect` (read-write to read-only) and then one `Platform::unmap` of a whole piece, each a single RPC, for pieces of 8, 16, 32 and 64 MiB filled with mappings of one host page, 4 host pages, 64 KiB and 256 KiB.
+
+- **Layout.** Every mapping is its own `Platform::map` of a `memfd` backing, and neighbours alternate between two backings, so the host cannot merge them. Before timing, the stub's `/proc/<pid>/maps` must show exactly the expected number of mappings of exactly the expected size inside the piece.
+- **`touch`.** `yes`: a guest loop on a vCPU of the space wrote one byte to every page first, and the stub's `/proc/<pid>/smaps` must show the whole piece resident. `no`: nothing touched it, and the resident size must be zero.
+- **`sib`.** The number of further vCPUs of the same space spinning in guest code during the timed calls. Each leaves guest code for one system call per 2,000,000 iterations of its loop, so it is in guest code for most of a timed call, not all of it.
+- **Columns.** Minimum, median and maximum over the rounds in microseconds for `protect` and for `unmap`; `prot%` and `unmp%` are the maximum as a share of the 500 ms deadline; `map_med` and `tch_med` are the medians of the set-up (the `map` calls, the touch loop). A call that ended the stub would be reported as `TIMEOUT`; a cell that would not fit under `vm.max_map_count` as `SKIP`. Neither occurred.
+- One unmeasured pass, then 10 measured rounds, the order of the cells reversed every other round, a fresh address space for every cell in every round. The two backings and the platform are shared by all cells, so the backing pages are in memory after the first pass.
+
+### Environment
+
+- **Commit:** `5d67e5d2`, the commit that added the benchmark, as pushed before the squash, on `main` `4cc04a3f`; a clean checkout of it.
+- **Machine:** `Intel(R) Xeon(R) 6975P-C`, 96 vCPUs, 743 GiB RAM, a shared cloud VM, Linux `7.0.0-1017-aws` `x86_64`, 4 KiB pages, `vm.max_map_count` 4194304. The 1-minute load average before each invocation was 12.70 and 10.76. Nothing was pinned.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+
+### Command
+
+```bash
+cargo bench -p rvisor-kernel-platform --bench mm_range_piece
+```
+
+Run twice back to back. Three earlier invocations on the same host, made from the working tree before the commit existed, gave 18.6, 18.3 and 29.2 ms as the largest `unmap` of the densest cell, the last under a load average of 17; they are not part of this record.
+
+### Decision
+
+Ranges are the lowest and highest round of a layout across the two invocations, with and without siblings taken together (40 rounds).
+
+- **Nothing here argues for a piece smaller than 64 MiB on x86-64.** The densest layout a guest can produce on this host, 64 MiB of 16,384 one-page mappings with every page touched, took 16.0 to 19.3 ms to `unmap` and 4.6 to 6.2 ms to `protect`: at most 3.9% and 1.2% of the deadline. Every other cell is below that.
+- **On arm64 `MAX_MM_RANGE_RPC_LEN` stays 64 MiB and stays interim.** There is no arm64 hardware number: the only arm64 this was run on is the emulated harness, once, with a tiny configuration, to see that the arm64 build runs and its checks hold. A run on the native Arm VM is asked of devex in #1993, and the crate guide keeps the constant marked interim until it is posted.
+- **Both the mappings and the touched pages cost.** At one-page mappings the untouched 64 MiB piece takes 7.4 to 9.8 ms to `unmap` and the touched one about twice that; at 256 KiB mappings the untouched piece takes 0.12 to 0.32 ms and the touched one 1.4 to 2.7 ms. So a bound on a piece has to hold for the densest layout, which is what the first item is about.
+- **Two spinning sibling vCPUs make no visible difference**: with and without them the ranges overlap in every 64 MiB cell.
+- **This is not the case that started #1939.** There a restore unmapped about 1 GiB held in 256 KiB mappings in about 500 ms, which is about 31 ms per 64 MiB by division, against 1.4 to 2.7 ms here for the same length and mapping size. Those were a GPU driver's mappings, not `memfd` pages, and this benchmark cannot stand in for them; the evidence for that case is the gpu lead's runs on #1939.
+
+### Not measured
+
+arm64 hardware; hosts with 16 KiB or 64 KiB pages; mappings of a device or of anything but `memfd` pages; more than two sibling vCPUs, or siblings touching the piece while it is unmapped; a host short of memory or under a memory cgroup limit; transparent or explicit huge pages; a range longer than one piece (the split itself is covered by tests, not timed); bare metal.
+
+### Raw output
+
+Invocation 1 (`/proc/loadavg` before: `12.70 15.19 13.97 10/6569 63868`):
+
+```text
+=== mm_range_piece (SeccompTrapPlatform) ===
+arch=x86_64
+host_page_bytes=4096
+cpus=96
+vm.max_map_count=4194304
+loadavg_1m_before=12.09
+loadavg_1m_after=10.76
+STUB_RPC_DEADLINE_MS=500
+config: piece_mib=8,16,32,64 mapping_kib=4,16,64,256 siblings=0,2 rounds=10 warmup=1 wall_s=15.93
+piece   map   maps touch sib |  prot_min  prot_med  prot_max  prot% |  unmp_min  unmp_med  unmp_max  unmp% |   map_med   tch_med
+(MiB) (KiB)  (cnt)           |      (us)      (us)      (us) (500m) |      (us)      (us)      (us) (500m) |      (us)      (us)
+    8     4   2048    no   0 |     505.0     620.4     717.8   0.1% |     810.7     870.7    1008.7   0.2% |    5071.9         -
+    8     4   2048    no   2 |     531.4     617.3    1060.1   0.2% |     744.6     795.2     910.2   0.2% |    5201.6         -
+    8     4   2048   yes   0 |     962.6    1103.6    1659.9   0.3% |    1745.4    2006.4    2383.9   0.5% |    4917.1    2043.8
+    8     4   2048   yes   2 |     923.8    1067.3    1479.4   0.3% |    1714.4    1986.5    2419.8   0.5% |    4936.0    2125.8
+    8    16    512    no   0 |     150.1     186.2     229.7   0.0% |     214.2     283.6     476.3   0.1% |    1608.9         -
+    8    16    512    no   2 |     149.0     187.9     203.5   0.0% |     206.3     223.3     240.2   0.0% |    1494.1         -
+    8    16    512   yes   0 |     383.9     440.0     493.4   0.1% |     784.4     845.2     945.9   0.2% |    1495.6    1882.8
+    8    16    512   yes   2 |     378.5     411.0     449.5   0.1% |     763.1     796.1     846.2   0.2% |    1625.9    1822.0
+    8    64    128    no   0 |      56.3      91.6     109.0   0.0% |      91.7     130.7     574.9   0.1% |     396.2         -
+    8    64    128    no   2 |      44.4      58.5      72.9   0.0% |      70.4      87.2      95.3   0.0% |     432.4         -
+    8    64    128   yes   0 |     274.7     298.3     378.1   0.1% |     503.2     538.4     587.7   0.1% |     327.0    1874.3
+    8    64    128   yes   2 |     275.1     319.5     445.8   0.1% |     501.1     561.4     635.6   0.1% |     311.9    1891.2
+    8   256     32    no   0 |      22.6      25.0     228.5   0.0% |      41.3     110.4     310.8   0.1% |     146.1         -
+    8   256     32    no   2 |      25.3      29.2      53.9   0.0% |      21.8      36.8      44.5   0.0% |     101.4         -
+    8   256     32   yes   0 |     244.8     289.9     313.8   0.1% |     322.5     347.9     376.3   0.1% |     102.3    1786.6
+    8   256     32   yes   2 |     256.3     282.7     484.6   0.1% |     316.8     346.5     538.8   0.1% |      93.7    1774.0
+   16     4   4096    no   0 |    1039.7    1104.1    1619.5   0.3% |    1497.7    1685.9    1850.3   0.4% |    9267.7         -
+   16     4   4096    no   2 |    1070.1    1312.1    1501.7   0.3% |    1535.7    1556.0    1637.8   0.3% |    9572.1         -
+   16     4   4096   yes   0 |    1761.5    2049.3    2236.0   0.4% |    3792.8    4020.7    4417.8   0.9% |    9843.2    3679.8
+   16     4   4096   yes   2 |    1409.4    1753.9    2079.9   0.4% |    3798.7    4004.5    4343.4   0.9% |   10046.9    3631.9
+   16    16   1024    no   0 |     280.6     313.0     636.5   0.1% |     411.0     504.5     607.4   0.1% |    2702.8         -
+   16    16   1024    no   2 |     281.7     355.1     504.7   0.1% |     367.6     397.8     459.9   0.1% |    2698.0         -
+   16    16   1024   yes   0 |     756.1     810.5     889.3   0.2% |    1376.6    1452.1    1557.4   0.3% |    2688.7    3379.9
+   16    16   1024   yes   2 |     577.4     766.9     836.6   0.2% |    1303.2    1460.8    1601.5   0.3% |    2640.4    3468.0
+   16    64    256    no   0 |      93.9     112.3     137.5   0.0% |     129.5     153.6     319.6   0.1% |     938.5         -
+   16    64    256    no   2 |      97.3     106.2     237.4   0.0% |     118.8     132.9     482.3   0.1% |     824.4         -
+   16    64    256   yes   0 |     519.9     583.1     656.7   0.1% |     957.5    1052.3    1190.5   0.2% |     909.0    3465.1
+   16    64    256   yes   2 |     465.1     564.2     759.6   0.2% |     904.4    1029.3    1494.6   0.3% |     806.1    3729.7
+   16   256     64    no   0 |      30.2      42.9     316.7   0.1% |      60.1     289.0     441.3   0.1% |     222.3         -
+   16   256     64    no   2 |      32.7      38.6     199.4   0.0% |      45.2      49.6      86.2   0.0% |     166.4         -
+   16   256     64   yes   0 |     426.4     504.4     568.2   0.1% |     525.0     610.3     704.1   0.1% |     169.4    3468.1
+   16   256     64   yes   2 |     430.7     482.7     543.5   0.1% |     502.5     561.9     610.3   0.1% |     156.5    3317.9
+   32     4   8192    no   0 |    1849.2    2319.4    2623.0   0.5% |    3366.1    3767.0    4130.4   0.8% |   18651.1         -
+   32     4   8192    no   2 |    1832.6    2082.3    2242.2   0.4% |    3541.0    3718.4    3955.8   0.8% |   18829.5         -
+   32     4   8192   yes   0 |    2586.2    2980.9    3431.5   0.7% |    7839.7    8136.1    9343.6   1.9% |   19379.0    6834.0
+   32     4   8192   yes   2 |    2334.8    2881.7    3447.5   0.7% |    7824.1    8189.7   10670.4   2.1% |   19902.3    6601.3
+   32    16   2048    no   0 |     503.5     576.4     706.5   0.1% |     763.3     894.6    1069.1   0.2% |    5041.5         -
+   32    16   2048    no   2 |     532.4     621.7     874.6   0.2% |     720.6     801.6    1058.5   0.2% |    4870.7         -
+   32    16   2048   yes   0 |    1230.4    1416.7    1617.5   0.3% |    2686.3    2952.2    3377.9   0.7% |    4937.6    6383.1
+   32    16   2048   yes   2 |    1228.9    1379.3    1937.1   0.4% |    2560.6    2798.4    3064.4   0.6% |    5104.6    6370.3
+   32    64    512    no   0 |     151.8     186.4     226.0   0.0% |     305.2     382.8     475.2   0.1% |    1562.0         -
+   32    64    512    no   2 |     154.9     188.2     220.9   0.0% |     205.2     219.4     268.4   0.1% |    1479.3         -
+   32    64    512   yes   0 |     943.0    1038.5    1227.8   0.2% |    1706.2    1889.1    2017.7   0.4% |    1430.6    6340.4
+   32    64    512   yes   2 |     824.1     931.6    1340.6   0.3% |    1581.8    1803.5    2154.0   0.4% |    1357.8    6710.6
+   32   256    128    no   0 |      68.3      98.2     157.7   0.0% |      99.2     182.0     386.1   0.1% |     360.4         -
+   32   256    128    no   2 |      50.4      62.9     100.7   0.0% |      77.9      87.4     105.8   0.0% |     355.5         -
+   32   256    128   yes   0 |     810.7     919.1    1346.5   0.3% |    1083.2    1292.1    1584.7   0.3% |     308.9    6701.4
+   32   256    128   yes   2 |     653.4     734.5     921.0   0.2% |     853.9     929.0    1027.2   0.2% |     330.4    6477.8
+   64     4  16384    no   0 |    3449.1    3782.7    4489.5   0.9% |    7892.2    8556.5    9037.1   1.8% |   37789.4         -
+   64     4  16384    no   2 |    3303.4    3674.9    4413.6   0.9% |    7540.0    8590.2    9761.2   2.0% |   37560.4         -
+   64     4  16384   yes   0 |    4649.9    5613.1    6176.3   1.2% |   16139.6   17542.9   19259.0   3.9% |   37115.4   13789.8
+   64     4  16384   yes   2 |    4814.7    4990.1    6118.9   1.2% |   16017.5   16812.1   18956.3   3.8% |   38988.0   13294.0
+   64    16   4096    no   0 |    1016.4    1165.5    1541.8   0.3% |    1512.3    1657.3    1762.9   0.4% |    9486.7         -
+   64    16   4096    no   2 |    1050.3    1298.5    1525.2   0.3% |    1565.8    1609.1    1763.5   0.4% |    9828.3         -
+   64    16   4096   yes   0 |    2115.8    2450.3    2886.6   0.6% |    5469.2    5768.2    6500.0   1.3% |    9473.8   12189.9
+   64    16   4096   yes   2 |    1919.8    2109.4    2432.4   0.5% |    5547.3    5924.2    6255.9   1.3% |    9869.4   12205.7
+   64    64   1024    no   0 |     263.3     279.8     334.0   0.1% |     487.3     528.3     607.9   0.1% |    2689.0         -
+   64    64   1024    no   2 |     269.0     320.0     522.3   0.1% |     370.9     385.8     728.8   0.1% |    2661.9         -
+   64    64   1024   yes   0 |    1314.0    1650.2    1967.1   0.4% |    3070.5    3421.5    3587.4   0.7% |    2540.6   12046.2
+   64    64   1024   yes   2 |    1268.2    1541.6    1763.3   0.4% |    3093.0    3224.4    3967.9   0.8% |    2652.2   12159.4
+   64   256    256    no   0 |      92.2     110.3     165.1   0.0% |     126.2     245.1     305.3   0.1% |    1004.3         -
+   64   256    256    no   2 |      93.9     102.7     134.9   0.0% |     124.4     131.6     154.7   0.0% |     872.9         -
+   64   256    256   yes   0 |    1245.5    1589.1    1979.3   0.4% |    1711.3    1882.9    2303.5   0.5% |     862.4   12125.7
+   64   256    256   yes   2 |    1170.9    1434.3    1813.8   0.4% |    1473.3    1778.9    2676.8   0.5% |     861.8   12519.0
+```
+
+Invocation 2 (`/proc/loadavg` before: `10.76 14.60 13.80 10/6573 72711`):
+
+```text
+=== mm_range_piece (SeccompTrapPlatform) ===
+arch=x86_64
+host_page_bytes=4096
+cpus=96
+vm.max_map_count=4194304
+loadavg_1m_before=10.76
+loadavg_1m_after=10.14
+STUB_RPC_DEADLINE_MS=500
+config: piece_mib=8,16,32,64 mapping_kib=4,16,64,256 siblings=0,2 rounds=10 warmup=1 wall_s=15.50
+piece   map   maps touch sib |  prot_min  prot_med  prot_max  prot% |  unmp_min  unmp_med  unmp_max  unmp% |   map_med   tch_med
+(MiB) (KiB)  (cnt)           |      (us)      (us)      (us) (500m) |      (us)      (us)      (us) (500m) |      (us)      (us)
+    8     4   2048    no   0 |     491.9     554.8     645.5   0.1% |     739.7     859.2     896.8   0.2% |    4824.7         -
+    8     4   2048    no   2 |     497.2     543.0     737.0   0.1% |     748.7     812.4     874.8   0.2% |    4757.9         -
+    8     4   2048   yes   0 |     876.9     962.0     997.8   0.2% |    1845.7    1938.5    2097.6   0.4% |    4921.0    1933.9
+    8     4   2048   yes   2 |     837.6     891.5     942.4   0.2% |    1827.7    1971.0    2219.1   0.4% |    4668.3    2078.2
+    8    16    512    no   0 |     138.4     163.7     200.9   0.0% |     209.2     216.0     341.8   0.1% |    1473.4         -
+    8    16    512    no   2 |     140.0     165.7     207.8   0.0% |     203.0     212.4     237.0   0.0% |    1400.3         -
+    8    16    512   yes   0 |     347.1     360.3     431.0   0.1% |     729.8     771.8     891.1   0.2% |    1401.4    1831.3
+    8    16    512   yes   2 |     334.8     378.7     413.7   0.1% |     697.6     739.4     785.3   0.2% |    1315.1    1812.1
+    8    64    128    no   0 |      45.7      57.1     103.7   0.0% |      89.4     123.5     296.3   0.1% |     350.3         -
+    8    64    128    no   2 |      43.1      46.4      59.9   0.0% |      74.9      86.7      89.4   0.0% |     361.6         -
+    8    64    128   yes   0 |     223.8     256.3     414.5   0.1% |     470.6     492.3     536.2   0.1% |     366.4    1825.7
+    8    64    128   yes   2 |     240.2     256.6     413.9   0.1% |     481.2     507.9     748.4   0.1% |     309.6    1866.6
+    8   256     32    no   0 |      21.5      23.7      61.4   0.0% |      39.3      45.3     362.2   0.1% |     130.9         -
+    8   256     32    no   2 |      23.4      27.5      47.3   0.0% |      20.5      36.0      48.9   0.0% |      96.0         -
+    8   256     32   yes   0 |     194.9     222.6     231.1   0.0% |     260.7     275.9     306.8   0.1% |      97.0    1793.2
+    8   256     32   yes   2 |     206.9     224.6     262.5   0.1% |     254.2     305.3     345.5   0.1% |     156.0    1703.3
+   16     4   4096    no   0 |     968.5    1116.7    1228.0   0.2% |    1624.3    1689.0    1851.0   0.4% |    8936.0         -
+   16     4   4096    no   2 |    1015.3    1152.5    1428.7   0.3% |    1576.9    1718.0    1927.6   0.4% |    9274.6         -
+   16     4   4096   yes   0 |    1551.4    1717.2    1961.1   0.4% |    3894.7    4007.6    4210.5   0.8% |    9082.1    3531.6
+   16     4   4096   yes   2 |    1547.1    1735.3    1790.8   0.4% |    3884.8    4023.9    4352.2   0.9% |    9417.8    3482.1
+   16    16   1024    no   0 |     244.5     256.8     300.8   0.1% |     376.4     411.2     549.7   0.1% |    2542.4         -
+   16    16   1024    no   2 |     252.6     289.0     354.6   0.1% |     374.5     399.3     431.5   0.1% |    2412.1         -
+   16    16   1024   yes   0 |     671.5     735.8     795.8   0.2% |    1359.2    1431.7    1564.2   0.3% |    2550.6    3482.8
+   16    16   1024   yes   2 |     644.2     695.3     856.3   0.2% |    1399.3    1461.1    1578.7   0.3% |    2372.4    3496.7
+   16    64    256    no   0 |      76.8      99.2     115.4   0.0% |     124.9     135.2     256.8   0.1% |     885.7         -
+   16    64    256    no   2 |      79.6      95.1     129.3   0.0% |     118.2     125.9     171.4   0.0% |     824.2         -
+   16    64    256   yes   0 |     453.2     496.7     550.0   0.1% |     917.0     973.9    1173.4   0.2% |     866.3    3793.0
+   16    64    256   yes   2 |     450.4     461.3     507.4   0.1% |     907.6     944.8    1003.7   0.2% |     691.0    3502.7
+   16   256     64    no   0 |      27.8      49.2     296.1   0.1% |      50.8      86.7     238.1   0.0% |     210.2         -
+   16   256     64    no   2 |      31.0      36.9      60.0   0.0% |      39.8      47.4      57.5   0.0% |     187.4         -
+   16   256     64   yes   0 |     372.4     434.0     446.6   0.1% |     459.3     522.5     642.5   0.1% |     156.4    3539.8
+   16   256     64   yes   2 |     364.9     411.6     455.8   0.1% |     454.9     509.0     554.2   0.1% |     161.9    3227.0
+   32     4   8192    no   0 |    2179.6    2223.1    2316.2   0.5% |    3502.4    3771.2    3959.2   0.8% |   17668.2         -
+   32     4   8192    no   2 |    1662.8    1888.4    2187.6   0.4% |    3448.9    3636.6    3935.0   0.8% |   18428.4         -
+   32     4   8192   yes   0 |    2604.8    2992.5    3143.6   0.6% |    7898.8    8192.7    8430.1   1.7% |   17880.9    7162.7
+   32     4   8192   yes   2 |    2270.9    2733.7    3369.7   0.7% |    7756.0    8333.7    9060.4   1.8% |   18624.6    6713.8
+   32    16   2048    no   0 |     480.6     546.2     632.8   0.1% |     766.0     924.3    1019.2   0.2% |    4959.9         -
+   32    16   2048    no   2 |     509.4     538.5     745.3   0.1% |     745.6     779.9    1074.3   0.2% |    4534.8         -
+   32    16   2048   yes   0 |    1262.4    1338.0    1596.8   0.3% |    2733.2    2862.9    3096.4   0.6% |    4613.0    6796.9
+   32    16   2048   yes   2 |    1129.0    1260.1    1457.5   0.3% |    2744.8    2832.5    3130.4   0.6% |    4560.6    6637.5
+   32    64    512    no   0 |     136.8     157.3     204.9   0.0% |     218.5     356.7     459.3   0.1% |    1537.9         -
+   32    64    512    no   2 |     146.3     171.1     215.9   0.0% |     204.4     220.7     610.8   0.1% |    1417.7         -
+   32    64    512   yes   0 |     735.6     912.2     983.0   0.2% |    1635.6    1828.0    2047.2   0.4% |    1381.9    6351.2
+   32    64    512   yes   2 |     715.1     774.1     859.1   0.2% |    1629.7    1725.9    1998.2   0.4% |    1384.8    6532.9
+   32   256    128    no   0 |      47.8      59.8     443.3   0.1% |      96.4     204.7     305.0   0.1% |     499.7         -
+   32   256    128    no   2 |      42.9      50.8     206.7   0.0% |      78.3      88.3     186.1   0.0% |     483.9         -
+   32   256    128   yes   0 |     675.8     774.8     875.1   0.2% |     856.3     986.9    1133.6   0.2% |     421.8    6465.1
+   32   256    128   yes   2 |     605.2     783.8     981.9   0.2% |     818.1     961.7    1185.5   0.2% |     312.5    6415.9
+   64     4  16384    no   0 |    3135.6    3491.6    3814.0   0.8% |    7431.2    7919.3    8313.8   1.7% |   35854.4         -
+   64     4  16384    no   2 |    3272.5    3402.2    3603.9   0.7% |    7434.7    7867.4    8183.8   1.6% |   35755.2         -
+   64     4  16384   yes   0 |    4727.4    5100.9    5878.8   1.2% |   15974.2   16779.8   18189.4   3.6% |   36776.2   13669.4
+   64     4  16384   yes   2 |    4643.9    5093.3    5565.4   1.1% |   16193.2   16729.3   18007.3   3.6% |   35872.5   13413.1
+   64    16   4096    no   0 |    1019.3    1099.6    1248.7   0.2% |    1476.2    1646.6    1989.7   0.4% |    9180.1         -
+   64    16   4096    no   2 |     979.8    1248.9    1440.7   0.3% |    1596.8    1673.7    2015.9   0.4% |    9096.3         -
+   64    16   4096   yes   0 |    2156.2    2318.2    2512.0   0.5% |    5500.1    5747.2    5997.0   1.2% |    9121.1   13036.0
+   64    16   4096   yes   2 |    1731.7    2035.1    2157.5   0.4% |    5608.5    5786.8    5925.7   1.2% |    9259.9   11889.1
+   64    64   1024    no   0 |     238.6     278.6     346.4   0.1% |     383.2     505.6     614.7   0.1% |    2587.8         -
+   64    64   1024    no   2 |     263.8     290.7     314.0   0.1% |     364.0     394.3     414.2   0.1% |    2476.9         -
+   64    64   1024   yes   0 |    1360.2    1590.6    1802.8   0.4% |    3141.1    3382.5    3658.3   0.7% |    2485.8   12647.3
+   64    64   1024   yes   2 |    1028.2    1437.5    1647.7   0.3% |    3022.6    3356.2    3589.3   0.7% |    2428.1   12550.4
+   64   256    256    no   0 |      91.5      99.2     132.9   0.0% |     127.0     139.2     324.0   0.1% |     925.5         -
+   64   256    256    no   2 |      89.7      98.1     243.8   0.0% |     120.7     129.3     187.9   0.0% |     778.5         -
+   64   256    256   yes   0 |    1148.9    1295.3    1515.6   0.3% |    1398.7    1654.4    1921.0   0.4% |     818.2   12220.1
+   64   256    256   yes   2 |    1181.5    1345.9    1505.2   0.3% |    1476.4    1741.4    2190.2   0.4% |     795.8   12828.2
+```

@@ -147,6 +147,9 @@ fn read_nonblocking(stream: &UnixStream, buf: &mut [u8]) -> ReadOutcome {
 }
 
 /// Virtio console device (device type 3, single port) bridging the guest to a host Unix socket.
+///
+/// Once the peer has closed, guest output is accepted and discarded, and whatever the guest had
+/// written that the peer did not read is lost with the socket.
 pub struct AgentChannel {
     queue_max_sizes: [u16; 2],
     socket: Arc<AgentSocket>,
@@ -676,6 +679,12 @@ mod tests {
             1
         );
         assert!(t.device().has_in_flight());
+        assert_eq!(
+            t.snapshot(),
+            Err(Error::SnapshotMalformed(
+                "virtio device has in-flight chain"
+            ))
+        );
         let mut got = [0u8; 6];
         mem.read(GuestAddress(DATA_BASE), &mut got)
             .expect("read part 1");
@@ -734,7 +743,6 @@ mod tests {
             .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
             .expect("used stalled");
         assert_eq!(used_while_stalled, submitted - 1);
-        #[cfg(target_arch = "x86_64")]
         assert_eq!(
             t.snapshot(),
             Err(Error::SnapshotMalformed(

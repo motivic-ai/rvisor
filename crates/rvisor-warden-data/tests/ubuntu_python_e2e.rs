@@ -515,7 +515,7 @@ fn ubuntu_python_sdk_namespace_isolation_and_worker_relay() {
                     .arg(&relay_sock)
                     .args([
                         "--job-id",
-                        "0:1",
+                        "job-0000000000000001",
                         "--data-namespace",
                         "tenant-relay",
                         "--run",
@@ -718,7 +718,7 @@ fn ubuntu_python_sdk_worker_relay_hybrid_all_primitives() {
             .arg(&relay_sock)
             .args([
                 "--job-id",
-                "0:2",
+                "job-0000000000000002",
                 "--data-namespace",
                 "tenant-hybrid",
                 "--run",
