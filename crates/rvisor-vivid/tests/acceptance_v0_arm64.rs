@@ -2675,7 +2675,9 @@ fn mapped_memory_is_supplied_ahead_of_the_guest() {
     // when the vCPU waited for it, so the machine's own is the one page the guest wrote.
     let kept = capture_mapped(&machine, 1, second_len);
     assert_eq!(
-        kept.iter().map(|(at, bytes)| (*at, bytes.len())).collect::<Vec<_>>(),
+        kept.iter()
+            .map(|(at, bytes)| (*at, bytes.len()))
+            .collect::<Vec<_>>(),
         [(0, page as usize)],
         "the machine's own pages of the second device after {calls_before} calls"
     );
