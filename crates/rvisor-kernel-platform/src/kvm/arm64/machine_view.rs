@@ -6,11 +6,9 @@
 //! `REVIDR_EL1` and `AIDR_EL1` from the core it runs on and KVM reports one core's, so two
 //! such hosts can have equal views; the two host reads, and on Linux 6.2 the cache
 //! geometry, are of the calling thread's core, so one such host can give two views that
-//! differ. sysfs lists the identification of every online core
-//! (`cpuN/regs/identification`), but reading it costs file reads per online core for every
-//! machine built, which a host with one kind of core pays for nothing. One file is read:
-//! core 0's `smidr_el1`, which a host with SME has and which a guest reads from the
-//! hardware on a KVM that does not trap it.
+//! differ. sysfs lists every core's identification (`cpuN/regs/identification`), but
+//! reading it costs a directory listing and some file reads per core for every machine
+//! built, which a host with one kind of core pays for nothing.
 //!
 //! Also not covered, so equal views do not show these equal, is what a guest can read
 //! that KVM gives userspace no way to: `ICC_CTLR_EL1.RSS` and `.ExtRange` as a guest with
@@ -38,7 +36,6 @@ const REVIDR_EL1: u64 = arm64_sys_reg(3, 0, 0, 0, 6);
 const FIRST_ID_REG: u64 = arm64_sys_reg(3, 0, 0, 1, 0);
 const LAST_ID_REG: u64 = arm64_sys_reg(3, 0, 0, 7, 7);
 const CLIDR_EL1: u64 = arm64_sys_reg(3, 1, 0, 0, 1);
-const SMIDR_EL1: u64 = arm64_sys_reg(3, 1, 0, 0, 6);
 const AIDR_EL1: u64 = arm64_sys_reg(3, 1, 0, 0, 7);
 const CTR_EL0: u64 = arm64_sys_reg(3, 3, 0, 0, 1);
 const CNTFRQ_EL0: u64 = arm64_sys_reg(3, 3, 14, 0, 0);
@@ -81,13 +78,6 @@ pub(super) fn read(
     }
     regs.push((DCZID_EL0, dczid));
     regs.push((CNTFRQ_EL0, crate::vdso::arm64::read_cntfrq_el0()));
-    if let Ok(text) =
-        std::fs::read_to_string("/sys/devices/system/cpu/cpu0/regs/identification/smidr_el1")
-        && let Some(hex) = text.trim().strip_prefix("0x")
-        && let Ok(smidr) = u64::from_str_radix(hex, 16)
-    {
-        regs.push((SMIDR_EL1, smidr));
-    }
 
     let mpidr = get_one_reg_u64(vcpu_fd, KVM_REG_ARM64_SYSREG_MPIDR_EL1)?;
     let ctlr = get_device_attr_u64(
