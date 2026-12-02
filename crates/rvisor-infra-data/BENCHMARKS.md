@@ -10014,7 +10014,7 @@ round=6 bin=A load=11.85 | (c) deep 75%-expiring (128-msg interleaved batches, +
   cargo bench -p rvisor-infra-data --bench shared_object
   ```
   Three invocations back to back in one sitting.
-- **Commit:** `this change` (the benchmark and the timers it reads arrive in the same commit; the write path is that of `1939b81e`).
+- **Commit:** `de33a2e7` (the benchmark and the timers it reads arrive in that commit; the write path is that of `1939b81e`).
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo `bench` profile.
 - **Machine:** Linux `7.0.0-1014-aws` x86-64, Intel Xeon Platinum 8488C, 64 logical CPUs. A shared host under heavy load from other work: 1-minute load 8.6 before the first invocation, 23.0 before the second, 11.8 before the third, 32.9 after it.
 - **What runs:** three nodes with Raft and `fdatasync` in one process, loopback, one durable object, closed-loop clients on the leader, 2 s per row after a 0.3 s warm-up. The leader runs with `time_durable_writes` and reports, per durable write, the wait for the object's gate (`gate_us`) and the time in `DataLog::append` / `append_batch`, which in Raft mode is the whole replicated commit (`commit_us`). `rest_us` is the client's mean minus the two. `counter_add_own_object` is the control: one counter per client, as in `replication`. The two `queue_get` rows run against a queue preloaded with 400,000 messages.
