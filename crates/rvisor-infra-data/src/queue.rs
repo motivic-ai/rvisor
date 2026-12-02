@@ -1473,13 +1473,49 @@ impl QueueObject {
     /// Reap waiting wait-expired messages and expired in-flight deliveries at `now_ms`,
     /// re-queueing unexpired in-flight entries and waking waiters.
     pub fn tick(&self, now_ms: u64) -> usize {
+        self.tick_and_check(now_ms).0
+    }
+
+    /// Reap waiting wait-expired messages, expired in-flight deliveries, and any idle derived
+    /// peek index at `now_ms`. Returns `(reaped, still_needs_tick, has_pending_expired_seqs)`
+    /// under a single mutex acquisition.
+    pub fn tick_and_check(&self, now_ms: u64) -> (usize, bool, bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.maybe_drop_idle_peek_index(now_ms);
         let n = g.reap_expired_locked(now_ms);
         if n > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        n
+        let has_pending_expired = !g.pending_expired_seqs.is_empty();
+        let still_needs = has_pending_expired
+            || !g.expirations.is_empty()
+            || !g.wait_expirations.is_empty()
+            || g.in_flight_by_seq.is_some()
+            || !g.pinned_ready_seqs.is_empty()
+            || !g.pinned_in_flight_dids.is_empty();
+        (n, still_needs, has_pending_expired)
+    }
+
+    /// Returns `true` if this queue holds any state that `DataService::tick_reaper` must visit:
+    /// active visibility leases, max-wait expirations, a live in-flight peek index, pending
+    /// expired sequences to flush to the WAL, or in-flight durable WAL pins.
+    pub fn needs_tick(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !g.expirations.is_empty()
+            || !g.wait_expirations.is_empty()
+            || g.in_flight_by_seq.is_some()
+            || !g.pending_expired_seqs.is_empty()
+            || !g.pinned_ready_seqs.is_empty()
+            || !g.pinned_in_flight_dids.is_empty()
+    }
+
+    /// Returns `true` if the derived `in_flight_by_seq` peek index is currently installed.
+    pub fn has_peek_index(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_by_seq
+            .is_some()
     }
 
     /// Returns `true` if there are locally-expired sequences awaiting WAL replication.

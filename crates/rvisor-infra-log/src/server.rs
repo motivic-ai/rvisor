@@ -35,10 +35,13 @@ use crate::rpc::{
     CONTROL_FRAME_MAGIC, ControlMessage, JobSummary, PendingCreate, RpcError, WorkerSummary,
     read_control_frame, read_frame_after_magic, write_control_frame,
 };
-use crate::util::FastBuildHasher;
+use crate::util::{FastBuildHasher, SlowWriteGate};
 #[cfg(test)]
 use crate::wal::SyncHook;
 use crate::wal::{WalPayload, WalStorage};
+
+/// WAL write/sync duration above which [`SharedShardLog`] prints a slow-write line.
+pub const SLOW_WAL_WRITE_BOUND: Duration = Duration::from_millis(100);
 
 const MAX_CONCURRENT_CLIENTS: usize = 128;
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
@@ -166,6 +169,52 @@ struct WriteCoord {
     next_id: u64,
     queue: Vec<(u64, WriteOp)>,
     completed: HashMap<u64, WriteOutput, FastBuildHasher>,
+    slow_gate: SlowWriteGate,
+}
+
+#[derive(Copy, Clone)]
+struct SlowBatch {
+    elapsed: Duration,
+    now: Instant,
+    records: usize,
+    ops: usize,
+}
+
+fn format_slow_wal_batch_line(
+    shard_id: ShardId,
+    elapsed: Duration,
+    records: usize,
+    ops: usize,
+    waiting: usize,
+    suppressed: u64,
+) -> String {
+    let ms = elapsed.as_millis();
+    if suppressed == 0 {
+        format!(
+            "rvisor-infra-log: shard {shard_id} slow wal batch: {ms} ms (records={records} ops={ops} waiting={waiting})"
+        )
+    } else {
+        format!(
+            "rvisor-infra-log: shard {shard_id} slow wal batch: {ms} ms (records={records} ops={ops} waiting={waiting} suppressed={suppressed})"
+        )
+    }
+}
+
+fn format_slow_wal_op_line(
+    shard_id: ShardId,
+    op: &str,
+    elapsed: Duration,
+    waiting: usize,
+    suppressed: u64,
+) -> String {
+    let ms = elapsed.as_millis();
+    if suppressed == 0 {
+        format!("rvisor-infra-log: shard {shard_id} slow wal {op}: {ms} ms (waiting={waiting})")
+    } else {
+        format!(
+            "rvisor-infra-log: shard {shard_id} slow wal {op}: {ms} ms (waiting={waiting} suppressed={suppressed})"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +230,11 @@ enum ApplyHookPoint {
 #[cfg(test)]
 type BatchApplyHook = Arc<dyn Fn(ApplyHookPoint) + Send + Sync>;
 
+#[cfg(test)]
+type SlowWriteHook = Arc<dyn Fn(String) + Send + Sync>;
+
 struct SharedInner {
+    shard_id: ShardId,
     state: Mutex<LogState>,
     wal: Mutex<Option<WalStorage>>,
     wal_sync_count: Option<Arc<AtomicU64>>,
@@ -193,6 +246,10 @@ struct SharedInner {
     batch_exec_hook: Mutex<Option<BatchExecHook>>,
     #[cfg(test)]
     batch_apply_hook: Mutex<Option<BatchApplyHook>>,
+    #[cfg(test)]
+    slow_write_bound_ns: AtomicU64,
+    #[cfg(test)]
+    slow_write_hook: Mutex<Option<SlowWriteHook>>,
 }
 
 impl SharedInner {
@@ -201,6 +258,34 @@ impl SharedInner {
         if let Some(w) = wal.as_mut() {
             w.poison("writer panicked after touching WAL");
         }
+    }
+
+    #[inline]
+    fn slow_write_bound(&self) -> Duration {
+        #[cfg(test)]
+        {
+            Duration::from_nanos(self.slow_write_bound_ns.load(Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            SLOW_WAL_WRITE_BOUND
+        }
+    }
+
+    fn emit_slow_line(&self, line: String) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .slow_write_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(line);
+                return;
+            }
+        }
+        eprintln!("{line}");
     }
 }
 
@@ -291,11 +376,18 @@ impl Drop for BatchLeaderGuard<'_> {
 struct SoloLeaderGuard<'a> {
     inner: &'a SharedInner,
     wal_touched: bool,
+    slow_op: Option<(&'static str, Duration, Instant)>,
 }
 
 impl SoloLeaderGuard<'_> {
     fn set_wal_touched(&mut self, touched: bool) {
         self.wal_touched = touched;
+    }
+
+    fn record_if_slow(&mut self, op: &'static str, elapsed: Duration, now: Instant) {
+        if elapsed > self.inner.slow_write_bound() {
+            self.slow_op = Some((op, elapsed, now));
+        }
     }
 }
 
@@ -304,13 +396,28 @@ impl Drop for SoloLeaderGuard<'_> {
         if self.wal_touched {
             self.inner.poison_wal();
         }
-        let mut coord = self
-            .inner
-            .write_coord
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        coord.leader_active = false;
-        self.inner.write_cv.notify_all();
+        let slow_emit = {
+            let mut coord = self
+                .inner
+                .write_coord
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let slow_emit = self.slow_op.and_then(|(op, elapsed, now)| {
+                let waiting = coord.queue.len();
+                coord
+                    .slow_gate
+                    .check(elapsed, now)
+                    .map(|emit| (op, elapsed, waiting, emit.suppressed))
+            });
+            coord.leader_active = false;
+            self.inner.write_cv.notify_all();
+            slow_emit
+        };
+        if let Some((op, elapsed, waiting, suppressed)) = slow_emit {
+            let line =
+                format_slow_wal_op_line(self.inner.shard_id, op, elapsed, waiting, suppressed);
+            self.inner.emit_slow_line(line);
+        }
     }
 }
 
@@ -336,10 +443,12 @@ pub struct SharedShardLog {
 impl SharedShardLog {
     /// Wrap a [`ShardLog`] for concurrent access and RPC serving.
     pub fn new(mut log: ShardLog) -> Self {
+        let shard_id = log.shard_id();
         let wal = log.take_wal();
         let wal_sync_count = wal.as_ref().map(WalStorage::sync_counter);
         Self {
             inner: Arc::new(SharedInner {
+                shard_id,
                 state: Mutex::new(LogState {
                     log,
                     readiness: HashMap::with_hasher(FastBuildHasher::new()),
@@ -353,6 +462,7 @@ impl SharedShardLog {
                     next_id: 1,
                     queue: Vec::new(),
                     completed: HashMap::with_hasher(FastBuildHasher::new()),
+                    slow_gate: SlowWriteGate::new(SLOW_WAL_WRITE_BOUND),
                 }),
                 write_cv: Condvar::new(),
                 pending_cv: Condvar::new(),
@@ -361,6 +471,12 @@ impl SharedShardLog {
                 batch_exec_hook: Mutex::new(None),
                 #[cfg(test)]
                 batch_apply_hook: Mutex::new(None),
+                #[cfg(test)]
+                slow_write_bound_ns: AtomicU64::new(
+                    u64::try_from(SLOW_WAL_WRITE_BOUND.as_nanos()).unwrap_or(u64::MAX),
+                ),
+                #[cfg(test)]
+                slow_write_hook: Mutex::new(None),
             }),
         }
     }
@@ -407,6 +523,31 @@ impl SharedShardLog {
         *self
             .inner
             .batch_apply_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn set_slow_write_bound(&self, bound: Duration) {
+        let _solo = self.acquire_solo_write();
+        self.inner.slow_write_bound_ns.store(
+            u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .slow_gate
+            .set_bound(bound);
+    }
+
+    #[cfg(test)]
+    fn set_slow_write_hook(&self, hook: Option<SlowWriteHook>) {
+        let _solo = self.acquire_solo_write();
+        *self
+            .inner
+            .slow_write_hook
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = hook;
     }
@@ -486,6 +627,7 @@ impl SharedShardLog {
         SoloLeaderGuard {
             inner: &self.inner,
             wal_touched: false,
+            slow_op: None,
         }
     }
 
@@ -511,24 +653,45 @@ impl SharedShardLog {
                 drop(coord);
 
                 let mut guard = BatchLeaderGuard::new(&self.inner, my_id, &batch);
-                let results = self.execute_write_batch(batch, &mut guard);
+                let (results, slow_batch) = self.execute_write_batch(batch, &mut guard);
 
-                let mut coord = self
-                    .inner
-                    .write_coord
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let mut my_out = None;
-                for (id, out) in results {
-                    if id == my_id {
-                        my_out = Some(out);
-                    } else {
-                        coord.completed.insert(id, out);
+                let (my_out, slow_emit) = {
+                    let mut coord = self
+                        .inner
+                        .write_coord
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let slow_emit = slow_batch.and_then(|slow| {
+                        let waiting = coord.queue.len();
+                        coord
+                            .slow_gate
+                            .check(slow.elapsed, slow.now)
+                            .map(|emit| (slow, waiting, emit.suppressed))
+                    });
+                    let mut my_out = None;
+                    for (id, out) in results {
+                        if id == my_id {
+                            my_out = Some(out);
+                        } else {
+                            coord.completed.insert(id, out);
+                        }
                     }
+                    coord.leader_active = false;
+                    guard.disarm();
+                    self.inner.write_cv.notify_all();
+                    (my_out, slow_emit)
+                };
+                if let Some((slow, waiting, suppressed)) = slow_emit {
+                    let line = format_slow_wal_batch_line(
+                        self.inner.shard_id,
+                        slow.elapsed,
+                        slow.records,
+                        slow.ops,
+                        waiting,
+                        suppressed,
+                    );
+                    self.inner.emit_slow_line(line);
                 }
-                coord.leader_active = false;
-                guard.disarm();
-                self.inner.write_cv.notify_all();
                 return my_out.expect("leader batch must contain its own request");
             }
             coord = self
@@ -543,7 +706,7 @@ impl SharedShardLog {
         &self,
         batch: Vec<(u64, WriteOp)>,
         leader_guard: &mut BatchLeaderGuard<'_>,
-    ) -> Vec<(u64, WriteOutput)> {
+    ) -> (Vec<(u64, WriteOutput)>, Option<SlowBatch>) {
         let mut wal_guard = self.lock_wal();
         #[cfg(test)]
         {
@@ -561,27 +724,34 @@ impl SharedShardLog {
         if let Some(wal) = wal_guard.as_ref()
             && let Err(io_err) = wal.check_poisoned()
         {
-            return batch
-                .into_iter()
-                .map(|(id, op)| {
-                    let out = match op {
-                        WriteOp::Create { .. } => {
-                            WriteOutput::Create(Err(clone_wal_io_error(&io_err)))
-                        }
-                        WriteOp::Placement { .. } => {
-                            WriteOutput::Placement(Err(clone_wal_io_error(&io_err)))
-                        }
-                        WriteOp::PlacementBatch { items } => WriteOutput::PlacementBatch(
-                            (0..items.len())
-                                .map(|_| Err(clone_wal_io_error(&io_err)))
-                                .collect(),
-                        ),
-                        WriteOp::Exit { .. } => WriteOutput::Exit(Err(clone_wal_io_error(&io_err))),
-                    };
-                    (id, out)
-                })
-                .collect();
+            return (
+                batch
+                    .into_iter()
+                    .map(|(id, op)| {
+                        let out = match op {
+                            WriteOp::Create { .. } => {
+                                WriteOutput::Create(Err(clone_wal_io_error(&io_err)))
+                            }
+                            WriteOp::Placement { .. } => {
+                                WriteOutput::Placement(Err(clone_wal_io_error(&io_err)))
+                            }
+                            WriteOp::PlacementBatch { items } => WriteOutput::PlacementBatch(
+                                (0..items.len())
+                                    .map(|_| Err(clone_wal_io_error(&io_err)))
+                                    .collect(),
+                            ),
+                            WriteOp::Exit { .. } => {
+                                WriteOutput::Exit(Err(clone_wal_io_error(&io_err)))
+                            }
+                        };
+                        (id, out)
+                    })
+                    .collect(),
+                None,
+            );
         }
+
+        let ops = batch.len();
 
         // Phase 1: Stage and validate all queued writes under a short `state` lock without
         // mutating committed in-memory state.
@@ -637,11 +807,24 @@ impl SharedShardLog {
 
         // Phase 2: Persist all staged WAL records in one write + single `fdatasync`
         // WITHOUT holding `state`, so concurrent readers never stall on disk I/O.
+        let mut slow_batch = None;
         if !records.is_empty()
             && let Some(wal) = wal_guard.as_mut()
         {
             leader_guard.set_wal_touched(true);
-            if let Err(io_err) = wal.append_batch(&records) {
+            let start = Instant::now();
+            let wal_res = wal.append_batch(&records);
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed > self.inner.slow_write_bound() {
+                slow_batch = Some(SlowBatch {
+                    elapsed,
+                    now,
+                    records: records.len(),
+                    ops,
+                });
+            }
+            if let Err(io_err) = wal_res {
                 leader_guard.set_wal_touched(false);
                 for (_, out) in &mut staged_results {
                     match out {
@@ -660,7 +843,7 @@ impl SharedShardLog {
                         _ => {}
                     }
                 }
-                return staged_results;
+                return (staged_results, slow_batch);
             }
         }
 
@@ -722,7 +905,7 @@ impl SharedShardLog {
             }
         }
 
-        staged_results
+        (staged_results, slow_batch)
     }
 
     /// Return `(shard_id, leader_term, log_index)`.
@@ -753,7 +936,15 @@ impl SharedShardLog {
         let rec = self.lock_state().log.prepare_term_advance(new_term)?;
         if let Some(wal) = wal_guard.as_mut() {
             solo.set_wal_touched(true);
-            if let Err(err) = wal.append(&rec) {
+            let start = Instant::now();
+            let res = wal.append(&rec);
+            let now = Instant::now();
+            solo.record_if_slow(
+                "advance_leader_term",
+                now.saturating_duration_since(start),
+                now,
+            );
+            if let Err(err) = res {
                 solo.set_wal_touched(false);
                 return Err(err);
             }
@@ -785,7 +976,10 @@ impl SharedShardLog {
         let mut wal_guard = self.lock_wal();
         if let Some(wal) = wal_guard.as_mut() {
             solo.set_wal_touched(true);
+            let start = Instant::now();
             let res = wal.sync();
+            let now = Instant::now();
+            solo.record_if_slow("sync", now.saturating_duration_since(start), now);
             solo.set_wal_touched(false);
             res?;
         }
@@ -806,7 +1000,11 @@ impl SharedShardLog {
                 .prepare_compact_snapshot(now_unix_ms)?;
             if let Some(wal) = wal_guard.as_mut() {
                 solo.set_wal_touched(true);
-                if let Err(err) = wal.write_snapshot_and_rotate(&snapshot_bytes, term) {
+                let start = Instant::now();
+                let res = wal.write_snapshot_and_rotate(&snapshot_bytes, term);
+                let now = Instant::now();
+                solo.record_if_slow("compact", now.saturating_duration_since(start), now);
+                if let Err(err) = res {
                     solo.set_wal_touched(false);
                     return Err(err);
                 }
@@ -1123,7 +1321,15 @@ impl SharedShardLog {
         };
         if let Some(wal) = wal_guard.as_mut() {
             solo.set_wal_touched(true);
-            if let Err(err) = wal.append(&rec) {
+            let start = Instant::now();
+            let res = wal.append(&rec);
+            let now = Instant::now();
+            solo.record_if_slow(
+                "record_manifest_owner",
+                now.saturating_duration_since(start),
+                now,
+            );
+            if let Err(err) = res {
                 solo.set_wal_touched(false);
                 return Err(err);
             }
@@ -1158,7 +1364,15 @@ impl SharedShardLog {
         };
         if let Some(wal) = wal_guard.as_mut() {
             solo.set_wal_touched(true);
-            if let Err(err) = wal.append(&rec) {
+            let start = Instant::now();
+            let res = wal.append(&rec);
+            let now = Instant::now();
+            solo.record_if_slow(
+                "remove_manifest_owner",
+                now.saturating_duration_since(start),
+                now,
+            );
+            if let Err(err) = res {
                 solo.set_wal_touched(false);
                 return Err(err);
             }
@@ -4245,5 +4459,168 @@ mod group_commit_tests {
         let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
         assert_eq!(reopened.ping(), (0, LeaderTerm(1), 5));
         assert_eq!(reopened.query_job(job_id), q);
+    }
+
+    #[test]
+    fn format_slow_wal_lines_include_all_fields_and_suppressed() {
+        assert_eq!(
+            format_slow_wal_batch_line(3, Duration::from_millis(142), 16, 4, 9, 0),
+            "rvisor-infra-log: shard 3 slow wal batch: 142 ms (records=16 ops=4 waiting=9)"
+        );
+        assert_eq!(
+            format_slow_wal_batch_line(3, Duration::from_millis(215), 8, 2, 5, 7),
+            "rvisor-infra-log: shard 3 slow wal batch: 215 ms (records=8 ops=2 waiting=5 suppressed=7)"
+        );
+        assert_eq!(
+            format_slow_wal_op_line(1, "compact", Duration::from_millis(180), 2, 0),
+            "rvisor-infra-log: shard 1 slow wal compact: 180 ms (waiting=2)"
+        );
+        assert_eq!(
+            format_slow_wal_op_line(1, "sync", Duration::from_millis(120), 0, 3),
+            "rvisor-infra-log: shard 1 slow wal sync: 120 ms (waiting=0 suppressed=3)"
+        );
+    }
+
+    #[test]
+    fn slow_write_batch_emits_once_with_record_op_and_waiting_counts() {
+        let dir = TempWalDir::new("slow-batch");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+        shared.set_slow_write_bound(Duration::from_secs(60));
+
+        let mut seeded = Vec::new();
+        for req_byte in [1u8, 2, 3] {
+            seeded.push(
+                shared
+                    .append_create(Some(LeaderTerm(1)), make_create(req_byte), 100)
+                    .expect("seed create")
+                    .job_id,
+            );
+        }
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_hook = Arc::clone(&lines);
+        shared.set_slow_write_bound(Duration::from_millis(5));
+        shared.set_slow_write_hook(Some(Arc::new(move |line| {
+            lines_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(line);
+        })));
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+                thread::sleep(Duration::from_millis(15));
+            }
+            Ok(())
+        })));
+
+        let leader_log = shared.clone();
+        let placements: Vec<(LeaderTerm, PlacementRecord)> = seeded
+            .into_iter()
+            .enumerate()
+            .map(|(i, job_id)| {
+                (
+                    LeaderTerm(1),
+                    PlacementRecord::assigned(
+                        job_id,
+                        (i + 1) as u64,
+                        Attempt(1),
+                        PlacementEpoch(1),
+                        1,
+                        1,
+                    ),
+                )
+            })
+            .collect();
+        let leader = thread::spawn(move || leader_log.append_placements(placements));
+
+        enter.wait();
+
+        let mut followers = Vec::new();
+        for req_byte in [10u8, 11] {
+            let log = shared.clone();
+            followers.push(thread::spawn(move || {
+                log.append_create(Some(LeaderTerm(1)), make_create(req_byte), 200)
+                    .expect("follower create")
+            }));
+        }
+        shared.wait_for_queued_writes(2);
+
+        release.wait();
+
+        let placement_results = leader.join().expect("leader join");
+        assert_eq!(placement_results.len(), 3);
+        for res in placement_results {
+            assert!(res.is_ok());
+        }
+        for h in followers {
+            let _ = h.join().expect("follower join");
+        }
+
+        let captured = lines.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(captured.len(), 1, "expected exactly one line: {captured:?}");
+        let line = &captured[0];
+        let rest = line
+            .strip_prefix("rvisor-infra-log: shard 0 slow wal batch: ")
+            .unwrap_or_else(|| panic!("unexpected line prefix: {line}"));
+        let ms_str = rest
+            .strip_suffix(" ms (records=3 ops=1 waiting=2)")
+            .unwrap_or_else(|| panic!("unexpected line suffix: {line}"));
+        let ms: u64 = ms_str
+            .parse()
+            .unwrap_or_else(|_| panic!("expected integer ms in: {line}"));
+        assert!(ms >= 15, "expected ms >= 15, got {ms} in {line}");
+    }
+
+    #[test]
+    fn slow_solo_write_emits_once_naming_operation() {
+        let dir = TempWalDir::new("slow-solo");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_hook = Arc::clone(&lines);
+        shared.set_slow_write_bound(Duration::from_millis(5));
+        shared.set_slow_write_hook(Some(Arc::new(move |line| {
+            lines_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(line);
+        })));
+        shared.set_wal_sync_hook(Some(Arc::new(|| {
+            thread::sleep(Duration::from_millis(15));
+            Ok(())
+        })));
+
+        shared
+            .advance_leader_term(LeaderTerm(2))
+            .expect("advance_leader_term");
+        shared.sync().expect("sync");
+
+        let captured = lines.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            captured.len(),
+            1,
+            "expected one rate-limited line: {captured:?}"
+        );
+        let line = &captured[0];
+        let rest = line
+            .strip_prefix("rvisor-infra-log: shard 0 slow wal advance_leader_term: ")
+            .unwrap_or_else(|| panic!("unexpected line prefix: {line}"));
+        let ms_str = rest
+            .strip_suffix(" ms (waiting=0)")
+            .unwrap_or_else(|| panic!("unexpected line suffix: {line}"));
+        let ms: u64 = ms_str
+            .parse()
+            .unwrap_or_else(|_| panic!("expected integer ms in: {line}"));
+        assert!(ms >= 15, "expected ms >= 15, got {ms} in {line}");
     }
 }

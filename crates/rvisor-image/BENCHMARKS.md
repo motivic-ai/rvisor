@@ -845,3 +845,59 @@ Ship inode-addressed `ImageDelta` + `commit_image_delta` for `ExtentFs` rootfs e
 - `ExtentFs::overlay_changes` scan + delta construction is **0.01–0.03 ms** independent of base image size (O(dirty), not O(image)).
 - `commit_image_delta` is **2.8x–4.2x faster** than path-replay `apply_overlay_to_image` across every image size (`0.54–1.06 ms` vs `1.79–3.27 ms` at 5k inodes; `5.15–7.67 ms` vs `18.35–32.50 ms` at 50k; `98.35–114.83 ms` vs `312.60–412.65 ms` at 500k), writes only **1 data blob** for the changed extent, and preserves all base inode IDs and untouched extents directly without path ordering.
 - Not measured: `arm64` Linux or live S3 store upload latency.
+
+## Vivid Root Disk: Image to ext4 with e2fsprogs (`vivid_disk`, `measure_synthetic_large_images`)
+
+What it costs to turn a stored image into the ext4 root disk a Vivid job boots from (#1918), with the first mechanism (#1936): the image's tree is staged in a work directory, `mke2fs -d` builds the file system from it, and `debugfs` sets owners, modes, times, special files and extended attributes per inode. Two synthetic images: about 300 MiB in 20,000 files and about 1 GiB in 100,000 files, read from a local store.
+
+### Command
+
+```sh
+cargo test --release -p rvisor-image --test vivid_disk measure_synthetic_large_images -- --ignored --nocapture
+```
+
+### Environment
+
+- **Commit:** `877bd716cbc32cdcc752b8dda650d23caff06775` (`storage/vivid-root-disk`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Tools:** e2fsprogs 1.47.0 (`mke2fs`, `debugfs`)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **File system of the temporary directory:** ext4
+- Three invocations back to back. Everything is page cache to page cache; nothing is synced except what the tools sync themselves.
+
+### Summary (3 Invocations, median `[min..max]`, seconds)
+
+| Image | Staging | `mke2fs -d` | `debugfs` | Total |
+|---|---|---|---|---|
+| 300 MiB, 20,000 files | 0.460 `[0.449..0.478]` | 0.709 `[0.709..0.810]` | 0.960 `[0.935..0.986]` | 2.129 `[2.092..2.274]` |
+| 1 GiB, 100,000 files | 2.193 `[2.172..2.199]` | 3.700 `[3.271..3.796]` | 5.556 `[5.355..5.579]` | 11.428 `[10.826..11.568]` |
+
+Work directory at its peak: 304 MiB (300 MiB image) and 1,047 MiB (1 GiB image) apparent. Output: 353 MiB allocated of a 376 MiB disk, and 1,234 MiB of a 1,389 MiB disk; the disks here are sized at the estimated minimum, so little of them is free space.
+
+After this record the builder was changed to give `mke2fs` its own configuration, with one inode per 16 KiB at every size where the host's file gave a disk under 512 MiB one per 4 KiB. The 300 MiB image's disk has fewer inodes since and allocates 336 MiB instead of 353 MiB; the 1 GiB image's disk is unchanged. One invocation after the change, same machine and command: totals 2.290 s and 11.286 s, inside the ranges above. The table is not re-recorded.
+
+### Reading
+
+- **Acceptable for the first slice, where a conversion happens once per image and guest-support version and never at a job's start:** about 2 s for the smaller image and about 11 s for the larger.
+- **The per-inode `debugfs` pass is the largest part,** 43% to 50% of the total across the six runs, 48 µs per inode for the smaller image and 55 µs for the larger at the medians. It exists because the tree is staged without root. It is the first thing a writer of our own, or a privileged staging path, would remove.
+- **The image's bytes are written twice,** once into the staging tree and once into the file system, and the work directory needs as much room as the image's data on top of the output.
+- This is the baseline for the comparison #1936 asks for once a guest boots end to end (conversion time, bytes newly written to the store, and reuse on the next revision of an image). Bytes written to the store and reuse across revisions are not measured here: this measurement ends at the ext4 file.
+- Not measured: images with many hard links, extended attributes or special files; a store behind the pager or a network; arm64.
+
+### Raw Output (All 3 Invocations)
+
+```text
+MEASURE 300MiB-20k: files=20000 inodes=20201 logical_mib=300.0 disk_mib=375.9 stage_s=0.478 mke2fs_s=0.810 debugfs_s=0.986 total_s=2.274 peak_work_apparent_mib=304.2 peak_work_alloc_mib=317.5 out_alloc_mib=353.1 out_apparent_mib=375.9 (gen_s=0.012)
+MEASURE 1GiB-100k: files=100000 inodes=100501 logical_mib=1025.4 disk_mib=1389.3 stage_s=2.172 mke2fs_s=3.700 debugfs_s=5.556 total_s=11.428 peak_work_apparent_mib=1046.5 peak_work_alloc_mib=1194.9 out_alloc_mib=1233.8 out_apparent_mib=1389.3 (gen_s=0.039)
+```
+
+```text
+MEASURE 300MiB-20k: files=20000 inodes=20201 logical_mib=300.0 disk_mib=375.9 stage_s=0.460 mke2fs_s=0.709 debugfs_s=0.960 total_s=2.129 peak_work_apparent_mib=304.2 peak_work_alloc_mib=317.5 out_alloc_mib=353.1 out_apparent_mib=375.9 (gen_s=0.012)
+MEASURE 1GiB-100k: files=100000 inodes=100501 logical_mib=1025.4 disk_mib=1389.3 stage_s=2.193 mke2fs_s=3.796 debugfs_s=5.579 total_s=11.568 peak_work_apparent_mib=1046.5 peak_work_alloc_mib=1194.9 out_alloc_mib=1233.8 out_apparent_mib=1389.3 (gen_s=0.031)
+```
+
+```text
+MEASURE 300MiB-20k: files=20000 inodes=20201 logical_mib=300.0 disk_mib=375.9 stage_s=0.449 mke2fs_s=0.709 debugfs_s=0.935 total_s=2.092 peak_work_apparent_mib=304.2 peak_work_alloc_mib=317.5 out_alloc_mib=353.1 out_apparent_mib=375.9 (gen_s=0.012)
+MEASURE 1GiB-100k: files=100000 inodes=100501 logical_mib=1025.4 disk_mib=1389.3 stage_s=2.199 mke2fs_s=3.271 debugfs_s=5.355 total_s=10.826 peak_work_apparent_mib=1046.5 peak_work_alloc_mib=1194.9 out_alloc_mib=1233.8 out_apparent_mib=1389.3 (gen_s=0.031)
+```

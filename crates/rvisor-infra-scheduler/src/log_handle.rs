@@ -8,12 +8,12 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
 use rvisor_infra_log::{
     ExitOutcome, JobState, LogClient, LogError, PendingCreatesBatch, PlacementOutcome, ReadyReport,
-    SharedShardLog,
+    SharedShardLog, SlowWriteGate, format_slow_log_call_line,
 };
 use rvisor_protocol::{
     BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
@@ -21,6 +21,27 @@ use rvisor_protocol::{
 };
 
 const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const SLOW_LOG_WRITE_BOUND: Duration = Duration::from_millis(250);
+const SLOW_LOG_PREFIX: &str = "rvisor-infra-scheduler";
+
+fn check_slow_write(
+    gate: &Mutex<SlowWriteGate>,
+    call: &str,
+    elapsed: Duration,
+    now: Instant,
+) -> Option<String> {
+    let emit = {
+        gate.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(elapsed, now)
+    }?;
+    Some(format_slow_log_call_line(
+        SLOW_LOG_PREFIX,
+        call,
+        elapsed,
+        emit.suppressed,
+    ))
+}
 
 /// Result of attempting to commit an [`ExitRecord`] to the request log.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,7 +198,12 @@ pub struct PlacedJobSnapshot {
 
 /// Shared handle to either an embedded colocated [`SharedShardLog`] or a standalone
 /// remote `rvisor-infra-log` TCP server.
-pub enum LogHandle {
+pub struct LogHandle {
+    inner: LogHandleInner,
+    slow_gate: Mutex<SlowWriteGate>,
+}
+
+enum LogHandleInner {
     Embedded(SharedShardLog),
     Remote(RemoteLogHandle),
     #[cfg(test)]
@@ -188,45 +214,80 @@ pub enum LogHandle {
 }
 
 impl LogHandle {
+    /// Wrap a colocated [`SharedShardLog`].
+    pub fn embedded_log(log: SharedShardLog) -> Self {
+        Self::from_inner(LogHandleInner::Embedded(log))
+    }
+
+    /// Wrap a standalone remote [`RemoteLogHandle`].
+    pub fn remote(remote: RemoteLogHandle) -> Self {
+        Self::from_inner(LogHandleInner::Remote(remote))
+    }
+
+    #[cfg(test)]
+    pub fn short_placement_batch(inner: SharedShardLog, max_results: usize) -> Self {
+        Self::from_inner(LogHandleInner::ShortPlacementBatch { inner, max_results })
+    }
+
+    fn from_inner(inner: LogHandleInner) -> Self {
+        Self {
+            inner,
+            slow_gate: Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND)),
+        }
+    }
+
+    fn time_write<T>(&self, call: &str, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let out = f();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed > SLOW_LOG_WRITE_BOUND
+            && let Some(line) = check_slow_write(&self.slow_gate, call, elapsed, now)
+        {
+            eprintln!("{line}");
+        }
+        out
+    }
+
     /// Return the embedded [`SharedShardLog`] if running in colocated mode.
     pub fn embedded(&self) -> Option<&SharedShardLog> {
-        match self {
-            Self::Embedded(log) => Some(log),
-            Self::Remote(_) => None,
+        match &self.inner {
+            LogHandleInner::Embedded(log) => Some(log),
+            LogHandleInner::Remote(_) => None,
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => Some(inner),
+            LogHandleInner::ShortPlacementBatch { inner, .. } => Some(inner),
         }
     }
 
     /// Returns `true` when backed by a colocated [`SharedShardLog`].
     pub fn is_embedded(&self) -> bool {
         #[cfg(test)]
-        if matches!(self, Self::ShortPlacementBatch { .. }) {
+        if matches!(self.inner, LogHandleInner::ShortPlacementBatch { .. }) {
             return true;
         }
-        matches!(self, Self::Embedded(_))
+        matches!(self.inner, LogHandleInner::Embedded(_))
     }
 
     /// Signal shutdown to wake blocked embedded long-pollers/RPC handlers and stop
     /// remote log retries cleanly.
     pub fn signal_shutdown(&self) {
-        match self {
-            Self::Embedded(log) => log.signal_shutdown(),
-            Self::Remote(remote) => remote.signal_shutdown(),
+        match &self.inner {
+            LogHandleInner::Embedded(log) => log.signal_shutdown(),
+            LogHandleInner::Remote(remote) => remote.signal_shutdown(),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => inner.signal_shutdown(),
+            LogHandleInner::ShortPlacementBatch { inner, .. } => inner.signal_shutdown(),
         }
     }
 
     /// Query `(shard_id, leader_term, log_index)` from the backing log.
     pub fn ping(&self) -> Result<(ShardId, LeaderTerm, u64), String> {
-        match self {
-            Self::Embedded(log) => Ok(log.ping()),
-            Self::Remote(remote) => remote
+        match &self.inner {
+            LogHandleInner::Embedded(log) => Ok(log.ping()),
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.ping())
                 .map_err(|e| e.to_string()),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => Ok(inner.ping()),
+            LogHandleInner::ShortPlacementBatch { inner, .. } => Ok(inner.ping()),
         }
     }
 
@@ -236,15 +297,15 @@ impl LogHandle {
         after_log_index: u64,
         wait_ms: u64,
     ) -> Result<PendingCreatesBatch, String> {
-        match self {
-            Self::Embedded(log) => Ok(log.poll_pending_creates(after_log_index, wait_ms)),
-            Self::Remote(remote) => remote
+        match &self.inner {
+            LogHandleInner::Embedded(log) => Ok(log.poll_pending_creates(after_log_index, wait_ms)),
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.poll_client, |c| {
                     c.poll_pending_creates(after_log_index, wait_ms)
                 })
                 .map_err(|e| e.to_string()),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => {
+            LogHandleInner::ShortPlacementBatch { inner, .. } => {
                 Ok(inner.poll_pending_creates(after_log_index, wait_ms))
             }
         }
@@ -271,32 +332,6 @@ impl LogHandle {
         }
     }
 
-    /// Commit a [`PlacementRecord`] under strict `leader_term` fencing.
-    pub fn append_placement(
-        &self,
-        leader_term: LeaderTerm,
-        record: PlacementRecord,
-    ) -> PlacementAppendResult {
-        match self {
-            Self::Embedded(log) => {
-                Self::map_embedded_placement_result(log.append_placement(leader_term, record))
-            }
-            Self::Remote(remote) => {
-                match remote.with_client(&remote.ops_client, |c| {
-                    c.append_placement(leader_term, record)
-                }) {
-                    Ok(Ok(outcome)) => PlacementAppendResult::Committed(outcome),
-                    Ok(Err(msg)) => classify_remote_placement_error(msg),
-                    Err(err) => PlacementAppendResult::Error(err.to_string()),
-                }
-            }
-            #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => {
-                Self::map_embedded_placement_result(inner.append_placement(leader_term, record))
-            }
-        }
-    }
-
     /// Commit a batch of [`PlacementRecord`]s. Embedded logs group-commit the entire
     /// batch in a single WAL sync; remote logs fall back to per-record RPCs.
     pub fn append_placements(
@@ -306,23 +341,31 @@ impl LogHandle {
         if items.is_empty() {
             return Vec::new();
         }
-        match self {
-            Self::Embedded(log) => log
+        self.time_write("append_placements", || match &self.inner {
+            LogHandleInner::Embedded(log) => log
                 .append_placements(items)
                 .into_iter()
                 .map(Self::map_embedded_placement_result)
                 .collect(),
-            Self::Remote(_) => items
+            LogHandleInner::Remote(remote) => items
                 .into_iter()
-                .map(|(leader_term, record)| self.append_placement(leader_term, record))
+                .map(|(leader_term, record)| {
+                    match remote.with_client(&remote.ops_client, |c| {
+                        c.append_placement(leader_term, record)
+                    }) {
+                        Ok(Ok(outcome)) => PlacementAppendResult::Committed(outcome),
+                        Ok(Err(msg)) => classify_remote_placement_error(msg),
+                        Err(err) => PlacementAppendResult::Error(err.to_string()),
+                    }
+                })
                 .collect(),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, max_results } => inner
+            LogHandleInner::ShortPlacementBatch { inner, max_results } => inner
                 .append_placements(items.into_iter().take(*max_results).collect())
                 .into_iter()
                 .map(Self::map_embedded_placement_result)
                 .collect(),
-        }
+        })
     }
 
     /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
@@ -338,34 +381,15 @@ impl LogHandle {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> ExitAppendResult {
-        match self {
-            Self::Embedded(log) => match log.append_exit_with_result(leader_term, record, result) {
-                Ok(ExitOutcome::Recorded {
-                    record,
-                    exit_count,
-                    log_index,
-                }) => ExitAppendResult::Recorded {
-                    record,
-                    exit_count,
-                    log_index,
-                },
-                Ok(ExitOutcome::Deduplicated { record, exit_count }) => {
-                    ExitAppendResult::Deduplicated { record, exit_count }
-                }
-                Ok(ExitOutcome::NonTerminalMoved { record }) => {
-                    ExitAppendResult::NonTerminalMoved { record }
-                }
-                Err(LogError::StaleExit { .. }) => ExitAppendResult::StalePlacement,
-                Err(LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. }) => {
-                    ExitAppendResult::StaleLeaderTerm
-                }
-                Err(err) => ExitAppendResult::Error(err.to_string()),
-            },
+        self.time_write("append_exit", || match &self.inner {
+            LogHandleInner::Embedded(log) => Self::map_embedded_exit_result(
+                log.append_exit_with_result(leader_term, record, result),
+            ),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => {
-                Self::Embedded(inner.clone()).append_exit_with_result(leader_term, record, result)
-            }
-            Self::Remote(remote) => {
+            LogHandleInner::ShortPlacementBatch { inner, .. } => Self::map_embedded_exit_result(
+                inner.append_exit_with_result(leader_term, record, result),
+            ),
+            LogHandleInner::Remote(remote) => {
                 match remote.with_client(&remote.ops_client, |c| {
                     c.append_exit_with_result(leader_term, record, result)
                 }) {
@@ -388,70 +412,95 @@ impl LogHandle {
                     Err(err) => ExitAppendResult::Error(err.to_string()),
                 }
             }
+        })
+    }
+
+    fn map_embedded_exit_result(res: Result<ExitOutcome, LogError>) -> ExitAppendResult {
+        match res {
+            Ok(ExitOutcome::Recorded {
+                record,
+                exit_count,
+                log_index,
+            }) => ExitAppendResult::Recorded {
+                record,
+                exit_count,
+                log_index,
+            },
+            Ok(ExitOutcome::Deduplicated { record, exit_count }) => {
+                ExitAppendResult::Deduplicated { record, exit_count }
+            }
+            Ok(ExitOutcome::NonTerminalMoved { record }) => {
+                ExitAppendResult::NonTerminalMoved { record }
+            }
+            Err(LogError::StaleExit { .. }) => ExitAppendResult::StalePlacement,
+            Err(LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. }) => {
+                ExitAppendResult::StaleLeaderTerm
+            }
+            Err(err) => ExitAppendResult::Error(err.to_string()),
         }
     }
 
     /// Report ephemeral readiness or startup failure for a job placement.
     pub fn report_ready(&self, report: ReadyReport) -> Result<(), String> {
-        match self {
-            Self::Embedded(log) => {
+        self.time_write("report_ready", || match &self.inner {
+            LogHandleInner::Embedded(log) => {
                 log.report_ready(report);
                 Ok(())
             }
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => {
+            LogHandleInner::ShortPlacementBatch { inner, .. } => {
                 inner.report_ready(report);
                 Ok(())
             }
-            Self::Remote(remote) => remote
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.report_ready(report.clone()))
                 .map_err(|e| e.to_string()),
-        }
+        })
     }
 
     /// Register or update a worker entry in the log's ephemeral worker directory.
     pub fn register_worker(&self, worker: WorkerSummary) -> Result<(), String> {
-        match self {
-            Self::Embedded(log) => {
+        self.time_write("register_worker", || match &self.inner {
+            LogHandleInner::Embedded(log) => {
                 log.register_worker(worker);
                 Ok(())
             }
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => {
+            LogHandleInner::ShortPlacementBatch { inner, .. } => {
                 inner.register_worker(worker);
                 Ok(())
             }
-            Self::Remote(remote) => remote
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.register_worker(worker.clone()))
                 .map_err(|e| e.to_string()),
-        }
+        })
     }
 
     /// Remove a worker entry from the log's ephemeral worker directory.
     pub fn unregister_worker(&self, worker_id: WorkerId) -> Result<(), String> {
-        match self {
-            Self::Embedded(log) => {
+        self.time_write("unregister_worker", || match &self.inner {
+            LogHandleInner::Embedded(log) => {
                 log.unregister_worker(worker_id);
                 Ok(())
             }
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => {
+            LogHandleInner::ShortPlacementBatch { inner, .. } => {
                 inner.unregister_worker(worker_id);
                 Ok(())
             }
-            Self::Remote(remote) => remote
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.unregister_worker(worker_id))
                 .map_err(|e| e.to_string()),
-        }
+        })
     }
 
     /// Look up the current live [`PlacementRecord`] for `job_id`.
     pub fn placement(&self, job_id: JobId) -> Result<Option<PlacementRecord>, String> {
-        match self {
-            Self::Embedded(log) => Ok(log.placement(job_id)),
+        match &self.inner {
+            LogHandleInner::Embedded(log) => Ok(log.placement(job_id)),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => Ok(inner.placement(job_id)),
-            Self::Remote(remote) => remote
+            LogHandleInner::ShortPlacementBatch { inner, .. } => Ok(inner.placement(job_id)),
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.query_job(job_id))
                 .map(|status| status.placement)
                 .map_err(|e| e.to_string()),
@@ -460,11 +509,11 @@ impl LogHandle {
 
     /// List all workers currently registered in the log's ephemeral worker directory.
     pub fn list_workers(&self) -> Result<Vec<WorkerSummary>, String> {
-        match self {
-            Self::Embedded(log) => Ok(log.list_workers()),
+        match &self.inner {
+            LogHandleInner::Embedded(log) => Ok(log.list_workers()),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => Ok(inner.list_workers()),
-            Self::Remote(remote) => remote
+            LogHandleInner::ShortPlacementBatch { inner, .. } => Ok(inner.list_workers()),
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.list_workers())
                 .map_err(|e| e.to_string()),
         }
@@ -473,11 +522,11 @@ impl LogHandle {
     /// Snapshot all currently `Placed` or `Running` jobs in the backing log so a restarted
     /// scheduler reloads active placements instead of stranding them.
     pub fn list_placed_jobs(&self) -> Result<Vec<PlacedJobSnapshot>, String> {
-        let summaries = match self {
-            Self::Embedded(log) => log.list_jobs(),
+        let summaries = match &self.inner {
+            LogHandleInner::Embedded(log) => log.list_jobs(),
             #[cfg(test)]
-            Self::ShortPlacementBatch { inner, .. } => inner.list_jobs(),
-            Self::Remote(remote) => remote
+            LogHandleInner::ShortPlacementBatch { inner, .. } => inner.list_jobs(),
+            LogHandleInner::Remote(remote) => remote
                 .with_client(&remote.ops_client, |c| c.list_jobs())
                 .map_err(|e| e.to_string())?,
         };
@@ -486,11 +535,13 @@ impl LogHandle {
             if !matches!(summary.state, JobState::Placed | JobState::Running) {
                 continue;
             }
-            let status = match self {
-                Self::Embedded(log) => log.query_job(summary.job_id),
+            let status = match &self.inner {
+                LogHandleInner::Embedded(log) => log.query_job(summary.job_id),
                 #[cfg(test)]
-                Self::ShortPlacementBatch { inner, .. } => inner.query_job(summary.job_id),
-                Self::Remote(remote) => remote
+                LogHandleInner::ShortPlacementBatch { inner, .. } => {
+                    inner.query_job(summary.job_id)
+                }
+                LogHandleInner::Remote(remote) => remote
                     .with_client(&remote.ops_client, |c| c.query_job(summary.job_id))
                     .map_err(|e| e.to_string())?,
             };
@@ -573,5 +624,40 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn slow_log_write_decision_and_line_format() {
+        let gate = Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND));
+        let t0 = Instant::now();
+
+        assert_eq!(
+            check_slow_write(&gate, "append_placements", Duration::from_millis(250), t0),
+            None
+        );
+        assert_eq!(
+            check_slow_write(&gate, "append_placements", Duration::from_millis(310), t0),
+            Some("rvisor-infra-scheduler: slow log write append_placements: 310 ms".into())
+        );
+        assert_eq!(
+            check_slow_write(
+                &gate,
+                "append_exit",
+                Duration::from_millis(400),
+                t0 + Duration::from_millis(200),
+            ),
+            None
+        );
+        assert_eq!(
+            check_slow_write(
+                &gate,
+                "append_exit",
+                Duration::from_millis(280),
+                t0 + Duration::from_secs(1),
+            ),
+            Some(
+                "rvisor-infra-scheduler: slow log write append_exit: 280 ms (suppressed=1)".into()
+            )
+        );
     }
 }
