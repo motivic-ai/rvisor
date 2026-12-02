@@ -1493,15 +1493,17 @@ impl SchedulerShared {
         let mut batches: Vec<WorkerBatch> = Vec::new();
         let mut updated_workers: HashSet<WorkerId> = HashSet::new();
 
-        for dispatch in dispatches {
-            let attempt = dispatch.placement_record.attempt;
-            let epoch = dispatch.placement_record.epoch;
-
-            // Pre-commit re-validation: verify under state mutex that this dispatch is
-            // still the active committing placement and the target worker's lease is live.
-            let pre_valid = {
-                let mut state = self.lock_state();
-                let now = Instant::now();
+        // Pre-commit re-validation: verify under one state lock pass that each dispatch is
+        // still the active committing placement and the target worker's lease is live.
+        let mut valid_dispatches: Vec<DispatchItem> = Vec::with_capacity(dispatches.len());
+        let mut rollback_summaries: Vec<WorkerSummary> = Vec::new();
+        {
+            let mut state = self.lock_state();
+            let now = Instant::now();
+            let mut any_rolled_back = false;
+            for dispatch in dispatches {
+                let attempt = dispatch.placement_record.attempt;
+                let epoch = dispatch.placement_record.epoch;
                 let ok = !state.shutdown
                     && state.jobs.get(&dispatch.job_id).is_some_and(|j| {
                         j.active_placement.as_ref().is_some_and(|a| {
@@ -1517,8 +1519,10 @@ impl SchedulerShared {
                             && !w.draining
                             && now < w.lease_expires_at
                     });
-                if !ok {
-                    let summary = rollback_failed_commit_locked(
+                if ok {
+                    valid_dispatches.push(dispatch);
+                } else {
+                    if let Some(s) = rollback_failed_commit_locked(
                         &mut state,
                         dispatch.job_id,
                         dispatch.worker_id,
@@ -1526,28 +1530,37 @@ impl SchedulerShared {
                         attempt,
                         epoch,
                         RollbackAction::RestoreWithoutBackoff,
-                    );
-                    self.commit_cv.notify_all();
-                    if !state.shutdown {
-                        self.placement_cv.notify_all();
+                    ) {
+                        rollback_summaries.push(s);
                     }
-                    drop(state);
-                    if let Some(s) = summary {
-                        let _ = self.log.register_worker(s);
-                    }
-                    false
-                } else {
-                    true
+                    any_rolled_back = true;
                 }
-            };
-            if !pre_valid {
-                continue;
             }
+            if any_rolled_back {
+                self.commit_cv.notify_all();
+                if !state.shutdown {
+                    self.placement_cv.notify_all();
+                }
+            }
+        }
+        for s in rollback_summaries {
+            let _ = self.log.register_worker(s);
+        }
+        if valid_dispatches.is_empty() {
+            return;
+        }
 
-            match self
-                .log
-                .append_placement(dispatch.leader_term, dispatch.placement_record)
-            {
+        let placement_inputs: Vec<(LeaderTerm, PlacementRecord)> = valid_dispatches
+            .iter()
+            .map(|d| (d.leader_term, d.placement_record))
+            .collect();
+        let placement_results = self.log.append_placements(placement_inputs);
+
+        for (dispatch, append_res) in valid_dispatches.into_iter().zip(placement_results) {
+            let attempt = dispatch.placement_record.attempt;
+            let epoch = dispatch.placement_record.epoch;
+
+            match append_res {
                 PlacementAppendResult::Committed(outcome) => {
                     stage_trace::emit("placed", dispatch.job_id);
                     let should_send = {

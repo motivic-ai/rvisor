@@ -231,6 +231,27 @@ impl LogHandle {
         }
     }
 
+    fn map_embedded_placement_result(
+        res: Result<PlacementOutcome, LogError>,
+    ) -> PlacementAppendResult {
+        match res {
+            Ok(outcome) => PlacementAppendResult::Committed(outcome),
+            Err(err @ (LogError::JobNotLive(_) | LogError::JobNotFound(_))) => {
+                PlacementAppendResult::JobNotLive(err.to_string())
+            }
+            Err(err @ (LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. })) => {
+                PlacementAppendResult::LeaderTermMismatch(err.to_string())
+            }
+            Err(err @ LogError::StalePlacementEpoch { expected_min, .. }) => {
+                PlacementAppendResult::StaleEpoch {
+                    expected_min: Some(expected_min),
+                    message: err.to_string(),
+                }
+            }
+            Err(err) => PlacementAppendResult::Error(err.to_string()),
+        }
+    }
+
     /// Commit a [`PlacementRecord`] under strict `leader_term` fencing.
     pub fn append_placement(
         &self,
@@ -238,22 +259,9 @@ impl LogHandle {
         record: PlacementRecord,
     ) -> PlacementAppendResult {
         match self {
-            Self::Embedded(log) => match log.append_placement(leader_term, record) {
-                Ok(outcome) => PlacementAppendResult::Committed(outcome),
-                Err(err @ (LogError::JobNotLive(_) | LogError::JobNotFound(_))) => {
-                    PlacementAppendResult::JobNotLive(err.to_string())
-                }
-                Err(
-                    err @ (LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. }),
-                ) => PlacementAppendResult::LeaderTermMismatch(err.to_string()),
-                Err(err @ LogError::StalePlacementEpoch { expected_min, .. }) => {
-                    PlacementAppendResult::StaleEpoch {
-                        expected_min: Some(expected_min),
-                        message: err.to_string(),
-                    }
-                }
-                Err(err) => PlacementAppendResult::Error(err.to_string()),
-            },
+            Self::Embedded(log) => {
+                Self::map_embedded_placement_result(log.append_placement(leader_term, record))
+            }
             Self::Remote(remote) => {
                 match remote.with_client(&remote.ops_client, |c| {
                     c.append_placement(leader_term, record)
@@ -263,6 +271,28 @@ impl LogHandle {
                     Err(err) => PlacementAppendResult::Error(err.to_string()),
                 }
             }
+        }
+    }
+
+    /// Commit a batch of [`PlacementRecord`]s. Embedded logs group-commit the entire
+    /// batch in a single WAL sync; remote logs fall back to per-record RPCs.
+    pub fn append_placements(
+        &self,
+        items: Vec<(LeaderTerm, PlacementRecord)>,
+    ) -> Vec<PlacementAppendResult> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        match self {
+            Self::Embedded(log) => log
+                .append_placements(items)
+                .into_iter()
+                .map(Self::map_embedded_placement_result)
+                .collect(),
+            Self::Remote(_) => items
+                .into_iter()
+                .map(|(leader_term, record)| self.append_placement(leader_term, record))
+                .collect(),
         }
     }
 

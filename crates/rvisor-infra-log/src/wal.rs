@@ -12,6 +12,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Arc;
 
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId,
@@ -128,6 +130,9 @@ impl WalSink for File {
     }
 }
 
+#[cfg(test)]
+pub(crate) type SyncHook = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
 pub(crate) struct WalStorage<F: WalSink = File> {
     dir: PathBuf,
     shard_id: ShardId,
@@ -136,6 +141,8 @@ pub(crate) struct WalStorage<F: WalSink = File> {
     buf: Vec<u8>,
     file: F,
     committed_file_len: u64,
+    #[cfg(test)]
+    sync_hook: Option<SyncHook>,
 }
 
 impl WalStorage<File> {
@@ -192,6 +199,8 @@ impl WalStorage<File> {
                 buf: Vec::with_capacity(buf_cap),
                 file,
                 committed_file_len,
+                #[cfg(test)]
+                sync_hook: None,
             },
         })
     }
@@ -236,6 +245,19 @@ impl WalStorage<File> {
 }
 
 impl<F: WalSink> WalStorage<F> {
+    #[cfg(test)]
+    pub(crate) fn set_sync_hook(&mut self, hook: Option<SyncHook>) {
+        self.sync_hook = hook;
+    }
+
+    fn sync_data_file(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.sync_hook.as_ref() {
+            hook()?;
+        }
+        self.file.sink_sync_data()
+    }
+
     fn rollback_to_committed(&mut self) {
         let _ = self.file.sink_set_len(self.committed_file_len);
         let _ = self
@@ -254,7 +276,7 @@ impl<F: WalSink> WalStorage<F> {
                 if let Err(err) = self
                     .file
                     .sink_write_all(&frame[..len])
-                    .and_then(|()| self.file.sink_sync_data())
+                    .and_then(|()| self.sync_data_file())
                 {
                     self.rollback_to_committed();
                     return Err(LogError::Io(err));
@@ -283,6 +305,47 @@ impl<F: WalSink> WalStorage<F> {
         Ok(())
     }
 
+    /// Append a batch of records in one contiguous write and (under [`SyncMode::Always`])
+    /// a single `fdatasync`. On any write or sync error, rolls back the entire batch so no
+    /// partial suffix remains committed in the WAL.
+    pub(crate) fn append_batch(&mut self, records: &[WalRecord]) -> Result<(), LogError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if records.len() == 1 {
+            return self.append(&records[0]);
+        }
+        match self.sync_mode {
+            SyncMode::Always => {
+                if !self.buf.is_empty() {
+                    self.flush()?;
+                }
+                let mut encoded = Vec::with_capacity(records.len() * 128);
+                let mut frame = [0u8; STACK_FRAME_CAP];
+                for record in records {
+                    let len = encode_wal_frame(record, &mut frame)?;
+                    encoded.extend_from_slice(&frame[..len]);
+                }
+                if let Err(err) = self
+                    .file
+                    .sink_write_all(&encoded)
+                    .and_then(|()| self.sync_data_file())
+                {
+                    self.rollback_to_committed();
+                    return Err(LogError::Io(err));
+                }
+                self.committed_file_len += encoded.len() as u64;
+                Ok(())
+            }
+            SyncMode::Buffered => {
+                for record in records {
+                    self.append(record)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn flush(&mut self) -> Result<(), LogError> {
         if !self.buf.is_empty() {
             if let Err(err) = self.file.sink_write_all(&self.buf) {
@@ -300,14 +363,14 @@ impl<F: WalSink> WalStorage<F> {
             if let Err(err) = self
                 .file
                 .sink_write_all(&self.buf)
-                .and_then(|()| self.file.sink_sync_data())
+                .and_then(|()| self.sync_data_file())
             {
                 self.rollback_to_committed();
                 return Err(LogError::Io(err));
             }
             self.committed_file_len += self.buf.len() as u64;
             self.buf.clear();
-        } else if let Err(err) = self.file.sink_sync_data() {
+        } else if let Err(err) = self.sync_data_file() {
             return Err(LogError::Io(err));
         }
         Ok(())
@@ -773,6 +836,7 @@ mod tests {
             buf: Vec::new(),
             file: FaultFile::new(file),
             committed_file_len: WAL_HEADER_LEN as u64,
+            sync_hook: None,
         };
 
         // Record 1 commits cleanly.
@@ -826,6 +890,7 @@ mod tests {
             buf: Vec::with_capacity(48),
             file: FaultFile::new(file),
             committed_file_len: WAL_HEADER_LEN as u64,
+            sync_hook: None,
         };
 
         // Frame 1 buffers in memory without writing to disk yet.

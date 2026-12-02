@@ -26,7 +26,7 @@ use rvisor_protocol::{
 use crate::error::LogError;
 use crate::log::{
     CompactionStats, CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome,
-    ShardCapabilities, ShardLog, ShardStateMachineVersion,
+    ShardCapabilities, ShardLog, ShardStateMachineVersion, StagedBatch,
 };
 use crate::mtls::{
     LogMtlsConfig, LogMtlsConnector, LogMtlsError, LogMtlsListener, VerifiedLogPeer,
@@ -36,6 +36,9 @@ use crate::rpc::{
     read_control_frame, read_frame_after_magic, write_control_frame,
 };
 use crate::util::FastBuildHasher;
+#[cfg(test)]
+use crate::wal::SyncHook;
+use crate::wal::{WalPayload, WalStorage};
 
 const MAX_CONCURRENT_CLIENTS: usize = 128;
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
@@ -131,15 +134,135 @@ struct LogState {
     shutdown: bool,
 }
 
+enum WriteOp {
+    Create {
+        leader_term: Option<LeaderTerm>,
+        request: JobCreateRequest,
+        now_unix_ms: u64,
+    },
+    Placement {
+        leader_term: LeaderTerm,
+        record: PlacementRecord,
+    },
+    PlacementBatch {
+        items: Vec<(LeaderTerm, PlacementRecord)>,
+    },
+    Exit {
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    },
+}
+
+enum WriteOutput {
+    Create(Result<CreateOutcome, LogError>),
+    Placement(Result<PlacementOutcome, LogError>),
+    PlacementBatch(Vec<Result<PlacementOutcome, LogError>>),
+    Exit(Result<ExitOutcome, LogError>),
+}
+
+struct WriteCoord {
+    leader_active: bool,
+    next_id: u64,
+    queue: Vec<(u64, WriteOp)>,
+    completed: HashMap<u64, WriteOutput, FastBuildHasher>,
+}
+
 struct SharedInner {
     state: Mutex<LogState>,
+    wal: Mutex<Option<WalStorage>>,
+    write_coord: Mutex<WriteCoord>,
+    write_cv: Condvar,
     pending_cv: Condvar,
     ready_cv: Condvar,
+}
+
+fn clone_wal_io_error(err: &LogError) -> LogError {
+    match err {
+        LogError::Io(io_err) => LogError::Io(io::Error::new(io_err.kind(), io_err.to_string())),
+        other => LogError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+struct BatchLeaderGuard<'a> {
+    inner: &'a SharedInner,
+    pending_ids: Vec<(u64, u8)>,
+    disarmed: bool,
+}
+
+impl<'a> BatchLeaderGuard<'a> {
+    fn new(inner: &'a SharedInner, batch: &[(u64, WriteOp)]) -> Self {
+        let pending_ids = batch
+            .iter()
+            .map(|(id, op)| {
+                let kind = match op {
+                    WriteOp::Create { .. } => 0,
+                    WriteOp::Placement { .. } => 1,
+                    WriteOp::PlacementBatch { .. } => 2,
+                    WriteOp::Exit { .. } => 3,
+                };
+                (*id, kind)
+            })
+            .collect();
+        Self {
+            inner,
+            pending_ids,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for BatchLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut coord = self
+            .inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for &(id, kind) in &self.pending_ids {
+            let err = || LogError::Io(io::Error::other("group-commit leader panicked"));
+            let out = match kind {
+                0 => WriteOutput::Create(Err(err())),
+                1 => WriteOutput::Placement(Err(err())),
+                2 => WriteOutput::PlacementBatch(Vec::new()),
+                _ => WriteOutput::Exit(Err(err())),
+            };
+            coord.completed.insert(id, out);
+        }
+        coord.leader_active = false;
+        self.inner.write_cv.notify_all();
+    }
+}
+
+struct SoloLeaderGuard<'a> {
+    inner: &'a SharedInner,
+}
+
+impl Drop for SoloLeaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut coord = self
+            .inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        coord.leader_active = false;
+        self.inner.write_cv.notify_all();
+    }
 }
 
 /// Thread-safe, `Arc`-backed wrapper around [`ShardLog`] with condition-variable
 /// notifications for pending creates and job readiness, plus an ephemeral worker
 /// directory.
+///
+/// Durable writes coalesce through a leader-follower group-commit queue so WAL
+/// I/O and `fdatasync` execute outside `state` and never block concurrent readers.
 ///
 /// Embeddable directly inside `rvisor-infra-scheduler` (for colocated G1
 /// multiplexing) or served standalone via [`LogServer`].
@@ -150,7 +273,8 @@ pub struct SharedShardLog {
 
 impl SharedShardLog {
     /// Wrap a [`ShardLog`] for concurrent access and RPC serving.
-    pub fn new(log: ShardLog) -> Self {
+    pub fn new(mut log: ShardLog) -> Self {
+        let wal = log.take_wal();
         Self {
             inner: Arc::new(SharedInner {
                 state: Mutex::new(LogState {
@@ -159,9 +283,42 @@ impl SharedShardLog {
                     workers: HashMap::with_hasher(FastBuildHasher::new()),
                     shutdown: false,
                 }),
+                wal: Mutex::new(wal),
+                write_coord: Mutex::new(WriteCoord {
+                    leader_active: false,
+                    next_id: 1,
+                    queue: Vec::new(),
+                    completed: HashMap::with_hasher(FastBuildHasher::new()),
+                }),
+                write_cv: Condvar::new(),
                 pending_cv: Condvar::new(),
                 ready_cv: Condvar::new(),
             }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_sync_hook(&self, hook: Option<SyncHook>) {
+        let _solo = self.acquire_solo_write();
+        let mut wal = self.lock_wal();
+        if let Some(w) = wal.as_mut() {
+            w.set_sync_hook(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_queued_writes(&self, expected: usize) {
+        let mut coord = self
+            .inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while coord.queue.len() < expected {
+            coord = self
+                .inner
+                .write_cv
+                .wait(coord)
+                .unwrap_or_else(|p| p.into_inner());
         }
     }
 
@@ -189,6 +346,204 @@ impl SharedShardLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn lock_wal(&self) -> std::sync::MutexGuard<'_, Option<WalStorage>> {
+        self.inner
+            .wal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn acquire_solo_write(&self) -> SoloLeaderGuard<'_> {
+        let mut coord = self
+            .inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while coord.leader_active {
+            coord = self
+                .inner
+                .write_cv
+                .wait(coord)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        coord.leader_active = true;
+        drop(coord);
+        SoloLeaderGuard { inner: &self.inner }
+    }
+
+    fn submit_group_write(&self, op: WriteOp) -> WriteOutput {
+        let mut coord = self
+            .inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let my_id = coord.next_id;
+        coord.next_id = coord.next_id.wrapping_add(1);
+        coord.queue.push((my_id, op));
+        #[cfg(test)]
+        self.inner.write_cv.notify_all();
+
+        loop {
+            if let Some(out) = coord.completed.remove(&my_id) {
+                return out;
+            }
+            if !coord.leader_active {
+                coord.leader_active = true;
+                let batch = std::mem::take(&mut coord.queue);
+                drop(coord);
+
+                let mut guard = BatchLeaderGuard::new(&self.inner, &batch);
+                let results = self.execute_write_batch(batch);
+
+                let mut coord = self
+                    .inner
+                    .write_coord
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut my_out = None;
+                for (id, out) in results {
+                    if id == my_id {
+                        my_out = Some(out);
+                    } else {
+                        coord.completed.insert(id, out);
+                    }
+                }
+                coord.leader_active = false;
+                guard.disarm();
+                self.inner.write_cv.notify_all();
+                return my_out.expect("leader batch must contain its own request");
+            }
+            coord = self
+                .inner
+                .write_cv
+                .wait(coord)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn execute_write_batch(&self, batch: Vec<(u64, WriteOp)>) -> Vec<(u64, WriteOutput)> {
+        let mut wal_guard = self.lock_wal();
+
+        // Phase 1: Stage and validate all queued writes under a short `state` lock without
+        // mutating committed in-memory state.
+        let (mut staged_results, records) = {
+            let state = self.lock_state();
+            let mut staged = StagedBatch::new(&state.log);
+            let mut results = Vec::with_capacity(batch.len());
+
+            for (id, op) in batch {
+                let out = match op {
+                    WriteOp::Create {
+                        leader_term,
+                        request,
+                        now_unix_ms,
+                    } => WriteOutput::Create(
+                        staged
+                            .stage_create(leader_term, request, now_unix_ms)
+                            .map(|(outcome, _)| outcome),
+                    ),
+                    WriteOp::Placement {
+                        leader_term,
+                        record,
+                    } => WriteOutput::Placement(
+                        staged
+                            .stage_placement(leader_term, record)
+                            .map(|(outcome, _)| outcome),
+                    ),
+                    WriteOp::PlacementBatch { items } => {
+                        let mut outs = Vec::with_capacity(items.len());
+                        for (leader_term, record) in items {
+                            outs.push(
+                                staged
+                                    .stage_placement(leader_term, record)
+                                    .map(|(outcome, _)| outcome),
+                            );
+                        }
+                        WriteOutput::PlacementBatch(outs)
+                    }
+                    WriteOp::Exit {
+                        leader_term,
+                        record,
+                        result,
+                    } => WriteOutput::Exit(
+                        staged
+                            .stage_exit_with_result(leader_term, record, result)
+                            .map(|(outcome, _)| outcome),
+                    ),
+                };
+                results.push((id, out));
+            }
+            (results, staged.into_records())
+        };
+
+        // Phase 2: Persist all staged WAL records in one write + single `fdatasync`
+        // WITHOUT holding `state`, so concurrent readers never stall on disk I/O.
+        if !records.is_empty()
+            && let Some(wal) = wal_guard.as_mut()
+            && let Err(io_err) = wal.append_batch(&records)
+        {
+            for (_, out) in &mut staged_results {
+                match out {
+                    WriteOutput::Create(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
+                    WriteOutput::Placement(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
+                    WriteOutput::PlacementBatch(items) => {
+                        for item in items {
+                            if item.is_ok() {
+                                *item = Err(clone_wal_io_error(&io_err));
+                            }
+                        }
+                    }
+                    WriteOutput::Exit(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
+                    _ => {}
+                }
+            }
+            return staged_results;
+        }
+
+        // Phase 3: Apply the durable records to in-memory `ShardLog` under a short `state`
+        // lock and wake long-poll waiters.
+        if !records.is_empty() {
+            let mut guard = self.lock_state();
+            let mut notify_pending = false;
+            let mut notify_ready = false;
+            for record in &records {
+                guard.log.apply_wal_record_committed(record);
+                match &record.payload {
+                    WalPayload::Create {
+                        assigned_job_id, ..
+                    } => {
+                        guard.readiness.remove(&assigned_job_id.sequence);
+                        notify_pending = true;
+                    }
+                    WalPayload::Placement(rec) => {
+                        if rec.kind == PlacementKind::Assigned {
+                            let stale_readiness = guard
+                                .readiness
+                                .get(&rec.job_id.sequence)
+                                .is_some_and(|r| r.attempt != rec.attempt || r.epoch != rec.epoch);
+                            if stale_readiness {
+                                guard.readiness.remove(&rec.job_id.sequence);
+                            }
+                            notify_ready = true;
+                        }
+                    }
+                    WalPayload::Exit { .. } => {
+                        notify_ready = true;
+                    }
+                    _ => {}
+                }
+            }
+            if notify_pending {
+                self.inner.pending_cv.notify_all();
+            }
+            if notify_ready {
+                self.inner.ready_cv.notify_all();
+            }
+        }
+
+        staged_results
+    }
+
     /// Return `(shard_id, leader_term, log_index)`.
     pub fn ping(&self) -> (ShardId, LeaderTerm, u64) {
         let guard = self.lock_state();
@@ -209,22 +564,53 @@ impl SharedShardLog {
         &self,
         new_term: LeaderTerm,
     ) -> Result<Vec<PlacementRecord>, LogError> {
-        self.lock_state().log.advance_leader_term(new_term)
+        let _solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        let rec = self.lock_state().log.prepare_term_advance(new_term)?;
+        if let Some(wal) = wal_guard.as_mut() {
+            wal.append(&rec)?;
+        }
+        let aborted = self
+            .lock_state()
+            .log
+            .apply_term_advance_committed(rec.log_index, new_term);
+        Ok(aborted)
     }
 
     /// Flush buffered WAL writes to the OS page cache.
     pub fn flush(&self) -> Result<(), LogError> {
-        self.lock_state().log.flush()
+        let _solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_mut() {
+            wal.flush()?;
+        }
+        Ok(())
     }
 
     /// Flush and `fdatasync` buffered WAL writes.
     pub fn sync(&self) -> Result<(), LogError> {
-        self.lock_state().log.sync()
+        let _solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_mut() {
+            wal.sync()?;
+        }
+        Ok(())
     }
 
     /// Compact the shard log at `now_unix_ms`.
     pub fn compact(&self, now_unix_ms: u64) -> Result<CompactionStats, LogError> {
-        self.lock_state().log.compact(now_unix_ms)
+        let _solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        if wal_guard.is_some() {
+            let (snapshot_bytes, term) = self
+                .lock_state()
+                .log
+                .prepare_compact_snapshot(now_unix_ms)?;
+            if let Some(wal) = wal_guard.as_mut() {
+                wal.write_snapshot_and_rotate(&snapshot_bytes, term)?;
+            }
+        }
+        Ok(self.lock_state().log.finish_compact(now_unix_ms))
     }
 
     /// Append a create or resume request.
@@ -238,14 +624,14 @@ impl SharedShardLog {
         request: JobCreateRequest,
         now_unix_ms: u64,
     ) -> Result<CreateOutcome, LogError> {
-        let mut guard = self.lock_state();
-        let term = leader_term.unwrap_or_else(|| guard.log.leader_term());
-        let outcome = guard.log.append_create(term, request, now_unix_ms)?;
-        if !outcome.deduplicated {
-            guard.readiness.remove(&outcome.job_id.sequence);
-            self.inner.pending_cv.notify_all();
+        match self.submit_group_write(WriteOp::Create {
+            leader_term,
+            request,
+            now_unix_ms,
+        }) {
+            WriteOutput::Create(res) => res,
+            _ => unreachable!("Create op always yields Create output"),
         }
-        Ok(outcome)
     }
 
     /// Commit a [`PlacementRecord`] under strict `leader_term` fencing.
@@ -254,19 +640,27 @@ impl SharedShardLog {
         leader_term: LeaderTerm,
         record: PlacementRecord,
     ) -> Result<PlacementOutcome, LogError> {
-        let mut guard = self.lock_state();
-        let outcome = guard.log.append_placement(leader_term, record)?;
-        if record.kind == PlacementKind::Assigned {
-            let stale_readiness = guard
-                .readiness
-                .get(&record.job_id.sequence)
-                .is_some_and(|r| r.attempt != record.attempt || r.epoch != record.epoch);
-            if stale_readiness {
-                guard.readiness.remove(&record.job_id.sequence);
-            }
-            self.inner.ready_cv.notify_all();
+        match self.submit_group_write(WriteOp::Placement {
+            leader_term,
+            record,
+        }) {
+            WriteOutput::Placement(res) => res,
+            _ => unreachable!("Placement op always yields Placement output"),
         }
-        Ok(outcome)
+    }
+
+    /// Commit a batch of [`PlacementRecord`]s in a single group-commit WAL sync.
+    pub fn append_placements(
+        &self,
+        items: Vec<(LeaderTerm, PlacementRecord)>,
+    ) -> Vec<Result<PlacementOutcome, LogError>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        match self.submit_group_write(WriteOp::PlacementBatch { items }) {
+            WriteOutput::PlacementBatch(res) => res,
+            _ => unreachable!("PlacementBatch op always yields PlacementBatch output"),
+        }
     }
 
     /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
@@ -286,14 +680,14 @@ impl SharedShardLog {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<ExitOutcome, LogError> {
-        let mut guard = self.lock_state();
-        let outcome = guard
-            .log
-            .append_exit_with_result(leader_term, record, result)?;
-        if matches!(outcome, ExitOutcome::Recorded { .. }) {
-            self.inner.ready_cv.notify_all();
+        match self.submit_group_write(WriteOp::Exit {
+            leader_term,
+            record,
+            result,
+        }) {
+            WriteOutput::Exit(res) => res,
+            _ => unreachable!("Exit op always yields Exit output"),
         }
-        Ok(outcome)
     }
 
     /// Long-poll for pending create/resume items committed with `log_index > after_log_index`.
@@ -508,12 +902,23 @@ impl SharedShardLog {
 
     /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant (idempotent).
     pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), LogError> {
-        let mut guard = self.lock_state();
-        let term = guard.log.leader_term();
-        guard
-            .log
-            .record_manifest_owner(term, job_id, manifest)
-            .map(|_| ())
+        let _solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        let rec = {
+            let guard = self.lock_state();
+            let term = guard.log.leader_term();
+            guard
+                .log
+                .prepare_record_manifest_owner(term, job_id, manifest)?
+        };
+        let Some(rec) = rec else {
+            return Ok(());
+        };
+        if let Some(wal) = wal_guard.as_mut() {
+            wal.append(&rec)?;
+        }
+        self.lock_state().log.apply_wal_record_committed(&rec);
+        Ok(())
     }
 
     /// Remove `(tenant_id, manifest)` ownership and clear `last_snapshot` on matching jobs
@@ -524,9 +929,23 @@ impl SharedShardLog {
         tenant_id: TenantId,
         manifest: Digest,
     ) -> Result<bool, LogError> {
-        let mut guard = self.lock_state();
-        let term = guard.log.leader_term();
-        guard.log.remove_manifest_owner(term, tenant_id, manifest)
+        let _solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        let rec = {
+            let guard = self.lock_state();
+            let term = guard.log.leader_term();
+            guard
+                .log
+                .prepare_remove_manifest_owner(term, tenant_id, manifest)?
+        };
+        let Some(rec) = rec else {
+            return Ok(false);
+        };
+        if let Some(wal) = wal_guard.as_mut() {
+            wal.append(&rec)?;
+        }
+        self.lock_state().log.apply_wal_record_committed(&rec);
+        Ok(true)
     }
 
     /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
@@ -541,6 +960,7 @@ impl SharedShardLog {
 
     /// Update the shard's effective state-machine version.
     pub fn set_state_machine_version(&self, version: ShardStateMachineVersion) {
+        let _solo = self.acquire_solo_write();
         self.lock_state().log.set_state_machine_version(version);
     }
 
@@ -1714,4 +2134,318 @@ pub fn probe_shard_capabilities(addr: impl ToSocketAddrs, timeout: Duration) -> 
     client
         .get_shard_capabilities()
         .unwrap_or(ShardCapabilities::V1)
+}
+
+#[cfg(test)]
+mod group_commit_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use rvisor_protocol::{
+        AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
+        HashAlgorithm, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm,
+        PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
+    };
+
+    use super::*;
+    use crate::ShardLog;
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempWalDir(PathBuf);
+
+    impl TempWalDir {
+        fn new(label: &str) -> Self {
+            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("rvisor-log-gc-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp wal dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempWalDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_durable_shard_log(dir: &TempWalDir) -> ShardLog {
+        ShardLog::open(&dir.0, 0, LeaderTerm(1)).expect("open durable shard log")
+    }
+
+    fn make_create(req_byte: u8) -> JobCreateRequest {
+        JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 1,
+            tenant_id: 1,
+            request_id: [req_byte; 16],
+            manifest_digest: [0x11; 32],
+            spec_digest: [0x22; 32],
+            cpu_millis: 500,
+            memory_mib: 256,
+            deadline_unix_ms: 100_000,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Stop,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint {
+                worker_id: 0,
+                az_id: 0,
+                region_id: 0,
+                flags: 0,
+            },
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+        }
+    }
+
+    #[test]
+    fn readers_do_not_block_on_wal_sync_and_see_no_uncommitted_write() {
+        let dir = TempWalDir::new("readers");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let writer_log = shared.clone();
+        let writer = std::thread::spawn(move || {
+            writer_log
+                .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+                .expect("append_create")
+        });
+
+        // Wait until the writer is deterministically inside WAL fdatasync.
+        enter.wait();
+
+        // Reads must complete without blocking on the in-flight WAL sync and must not
+        // observe the uncommitted job.
+        let (shard_id, term, committed_index) = shared.ping();
+        assert_eq!(shard_id, 0);
+        assert_eq!(term, LeaderTerm(1));
+        assert_eq!(committed_index, 0);
+        assert!(shared.list_jobs().is_empty());
+        assert!(shared.list_workers().is_empty());
+        assert!(shared.query_job(JobId::new(0, 1)).create_request.is_none());
+
+        // Let the WAL sync finish; the job becomes visible only after commit.
+        release.wait();
+        let outcome = writer.join().expect("writer thread");
+        assert!(!outcome.deduplicated);
+        assert!(shared.query_job(outcome.job_id).create_request.is_some());
+        assert_eq!(shared.list_jobs().len(), 1);
+    }
+
+    #[test]
+    fn concurrent_writes_coalesce_into_single_wal_sync() {
+        let dir = TempWalDir::new("coalesce");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        // Pre-create three jobs so concurrent placements and an exit can share the batch.
+        let seed_a = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed_a")
+            .job_id;
+        let seed_b = shared
+            .append_create(Some(LeaderTerm(1)), make_create(2), 100)
+            .expect("seed_b")
+            .job_id;
+        let seed_c = shared
+            .append_create(Some(LeaderTerm(1)), make_create(3), 100)
+            .expect("seed_c")
+            .job_id;
+        shared
+            .append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(seed_c, 3, Attempt(1), PlacementEpoch(1), 1, 1),
+            )
+            .expect("seed_c placement");
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            let n = sync_calls_hook.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        // Start leader write #1 and hold it inside fdatasync.
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        // Enqueue 5 concurrent writers while leader #1 is syncing:
+        // - 2 distinct creates + 1 duplicate request_id create (same-batch dedup)
+        // - 1 batched append_placements covering seed_a and seed_b
+        // - 1 append_exit_with_result for seed_c
+        let mut create_handles = Vec::new();
+        for req_byte in [11u8, 12u8, 12u8] {
+            let log = shared.clone();
+            create_handles.push(std::thread::spawn(move || {
+                log.append_create(Some(LeaderTerm(1)), make_create(req_byte), 201)
+                    .expect("follower create")
+            }));
+        }
+        let place_log = shared.clone();
+        let place_handle = std::thread::spawn(move || {
+            place_log.append_placements(vec![
+                (
+                    LeaderTerm(1),
+                    PlacementRecord::assigned(seed_a, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+                ),
+                (
+                    LeaderTerm(1),
+                    PlacementRecord::assigned(seed_b, 2, Attempt(1), PlacementEpoch(1), 1, 1),
+                ),
+            ])
+        });
+        let exit_log = shared.clone();
+        let exit_handle = std::thread::spawn(move || {
+            exit_log
+                .append_exit_with_result(
+                    LeaderTerm(1),
+                    ExitRecord {
+                        record_version: RECORD_VERSION,
+                        job_id: seed_c,
+                        reason: ExitReason::Exited,
+                        worker_id: 3,
+                        epoch: PlacementEpoch(1),
+                        attempt: Attempt(1),
+                        exit_code: 0,
+                        exited_at_unix_ms: 250,
+                    },
+                    None,
+                )
+                .expect("follower exit")
+        });
+
+        // Deterministically wait until all 5 concurrent writers are queued behind leader #1.
+        shared.wait_for_queued_writes(5);
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let create_outs: Vec<_> = create_handles
+            .into_iter()
+            .map(|h| h.join().expect("create join"))
+            .collect();
+        let place_outs = place_handle.join().expect("place join");
+        let exit_out = exit_handle.join().expect("exit join");
+
+        // All 5 concurrent writers must have coalesced into ONE WAL sync (total = 2).
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(create_outs[1].job_id, create_outs[2].job_id);
+        assert!(create_outs[1].deduplicated ^ create_outs[2].deduplicated);
+        assert_eq!(place_outs.len(), 2);
+        assert!(place_outs.iter().all(|r| r.is_ok()));
+        assert!(matches!(exit_out, ExitOutcome::Recorded { .. }));
+
+        // Reopen WAL from disk and verify every record replayed cleanly.
+        drop(shared);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert_eq!(reopened.list_jobs().len(), 6);
+        assert!(reopened.query_job(seed_a).placement.is_some());
+        assert!(reopened.query_job(seed_b).placement.is_some());
+        assert!(reopened.query_job(seed_c).exit.is_some());
+    }
+
+    #[test]
+    fn wal_sync_failure_rolls_back_entire_group_commit_batch() {
+        let dir = TempWalDir::new("rollback");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            match sync_calls_hook.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    enter_hook.wait();
+                    release_hook.wait();
+                    Ok(())
+                }
+                1 => Err(std::io::Error::other("injected sync failure")),
+                _ => Ok(()),
+            }
+        })));
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+                .expect("leader create must succeed")
+        });
+        enter.wait();
+
+        let mut followers = Vec::new();
+        for req_byte in [2u8, 3u8, 3u8] {
+            let log = shared.clone();
+            followers.push(std::thread::spawn(move || {
+                log.append_create(Some(LeaderTerm(1)), make_create(req_byte), 101)
+            }));
+        }
+        shared.wait_for_queued_writes(3);
+        release.wait();
+
+        let leader_out = leader.join().expect("leader join");
+        for handle in followers {
+            let res = handle.join().expect("follower join");
+            assert!(
+                matches!(res, Err(LogError::Io(_))),
+                "expected Io error on failed batch, got {res:?}"
+            );
+        }
+
+        // Only leader's job is committed in memory; failed batch did not leak.
+        let jobs = shared.list_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, leader_out.job_id);
+
+        // Subsequent writes succeed cleanly after WAL rollback, and reopening matches.
+        let after = shared
+            .append_create(Some(LeaderTerm(1)), make_create(2), 102)
+            .expect("retry after failed batch");
+        assert!(!after.deduplicated);
+        assert_ne!(after.job_id, leader_out.job_id);
+
+        drop(shared);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert_eq!(reopened.list_jobs().len(), 2);
+    }
 }
