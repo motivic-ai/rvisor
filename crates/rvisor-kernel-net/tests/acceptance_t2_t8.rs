@@ -24,7 +24,7 @@ use std::thread;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{AF_INET, AF_INET6, MsgFlags, Readiness, SandboxEpoch, net_errno};
-use rvisor_kernel_net::addr::{DEFAULT_LOCAL_IPV4, SandboxId, SandboxNetworkIdentity};
+use rvisor_kernel_net::addr::{DEFAULT_LOCAL_IPV4, JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::nat::{
     DomainPolicy, EgressPortBlock, NatOutcome, NatTable, NatTableSnapshot,
     build_test_tls_client_hello,
@@ -729,7 +729,7 @@ fn t8_hazard_b_f5_4_clone_resets_active_tcp_preserves_listeners_and_wakes_epoll(
     // Snapshot template & clone into new sandbox ID!
     let snap = net.stack.snapshot_durable();
     let clone = NetStack::restore_snapshot(&snap, net.stack.config()).unwrap();
-    let new_id = SandboxId::new(2, 999);
+    let new_id = JobId::new(2, 999);
     let (reset_count, clone_wakes) = clone.on_clone(new_id);
     assert!(clone.guardrail().lock().unwrap().is_enabled());
     assert!(
@@ -751,7 +751,7 @@ fn t8_hazard_b_f5_4_clone_resets_active_tcp_preserves_listeners_and_wakes_epoll(
 
     // Identity renumbered: new IPv6 & MAC, same local IPv4, bumped sandbox_epoch!
     let new_identity = clone.identity();
-    assert_eq!(new_identity.sandbox_id, new_id);
+    assert_eq!(new_identity.job_id, new_id);
     assert_ne!(new_identity.ipv6_addr, orig_identity.ipv6_addr);
     assert_ne!(new_identity.mac, orig_identity.mac);
     assert_eq!(new_identity.local_ipv4, DEFAULT_LOCAL_IPV4);
@@ -1069,5 +1069,5 @@ fn t2_multicore_sharded_dataplane_stress_no_deadlocks() {
     }
     assert_eq!(engine.total_live_connections(), 64);
     let _ = SandboxEpoch(1);
-    let _ = SandboxNetworkIdentity::new_default(SandboxId::new(1, 1));
+    let _ = SandboxNetworkIdentity::new_default(JobId::new(1, 1));
 }

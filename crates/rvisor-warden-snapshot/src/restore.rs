@@ -1611,11 +1611,13 @@ fn restore_shared_anon_extent(
     for entry in tree.lookup_range(oid, 0, total_pages)? {
         let records = lineage.clean_pages.entry(oid).or_default();
         for p in 0..entry.page_count {
+            let logical_page = entry.page_start + u64::from(p);
+            let ext_page = slice.start_page + (logical_page as u32);
             records.insert(
-                entry.page_start + u64::from(p),
+                logical_page,
                 crate::capture::CleanPageRecord {
-                    extent_id: None,
-                    extent_page: 0,
+                    extent_id: Some(slice.extent),
+                    extent_page: ext_page,
                     backing: entry.backing.subslice_pages(p, 1)?,
                 },
             );
@@ -1672,6 +1674,9 @@ fn restore_shared_anon_extent(
         }
     }
 
+    // Safe without synchronization: `slice` is freshly allocated and not yet
+    // mapped into any address space, and no guest or snapshot drain runs during restore.
+    pool.clear_slice_dirty(slice)?;
     Ok(slice)
 }
 
