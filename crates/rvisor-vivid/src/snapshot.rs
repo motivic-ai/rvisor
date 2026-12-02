@@ -1,5 +1,6 @@
 //! Versioned binary encoding and decoding for Vivid machine state.
 
+use crate::agent_channel::AgentChannelConfig;
 use crate::block::MIN_QUEUE_SIZE;
 use crate::error::Error;
 use crate::mem::GuestAddress;
@@ -9,7 +10,7 @@ use crate::serial::Serial8250State;
 
 const SNAPSHOT_VERSION: u32 = 1;
 
-const MAX_SNAPSHOT_TRANSPORTS: usize = 2;
+const MAX_SNAPSHOT_TRANSPORTS: usize = 3;
 const MAX_SNAPSHOT_QUEUES: usize = 2;
 const QUEUE_ENCODED_BYTES: usize = 34;
 
@@ -28,6 +29,7 @@ pub(crate) struct MachineSnapshotConfig {
     pub console_input_capacity: usize,
     pub console_input_queue_size: u16,
     pub root_disk: Option<RootDiskSnapshotConfig>,
+    pub agent_channel: Option<AgentChannelConfig>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +73,11 @@ fn encode_config_section(cfg: &MachineSnapshotConfig) -> Result<Vec<u8>, Error> 
             out.push(u8::from(disk.read_only));
             out.extend_from_slice(&disk.queue_size.to_le_bytes());
         }
+    }
+    // Omit when disabled so snapshots without an agent channel remain byte-identical to v1.
+    if let Some(ac) = cfg.agent_channel {
+        out.push(1);
+        out.extend_from_slice(&ac.input_queue_size.to_le_bytes());
     }
     Ok(out)
 }
@@ -207,6 +214,10 @@ impl<'a> Reader<'a> {
         self.read_exact(len)
     }
 
+    fn has_remaining(&self) -> bool {
+        self.pos < self.buf.len()
+    }
+
     fn finish(self, msg: &'static str) -> Result<(), Error> {
         if self.pos != self.buf.len() {
             return Err(Error::SnapshotMalformed(msg));
@@ -258,6 +269,26 @@ fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotC
     } else {
         None
     };
+    let agent_channel = if r.has_remaining() {
+        let enabled = r.read_bool("invalid has_agent_channel flag")?;
+        if !enabled {
+            return Err(Error::SnapshotMalformed(
+                "non-canonical disabled agent_channel flag",
+            ));
+        }
+        let input_queue_size = r.read_u16()?;
+        if input_queue_size < 2
+            || !input_queue_size.is_power_of_two()
+            || input_queue_size > crate::console::QUEUE_MAX_SIZE
+        {
+            return Err(Error::SnapshotMalformed(
+                "invalid agent channel input queue size",
+            ));
+        }
+        Some(AgentChannelConfig { input_queue_size })
+    } else {
+        None
+    };
     r.finish("trailing bytes in machine config section")?;
     Ok(MachineSnapshotConfig {
         ram_bytes,
@@ -266,6 +297,7 @@ fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotC
         console_input_capacity,
         console_input_queue_size,
         root_disk,
+        agent_channel,
     })
 }
 
@@ -388,7 +420,8 @@ pub(crate) fn decode_snapshot<'a>(
     r.finish("trailing bytes after snapshot sections")?;
 
     let config = decode_config_section(cfg_sec, max_vcpus)?;
-    let expected_transports = if config.root_disk.is_some() { 2 } else { 1 };
+    let expected_transports =
+        1 + usize::from(config.root_disk.is_some()) + usize::from(config.agent_channel.is_some());
     let devices = decode_devices_section(dev_sec, expected_transports)?;
 
     Ok(DecodedSnapshot {
@@ -425,9 +458,9 @@ pub(crate) fn check_config_match(
         });
     }
     match (stored.root_disk, target.root_disk) {
-        (None, None) => Ok(()),
+        (None, None) => {}
         (Some(_), None) | (None, Some(_)) => {
-            Err(Error::SnapshotConfigMismatch { field: "root_disk" })
+            return Err(Error::SnapshotConfigMismatch { field: "root_disk" });
         }
         (Some(s), Some(t)) => {
             if s.sectors != t.sectors {
@@ -443,6 +476,19 @@ pub(crate) fn check_config_match(
             if s.queue_size != t.queue_size {
                 return Err(Error::SnapshotConfigMismatch {
                     field: "root_disk.queue_size",
+                });
+            }
+        }
+    }
+    match (stored.agent_channel, target.agent_channel) {
+        (None, None) => Ok(()),
+        (Some(_), None) | (None, Some(_)) => Err(Error::SnapshotConfigMismatch {
+            field: "agent_channel",
+        }),
+        (Some(s), Some(t)) => {
+            if s.input_queue_size != t.input_queue_size {
+                return Err(Error::SnapshotConfigMismatch {
+                    field: "agent_channel.input_queue_size",
                 });
             }
             Ok(())
@@ -483,6 +529,7 @@ mod tests {
                 read_only: true,
                 queue_size: 64,
             }),
+            agent_channel: None,
         };
         let platform_cfg = b"RVXC0001\x02\x00\x00\x00".to_vec();
         let isa = vec![0xaa, 0xbb, 0xcc, 0xdd];
@@ -862,6 +909,94 @@ mod tests {
             let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
                 .expect("valid console_input_queue_size");
             assert_eq!(decoded.config.console_input_queue_size, good);
+        }
+    }
+
+    #[test]
+    fn snapshot_codec_round_trips_with_agent_channel_and_checks_config() {
+        let (mut cfg, platform_cfg, isa, mut devices) = sample_with_disk();
+        let agent_transport = devices.transports[0].clone();
+        cfg.agent_channel = Some(AgentChannelConfig {
+            input_queue_size: 32,
+        });
+        devices.transports.push(agent_transport);
+
+        let blob = encode_snapshot(
+            HostArch::SNAPSHOT_MAGIC,
+            &cfg,
+            &platform_cfg,
+            &isa,
+            &devices,
+        )
+        .expect("encode with agent");
+        let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
+            .expect("decode with agent");
+        assert_eq!(decoded.config, cfg);
+        assert_eq!(decoded.devices, devices);
+
+        let mut no_agent = cfg;
+        no_agent.agent_channel = None;
+        assert_eq!(
+            check_config_match(&cfg, &no_agent),
+            Err(Error::SnapshotConfigMismatch {
+                field: "agent_channel"
+            })
+        );
+        assert_eq!(
+            check_config_match(&no_agent, &cfg),
+            Err(Error::SnapshotConfigMismatch {
+                field: "agent_channel"
+            })
+        );
+
+        let mut other_q = cfg;
+        other_q.agent_channel = Some(AgentChannelConfig {
+            input_queue_size: 16,
+        });
+        assert_eq!(
+            check_config_match(&cfg, &other_q),
+            Err(Error::SnapshotConfigMismatch {
+                field: "agent_channel.input_queue_size"
+            })
+        );
+
+        // Without root disk, agent channel is the second transport.
+        let mut no_disk_cfg = cfg;
+        no_disk_cfg.root_disk = None;
+        let mut no_disk_devs = devices.clone();
+        no_disk_devs.transports.remove(1);
+        let blob2 = encode_snapshot(
+            HostArch::SNAPSHOT_MAGIC,
+            &no_disk_cfg,
+            &platform_cfg,
+            &isa,
+            &no_disk_devs,
+        )
+        .expect("encode no disk with agent");
+        let decoded2 = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob2)
+            .expect("decode no disk with agent");
+        assert_eq!(decoded2.config, no_disk_cfg);
+        assert_eq!(decoded2.devices, no_disk_devs);
+
+        for bad in [0u16, 1, 3, 257, u16::MAX] {
+            let mut bad_cfg = cfg;
+            bad_cfg.agent_channel = Some(AgentChannelConfig {
+                input_queue_size: bad,
+            });
+            let bad_blob = encode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                &bad_cfg,
+                &platform_cfg,
+                &isa,
+                &devices,
+            )
+            .expect("encode");
+            assert_eq!(
+                decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &bad_blob),
+                Err(Error::SnapshotMalformed(
+                    "invalid agent channel input queue size"
+                ))
+            );
         }
     }
 }

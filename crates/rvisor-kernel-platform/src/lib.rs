@@ -40,8 +40,9 @@ pub use ptrace::PtracePlatform;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub use kvm::{
-    DirtyPage, EventFd, GuestRam, Kicker, Kvm, Machine, MachineArch, SystemEvent, VcpuFd, Vm,
-    VmExit, dirty_page_bytes,
+    DirtyPage, EventFd, GuestRam, Kicker, Kvm, Machine, MachineArch, MissingWatch, POLLERR,
+    POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SystemEvent, VcpuFd, Vm, VmExit, dirty_page_bytes,
+    poll_fds,
 };
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

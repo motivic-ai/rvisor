@@ -5157,3 +5157,388 @@ fn systrap_arm64_reset_vcpu_concurrent_shared_private_and_space_churn() {
         .expect("destroy shared space");
     host.release_region(mem.id).expect("release mem");
 }
+
+fn parse_stub_maps(pid: i32) -> Vec<(u64, u64, String)> {
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).expect("read stub maps");
+    maps.lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let (lo_hex, hi_hex) = cols.next()?.split_once('-')?;
+            let perms = cols.next()?.to_owned();
+            let lo = u64::from_str_radix(lo_hex, 16).ok()?;
+            let hi = u64::from_str_radix(hi_hex, 16).ok()?;
+            Some((lo, hi, perms))
+        })
+        .collect()
+}
+
+fn assert_maps_range_perms(entries: &[(u64, u64, String)], start: u64, end: u64, want_perms: &str) {
+    let mut cursor = start;
+    for (lo, hi, perms) in entries {
+        if *hi <= start || *lo >= end {
+            continue;
+        }
+        assert_eq!(
+            perms, want_perms,
+            "unexpected perms {perms} for [{lo:#x}, {hi:#x}) inside [{start:#x}, {end:#x})"
+        );
+        assert!(
+            *lo <= cursor,
+            "gap in stub maps at {cursor:#x} before [{lo:#x}, {hi:#x})"
+        );
+        cursor = cursor.max((*hi).min(end));
+    }
+    assert_eq!(
+        cursor, end,
+        "incomplete stub maps coverage for [{start:#x}, {end:#x}): reached {cursor:#x}"
+    );
+}
+
+#[test]
+fn systrap_arm64_unmap_multi_gib_sparse_mappings_across_chunk_boundaries() {
+    let _fds = fd_shared();
+    const CHUNK: u64 = 64 * 1024 * 1024;
+    const RANGE_START: u64 = 0x1000_0000;
+    const RANGE_LEN: u64 = 2 * 1024 * 1024 * 1024 + 3 * PAGE_SIZE;
+    const RANGE_END: u64 = RANGE_START + RANGE_LEN;
+    const BELOW_VA: u64 = RANGE_START - PAGE_SIZE;
+    const ABOVE_VA: u64 = RANGE_END;
+    const CODE_VA: u64 = 0x0040_0000;
+    const STACK_VA: u64 = 0x0041_0000;
+    const MAGIC_BELOW: u64 = 0x1122_3344_5566_7788;
+    const MAGIC_ABOVE: u64 = 0x8877_6655_4433_2211;
+    const MAGIC_INSIDE: u64 = 0xCAFE_BABE_DEAD_BEEF;
+
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat =
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("SeccompTrapPlatform");
+    let space = plat.new_address_space().expect("new_address_space");
+    let stub_pid = plat.stub_pid(space).expect("stub_pid");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_reg = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("code_reg");
+    write_region_insns(
+        code_reg.base,
+        0,
+        &[INSN_LDR_X1_X0, INSN_MOV_X8_GETPID, INSN_SVC0],
+    );
+    map_backing(
+        &plat,
+        space,
+        CODE_VA,
+        code_reg.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    map_backing(
+        &plat,
+        space,
+        STACK_VA,
+        code_reg.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+
+    let guard_reg = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("guard_reg");
+    write_region_bytes(guard_reg.base, 0, &MAGIC_BELOW.to_le_bytes());
+    write_region_bytes(
+        guard_reg.base,
+        PAGE_SIZE as usize,
+        &MAGIC_ABOVE.to_le_bytes(),
+    );
+    map_backing(
+        &plat,
+        space,
+        BELOW_VA,
+        guard_reg.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    )
+    .expect("map below guard");
+    map_backing(
+        &plat,
+        space,
+        ABOVE_VA,
+        guard_reg.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ,
+    )
+    .expect("map above guard");
+
+    let small_reg = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("small_reg");
+    write_region_bytes(small_reg.base, 0, &MAGIC_INSIDE.to_le_bytes());
+    write_region_bytes(
+        small_reg.base,
+        PAGE_SIZE as usize,
+        &MAGIC_INSIDE.to_le_bytes(),
+    );
+
+    // Map start edge, trailing partial-piece end edge, 2-page mappings straddling 64 MiB chunk
+    // boundaries, and 256 small mappings spread across the full 2 GiB+ range with gaps.
+    map_backing(
+        &plat,
+        space,
+        RANGE_START,
+        small_reg.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    )
+    .expect("map start edge");
+    map_backing(
+        &plat,
+        space,
+        RANGE_END - PAGE_SIZE,
+        small_reg.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    )
+    .expect("map end edge");
+    for k in [1u64, 2, 16, 31] {
+        let straddle = RANGE_START + k * CHUNK - PAGE_SIZE;
+        map_backing(
+            &plat,
+            space,
+            straddle,
+            small_reg.id,
+            0,
+            2 * PAGE_SIZE,
+            Prot::READ,
+        )
+        .expect("map boundary straddler");
+    }
+    for i in 0u64..256 {
+        let va = RANGE_START + i * (8 * 1024 * 1024) + 4 * PAGE_SIZE;
+        map_backing(&plat, space, va, small_reg.id, 0, PAGE_SIZE, Prot::READ)
+            .expect("map sparse page");
+    }
+
+    let before_entries = parse_stub_maps(stub_pid);
+    let inside_before = before_entries
+        .iter()
+        .filter(|(lo, hi, _)| *lo < RANGE_END && *hi > RANGE_START)
+        .count();
+    assert!(
+        inside_before >= 260,
+        "expected >= 260 stub mappings inside range before unmap, got {inside_before}"
+    );
+
+    let run_read = |addr: u64| {
+        let mut regs = Arm64::init_user_regs(CODE_VA, STACK_VA + PAGE_SIZE);
+        regs.pt.x[0] = addr;
+        let exit = plat.run(vcpu, space, &mut regs).expect("run guest read");
+        (exit, regs.pt.x[1])
+    };
+
+    assert_eq!(run_read(BELOW_VA), (Exit::Syscall, MAGIC_BELOW));
+    assert_eq!(run_read(RANGE_START + CHUNK), (Exit::Syscall, MAGIC_INSIDE));
+    assert_eq!(
+        run_read(RANGE_END - PAGE_SIZE),
+        (Exit::Syscall, MAGIC_INSIDE)
+    );
+    assert_eq!(run_read(ABOVE_VA), (Exit::Syscall, MAGIC_ABOVE));
+
+    plat.unmap(space, GuestRange::new(RANGE_START, RANGE_LEN))
+        .expect("single multi-GiB unmap");
+
+    let after_entries = parse_stub_maps(stub_pid);
+    for (lo, hi, perms) in &after_entries {
+        assert!(
+            *hi <= RANGE_START || *lo >= RANGE_END,
+            "stub mapping [{lo:#x}, {hi:#x}) ({perms}) survived inside unmapped [{RANGE_START:#x}, {RANGE_END:#x})"
+        );
+    }
+    assert_maps_range_perms(&after_entries, BELOW_VA, BELOW_VA + PAGE_SIZE, "r--s");
+    assert_maps_range_perms(&after_entries, ABOVE_VA, ABOVE_VA + PAGE_SIZE, "r--s");
+
+    assert_eq!(run_read(BELOW_VA), (Exit::Syscall, MAGIC_BELOW));
+    assert_eq!(run_read(ABOVE_VA), (Exit::Syscall, MAGIC_ABOVE));
+    for probe in [
+        RANGE_START,
+        RANGE_START + CHUNK - PAGE_SIZE,
+        RANGE_START + CHUNK,
+        RANGE_END - PAGE_SIZE,
+    ] {
+        let (exit, _) = run_read(probe);
+        assert_eq!(
+            exit,
+            Exit::Fault {
+                addr: probe,
+                access: Access::READ,
+            },
+            "address {probe:#x} should fault after unmap"
+        );
+    }
+    assert_eq!(run_read(BELOW_VA), (Exit::Syscall, MAGIC_BELOW));
+
+    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    plat.destroy_address_space(space).expect("destroy_space");
+    drop(plat);
+    assert_pid_fully_reaped(stub_pid);
+    host.release_region(small_reg.id).expect("release small");
+    host.release_region(guard_reg.id).expect("release guard");
+    host.release_region(code_reg.id).expect("release code");
+}
+
+#[test]
+fn systrap_arm64_protect_across_chunk_boundary() {
+    let _fds = fd_shared();
+    const CHUNK: u64 = 64 * 1024 * 1024;
+    const BASE: u64 = 0x2000_0000;
+    const LEN: u64 = CHUNK + 2 * PAGE_SIZE;
+    const END: u64 = BASE + LEN;
+    const BELOW_VA: u64 = BASE - PAGE_SIZE;
+    const ABOVE_VA: u64 = END;
+    const CODE_VA: u64 = 0x0040_0000;
+    const STACK_VA: u64 = 0x0041_0000;
+
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat =
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("SeccompTrapPlatform");
+    let space = plat.new_address_space().expect("new_address_space");
+    let stub_pid = plat.stub_pid(space).expect("stub_pid");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_reg = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("code_reg");
+    write_region_insns(
+        code_reg.base,
+        0,
+        &[INSN_STR_X1_X0, INSN_MOV_X8_GETPID, INSN_SVC0],
+    );
+    map_backing(
+        &plat,
+        space,
+        CODE_VA,
+        code_reg.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    map_backing(
+        &plat,
+        space,
+        STACK_VA,
+        code_reg.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+
+    let guard_reg = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("guard_reg");
+    map_backing(
+        &plat,
+        space,
+        BELOW_VA,
+        guard_reg.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map below guard");
+    map_backing(
+        &plat,
+        space,
+        ABOVE_VA,
+        guard_reg.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map above guard");
+
+    // Single contiguous sparse mapping straddling `BASE + CHUNK`.
+    let big_reg = host.alloc_backing(LEN as usize).expect("big_reg");
+    map_backing(
+        &plat,
+        space,
+        BASE,
+        big_reg.id,
+        0,
+        LEN,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map straddling range");
+
+    let run_write = |addr: u64, val: u64| {
+        let mut regs = Arm64::init_user_regs(CODE_VA, STACK_VA + PAGE_SIZE);
+        regs.pt.x[0] = addr;
+        regs.pt.x[1] = val;
+        plat.run(vcpu, space, &mut regs).expect("run guest write")
+    };
+
+    let probes = [
+        BASE,
+        BASE + CHUNK - PAGE_SIZE,
+        BASE + CHUNK,
+        END - PAGE_SIZE,
+    ];
+    for (idx, &addr) in probes.iter().enumerate() {
+        let val = 0xA000_0000_0000_0001u64 + idx as u64;
+        assert_eq!(run_write(addr, val), Exit::Syscall);
+        assert_eq!(read_region_u64(big_reg.base, (addr - BASE) as usize), val);
+    }
+
+    plat.protect(space, GuestRange::new(BASE, LEN), Prot::READ)
+        .expect("protect RO across boundary");
+
+    let ro_entries = parse_stub_maps(stub_pid);
+    assert_maps_range_perms(&ro_entries, BASE, END, "r--s");
+    assert_maps_range_perms(&ro_entries, BELOW_VA, BELOW_VA + PAGE_SIZE, "rw-s");
+    assert_maps_range_perms(&ro_entries, ABOVE_VA, ABOVE_VA + PAGE_SIZE, "rw-s");
+
+    for &addr in &probes {
+        assert_eq!(
+            run_write(addr, 0xDEAD_BEEF),
+            Exit::Fault {
+                addr,
+                access: Access::WRITE,
+            },
+            "write to {addr:#x} must fault after RO protect"
+        );
+    }
+
+    plat.protect(
+        space,
+        GuestRange::new(BASE, LEN),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("protect RW across boundary");
+
+    let rw_entries = parse_stub_maps(stub_pid);
+    assert_maps_range_perms(&rw_entries, BASE, END, "rw-s");
+
+    for (idx, &addr) in probes.iter().enumerate() {
+        let val = 0xB000_0000_0000_0001u64 + idx as u64;
+        assert_eq!(run_write(addr, val), Exit::Syscall);
+        assert_eq!(read_region_u64(big_reg.base, (addr - BASE) as usize), val);
+    }
+
+    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    plat.destroy_address_space(space).expect("destroy_space");
+    drop(plat);
+    assert_pid_fully_reaped(stub_pid);
+    host.release_region(big_reg.id).expect("release big");
+    host.release_region(guard_reg.id).expect("release guard");
+    host.release_region(code_reg.id).expect("release code");
+}

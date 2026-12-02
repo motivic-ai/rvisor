@@ -10,7 +10,7 @@ clients, and emits a JSON summary with counts, violations, and p50/p95/p99 laten
 from __future__ import annotations
 
 from array import array
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -25,6 +25,7 @@ from .history import (
 )
 from .workloads import (
     WORKLOAD_COUNTER_CONTEND,
+    WORKLOAD_DICT_HOT,
     WORKLOAD_DICT_RW,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_QUEUE_MPMC,
@@ -241,6 +242,336 @@ class _DictTracker:
         }
 
 
+def _find_cycle(adj: Mapping[str, set[str]]) -> list[str] | None:
+    """Return one directed cycle `[v0, v1, ..., v0]` in `adj`, or `None` if acyclic.
+
+    O(V + E) when acyclic; the witness path also sorts the residual nodes so the report is deterministic.
+    """
+    nodes: set[str] = set(adj.keys())
+    for nbrs in adj.values():
+        nodes.update(nbrs)
+    if not nodes:
+        return None
+    in_deg: dict[str, int] = {n: 0 for n in nodes}
+    for u, nbrs in adj.items():
+        for v in nbrs:
+            if u == v:
+                return [u, u]
+            in_deg[v] += 1
+    q = deque(n for n, d in in_deg.items() if d == 0)
+    visited = 0
+    while q:
+        u = q.popleft()
+        visited += 1
+        for v in adj.get(u, ()):
+            in_deg[v] -= 1
+            if in_deg[v] == 0:
+                q.append(v)
+    if visited == len(nodes):
+        return None
+    remaining = {n for n, d in in_deg.items() if d > 0}
+    pred: dict[str, str] = {}
+    for u in sorted(remaining):
+        for v in adj.get(u, ()):
+            if v in remaining and v not in pred:
+                pred[v] = u
+    cur = min(remaining)
+    seen_idx: dict[str, int] = {}
+    path: list[str] = []
+    while cur not in seen_idx:
+        seen_idx[cur] = len(path)
+        path.append(cur)
+        cur = pred[cur]
+    cycle = path[seen_idx[cur] :]
+    cycle.reverse()
+    cycle.append(cycle[0])
+    return cycle
+
+
+class _DictHotTracker:
+    """Sound invariant tracker for `dict_hot` (multi-writer contending hot keys, no cross-client clocks).
+
+    Each key is an independent atomic read/write register whose puts all carry unique string
+    values (duplicate put values on the same key raise `BadHistoryError`).
+
+    Rules checked (every rule is sound on any linearizable store and never compares timestamps
+    across clients):
+
+    1. **No phantom values (`dict_phantom_value`) — every consistency label:**
+       An `ok` `get` or `final_get` of key `k` may return only `None` or a value from a `put`
+       to `k` whose outcome was `ok` or `ambiguous` (including unmatched `start` records).
+       Under non-linearizable labels (`stale_ok` / `eventual`), `None` is always legal.
+       *Can miss:* any staleness or reordering among values that were actually written to `k`.
+
+    2. **Per-client monotonic reads & read-your-own-writes (`dict_non_monotonic_read`) —
+       linearizable labels only:**
+       Within one client `c` on key `k` (ordered by `c`'s `seq`):
+       - Once `c` completes an `ok` `put` or non-`None` `ok` `get`, a later `ok` read by `c`
+         must not return `None`.
+       - `c` must not read a value written by `c` itself at a strictly later `seq`.
+       - For any writer `w`, if `c` has seen or completed `w`'s `ok` write ordinal `m` (or an
+         `ambiguous` write by `w` that started after `m` `ok` writes of `w`), a later `ok` read
+         by `c` must not return an earlier `ok` write by `w` (ordinal `< m`, or `<= m` after an
+         ambiguous write started after `m`).
+       *Can miss:* stale reads of another writer's earlier value when `c` never observed a later
+       value from that writer, and cross-client inversions between different writers (caught by
+       Rule 3).
+
+    3. **Acyclic write-order graph (`dict_write_order_cycle`) — linearizable labels only:**
+       Builds a per-key directed graph `u -> v` of write-order constraints proven solely from
+       same-client program order (`ok` op completion before the same client's later op start):
+       - Same-writer `ok` put chains (`u -> v` for consecutive `ok` puts by one writer, plus
+         `prev_ok -> a` for any observed `ambiguous` put `a` started after `prev_ok`).
+       - Same-client `put`/`get`/`final_get` transitions (`last_val -> val` whenever `val !=
+         last_val`, or `last_val -> put_val` including self-loops for `put`).
+       Any cycle means no linearizable total order of writes exists.
+       *Can miss:* an isolated stale Phase-1 read by another client that never collides with a
+       causal chain back to the overwriting write (requires comparable cross-client clocks).
+
+    4. **Final-read agreement and freshness (`dict_final_read_disagreement`,
+       `dict_stale_final_read`) — linearizable labels only:**
+       Every `final_get` starts after all Phase-1 `ok` puts and `ok` gets have ended (while
+       `ambiguous` puts may still commit in flight). Letting `P1_cert(k)` be `ok` puts to `k`
+       plus valid values returned by Phase-1 `ok` gets:
+       - If `P1_cert(k)` is non-empty, `final_get` must not return `None`.
+       - All `final_get`s returning values in `P1_cert(k) | {None}` must agree (at most one
+         distinct pre-Phase-2 value; an unobserved `ambiguous` put committing between two
+         `final_get`s remains legal).
+       - No `final_get` may return a value `v` that has a directed path in the write-order
+         graph to any other value in `P1_cert(k)` (in particular, any `ok` write certainly
+         overwritten by a later `ok` write in its own writer's sequence).
+       *Can miss:* a lost `ambiguous` put that never became visible, or an `ambiguous` put
+       that timed out before a later `ok` put by the same writer and committed late.
+    """
+
+    def __init__(self) -> None:
+        self.linearizable = False
+        self.valid_values: dict[str, set[str]] = defaultdict(set)
+        self.ok_puts: dict[str, set[str]] = defaultdict(set)
+        self.seen_put_values: dict[str, set[str]] = defaultdict(set)
+        self.puts_by_writer_key: dict[tuple[str, str], list[tuple[int, str, str]]] = defaultdict(list)
+        self.put_rank: dict[tuple[str, str], tuple[str, int, str, int]] = {}
+        self.p1_observed: dict[str, set[str]] = defaultdict(set)
+        self.any_observed: dict[str, set[str]] = defaultdict(set)
+        self.certainly_applied: dict[str, set[str]] = {}
+        self.p1_cert: dict[str, set[str]] = {}
+        self.final_reads: dict[str, list[tuple[str | None, dict[str, Any]]]] = defaultdict(list)
+        self.adj: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        self.client_last_val: dict[tuple[str, str], tuple[int, str]] = {}
+        self.client_writer_rank: dict[tuple[str, str, str], tuple[int, int]] = {}
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        del vt
+        op, outcome = str(rec["op"]), str(rec["outcome"])
+        key, value = rec.get("key"), rec.get("value")
+        if key is None:
+            raise BadHistoryError(f"dict_hot {op} record missing key: {rec!r}")
+        k = str(key)
+        if op == "put":
+            if not isinstance(value, str) or not value:
+                raise BadHistoryError(f"dict_hot put value must be a non-empty str, got {value!r}")
+            if value in self.seen_put_values[k]:
+                raise BadHistoryError(f"dict_hot duplicate put value {value!r} for key {k!r}")
+            self.seen_put_values[k].add(value)
+            if outcome in (OUTCOME_OK, OUTCOME_AMBIGUOUS):
+                self.valid_values[k].add(value)
+                self.puts_by_writer_key[(str(rec["client"]), k)].append((int(rec["seq"]), value, outcome))
+                if outcome == OUTCOME_OK:
+                    self.ok_puts[k].add(value)
+        elif op in ("get", "final_get") and outcome == OUTCOME_OK:
+            if value is not None and not isinstance(value, str):
+                raise BadHistoryError(f"dict_hot {op} value must be str or None, got {value!r}")
+            if value is not None:
+                self.any_observed[k].add(value)
+                if op == "get":
+                    self.p1_observed[k].add(value)
+            if op == "final_get":
+                self.final_reads[k].append((value, dict(rec)))
+
+    def configure(self, labels: Mapping[str, str]) -> None:
+        self.linearizable = is_linearizable_reads(labels)
+        all_keys = (
+            set(self.valid_values.keys())
+            | set(self.any_observed.keys())
+            | set(self.final_reads.keys())
+        )
+        for k in all_keys:
+            valid = self.valid_values.get(k, set())
+            ok = self.ok_puts.get(k, set())
+            self.certainly_applied[k] = ok | (self.any_observed.get(k, set()) & valid)
+            self.p1_cert[k] = ok | (self.p1_observed.get(k, set()) & valid)
+
+        for (writer, k), puts in self.puts_by_writer_key.items():
+            puts.sort(key=lambda item: item[0])
+            ok_ord = 0
+            prev_ok_val: str | None = None
+            cert = self.certainly_applied.get(k, set())
+            for op_seq, val, outcome in puts:
+                if outcome == OUTCOME_OK:
+                    ok_ord += 1
+                    self.put_rank[(k, val)] = (writer, op_seq, outcome, ok_ord)
+                    if self.linearizable and prev_ok_val is not None:
+                        self.adj[k][prev_ok_val].add(val)
+                    prev_ok_val = val
+                else:
+                    self.put_rank[(k, val)] = (writer, op_seq, outcome, ok_ord)
+                    if self.linearizable and prev_ok_val is not None and val in cert:
+                        self.adj[k][prev_ok_val].add(val)
+
+    def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        op, outcome = str(rec["op"]), str(rec["outcome"])
+        client, k, val = str(rec["client"]), str(rec["key"]), rec.get("value")
+        op_seq = int(rec["seq"])
+
+        if op == "put":
+            if not self.linearizable:
+                return
+            if outcome == OUTCOME_OK:
+                info = self.put_rank.get((k, val))
+                if info is not None:
+                    writer, _, _, ord_num = info
+                    ckw = (client, k, writer)
+                    prev_r = self.client_writer_rank.get(ckw)
+                    cur_r = (ord_num, 0)
+                    if prev_r is None or cur_r > prev_r:
+                        self.client_writer_rank[ckw] = cur_r
+                last = self.client_last_val.get((client, k))
+                if last is not None and op_seq > last[0]:
+                    self.adj[k][last[1]].add(val)
+                if last is None or op_seq > last[0]:
+                    self.client_last_val[(client, k)] = (op_seq, val)
+            elif outcome == OUTCOME_AMBIGUOUS and val in self.certainly_applied.get(k, ()):
+                last = self.client_last_val.get((client, k))
+                if last is not None and op_seq > last[0]:
+                    self.adj[k][last[1]].add(val)
+            return
+
+        if op not in ("get", "final_get") or outcome != OUTCOME_OK:
+            return
+
+        if val is not None and val not in self.valid_values.get(k, ()):
+            vt.add("dict_phantom_value", f"key {k!r} unwritten value {val!r}", rec)
+            return
+
+        if not self.linearizable:
+            return
+
+        last = self.client_last_val.get((client, k))
+        if val is None:
+            if last is not None and op_seq > last[0]:
+                vt.add(
+                    "dict_non_monotonic_read",
+                    f"{client!r} read {k!r}=None after {last[1]!r}",
+                    rec,
+                )
+            return
+
+        info = self.put_rank.get((k, val))
+        if info is not None:
+            writer, put_seq, put_outcome, ord_num = info
+            if writer == client and put_seq > op_seq:
+                vt.add(
+                    "dict_non_monotonic_read",
+                    f"{client!r} read own future put {val!r} at seq {op_seq} before put seq {put_seq}",
+                    rec,
+                )
+            ckw = (client, k, writer)
+            prev_r = self.client_writer_rank.get(ckw)
+            if put_outcome == OUTCOME_OK:
+                cur_r = (ord_num, 0)
+                if prev_r is not None and cur_r < prev_r:
+                    vt.add(
+                        "dict_non_monotonic_read",
+                        f"{client!r} read {k!r}={val!r} (writer {writer!r} ok#{ord_num}) after rank {prev_r}",
+                        rec,
+                    )
+                elif prev_r is None or cur_r > prev_r:
+                    self.client_writer_rank[ckw] = cur_r
+            else:
+                amb_r = (ord_num, 1)
+                if prev_r is None or amb_r > prev_r:
+                    self.client_writer_rank[ckw] = amb_r
+
+        if last is not None and op_seq > last[0] and val != last[1]:
+            self.adj[k][last[1]].add(val)
+        if last is None or op_seq > last[0]:
+            self.client_last_val[(client, k)] = (op_seq, val)
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        if not self.linearizable:
+            return
+        all_keys = sorted(
+            set(self.adj.keys()) | set(self.final_reads.keys()) | set(self.p1_cert.keys())
+        )
+        for k in all_keys:
+            g = self.adj.get(k, {})
+            cycle = _find_cycle(g)
+            if cycle is not None:
+                vt.add(
+                    "dict_write_order_cycle",
+                    f"key {k!r} write-order cycle: {' -> '.join(cycle)}",
+                    {"key": k, "cycle": cycle},
+                )
+
+            freads = self.final_reads.get(k, ())
+            if not freads:
+                continue
+
+            p1 = self.p1_cert.get(k, set())
+            rev: dict[str, list[str]] = defaultdict(list)
+            for u, nbrs in g.items():
+                for v in nbrs:
+                    rev[v].append(u)
+            can_reach_p1: set[str] = set(p1)
+            q_rev = deque(p1)
+            while q_rev:
+                cur = q_rev.popleft()
+                for prev_node in rev.get(cur, ()):
+                    if prev_node not in can_reach_p1:
+                        can_reach_p1.add(prev_node)
+                        q_rev.append(prev_node)
+
+            pre_p2_seen: dict[str | None, dict[str, Any]] = {}
+            for val, rec in freads:
+                if val is None:
+                    pre_p2_seen.setdefault(None, rec)
+                    if p1:
+                        vt.add(
+                            "dict_stale_final_read",
+                            f"final read of {k!r} returned None after completed/observed writes",
+                            rec,
+                        )
+                elif val in self.valid_values.get(k, ()):
+                    if val in p1:
+                        pre_p2_seen.setdefault(val, rec)
+                    overwritten_by = next(
+                        (nxt for nxt in sorted(g.get(val, ())) if nxt != val and nxt in can_reach_p1),
+                        None,
+                    )
+                    if overwritten_by is not None:
+                        vt.add(
+                            "dict_stale_final_read",
+                            f"final read of {k!r} returned {val!r}, overwritten before final reads (via {overwritten_by!r})",
+                            rec,
+                        )
+
+            if len(pre_p2_seen) > 1:
+                vals_desc = sorted(("None" if v is None else repr(v)) for v in pre_p2_seen)
+                example_rec = next(iter(pre_p2_seen.values()))
+                vt.add(
+                    "dict_final_read_disagreement",
+                    f"final reads of {k!r} disagreed on pre-phase-2 values: {', '.join(vals_desc)}",
+                    example_rec,
+                )
+
+    def metrics_dict(self) -> dict[str, Any]:
+        return {
+            "keys_written": len(self.valid_values),
+            "final_reads": sum(len(v) for v in self.final_reads.values()),
+            "linearizable_checked": self.linearizable,
+        }
+
+
 class _QueueTracker:
     """Per-queue invariant state shared by `queue_mpmc` and `queue_revisions`."""
 
@@ -252,6 +583,7 @@ class _QueueTracker:
         self.ambig_get_known: set[str] = set()
         self.ambig_get_known_examples: dict[str, dict[str, Any]] = {}
         self.ambig_get_unknown_budget = 0
+        self.excused_missing = 0
         self.consumer_prod_max: dict[tuple[str, str], int] = {}
         self.order_inversions = 0
 
@@ -327,6 +659,7 @@ class _QueueTracker:
                         self.ambig_get_known_examples.get(iid),
                     )
         missing = [iid for iid in self.acked_puts if self.delivered_count.get(iid, 0) == 0 and iid not in self.ambig_get_known]
+        self.excused_missing = min(len(missing), self.ambig_get_unknown_budget)
         if len(missing) > self.ambig_get_unknown_budget:
             for iid in sorted(missing)[: len(missing) - self.ambig_get_unknown_budget]:
                 vt.add("queue_dropped_item", f"acked put {iid!r} never delivered{label}", {"item_id": iid})
@@ -337,6 +670,8 @@ class _QueueTracker:
             "ambiguous_puts": len(self.ambig_puts),
             "unique_delivered": len(self.delivered_count),
             "order_inversions": self.order_inversions,
+            "ambig_get_unknown_budget": self.ambig_get_unknown_budget,
+            "excused_missing": self.excused_missing,
         }
 
 
@@ -393,6 +728,8 @@ class _QueueRevisionsTracker:
             "ambiguous_puts": sum(m["ambiguous_puts"] for m in per_q.values()),
             "unique_delivered": sum(m["unique_delivered"] for m in per_q.values()),
             "order_inversions": sum(m["order_inversions"] for m in per_q.values()),
+            "ambig_get_unknown_budget": sum(m["ambig_get_unknown_budget"] for m in per_q.values()),
+            "excused_missing": sum(m["excused_missing"] for m in per_q.values()),
             "queues": per_q,
         }
 
@@ -983,6 +1320,7 @@ def _check_impl(
 
     trackers: dict[str, Any] = {
         WORKLOAD_DICT_RW: _DictTracker(),
+        WORKLOAD_DICT_HOT: _DictHotTracker(),
         WORKLOAD_QUEUE_MPMC: _QueueTracker(),
         WORKLOAD_QUEUE_REVISIONS: _QueueRevisionsTracker(),
         WORKLOAD_COUNTER_CONTEND: _CounterTracker(),
@@ -1025,19 +1363,25 @@ def _check_impl(
 
     if WORKLOAD_DICT_RW in stats_by_wl:
         trackers[WORKLOAD_DICT_RW].configure(stats_by_wl[WORKLOAD_DICT_RW].labels)
+    if WORKLOAD_DICT_HOT in stats_by_wl:
+        trackers[WORKLOAD_DICT_HOT].configure(stats_by_wl[WORKLOAD_DICT_HOT].labels)
 
     # Pass 2: validate reads/returns against full Pass 1 state
     pass2_wls = {
         wl
-        for wl in (WORKLOAD_DICT_RW, WORKLOAD_COUNTER_CONTEND, WORKLOAD_RING_FANOUT)
+        for wl in (WORKLOAD_DICT_RW, WORKLOAD_DICT_HOT, WORKLOAD_COUNTER_CONTEND, WORKLOAD_RING_FANOUT)
         if wl in stats_by_wl
     }
     if pass2_wls:
         for kind, rec in _iter_resolved_ops(sources, is_records=is_records):
-            if kind != "op" or rec["outcome"] != OUTCOME_OK:
+            if kind != "op":
                 continue
             wl = str(rec["workload"])
-            if wl in pass2_wls:
+            if wl not in pass2_wls:
+                continue
+            if rec["outcome"] == OUTCOME_OK or (
+                wl == WORKLOAD_DICT_HOT and rec["outcome"] == OUTCOME_AMBIGUOUS
+            ):
                 trackers[wl].observe_pass2(rec, violations_by_wl[wl])
 
     # Post-pass final invariant checks

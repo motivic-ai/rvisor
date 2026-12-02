@@ -14,8 +14,8 @@ use rustls_pki_types::ServerName;
 
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
-    BinReader, BinWriter, CounterDeltaSlot, DictDeltaEntry, FrameHeader, Opcode,
-    decode_error_payload, read_raw_frame, write_frame,
+    BinReader, BinWriter, CounterDeltaSlot, DictDeltaEntry, FrameHeader, MAX_DATA_FRAME_LEN,
+    Opcode, decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::tls::{
@@ -69,8 +69,7 @@ pub const fn is_retryable_opcode(opcode: Opcode) -> bool {
             | Opcode::OpenObject
             | Opcode::ObjectScan
             | Opcode::RingStats
-            | Opcode::RingSeek
-            | Opcode::QueueStatsV2
+            | Opcode::QueueStats
             | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys
@@ -289,6 +288,9 @@ impl PersistentRpcConn {
         }
     }
 
+    /// A request that is not retried ([`is_retryable_opcode`]) and fails after it was written
+    /// answers `Timeout`: the peer may have applied it. A failure before that, and an error
+    /// status the peer itself sent, are returned as they are.
     fn call_raw_with_timeout(
         &mut self,
         opcode: Opcode,
@@ -296,11 +298,21 @@ impl PersistentRpcConn {
         payload: &[u8],
         read_timeout: Duration,
     ) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        if payload.len() > MAX_DATA_FRAME_LEN as usize {
+            return Err(DataError::InvalidFrame(format!(
+                "outgoing payload {} exceeds max {MAX_DATA_FRAME_LEN}",
+                payload.len()
+            )));
+        }
         let retryable = is_retryable_opcode(opcode);
         let mut last_err = None;
         for attempt in 0..2 {
             if let Err(e) = self.ensure_connected() {
-                last_err = Some(e);
+                // Nothing was sent, whatever the reason: a handshake that timed out included.
+                last_err = Some(match e {
+                    DataError::Timeout(msg) => DataError::Io(msg),
+                    e => e,
+                });
                 self.disconnect();
                 if attempt == 0 {
                     continue;
@@ -313,35 +325,53 @@ impl PersistentRpcConn {
             let req_hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
 
             let io = self.io.as_mut().unwrap();
-            let mut bytes_written = false;
-            let io_res = (|| -> Result<(FrameHeader, Vec<u8>), DataError> {
-                bytes_written = true;
+            // Outer error: the exchange failed. Inner error: the peer's own answer.
+            let exchange = (|| -> Result<Result<(FrameHeader, Vec<u8>), DataError>, DataError> {
                 write_frame(io, &req_hdr, payload)?;
                 io.flush()?;
                 let Some(raw) = read_raw_frame(io, &mut self.read_buf)? else {
                     return Err(DataError::Io("peer closed connection".into()));
                 };
                 let hdr = raw.validate(true)?;
-                if hdr.status != StatusCode::Ok {
-                    return Err(decode_error_payload(hdr.status, &self.read_buf));
-                }
-                Ok((hdr, self.read_buf.clone()))
+                Ok(match hdr.status {
+                    StatusCode::Ok => Ok((hdr, self.read_buf.clone())),
+                    StatusCode::Timeout => Err(DataError::Timeout(
+                        match decode_error_payload(hdr.status, &self.read_buf) {
+                            DataError::Timeout(msg) => msg,
+                            undecodable => undecodable.to_string(),
+                        },
+                    )),
+                    status => Err(decode_error_payload(status, &self.read_buf)),
+                })
             })();
 
-            match io_res {
-                Ok(res) => return Ok(res),
-                Err(DataError::Io(msg)) if attempt == 0 && (!bytes_written || retryable) => {
-                    last_err = Some(DataError::Io(msg));
-                    self.disconnect();
-                }
-                Err(err) => {
+            match exchange {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(peer_err)) => {
                     if matches!(
-                        err,
-                        DataError::Io(_) | DataError::InvalidFrame(_) | DataError::Draining(_)
+                        peer_err,
+                        DataError::InvalidFrame(_) | DataError::Draining(_)
                     ) {
                         self.disconnect();
                     }
-                    return Err(err);
+                    return Err(peer_err);
+                }
+                Err(err) => {
+                    self.disconnect();
+                    if !retryable {
+                        return Err(DataError::Timeout(format!(
+                            "peer {} failed after the request was sent: {err}",
+                            self.addr
+                        )));
+                    }
+                    let err = match err {
+                        DataError::Io(_) => err,
+                        other => DataError::Io(other.to_string()),
+                    };
+                    if attempt == 1 {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
                 }
             }
         }
@@ -671,5 +701,147 @@ impl RemoteRegionPool {
         let merged_value = r.read_i64()?;
         r.finish()?;
         Ok(merged_value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+    use crate::proto::encode_error_payload;
+
+    /// What the scripted peer does with a connection once it has read one request.
+    enum Answer {
+        Close,
+        Send(Vec<u8>),
+        Hold(Duration),
+    }
+
+    /// Serves one connection per answer, in order; joins to the number of requests it read.
+    fn scripted_peer(answers: Vec<Answer>) -> (String, thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = thread::spawn(move || {
+            let mut requests = 0;
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                if matches!(read_raw_frame(&mut stream, &mut buf), Ok(Some(_))) {
+                    requests += 1;
+                }
+                match answer {
+                    Answer::Close => {}
+                    Answer::Send(bytes) => stream.write_all(&bytes).unwrap(),
+                    Answer::Hold(for_how_long) => thread::sleep(for_how_long),
+                }
+            }
+            requests
+        });
+        (addr, peer)
+    }
+
+    fn frame(opcode: Opcode, status: StatusCode, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = FrameHeader::response(opcode, status, 1, payload.len() as u32)
+            .encode()
+            .to_vec();
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn error_frame(opcode: Opcode, err: &DataError) -> Vec<u8> {
+        let mut w = BinWriter::new();
+        encode_error_payload(err, &mut w);
+        frame(opcode, err.status_code(), w.as_slice())
+    }
+
+    fn call(addr: &str, opcode: Opcode, read_timeout: Duration) -> Result<Vec<u8>, DataError> {
+        let mut conn = PersistentRpcConn::new(addr.to_owned(), None, default_tls_server_name());
+        conn.call_raw_with_timeout(opcode, 0, &1u64.to_le_bytes(), read_timeout)
+            .map(|(_, body)| body)
+    }
+
+    #[test]
+    fn a_write_that_fails_after_it_was_sent_is_timeout_and_is_sent_once() {
+        let ok = frame(Opcode::CounterAdd, StatusCode::Ok, &7i64.to_le_bytes());
+        let cut_header = ok[..10].to_vec();
+        let cut_payload = ok[..ok.len() - 3].to_vec();
+        for (what, answer, read_timeout) in [
+            ("closed", Answer::Close, PEER_IO_TIMEOUT),
+            ("header cut", Answer::Send(cut_header), PEER_IO_TIMEOUT),
+            ("payload cut", Answer::Send(cut_payload), PEER_IO_TIMEOUT),
+            (
+                "no answer in time",
+                Answer::Hold(Duration::from_millis(400)),
+                Duration::from_millis(50),
+            ),
+        ] {
+            let (addr, peer) = scripted_peer(vec![answer]);
+            let err = call(&addr, Opcode::CounterAdd, read_timeout).unwrap_err();
+            assert!(
+                matches!(err, DataError::Timeout(_)) && err.outcome_unknown(),
+                "{what}: {err:?}"
+            );
+            assert_eq!(peer.join().unwrap(), 1, "{what}: sent once");
+        }
+    }
+
+    #[test]
+    fn a_write_that_was_never_sent_is_not_timeout() {
+        let no_socket = std::env::temp_dir().join(format!("rvisor-no-peer-{}", std::process::id()));
+        let addr = format!("unix://{}", no_socket.display());
+        let err = call(&addr, Opcode::CounterAdd, PEER_IO_TIMEOUT).unwrap_err();
+        assert!(matches!(err, DataError::Io(_)), "{err:?}");
+
+        let mut conn = PersistentRpcConn::new(addr, None, default_tls_server_name());
+        let too_long = vec![0u8; MAX_DATA_FRAME_LEN as usize + 1];
+        let err = conn
+            .call_raw_with_timeout(Opcode::CounterAdd, 0, &too_long, PEER_IO_TIMEOUT)
+            .unwrap_err();
+        assert!(matches!(err, DataError::InvalidFrame(_)), "{err:?}");
+    }
+
+    #[test]
+    fn the_peers_own_refusal_of_a_write_is_passed_on() {
+        for refusal in [
+            DataError::InvalidArgument("no".into()),
+            DataError::InvalidFrame("bad".into()),
+            DataError::Timeout("proposal".into()),
+        ] {
+            let (addr, peer) = scripted_peer(vec![Answer::Send(error_frame(
+                Opcode::CounterAdd,
+                &refusal,
+            ))]);
+            let err = call(&addr, Opcode::CounterAdd, PEER_IO_TIMEOUT).unwrap_err();
+            assert_eq!(err.status_code(), refusal.status_code(), "{err:?}");
+            assert_eq!(err.to_string(), refusal.to_string());
+            assert_eq!(peer.join().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn a_read_is_retried_once_whatever_cut_the_answer() {
+        let ok = frame(Opcode::CounterGet, StatusCode::Ok, &7i64.to_le_bytes());
+        let cut = || Answer::Send(ok[..10].to_vec());
+
+        let (addr, peer) = scripted_peer(vec![cut(), Answer::Send(ok.clone())]);
+        let body = call(&addr, Opcode::CounterGet, PEER_IO_TIMEOUT).unwrap();
+        assert_eq!(body, 7i64.to_le_bytes());
+        assert_eq!(peer.join().unwrap(), 2);
+
+        let (addr, peer) = scripted_peer(vec![cut(), Answer::Close]);
+        let err = call(&addr, Opcode::CounterGet, PEER_IO_TIMEOUT).unwrap_err();
+        assert!(
+            matches!(err, DataError::Io(_)) && is_connectivity_error(&err),
+            "{err:?}"
+        );
+        assert_eq!(peer.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_request_that_moves_a_cursor_is_not_retried() {
+        assert!(!is_retryable_opcode(Opcode::RingSeek));
+        assert!(!is_retryable_opcode(Opcode::RingFetch));
     }
 }
