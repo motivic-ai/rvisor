@@ -11,8 +11,32 @@ use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 /// Maximum number of private meshes a sandbox may belong to simultaneously.
 pub const MAX_MESH_MEMBERSHIPS: usize = 4;
 
+/// Maximum byte length of a single RFC 1035 DNS label.
+pub(crate) const MAX_DNS_LABEL_LEN: usize = 63;
+
 /// High bit distinguishing mesh IDs from home network IDs.
 pub const MESH_ID_BIT: u64 = 1 << 63;
+
+/// Validate and normalize a mesh membership DNS label.
+///
+/// A valid label is 1 to 63 ASCII bytes of `a-z` (case-insensitive on input, stored lowercase),
+/// `0-9`, and `-`, not starting or ending with `-`.
+pub(crate) fn validate_mesh_name(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_DNS_LABEL_LEN {
+        return Err("mesh name must be 1 to 63 bytes");
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return Err("mesh name must not start or end with '-'");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        return Err("mesh name contains invalid DNS label character");
+    }
+    Ok(raw.to_ascii_lowercase())
+}
 
 /// Errors returned by [`MeshSet::new`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -110,6 +134,122 @@ impl MeshSet {
             .iter()
             .copied()
             .find(|&id| other.contains(id))
+    }
+}
+
+/// Validated, lowercase DNS-label names positionally aligned with a [`MeshSet`].
+///
+/// Stored separately from `MeshSet` on `LocalSandbox` so the forwarding hot path never
+/// touches or clones names; read only by the DNS proxy branch and live-upgrade handover.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MeshNames {
+    names: [Option<String>; MAX_MESH_MEMBERSHIPS],
+}
+
+impl MeshNames {
+    /// Empty (all unnamed) mesh-name table.
+    pub const EMPTY: Self = Self {
+        names: [None, None, None, None],
+    };
+
+    /// Validate and normalize optional mesh names for `ids`.
+    ///
+    /// Rejects `raw_names.len() > ids.len()`, invalid DNS labels, and duplicate names
+    /// (after ASCII lowercasing). Shorter `raw_names` leaves trailing memberships unnamed.
+    pub fn validate_for(ids: MeshSet, raw_names: &[Option<String>]) -> Result<Self, &'static str> {
+        if raw_names.len() > ids.len() {
+            return Err("mesh membership names exceed mesh id count");
+        }
+        let mut out: [Option<String>; MAX_MESH_MEMBERSHIPS] = Default::default();
+        for (idx, entry) in raw_names.iter().enumerate() {
+            if let Some(raw) = entry {
+                let norm = validate_mesh_name(raw)?;
+                if out[..idx]
+                    .iter()
+                    .any(|prev| prev.as_deref() == Some(norm.as_str()))
+                {
+                    return Err("duplicate mesh membership name");
+                }
+                out[idx] = Some(norm);
+            }
+        }
+        Ok(Self { names: out })
+    }
+
+    /// Return the validated lowercase name for slot `index`, if present.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&str> {
+        self.names.get(index).and_then(|s| s.as_deref())
+    }
+
+    /// Return the prefix of optional names corresponding to a `MeshSet` of length `len`.
+    #[inline]
+    pub fn as_slice(&self, len: usize) -> &[Option<String>] {
+        &self.names[..len.min(MAX_MESH_MEMBERSHIPS)]
+    }
+
+    /// Resolve a lowercase mesh label against the asker's `ids` and names.
+    #[inline]
+    pub fn find_mesh_id(&self, ids: MeshSet, mesh_label: &str) -> Option<u64> {
+        ids.as_slice()
+            .iter()
+            .copied()
+            .zip(self.names.iter())
+            .find_map(|(id, name)| (name.as_deref() == Some(mesh_label)).then_some(id))
+    }
+}
+
+/// Atomic membership update passed to [`crate::Switch::set_mesh_memberships`] and
+/// [`crate::Switch::prepare_move_in`]: a [`MeshSet`] of mesh IDs together with optional
+/// DNS-label names aligned by index.
+///
+/// Bare [`MeshSet`] values convert via [`From<MeshSet>`] with all memberships unnamed so
+/// existing callers keep compiling unchanged. Name label syntax, uniqueness, and length
+/// bounds are validated atomically before any state is mutated.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MeshMemberships {
+    pub ids: MeshSet,
+    pub names: Vec<Option<String>>,
+}
+
+impl MeshMemberships {
+    /// Construct a membership update where every entry carries a mesh name.
+    pub fn named(entries: &[(u64, &str)]) -> Result<Self, MeshSetError> {
+        let raw_ids: Vec<u64> = entries.iter().map(|&(id, _)| id).collect();
+        let ids = MeshSet::new(&raw_ids)?;
+        let names = entries
+            .iter()
+            .map(|&(_, name)| Some(name.to_owned()))
+            .collect();
+        Ok(Self { ids, names })
+    }
+
+    /// Construct a membership update from an existing [`MeshSet`] and an iterator of optional names.
+    pub fn with_names<I, S>(ids: MeshSet, names: I) -> Self
+    where
+        I: IntoIterator<Item = Option<S>>,
+        S: Into<String>,
+    {
+        Self {
+            ids,
+            names: names.into_iter().map(|n| n.map(Into::into)).collect(),
+        }
+    }
+
+    pub(crate) fn from_validated(ids: MeshSet, mesh_names: &MeshNames) -> Self {
+        Self {
+            ids,
+            names: mesh_names.as_slice(ids.len()).to_vec(),
+        }
+    }
+}
+
+impl From<MeshSet> for MeshMemberships {
+    fn from(ids: MeshSet) -> Self {
+        Self {
+            ids,
+            names: Vec::new(),
+        }
     }
 }
 
@@ -460,5 +600,58 @@ mod tests {
                 max: MAX_MESH_MEMBERSHIPS,
             })
         );
+    }
+
+    #[test]
+    fn mesh_names_validation_and_lookup() {
+        let a = MESH_ID_BIT | 1;
+        let b = MESH_ID_BIT | 2;
+        let set_ab = MeshSet::new(&[a, b]).unwrap();
+
+        // Valid labels are normalized to lowercase.
+        assert_eq!(validate_mesh_name("Backend-1"), Ok("backend-1".to_owned()));
+        assert_eq!(validate_mesh_name("a"), Ok("a".to_owned()));
+        let max_label = "a".repeat(MAX_DNS_LABEL_LEN);
+        assert_eq!(validate_mesh_name(&max_label), Ok(max_label));
+
+        // Invalid labels are rejected.
+        for bad in [
+            "",
+            &"a".repeat(MAX_DNS_LABEL_LEN + 1),
+            "-lead",
+            "trail-",
+            "-",
+            "has.dot",
+            "has_underscore",
+            "caf\u{00e9}",
+            "with space",
+        ] {
+            assert!(
+                validate_mesh_name(bad).is_err(),
+                "expected invalid mesh name: {bad:?}"
+            );
+        }
+
+        // Valid mixed named/unnamed memberships.
+        let names = MeshNames::validate_for(set_ab, &[Some("Backend".into()), None]).unwrap();
+        assert_eq!(names.get(0), Some("backend"));
+        assert_eq!(names.get(1), None);
+        assert_eq!(names.find_mesh_id(set_ab, "backend"), Some(a));
+        assert_eq!(names.find_mesh_id(set_ab, "Backend"), None);
+        assert_eq!(names.find_mesh_id(set_ab, "other"), None);
+
+        // Duplicate (case-insensitive) rejected.
+        assert!(
+            MeshNames::validate_for(set_ab, &[Some("Backend".into()), Some("backend".into())])
+                .is_err()
+        );
+
+        // More names than ids rejected (even trailing None).
+        let set_a = MeshSet::new(&[a]).unwrap();
+        assert!(
+            MeshNames::validate_for(set_a, &[Some("backend".into()), Some("extra".into())])
+                .is_err()
+        );
+        assert!(MeshNames::validate_for(set_a, &[Some("backend".into()), None]).is_err());
     }
 }
