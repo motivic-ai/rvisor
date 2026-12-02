@@ -3316,6 +3316,7 @@ impl Switch {
                 || is_dedicated_ingress
                 || is_egress_return
                 || header.flags.contains(TunnelFlags::HAIRPIN_RETURN)
+                || header.flags.contains(TunnelFlags::ENCRYPTED)
                 || header.msg_type != TunnelMessageType::Data
                 || header.src_region_id != self.config.region_id
                 || header.dst_region_id != self.config.region_id

@@ -108,8 +108,12 @@ impl Personality {
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
                    --net-tunnel-bind <ip:port>   UDP address for cross-host switch tunnel traffic (default: 127.0.0.1:0)\n\
-                   --net-edge <ip:port>          Trusted regional edge tunnel address (repeatable; first is the reply fallback)\n\
-                                                 Each must be in the address family of --net-tunnel-bind and differ from it.\n\
+                   --net-edge <ip:port>          Trusted regional edge tunnel address (repeatable). The first receives replies on a cache miss.\n\
+                                                 List each sender exactly as the worker's tunnel socket reports it. Use the socket's address family,\n\
+                                                 [::ffff:a.b.c.d]:port for IPv4 on dual-stack IPv6, and a numeric zone for link-local IPv6.\n\
+                                                 An entry in another form matches nothing. The switch drops that edge's ingress frames and counts them as unlisted.\n\
+                                                 Startup rejects missing or unparseable values, unspecified IPs in any spelling, port 0, duplicates,\n\
+                                                 and an address equal to an explicit --net-tunnel-bind.\n\
                                                  When the region's edges change, update every worker's --net-edge flags and restart each worker.\n\
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
@@ -627,7 +631,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                 let addr: SocketAddr = raw.parse().map_err(|e| {
                     format!("invalid --net-edge value `{raw}` (want <ip:port>): {e}")
                 })?;
-                if addr.ip().is_unspecified() || addr.port() == 0 {
+                if addr.ip().to_canonical().is_unspecified() || addr.port() == 0 {
                     return Err(format!(
                         "invalid --net-edge value `{raw}` (need a specified IP and nonzero port)"
                     ));
@@ -789,17 +793,6 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     if net_tunnel_bind_set && net_config.edge_addrs.contains(&net_config.tunnel_bind) {
         return Err(format!(
             "--net-edge value `{}` matches --net-tunnel-bind",
-            net_config.tunnel_bind
-        ));
-    }
-    if let Some(edge) = net_config
-        .edge_addrs
-        .iter()
-        .find(|edge| edge.is_ipv4() != net_config.tunnel_bind.is_ipv4())
-    {
-        return Err(format!(
-            "--net-edge value `{edge}` is not in the address family of --net-tunnel-bind `{}` \
-             (under an IPv6 bind an IPv4 edge is written [::ffff:a.b.c.d]:port)",
             net_config.tunnel_bind
         ));
     }
@@ -1076,26 +1069,19 @@ mod tests {
     #[test]
     fn net_edge_parses_one_or_more_addresses_in_order() {
         let first = "[::1]:45002";
-        let second = "[::ffff:127.0.0.1]:45001";
-        let bind = "--net-tunnel-bind=[::]:0";
+        let second = "127.0.0.1:45001";
         assert_eq!(
-            parse(&["--net", bind, "--net-edge", first])
+            parse(&["--net", "--net-edge", first])
                 .unwrap()
                 .unwrap()
                 .edge_addrs,
             [first.parse::<SocketAddr>().unwrap()]
         );
         assert_eq!(
-            parse(&[
-                "--net-edge=[::1]:45002",
-                "--net",
-                bind,
-                "--net-edge",
-                second
-            ])
-            .unwrap()
-            .unwrap()
-            .edge_addrs,
+            parse(&["--net-edge=[::1]:45002", "--net", "--net-edge", second])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
             [
                 first.parse::<SocketAddr>().unwrap(),
                 second.parse().unwrap()
@@ -1114,6 +1100,7 @@ mod tests {
             "127.0.0.1:65536",
             "0.0.0.0:45000",
             "[::]:45000",
+            "[::ffff:0.0.0.0]:45000",
             "127.0.0.1:0",
             "[::1]:0",
         ] {
@@ -1134,30 +1121,6 @@ mod tests {
     }
 
     #[test]
-    fn net_edge_rejects_an_address_family_other_than_the_tunnel_binds() {
-        for args in [
-            &["--net", "--net-edge=[::1]:45000"][..],
-            &[
-                "--net",
-                "--net-tunnel-bind=[::]:0",
-                "--net-edge=127.0.0.1:45000",
-            ],
-            &[
-                "--net",
-                "--net-edge=[::1]:45000",
-                "--net-tunnel-bind=10.0.0.1:0",
-            ],
-        ] {
-            let err = parse(args).unwrap_err();
-            assert!(
-                err.contains("--net-edge") && err.contains("--net-tunnel-bind"),
-                "{err}"
-            );
-        }
-        assert!(parse(&["--net", "--net-edge=127.0.0.1:45000"]).is_ok());
-    }
-
-    #[test]
     fn net_edge_rejects_own_tunnel_bind_in_either_order() {
         let edge = "--net-edge=[::1]:45000";
         let bind = "--net-tunnel-bind=[::1]:45000";
@@ -1171,6 +1134,30 @@ mod tests {
             );
         }
         assert!(parse(&["--net", edge, "--net-tunnel-bind=[::1]:0"]).is_ok());
+    }
+
+    #[test]
+    fn net_edge_preserves_a_mapped_address() {
+        let mapped = "[::ffff:10.0.0.1]:45000";
+        assert_eq!(
+            parse(&["--net", "--net-edge", mapped])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
+            [mapped.parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn net_edge_accepts_the_tunnel_port_on_another_host() {
+        assert!(
+            parse(&[
+                "--net",
+                "--net-edge=10.0.0.1:45000",
+                "--net-tunnel-bind=10.0.0.2:45000",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

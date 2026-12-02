@@ -443,7 +443,15 @@ fn inbound_edge_ingress_rejects_unexpected_combinations() {
         hdr
     };
 
-    let cases: [(&str, TunnelHeader); 6] = [
+    let cases = [
+        (
+            "EDGE_INGRESS | ENCRYPTED",
+            make_hdr(
+                TunnelMessageType::Data,
+                REGION,
+                TunnelFlags::EDGE_INGRESS.union(TunnelFlags::ENCRYPTED),
+            ),
+        ),
         (
             "EDGE_INGRESS | CONTROL_ENDPOINT",
             make_hdr(

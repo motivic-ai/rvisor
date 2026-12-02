@@ -593,7 +593,14 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
         new_net.switch().stats()
     );
     assert_eq!(new_net.switch().stats().tunnel_rx_datagrams, 3);
-    send_edge_syn(&edge, &new_net, job_a, region_id, tunnel_key);
+    send_edge_syn(
+        &edge,
+        &new_net,
+        job_a,
+        region_id,
+        TunnelFlags::EDGE_INGRESS,
+        tunnel_key,
+    );
     assert!(wait_until(Duration::from_secs(5), || {
         new_net.switch().stats().edge_ingress_delivered == 1
     }));
@@ -1322,6 +1329,7 @@ fn send_edge_syn(
     net: &WorkerNet,
     job: JobId,
     dst_region: u16,
+    flags: TunnelFlags,
     key: [u8; 32],
 ) -> Vec<u8> {
     let syn = build_ipv6_tcp_packet(
@@ -1341,7 +1349,7 @@ fn send_edge_syn(
         PlacementEpoch(1),
         net.switch().region_id(),
         dst_region,
-        TunnelFlags::EDGE_INGRESS,
+        flags,
         syn.len() as u32,
     );
     let wire =
@@ -1395,7 +1403,14 @@ fn net_edge_delivers_signed_ingress_and_returns_signed_reply_to_sender() {
     let first = edge_socket();
     let sender = edge_socket();
     let (net, nic) = edge_worker(&[&first, &sender], EgressPolicy::deny_all());
-    let syn = send_edge_syn(&sender, &net, EDGE_JOB, REGION, TEST_KEY);
+    let syn = send_edge_syn(
+        &sender,
+        &net,
+        EDGE_JOB,
+        REGION,
+        TunnelFlags::EDGE_INGRESS,
+        TEST_KEY,
+    );
     let mut frames = Vec::new();
     assert!(wait_until(Duration::from_secs(5), || {
         nic.rx_recv_batch(&mut frames, 1) == 1
@@ -1414,11 +1429,27 @@ fn assert_edge_ingress_dropped(
     drops: fn(&rvisor_worker_switch::SwitchStats) -> u64,
 ) {
     let (net, nic) = edge_worker(edges, EgressPolicy::deny_all());
-    send_edge_syn(sender, &net, EDGE_JOB, dst_region, key);
+    send_edge_syn(
+        sender,
+        &net,
+        EDGE_JOB,
+        dst_region,
+        TunnelFlags::EDGE_INGRESS,
+        key,
+    );
+    assert_ingress_drop(&net, &nic, drops);
+}
+
+fn assert_ingress_drop(
+    net: &WorkerNet,
+    nic: &WardenNicHandle,
+    drops: fn(&rvisor_worker_switch::SwitchStats) -> u64,
+) {
     assert!(wait_until(Duration::from_secs(5), || {
         drops(&net.switch().stats()) == 1
     }));
     assert_eq!(net.switch().stats().edge_ingress_delivered, 0);
+    assert_eq!(net.switch().edge_ingress_peer_count(), 0);
     assert_eq!(nic.rx_recv_batch(&mut Vec::new(), 1), 0);
 }
 
@@ -1435,6 +1466,21 @@ fn net_edge_drops_ingress_to_another_region_from_listed_sender() {
     assert_edge_ingress_dropped(&[&edge], &edge, REGION + 1, TEST_KEY, |s| {
         s.edge_ingress_invalid_drops
     });
+}
+
+#[test]
+fn net_edge_drops_aead_ingress_from_listed_sender() {
+    let edge = edge_socket();
+    let (net, nic) = edge_worker(&[&edge], EgressPolicy::deny_all());
+    send_edge_syn(
+        &edge,
+        &net,
+        EDGE_JOB,
+        REGION,
+        TunnelFlags::EDGE_INGRESS.union(TunnelFlags::ENCRYPTED),
+        TEST_KEY,
+    );
+    assert_ingress_drop(&net, &nic, |s| s.edge_ingress_invalid_drops);
 }
 
 #[test]
