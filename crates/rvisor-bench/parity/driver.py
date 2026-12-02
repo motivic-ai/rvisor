@@ -216,12 +216,14 @@ def _summarize_ns(samples: Sequence[int]) -> dict[str, float | int]:
 
 
 def _collect_schedule_stats(history_paths: Sequence[Path]) -> dict[str, Any]:
-    """Compute open-loop lateness and intended-time latency directly from JSONL histories."""
+    """Compute open-loop lateness, intended-time latency, and per-op latency from JSONL histories."""
     from data_workloads.history import OUTCOME_OK, iter_history_file
 
     lateness_ns: list[int] = []
     intended_latencies_ns: list[int] = []
+    op_latencies_ns: dict[str, list[int]] = {}
     pending_intended: dict[tuple[str, str, int], int] = {}
+    pending_ops: dict[tuple[str, str, int], tuple[str, int]] = {}
     scheduled_ops = 0
 
     for path in history_paths:
@@ -230,25 +232,34 @@ def _collect_schedule_stats(history_paths: Sequence[Path]) -> dict[str, Any]:
         for rec in iter_history_file(path):
             rtype = rec.get("type")
             if rtype == "start":
+                op_id = (str(rec["workload"]), str(rec["client"]), int(rec["seq"]))
+                start_val = int(rec["start_ns"])
+                pending_ops[op_id] = (str(rec["op"]), start_val)
                 intended = rec.get("intended_ns")
                 if intended is not None:
                     intended_val = int(intended)
-                    start_val = int(rec["start_ns"])
                     lateness_ns.append(max(0, start_val - intended_val))
-                    op_id = (str(rec["workload"]), str(rec["client"]), int(rec["seq"]))
                     pending_intended[op_id] = intended_val
                     scheduled_ops += 1
             elif rtype == "end":
                 op_id = (str(rec["workload"]), str(rec["client"]), int(rec["seq"]))
                 intended_val = pending_intended.pop(op_id, None)
-                if intended_val is not None and rec.get("outcome") == OUTCOME_OK:
+                op_start = pending_ops.pop(op_id, None)
+                if rec.get("outcome") == OUTCOME_OK and rec.get("end_ns") is not None:
                     end_val = int(rec["end_ns"])
-                    intended_latencies_ns.append(max(0, end_val - intended_val))
+                    if intended_val is not None:
+                        intended_latencies_ns.append(max(0, end_val - intended_val))
+                    if op_start is not None:
+                        op_name, start_val = op_start
+                        op_latencies_ns.setdefault(op_name, []).append(max(0, end_val - start_val))
 
     return {
         "scheduled_ops": scheduled_ops,
         "lateness_ms": _summarize_ns(lateness_ns),
         "intended_latency_ms": _summarize_ns(intended_latencies_ns),
+        "op_latency_ms": {
+            op: _summarize_ns(samples) for op, samples in sorted(op_latencies_ns.items())
+        },
     }
 
 
@@ -595,6 +606,8 @@ def _validate_args(args: argparse.Namespace) -> str | None:
                 return f"--out path exists and is not a directory: {out_path}"
             if any(out_path.iterdir()):
                 return f"--out directory must be empty: {out_path}"
+    if args.queue_ack is not None and args.adapter != "rvisor":
+        return f"--queue-ack is only supported with --adapter rvisor (got --adapter {args.adapter})"
     if args.adapter == "rvisor" and not _parse_urls(args.urls):
         return "--adapter rvisor requires --urls or RVISOR_DATA_URL"
     return None
@@ -726,6 +739,8 @@ def _format_result_line(
     achieved_rate: float,
     lateness: Mapping[str, Any],
     intended_latency: Mapping[str, Any],
+    hot_keys: int | None = None,
+    queue_ack: str | None = None,
 ) -> str:
     labels = info.get("labels") or {}
     outcomes = info.get("outcomes") or {}
@@ -733,21 +748,29 @@ def _format_result_line(
         "RESULT",
         f"workload={workload}",
         *(f"{k}={v}" for k, v in sorted(labels.items())),
-        f"clients={clients}",
-        f"duration_s={duration_s:.4f}",
-        f"intended_rate={intended_rate:.2f}",
-        f"achieved_rate={achieved_rate:.2f}",
-        f"ok={outcomes.get('ok', 0)}",
-        f"rejected={outcomes.get('rejected', 0)}",
-        f"ambiguous={outcomes.get('ambiguous', 0)}",
-        f"violations={info.get('violation_count', 0)}",
-        f"lateness_p50_ms={lateness['p50_ms']:.4f}",
-        f"lateness_p99_ms={lateness['p99_ms']:.4f}",
-        f"lateness_max_ms={lateness['max_ms']:.4f}",
-        f"intended_latency_p50_ms={intended_latency['p50_ms']:.4f}",
-        f"intended_latency_p99_ms={intended_latency['p99_ms']:.4f}",
-        f"intended_latency_max_ms={intended_latency['max_ms']:.4f}",
     ]
+    if workload == "dict_hot" and hot_keys is not None:
+        parts.append(f"hot_keys={hot_keys}")
+    if workload in ("queue_mpmc", "queue_revisions") and queue_ack is not None:
+        parts.append(f"queue_ack={queue_ack}")
+    parts.extend(
+        [
+            f"clients={clients}",
+            f"duration_s={duration_s:.4f}",
+            f"intended_rate={intended_rate:.2f}",
+            f"achieved_rate={achieved_rate:.2f}",
+            f"ok={outcomes.get('ok', 0)}",
+            f"rejected={outcomes.get('rejected', 0)}",
+            f"ambiguous={outcomes.get('ambiguous', 0)}",
+            f"violations={info.get('violation_count', 0)}",
+            f"lateness_p50_ms={lateness['p50_ms']:.4f}",
+            f"lateness_p99_ms={lateness['p99_ms']:.4f}",
+            f"lateness_max_ms={lateness['max_ms']:.4f}",
+            f"intended_latency_p50_ms={intended_latency['p50_ms']:.4f}",
+            f"intended_latency_p99_ms={intended_latency['p99_ms']:.4f}",
+            f"intended_latency_max_ms={intended_latency['max_ms']:.4f}",
+        ]
+    )
     return " ".join(parts)
 
 
@@ -847,13 +870,16 @@ def run_driver(args: argparse.Namespace) -> int:
         if interrupted:
             return EXIT_INCOMPLETE
 
+        effective_queue_ack = (
+            (args.queue_ack or "explicit") if args.adapter == "rvisor" else "auto"
+        )
         phase2_budget_s = float(args.drain_timeout) * (
             2.0 if args.workload == "queue_revisions" else 1.0
         )
         if (
             args.adapter == "rvisor"
             and args.workload in ("queue_mpmc", "queue_revisions")
-            and args.queue_ack != "auto"
+            and effective_queue_ack != "auto"
         ):
             phase2_budget_s += float(args.queue_visibility_timeout)
         hard_limit_s = (
@@ -904,7 +930,7 @@ def run_driver(args: argparse.Namespace) -> int:
                     "timeout": float(args.timeout),
                     "open_timeout": float(args.open_timeout),
                     "queue_visibility_timeout": float(args.queue_visibility_timeout),
-                    "queue_ack": str(args.queue_ack),
+                    "queue_ack": effective_queue_ack,
                     "parent_pid": parent_pid,
                     "hard_limit_s": hard_limit_s,
                 }
@@ -1131,6 +1157,12 @@ def run_driver(args: argparse.Namespace) -> int:
             "intended_rate": round(intended_rate, 4),
             "achieved_rate": round(achieved_rate, 4),
             "killed_client": kill_client if kill_client in killed_set else None,
+            **({"hot_keys": int(args.hot_keys)} if args.workload == "dict_hot" else {}),
+            **(
+                {"queue_ack": effective_queue_ack}
+                if args.workload in ("queue_mpmc", "queue_revisions")
+                else {}
+            ),
             **sched_stats,
         }
         if args.out is not None:
@@ -1148,6 +1180,12 @@ def run_driver(args: argparse.Namespace) -> int:
                 achieved_rate=achieved_rate,
                 lateness=sched_stats["lateness_ms"],
                 intended_latency=sched_stats["intended_latency_ms"],
+                hot_keys=int(args.hot_keys) if args.workload == "dict_hot" else None,
+                queue_ack=(
+                    effective_queue_ack
+                    if args.workload in ("queue_mpmc", "queue_revisions")
+                    else None
+                ),
             )
         )
         if not summary["ok"]:
@@ -1306,8 +1344,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--queue-ack",
         choices=("explicit", "auto"),
-        default="explicit",
-        help="Queue removal mode for --adapter rvisor (explicit=claim+ack, auto=one-call auto_ack).",
+        default=None,
+        help="Queue removal mode for --adapter rvisor (explicit=claim+ack, auto=one-call auto_ack; default: explicit).",
     )
     parser.add_argument(
         "--hard-timeout-margin",
