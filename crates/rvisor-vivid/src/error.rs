@@ -178,7 +178,7 @@ pub enum Error {
         /// Entry point address from `e_entry`.
         entry: u64,
     },
-    /// Host I/O error while reading or seeking the kernel image.
+    /// Host I/O error while reading, seeking, or writing a kernel image or guest RAM stream.
     Io(io::ErrorKind),
     /// Requested vCPU count was zero or above the architecture's maximum.
     InvalidVcpuCount,
@@ -314,6 +314,19 @@ pub enum Error {
     MachineEnded,
     /// Operation requires the machine to be paused.
     NotPaused,
+    /// Saved machine state did not start with the expected magic bytes.
+    SnapshotBadMagic,
+    /// Saved machine state carried an unsupported format version.
+    SnapshotUnsupportedVersion(u32),
+    /// Saved machine state ended before decoding finished.
+    SnapshotTruncated,
+    /// Saved machine state failed structural or invariant validation.
+    SnapshotMalformed(&'static str),
+    /// Stored machine configuration differed from the target machine configuration.
+    SnapshotConfigMismatch {
+        /// Name of the configuration field that differed.
+        field: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -430,7 +443,7 @@ impl fmt::Display for Error {
                     "ELF entry point {entry:#x} is outside all PT_LOAD segments"
                 )
             }
-            Self::Io(kind) => write!(f, "kernel image I/O error: {kind:?}"),
+            Self::Io(kind) => write!(f, "host I/O error: {kind:?}"),
             Self::InvalidVcpuCount => write!(f, "vCPU count is zero or above the maximum"),
             Self::CmdlineTooLong { len, max } => {
                 write!(f, "kernel command line length {len} exceeds maximum {max}")
@@ -523,6 +536,15 @@ impl fmt::Display for Error {
             }
             Self::MachineEnded => write!(f, "machine has already ended"),
             Self::NotPaused => write!(f, "machine is not paused"),
+            Self::SnapshotBadMagic => write!(f, "saved machine state has invalid magic"),
+            Self::SnapshotUnsupportedVersion(v) => {
+                write!(f, "unsupported saved machine state version {v}")
+            }
+            Self::SnapshotTruncated => write!(f, "saved machine state is truncated"),
+            Self::SnapshotMalformed(msg) => write!(f, "malformed saved machine state: {msg}"),
+            Self::SnapshotConfigMismatch { field } => {
+                write!(f, "saved machine configuration mismatch in {field}")
+            }
         }
     }
 }

@@ -3108,9 +3108,13 @@ mod x86_64_machine_tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::kvm::x86_64::{X86_64, X86_64VcpuConfig, X86_64VmConfig};
-    use rvisor_kernel_platform::{Kvm, MachineArch, SystemEvent, VmExit};
+    use rvisor_kernel_core::{Host as _, PlatformError};
+    use rvisor_kernel_platform::kvm::x86_64::{
+        X86_64, X86_64BootState, X86_64VcpuConfig, X86_64VmConfig,
+    };
+    use rvisor_kernel_platform::{
+        BackingRegistry, GuestRam, Kvm, LinuxHost, MachineArch, SystemEvent, VmExit,
+    };
     use rvisor_vivid::block::{
         Block, BlockBackend, FileBlockBackend, MAX_REQUESTS_PER_NOTIFY, VIRTIO_BLK_S_OK,
         VIRTIO_BLK_T_IN,
@@ -4731,7 +4735,8 @@ mod x86_64_machine_tests {
         }
 
         // Save must be refused before pause.
-        assert_eq!(machine.save_isa_state(), Err(Error::NotPaused));
+        assert_eq!(machine.save_state(), Err(Error::NotPaused));
+        assert_eq!(machine.save_ram(&mut io::sink()), Err(Error::NotPaused));
 
         // Call `pause` on another thread while sector 0 is held; confirm it does not return
         // until sector 0 is released.
@@ -4850,11 +4855,19 @@ mod x86_64_machine_tests {
         );
         assert!(machine.is_paused());
 
-        // 3. Saving ISA state succeeds while paused and returns a non-empty blob.
+        // 3. Saving state and RAM succeeds while paused.
         let blob = machine
-            .save_isa_state()
-            .expect("save_isa_state must succeed while paused");
-        assert!(!blob.is_empty(), "saved ISA state blob must be non-empty");
+            .save_state()
+            .expect("save_state must succeed while paused");
+        assert!(
+            !blob.is_empty(),
+            "saved machine state blob must be non-empty"
+        );
+        let mut ram_bytes_saved = Vec::new();
+        machine
+            .save_ram(&mut ram_bytes_saved)
+            .expect("save_ram must succeed while paused");
+        assert_eq!(ram_bytes_saved.len() as u64, MIN_RAM_BYTES);
 
         // 4. Resume: notification kept in the block notify EventFd starts pass 2 without a
         // further guest QueueNotify; save is refused after resume; both counters advance;
@@ -4869,7 +4882,8 @@ mod x86_64_machine_tests {
             hold_post_budget.wait_entered(resume_deadline),
             "post-budget block request was not serviced after resume without another QueueNotify"
         );
-        assert_eq!(machine.save_isa_state(), Err(Error::NotPaused));
+        assert_eq!(machine.save_state(), Err(Error::NotPaused));
+        assert_eq!(machine.save_ram(&mut io::sink()), Err(Error::NotPaused));
 
         // AP makes no MMIO accesses so it advances even while the block transport lock is held
         // by `hold_post_budget`. BSP may be waiting on the block transport lock inside its ISR
@@ -4926,7 +4940,8 @@ mod x86_64_machine_tests {
         }
         assert_eq!(machine.exit_counters().queue_notify_exits, 0);
         assert_eq!(machine.pause(), Err(Error::MachineEnded));
-        assert_eq!(machine.save_isa_state(), Err(Error::NotPaused));
+        assert_eq!(machine.save_state(), Err(Error::NotPaused));
+        assert_eq!(machine.save_ram(&mut io::sink()), Err(Error::NotPaused));
 
         // 5. Separately: pause then `stop`, and pause then `drop`, both return promptly.
         const SPIN_BSP_COUNTER: u64 = 0x20_5000;
@@ -5555,6 +5570,1575 @@ mod x86_64_machine_tests {
         );
         assert_eq!(machine.write_console_input(b"after-reset\n"), 0);
     }
+
+    struct SliceBlockBackend {
+        disk: Arc<Vec<u8>>,
+    }
+
+    impl BlockBackend for SliceBlockBackend {
+        fn len(&self) -> u64 {
+            self.disk.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let start = usize::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+            let end = start
+                .checked_add(buf.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
+            let src = self
+                .disk
+                .get(start..end)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short disk"))?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+
+        fn write_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only disk",
+            ))
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingReader<'a> {
+        inner: Cursor<&'a [u8]>,
+        bytes_read: usize,
+    }
+
+    impl<'a> CountingReader<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self {
+                inner: Cursor::new(bytes),
+                bytes_read: 0,
+            }
+        }
+    }
+
+    impl io::Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 4] {
+        assert!(blob.len() >= 12, "snapshot header too short");
+        let mut pos = 12usize;
+        let mut bounds = [(0usize, 0usize); 4];
+        for slot in &mut bounds {
+            let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("u32")) as usize;
+            let start = pos + 4;
+            let end = start + len;
+            assert!(end <= blob.len(), "section exceeds snapshot blob");
+            *slot = (start, end);
+            pos = end;
+        }
+        assert_eq!(pos, blob.len(), "snapshot has unexpected trailing bytes");
+        bounds
+    }
+
+    fn read_self_rss_bytes() -> u64 {
+        let statm = fs::read_to_string("/proc/self/statm").expect("read /proc/self/statm");
+        let rss_pages: u64 = statm
+            .split_whitespace()
+            .nth(1)
+            .expect("statm rss field")
+            .parse()
+            .expect("parse statm rss");
+        rss_pages * 4096
+    }
+
+    fn make_pattern_disk(num_sectors: usize) -> Vec<u8> {
+        let mut disk = vec![0u8; num_sectors * 512];
+        for sec in 0..num_sectors {
+            for b in 0..512 {
+                disk[sec * 512 + b] = ((sec * 37 + b * 13 + 7) & 0xff) as u8;
+            }
+        }
+        disk
+    }
+
+    fn sector_sum64(sector: &[u8]) -> u64 {
+        assert_eq!(sector.len(), 512);
+        let mut sum = 0u64;
+        for chunk in sector.as_chunks::<8>().0 {
+            sum = sum.wrapping_add(u64::from_le_bytes(*chunk));
+        }
+        sum
+    }
+
+    struct SnapshotRoundTripGuest {
+        elf: Vec<u8>,
+        disk: Arc<Vec<u8>>,
+        sector_sums: Vec<u64>,
+        bsp_counter_addr: u64,
+        ap_counter_addr: u64,
+        blk_irq_count_addr: u64,
+        con_irq_count_addr: u64,
+        blk_reads_done_addr: u64,
+        pending_irq_armed_addr: u64,
+    }
+
+    fn emit_hex_nibbles(code: &mut Asm64, count: u64) {
+        // Formats top `count` nibbles of `rcx` into `[rdi..]` using `r15 = HEX_LUT_ADDR`.
+        code.mov_rdx_imm64(count);
+        let loop_pos = code.pos();
+        code.push(&[0x48, 0xc1, 0xc1, 0x04]); // rol rcx, 4
+        code.push(&[0x48, 0x89, 0xcb]); // mov rbx, rcx
+        code.push(&[0x48, 0x83, 0xe3, 0x0f]); // and rbx, 0x0f
+        code.push(&[0x41, 0x8a, 0x04, 0x1f]); // mov al, [r15 + rbx]
+        code.push(&[0x88, 0x07]); // mov [rdi], al
+        code.push(&[0x48, 0xff, 0xc7]); // inc rdi
+        code.push(&[0x48, 0xff, 0xca]); // dec rdx
+        code.jne_back(loop_pos);
+    }
+
+    fn build_snapshot_round_trip_guest_elf(
+        con_base: u64,
+        con_irq_line: u32,
+        blk_base: u64,
+        blk_irq_line: u32,
+        num_sectors: usize,
+    ) -> SnapshotRoundTripGuest {
+        assert!(num_sectors.is_power_of_two() && num_sectors <= 32);
+        let sector_mask = (num_sectors - 1) as u8;
+
+        const Q_SIZE: u16 = 16;
+        const BLK_IRQ_VECTOR: u8 = 0x40;
+        const CON_IRQ_VECTOR: u8 = 0x41;
+
+        const AP_CODE_ADDR: u64 = 0x1_0000;
+        const AP_COUNTER_ADDR: u64 = AP_CODE_ADDR + 0x10;
+
+        const SEG_BASE: u64 = 0x20_0000;
+        const SEG_LEN: usize = 0x1_4000;
+        const CODE_OFF: usize = 0x0000;
+        const BLK_ISR_OFF: usize = 0x1000;
+        const CON_ISR_OFF: usize = 0x1800;
+        const PML4_OFF: usize = 0x2000;
+        const PDPT_OFF: usize = 0x3000;
+        const PD0_OFF: usize = 0x4000;
+        const PD3_OFF: usize = 0x5000;
+        const IDT_OFF: usize = 0x6000;
+        const DATA_OFF: usize = 0x7000;
+        const BLK_DESC_OFF: usize = 0x8000;
+        const BLK_AVAIL_OFF: usize = 0x9000;
+        const BLK_USED_OFF: usize = 0xa000;
+        const CON_RX_DESC_OFF: usize = 0xb000;
+        const CON_RX_AVAIL_OFF: usize = 0xc000;
+        const CON_RX_USED_OFF: usize = 0xd000;
+        const CON_TX_DESC_OFF: usize = 0xe000;
+        const CON_TX_AVAIL_OFF: usize = 0xf000;
+        const CON_TX_USED_OFF: usize = 0x1_0000;
+        const BLK_DATA_OFF: usize = 0x1_1000;
+
+        const CODE_ADDR: u64 = SEG_BASE + CODE_OFF as u64;
+        const BLK_ISR_ADDR: u64 = SEG_BASE + BLK_ISR_OFF as u64;
+        const CON_ISR_ADDR: u64 = SEG_BASE + CON_ISR_OFF as u64;
+        const PML4_ADDR: u64 = SEG_BASE + PML4_OFF as u64;
+        const IDT_ADDR: u64 = SEG_BASE + IDT_OFF as u64;
+        const IDTR_ADDR: u64 = SEG_BASE + DATA_OFF as u64;
+        const BSP_COUNTER_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x10;
+        const BLK_IRQ_COUNT_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x18;
+        const CON_IRQ_COUNT_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x20;
+        const BLK_READS_DONE_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x28;
+        const PENDING_IRQ_ARMED_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x30;
+        const SEQ_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x38;
+        const HEX_LUT_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x40;
+        const CON_TX_BUF_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x50;
+        const CON_RX_BUF_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x60;
+        const BLK_HDR_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x80;
+        const BLK_STATUS_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x90;
+        const EXPECTED_SUMS_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x100;
+
+        const BLK_DESC_ADDR: u64 = SEG_BASE + BLK_DESC_OFF as u64;
+        const BLK_AVAIL_ADDR: u64 = SEG_BASE + BLK_AVAIL_OFF as u64;
+        const BLK_USED_ADDR: u64 = SEG_BASE + BLK_USED_OFF as u64;
+        const CON_RX_DESC_ADDR: u64 = SEG_BASE + CON_RX_DESC_OFF as u64;
+        const CON_RX_AVAIL_ADDR: u64 = SEG_BASE + CON_RX_AVAIL_OFF as u64;
+        const CON_RX_USED_ADDR: u64 = SEG_BASE + CON_RX_USED_OFF as u64;
+        const CON_TX_DESC_ADDR: u64 = SEG_BASE + CON_TX_DESC_OFF as u64;
+        const CON_TX_AVAIL_ADDR: u64 = SEG_BASE + CON_TX_AVAIL_OFF as u64;
+        const CON_TX_USED_ADDR: u64 = SEG_BASE + CON_TX_USED_OFF as u64;
+        const BLK_DATA_ADDR: u64 = SEG_BASE + BLK_DATA_OFF as u64;
+
+        let lapic_base = u64::from(LAPIC_ADDR);
+        let ioapic_base = u64::from(IOAPIC_ADDR);
+        let disk = make_pattern_disk(num_sectors);
+        let sector_sums: Vec<u64> = (0..num_sectors)
+            .map(|s| sector_sum64(&disk[s * 512..(s + 1) * 512]))
+            .collect();
+
+        let mut seg = vec![0u8; SEG_LEN];
+        init_identity_page_tables(&mut seg, PML4_OFF, PDPT_OFF, PD0_OFF, PD3_OFF, SEG_BASE);
+        install_idt_gate(
+            &mut seg,
+            IDT_OFF,
+            DATA_OFF,
+            IDT_ADDR,
+            BLK_IRQ_VECTOR,
+            BLK_ISR_ADDR,
+        );
+        install_idt_gate(
+            &mut seg,
+            IDT_OFF,
+            DATA_OFF,
+            IDT_ADDR,
+            CON_IRQ_VECTOR,
+            CON_ISR_ADDR,
+        );
+
+        seg[DATA_OFF + 0x40..DATA_OFF + 0x50].copy_from_slice(b"0123456789abcdef");
+        for (i, &sum) in sector_sums.iter().enumerate() {
+            let off = DATA_OFF + 0x100 + i * 8;
+            seg[off..off + 8].copy_from_slice(&sum.to_le_bytes());
+        }
+
+        // Static block descriptor chain 0 -> 1 -> 2.
+        write_vq_desc(
+            &mut seg,
+            BLK_DESC_OFF,
+            0,
+            BLK_HDR_ADDR,
+            16,
+            VIRTQ_DESC_F_NEXT,
+            1,
+        );
+        write_vq_desc(
+            &mut seg,
+            BLK_DESC_OFF,
+            1,
+            BLK_DATA_ADDR,
+            512,
+            VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+            2,
+        );
+        write_vq_desc(
+            &mut seg,
+            BLK_DESC_OFF,
+            2,
+            BLK_STATUS_ADDR,
+            1,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        seg[DATA_OFF + 0x80..DATA_OFF + 0x90].copy_from_slice(&encode_blk_hdr(VIRTIO_BLK_T_IN, 0));
+        seg[DATA_OFF + 0x90] = 0xff;
+        // Pre-populate block avail slot 0 for Phase 1 probe read.
+        seg[BLK_AVAIL_OFF + 4..BLK_AVAIL_OFF + 6].copy_from_slice(&0u16.to_le_bytes());
+        seg[BLK_AVAIL_OFF + 2..BLK_AVAIL_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
+
+        // Static console RX descriptor 0 (pre-posted in RX avail ring) and TX descriptor 0 (16B).
+        write_vq_desc(
+            &mut seg,
+            CON_RX_DESC_OFF,
+            0,
+            CON_RX_BUF_ADDR,
+            16,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        seg[CON_RX_AVAIL_OFF + 4..CON_RX_AVAIL_OFF + 6].copy_from_slice(&0u16.to_le_bytes());
+        seg[CON_RX_AVAIL_OFF + 2..CON_RX_AVAIL_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
+
+        write_vq_desc(&mut seg, CON_TX_DESC_OFF, 0, CON_TX_BUF_ADDR, 16, 0, 0);
+
+        // Block ISR (vector 0x40): ACK virtio-blk IRQ, increment BLK_IRQ_COUNT_ADDR, LAPIC EOI.
+        let mut blk_isr = Asm64::new();
+        blk_isr.push(&[0x50, 0x51, 0x52]); // push rax; push rcx; push rdx
+        blk_isr.mov_rcx_imm64(blk_base);
+        blk_isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        blk_isr.mov_m32_rcx_disp_eax(REG_INTERRUPT_ACK as u32);
+        blk_isr.mov_rdx_imm64(BLK_IRQ_COUNT_ADDR);
+        blk_isr.inc_m64_rdx();
+        blk_isr.mov_rax_imm64(lapic_base);
+        blk_isr.mov_m32_rax_disp_imm32(0xb0, 0);
+        blk_isr.push(&[0x5a, 0x59, 0x58, 0x48, 0xcf]); // pop rdx; pop rcx; pop rax; iretq
+        assert!(blk_isr.0.len() <= 0x800);
+        seg[BLK_ISR_OFF..BLK_ISR_OFF + blk_isr.0.len()].copy_from_slice(&blk_isr.0);
+
+        // Console ISR (vector 0x41): ACK virtio-console IRQ, increment CON_IRQ_COUNT_ADDR, EOI.
+        let mut con_isr = Asm64::new();
+        con_isr.push(&[0x50, 0x51, 0x52]);
+        con_isr.mov_rcx_imm64(con_base);
+        con_isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        con_isr.mov_m32_rcx_disp_eax(REG_INTERRUPT_ACK as u32);
+        con_isr.mov_rdx_imm64(CON_IRQ_COUNT_ADDR);
+        con_isr.inc_m64_rdx();
+        con_isr.mov_rax_imm64(lapic_base);
+        con_isr.mov_m32_rax_disp_imm32(0xb0, 0);
+        con_isr.push(&[0x5a, 0x59, 0x58, 0x48, 0xcf]);
+        assert!(con_isr.0.len() <= 0x800);
+        seg[CON_ISR_OFF..CON_ISR_OFF + con_isr.0.len()].copy_from_slice(&con_isr.0);
+
+        // BSP main code.
+        let mut code = Asm64::new();
+        code.emit_apic_and_ioapic_setup(
+            PML4_ADDR,
+            IDTR_ADDR,
+            lapic_base,
+            ioapic_base,
+            blk_irq_line,
+            BLK_IRQ_VECTOR,
+        );
+        // Also route console GSI in IOAPIC to CON_IRQ_VECTOR on APIC ID 0.
+        let con_redtbl_lo = 0x10 + 2 * con_irq_line;
+        let con_redtbl_hi = con_redtbl_lo + 1;
+        code.mov_rax_imm64(ioapic_base);
+        code.mov_m32_rax_disp_imm32(0x00, con_redtbl_hi);
+        code.mov_m32_rax_disp_imm32(0x10, 0);
+        code.mov_m32_rax_disp_imm32(0x00, con_redtbl_lo);
+        code.mov_m32_rax_disp_imm32(0x10, u32::from(CON_IRQ_VECTOR));
+
+        // Program non-default 8250 registers so serial state is exercised in snapshots.
+        for (port, val) in [
+            (0x3fbu16, 0x83u8),
+            (0x3f8, 0x05),
+            (0x3f9, 0x01),
+            (0x3fb, 0x03),
+            (0x3fa, 0x01),
+            (0x3fc, 0x03),
+            (0x3ff, 0x5a),
+        ] {
+            code.mov_dx_imm16(port);
+            code.mov_al_imm8(val);
+            code.out_dx_al();
+        }
+
+        // Start AP (vCPU 1) counter loop.
+        code.emit_start_ap1_counter(lapic_base, AP_CODE_ADDR);
+
+        // Bring up virtio-blk (queue 0).
+        code.emit_virtio_blk_bringup(
+            blk_base,
+            u32::from(Q_SIZE),
+            BLK_DESC_ADDR,
+            BLK_AVAIL_ADDR,
+            BLK_USED_ADDR,
+        );
+
+        // Bring up virtio-console (queue 0 RX + queue 1 TX).
+        code.mov_rax_imm64(con_base);
+        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE);
+        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 1);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 1);
+        code.mov_m32_rax_disp_imm32(
+            REG_STATUS as u32,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_SEL as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NUM as u32, u32::from(Q_SIZE));
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_LOW as u32, CON_RX_DESC_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_HIGH as u32, (CON_RX_DESC_ADDR >> 32) as u32);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_LOW as u32, CON_RX_AVAIL_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(
+            REG_QUEUE_DRIVER_HIGH as u32,
+            (CON_RX_AVAIL_ADDR >> 32) as u32,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_LOW as u32, CON_RX_USED_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(
+            REG_QUEUE_DEVICE_HIGH as u32,
+            (CON_RX_USED_ADDR >> 32) as u32,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_READY as u32, 1);
+
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_SEL as u32, 1);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NUM as u32, u32::from(Q_SIZE));
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_LOW as u32, CON_TX_DESC_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_HIGH as u32, (CON_TX_DESC_ADDR >> 32) as u32);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_LOW as u32, CON_TX_AVAIL_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(
+            REG_QUEUE_DRIVER_HIGH as u32,
+            (CON_TX_AVAIL_ADDR >> 32) as u32,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_LOW as u32, CON_TX_USED_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(
+            REG_QUEUE_DEVICE_HIGH as u32,
+            (CON_TX_USED_ADDR >> 32) as u32,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_READY as u32, 1);
+        code.mov_m32_rax_disp_imm32(
+            REG_STATUS as u32,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
+
+        // Phase 1 (with IF=0): complete 1 block read, wait until LAPIC IRR bit 0x40 is set, ACK
+        // virtio-blk InterruptStatus so only LAPIC IRR holds the pending IRQ, signal host via
+        // PENDING_IRQ_ARMED_ADDR=1, and wait for host console RX byte before executing `sti`.
+        code.mov_rax_imm64(blk_base);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
+        let wait_probe_blk = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+        code.mov_rax_imm64(BLK_USED_ADDR + 2);
+        code.cmp_m16_rax_imm8(1);
+        code.jne_back(wait_probe_blk);
+
+        // Wait for LAPIC IRR[0x220] bit 0 (vector 0x40) to latch while IF == 0.
+        code.mov_rcx_imm64(lapic_base);
+        let wait_irr = code.pos();
+        code.mov_eax_m32_rcx_disp(0x220);
+        code.test_al_imm8(1);
+        code.je_back(wait_irr);
+
+        // Clear virtio-blk InterruptStatus while vector 0x40 remains pending in LAPIC IRR.
+        code.mov_rcx_imm64(blk_base);
+        code.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        code.mov_m32_rcx_disp_eax(REG_INTERRUPT_ACK as u32);
+
+        code.mov_rdx_imm64(PENDING_IRQ_ARMED_ADDR);
+        code.mov_m64_rdx_imm32(1);
+
+        // Spin incrementing BSP_COUNTER until host sends console RX byte after restore.
+        let wait_go = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+        code.mov_rax_imm64(CON_RX_USED_ADDR + 2);
+        code.cmp_m16_rax_imm8(1);
+        code.jne_back(wait_go);
+
+        // Enable interrupts: pending vector 0x40 from before the pause delivers immediately.
+        code.push(&[0xfb]); // sti
+
+        // Phase 2: continuous loop (IF=1) reading sectors, verifying disk bytes, and writing
+        // self-describing 16-byte console records `XXXXXXXX:SSCCCC\n`.
+        code.push(&[0x4d, 0x31, 0xe4]); // xor r12, r12  (seq = 0)
+        code.push(&[0x49, 0xbd]);
+        code.push(&1u64.to_le_bytes()); // mov r13, 1    (blk_avail_idx = 1)
+        code.push(&[0x49, 0xbe]);
+        code.push(&0u64.to_le_bytes()); // mov r14, 0    (con_tx_avail_idx = 0)
+        code.push(&[0x49, 0xbf]);
+        code.push(&HEX_LUT_ADDR.to_le_bytes()); // mov r15, HEX_LUT_ADDR
+
+        let main_loop = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+
+        // Prepare virtio-blk read header for sector = seq & sector_mask.
+        code.mov_rdx_imm64(BLK_HDR_ADDR);
+        code.mov_m64_rdx_imm32(VIRTIO_BLK_T_IN);
+        code.push(&[0x4c, 0x89, 0xe3]); // mov rbx, r12
+        code.push(&[0x48, 0x83, 0xe3, sector_mask]); // and rbx, sector_mask
+        code.mov_rdx_imm64(BLK_HDR_ADDR + 8);
+        code.push(&[0x48, 0x89, 0x1a]); // mov [rdx], rbx
+        code.mov_rdx_imm64(BLK_STATUS_ADDR);
+        code.push(&[0xc6, 0x02, 0xff]); // mov byte ptr [rdx], 0xff
+
+        // Submit block read descriptor 0 at slot (r13 & 15), increment r13, notify block.
+        code.push(&[0x4c, 0x89, 0xe8]); // mov rax, r13
+        code.push(&[0x48, 0x83, 0xe0, 0x0f]); // and rax, 15
+        code.shl_rax_imm8(1);
+        code.mov_rcx_imm64(BLK_AVAIL_ADDR + 4);
+        code.add_rcx_rax();
+        code.push(&[0x66, 0xc7, 0x01, 0x00, 0x00]); // mov word ptr [rcx], 0
+        code.push(&[0x49, 0xff, 0xc5]); // inc r13
+        code.push(&[0x4c, 0x89, 0xe8]); // mov rax, r13
+        code.mov_rdx_imm64(BLK_AVAIL_ADDR + 2);
+        code.mov_m16_rdx_ax();
+        code.mov_rax_imm64(blk_base);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
+
+        // Wait for BLK_USED_IDX == r13 while incrementing BSP_COUNTER.
+        let wait_blk = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+        code.mov_rcx_imm64(BLK_USED_ADDR + 2);
+        code.mov_ax_m16_rcx();
+        code.push(&[0x66, 0x44, 0x39, 0xe8]); // cmp ax, r13w
+        code.jne_back(wait_blk);
+
+        // Verify BLK_STATUS == VIRTIO_BLK_S_OK (0); triple-fault on mismatch.
+        code.mov_rax_imm64(BLK_STATUS_ADDR);
+        code.cmp_m8_rax_imm8(VIRTIO_BLK_S_OK);
+        let status_ok = code.je_placeholder();
+        code.push(&[0x0f, 0x0b]); // ud2
+        let after_status = code.pos();
+        code.patch(status_ok, after_status);
+
+        // Compute wrapping sum of the 64 u64 words in BLK_DATA_ADDR and verify against table.
+        code.push(&[0x48, 0x31, 0xc0]); // xor rax, rax
+        code.mov_rsi_imm64(BLK_DATA_ADDR);
+        code.mov_rcx_imm64(64);
+        let sum_loop = code.pos();
+        code.push(&[0x48, 0x03, 0x06]); // add rax, [rsi]
+        code.push(&[0x48, 0x83, 0xc6, 0x08]); // add rsi, 8
+        code.dec_rcx();
+        code.jne_back(sum_loop);
+
+        code.push(&[0x4c, 0x89, 0xe3]); // mov rbx, r12
+        code.push(&[0x48, 0x83, 0xe3, sector_mask]); // and rbx, sector_mask
+        code.push(&[0x48, 0xc1, 0xe3, 0x03]); // shl rbx, 3
+        code.mov_rdx_imm64(EXPECTED_SUMS_ADDR);
+        code.push(&[0x48, 0x3b, 0x04, 0x1a]); // cmp rax, [rdx + rbx]
+        let sum_ok = code.je_placeholder();
+        code.push(&[0x0f, 0x0b]); // ud2
+        let after_sum = code.pos();
+        code.patch(sum_ok, after_sum);
+
+        // Save sum64 in rbp and increment BLK_READS_DONE_ADDR.
+        code.push(&[0x48, 0x89, 0xc5]); // mov rbp, rax
+        code.mov_rdx_imm64(BLK_READS_DONE_ADDR);
+        code.inc_m64_rdx();
+
+        // Format `XXXXXXXX:SSCCCC\n` (16 bytes) into CON_TX_BUF_ADDR.
+        code.push(&[0x48, 0xbf]);
+        code.push(&CON_TX_BUF_ADDR.to_le_bytes()); // mov rdi, CON_TX_BUF_ADDR
+        code.push(&[0x4c, 0x89, 0xe1]); // mov rcx, r12
+        code.push(&[0x48, 0xc1, 0xe1, 0x20]); // shl rcx, 32
+        emit_hex_nibbles(&mut code, 8);
+        code.push(&[0xc6, 0x07, b':']); // mov byte ptr [rdi], ':'
+        code.push(&[0x48, 0xff, 0xc7]); // inc rdi
+        code.push(&[0x4c, 0x89, 0xe1]); // mov rcx, r12
+        code.push(&[0x48, 0x83, 0xe1, sector_mask]); // and rcx, sector_mask
+        code.push(&[0x48, 0xc1, 0xe1, 0x38]); // shl rcx, 56
+        emit_hex_nibbles(&mut code, 2);
+        code.push(&[0x48, 0x89, 0xe9]); // mov rcx, rbp
+        code.push(&[0x48, 0xc1, 0xe1, 0x30]); // shl rcx, 48
+        emit_hex_nibbles(&mut code, 4);
+        code.push(&[0xc6, 0x07, b'\n']); // mov byte ptr [rdi], '\n'
+
+        // Submit console TX descriptor 0 at slot (r14 & 15), increment r14, notify queue 1.
+        code.push(&[0x4c, 0x89, 0xf0]); // mov rax, r14
+        code.push(&[0x48, 0x83, 0xe0, 0x0f]); // and rax, 15
+        code.shl_rax_imm8(1);
+        code.mov_rcx_imm64(CON_TX_AVAIL_ADDR + 4);
+        code.add_rcx_rax();
+        code.push(&[0x66, 0xc7, 0x01, 0x00, 0x00]); // mov word ptr [rcx], 0
+        code.push(&[0x49, 0xff, 0xc6]); // inc r14
+        code.push(&[0x4c, 0x89, 0xf0]); // mov rax, r14
+        code.mov_rdx_imm64(CON_TX_AVAIL_ADDR + 2);
+        code.mov_m16_rdx_ax();
+        code.mov_rax_imm64(con_base);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 1);
+
+        // Wait for CON_TX_USED_IDX == r14 while incrementing BSP_COUNTER.
+        let wait_con = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+        code.mov_rcx_imm64(CON_TX_USED_ADDR + 2);
+        code.mov_ax_m16_rcx();
+        code.push(&[0x66, 0x44, 0x39, 0xf0]); // cmp ax, r14w
+        code.jne_back(wait_con);
+
+        // seq += 1; SEQ_ADDR = seq; repeat forever.
+        code.push(&[0x49, 0xff, 0xc4]); // inc r12
+        code.mov_rdx_imm64(SEQ_ADDR);
+        code.push(&[0x4c, 0x89, 0x22]); // mov [rdx], r12
+        code.jmp_back(main_loop);
+
+        assert!(code.0.len() <= 0x1000, "code size {}", code.0.len());
+        seg[CODE_OFF..CODE_OFF + code.0.len()].copy_from_slice(&code.0);
+
+        let elf = build_elf64(
+            CODE_ADDR,
+            &[ElfPhdrSpec {
+                p_offset: 0x200,
+                p_paddr: SEG_BASE,
+                p_filesz: seg.len() as u64,
+                p_memsz: seg.len() as u64,
+            }],
+            &[(0x200, &seg)],
+        );
+
+        SnapshotRoundTripGuest {
+            elf,
+            disk: Arc::new(disk),
+            sector_sums,
+            bsp_counter_addr: BSP_COUNTER_ADDR,
+            ap_counter_addr: AP_COUNTER_ADDR,
+            blk_irq_count_addr: BLK_IRQ_COUNT_ADDR,
+            con_irq_count_addr: CON_IRQ_COUNT_ADDR,
+            blk_reads_done_addr: BLK_READS_DONE_ADDR,
+            pending_irq_armed_addr: PENDING_IRQ_ARMED_ADDR,
+        }
+    }
+
+    fn make_block(
+        disk: &Arc<Vec<u8>>,
+        read_only: bool,
+        queue_size: u16,
+    ) -> Block<Box<dyn BlockBackend>> {
+        Block::new(
+            Box::new(SliceBlockBackend {
+                disk: Arc::clone(disk),
+            }) as Box<dyn BlockBackend>,
+            read_only,
+            queue_size,
+        )
+        .expect("Block::new")
+    }
+
+    pub(super) fn run_restore_into_a_differently_configured_machine_is_refused() {
+        let Some(con_irq_line) = query_irq_line(0) else {
+            return;
+        };
+        let Some(blk_irq_line) = query_irq_line(1) else {
+            return;
+        };
+        let con_base = virtio_mmio_addr(0).expect("console mmio").raw();
+        let blk_base = virtio_mmio_addr(1).expect("block mmio").raw();
+        let guest =
+            build_snapshot_round_trip_guest_elf(con_base, con_irq_line, blk_base, blk_irq_line, 16);
+
+        let deadline = Instant::now() + FAULT_DEADLINE;
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                vcpus: 2,
+                extra_cmdline: String::from("foo=bar"),
+                console: ConsoleConfig {
+                    output_capacity: 4096,
+                    input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                },
+                root_disk: Some(make_block(&guest.disk, true, 64)),
+                output_capacity: 8192,
+            },
+            &mut Cursor::new(guest.elf.clone()),
+        )
+        .expect("start guest for config-mismatch snapshot");
+
+        while read_guest_u64(&machine, guest.pending_irq_armed_addr) == 0 {
+            assert!(Instant::now() < deadline, "guest did not arm pending IRQ");
+            thread::sleep(Duration::from_millis(1));
+        }
+        machine.pause().expect("pause guest");
+        let state = machine.save_state().expect("save_state");
+        let mut ram = Vec::new();
+        machine.save_ram(&mut ram).expect("save_ram");
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        drop(machine);
+
+        let base_cfg = || MachineConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            vcpus: 2,
+            extra_cmdline: String::from("foo=bar"),
+            console: ConsoleConfig {
+                output_capacity: 4096,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(make_block(&guest.disk, true, 64)),
+            output_capacity: 8192,
+        };
+
+        let check_refused = |cfg: MachineConfig, blob: &[u8], expected_field: &'static str| {
+            let mut reader = CountingReader::new(&ram);
+            let err = match X86_64Machine::restore(cfg, blob, &mut reader) {
+                Ok(_) => panic!("expected SnapshotConfigMismatch({expected_field}), got Ok"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err,
+                Error::SnapshotConfigMismatch {
+                    field: expected_field
+                },
+                "wrong error for differing {expected_field}"
+            );
+            assert_eq!(
+                reader.bytes_read, 0,
+                "restore read {0} bytes from RAM despite {expected_field} mismatch",
+                reader.bytes_read
+            );
+        };
+
+        // 1. RAM size differs.
+        let mut cfg = base_cfg();
+        cfg.ram_bytes = MIN_RAM_BYTES + 2 * 1024 * 1024;
+        check_refused(cfg, &state, "ram_bytes");
+
+        // 2. vCPU count differs.
+        let mut cfg = base_cfg();
+        cfg.vcpus = 1;
+        check_refused(cfg, &state, "vcpus");
+
+        // 3. Console output ring capacity differs.
+        let mut cfg = base_cfg();
+        cfg.console.output_capacity = 8192;
+        check_refused(cfg, &state, "console.output_capacity");
+
+        // 4. Console input ring capacity differs.
+        let mut cfg = base_cfg();
+        cfg.console.input_capacity = 8192;
+        check_refused(cfg, &state, "console.input_capacity");
+
+        // 4b. Console receive queue size differs.
+        let mut cfg = base_cfg();
+        cfg.console.input_queue_size = console::DEFAULT_INPUT_QUEUE_SIZE * 2;
+        check_refused(cfg, &state, "console.input_queue_size");
+
+        // 5. Root disk missing when snapshot had one.
+        let mut cfg = base_cfg();
+        cfg.root_disk = None;
+        check_refused(cfg, &state, "root_disk");
+
+        // 6. Root disk sector count differs.
+        let bigger_disk = Arc::new(make_pattern_disk(32));
+        let mut cfg = base_cfg();
+        cfg.root_disk = Some(make_block(&bigger_disk, true, 64));
+        check_refused(cfg, &state, "root_disk.sectors");
+
+        // 7. Root disk read-only flag differs.
+        let mut cfg = base_cfg();
+        cfg.root_disk = Some(make_block(&guest.disk, false, 64));
+        check_refused(cfg, &state, "root_disk.read_only");
+
+        // 8. Root disk queue size differs.
+        let mut cfg = base_cfg();
+        cfg.root_disk = Some(make_block(&guest.disk, true, 32));
+        check_refused(cfg, &state, "root_disk.queue_size");
+
+        // 9. Platform config vCPU count tampered to disagree with machine config.
+        let bounds = snapshot_section_bounds(&state);
+        let (pc_start, pc_end) = bounds[1];
+        assert_eq!(pc_end - pc_start, 12);
+        let mut bad_pc_state = state.clone();
+        bad_pc_state[pc_start + 8..pc_start + 12].copy_from_slice(&1u32.to_le_bytes());
+        check_refused(base_cfg(), &bad_pc_state, "platform_config.vcpus");
+
+        // 10. Root disk attached when snapshot had none.
+        let spin_elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
+        let mut no_disk_m = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                vcpus: 2,
+                extra_cmdline: String::new(),
+                console: ConsoleConfig {
+                    output_capacity: 4096,
+                    input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                },
+                root_disk: None,
+                output_capacity: 0,
+            },
+            &mut Cursor::new(spin_elf),
+        )
+        .expect("start no-disk machine");
+        no_disk_m.pause().expect("pause no-disk machine");
+        let no_disk_state = no_disk_m.save_state().expect("save no-disk state");
+        assert_eq!(no_disk_m.stop(), MachineExit::Stopped);
+        drop(no_disk_m);
+        check_refused(base_cfg(), &no_disk_state, "root_disk");
+
+        // 11. Non-guest host configuration (`extra_cmdline` and `output_capacity`) may differ.
+        let mut different_host_cfg = base_cfg();
+        different_host_cfg.extra_cmdline = String::from("completely=different");
+        different_host_cfg.output_capacity = 65536;
+        let mut restored =
+            X86_64Machine::restore(different_host_cfg, &state, &mut Cursor::new(&ram))
+                .expect("restore with differing extra_cmdline and output_capacity must succeed")
+                .start()
+                .expect("start restored machine");
+        assert_eq!(restored.stop(), MachineExit::Stopped);
+    }
+
+    pub(super) fn run_restore_refuses_a_machine_that_has_run_and_survives_corrupt_state() {
+        let Some(con_irq_line) = query_irq_line(0) else {
+            return;
+        };
+        let Some(blk_irq_line) = query_irq_line(1) else {
+            return;
+        };
+
+        // Part 1: restoring into a KVM machine whose vCPUs have already run is refused.
+        {
+            let kvm = Kvm::open().expect("open /dev/kvm");
+            let used = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig])
+                .expect("build used machine");
+            let registry = Arc::new(BackingRegistry::new());
+            let host = LinuxHost::with_registry(Arc::clone(&registry));
+            let reg = host.alloc_backing(2 * 1024 * 1024).expect("alloc backing");
+            let ram = Arc::new(GuestRam::map(&registry, reg.id).expect("map ram"));
+            let _ = host.release_region(reg.id);
+            used.vm.set_ram(0, 0, &ram, false).expect("set_ram");
+            ram.write(0x2000, &[0xe6, 0x80])
+                .expect("write out 0x80, al");
+            X86_64::set_boot_state(
+                &used,
+                &X86_64BootState {
+                    rip: 0x2000,
+                    rsi: 0,
+                    long_mode: None,
+                },
+            )
+            .expect("set_boot_state");
+            let exit = used.vcpus[0].run().expect("run vcpu once");
+            assert!(matches!(exit, VmExit::Pio { port: 0x80, .. }));
+            assert!(used.vcpus[0].has_run());
+            assert_eq!(used.vcpus[0].settle().expect("settle"), None);
+
+            let mut isa = Vec::new();
+            X86_64::save(&used, &mut isa).expect("save ISA state from settled used machine");
+            assert_eq!(
+                X86_64::restore(&used, &isa),
+                Err(PlatformError::InvalidArgument),
+                "restore into a machine whose vCPU has already run must be refused"
+            );
+
+            // Same ISA blob restores cleanly into a fresh unrun machine.
+            let fresh = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig])
+                .expect("build fresh machine");
+            X86_64::restore(&fresh, &isa).expect("restore into fresh unrun machine must succeed");
+        }
+
+        // Part 2: build a real active 2-vCPU snapshot with console + block + 8250 state.
+        let con_base = virtio_mmio_addr(0).expect("console mmio").raw();
+        let blk_base = virtio_mmio_addr(1).expect("block mmio").raw();
+        let guest =
+            build_snapshot_round_trip_guest_elf(con_base, con_irq_line, blk_base, blk_irq_line, 16);
+
+        let deadline = Instant::now() + FAULT_DEADLINE;
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                vcpus: 2,
+                extra_cmdline: String::new(),
+                console: ConsoleConfig {
+                    output_capacity: 4096,
+                    input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                },
+                root_disk: Some(make_block(&guest.disk, true, 16)),
+                output_capacity: 8192,
+            },
+            &mut Cursor::new(guest.elf),
+        )
+        .expect("start guest for corrupt-state tests");
+
+        while read_guest_u64(&machine, guest.pending_irq_armed_addr) == 0 {
+            assert!(Instant::now() < deadline, "guest did not arm pending IRQ");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(machine.write_console_input(b"G"), 1);
+        while read_guest_u64(&machine, guest.blk_reads_done_addr) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "guest did not complete 2 block reads"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        machine.pause().expect("pause guest");
+        let state = machine.save_state().expect("save_state");
+        let mut ram = Vec::new();
+        machine.save_ram(&mut ram).expect("save_ram");
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        drop(machine);
+
+        let make_cfg = || MachineConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            vcpus: 2,
+            extra_cmdline: String::new(),
+            console: ConsoleConfig {
+                output_capacity: 4096,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(make_block(&guest.disk, true, 16)),
+            output_capacity: 8192,
+        };
+
+        // 2a. Every truncation length 0..state.len() is refused without panic.
+        for cut in 0..state.len() {
+            let mut reader = CountingReader::new(&ram);
+            let res = X86_64Machine::restore(make_cfg(), &state[..cut], &mut reader);
+            assert!(
+                matches!(res, Err(Error::SnapshotTruncated)),
+                "truncation at {cut}/{} was not refused with SnapshotTruncated",
+                state.len()
+            );
+            assert_eq!(reader.bytes_read, 0);
+        }
+
+        // 2b. Unknown versions, bad magic, trailing byte, and truncated RAM stream are refused.
+        for ver in [0u32, 2, 99, u32::MAX] {
+            let mut bad_ver = state.clone();
+            bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
+            assert!(matches!(
+                X86_64Machine::restore(make_cfg(), &bad_ver, &mut Cursor::new(&ram)),
+                Err(Error::SnapshotUnsupportedVersion(v)) if v == ver
+            ));
+        }
+        let mut bad_magic = state.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(matches!(
+            X86_64Machine::restore(make_cfg(), &bad_magic, &mut Cursor::new(&ram)),
+            Err(Error::SnapshotBadMagic)
+        ));
+        let mut trailing = state.clone();
+        trailing.push(0);
+        assert!(matches!(
+            X86_64Machine::restore(make_cfg(), &trailing, &mut Cursor::new(&ram)),
+            Err(Error::SnapshotMalformed(_))
+        ));
+        assert!(matches!(
+            X86_64Machine::restore(make_cfg(), &state, &mut Cursor::new(&ram[..ram.len() / 2])),
+            Err(Error::Io(_))
+        ));
+
+        // Warm allocator caches with one clean restore/run/drop before sampling RSS.
+        {
+            let mut warm = X86_64Machine::restore(make_cfg(), &state, &mut Cursor::new(&ram))
+                .expect("warm restore")
+                .start()
+                .expect("warm start");
+            let _ = warm.wait_exit(Instant::now() + Duration::from_millis(5));
+            let _ = warm.stop();
+        }
+        let rss_before = read_self_rss_bytes();
+
+        // 2c. Every single-byte change across the entire device-state section, tried with 3 values.
+        let bounds = snapshot_section_bounds(&state);
+        let (dev_start, dev_end) = bounds[3];
+        assert!(dev_end > dev_start);
+
+        let mut refused_count = 0usize;
+        let mut accepted_count = 0usize;
+        for pos in dev_start..dev_end {
+            let orig = state[pos];
+            for mutated in [orig ^ 0x01, orig ^ 0x80, orig ^ 0xff] {
+                let mut tampered = state.clone();
+                tampered[pos] = mutated;
+                match X86_64Machine::restore(make_cfg(), &tampered, &mut Cursor::new(&ram)) {
+                    Err(_) => {
+                        refused_count += 1;
+                    }
+                    Ok(prepared) => {
+                        accepted_count += 1;
+                        let mut m = prepared.start().expect("start accepted mutated machine");
+                        let _ = m.wait_exit(Instant::now() + Duration::from_millis(6));
+                        let _ = m.stop();
+                        assert!(
+                            m.console_output().snapshot().len() <= m.console_output().capacity(),
+                            "console output exceeded cap for byte {pos} -> {mutated:#04x}"
+                        );
+                        assert!(
+                            m.serial_output().snapshot().len() <= m.serial_output().capacity(),
+                            "serial output exceeded cap for byte {pos} -> {mutated:#04x}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            refused_count > 0,
+            "expected most single-byte mutations to be refused"
+        );
+        assert!(
+            accepted_count > 0,
+            "expected some benign single-byte mutations (e.g. 8250 SCR/DLL) to restore and run"
+        );
+
+        let rss_after = read_self_rss_bytes();
+        let rss_growth = rss_after.saturating_sub(rss_before);
+        assert!(
+            rss_growth < 64 * 1024 * 1024,
+            "monitor RSS grew by {} bytes across {} corrupt-state restores",
+            rss_growth,
+            (dev_end - dev_start) * 3
+        );
+    }
+
+    pub(super) fn run_snapshot_and_restore_round_trip_across_twenty_cuts() {
+        let Some(con_irq_line) = query_irq_line(0) else {
+            return;
+        };
+        let Some(blk_irq_line) = query_irq_line(1) else {
+            return;
+        };
+        let con_base = virtio_mmio_addr(0).expect("console mmio").raw();
+        let blk_base = virtio_mmio_addr(1).expect("block mmio").raw();
+
+        const NUM_SECTORS: usize = 32;
+        const CUTS: usize = 20;
+        const RECORD_LEN: usize = 16;
+
+        let guest = build_snapshot_round_trip_guest_elf(
+            con_base,
+            con_irq_line,
+            blk_base,
+            blk_irq_line,
+            NUM_SECTORS,
+        );
+
+        let make_cfg = || MachineConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            vcpus: 2,
+            extra_cmdline: String::new(),
+            console: ConsoleConfig {
+                output_capacity: 4096,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(make_block(&guest.disk, true, 16)),
+            output_capacity: 1024 * 1024,
+        };
+
+        let mut all_console_bytes: Vec<u8> = Vec::new();
+        let mut ram_buf: Vec<u8> = Vec::with_capacity(MIN_RAM_BYTES as usize);
+
+        // Cut 0: deterministic pending interrupt at pause (vector 0x40 in LAPIC IRR, IF=0,
+        // virtio-blk InterruptStatus cleared to 0 so only restored LAPIC IRR can deliver it).
+        let (state0, bsp_at_cut0, ap_at_cut0) = {
+            let deadline = Instant::now() + FAULT_DEADLINE;
+            let mut m = X86_64Machine::start(make_cfg(), &mut Cursor::new(guest.elf))
+                .expect("start initial 2-vCPU guest");
+
+            while read_guest_u64(&m, guest.pending_irq_armed_addr) == 0
+                || read_guest_u64(&m, guest.ap_counter_addr) == 0
+                || read_guest_u64(&m, guest.bsp_counter_addr) == 0
+            {
+                assert!(Instant::now() < deadline, "guest did not arm pending IRQ");
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            m.pause().expect("pause at pending IRQ");
+            assert_eq!(
+                read_guest_u64(&m, guest.blk_irq_count_addr),
+                0,
+                "block IRQ must still be pending (undelivered) at pause"
+            );
+            let bsp = read_guest_u64(&m, guest.bsp_counter_addr);
+            let ap = read_guest_u64(&m, guest.ap_counter_addr);
+            let st = m.save_state().expect("save_state at cut 0");
+            ram_buf.clear();
+            m.save_ram(&mut ram_buf).expect("save_ram at cut 0");
+            assert_eq!(m.stop(), MachineExit::Stopped);
+            (st, bsp, ap)
+        };
+
+        let mut machine = X86_64Machine::restore(make_cfg(), &state0, &mut Cursor::new(&ram_buf))
+            .expect("restore from pending-IRQ cut")
+            .start()
+            .expect("start restored machine after cut 0");
+
+        let deadline = Instant::now() + FAULT_DEADLINE;
+        assert!(
+            read_guest_u64(&machine, guest.bsp_counter_addr) >= bsp_at_cut0,
+            "BSP counter regressed after cut 0"
+        );
+        assert!(
+            read_guest_u64(&machine, guest.ap_counter_addr) >= ap_at_cut0,
+            "AP counter regressed after cut 0"
+        );
+        // Release the guest's RX poll so it executes `sti`; pending vector 0x40 must deliver.
+        assert_eq!(machine.write_console_input(b"G"), 1);
+        while read_guest_u64(&machine, guest.blk_irq_count_addr) == 0
+            || read_guest_u64(&machine, guest.con_irq_count_addr) == 0
+            || read_guest_u64(&machine, guest.blk_reads_done_addr) < 2
+            || machine.console_output().total_written() < (2 * RECORD_LEN) as u64
+            || read_guest_u64(&machine, guest.bsp_counter_addr) <= bsp_at_cut0
+            || read_guest_u64(&machine, guest.ap_counter_addr) <= ap_at_cut0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "restored guest did not deliver pending IRQ and advance both vCPUs \
+                 (blk_irq={}, con_irq={}, blk_reads={}, console_bytes={}, bsp={}, ap={})",
+                read_guest_u64(&machine, guest.blk_irq_count_addr),
+                read_guest_u64(&machine, guest.con_irq_count_addr),
+                read_guest_u64(&machine, guest.blk_reads_done_addr),
+                machine.console_output().total_written(),
+                read_guest_u64(&machine, guest.bsp_counter_addr),
+                read_guest_u64(&machine, guest.ap_counter_addr),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Now perform 20 live cuts at 20 different arbitrary moments while interrupts are enabled,
+        // both vCPUs are counting, block reads are looping, and console TX is streaming.
+        let delays_ms: [u64; CUTS] = [0, 1, 2, 0, 3, 1, 4, 0, 2, 5, 1, 0, 3, 2, 1, 0, 4, 2, 1, 3];
+        let min_records_before_cut: [u64; CUTS] =
+            [1, 2, 1, 3, 1, 4, 2, 1, 5, 2, 1, 3, 2, 4, 1, 2, 3, 1, 2, 3];
+
+        let mut last_bsp = bsp_at_cut0;
+        let mut last_ap = ap_at_cut0;
+        let mut last_blk_reads = 0u64;
+
+        for cut in 0..CUTS {
+            let cut_deadline = Instant::now() + FAULT_DEADLINE;
+            let target_bytes = min_records_before_cut[cut] * RECORD_LEN as u64;
+            while machine.console_output().total_written() < target_bytes
+                || read_guest_u64(&machine, guest.bsp_counter_addr) <= last_bsp
+                || read_guest_u64(&machine, guest.ap_counter_addr) <= last_ap
+                || read_guest_u64(&machine, guest.blk_reads_done_addr) <= last_blk_reads
+            {
+                assert!(
+                    Instant::now() < cut_deadline,
+                    "guest stalled before cut {cut} (bsp={}, ap={}, blk_reads={}, console_bytes={})",
+                    read_guest_u64(&machine, guest.bsp_counter_addr),
+                    read_guest_u64(&machine, guest.ap_counter_addr),
+                    read_guest_u64(&machine, guest.blk_reads_done_addr),
+                    machine.console_output().total_written(),
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            if delays_ms[cut] > 0 {
+                thread::sleep(Duration::from_millis(delays_ms[cut]));
+            }
+
+            machine.pause().expect("pause before cut");
+            let chunk = machine.console_output().snapshot();
+            assert_eq!(
+                machine.console_output().total_written(),
+                chunk.len() as u64,
+                "console capture buffer overflowed before cut {cut}"
+            );
+            all_console_bytes.extend_from_slice(&chunk);
+
+            let paused_bsp = read_guest_u64(&machine, guest.bsp_counter_addr);
+            let paused_ap = read_guest_u64(&machine, guest.ap_counter_addr);
+            let paused_blk = read_guest_u64(&machine, guest.blk_reads_done_addr);
+            assert!(
+                paused_bsp > last_bsp,
+                "cut {cut}: BSP counter did not advance ({paused_bsp} <= {last_bsp})"
+            );
+            assert!(
+                paused_ap > last_ap,
+                "cut {cut}: AP counter did not advance ({paused_ap} <= {last_ap})"
+            );
+            assert!(
+                paused_blk > last_blk_reads,
+                "cut {cut}: block reads did not advance ({paused_blk} <= {last_blk_reads})"
+            );
+
+            let state = machine.save_state().expect("save_state at cut");
+            ram_buf.clear();
+            machine.save_ram(&mut ram_buf).expect("save_ram at cut");
+            assert_eq!(machine.stop(), MachineExit::Stopped);
+            drop(machine);
+
+            machine = X86_64Machine::restore(make_cfg(), &state, &mut Cursor::new(&ram_buf))
+                .expect("restore at cut")
+                .start()
+                .expect("start restored machine at cut");
+
+            // Immediately after restore, counters must never restart from zero or go backwards.
+            let immediate_bsp = read_guest_u64(&machine, guest.bsp_counter_addr);
+            let immediate_ap = read_guest_u64(&machine, guest.ap_counter_addr);
+            let immediate_blk = read_guest_u64(&machine, guest.blk_reads_done_addr);
+            assert!(
+                immediate_bsp >= paused_bsp,
+                "cut {cut}: BSP counter regressed ({immediate_bsp} < {paused_bsp})"
+            );
+            assert!(
+                immediate_ap >= paused_ap,
+                "cut {cut}: AP counter regressed ({immediate_ap} < {paused_ap})"
+            );
+            assert!(
+                immediate_blk >= paused_blk,
+                "cut {cut}: block reads regressed ({immediate_blk} < {paused_blk})"
+            );
+
+            last_bsp = paused_bsp;
+            last_ap = paused_ap;
+            last_blk_reads = paused_blk;
+        }
+
+        // Let the final restored machine run past the 20th cut, then pause and collect final bytes.
+        let final_deadline = Instant::now() + FAULT_DEADLINE;
+        while machine.console_output().total_written() < (3 * RECORD_LEN) as u64
+            || read_guest_u64(&machine, guest.bsp_counter_addr) <= last_bsp
+            || read_guest_u64(&machine, guest.ap_counter_addr) <= last_ap
+            || read_guest_u64(&machine, guest.blk_reads_done_addr) <= last_blk_reads
+        {
+            assert!(
+                Instant::now() < final_deadline,
+                "guest stalled after 20th cut"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        machine.pause().expect("final pause");
+        let final_chunk = machine.console_output().snapshot();
+        assert_eq!(
+            machine.console_output().total_written(),
+            final_chunk.len() as u64,
+            "final console capture buffer overflowed"
+        );
+        all_console_bytes.extend_from_slice(&final_chunk);
+        assert!(read_guest_u64(&machine, guest.blk_irq_count_addr) > 1);
+        assert!(read_guest_u64(&machine, guest.con_irq_count_addr) > 1);
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+
+        // Verify every single console byte across all 20 cuts: exact self-describing sequence
+        // with zero lost or duplicated bytes and every disk sector checksum matching.
+        assert!(
+            all_console_bytes.len() >= (CUTS + 3) * RECORD_LEN,
+            "too few console bytes captured: {}",
+            all_console_bytes.len()
+        );
+        assert_eq!(
+            all_console_bytes.len() % RECORD_LEN,
+            0,
+            "concatenated console output length {} is not a multiple of {RECORD_LEN}",
+            all_console_bytes.len()
+        );
+        let record_count = all_console_bytes.len() / RECORD_LEN;
+        for seq in 0..record_count {
+            let sec = seq % NUM_SECTORS;
+            let chk = (guest.sector_sums[sec] & 0xffff) as u16;
+            let expected = format!("{seq:08x}:{sec:02x}{chk:04x}\n");
+            let actual = &all_console_bytes[seq * RECORD_LEN..(seq + 1) * RECORD_LEN];
+            assert_eq!(
+                actual,
+                expected.as_bytes(),
+                "console record {seq} mismatch across snapshot/restore cuts \
+                 (got {:?}, expected {:?})",
+                String::from_utf8_lossy(actual),
+                expected
+            );
+        }
+    }
+
+    struct UnackedBlkIrqGuest {
+        elf: Vec<u8>,
+        disk: Arc<Vec<u8>>,
+        irq_count_addr: u64,
+        armed_addr: u64,
+        first_irq_status_addr: u64,
+        armed_irq_status_addr: u64,
+        lapic_irr_at_arm_addr: u64,
+        lapic_isr_at_arm_addr: u64,
+        second_irq_status_before_addr: u64,
+        second_irq_status_after_addr: u64,
+        second_acked_addr: u64,
+    }
+
+    fn build_unacked_blk_irq_guest_elf(blk_base: u64, blk_irq_line: u32) -> UnackedBlkIrqGuest {
+        const Q_SIZE: u16 = 16;
+        const IRQ_VECTOR: u8 = 0x40;
+
+        const SEG_BASE: u64 = 0x20_0000;
+        const SEG_LEN: usize = 0x0c000;
+        const CODE_OFF: usize = 0x0000;
+        const ISR_OFF: usize = 0x1000;
+        const PML4_OFF: usize = 0x2000;
+        const PDPT_OFF: usize = 0x3000;
+        const PD0_OFF: usize = 0x4000;
+        const PD3_OFF: usize = 0x5000;
+        const IDT_OFF: usize = 0x6000;
+        const DATA_OFF: usize = 0x7000;
+        const VQ_DESC_OFF: usize = 0x8000;
+        const VQ_AVAIL_OFF: usize = 0x9000;
+        const VQ_USED_OFF: usize = 0xa000;
+        const BLK_BUF_OFF: usize = 0xb000;
+
+        const CODE_ADDR: u64 = SEG_BASE + CODE_OFF as u64;
+        const ISR_ADDR: u64 = SEG_BASE + ISR_OFF as u64;
+        const PML4_ADDR: u64 = SEG_BASE + PML4_OFF as u64;
+        const IDT_ADDR: u64 = SEG_BASE + IDT_OFF as u64;
+        const IDTR_ADDR: u64 = SEG_BASE + DATA_OFF as u64;
+        const IRQ_COUNT_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x10;
+        const ARMED_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x18;
+        const FIRST_IRQ_STATUS_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x20;
+        const ARMED_IRQ_STATUS_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x28;
+        const LAPIC_IRR_AT_ARM_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x30;
+        const LAPIC_ISR_AT_ARM_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x38;
+        const SECOND_IRQ_STATUS_BEFORE_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x40;
+        const SECOND_IRQ_STATUS_AFTER_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x48;
+        const SECOND_ACKED_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x50;
+        const VQ_DESC_ADDR: u64 = SEG_BASE + VQ_DESC_OFF as u64;
+        const VQ_AVAIL_ADDR: u64 = SEG_BASE + VQ_AVAIL_OFF as u64;
+        const VQ_USED_ADDR: u64 = SEG_BASE + VQ_USED_OFF as u64;
+        const BLK_REQ_ADDR: u64 = SEG_BASE + BLK_BUF_OFF as u64;
+        const BLK_STATUS_ADDR: u64 = SEG_BASE + BLK_BUF_OFF as u64 + 0x100;
+        const BLK_DATA_ADDR: u64 = SEG_BASE + BLK_BUF_OFF as u64 + 0x200;
+
+        let lapic_base = u64::from(LAPIC_ADDR);
+        let ioapic_base = u64::from(IOAPIC_ADDR);
+        let disk = make_pattern_disk(1);
+
+        let mut seg = vec![0u8; SEG_LEN];
+        init_identity_page_tables(&mut seg, PML4_OFF, PDPT_OFF, PD0_OFF, PD3_OFF, SEG_BASE);
+        install_idt_gate(&mut seg, IDT_OFF, DATA_OFF, IDT_ADDR, IRQ_VECTOR, ISR_ADDR);
+
+        // Pre-fill words checked for zero with a sentinel so unwritten slots fail loudly.
+        for off in [0x30usize, 0x38, 0x48] {
+            seg[DATA_OFF + off..DATA_OFF + off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
+
+        write_vq_desc(
+            &mut seg,
+            VQ_DESC_OFF,
+            0,
+            BLK_REQ_ADDR,
+            16,
+            VIRTQ_DESC_F_NEXT,
+            1,
+        );
+        write_vq_desc(
+            &mut seg,
+            VQ_DESC_OFF,
+            1,
+            BLK_DATA_ADDR,
+            512,
+            VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+            2,
+        );
+        write_vq_desc(
+            &mut seg,
+            VQ_DESC_OFF,
+            2,
+            BLK_STATUS_ADDR,
+            1,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        seg[VQ_AVAIL_OFF + 2..VQ_AVAIL_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
+        seg[VQ_AVAIL_OFF + 4..VQ_AVAIL_OFF + 6].copy_from_slice(&0u16.to_le_bytes());
+        seg[BLK_BUF_OFF..BLK_BUF_OFF + 16].copy_from_slice(&encode_blk_hdr(VIRTIO_BLK_T_IN, 0));
+        seg[BLK_BUF_OFF + 0x100] = 0xff;
+
+        // First interrupt intentionally skips InterruptACK so InterruptStatus stays set after EOI.
+        let mut isr = Asm64::new();
+        isr.push(&[0x50, 0x51, 0x52]); // push rax; push rcx; push rdx
+        isr.mov_rcx_imm64(blk_base);
+        isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.cmp_m64_rdx_imm8(0);
+        let jne_later_irq = isr.jne_placeholder();
+
+        isr.mov_rdx_imm64(FIRST_IRQ_STATUS_ADDR);
+        isr.push(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.inc_m64_rdx();
+        let jmp_eoi = isr.jmp_placeholder();
+
+        let later_irq_pos = isr.pos();
+        isr.patch(jne_later_irq, later_irq_pos);
+        isr.mov_rdx_imm64(SECOND_IRQ_STATUS_BEFORE_ADDR);
+        isr.push(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+        isr.mov_m32_rcx_disp_eax(REG_INTERRUPT_ACK as u32);
+        isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        isr.mov_rdx_imm64(SECOND_IRQ_STATUS_AFTER_ADDR);
+        isr.push(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+        isr.mov_rdx_imm64(SECOND_ACKED_ADDR);
+        isr.inc_m64_rdx();
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.inc_m64_rdx();
+
+        let eoi_pos = isr.pos();
+        isr.patch(jmp_eoi, eoi_pos);
+        isr.mov_rax_imm64(lapic_base);
+        isr.mov_m32_rax_disp_imm32(0xb0, 0);
+        isr.push(&[0x5a, 0x59, 0x58, 0x48, 0xcf]); // pop rdx; pop rcx; pop rax; iretq
+        assert!(isr.0.len() <= 0x1000);
+        seg[ISR_OFF..ISR_OFF + isr.0.len()].copy_from_slice(&isr.0);
+
+        let mut code = Asm64::new();
+        code.emit_apic_and_ioapic_setup(
+            PML4_ADDR,
+            IDTR_ADDR,
+            lapic_base,
+            ioapic_base,
+            blk_irq_line,
+            IRQ_VECTOR,
+        );
+        code.emit_virtio_blk_bringup(
+            blk_base,
+            u32::from(Q_SIZE),
+            VQ_DESC_ADDR,
+            VQ_AVAIL_ADDR,
+            VQ_USED_ADDR,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
+
+        code.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        let wait_first_irq = code.pos();
+        code.push(&[0xfa]); // cli
+        code.cmp_m64_rdx_imm8(0);
+        let jne_after_first = code.jne_placeholder();
+        code.push(&[0xfb, 0xf4]); // sti; hlt
+        code.jmp_back(wait_first_irq);
+        let after_first = code.pos();
+        code.patch(jne_after_first, after_first);
+
+        // Snapshot InterruptStatus and LAPIC IRR/ISR while IF=0 right before signaling armed.
+        code.mov_rcx_imm64(blk_base);
+        code.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        code.mov_rdx_imm64(ARMED_IRQ_STATUS_ADDR);
+        code.push(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+
+        code.mov_rcx_imm64(lapic_base);
+        code.push(&[0x31, 0xc0]); // xor eax, eax
+        for i in 0u32..8 {
+            code.push(&[0x0b, 0x81]); // or eax, dword ptr [rcx + disp32]
+            code.push(&(0x200 + i * 0x10).to_le_bytes());
+        }
+        code.mov_rdx_imm64(LAPIC_IRR_AT_ARM_ADDR);
+        code.push(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+
+        code.push(&[0x31, 0xc0]); // xor eax, eax
+        for i in 0u32..8 {
+            code.push(&[0x0b, 0x81]); // or eax, dword ptr [rcx + disp32]
+            code.push(&(0x100 + i * 0x10).to_le_bytes());
+        }
+        code.mov_rdx_imm64(LAPIC_ISR_AT_ARM_ADDR);
+        code.push(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+
+        code.mov_rdx_imm64(ARMED_ADDR);
+        code.mov_m64_rdx_imm32(1);
+
+        code.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        let idle_loop = code.pos();
+        code.push(&[0xfa]); // cli
+        code.cmp_m64_rdx_imm8(2);
+        let jae_done = code.jae_placeholder();
+        code.push(&[0xfb, 0xf4]); // sti; hlt
+        code.jmp_back(idle_loop);
+        let done_pos = code.pos();
+        code.patch(jae_done, done_pos);
+        let done_halt = code.pos();
+        code.push(&[0xfb, 0xf4]); // sti; hlt
+        code.jmp_back(done_halt);
+
+        assert!(code.0.len() <= 0x1000, "code size {}", code.0.len());
+        seg[CODE_OFF..CODE_OFF + code.0.len()].copy_from_slice(&code.0);
+
+        let elf = build_elf64(
+            CODE_ADDR,
+            &[ElfPhdrSpec {
+                p_offset: 0x200,
+                p_paddr: SEG_BASE,
+                p_filesz: seg.len() as u64,
+                p_memsz: seg.len() as u64,
+            }],
+            &[(0x200, &seg)],
+        );
+
+        UnackedBlkIrqGuest {
+            elf,
+            disk: Arc::new(disk),
+            irq_count_addr: IRQ_COUNT_ADDR,
+            armed_addr: ARMED_ADDR,
+            first_irq_status_addr: FIRST_IRQ_STATUS_ADDR,
+            armed_irq_status_addr: ARMED_IRQ_STATUS_ADDR,
+            lapic_irr_at_arm_addr: LAPIC_IRR_AT_ARM_ADDR,
+            lapic_isr_at_arm_addr: LAPIC_ISR_AT_ARM_ADDR,
+            second_irq_status_before_addr: SECOND_IRQ_STATUS_BEFORE_ADDR,
+            second_irq_status_after_addr: SECOND_IRQ_STATUS_AFTER_ADDR,
+            second_acked_addr: SECOND_ACKED_ADDR,
+        }
+    }
+
+    pub(super) fn run_restore_raises_a_device_interrupt_the_saved_state_still_holds() {
+        let Some(blk_irq_line) = query_blk_irq_line() else {
+            return;
+        };
+        let blk_base = virtio_mmio_addr(1).expect("block mmio").raw();
+        let guest = build_unacked_blk_irq_guest_elf(blk_base, blk_irq_line);
+
+        let make_cfg = || MachineConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            vcpus: 1,
+            extra_cmdline: String::new(),
+            console: ConsoleConfig {
+                output_capacity: 4096,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(make_block(&guest.disk, true, 16)),
+            output_capacity: 4096,
+        };
+
+        let mut machine = X86_64Machine::start(make_cfg(), &mut Cursor::new(guest.elf))
+            .expect("start unacked-IRQ guest");
+
+        let arm_deadline = Instant::now() + FAULT_DEADLINE;
+        loop {
+            let armed = read_guest_u64(&machine, guest.armed_addr);
+            let irq_count = read_guest_u64(&machine, guest.irq_count_addr);
+            assert!(
+                irq_count <= 1,
+                "unexpected extra interrupt before pause (irq_count={irq_count})"
+            );
+            if armed == 1 && irq_count == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < arm_deadline,
+                "guest did not arm with unacked InterruptStatus (armed={armed}, irq_count={irq_count})"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        machine.pause().expect("pause armed guest");
+        assert_eq!(read_guest_u64(&machine, guest.irq_count_addr), 1);
+        assert_eq!(
+            read_guest_u64(&machine, guest.first_irq_status_addr),
+            u64::from(INTERRUPT_VRING)
+        );
+        assert_eq!(
+            read_guest_u64(&machine, guest.armed_irq_status_addr),
+            u64::from(INTERRUPT_VRING)
+        );
+        assert_eq!(read_guest_u64(&machine, guest.lapic_irr_at_arm_addr), 0);
+        assert_eq!(read_guest_u64(&machine, guest.lapic_isr_at_arm_addr), 0);
+        assert_eq!(read_guest_u64(&machine, guest.second_acked_addr), 0);
+
+        let state = machine.save_state().expect("save_state");
+        let mut ram = Vec::new();
+        machine.save_ram(&mut ram).expect("save_ram");
+
+        // Control: shows the guest is not being woken by anything else when resumed without restore.
+        machine.resume();
+        thread::sleep(Duration::from_millis(200));
+        machine
+            .pause()
+            .expect("pause original machine after control");
+        assert_eq!(
+            read_guest_u64(&machine, guest.irq_count_addr),
+            1,
+            "control failed: original guest received another interrupt without restore"
+        );
+        assert_eq!(read_guest_u64(&machine, guest.second_acked_addr), 0);
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        drop(machine);
+
+        let mut restored = X86_64Machine::restore(make_cfg(), &state, &mut Cursor::new(&ram))
+            .expect("restore machine with unacked InterruptStatus")
+            .start()
+            .expect("start restored machine");
+
+        let restore_deadline = Instant::now() + FAULT_DEADLINE;
+        while read_guest_u64(&restored, guest.irq_count_addr) < 2
+            || read_guest_u64(&restored, guest.second_acked_addr) == 0
+        {
+            assert!(
+                Instant::now() < restore_deadline,
+                "restored guest did not receive re-raised device interrupt \
+                 (irq_count={}, second_acked={}, status_before={}, status_after={})",
+                read_guest_u64(&restored, guest.irq_count_addr),
+                read_guest_u64(&restored, guest.second_acked_addr),
+                read_guest_u64(&restored, guest.second_irq_status_before_addr),
+                read_guest_u64(&restored, guest.second_irq_status_after_addr),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        restored.pause().expect("pause restored machine");
+        assert_eq!(read_guest_u64(&restored, guest.irq_count_addr), 2);
+        assert_eq!(read_guest_u64(&restored, guest.second_acked_addr), 1);
+        assert_eq!(
+            read_guest_u64(&restored, guest.second_irq_status_before_addr),
+            u64::from(INTERRUPT_VRING)
+        );
+        assert_eq!(
+            read_guest_u64(&restored, guest.second_irq_status_after_addr),
+            0
+        );
+        assert_eq!(restored.stop(), MachineExit::Stopped);
+    }
 }
 
 /// The pinned guest kernel boots from an uncompressed image to user space on the virtio console,
@@ -5655,9 +7239,11 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
 /// Restoring saved state into a machine built from a different configuration is refused before
 /// any guest state is set.
 #[test]
-#[ignore = "acceptance: V0 restore configuration check"]
 fn restore_into_a_differently_configured_machine_is_refused() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid restore config test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_restore_into_a_differently_configured_machine_is_refused();
 }
 
 /// Restore into a machine whose vCPUs have already run is refused. Saved state that is truncated
@@ -5665,7 +7251,31 @@ fn restore_into_a_differently_configured_machine_is_refused() {
 /// is either refused or restores a machine that still upholds every bound in this file; it never
 /// panics.
 #[test]
-#[ignore = "acceptance: V0 restore refuses used machines and corrupt state"]
 fn restore_refuses_a_machine_that_has_run_and_survives_corrupt_state() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid corrupt-state restore test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_restore_refuses_a_machine_that_has_run_and_survives_corrupt_state();
+}
+
+/// A two-vCPU hand-assembled guest with interrupts enabled, memory counters, block reads, and
+/// self-describing console output continues cleanly across a deterministic pending-interrupt cut
+/// and 20 arbitrary live save/restore cuts with no counter regression, disk mismatch, or lost or
+/// duplicated console byte.
+#[test]
+fn snapshot_and_restore_round_trip_across_twenty_cuts() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid snapshot round-trip test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_snapshot_and_restore_round_trip_across_twenty_cuts();
+}
+
+/// Restoring a snapshot whose virtio device still holds a non-zero `InterruptStatus` with nothing
+/// pending in the interrupt controller re-raises the device interrupt and wakes a halted guest.
+#[test]
+fn restore_raises_a_device_interrupt_the_saved_state_still_holds() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid unacked-IRQ restore test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_restore_raises_a_device_interrupt_the_saved_state_still_holds();
 }
