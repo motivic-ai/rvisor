@@ -25,25 +25,27 @@ use crate::serial::Serial8250;
 const CONSOLE_DRAIN_CHUNK: usize = 4096;
 const CONSOLE_DRAIN_MAX_PASSES: usize = 512;
 
-// Upper bound on split-access exits KVM can produce while finishing one
-// in-progress x86-64 instruction inside `VcpuFd::settle`.
+// Upper bound on exits KVM can produce while finishing one in-progress
+// instruction inside `VcpuFd::settle`.
 const MAX_SETTLE_EXITS: usize = 512;
 
 /// Fatal vCPU exit or platform error that ended a Vivid [`Machine`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FatalExit {
-    /// A vCPU exit the machine does not continue from: a system event other than reset, a
-    /// failed entry, a KVM internal error, `Halt` or `DirtyRingFull`.
+    /// A vCPU exit the machine does not continue from: an unhandled system event, a failed
+    /// entry, a KVM internal error, `Halt`, or `DirtyRingFull`.
     VmExit(VmExit),
-    /// Platform error returned by `VcpuFd::run` or `VcpuFd::complete_read`.
+    /// Platform error returned while running, settling, or answering an exit on a vCPU.
     Platform(PlatformError),
 }
 
 /// Final outcome of a Vivid [`Machine`] run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MachineExit {
-    /// The guest triggered a reset (keyboard controller `0xfe` write to port `0x64` or KVM reset).
+    /// The guest triggered a reset (x86-64 keyboard controller `0xfe` write or KVM system reset).
     Reset,
+    /// The guest powered off cleanly (KVM system shutdown, e.g. arm64 PSCI `SYSTEM_OFF`).
+    PowerOff,
     /// The caller stopped the machine before any guest-driven end occurred.
     Stopped,
     /// A vCPU encountered a fatal exit or platform error.
@@ -80,7 +82,7 @@ pub struct ConsoleConfig {
 pub struct MachineConfig {
     /// Total guest RAM in bytes.
     pub ram_bytes: u64,
-    /// Number of vCPUs (`1..=MAX_VCPUS`).
+    /// Number of vCPUs (`1..=MAX_VCPUS` for the target architecture).
     pub vcpus: u8,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
@@ -716,7 +718,7 @@ pub struct Machine<A: private::VividArch> {
 
 impl<A: private::VividArch> Machine<A> {
     /// Allocates guest RAM, creates the KVM machine, loads `kernel_image`, wires devices and
-    /// interrupts, writes Linux direct-boot tables, and configures the boot vCPU state.
+    /// interrupts, writes Linux direct-boot data, and configures the boot vCPU state.
     ///
     /// Fails with [`Error`] before any vCPU runs.
     pub fn build<R>(
@@ -917,7 +919,7 @@ impl<A: private::VividArch> Machine<A> {
         self.shared.console_output.wait_for(needle, deadline)
     }
 
-    /// Waits until `needle` appears on the 8250 serial port (`ttyS0`) or `deadline` passes.
+    /// Waits until `needle` appears on the 8250 serial UART or `deadline` passes.
     pub fn wait_serial(&self, needle: &[u8], deadline: Instant) -> bool {
         self.shared.serial_output.wait_for(needle, deadline)
     }
