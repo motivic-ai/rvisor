@@ -186,7 +186,7 @@ impl BenchConfig {
             };
         }
         match delay_us {
-            100 => 300,
+            100 | 250 | 500 => 300,
             _ => 60,
         }
     }
@@ -982,6 +982,7 @@ fn measure_upstream_cell(
     warmup: usize,
     client_policy: SpinPolicy,
     use_client_default_skip: bool,
+    raw_rx_policy: Option<SpinPolicy>,
 ) -> UpstreamSample {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
         .expect("create daemon")
@@ -991,6 +992,9 @@ fn measure_upstream_cell(
     let (mut client_ep, mut server_ep) =
         RingPair::create(default_data_ring_pair_config()).expect("create ring pair");
     apply_policy_to_endpoint(&mut client_ep, client_policy);
+    if let Some(rx_policy) = raw_rx_policy {
+        client_ep.rx_mut().set_spin_policy(rx_policy);
+    }
     apply_policy_to_endpoint(&mut server_ep, SpinPolicy::Iters(0));
     let client_wakes = client_ep.rx().wake_counter();
 
@@ -1144,7 +1148,7 @@ fn run_part_d(cfg: BenchConfig) {
             let reqs = cfg.part_d_reqs(delay_us);
             let delay = Duration::from_micros(delay_us);
             for (p_idx, &(label, policy)) in ALL_POLICIES.iter().enumerate() {
-                let s = measure_upstream_cell(delay, reqs, cfg.part_d_warmup, policy, false);
+                let s = measure_upstream_cell(delay, reqs, cfg.part_d_warmup, policy, false, None);
                 println!(
                     "  {delay_us:8} | {label:10} | {reqs:5} | {:9.2} | {:9.2} | {:9.2} | {:9.2} | {:8.4}",
                     s.p50_us,
@@ -1369,10 +1373,19 @@ fn run_compare_defaults(cfg: BenchConfig) {
     }
 
     // --- (d) Forwarded upstream: old (iter=1024 spin) vs new (20us + upstream rx=0) ---
-    const DELAYS_US: &[u64] = &[100, 1_000];
-    let d_variants: &[(&str, SpinPolicy, bool)] = &[
-        ("old(iter=1024)", SpinPolicy::Iters(1024), false),
-        ("new(20us,rx=0)", new_warden_policy, true),
+    const DELAYS_US: &[u64] = &[100, 250, 500, 1_000];
+    let d_variants: &[(&str, SpinPolicy, bool, Option<SpinPolicy>)] = &[
+        ("old(iter=1024)", SpinPolicy::Iters(1024), false, None),
+        ("new(20us,rx=0)", new_warden_policy, true, None),
+        // The new policies without `WardenDataClient`, and the old receive spin as a time bound:
+        // they tell the receive spin's effect from the client's.
+        (
+            "raw(20us,rx=0)",
+            new_warden_policy,
+            false,
+            Some(SpinPolicy::Iters(0)),
+        ),
+        ("raw(20us/20us)", new_warden_policy, false, None),
     ];
     let d_cells = DELAYS_US.len() * d_variants.len();
     let mut d_p50: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); d_cells];
@@ -1392,8 +1405,9 @@ fn run_compare_defaults(cfg: BenchConfig) {
         for (d_idx, &delay_us) in DELAYS_US.iter().enumerate() {
             let reqs = cfg.part_d_reqs(delay_us);
             let delay = Duration::from_micros(delay_us);
-            for (v_idx, &(label, policy, use_skip)) in d_variants.iter().enumerate() {
-                let s = measure_upstream_cell(delay, reqs, cfg.part_d_warmup, policy, use_skip);
+            for (v_idx, &(label, policy, use_skip, raw_rx)) in d_variants.iter().enumerate() {
+                let s =
+                    measure_upstream_cell(delay, reqs, cfg.part_d_warmup, policy, use_skip, raw_rx);
                 println!(
                     "  {delay_us:8} | {label:14} | {reqs:5} | {:9.2} | {:9.2} | {:9.2} | {:9.2} | {:8.4}",
                     s.p50_us,
@@ -1421,7 +1435,7 @@ fn run_compare_defaults(cfg: BenchConfig) {
         "wake med [min..max]"
     );
     for (d_idx, &delay_us) in DELAYS_US.iter().enumerate() {
-        for (v_idx, &(label, _, _)) in d_variants.iter().enumerate() {
+        for (v_idx, &(label, _, _, _)) in d_variants.iter().enumerate() {
             let cell = d_idx * d_variants.len() + v_idx;
             let (p50m, p50l, p50h) = median_min_max(&d_p50[cell]);
             let (p99m, p99l, p99h) = median_min_max(&d_p99[cell]);
