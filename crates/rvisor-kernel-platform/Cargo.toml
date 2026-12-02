@@ -82,3 +82,7 @@ harness = false
 [[bench]]
 name = "guest_ram_copy"
 harness = false
+
+[[bench]]
+name = "vcpu_reuse"
+harness = false
