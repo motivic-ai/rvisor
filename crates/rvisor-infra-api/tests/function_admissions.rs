@@ -1237,3 +1237,143 @@ fn max_queued_enforces_429_counts_admitted_since_sample_skips_stale_and_resets_o
     assert_eq!(extract_u64_field(cold_rev1, "accepted"), 0);
     assert_eq!(extract_u64_field(cold_rev1, "rejected"), 1);
 }
+
+#[test]
+fn admission_hold_applies_to_current_revision_only() {
+    let h = AdmissionHarness::start();
+    let addr = h.api.local_addr();
+    let spec_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    // Case 1: admit on rev 2, roll back to rev 1, let rev 2's replica exit, scale(rev 2, desired 0).
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"hold-rev-rb","spec_digest":"{SPEC_HEX_A}","queue_object_id":901,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/hold-rev-rb",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":902}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+
+    h.set_now_ms(BASE_UNIX_MS);
+    let (st, admit_body) = h.admit("hold-rev-rb", &h.key_a, 1);
+    assert_eq!(st, 200, "body={admit_body}");
+    assert_eq!(extract_u64_field(&admit_body, "revision"), 2);
+    let jobs_before = h.log.list_jobs();
+    assert_eq!(jobs_before.len(), 1);
+    let rev2_job = jobs_before[0].job_id;
+    h.place_and_ready(rev2_job);
+
+    let (st, rb_body) = send(
+        addr,
+        "POST",
+        "/v1/functions/hold-rev-rb/rollback",
+        Some(&h.key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200, "body={rb_body}");
+
+    h.exit_job(rev2_job);
+
+    h.set_now_ms(BASE_UNIX_MS + 5_000);
+    let (st, scale_body) = h.scale_with_sample(1, "hold-rev-rb", 2, 0, 0, BASE_UNIX_MS + 5_000);
+    assert_eq!(st, 200, "body={scale_body}");
+    assert_eq!(
+        extract_u64_field(&scale_body, "desired"),
+        0,
+        "non-current rev 2 after rollback must not be held: {scale_body}"
+    );
+    assert_eq!(extract_u64_field(&scale_body, "starting"), 0);
+    assert_eq!(extract_u64_field(&scale_body, "ready"), 0);
+    assert!(
+        scale_body.contains(r#""admission_held":false"#),
+        "body={scale_body}"
+    );
+    assert_eq!(
+        h.log.list_jobs().len(),
+        1,
+        "no new replica may be started for non-current rev 2 after rollback"
+    );
+
+    // Case 2: admit on rev 2, deploy rev 3 over rev 2, let rev 2's replica exit, scale(rev 2, desired 0).
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"hold-rev-deploy","spec_digest":"{SPEC_HEX_A}","queue_object_id":911,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/hold-rev-deploy",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":912}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+
+    h.set_now_ms(BASE_UNIX_MS);
+    let (st, admit_body) = h.admit("hold-rev-deploy", &h.key_a, 1);
+    assert_eq!(st, 200, "body={admit_body}");
+    assert_eq!(extract_u64_field(&admit_body, "revision"), 2);
+    let jobs_after_admit = h.log.list_jobs();
+    assert_eq!(jobs_after_admit.len(), 2);
+    let rev2_deploy_job = jobs_after_admit
+        .iter()
+        .find(|j| j.job_id != rev2_job)
+        .unwrap()
+        .job_id;
+    h.place_and_ready(rev2_deploy_job);
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/hold-rev-deploy",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{spec_c}","queue_object_id":913}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert_eq!(extract_u64_field(&body, "revision"), 3);
+
+    h.exit_job(rev2_deploy_job);
+
+    h.set_now_ms(BASE_UNIX_MS + 5_000);
+    let (st, scale_body) = h.scale_with_sample(1, "hold-rev-deploy", 2, 0, 0, BASE_UNIX_MS + 5_000);
+    assert_eq!(st, 200, "body={scale_body}");
+    assert_eq!(
+        extract_u64_field(&scale_body, "desired"),
+        0,
+        "non-current rev 2 after deploying rev 3 must not be held: {scale_body}"
+    );
+    assert_eq!(extract_u64_field(&scale_body, "starting"), 0);
+    assert_eq!(extract_u64_field(&scale_body, "ready"), 0);
+    assert!(
+        scale_body.contains(r#""admission_held":false"#),
+        "body={scale_body}"
+    );
+    assert_eq!(
+        h.log.list_jobs().len(),
+        2,
+        "no new replica may be started for non-current rev 2 after deploying rev 3"
+    );
+}

@@ -2588,7 +2588,8 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             };
             let base_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
             let now_ms = state.now_unix_ms();
-            let admission_held = now_ms < stored_rev.admission_hold_until_unix_ms
+            let admission_held = pool.revision == revision
+                && now_ms < stored_rev.admission_hold_until_unix_ms
                 && base_desired < 1
                 && pool.max_replicas >= 1;
             let clamped_desired = if admission_held { 1 } else { base_desired };
