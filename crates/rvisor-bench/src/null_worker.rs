@@ -199,7 +199,79 @@ impl StaleReason {
     ];
 }
 
-const REFUSAL_SAMPLES: u64 = 5;
+const SAMPLES_PER_REASON: u64 = 5;
+const MAX_DIAGNOSTIC_LINES: usize = 64;
+
+#[derive(Debug, Default)]
+struct Diagnostics {
+    lines: Vec<String>,
+    dropped_lines: u64,
+    refusals: [u64; StaleReason::ALL.len()],
+    renewals: [u64; RenewalReason::ALL.len()],
+}
+
+#[derive(Clone, Copy)]
+enum RenewalReason {
+    WrongWorker,
+    SelfFenced,
+    UnknownCorrelation,
+    Refused,
+    StaleTerm,
+    InvalidWindow,
+}
+
+impl RenewalReason {
+    const ALL: [Self; 6] = [
+        Self::WrongWorker,
+        Self::SelfFenced,
+        Self::UnknownCorrelation,
+        Self::Refused,
+        Self::StaleTerm,
+        Self::InvalidWindow,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::WrongWorker => "wrong_worker",
+            Self::SelfFenced => "self_fenced",
+            Self::UnknownCorrelation => "unknown_correlation",
+            Self::Refused => "refused",
+            Self::StaleTerm => "stale_term",
+            Self::InvalidWindow => "invalid_window",
+        }
+    }
+}
+
+impl Diagnostics {
+    fn record(&mut self, line: fmt::Arguments<'_>) {
+        if self.lines.len() < MAX_DIAGNOSTIC_LINES {
+            self.lines.push(line.to_string());
+        } else {
+            self.dropped_lines = self.dropped_lines.saturating_add(1);
+        }
+    }
+
+    fn log_totals(&self, stderr: &mut impl Write, worker: impl fmt::Display, elapsed: Duration) {
+        use fmt::Write;
+        let mut line = String::from("refusals");
+        for reason in StaleReason::ALL {
+            let _ = write!(line, " {reason:?}={}", self.refusals[reason as usize]);
+        }
+        log_line(stderr, &worker, elapsed, &line);
+        line.clear();
+        line.push_str("diagnostics");
+        for reason in RenewalReason::ALL {
+            let _ = write!(
+                line,
+                " renewal_{}={}",
+                reason.label(),
+                self.renewals[reason as usize]
+            );
+        }
+        let _ = write!(line, " dropped_lines={}", self.dropped_lines);
+        log_line(stderr, worker, elapsed, line);
+    }
+}
 
 fn optional(value: Option<impl fmt::Display>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
@@ -225,8 +297,7 @@ pub struct NullWorkerState {
     last_renew_sent_at: Option<Instant>,
     // Unlike the retry timer, retain this timestamp across successful grants.
     last_renewal: Option<Instant>,
-    diagnostics: Vec<String>,
-    refusals: [u64; StaleReason::ALL.len()],
+    diagnostics: Diagnostics,
     highest_leader_term: LeaderTerm,
     draining: bool,
     drain_deadline: Option<Instant>,
@@ -287,8 +358,7 @@ impl NullWorkerState {
             pending_lease_renews: VecDeque::new(),
             last_renew_sent_at: None,
             last_renewal: None,
-            diagnostics: Vec::new(),
-            refusals: [0; StaleReason::ALL.len()],
+            diagnostics: Diagnostics::default(),
             highest_leader_term: LeaderTerm(0),
             draining: false,
             drain_deadline: None,
@@ -381,7 +451,7 @@ impl NullWorkerState {
     }
 
     fn record_self_fence(&mut self, cause: &str, now: Instant) {
-        self.diagnostics.push(format!(
+        self.diagnostics.record(format_args!(
             "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={}",
             now.saturating_duration_since(self.lease_granted_at).as_millis(),
             self.pending_lease_renews.len(),
@@ -622,19 +692,25 @@ impl NullWorkerState {
         resp: LeaseRenewResponse,
         now: Instant,
     ) {
-        let answer = |state: &mut Self, reason: &str| {
-            state.diagnostics.push(format!(
+        let answer = |state: &mut Self, reason: RenewalReason| {
+            let count = &mut state.diagnostics.renewals[reason as usize];
+            *count = count.saturating_add(1);
+            if *count > SAMPLES_PER_REASON {
+                return;
+            }
+            let reason = reason.label();
+            state.diagnostics.record(format_args!(
                 "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={}",
                 resp.accepted, resp.worker_id, resp.lease_term.0, state.lease_term.0,
                 resp.lease_duration_ms, resp.fence_margin_ms,
             ));
         };
         if resp.worker_id != self.worker_id {
-            answer(self, "wrong_worker");
+            answer(self, RenewalReason::WrongWorker);
             return;
         }
         if self.self_fenced {
-            answer(self, "self_fenced");
+            answer(self, RenewalReason::SelfFenced);
             return;
         }
         let Some(idx) = self
@@ -642,28 +718,28 @@ impl NullWorkerState {
             .iter()
             .position(|(corr, _)| *corr == correlation_id)
         else {
-            answer(self, "unknown_correlation");
+            answer(self, RenewalReason::UnknownCorrelation);
             return;
         };
         let sent_at = self.pending_lease_renews[idx].1;
         // Prune the matched request and older retries, including for stale grants.
         self.pending_lease_renews.drain(..=idx);
         if !resp.accepted {
-            answer(self, "refused");
+            answer(self, RenewalReason::Refused);
             self.trigger_self_fence("renewal_refused", now);
             return;
         }
         if resp.lease_term < self.lease_term {
-            answer(self, "stale_term");
+            answer(self, RenewalReason::StaleTerm);
             return;
         }
         if resp.lease_duration_ms <= resp.fence_margin_ms {
-            answer(self, "invalid_window");
+            answer(self, RenewalReason::InvalidWindow);
             self.trigger_self_fence("invalid_window", now);
             return;
         }
         if resp.lease_term != self.lease_term {
-            self.diagnostics.push(format!(
+            self.diagnostics.record(format_args!(
                 "lease_term old={} new={}",
                 self.lease_term.0, resp.lease_term.0
             ));
@@ -707,9 +783,9 @@ impl NullWorkerState {
         job: Option<(JobId, PlacementEpoch)>,
         now: Instant,
     ) {
-        let count = &mut self.refusals[reason as usize];
+        let count = &mut self.diagnostics.refusals[reason as usize];
         *count = count.saturating_add(1);
-        if *count > REFUSAL_SAMPLES {
+        if *count > SAMPLES_PER_REASON {
             return;
         }
         let count = *count;
@@ -724,7 +800,7 @@ impl NullWorkerState {
             .saturating_duration_since(self.lease_granted_at)
             .as_millis()
             .saturating_sub(u128::from(window));
-        self.diagnostics.push(format!(
+        self.diagnostics.record(format_args!(
             "refused op={operation} reason={reason:?} count={count} request_lease={} worker_lease={} request_leader={} highest_leader={} job={} request_epoch={} job_epoch={} expired={} expired_ms={expired_ms} self_fenced={}",
             lease.0, self.lease_term.0, leader.0, self.highest_leader_term.0,
             optional(job.map(|(id, _)| id)), optional(job.map(|(_, epoch)| epoch.0)),
@@ -1351,31 +1427,23 @@ fn is_direct_rpc_reply(msg: &WorkerMessage) -> bool {
     )
 }
 
-fn log_line(worker: impl fmt::Display, elapsed: Duration, message: impl fmt::Display) {
+fn log_line(
+    stderr: &mut impl Write,
+    worker: impl fmt::Display,
+    elapsed: Duration,
+    message: impl fmt::Display,
+) {
     let _ = writeln!(
-        io::stderr(),
+        stderr,
         "null-worker {worker}: t_ms={} {message}",
         elapsed.as_millis()
     );
 }
 
-fn log_diagnostics(state: &mut NullWorkerState, elapsed: Duration) {
-    for line in state.diagnostics.drain(..) {
-        log_line(state.worker_id, elapsed, line);
+fn log_diagnostics(stderr: &mut impl Write, state: &mut NullWorkerState, elapsed: Duration) {
+    for line in state.diagnostics.lines.drain(..) {
+        log_line(stderr, state.worker_id, elapsed, line);
     }
-}
-
-fn log_totals(
-    worker: impl fmt::Display,
-    elapsed: Duration,
-    counts: &[u64; StaleReason::ALL.len()],
-) {
-    use fmt::Write;
-    let mut line = String::from("refusals");
-    for reason in StaleReason::ALL {
-        let _ = write!(line, " {reason:?}={}", counts[reason as usize]);
-    }
-    log_line(worker, elapsed, line);
 }
 
 /// Connect to the control plane, complete one-round-trip `join`, and run the
@@ -1383,6 +1451,13 @@ fn log_totals(
 /// framed RPCs (such as `TerminateRequest` routed directly from `rvisor-infra-api`)
 /// on `--listen`.
 pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
+    run_null_worker_with_stderr(config, &mut io::stderr())
+}
+
+fn run_null_worker_with_stderr(
+    config: NullWorkerConfig,
+    stderr: &mut impl Write,
+) -> Result<(), String> {
     let started = Instant::now();
     // Bind our advertised listen socket first so `--listen 127.0.0.1:0` resolves
     // to a real ephemeral address and serves direct worker RPCs while running.
@@ -1425,11 +1500,12 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
             None => {
                 let elapsed = started.elapsed();
                 log_line(
+                    stderr,
                     "unassigned",
                     elapsed,
                     "exit path=closed_before_join active_jobs=0 error=-",
                 );
-                log_totals("unassigned", elapsed, &[0; StaleReason::ALL.len()]);
+                Diagnostics::default().log_totals(stderr, "unassigned", elapsed);
                 return Ok(());
             }
         };
@@ -1437,6 +1513,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     let mut state = NullWorkerState::new_at(config, bound_listen, &join_resp, join_start)?;
     let joined = Instant::now();
     log_line(
+        stderr,
         state.worker_id,
         joined - started,
         format_args!(
@@ -1446,7 +1523,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     );
     if state.self_fenced {
         state.record_self_fence("invalid_window", joined);
-        log_diagnostics(&mut state, joined - started);
+        log_diagnostics(stderr, &mut state, joined - started);
     }
     let negotiated_protocol_version = state.negotiated_protocol_version();
 
@@ -1490,13 +1567,14 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     let (path, io_result) = loop {
         let now = Instant::now();
         state.poll_timers(now, &mut out);
-        log_diagnostics(&mut state, now - started);
-        if let Err(e) = flush_outbound(
+        let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
             &mut out,
             &mut write_buf,
-        ) {
+        );
+        log_diagnostics(stderr, &mut state, now - started);
+        if let Err(e) = result {
             break ("timer_write", Err(e));
         }
 
@@ -1538,18 +1616,20 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
             InboundEvent::Disconnected => break ("control_closed", Ok(())),
             InboundEvent::Error(e) => break ("control_read", Err(e)),
         };
-        log_diagnostics(&mut state, now - started);
-        if let Err(e) = flush_outbound(
+        let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
             &mut out,
             &mut write_buf,
-        ) {
+        );
+        log_diagnostics(stderr, &mut state, now - started);
+        if let Err(e) = result {
             break (path, Err(e));
         }
     };
     let elapsed = started.elapsed();
     log_line(
+        stderr,
         state.worker_id,
         elapsed,
         format_args!(
@@ -1558,7 +1638,9 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
             optional(io_result.as_ref().err())
         ),
     );
-    log_totals(state.worker_id, elapsed, &state.refusals);
+    state
+        .diagnostics
+        .log_totals(stderr, state.worker_id, elapsed);
     let result = match io_result {
         Err(e) if path == "control_read" => Err(format!("read control-plane frame: {e}")),
         Err(e) if !is_disconnect_err(&e) => Err(format!("write control-plane frame: {e}")),
@@ -1855,9 +1937,9 @@ mod tests {
         assert!(
             matches!(&out[..], [OutboundFrame { message: WorkerMessage::TerminateResponse(r), .. }] if r.status == TerminateStatus::StaleTerm)
         );
-        assert_eq!(st.refusals[reason as usize], 1);
+        assert_eq!(st.diagnostics.refusals[reason as usize], 1);
         assert_eq!(
-            st.diagnostics.pop().unwrap(),
+            st.diagnostics.lines.pop().unwrap(),
             format!(
                 "refused op=terminate reason={reason:?} count=1 {}",
                 fields.replace("{job}", &req.job_id.to_string())
@@ -1955,10 +2037,13 @@ mod tests {
                 &mut Vec::new(),
             );
         }
-        assert_eq!(st.refusals[StaleReason::LeaderTerm as usize], 14);
-        assert_eq!(st.diagnostics.len(), 5);
         assert_eq!(
-            st.diagnostics[4],
+            st.diagnostics.refusals[StaleReason::LeaderTerm as usize],
+            14
+        );
+        assert_eq!(st.diagnostics.lines.len(), 5);
+        assert_eq!(
+            st.diagnostics.lines[4],
             format!(
                 "refused op=spawn_batch reason=LeaderTerm count=5 request_lease=3 worker_lease=3 request_leader=7 highest_leader=8 job={} request_epoch=1 job_epoch=1 expired=false expired_ms=0 self_fenced=false",
                 req.job_id
@@ -1966,8 +2051,8 @@ mod tests {
         );
         req.lease_term = LeaseTerm(2);
         st.handle_terminate(1, req, now, 0, &mut Vec::new());
-        assert_eq!(st.diagnostics.len(), 6);
-        assert_eq!(st.refusals[StaleReason::LeaseTerm as usize], 1);
+        assert_eq!(st.diagnostics.lines.len(), 6);
+        assert_eq!(st.diagnostics.refusals[StaleReason::LeaseTerm as usize], 1);
     }
 
     #[test]
@@ -1977,11 +2062,214 @@ mod tests {
             st.poll_timers(now + Duration::from_millis(ms), &mut Vec::new());
         }
         assert_eq!(
-            st.diagnostics,
+            st.diagnostics.lines,
             [
                 "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1"
             ]
         );
+    }
+
+    #[test]
+    fn self_fence_after_grant_reports_age_of_latest_renewal_sent() {
+        let mut st = make_state(NullWorkerConfig::default());
+        let now = st.lease_granted_at();
+        let mut out = Vec::new();
+        for ms in [12_500, 14_500] {
+            st.poll_timers(now + Duration::from_millis(ms), &mut out);
+        }
+        assert_eq!(out.len(), 2);
+        st.handle_lease_renew_response(
+            out[0].correlation_id,
+            LeaseRenewResponse {
+                worker_id: st.worker_id,
+                lease_term: st.lease_term,
+                lease_duration_ms: 3_000,
+                fence_margin_ms: 500,
+                accepted: true,
+            },
+            now + Duration::from_millis(14_600),
+        );
+        assert!(!st.is_self_fenced());
+        out.clear();
+        st.poll_timers(now + Duration::from_millis(15_010), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(
+            st.diagnostics.lines,
+            [
+                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0"
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_totals_count_all_events_beyond_the_renewal_sample_limit() {
+        let (mut st, req, now) = active_job();
+        let mut resp = LeaseRenewResponse {
+            worker_id: st.worker_id,
+            lease_term: st.lease_term,
+            lease_duration_ms: st.lease_duration_ms,
+            fence_margin_ms: st.fence_margin_ms,
+            accepted: true,
+        };
+        let fenced = now + Duration::from_millis(25_000);
+        st.poll_timers(fenced, &mut Vec::new());
+        st.handle_terminate(1, req, fenced, 0, &mut Vec::new());
+        for id in 0..40 {
+            st.handle_lease_renew_response(id, resp, fenced);
+        }
+        resp.worker_id += 1;
+        for id in 0..8 {
+            st.handle_lease_renew_response(id, resp, fenced);
+        }
+        let mut stderr = Vec::new();
+        log_diagnostics(&mut stderr, &mut st, Duration::ZERO);
+        let samples = String::from_utf8(stderr).unwrap();
+        for reason in ["self_fenced", "wrong_worker"] {
+            let ids: Vec<_> = samples
+                .lines()
+                .filter(|line| line.contains(&format!("renewal reason={reason} ")))
+                .map(|line| {
+                    line.split_once("correlation_id=")
+                        .unwrap()
+                        .1
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(ids, ["0", "1", "2", "3", "4"]);
+        }
+        st.handle_lease_renew_response(8, resp, fenced);
+        assert!(st.diagnostics.lines.is_empty());
+        let mut totals = Vec::new();
+        st.diagnostics
+            .log_totals(&mut totals, st.worker_id, Duration::ZERO);
+        assert_eq!(
+            String::from_utf8(totals).unwrap(),
+            concat!(
+                "null-worker 7: t_ms=0 refusals SelfFenced=1 LeaseTerm=0 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n",
+                "null-worker 7: t_ms=0 diagnostics renewal_wrong_worker=9 renewal_self_fenced=40 renewal_unknown_correlation=0 renewal_refused=0 renewal_stale_term=0 renewal_invalid_window=0 dropped_lines=0\n",
+            )
+        );
+    }
+
+    #[test]
+    fn repeated_term_changes_are_bounded_until_drain() {
+        let mut st = make_state(NullWorkerConfig::default());
+        let mut out = Vec::new();
+        for _ in 0..MAX_DIAGNOSTIC_LINES + 3 {
+            let sent = st.lease_granted_at() + Duration::from_millis(12_500);
+            st.poll_timers(sent, &mut out);
+            st.handle_lease_renew_response(
+                out.pop().unwrap().correlation_id,
+                LeaseRenewResponse {
+                    worker_id: st.worker_id,
+                    lease_term: LeaseTerm(st.lease_term.0 + 1),
+                    lease_duration_ms: st.lease_duration_ms,
+                    fence_margin_ms: st.fence_margin_ms,
+                    accepted: true,
+                },
+                sent,
+            );
+        }
+        assert_eq!(st.diagnostics.lines.len(), MAX_DIAGNOSTIC_LINES);
+        assert_eq!(st.diagnostics.lines[0], "lease_term old=3 new=4");
+        log_diagnostics(&mut io::sink(), &mut st, Duration::ZERO);
+        let expired = st.lease_granted_at() + Duration::from_millis(25_000);
+        st.poll_timers(expired, &mut out);
+        assert_eq!(st.diagnostics.lines.len(), 1);
+        assert!(st.diagnostics.lines[0].starts_with("self_fence "));
+        let mut totals = Vec::new();
+        st.diagnostics
+            .log_totals(&mut totals, st.worker_id, Duration::ZERO);
+        assert!(totals.ends_with(b" dropped_lines=3\n"));
+    }
+
+    #[test]
+    fn stale_reply_arrives_before_stderr_and_clean_exit_reports_its_total() {
+        // Allow the join line through. Every subsequent write waits for the peer
+        // to receive its reply and release stderr.
+        struct GatedStderr {
+            bytes: Vec<u8>,
+            release: Option<mpsc::Receiver<()>>,
+        }
+
+        impl Write for GatedStderr {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.bytes.ends_with(b"\n")
+                    && let Some(release) = self.release.take()
+                {
+                    release.recv().unwrap();
+                }
+                self.bytes.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = cp.local_addr().unwrap();
+        let (release, gate) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut stderr = GatedStderr {
+                bytes: Vec::new(),
+                release: Some(gate),
+            };
+            run_null_worker_with_stderr(
+                NullWorkerConfig {
+                    control_plane: addr.to_string(),
+                    ..NullWorkerConfig::default()
+                },
+                &mut stderr,
+            )
+            .unwrap();
+            String::from_utf8(stderr.bytes).unwrap()
+        });
+        let (mut cp, _) = cp.accept().unwrap();
+        cp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (join, _) = read_frame_or_eof(&mut cp).unwrap().unwrap();
+        write_frame(
+            &mut cp,
+            join.correlation_id,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                worker_id: 7,
+                lease_term: LeaseTerm(3),
+                lease_duration_ms: 60_000,
+                fence_margin_ms: 500,
+                tunnel_key: [0; 32],
+                telemetry_interval_ms: 500,
+            }),
+        )
+        .unwrap();
+        write_frame(
+            &mut cp,
+            42,
+            &WorkerMessage::TerminateRequest(TerminateRequest {
+                job_id: JobId::new(0, 1),
+                epoch: PlacementEpoch(1),
+                lease_term: LeaseTerm(2),
+                leader_term: LeaderTerm(1),
+                grace_ms: 0,
+            }),
+        )
+        .unwrap();
+        let reply = read_frame_or_eof(&mut cp);
+        release.send(()).unwrap();
+        cp.shutdown(Shutdown::Write).unwrap();
+        let stderr = worker.join().unwrap();
+        let (header, message) = reply.unwrap().unwrap();
+        assert_eq!(header.correlation_id, 42);
+        assert!(
+            matches!(message, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::StaleTerm)
+        );
+        assert!(stderr.contains(" refused op=terminate reason=LeaseTerm count=1 "));
+        assert!(stderr.contains(" exit path=control_closed active_jobs=0 error=-\n"));
+        assert!(stderr.contains(
+            " refusals SelfFenced=0 LeaseTerm=1 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n"
+        ));
     }
 
     #[test]
