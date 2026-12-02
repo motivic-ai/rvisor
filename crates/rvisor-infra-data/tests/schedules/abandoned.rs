@@ -606,20 +606,18 @@ fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
     }
     drop((entry, service, log));
     if !fenced && fail_sync {
-        let log = Arc::new(
-            LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
-        );
+        let (log, service) = group_commit_service(&dir.0);
         log.fail_next_syncs(1);
-        let opening = DataService::open(
-            DataServiceConfig::default(),
-            log,
-            Arc::new(MemoryStore::new()),
-            Arc::new(crate::ManualClock::new(1000)),
-        );
+        let service = Arc::new(service);
+        let endpoint = || ListenEndpoint::Tcp("127.0.0.1:0".into());
+        let binding = DataServer::bind(endpoint(), service.clone());
         assert!(
-            matches!(opening, Err(DataError::Io(_))),
+            matches!(binding, Err(DataError::Io(_))),
             "served before the recovery DELETE synced"
         );
+        // This WAL refuses further appends until reopen. A second frontend must also fail.
+        let rpc = crate::DataRpcServer::start(endpoint(), crate::DataRpcHandler::new(service), 1);
+        assert!(matches!(rpc, Err(DataError::Io(_))));
     }
     for restart in 1..=2 {
         let (log, service) = group_commit_service(&dir.0);
@@ -667,6 +665,373 @@ fn fenced_session_survives_restart_after_delete_sync_failure() {
     restart_before_close_retry(true, true);
 }
 
+pub(super) fn serve_without_reaper(
+    service: DataService,
+) -> (crate::DataServerHandle, crate::DataClient) {
+    let server = crate::DataServer::bind(
+        crate::ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(service),
+    )
+    .unwrap()
+    .with_reaper(false)
+    .spawn();
+    let client = crate::DataClient::connect(server.bound_addr()).unwrap();
+    let timeout = Some(Duration::from_secs(8));
+    client.set_timeouts(timeout, timeout).unwrap();
+    (server, client)
+}
+
+fn installed_session_survives_restart(aligned: bool) {
+    let src = super::tests::fresh_dir("installed-source");
+    let dst = super::tests::fresh_dir("installed-destination");
+    let image = {
+        let (log, service) = group_commit_service(&src.0);
+        let (server, mut client) = serve_without_reaper(service);
+        let (sid, _) = client
+            .session_open_fenced(60_000, JobId::new(1, 1), 1)
+            .unwrap();
+        assert_eq!((sid, log.last_index()), (1, 1));
+        server
+            .service()
+            .encode_snapshot(log.last_index(), log.leader_term())
+            .unwrap()
+    };
+    let (checkpoint, id, tail) = {
+        let (log, service) = group_commit_service(&dst.0);
+        if aligned {
+            assert_eq!(ordinary_session(&service), 1);
+            assert_eq!(open_fenced_session(&service), 2);
+        }
+        assert_eq!(log.last_index(), u64::from(aligned));
+        assert_eq!(service.restore_snapshot(&image).unwrap().0, 1);
+        let (server, mut client) = serve_without_reaper(service);
+        let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "installed", 1);
+        req.durable_default = true;
+        let id = client.create_or_open(&req).unwrap().object_id;
+        assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
+        let tail = log.last_index();
+        assert_eq!(tail, 2 + u64::from(aligned));
+        (
+            server
+                .service()
+                .encode_snapshot(tail, log.leader_term())
+                .unwrap(),
+            id,
+            tail,
+        )
+    };
+
+    let (log, service) = group_commit_service(&dst.0);
+    let reopened = log.last_index();
+    assert_eq!(service.restore_snapshot(&checkpoint).unwrap().0, tail);
+    let replayed = service.sync_from_log().unwrap();
+    let (_server, mut client) = serve_without_reaper(service);
+    let serving = log.last_index();
+    let value = client
+        .counter_get(id, false)
+        .map_err(|err| err.status_code());
+    let removed = client.close_session(1).unwrap();
+    assert_eq!(
+        (reopened, replayed, serving, value, removed),
+        (tail, tail, tail, Ok(7), 1)
+    );
+}
+
+#[test]
+fn installed_session_on_a_fresh_wal_keeps_its_counter() {
+    installed_session_survives_restart(false);
+}
+
+#[test]
+fn installed_session_replacing_a_different_open_keeps_its_counter() {
+    installed_session_survives_restart(true);
+}
+
+#[test]
+fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
+    let dir = super::tests::fresh_dir("compacted-open");
+    let (snapshot, id, tail) = {
+        let (log, service) = group_commit_service(&dir.0);
+        let (server, mut client) = serve_without_reaper(service);
+        let (sid, _) = client
+            .session_open_fenced(60_000, JobId::new(1, 1), 1)
+            .unwrap();
+        assert_eq!((sid, log.last_index()), (1, 1));
+        let image = server
+            .service()
+            .encode_snapshot(1, log.leader_term())
+            .unwrap();
+        log.compact_up_to(1).unwrap();
+        let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "compacted", sid);
+        req.durable_default = true;
+        let id = client.create_or_open(&req).unwrap().object_id;
+        assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
+        assert_eq!(log.last_index(), 3);
+        drop(client);
+        server.shutdown();
+        (image, id, log.last_index())
+    };
+
+    {
+        // Without the compacted prefix, a server cannot establish orphan ownership.
+        let (log, service) = group_commit_service(&dir.0);
+        let (_server, mut client) = serve_without_reaper(service);
+        assert_eq!(client.counter_get(id, false).unwrap(), 7);
+        assert_eq!(log.last_index(), tail);
+    }
+    let (log, service) = group_commit_service(&dir.0);
+    let reopened = log.last_index();
+    assert_eq!(service.restore_snapshot(&snapshot).unwrap().0, 1);
+    let replayed = service.sync_from_log().unwrap();
+    let (_server, mut client) = serve_without_reaper(service);
+    let value = client
+        .counter_get(id, false)
+        .map_err(|err| err.status_code());
+    let removed = client.close_session(1).unwrap();
+    assert_eq!((reopened, replayed, value, removed), (tail, tail, Ok(7), 1));
+}
+
+#[test]
+fn replay_without_serving_leaves_the_ordinary_orphan_in_the_wal() {
+    let dir = super::tests::fresh_dir("replay-only");
+    let id = {
+        let (_, service) = group_commit_service(&dir.0);
+        attached_counter(&service, ordinary_session(&service))
+    };
+    for _ in 0..2 {
+        let (log, service) = group_commit_service(&dir.0);
+        assert_eq!(service.sync_from_log().unwrap(), 1);
+        assert!(service.lookup_object_unchecked(id).is_ok());
+        assert_eq!((log.last_index(), delete_count(&log, id)), (1, 0));
+    }
+}
+
+#[test]
+fn replay_collects_only_until_the_first_server_takes_the_service() {
+    let dir = super::tests::fresh_dir("first-server");
+    let (log, service) = group_commit_service(&dir.0);
+    let empty = service.encode_snapshot(0, log.leader_term()).unwrap();
+    let sid = ordinary_session(&service);
+    let first = attached_counter(&service, sid);
+    let withdrawn = attached_counter(&service, sid);
+    service.restore_snapshot(&empty).unwrap();
+    assert_eq!(service.sync_from_log().unwrap(), 2);
+    // One candidate disappears between replay and bind.
+    let entry = service.lookup_object_unchecked(withdrawn).unwrap();
+    assert!(service.delete_local_session_object(&entry).unwrap());
+    let service = Arc::new(service);
+    let bind = || {
+        crate::DataServer::bind(
+            crate::ListenEndpoint::Tcp("127.0.0.1:0".into()),
+            service.clone(),
+        )
+        .unwrap()
+    };
+    let _first_server = bind();
+    assert_eq!(
+        (
+            log.last_index(),
+            delete_count(&log, first),
+            delete_count(&log, withdrawn)
+        ),
+        (4, 1, 1)
+    );
+
+    let second = attached_counter(&service, ordinary_session(&service));
+    service.restore_snapshot(&empty).unwrap();
+    assert_eq!(service.sync_from_log().unwrap(), 5);
+    let _second_server = bind();
+    assert!(service.lookup_object_unchecked(second).is_ok());
+    assert_eq!((log.last_index(), delete_count(&log, second)), (5, 0));
+}
+
+thread_local! {
+    pub(super) static AFTER_CATALOG_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+type Voter = Arc<RaftNode<DataRaftStateMachine>>;
+
+pub(super) fn three_voters() -> (Vec<Voter>, usize) {
+    use rvisor_infra_log::raft::BoundRaftNode;
+
+    let voters: Vec<_> = (1..=3)
+        .map(|id| (id, BoundRaftNode::bind_ephemeral().unwrap()))
+        .collect();
+    let membership =
+        ClusterConfig::voters_only(voters.iter().map(|(id, b)| (*id, b.addr)).collect());
+    let nodes: Vec<_> = voters
+        .into_iter()
+        .map(|(id, bound)| {
+            let mut cfg = RaftConfig::new(id, membership.clone(), WalDurability::InMemory, None);
+            cfg.default_timeout = Duration::from_millis(500);
+            cfg.election_timeout_min_ms = 1_000;
+            cfg.election_timeout_max_ms = 2_000;
+            cfg.check_quorum_timeout_ms = 5_000;
+            Arc::new(RaftNode::spawn(cfg, DataRaftStateMachine::default(), Some(bound)).unwrap())
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let leader = loop {
+        if let Some(node) = nodes.iter().position(|n| n.is_leader()) {
+            break node;
+        }
+        assert!(Instant::now() < deadline, "no elected leader");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    (nodes, leader)
+}
+
+fn publisher_cluster() -> (Vec<Voter>, Voter, DataService) {
+    let (nodes, leader) = three_voters();
+    let leader = &nodes[leader];
+    let service = DataService::with_raft_log(
+        DataServiceConfig::default(),
+        Arc::new(
+            RaftDataLog::from_node(leader.clone())
+                .with_proposal_timeout(Duration::from_millis(500)),
+        ),
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let leader = leader.clone();
+    (nodes, leader, service)
+}
+
+fn publish_after_insert(
+    server: &crate::DataServerHandle,
+    namespace: &str,
+    after_insert: Box<dyn FnOnce()>,
+) -> Result<(), DataError> {
+    AFTER_CATALOG_INSERT.set(Some(after_insert));
+    let mut req = BinWriter::new();
+    CreateOrOpenReq::ephemeral(ObjectKind::Counter, namespace, 0).encode(&mut req);
+    server
+        .service()
+        .dispatch_frame(
+            Opcode::CreateOrOpenObject,
+            0,
+            1,
+            req.into_vec(),
+            &mut BinWriter::new(),
+        )
+        .0
+}
+
+#[test]
+fn publisher_reports_timeout_when_a_helper_logged_its_create() {
+    let (nodes, leader, service) = publisher_cluster();
+    let (server, mut helper) = serve_without_reaper(service);
+    let seed = helper
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "publish",
+            "seed",
+        ))
+        .unwrap()
+        .object_id;
+    assert_eq!(seed, 1);
+    let service = server.service().clone();
+    let term = leader.leader_term();
+    let answer = publish_after_insert(
+        &server,
+        "resync",
+        Box::new(move || {
+            assert_eq!(helper.counter_add(seed + 1, 9, true).unwrap(), 9);
+            service.recover_leadership().unwrap();
+            assert_eq!(helper.counter_get(seed + 1, false).unwrap(), 9);
+        }),
+    );
+    assert_eq!(leader.leader_term(), term);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+
+    // A helper's parked SET instead makes the publisher time out at the gate.
+    let mut helper = crate::DataClient::connect(server.bound_addr()).unwrap();
+    let timeout = Some(Duration::from_secs(8));
+    helper.set_timeouts(timeout, timeout).unwrap();
+    let followers: Vec<_> = nodes
+        .iter()
+        .filter(|n| !Arc::ptr_eq(n, &leader))
+        .cloned()
+        .collect();
+    let answer = publish_after_insert(
+        &server,
+        "gate-timeout",
+        Box::new(move || {
+            assert_eq!(helper.counter_add(seed + 2, 9, true).unwrap(), 9);
+            for node in followers {
+                node.set_partitioned(true);
+            }
+            assert!(matches!(
+                helper.counter_set(seed + 2, 10, true),
+                Err(DataError::Timeout(_))
+            ));
+        }),
+    );
+    for node in &nodes {
+        node.set_partitioned(false);
+    }
+    assert!(
+        matches!(&answer, Err(DataError::Timeout(msg)) if msg == "waiting for a preceding durable write"),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn publisher_reports_timeout_when_a_helpers_timed_out_create_commits() {
+    let (nodes, leader, service) = publisher_cluster();
+    let (server, mut helper) = serve_without_reaper(service);
+    let seed = helper
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "seed",
+            "counter",
+        ))
+        .unwrap();
+    let id = seed.object_id + 1;
+    let term = leader.leader_term();
+    let index = leader.applied_index() + 1;
+    let svc = server.service().clone();
+    let voters = nodes.clone();
+    let followers: Vec<_> = nodes
+        .iter()
+        .filter(|n| !Arc::ptr_eq(n, &leader))
+        .cloned()
+        .collect();
+    let answer = publish_after_insert(
+        &server,
+        "late",
+        Box::new(move || {
+            for node in &followers {
+                node.set_partitioned(true);
+            }
+            let add = helper.counter_add(id, 1, true);
+            for node in &followers {
+                node.set_partitioned(false);
+            }
+            assert!(matches!(add, Err(DataError::Timeout(_))), "{add:?}");
+            let until = Instant::now() + Duration::from_secs(8);
+            while voters.iter().any(|n| n.applied_index() < index) {
+                assert!(Instant::now() < until, "CREATE did not reach every voter");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            svc.recover_leadership().unwrap();
+            assert_eq!(helper.counter_get(id, false).unwrap(), 0);
+            assert_eq!(helper.counter_add(id, 9, true).unwrap(), 9);
+            assert_eq!(helper.counter_get(id, false).unwrap(), 9);
+        }),
+    );
+    assert_eq!(leader.leader_term(), term);
+    let mut client = crate::DataClient::connect(server.bound_addr()).unwrap();
+    let timeout = Some(Duration::from_secs(8));
+    client.set_timeouts(timeout, timeout).unwrap();
+    let list = client.list_objects("late", None).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].object_id, id);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+}
+
 #[test]
 fn reused_session_number_only_owns_the_counter_created_after_its_open() {
     let dir = super::tests::fresh_dir("reused-session");
@@ -693,6 +1058,9 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
     };
     let after_close = {
         let (log, service) = group_commit_service(&dir.0);
+        assert_eq!(log.last_index(), 3);
+        service.start_serving().unwrap();
+        assert_eq!(log.last_index(), 4);
         let sessions = service.sessions.lock().unwrap();
         let attachments = &sessions.get(sid).unwrap().ephemeral_objects;
         assert_eq!(attachments.iter().copied().collect::<Vec<_>>(), [owned]);
@@ -718,6 +1086,7 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
         log.last_index()
     };
     let (log, service) = group_commit_service(&dir.0);
+    service.start_serving().unwrap();
     assert!(!service.sessions.lock().unwrap().contains(sid));
     for id in [orphan, owned] {
         assert!(matches!(
@@ -746,6 +1115,9 @@ fn recovery_deletes_an_object_created_before_the_fenced_open() {
         assert_eq!(open_fenced_session(&service), 44);
     }
     let (log, service) = group_commit_service(&dir.0);
+    assert_eq!(log.last_index(), 2);
+    service.start_serving().unwrap();
+    assert_eq!(log.last_index(), 3);
     assert!(matches!(
         service.lookup_object_unchecked(77),
         Err(DataError::NotFound(_))

@@ -318,18 +318,19 @@ impl QueueInner {
     }
 
     #[inline]
-    fn reap_if_needed_at(&mut self, now_ms: u64) {
+    fn reap_if_needed_at(&mut self, now_ms: u64) -> bool {
         if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
-            self.reap_expired_locked(now_ms);
+            let expired = self.total_expired;
+            return self.reap_expired_locked(now_ms) != 0 || self.total_expired != expired;
         }
+        false
     }
 
     /// Reads the clock only when something can expire.
     #[inline]
-    fn reap_if_needed(&mut self, clock: &dyn Clock) {
-        if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
-            self.reap_expired_locked(clock.now_ms());
-        }
+    fn reap_if_needed(&mut self, clock: &dyn Clock) -> bool {
+        (!self.expirations.is_empty() || !self.wait_expirations.is_empty())
+            && self.reap_if_needed_at(clock.now_ms())
     }
 
     /// Select up to `limit` available (non-tombstoned, non-pinned) entries from `ready` fitting
@@ -708,6 +709,7 @@ impl Drop for FastPathPin<'_> {
 /// Dropping without committing gives back refused deliveries and restores the other visibility leases.
 pub struct AckPin<'a> {
     queue: &'a QueueObject,
+    clock: &'a dyn Clock,
     dids: Vec<u64>,
     seqs: Vec<u64>,
     active: bool,
@@ -737,7 +739,7 @@ impl Drop for AckPin<'_> {
         if !self.active || self.dids.is_empty() {
             return;
         }
-        self.queue.unpin_ack_dids(&self.dids);
+        self.queue.unpin_ack_dids(&self.dids, self.clock);
     }
 }
 
@@ -947,9 +949,10 @@ impl QueueObject {
         clock: &dyn Clock,
         shutdown: &AtomicBool,
         cancel: Option<&AtomicBool>,
+        swept: &mut bool,
     ) -> Result<MutexGuard<'a, QueueInner>, DataError> {
         loop {
-            g.reap_if_needed(clock);
+            *swept |= g.reap_if_needed(clock);
             if g.available_ready_len() > 0 || g.closed || shutdown.load(Ordering::Relaxed) {
                 return Ok(g);
             }
@@ -990,8 +993,20 @@ impl QueueObject {
         shutdown: &AtomicBool,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, DataError> {
+        self.wait_for_ready_tracking_sweep(deadline, clock, shutdown, cancel, &mut false)
+    }
+
+    pub(crate) fn wait_for_ready_tracking_sweep(
+        &self,
+        deadline: Instant,
+        clock: &dyn Clock,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        swept: &mut bool,
+    ) -> Result<bool, DataError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let g = self.wait_until_available_locked(g, Some(deadline), clock, shutdown, cancel)?;
+        let g =
+            self.wait_until_available_locked(g, Some(deadline), clock, shutdown, cancel, swept)?;
         Ok(g.available_ready_len() > 0)
     }
 
@@ -1007,6 +1022,17 @@ impl QueueObject {
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<FastPathPin<'_>, DataError> {
+        self.peek_fast_path_tracking_sweep(max_items, clock, spiller, out, &mut false)
+    }
+
+    pub(crate) fn peek_fast_path_tracking_sweep(
+        &self,
+        max_items: u32,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        out: &mut BinWriter,
+        swept: &mut bool,
+    ) -> Result<FastPathPin<'_>, DataError> {
         let limit = (max_items as usize).max(1);
         let frame_budget = MAX_DATA_FRAME_LEN as usize;
 
@@ -1014,7 +1040,7 @@ impl QueueObject {
             let deferred_spilled: Vec<(u64, StoredValue)>;
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock);
+                *swept |= g.reap_if_needed(clock);
                 if g.available_ready_len() == 0 {
                     return Ok(FastPathPin::new(self, Vec::new()));
                 }
@@ -1062,7 +1088,7 @@ impl QueueObject {
             let mut peeked_seqs = Vec::with_capacity(resolved_order.len());
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock);
+                *swept |= g.reap_if_needed(clock);
                 for seq in resolved_order {
                     if g.is_skipped(seq) {
                         continue;
@@ -1199,6 +1225,36 @@ impl QueueObject {
         cancel: Option<&AtomicBool>,
         out: &mut BinWriter,
     ) -> Result<Vec<u64>, DataError> {
+        self.get_tracking_sweep(
+            consumer_id,
+            max_items,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            clock,
+            spiller,
+            shutdown,
+            cancel,
+            out,
+            &mut false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_tracking_sweep(
+        &self,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+        swept: &mut bool,
+    ) -> Result<Vec<u64>, DataError> {
         let limit = (max_items as usize).max(1);
         let frame_budget = MAX_DATA_FRAME_LEN as usize;
         let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
@@ -1215,7 +1271,7 @@ impl QueueObject {
             {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mut g =
-                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel)?;
+                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel, swept)?;
                 let fast_path = g.single_reader || auto_ack;
                 if g.available_ready_len() == 0 {
                     out.write_u32(0);
@@ -1298,7 +1354,7 @@ impl QueueObject {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let now_ms = clock.now_ms();
                     g.maybe_drop_idle_peek_index(now_ms);
-                    g.reap_if_needed_at(now_ms);
+                    *swept |= g.reap_if_needed_at(now_ms);
                     let expires_at_ms = g.visibility_deadline_ms(now_ms, visibility_timeout_ms);
 
                     for seq in resolved_order {
@@ -1343,7 +1399,7 @@ impl QueueObject {
 
     /// Inspect and pin currently in-flight `delivery_ids` WITHOUT removing them (used by durable
     /// `QueueAck` so WAL commit precedes in-memory mutation). The returned [`AckPin`] owns their leases.
-    pub fn peek_ack_seqs(&self, delivery_ids: &[u64]) -> AckPin<'_> {
+    pub fn peek_ack_seqs<'a>(&'a self, delivery_ids: &[u64], clock: &'a dyn Clock) -> AckPin<'a> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = HashSet::with_hasher(FastBuildHasher::new());
         let mut pinned_dids = Vec::with_capacity(delivery_ids.len());
@@ -1368,6 +1424,7 @@ impl QueueObject {
         let active = !seqs.is_empty();
         AckPin {
             queue: self,
+            clock,
             dids: pinned_dids,
             seqs,
             active,
@@ -1444,7 +1501,7 @@ impl QueueObject {
         Self::commit_ack_dids_and_seqs_locked(&mut g, dids, seqs)
     }
 
-    pub(crate) fn unpin_ack_dids(&self, dids: &[u64]) {
+    pub(crate) fn unpin_ack_dids(&self, dids: &[u64], clock: &dyn Clock) {
         if dids.is_empty() {
             return;
         }
@@ -1454,7 +1511,7 @@ impl QueueObject {
             match g.pinned_in_flight_dids.remove(&did) {
                 Some(true) => {
                     if let Some(inf) = g.remove_in_flight(did) {
-                        let now = g.max_reaped_ms;
+                        let now = g.effective_now_ms(clock.now_ms());
                         restored |= g.requeue_or_expire_in_flight(inf, now);
                     }
                 }
@@ -2903,7 +2960,7 @@ mod tests {
         let _ = mono.sample(&f);
 
         // Client A starts durable QueueAck([did]) -> peeks & pins seq=[1], releases lock for WAL commit.
-        let ack_pin = f.queue.peek_ack_seqs(&[did]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
         assert_eq!(ack_pin.seqs(), &[1]);
 
         // Concurrently, Client B sends a non-durable QueueAck([did]).
@@ -2923,6 +2980,36 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_pinned_delivery_expires_at_release() {
+        for rewind in [false, true] {
+            let f = Fixture::new(false, 1000);
+            f.put_with_wait(b"only", 15);
+            let dids = f.get(1);
+            let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
+            assert_eq!(pin.seqs(), &[0]);
+            f.queue.give_back_refused(&dids, f.clock.now_ms());
+            f.clock.advance_ms(50);
+            if rewind {
+                // A nack has already observed the later time.
+                f.queue.nack(&[], f.clock.now_ms());
+                f.clock.set_ms(1000);
+            }
+            drop(pin);
+            let stats = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (
+                    stats.queued,
+                    stats.in_flight,
+                    stats.total_expired,
+                    stats.total_redelivered
+                ),
+                (0, 0, 1, 0),
+                "rewind={rewind}"
+            );
+        }
+    }
+
+    #[test]
     fn a_refused_pinned_delivery_follows_the_ack_outcome() {
         for commit in [false, true] {
             let f = Fixture::new(false, 1000);
@@ -2930,7 +3017,7 @@ mod tests {
             f.put(b"second");
             f.put(b"accepted");
             let dids = f.get(3);
-            let pin = f.queue.peek_ack_seqs(&dids);
+            let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
             assert_eq!(pin.seqs(), &[0, 1, 2]);
             f.queue.give_back_refused(&dids[..2], f.clock.now_ms());
             assert_eq!(f.queue.nack(&dids, f.clock.now_ms()), 0);
@@ -3070,7 +3157,7 @@ mod tests {
 
         // At t=1_450, durable QueueAck peeks & pins did.
         f.clock.set_ms(1_450);
-        let ack_pin = f.queue.peek_ack_seqs(&[did]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
         assert_eq!(ack_pin.seqs(), &[0]);
 
         // While WAL commit runs, clock advances past both wait (1_100) and visibility (1_500).
@@ -3130,7 +3217,7 @@ mod tests {
 
         // 3. At t=1_099, Consumer A begins durable QueueAck([did_a]).
         f.clock.set_ms(1_099);
-        let ack_pin = f.queue.peek_ack_seqs(&[did_a]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did_a], &f.clock);
         assert_eq!(ack_pin.seqs(), &[0]);
 
         // 4. At t=1_105 (while WAL ack is in flight), Consumer B tries to QueueGet.
@@ -3199,7 +3286,7 @@ mod tests {
 
             let items = f.get_decoded_vis(1, 500, false);
             let did = items[0].0;
-            let ack_pin = f.queue.peek_ack_seqs(&[did]);
+            let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
             assert_eq!(ack_pin.seqs(), &[0]);
 
             // Concurrent explicit nack while durable ack is committing.
@@ -3279,7 +3366,7 @@ mod tests {
             let mut mono = MonotonicExpired::new();
             f.put_with_wait(b"m0", 100);
             let did = f.get_decoded_vis(1, 200, false)[0].0;
-            let pin = f.queue.peek_ack_seqs(&[did]);
+            let pin = f.queue.peek_ack_seqs(&[did], &f.clock);
             assert_eq!(pin.seqs(), &[0]);
 
             f.clock.set_ms(1_300);
@@ -3440,9 +3527,11 @@ mod tests {
         // At t=1_000 both are live, but resolving spilled blobs advances clock past 1_100.
         // Re-checking after blob resolution must expire seq=0 and return only seq=1.
         let mut out = BinWriter::new();
+        let mut swept = false;
         let pin = queue
-            .peek_fast_path_into_writer(2, clock.as_ref(), &spiller, &mut out)
+            .peek_fast_path_tracking_sweep(2, clock.as_ref(), &spiller, &mut out, &mut swept)
             .unwrap();
+        assert!(swept);
         assert_eq!(pin.seqs(), &[1]);
 
         let mut r = BinReader::new(out.as_slice());
@@ -3456,6 +3545,30 @@ mod tests {
         queue.commit_fast_path_pop(pin);
         let st = queue.stats(clock.now_ms());
         assert_eq!((st.queued, st.total_acked, st.total_expired), (0, 1, 1));
+
+        let leased = QueueObject::new(false, 500, 0);
+        let payload = spiller.store_slice(&[b'C'; 32]).unwrap();
+        let (seq, expiry) = leased.reserve_put(1, 100, clock.now_ms());
+        leased.commit_put_batch(seq, expiry, vec![payload], clock.as_ref());
+        swept = false;
+        out.clear();
+        let ids = leased
+            .get_tracking_sweep(
+                "reader",
+                1,
+                0,
+                500,
+                false,
+                clock.as_ref(),
+                &spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut out,
+                &mut swept,
+            )
+            .unwrap();
+        assert!(swept && ids.is_empty());
+        assert_eq!(out.as_slice(), 0u32.to_le_bytes());
     }
 
     fn decode_peek_resp(buf: &[u8]) -> crate::proto::QueuePeekResp {
@@ -3740,12 +3853,12 @@ mod tests {
                                 queue.ack(&[did]);
                             }
                             1 => {
-                                let pin = queue.peek_ack_seqs(&[did]);
+                                let pin = queue.peek_ack_seqs(&[did], &clock);
                                 assert_queue_invariants(&queue);
                                 queue.commit_ack_dids_and_seqs(pin);
                             }
                             _ => {
-                                let pin = queue.peek_ack_seqs(&[did]);
+                                let pin = queue.peek_ack_seqs(&[did], &clock);
                                 assert_queue_invariants(&queue);
                                 drop(pin);
                                 live_dids.push(did);

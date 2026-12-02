@@ -426,6 +426,14 @@ impl DurableApplyQueue {
         self.pending_count.load(Ordering::Acquire)
     }
 
+    fn last_order_key(&self) -> Option<u64> {
+        if self.pending_count() == 0 {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.slots.back().map(|s| s.order_key)
+    }
+
     fn apply<R>(&self, f: impl FnOnce() -> R) -> R {
         apply_or_abort(|| format!("object {}", self.object_id), f)
     }
@@ -473,7 +481,8 @@ impl DurableApplyQueue {
     fn drain_front(&self, guard: &mut ApplyQueueInner, synced_tok: u64) {
         let mut drained = 0usize;
         while let Some(front) = guard.slots.front_mut() {
-            if front.status == ApplySlotStatus::Parked {
+            let was_parked = front.status == ApplySlotStatus::Parked;
+            if was_parked {
                 let outcome = front
                     .parked
                     .as_ref()
@@ -497,7 +506,15 @@ impl DurableApplyQueue {
             if item.status != ApplySlotStatus::Failed
                 && let Some(apply_fn) = item.apply.take()
             {
+                let registry = was_parked.then(|| self.registry.upgrade()).flatten();
+                if let Some(registry) = &registry {
+                    registry.parked_apply_started();
+                }
                 self.apply(apply_fn);
+                // Not a drop guard: an apply that unwinds stays counted until the abort.
+                if let Some(registry) = &registry {
+                    registry.parked_apply_finished();
+                }
             }
         }
         if drained > 0 {
@@ -715,9 +732,39 @@ struct ApplyQueues {
     // independently of catalog membership for forced sync and shutdown.
     live: Mutex<HashMap<u64, Weak<ObjectEntry>>>,
     queues: Mutex<HashMap<usize, Arc<DurableApplyQueue>>>,
+    /// Applies of writes that were parked: the number running in the low half, the number ever
+    /// started above it. Drains on different objects can overlap.
+    parked_applies: AtomicU64,
 }
 
+const PARKED_APPLY_STARTED: u64 = 1 << 32;
+
 impl ApplyQueues {
+    /// `None` while a parked write is being applied. An export is whole if it read this before
+    /// and reads the same value after.
+    fn parked_apply_mark(&self) -> Option<u64> {
+        let mark = self.parked_applies.load(Ordering::Acquire);
+        mark.is_multiple_of(PARKED_APPLY_STARTED).then_some(mark)
+    }
+
+    fn parked_apply_started(&self) {
+        self.parked_applies
+            .fetch_add(PARKED_APPLY_STARTED | 1, Ordering::AcqRel);
+    }
+
+    fn parked_apply_finished(&self) {
+        self.parked_applies.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// As `parked_apply_mark`, and refused while any write is parked: its entry may be below the
+    /// index the image is labelled with.
+    fn snapshot_mark(&self) -> Result<u64, DataError> {
+        let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        self.parked_apply_mark()
+            .filter(|_| queues.is_empty())
+            .ok_or_else(|| DataError::Timeout("snapshot deferred for a parked write".into()))
+    }
+
     fn live_entries(&self) -> Vec<Arc<ObjectEntry>> {
         self.live
             .lock()
@@ -862,16 +909,22 @@ impl Drop for OwnedFastPathPin {
 
 struct OwnedAckPin {
     entry: Arc<ObjectEntry>,
+    clock: Arc<dyn Clock>,
     dids: Vec<u64>,
     seqs: Vec<u64>,
     active: bool,
 }
 
 impl OwnedAckPin {
-    fn new(entry: Arc<ObjectEntry>, (dids, seqs): (Vec<u64>, Vec<u64>)) -> Self {
+    fn new(
+        entry: Arc<ObjectEntry>,
+        clock: Arc<dyn Clock>,
+        (dids, seqs): (Vec<u64>, Vec<u64>),
+    ) -> Self {
         let active = !seqs.is_empty();
         Self {
             entry,
+            clock,
             dids,
             seqs,
             active,
@@ -895,7 +948,7 @@ impl Drop for OwnedAckPin {
         let PrimitiveBody::Queue(ref queue) = self.entry.body else {
             unreachable!();
         };
-        queue.unpin_ack_dids(&self.dids);
+        queue.unpin_ack_dids(&self.dids, self.clock.as_ref());
     }
 }
 
@@ -924,6 +977,10 @@ impl OwnedExpireFlushGuard {
             unreachable!();
         };
         queue.commit_expire_seqs_and_unclaim(&self.seqs);
+        #[cfg(test)]
+        if let Some(pause) = parked_export::AFTER_EXPIRY.take() {
+            pause();
+        }
     }
 }
 
@@ -1041,6 +1098,8 @@ struct ObjectEntry {
     reaper_state: AtomicU8,
     /// Serializes `WAL_CMD_CREATE_OBJECT` logging so no concurrent thread can race ahead of it.
     wal_create_mu: Mutex<bool>,
+    /// An append of the CREATE ended in `Timeout`, so it can still commit.
+    create_append_timed_out: AtomicBool,
     /// Per-object durable write gate serializing durable WAL append + in-memory mutation order.
     /// Untouched on non-durable hot paths (`durable == false`).
     durable_gate: Mutex<DurableGate>,
@@ -1080,6 +1139,7 @@ impl ObjectEntry {
             reaper_key,
             reaper_state: AtomicU8::new(REAPER_IDLE),
             wal_create_mu: Mutex::new(logged),
+            create_append_timed_out: AtomicBool::new(false),
             durable_gate: Mutex::default(),
             body,
         });
@@ -1457,6 +1517,8 @@ pub struct DataService {
     /// Set once when the node is given grant keys; from then on a `worker` peer needs a grant.
     grant_check: OnceLock<GrantCheck>,
     remote_regions: RemoteRegionPool,
+    /// Unattached CREATEs on the current recovery base. None after serving starts or on Raft.
+    recovery_unattached: Mutex<Option<HashSet<u64>>>,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Arc<Mutex<u64>>,
     apply_queues: Arc<ApplyQueues>,
@@ -1505,6 +1567,7 @@ impl DataService {
             durable_timing: DurableTimingCounters::default(),
             #[cfg(test)]
             before_burst_or_add_gate: OnceLock::new(),
+            recovery_unattached: Mutex::new((!log.is_replicated()).then(HashSet::new)),
             log,
             spiller,
             clock,
@@ -1548,12 +1611,7 @@ impl DataService {
             }
         }
 
-        let mut unattached = HashSet::new();
-        svc.sync_from_log_inner(true, (!svc.log.is_replicated()).then_some(&mut unattached))?;
-        for id in unattached {
-            let entry = svc.lookup_object_unchecked(id)?;
-            svc.delete_local_session_object(&entry)?;
-        }
+        svc.sync_from_log_inner(true)?;
         if linearized_term != 0 && svc.log.leader_term().0 == linearized_term && svc.log.is_leader()
         {
             svc.synced_leader_term
@@ -1561,6 +1619,23 @@ impl DataService {
         }
 
         Ok(svc)
+    }
+
+    /// Finish local recovery before accepting requests, after any snapshot restore and replay.
+    pub fn start_serving(&self) -> Result<(), DataError> {
+        let mut recovery = self
+            .recovery_unattached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(unattached) = recovery.as_ref() {
+            for &id in unattached {
+                if let Ok(entry) = self.lookup_object_unchecked(id) {
+                    self.delete_local_session_object(&entry)?;
+                }
+            }
+            *recovery = None;
+        }
+        Ok(())
     }
 
     /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
@@ -1615,7 +1690,7 @@ impl DataService {
 
     fn recover_leadership_locked(&self, term: u64) -> Result<u64, DataError> {
         let _barrier = self.log.linearize_barrier()?;
-        let applied = self.sync_from_log_inner(true, None)?;
+        let applied = self.sync_from_log_inner(true)?;
         if self.log.is_replicated() && (self.log.leader_term().0 != term || !self.log.is_leader()) {
             return Err(self.leadership_error("leadership changed during synchronization"));
         }
@@ -1631,7 +1706,7 @@ impl DataService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !self.log.is_replicated() {
-            return self.sync_from_log_inner(false, None);
+            return self.sync_from_log_inner(false);
         }
         if self.log.is_leader() {
             let term = self.log.leader_term().0;
@@ -1661,14 +1736,11 @@ impl DataService {
 
     fn sync_follower_locked(&self) -> Result<u64, DataError> {
         let prior = self.synced_leader_term.swap(0, Ordering::AcqRel);
-        self.sync_from_log_inner(
-            prior != 0 || self.force_sync_pending.load(Ordering::Acquire),
-            None,
-        )
-        .inspect_err(|_| {
-            // The next follower read must retry the replacement even at the same index.
-            self.synced_leader_term.store(prior, Ordering::Release);
-        })
+        self.sync_from_log_inner(prior != 0 || self.force_sync_pending.load(Ordering::Acquire))
+            .inspect_err(|_| {
+                // The next follower read must retry the replacement even at the same index.
+                self.synced_leader_term.store(prior, Ordering::Release);
+            })
     }
 
     fn settle_catalog(&self, replacing: bool) -> Result<(), DataError> {
@@ -1688,29 +1760,34 @@ impl DataService {
         Ok(())
     }
 
-    fn sync_from_log_inner(
-        &self,
-        force_snapshot_replace: bool,
-        mut unattached: Option<&mut HashSet<u64>>,
-    ) -> Result<u64, DataError> {
+    fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
         if force_snapshot_replace && self.log.is_replicated() {
             self.force_sync_pending.store(true, Ordering::Release);
             self.synced_leader_term.store(0, Ordering::Release);
             self.settle_catalog(true)?;
         }
+        let mut recovery = self
+            .recovery_unattached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_applied = *applied_guard;
 
         if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
             && (force_snapshot_replace || snap_idx > max_applied)
         {
-            let (restored_idx, _restored_term) = self.restore_snapshot_unlocked(&snap_bytes)?;
+            let (restored_idx, _restored_term) =
+                self.restore_snapshot_unlocked(&snap_bytes, recovery.as_mut())?;
             max_applied = restored_idx.max(snap_idx);
             *applied_guard = max_applied;
         }
 
         let start_from = max_applied.saturating_add(1);
         let entries = self.log.replay_from(start_from)?;
+        // A compacted prefix can contain the fenced OPEN that owns a CREATE in this tail.
+        let mut unattached = recovery
+            .as_mut()
+            .filter(|_| entries.first().is_some_and(|entry| entry.index == 1));
         for entry in entries {
             if entry.index <= max_applied {
                 continue;
@@ -2395,137 +2472,104 @@ impl DataService {
         let mut peer_had_sync: HashSet<String> = HashSet::new();
         let mut peer_failed: HashSet<String> = HashSet::new();
         let mut synced_ops = 0usize;
+        // An object read across the apply of a parked write is left for the next round.
+        let mut deferred = false;
 
         for entry in snapshot {
+            let Some(mark) = self.apply_queues.parked_apply_mark() else {
+                deferred = true;
+                continue;
+            };
+            let whole = || {
+                #[cfg(test)]
+                if let Some(pause) = parked_export::AFTER_COLLECT.take() {
+                    pause();
+                }
+                self.apply_queues.parked_apply_mark() == Some(mark)
+            };
+            let mut all_ok = !any_blackout;
+            let mut send = |recovering: bool, to_region: &dyn Fn(&str) -> bool| {
+                for region in &active_peers {
+                    if recovering_peers.contains(region) != recovering {
+                        continue;
+                    }
+                    peer_had_sync.insert(region.clone());
+                    if to_region(region) {
+                        synced_ops += 1;
+                    } else {
+                        all_ok = false;
+                        peer_failed.insert(region.clone());
+                    }
+                }
+            };
             match &entry.body {
                 PrimitiveBody::Dict(dict) => {
-                    // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers.
-                    let mut all_ok = !any_blackout;
-                    let mut dirty_gen: Option<u64> = None;
-                    if dict.has_dirty_deltas()
-                        && let Ok((snap_gen, deltas)) =
-                            dict.export_dirty_deltas_with_gen(&self.spiller)
-                        && !deltas.is_empty()
-                    {
-                        dirty_gen = Some(snap_gen);
-                        for region in &active_peers {
-                            if recovering_peers.contains(region) {
-                                continue;
-                            }
-                            peer_had_sync.insert(region.clone());
-                            if self
-                                .remote_regions
-                                .send_dict_delta(
-                                    region,
-                                    &entry.meta.namespace,
-                                    &entry.meta.name,
-                                    self.cfg.region_id,
-                                    &deltas,
-                                )
-                                .is_ok()
-                            {
-                                synced_ops += 1;
-                            } else {
-                                all_ok = false;
-                                peer_failed.insert(region.clone());
-                            }
-                        }
+                    // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers,
+                    // and the full anti-entropy set for any `Recovering` peers.
+                    let dirty = dict
+                        .has_dirty_deltas()
+                        .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
+                        .flatten()
+                        .filter(|(_, deltas)| !deltas.is_empty());
+                    let full = (!recovering_peers.is_empty())
+                        .then(|| dict.export_deltas(true, false, &self.spiller).ok())
+                        .flatten()
+                        .filter(|deltas| !deltas.is_empty());
+                    if (dirty.is_some() || full.is_some()) && !whole() {
+                        deferred = true;
+                        continue;
                     }
-
-                    // Full anti-entropy delta push for any `Recovering` peers.
-                    if !recovering_peers.is_empty()
-                        && let Ok(all_deltas) = dict.export_deltas(true, false, &self.spiller)
-                        && !all_deltas.is_empty()
-                    {
-                        for region in &active_peers {
-                            if !recovering_peers.contains(region) {
-                                continue;
-                            }
-                            peer_had_sync.insert(region.clone());
-                            if self
-                                .remote_regions
-                                .send_dict_delta(
-                                    region,
-                                    &entry.meta.namespace,
-                                    &entry.meta.name,
-                                    self.cfg.region_id,
-                                    &all_deltas,
-                                )
-                                .is_ok()
-                            {
-                                synced_ops += 1;
-                            } else {
-                                all_ok = false;
-                                peer_failed.insert(region.clone());
-                            }
-                        }
+                    let send_dict = |region: &str, deltas: &[DictDeltaEntry]| {
+                        self.remote_regions
+                            .send_dict_delta(
+                                region,
+                                &entry.meta.namespace,
+                                &entry.meta.name,
+                                self.cfg.region_id,
+                                deltas,
+                            )
+                            .is_ok()
+                    };
+                    if let Some((_, deltas)) = &dirty {
+                        send(false, &|region| send_dict(region, deltas));
                     }
-
-                    if all_ok && let Some(snap_gen) = dirty_gen {
+                    if let Some(deltas) = &full {
+                        send(true, &|region| send_dict(region, deltas));
+                    }
+                    if all_ok && let Some((snap_gen, _)) = dirty {
                         dict.clear_dirty_up_to(snap_gen);
                     }
                 }
                 PrimitiveBody::Counter(counter) => {
-                    let mut all_ok = !any_blackout;
-                    let mut dirty_gen: Option<u64> = None;
-                    if counter.is_dirty() {
-                        let (snap_gen, slots) = counter.export_delta_with_gen();
-                        if !slots.is_empty() {
-                            dirty_gen = Some(snap_gen);
-                            for region in &active_peers {
-                                if recovering_peers.contains(region) {
-                                    continue;
-                                }
-                                peer_had_sync.insert(region.clone());
-                                if self
-                                    .remote_regions
-                                    .send_counter_delta(
-                                        region,
-                                        &entry.meta.namespace,
-                                        &entry.meta.name,
-                                        self.cfg.region_id,
-                                        &slots,
-                                    )
-                                    .is_ok()
-                                {
-                                    synced_ops += 1;
-                                } else {
-                                    all_ok = false;
-                                    peer_failed.insert(region.clone());
-                                }
-                            }
-                        }
+                    let dirty = counter
+                        .is_dirty()
+                        .then(|| counter.export_delta_with_gen())
+                        .filter(|(_, slots)| !slots.is_empty());
+                    let full = (!recovering_peers.is_empty())
+                        .then(|| counter.export_delta(false))
+                        .filter(|slots| !slots.is_empty());
+                    if (dirty.is_some() || full.is_some()) && !whole() {
+                        deferred = true;
+                        continue;
                     }
-
-                    if !recovering_peers.is_empty() {
-                        let slots = counter.export_delta(false);
-                        if !slots.is_empty() {
-                            for region in &active_peers {
-                                if !recovering_peers.contains(region) {
-                                    continue;
-                                }
-                                peer_had_sync.insert(region.clone());
-                                if self
-                                    .remote_regions
-                                    .send_counter_delta(
-                                        region,
-                                        &entry.meta.namespace,
-                                        &entry.meta.name,
-                                        self.cfg.region_id,
-                                        &slots,
-                                    )
-                                    .is_ok()
-                                {
-                                    synced_ops += 1;
-                                } else {
-                                    all_ok = false;
-                                    peer_failed.insert(region.clone());
-                                }
-                            }
-                        }
+                    let send_counter = |region: &str, slots: &[CounterDeltaSlot]| {
+                        self.remote_regions
+                            .send_counter_delta(
+                                region,
+                                &entry.meta.namespace,
+                                &entry.meta.name,
+                                self.cfg.region_id,
+                                slots,
+                            )
+                            .is_ok()
+                    };
+                    if let Some((_, slots)) = &dirty {
+                        send(false, &|region| send_counter(region, slots));
                     }
-
-                    if all_ok && let Some(snap_gen) = dirty_gen {
+                    if let Some(slots) = &full {
+                        send(true, &|region| send_counter(region, slots));
+                    }
+                    if all_ok && let Some((snap_gen, _)) = dirty {
                         counter.clear_dirty_up_to(snap_gen);
                     }
                 }
@@ -2545,7 +2589,8 @@ impl DataService {
         // Phase 3: Promote `Recovering` (or `Degraded`) peers that completed this full sync pass
         // with zero failures back to `Healthy`.
         for region in &active_peers {
-            if !peer_failed.contains(region) {
+            // A recovering peer has not had the full set of a deferred object.
+            if !peer_failed.contains(region) && !(deferred && recovering_peers.contains(region)) {
                 self.remote_regions.complete_region_recovery(region);
             }
         }
@@ -3026,7 +3071,11 @@ impl DataService {
             write_token,
             entry.meta.standalone_expires_at_ms,
         );
-        self.commit_wal_bytes(w.as_slice())?;
+        self.commit_wal_bytes(w.as_slice()).inspect_err(|err| {
+            if matches!(err, DataError::Timeout(_)) {
+                entry.create_append_timed_out.store(true, Ordering::Relaxed);
+            }
+        })?;
         *logged = true;
         entry.logged_in_wal_fast.store(true, Ordering::Release);
         Ok(true)
@@ -3558,15 +3607,23 @@ impl DataService {
             Opcode::RingSeek => self.handle_ring_seek(caller, flags, &req_payload, out),
             Opcode::RingStats => self.handle_ring_stats(caller, flags, &req_payload, out),
 
-            Opcode::QueueGet => self.handle_queue_get(
-                conn_id,
-                caller,
-                flags,
-                durable_flag,
-                stream_id,
-                &req_payload,
-                out,
-            ),
+            Opcode::QueueGet => {
+                let mut swept = false;
+                let answer = self.handle_queue_get(
+                    conn_id,
+                    caller,
+                    flags,
+                    durable_flag,
+                    stream_id,
+                    &req_payload,
+                    out,
+                    &mut swept,
+                );
+                if swept {
+                    UNLOGGED_EFFECT.set(true);
+                }
+                answer
+            }
             Opcode::QueueAck => {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
@@ -5127,6 +5184,11 @@ impl DataService {
             (entry, true)
         };
 
+        #[cfg(test)]
+        if let Some(after_insert) = abandoned::AFTER_CATALOG_INSERT.take() {
+            after_insert();
+        }
+
         // Persist named or always-durable objects to WAL + quorum immediately; roll back catalog
         // insertion if WAL/quorum persistence fails!
         if created
@@ -5137,14 +5199,20 @@ impl DataService {
         {
             {
                 // A writer that found the entry in the catalog may be at its gate. Refuse it,
-                // unless one already logged the object: then the object exists.
+                // unless its CREATE committed or a timed-out append can still commit.
                 let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
                 if *entry
                     .wal_create_mu
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    || entry.create_append_timed_out.load(Ordering::Relaxed)
                 {
-                    return Err(err);
+                    return Err(match err {
+                        DataError::Timeout(_) => err,
+                        _ => DataError::Timeout(format!(
+                            "object creation may already be logged: {err}"
+                        )),
+                    });
                 }
                 gate.retired = Some(Retirement::Deleted);
             }
@@ -5462,45 +5530,46 @@ impl DataService {
         };
         let max_frame = MAX_DATA_FRAME_LEN as usize;
 
-        let (selected, cursor, done) = {
+        let mut resume_after = None;
+        let mut cursor = None;
+        let mut selected = Vec::new();
+        let done = loop {
+            #[cfg(test)]
+            if resume_after.is_some() && tests::CHECK_SCAN_HOLDS.get() {
+                assert!(
+                    self.catalog.try_write().is_ok(),
+                    "catalog still locked between batches"
+                );
+            }
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             let Some(ns_map) = cat.by_name.get(namespace) else {
-                out.write_u8(1);
-                out.write_str("");
-                out.write_u32(0);
-                return Ok(());
+                break true;
             };
 
-            let start_bound: Bound<&str> = match after_name {
+            let start_bound: Bound<&str> = match resume_after.as_deref().or(after_name) {
                 Some(after) if after >= name_prefix => Bound::Excluded(after),
                 _ => Bound::Included(name_prefix),
             };
 
-            let mut selected: Vec<Arc<ObjectEntry>> = Vec::with_capacity(limit.min(ns_map.len()));
+            selected.reserve(limit.min(ns_map.len()));
             let mut wire_rows_bytes = 0usize;
-            let mut last_examined: Option<&str> = None;
+            let mut last_examined = cursor.as_deref();
             let mut done = true;
 
+            let mut batch_end = None;
             let names = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
             for (i, (name, &object_id)) in names.take(MAX_OBJECT_SCAN_EXAMINED).enumerate() {
                 #[cfg(test)]
-                tests::SCAN_NAMES_VISITED.set(tests::SCAN_NAMES_VISITED.get() + 1);
+                assert!(
+                    !tests::CHECK_SCAN_HOLDS.get() || i < MAX_OBJECT_SCAN_EXAMINED,
+                    "{} names visited in one hold",
+                    i + 1
+                );
                 if !name.starts_with(name_prefix) {
                     break;
                 }
                 if i + 1 == MAX_OBJECT_SCAN_EXAMINED {
-                    // Check the range endpoint without walking or testing another name.
-                    let end = name_prefix.char_indices().rev().find_map(|(pos, ch)| {
-                        let next = (ch..=char::MAX).nth(1)?;
-                        let mut end = name_prefix[..pos].to_owned();
-                        end.push(next);
-                        Some(end)
-                    });
-                    let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                    done = ns_map
-                        .range::<str, _>((Bound::Unbounded, upper))
-                        .next_back()
-                        .is_some_and(|(_, &last_id)| last_id == object_id);
+                    batch_end = Some((name, object_id));
                 }
                 let Some(entry) = cat
                     .by_id
@@ -5540,16 +5609,31 @@ impl DataService {
                 }
             }
 
-            let cursor = last_examined
-                .or(after_name.filter(|_| !done))
-                .unwrap_or("")
-                .to_owned();
-            (selected, cursor, done)
+            cursor = last_examined.map(str::to_owned);
+            if done && let Some((name, last_object_id)) = batch_end {
+                if cursor.is_none() {
+                    resume_after = Some(name.clone());
+                    continue;
+                }
+                // Check the range endpoint without walking or testing another name.
+                let end = name_prefix.char_indices().rev().find_map(|(pos, ch)| {
+                    let next = (ch..=char::MAX).nth(1)?;
+                    let mut end = name_prefix[..pos].to_owned();
+                    end.push(next);
+                    Some(end)
+                });
+                let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                done = ns_map
+                    .range::<str, _>((Bound::Unbounded, upper))
+                    .next_back()
+                    .is_some_and(|(_, &last_id)| last_id == last_object_id);
+            }
+            break done;
         };
 
         let mut now_ms: Option<u64> = None;
         out.write_u8(u8::from(done));
-        out.write_str(&cursor);
+        out.write_str(cursor.as_deref().unwrap_or(""));
         out.write_u32(selected.len() as u32);
         for entry in &selected {
             self.wait_replicated_read_applies(entry, stale_ok)?;
@@ -6027,6 +6111,7 @@ impl DataService {
         stream_id: u64,
         payload: &[u8],
         out: &mut BinWriter,
+        swept: &mut bool,
     ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let object_id = r.read_u64()?;
@@ -6071,18 +6156,19 @@ impl DataService {
             };
             let mut waited_in_flight = false;
             loop {
-                let retry_empty;
+                let predecessor;
                 let maybe_enqueued = {
                     let gate = self.durable_gate(&entry)?;
-                    retry_empty = deadline.is_none()
-                        && !waited_in_flight
-                        && entry.pending_applies.pending_count() > 0;
+                    predecessor = (!waited_in_flight)
+                        .then(|| entry.pending_applies.last_order_key())
+                        .flatten();
                     out.clear();
-                    let fast_pin = queue.peek_fast_path_into_writer(
+                    let fast_pin = queue.peek_fast_path_tracking_sweep(
                         max_items,
                         self.clock.as_ref(),
                         &self.spiller,
                         out,
+                        swept,
                     )?;
                     if !fast_pin.is_empty() {
                         let peeked_seqs = fast_pin.seqs();
@@ -6131,29 +6217,53 @@ impl DataService {
                     self.finish_pipelined_commit(&entry, enqueued)?;
                     return Ok(());
                 }
-                if retry_empty {
-                    waited_in_flight = true;
-                    entry
-                        .pending_applies
-                        .wait_in_flight(self.log.is_replicated().then_some(self.log.as_ref()))?;
-                    continue;
-                }
                 if let Some(dl) = deadline
                     && !queue.is_closed()
                     && !self.shutdown.load(Ordering::Relaxed)
-                    && queue.wait_for_ready(dl, self.clock.as_ref(), &self.shutdown, cancel_ref)?
+                    && queue.wait_for_ready_tracking_sweep(
+                        dl,
+                        self.clock.as_ref(),
+                        &self.shutdown,
+                        cancel_ref,
+                        swept,
+                    )?
                 {
                     continue;
                 }
-                OBSERVED.set(true);
-                out.clear();
-                out.write_u32(0);
-                return Ok(());
+                if let Some(key) = predecessor
+                    && deadline.is_none_or(|dl| Instant::now() >= dl)
+                {
+                    waited_in_flight = true;
+                    if deadline.is_none() {
+                        entry.pending_applies.wait_in_flight(
+                            self.log.is_replicated().then_some(self.log.as_ref()),
+                        )?;
+                    } else {
+                        let settled = entry.pending_applies.wait_until(
+                            self,
+                            Instant::now() + self.log.proposal_timeout(),
+                            |inner| inner.slots.front().is_none_or(|slot| slot.order_key > key),
+                        );
+                        if queue.is_closed() || self.is_shutdown() {
+                            break;
+                        }
+                        if cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                            return Err(DataError::Cancelled("queue get cancelled".into()));
+                        }
+                        settled?;
+                    }
+                    continue;
+                }
+                break;
             }
+            OBSERVED.set(true);
+            out.clear();
+            out.write_u32(0);
+            return Ok(());
         }
 
         self.wait_replicated_read_applies(&entry, false)?;
-        let delivery_ids = queue.get_into_writer(
+        let delivery_ids = queue.get_tracking_sweep(
             consumer_id,
             max_items,
             wait_ms,
@@ -6164,6 +6274,7 @@ impl DataService {
             &self.shutdown,
             cancel_ref,
             out,
+            swept,
         )?;
         if delivery_ids.is_empty() {
             OBSERVED.set(true);
@@ -6172,7 +6283,7 @@ impl DataService {
         }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
-            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get(), &Ok(()), false) {
+            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get(), &Ok(()), *swept) {
                 queue.give_back_refused(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }
@@ -6213,7 +6324,7 @@ impl DataService {
             let mut deadline = None;
             loop {
                 let gate = self.durable_gate(&entry)?;
-                let ack_pin = queue.peek_ack_seqs(&dids);
+                let ack_pin = queue.peek_ack_seqs(&dids, self.clock.as_ref());
                 if ack_pin.is_empty() {
                     if !ack_pin.skipped_pinned {
                         OBSERVED.set(true);
@@ -6241,7 +6352,11 @@ impl DataService {
                 );
                 let expire_guard = (!expire_seqs.is_empty())
                     .then(|| OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs.clone()));
-                let owned_pin = OwnedAckPin::new(Arc::clone(&entry), ack_pin.into_dids_and_seqs());
+                let owned_pin = OwnedAckPin::new(
+                    Arc::clone(&entry),
+                    Arc::clone(&self.clock),
+                    ack_pin.into_dids_and_seqs(),
+                );
                 let apply_fn = move || {
                     if let Some(eg) = expire_guard {
                         eg.commit();
@@ -7998,6 +8113,7 @@ impl DataService {
         last_applied_index: u64,
         last_applied_term: LeaderTerm,
     ) -> Result<FrozenDataSnapshot, DataError> {
+        let mark = self.apply_queues.snapshot_mark()?;
         let (next_object_id, live_entries): (u64, Vec<Arc<ObjectEntry>>) = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             let list = cat
@@ -8055,6 +8171,10 @@ impl DataService {
                 session_id: entry.meta.session_id,
                 standalone_expires_at_ms: entry.meta.standalone_expires_at_ms.unwrap_or(0),
             });
+            #[cfg(test)]
+            if let Some(pause) = parked_export::AFTER_CAPTURE_ENTRY.take() {
+                pause();
+            }
         }
 
         let sessions = {
@@ -8088,6 +8208,11 @@ impl DataService {
             }
         };
 
+        if self.apply_queues.snapshot_mark()? != mark {
+            return Err(DataError::Timeout(
+                "parked write applied during snapshot capture".into(),
+            ));
+        }
         Ok(FrozenDataSnapshot {
             last_applied_index,
             last_applied_term,
@@ -8119,13 +8244,21 @@ impl DataService {
     /// request that holds an entry from before the restore writes into an object the catalog
     /// no longer has.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+        let mut recovery = self
+            .recovery_unattached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-        let (idx, term) = self.restore_snapshot_unlocked(bytes)?;
+        let (idx, term) = self.restore_snapshot_unlocked(bytes, recovery.as_mut())?;
         *applied_guard = idx;
         Ok((idx, term))
     }
 
-    fn restore_snapshot_unlocked(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+    fn restore_snapshot_unlocked(
+        &self,
+        bytes: &[u8],
+        unattached: Option<&mut HashSet<u64>>,
+    ) -> Result<(u64, LeaderTerm), DataError> {
         if bytes.len() < 40 {
             return Err(DataError::InvalidFrame(format!(
                 "data snapshot truncated: {} bytes < 40",
@@ -8327,6 +8460,9 @@ impl DataService {
             old.close_and_wake();
         }
 
+        if let Some(unattached) = unattached {
+            unattached.clear();
+        }
         Ok((last_applied_index, last_applied_term))
     }
 
@@ -9221,6 +9357,10 @@ fn effective_raft_compact_bytes(
 #[cfg(test)]
 #[path = "../tests/schedules/abandoned.rs"]
 mod abandoned;
+
+#[cfg(test)]
+#[path = "../tests/schedules/parked_export.rs"]
+pub(crate) mod parked_export;
 
 #[cfg(test)]
 #[path = "../tests/schedules/zero_wait.rs"]
@@ -10152,7 +10292,7 @@ mod tests {
     }
 
     thread_local! {
-        pub(super) static SCAN_NAMES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CHECK_SCAN_HOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -10180,26 +10320,32 @@ mod tests {
             req.write_opt_str(after);
             req.write_u32(limit);
             let mut out = BinWriter::new();
-            SCAN_NAMES_VISITED.set(0);
+            CHECK_SCAN_HOLDS.set(true);
             svc.handle_object_scan(Caller::None, true, req.as_slice(), &mut out)
                 .unwrap();
-            assert!(
-                SCAN_NAMES_VISITED.get() <= MAX_OBJECT_SCAN_EXAMINED,
-                "{} names visited",
-                SCAN_NAMES_VISITED.get()
-            );
+            CHECK_SCAN_HOLDS.set(false);
             let mut r = BinReader::new(out.as_slice());
-            (
-                r.read_bool_u8("done").unwrap(),
-                r.read_string().unwrap(),
-                r.read_u32().unwrap(),
-            )
+            let done = r.read_bool_u8("done").unwrap();
+            let cursor = r.read_string().unwrap();
+            let mut names = Vec::new();
+            for _ in 0..r.read_u32().unwrap() {
+                r.read_u64().unwrap();
+                r.read_u8().unwrap();
+                r.read_u8().unwrap();
+                names.push(r.read_string().unwrap());
+                r.read_u64().unwrap();
+            }
+            r.finish().unwrap();
+            (done, cursor, names)
         };
-        assert_eq!(scan("", None, 1), (false, make_name(0), 1));
+        assert_eq!(scan("", None, 1), (false, make_name(0), vec![make_name(0)]));
+        let last = svc.lookup_object_unchecked(ids[4100]).unwrap();
+        last.logged_in_wal_fast.store(true, Ordering::Release);
         assert_eq!(
             scan(prefix, Some(&make_name(0)), 1),
-            (false, make_name(0), 0)
+            (true, make_name(4100), vec![make_name(4100)])
         );
+        last.logged_in_wal_fast.store(false, Ordering::Release);
         svc.create_or_open_internal(CreateOrOpenReq::named(
             ObjectKind::Counter,
             "test",
@@ -10209,7 +10355,7 @@ mod tests {
         // Exactly 4096 pending names remain in the prefix, followed by an unrelated name.
         assert_eq!(
             scan(prefix, Some(&make_name(4)), 1),
-            (true, String::new(), 0)
+            (true, String::new(), vec![])
         );
         // Place visible rows immediately on either side of the first page's budget.
         for i in [MAX_OBJECT_SCAN_EXAMINED - 1, MAX_OBJECT_SCAN_EXAMINED] {
@@ -10217,10 +10363,13 @@ mod tests {
                 .logged_in_wal_fast
                 .store(true, Ordering::Release);
         }
-        assert_eq!(scan(prefix, None, 3), (false, make_name(4095), 2));
+        assert_eq!(
+            scan(prefix, None, 3),
+            (false, make_name(4095), vec![make_name(0), make_name(4095)])
+        );
         assert_eq!(
             scan(prefix, Some(&make_name(4095)), 1),
-            (true, make_name(4096), 1)
+            (true, make_name(4096), vec![make_name(4096)])
         );
     }
 
