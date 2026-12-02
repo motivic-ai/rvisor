@@ -1442,7 +1442,7 @@ pub struct DataService {
     cfg: DataServiceConfig,
     durable_timing: DurableTimingCounters,
     #[cfg(test)]
-    before_burst_gate: OnceLock<Box<dyn Fn(u64, bool) + Send + Sync>>,
+    before_burst_or_add_gate: OnceLock<Box<dyn Fn(u64, bool) + Send + Sync>>,
     log: Arc<dyn DataLog>,
     spiller: BlobSpiller,
     clock: Arc<dyn Clock>,
@@ -1504,7 +1504,7 @@ impl DataService {
             cfg,
             durable_timing: DurableTimingCounters::default(),
             #[cfg(test)]
-            before_burst_gate: OnceLock::new(),
+            before_burst_or_add_gate: OnceLock::new(),
             log,
             spiller,
             clock,
@@ -3804,7 +3804,11 @@ impl DataService {
                 if !durable || entry.is_remote_global(&self.cfg.region_name) {
                     return BurstPrepareResult::FallbackSync(frame);
                 }
-                if delta.saturating_abs() > crate::counter::MAX_PIPELINED_DELTA {
+                let PrimitiveBody::Counter(counter) = &entry.body else {
+                    unreachable!()
+                };
+                // A synchronous add finishes before the next frame looks up its object.
+                if !counter.is_safe_to_pipeline_add(delta) {
                     return BurstPrepareResult::FallbackSync(frame);
                 }
                 BurstPrepareResult::Pipelineable(PreparedBurstItem {
@@ -4022,7 +4026,7 @@ impl DataService {
         let entry = Arc::clone(&run[0].entry);
         let object_id = entry.meta.object_id;
         #[cfg(test)]
-        if let Some(hook) = self.before_burst_gate.get() {
+        if let Some(hook) = self.before_burst_or_add_gate.get() {
             hook(object_id, !pending_drains.is_empty());
         }
         let inline = self.inline_wal_values();
@@ -7020,6 +7024,10 @@ impl DataService {
         let durable = durable_flag || entry.meta.durable_default;
         let val = if durable {
             let wal = encode_counter_add_wal(object_id, delta);
+            #[cfg(test)]
+            if let Some(hook) = self.before_burst_or_add_gate.get() {
+                hook(object_id, false);
+            }
             let mut gate = self.durable_gate(&entry)?;
             if counter
                 .is_safe_to_pipeline_add_with_pending(delta, entry.pending_applies.pending_count())
@@ -9319,6 +9327,22 @@ mod tests {
             &self,
             adds: impl ExactSizeIterator<Item = (u64, i64)>,
         ) -> Vec<Result<i64, StatusCode>> {
+            let frames = adds.map(|(object_id, delta)| {
+                let mut payload = BinWriter::with_capacity(16);
+                payload.write_u64(object_id);
+                payload.write_i64(delta);
+                (Opcode::CounterAdd, payload)
+            });
+            self.pipelined_frames(frames)
+                .into_iter()
+                .map(|r| r.map(|body| BinReader::new(&body).read_i64().unwrap()))
+                .collect()
+        }
+
+        fn pipelined_frames(
+            &self,
+            frames: impl ExactSizeIterator<Item = (Opcode, BinWriter)>,
+        ) -> Vec<Result<Vec<u8>, StatusCode>> {
             let BoundAddress::Tcp(addr) = self.srv.bound_addr() else {
                 panic!("tcp listener");
             };
@@ -9326,19 +9350,12 @@ mod tests {
             let mut stream = TcpStream::connect_timeout(addr, timeout).unwrap();
             stream.set_read_timeout(Some(timeout)).unwrap();
             stream.set_write_timeout(Some(timeout)).unwrap();
-            let count = adds.len();
+            let count = frames.len();
             let mut wire = Vec::new();
-            for (stream_id, (object_id, delta)) in (1..).zip(adds) {
-                let mut w = BinWriter::with_capacity(16);
-                w.write_u64(object_id);
-                w.write_i64(delta);
-                let hdr = FrameHeader::request(
-                    Opcode::CounterAdd,
-                    FLAG_DURABLE,
-                    stream_id,
-                    w.len() as u32,
-                );
-                write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
+            for (stream_id, (opcode, payload)) in (1..).zip(frames) {
+                let hdr =
+                    FrameHeader::request(opcode, FLAG_DURABLE, stream_id, payload.len() as u32);
+                write_frame(&mut wire, &hdr, payload.as_slice()).unwrap();
             }
             stream.write_all(&wire).unwrap();
             (0..count)
@@ -9349,7 +9366,7 @@ mod tests {
                     let mut body = vec![0u8; hdr.payload_len as usize];
                     stream.read_exact(&mut body).unwrap();
                     if hdr.status == StatusCode::Ok {
-                        Ok(BinReader::new(&body).read_i64().unwrap())
+                        Ok(body)
                     } else {
                         Err(hdr.status)
                     }

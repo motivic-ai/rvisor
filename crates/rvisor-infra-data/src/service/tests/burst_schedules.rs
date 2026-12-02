@@ -24,7 +24,7 @@ fn at_gate<T: Send + 'static>(
     let (send, recv) = mpsc::channel();
     let action = Mutex::new(Some(action));
     assert!(
-        svc.before_burst_gate
+        svc.before_burst_or_add_gate
             .set(Box::new(move |id, _| {
                 if id == target {
                     let once = action.lock().unwrap().take();
@@ -55,7 +55,7 @@ impl Pause {
         let arrivals = pause.arrivals.clone();
         let release = pause.release.clone();
         assert!(
-            svc.before_burst_gate
+            svc.before_burst_or_add_gate
                 .set(Box::new(move |id, pending| {
                     if park(id, pending) {
                         arrivals.fetch_add(1, Ordering::Release);
@@ -421,14 +421,14 @@ fn bounded_counter(node: &mut Node, mut req: CreateOrOpenReq, max: i64) -> u64 {
     node.client.create_or_open(&req).unwrap().object_id
 }
 
-fn revoke_during_slow_prefix(max: Option<i64>, initial: i64) {
+fn revoke_during_prefix(max: Option<i64>, initial: i64, set_at_gate: bool) {
     let dir = fresh_dir("burst-slow-revoke");
     let mut node = start(&dir.0);
     let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b");
     req.consistency = Consistency::Global;
     req.max_val = max;
     let b = node.client.create_or_open(&req).unwrap().object_id;
-    if initial != 0 {
+    if initial != 0 && !set_at_gate {
         node.client.counter_set(b, initial, true).unwrap();
     }
 
@@ -439,6 +439,9 @@ fn revoke_during_slow_prefix(max: Option<i64>, initial: i64) {
     let a = node.client.create_or_open(&req).unwrap().object_id;
     let mut other = fixture_client(&node.srv);
     let revoke = at_gate(node.srv.service(), b, move || {
+        if set_at_gate {
+            other.counter_set(b, initial, true)?;
+        }
         other.session_open_fenced(60_000, job, 2)?;
         Ok::<_, DataError>(other.counter_get(a, false).map_err(|e| e.status_code()))
     });
@@ -466,23 +469,31 @@ fn revoke_during_slow_prefix(max: Option<i64>, initial: i64) {
 
 #[test]
 fn bounded_prefix_precedes_lookup_of_revoked_counter() {
-    revoke_during_slow_prefix(Some(4), 0);
+    revoke_during_prefix(Some(4), 0, false);
+    revoke_during_prefix(None, 0, false);
 }
 
 #[test]
 fn near_limit_prefix_precedes_lookup_of_revoked_counter() {
-    revoke_during_slow_prefix(None, i64::MAX / 4 + 1);
+    for set_at_gate in [false, true] {
+        revoke_during_prefix(None, i64::MAX / 4 + 1, set_at_gate);
+    }
 }
 
 #[test]
 fn bounded_prefix_precedes_lookup_of_new_counter() {
+    for max in [Some(4), None] {
+        create_during_prefix(max);
+    }
+}
+
+fn create_during_prefix(max: Option<i64>) {
     let dir = fresh_dir("burst-slow-create");
     let mut node = start(&dir.0);
-    let b = bounded_counter(
-        &mut node,
-        CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b"),
-        4,
-    );
+    let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b");
+    req.consistency = Consistency::Global;
+    req.max_val = max;
+    let b = node.client.create_or_open(&req).unwrap().object_id;
     let a = b + 1;
     let mut other = fixture_client(&node.srv);
     let create = at_gate(node.srv.service(), b, move || {
@@ -494,6 +505,126 @@ fn bounded_prefix_precedes_lookup_of_new_counter() {
     let live = node.counter();
     let reopened = node.counter_after_restart(&dir.0);
     assert_eq!((replies, live, reopened), (vec![Ok(1), Ok(1)], 1, 1));
+}
+
+#[test]
+fn slow_add_precedes_lookup_after_reset_and_revocation() {
+    let dir = fresh_dir("burst-reset-revoke");
+    let cfg = DataServiceConfig {
+        time_durable_writes: true,
+        ..Default::default()
+    };
+    let mut node = start_with(&dir.0, cfg, Arc::new(SystemClock::new()));
+    let job = JobId::new(0, 1);
+    let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid);
+    req.consistency = Consistency::Global;
+    let a = node.client.create_or_open(&req).unwrap().object_id;
+    let initial = i64::MAX / 4 + 1;
+    node.client.counter_set(a, initial, false).unwrap();
+    let svc = node.srv.service();
+    let entry = svc.lookup_object_unchecked(a).unwrap();
+    assert!(!entry.logged_in_wal_fast.load(Ordering::Acquire));
+    let mut other = fixture_client(&node.srv);
+    let (entered, interleave, done, replies) = thread::scope(|scope| {
+        let gate = entry.durable_gate.lock().unwrap();
+        let before = svc.durable_timing().gate_waits;
+        let writer = scope.spawn(|| node.pipelined_counter_adds([(a, 1), (a, 1)].into_iter()));
+        let entered = until(|| svc.durable_timing().gate_waits > before, PROGRESS);
+        let interleave = (|| {
+            let reset = other.counter_set(a, 0, false)?;
+            other.session_open_fenced(60_000, job, 2)?;
+            Ok::<_, DataError>((
+                reset,
+                other.counter_get(a, false).map_err(|e| e.status_code()),
+            ))
+        })();
+        drop(gate);
+        let done = finished_in_time(svc, || writer.is_finished());
+        (entered, interleave, done, writer.join())
+    });
+    let absent = Err(StatusCode::NotFound);
+    let (reset, revoked) = interleave.unwrap();
+    let replies = replies.unwrap();
+    let live = node
+        .client
+        .counter_get(a, false)
+        .map_err(|e| e.status_code());
+    drop(node);
+    let mut node = start(&dir.0);
+    let reopened = node
+        .client
+        .counter_get(a, false)
+        .map_err(|e| e.status_code());
+    assert!(entered && done);
+    assert_eq!(reset, (initial, 0));
+    assert_eq!((revoked, live, reopened), (absent, absent, absent));
+    assert_eq!(replies, [Ok(1), absent]);
+}
+
+#[test]
+fn slow_add_precedes_lookup_by_other_kinds_after_delete() {
+    let dir = fresh_dir("burst-delete-wrong-kind");
+    let mut node = start(&dir.0);
+    let a = bounded_counter(
+        &mut node,
+        CreateOrOpenReq::named(ObjectKind::Counter, "sync", "a"),
+        4,
+    );
+    let mut other = fixture_client(&node.srv);
+    let replacement = at_gate(node.srv.service(), a, move || {
+        let deleted = other.delete_object(a)?;
+        let dict = other.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "sync", "a"))?;
+        Ok::<_, DataError>((
+            deleted,
+            dict.object_id,
+            other.counter_get(a, false).map_err(|e| e.status_code()),
+        ))
+    });
+    let frames = [
+        Opcode::CounterAdd,
+        Opcode::DictPut,
+        Opcode::DictDelete,
+        Opcode::RingAppend,
+        Opcode::QueuePut,
+    ]
+    .into_iter()
+    .map(|opcode| {
+        let mut payload = BinWriter::new();
+        payload.write_u64(a);
+        if opcode == Opcode::CounterAdd {
+            payload.write_i64(1);
+        } else {
+            if opcode == Opcode::QueuePut {
+                payload.write_u64(0);
+            }
+            payload.write_u32(1);
+            payload.write_bytes(b"k");
+            if opcode == Opcode::DictPut {
+                payload.write_bytes(b"v");
+            }
+        }
+        (opcode, payload)
+    });
+    let replies = node.pipelined_frames(frames);
+    let (deleted, dict, gone) = replacement.try_recv().unwrap().unwrap();
+    let live = node
+        .client
+        .counter_get(a, false)
+        .map_err(|e| e.status_code());
+    let live_len = node.client.dict_len(dict, false).unwrap();
+    drop(node);
+    let mut node = start(&dir.0);
+    let reopened = node
+        .client
+        .counter_get(a, false)
+        .map_err(|e| e.status_code());
+    let reopened_len = node.client.dict_len(dict, false).unwrap();
+    assert!(deleted);
+    assert_ne!(dict, a);
+    assert_eq!([gone, live, reopened], [Err(StatusCode::NotFound); 3]);
+    assert_eq!((live_len, reopened_len), (0, 0));
+    assert_eq!(replies, vec![Err(StatusCode::NotFound); 5]);
 }
 
 #[test]
