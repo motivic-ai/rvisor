@@ -3,12 +3,13 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, MultiShardConfig, ShardEndpoint, TenantQuotaMode,
-    TenantRecord, TenantRegistry,
+    ApiBackend, ApiConfig, ApiServer, BalancingPolicy, DEFAULT_APPS_DOMAIN, ExposureMode,
+    IngressTarget, MultiShardConfig, ReplicaEndpoint, ReplicaState, ServiceAuthMode, ShardEndpoint,
+    TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{LogServer, ShardLog, SharedShardLog};
@@ -35,19 +36,20 @@ impl Fixture {
     fn new() -> Self {
         let shard: ShardId = pack_shard_id(REGION, 0).unwrap();
         let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+        Self::over(log.clone(), ApiBackend::EmbeddedLog(log))
+    }
+
+    fn over(log: SharedShardLog, backend: ApiBackend) -> Self {
         let tenants = TenantRegistry::new();
         tenants
             .create_tenant(TenantRecord::new(100, "tenant", TenantQuotaMode::HomeShard))
             .unwrap();
         let tenant_key = tenants.issue_api_key(100, "key").unwrap().plaintext_key;
         let api = ApiServer::start(
-            ApiConfig::new(
-                "127.0.0.1:0".parse().unwrap(),
-                ApiBackend::EmbeddedLog(log.clone()),
-            )
-            .with_api_key(Some(ADMIN.into()))
-            .with_ingress_signer_token(Some(SIGNER.into()))
-            .with_tenants(tenants),
+            ApiConfig::new("127.0.0.1:0".parse().unwrap(), backend)
+                .with_api_key(Some(ADMIN.into()))
+                .with_ingress_signer_token(Some(SIGNER.into()))
+                .with_tenants(tenants),
         )
         .unwrap();
         Self {
@@ -82,13 +84,23 @@ impl Fixture {
 }
 
 fn create(log: &SharedShardLog, request: u8, environment_id: u32, mesh_ids: [u64; 4]) -> JobId {
+    create_for(log, 100, request, environment_id, mesh_ids)
+}
+
+fn create_for(
+    log: &SharedShardLog,
+    tenant_id: u64,
+    request: u8,
+    environment_id: u32,
+    mesh_ids: [u64; 4],
+) -> JobId {
     let create = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
         runtime: JobRuntime::Rvisor,
         shape_class: 0,
-        tenant_id: 100,
+        tenant_id,
         request_id: [request; 16],
         manifest_digest: [0; 32],
         spec_digest: [request; 32],
@@ -117,9 +129,20 @@ fn create(log: &SharedShardLog, request: u8, environment_id: u32, mesh_ids: [u64
 }
 
 fn register(log: &SharedShardLog, worker_id: WorkerId, listen_addr: &str, tunnel_addr: &str) {
+    let identity = format!("worker-{worker_id}");
+    register_as(log, worker_id, identity, listen_addr, tunnel_addr);
+}
+
+fn register_as(
+    log: &SharedShardLog,
+    worker_id: WorkerId,
+    identity: String,
+    listen_addr: &str,
+    tunnel_addr: &str,
+) {
     log.register_worker(WorkerSummary {
         worker_id,
-        identity: format!("worker-{worker_id}"),
+        identity,
         listen_addr: listen_addr.into(),
         tunnel_addr: tunnel_addr.into(),
         arch: HostArch::X86_64,
@@ -304,6 +327,266 @@ fn the_admin_key_and_the_ingress_signer_token_read_a_location() {
             .0,
         400
     );
+}
+
+#[test]
+fn a_signer_token_alone_reads_a_location() {
+    let shard = pack_shard_id(REGION, 0).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_ingress_signer_token(Some(SIGNER.into())),
+    )
+    .unwrap();
+    let job = create(&log, 1, 0, [0; 4]);
+    register(&log, 77, "", "10.0.0.7:7000");
+    place(&log, job, 77, 1, home(job));
+    let path = format!("/v1/internal/locations/{job}");
+
+    assert_eq!(http(api.local_addr(), "GET", &path, Some(SIGNER)).0, 200);
+    assert_eq!(http(api.local_addr(), "GET", &path, Some(ADMIN)).0, 401);
+    assert_eq!(http(api.local_addr(), "GET", &path, None).0, 401);
+}
+
+fn pool(service_id: &str, jobs: &[JobId]) -> IngressTarget {
+    pool_of(100, service_id, jobs)
+}
+
+fn pool_of(tenant_id: u64, service_id: &str, jobs: &[JobId]) -> IngressTarget {
+    IngressTarget::ReplicaPool {
+        service_id: service_id.into(),
+        tenant_id,
+        network_id: tenant_id,
+        balancing_policy: BalancingPolicy::RoundRobin,
+        scale_from_zero: false,
+        drain_timeout_ms: 1_000,
+        hold_timeout_ms: None,
+        max_held: None,
+        replicas: jobs
+            .iter()
+            .map(|&job_id| ReplicaEndpoint {
+                job_id,
+                endpoint: "10.0.0.7:8080".into(),
+                state: ReplicaState::Ready,
+                reported_load_score: 0,
+            })
+            .collect(),
+        auth_mode: ServiceAuthMode::BearerToken,
+    }
+}
+
+#[test]
+fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
+    let mut f = Fixture::new();
+    let member = f.job(0, [0; 4]);
+    let other_service = f.job(0, [0; 4]);
+    let unlisted = f.job(0, [0; 4]);
+    let foreign = create_for(&f.log, 200, 99, 0, [0; 4]);
+    let listed_absent = JobId::new(member.shard, 1 << 40);
+    let absent = JobId::new(member.shard, (1 << 40) + 1);
+    f.worker(77, "10.0.0.7:7000");
+    for job in [member, other_service, unlisted, foreign] {
+        f.place(job, 77, 1, home(job));
+    }
+    // Nothing ties a listed replica to the pool's tenant or to a job that exists.
+    for (label, service_id, jobs) in [
+        ("web-a", "svc-a", vec![member, foreign, listed_absent]),
+        ("web-b", "svc-b", vec![other_service]),
+    ] {
+        f.api
+            .ingress()
+            .upsert_route(
+                100,
+                true,
+                &format!("{label}.{DEFAULT_APPS_DOMAIN}"),
+                ExposureMode::SharedProxy,
+                pool(service_id, &jobs),
+                None,
+            )
+            .unwrap();
+    }
+    let issued = f
+        .api
+        .router_tokens()
+        .issue(100, "svc-a", "router", 1)
+        .unwrap();
+    let get = |job: String| {
+        f.request(
+            "GET",
+            &format!("/v1/internal/locations/{job}"),
+            Some(&issued.token),
+        )
+    };
+
+    let by_admin = f.location(member);
+    assert_eq!(by_admin.0, 200, "{}", by_admin.1);
+    assert_eq!(get(member.to_string()), by_admin);
+    let member_path = format!("/v1/internal/locations/{member}");
+    assert_eq!(
+        f.request("HEAD", &member_path, Some(&issued.token)),
+        (200, String::new())
+    );
+    assert_eq!(f.location(foreign).0, 200);
+    // A path beside the route is not the route, for either credential.
+    for path in [
+        format!("/v1/internal/locations-extra/{member}"),
+        format!("/v1/internal/locations{member}"),
+    ] {
+        for token in [SIGNER, issued.token.as_str()] {
+            assert_ne!(f.request("GET", &path, Some(token)).0, 200, "{path}");
+        }
+    }
+
+    let refused = get(other_service.to_string());
+    assert_eq!(refused.0, 403, "{}", refused.1);
+    for job in [
+        unlisted.to_string(),
+        foreign.to_string(),
+        listed_absent.to_string(),
+        absent.to_string(),
+        "not-a-job".to_owned(),
+    ] {
+        assert_eq!(get(job.clone()), refused, "{job}");
+    }
+    for job in [member, foreign, listed_absent, other_service] {
+        let path = format!("/v1/internal/locations/{job}");
+        assert_eq!(
+            f.request("POST", &path, Some(&issued.token)),
+            refused,
+            "{job}"
+        );
+    }
+
+    // A pool on another tenant's route, and one on a host that is not routable (a custom
+    // domain nobody verified), give their service's token nothing, though each lists a job of
+    // the token's tenant.
+    for (tenant_id, host, service_id) in [
+        (200, format!("web-c.{DEFAULT_APPS_DOMAIN}"), "svc-c"),
+        (100, "locations.example.com".to_owned(), "svc-d"),
+    ] {
+        f.api
+            .ingress()
+            .upsert_route(
+                tenant_id,
+                true,
+                &host,
+                ExposureMode::SharedProxy,
+                pool_of(tenant_id, service_id, &[unlisted]),
+                None,
+            )
+            .unwrap();
+        let token = f
+            .api
+            .router_tokens()
+            .issue(100, service_id, "router", 1)
+            .unwrap()
+            .token;
+        let path = format!("/v1/internal/locations/{unlisted}");
+        assert_eq!(
+            f.request("GET", &path, Some(&token)),
+            refused,
+            "{service_id}"
+        );
+    }
+
+    assert!(
+        f.api
+            .router_tokens()
+            .revoke("svc-a", &issued.metadata.token_id)
+    );
+    assert_eq!(get(member.to_string()).0, 401);
+}
+
+#[test]
+fn a_scoped_router_token_is_refused_a_foreign_job_before_its_shards_workers_are_read() {
+    let shard = pack_shard_id(REGION, 0).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    let server = LogServer::bind("127.0.0.1:0", log.clone()).unwrap();
+    let f = Fixture::over(log, ApiBackend::RemoteLog(server.local_addr()));
+    let foreign = create_for(&f.log, 200, 99, 0, [0; 4]);
+    let absent = JobId::new(foreign.shard, 1 << 40);
+    f.worker(77, "10.0.0.7:7000");
+    f.place(foreign, 77, 1, home(foreign));
+    f.api
+        .ingress()
+        .upsert_route(
+            100,
+            true,
+            &format!("web-a.{DEFAULT_APPS_DOMAIN}"),
+            ExposureMode::SharedProxy,
+            pool("svc-a", &[foreign, absent]),
+            None,
+        )
+        .unwrap();
+    let issued = f
+        .api
+        .router_tokens()
+        .issue(100, "svc-a", "router", 1)
+        .unwrap();
+    let get = |job: JobId| {
+        f.request(
+            "GET",
+            &format!("/v1/internal/locations/{job}"),
+            Some(&issued.token),
+        )
+    };
+
+    // More workers than one reply holds, so listing them fails, and only a placed job's read
+    // lists them: an answer that depends on the list tells a placed job from an absent one.
+    for worker_id in 1_000..1_300 {
+        register_as(&f.log, worker_id, "w".repeat(60_000), "", "");
+    }
+    let by_admin = f.location(foreign);
+    assert_eq!(by_admin.0, 503, "{}", by_admin.1);
+
+    let refused = get(absent);
+    assert_eq!(refused.0, 403, "{}", refused.1);
+    assert_eq!(get(foreign), refused);
+}
+
+#[test]
+fn a_scoped_router_token_is_refused_while_the_job_cannot_be_read() {
+    let shard = pack_shard_id(REGION, 0).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    // A log address that closes every connection: no read of it succeeds.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreadable = listener.local_addr().unwrap();
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    let f = Fixture::over(log, ApiBackend::RemoteLog(unreadable));
+    let job = create(&f.log, 1, 0, [0; 4]);
+    let unlisted = create(&f.log, 2, 0, [0; 4]);
+    f.api
+        .ingress()
+        .upsert_route(
+            100,
+            true,
+            &format!("web-a.{DEFAULT_APPS_DOMAIN}"),
+            ExposureMode::SharedProxy,
+            pool("svc-a", &[job]),
+            None,
+        )
+        .unwrap();
+    let issued = f
+        .api
+        .router_tokens()
+        .issue(100, "svc-a", "router", 1)
+        .unwrap();
+    let get = |job: JobId| {
+        f.request(
+            "GET",
+            &format!("/v1/internal/locations/{job}"),
+            Some(&issued.token),
+        )
+    };
+
+    let by_admin = f.location(job);
+    assert_eq!(by_admin.0, 503, "{}", by_admin.1);
+    let refused = get(unlisted);
+    assert_eq!(refused.0, 403, "{}", refused.1);
+    assert_eq!(get(job), refused);
 }
 
 #[test]
