@@ -238,17 +238,21 @@ impl<B: BlockBackend> Block<B> {
     }
 }
 
+pub(crate) fn block_features(read_only: bool) -> u64 {
+    if read_only {
+        VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_RO
+    } else {
+        VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_FLUSH
+    }
+}
+
 impl<B: BlockBackend> VirtioDevice for Block<B> {
     fn device_type(&self) -> u32 {
         VIRTIO_ID_BLOCK
     }
 
     fn features(&self) -> u64 {
-        if self.read_only {
-            VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_RO
-        } else {
-            VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_FLUSH
-        }
+        block_features(self.read_only)
     }
 
     fn queue_max_sizes(&self) -> &[u16] {

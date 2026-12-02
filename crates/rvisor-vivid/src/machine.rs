@@ -688,6 +688,14 @@ mod private {
         const DEVICE_MEMORY_END: u64;
         const SNAPSHOT_MAGIC: &'static [u8; 8];
 
+        fn restore_accesses(
+            _config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
+            _view: &[u8],
+            _state: &[u8],
+        ) -> Result<Vec<(u64, u64)>, PlatformError> {
+            Err(PlatformError::Unsupported)
+        }
+
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
 
         /// Returns the fixed VM-wide KVM configuration Vivid builds and expects on restore.
@@ -1591,20 +1599,28 @@ fn place_mapped<A: private::VividArch>(
         if let Mapped::Lazy(lazy) = device {
             watched_ranges(len, lazy.missing.as_deref())?;
         }
-        let start = next.ok_or(Error::Device(
-            "no guest address available for a mapped file",
-        ))?;
-        let end = start
-            .raw()
-            .checked_add(len)
-            .filter(|&end| end <= A::DEVICE_MEMORY_END)
-            .ok_or(Error::Device(
-                "a mapped file does not fit in the guest's address space",
-            ))?;
-        next = Some(GuestAddress(end));
+        let start = place_mapped_length::<A>(&mut next, len)?;
         placed.push((start, len));
     }
     Ok(placed)
+}
+
+fn place_mapped_length<A: private::VividArch>(
+    next: &mut Option<GuestAddress>,
+    len: u64,
+) -> Result<GuestAddress, Error> {
+    let start = next.ok_or(Error::Device(
+        "no guest address available for a mapped file",
+    ))?;
+    let end = start
+        .raw()
+        .checked_add(len)
+        .filter(|&end| end <= A::DEVICE_MEMORY_END)
+        .ok_or(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ))?;
+    *next = Some(GuestAddress(end));
+    Ok(start)
 }
 
 fn snapshot_config_from(config: &MachineConfig, mapped: Vec<u64>) -> MachineSnapshotConfig {
@@ -1659,6 +1675,72 @@ impl<A: private::VividArch> ValidatedRestore<'_, A> {
     }
 }
 
+fn saved_platform_config<A: private::VividArch>(
+    decoded: &DecodedSnapshot<'_>,
+) -> Result<(A::VmConfig, Vec<A::VcpuConfig>), Error> {
+    let (vm_cfg, vcpu_cfgs) = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
+    if vm_cfg != A::vm_config() {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "platform_config.vm",
+        });
+    }
+    if vcpu_cfgs.len() != usize::from(decoded.config.vcpus) {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "platform_config.vcpus",
+        });
+    }
+
+    Ok((vm_cfg, vcpu_cfgs))
+}
+
+// decode_snapshot checked the number of transports against the saved configuration.
+fn validate_saved_transports(
+    decoded: &DecodedSnapshot<'_>,
+    regions: &[(GuestAddress, u64)],
+) -> Result<(), Error> {
+    use crate::{block, console, pmem};
+
+    let cfg = &decoded.config;
+    let mut states = decoded.devices.transports.iter();
+    let mut validate = |device_type, features, sizes: &[u16]| {
+        let state = states
+            .next()
+            .ok_or(Error::SnapshotMalformed("virtio transport count mismatch"))?;
+        validate_transport_state_against_regions(device_type, features, 0, sizes, state, regions)
+    };
+    let console_sizes = |rx_size| [rx_size, console::QUEUE_MAX_SIZE];
+    validate(
+        console::VIRTIO_ID_CONSOLE,
+        0,
+        &console_sizes(cfg.console_input_queue_size),
+    )?;
+    if let Some(disk) = cfg.root_disk {
+        validate(
+            block::VIRTIO_ID_BLOCK,
+            block::block_features(disk.read_only),
+            &[disk.queue_size],
+        )?;
+    }
+    if let Some(agent) = cfg.agent_channel {
+        validate(
+            console::VIRTIO_ID_CONSOLE,
+            0,
+            &console_sizes(agent.input_queue_size),
+        )?;
+    }
+    for disk in &cfg.extra_disks {
+        validate(
+            block::VIRTIO_ID_BLOCK,
+            block::block_features(disk.read_only),
+            &[disk.queue_size],
+        )?;
+    }
+    for _ in &cfg.mapped {
+        validate(pmem::VIRTIO_ID_PMEM, 0, &[pmem::QUEUE_SIZE])?;
+    }
+    Ok(())
+}
+
 fn validate_restore_inputs<'a, A: private::VividArch>(
     config: &MachineConfig,
     state: &'a [u8],
@@ -1681,98 +1763,12 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
     let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
     check_config_match(&decoded.config, &target_cfg)?;
 
-    let (vm_cfg, vcpu_cfgs) = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
-    if vm_cfg != A::vm_config() {
-        return Err(Error::SnapshotConfigMismatch {
-            field: "platform_config.vm",
-        });
-    }
-    if vcpu_cfgs.len() != usize::from(config.vcpus) {
-        return Err(Error::SnapshotConfigMismatch {
-            field: "platform_config.vcpus",
-        });
-    }
-
-    let Some(console_state) = decoded.devices.transports.first() else {
-        return Err(Error::SnapshotMalformed("missing console transport state"));
-    };
-    validate_transport_state_against_regions(
-        console_dev.device_type(),
-        console_dev.features(),
-        console_dev.config_generation(),
-        console_dev.queue_max_sizes(),
-        console_state,
-        &regions,
-    )?;
-    let mut next_transport = 1;
-    if let Some(block_dev) = config.root_disk.as_ref() {
-        let Some(block_state) = decoded.devices.transports.get(next_transport) else {
-            return Err(Error::SnapshotMalformed("missing block transport state"));
-        };
-        validate_transport_state_against_regions(
-            block_dev.device_type(),
-            block_dev.features(),
-            block_dev.config_generation(),
-            block_dev.queue_max_sizes(),
-            block_state,
-            &regions,
-        )?;
-        next_transport += 1;
-    }
-    let agent_channel = match config.agent_channel {
-        Some(ac) => {
-            let Some(agent_state) = decoded.devices.transports.get(next_transport) else {
-                return Err(Error::SnapshotMalformed(
-                    "missing agent channel transport state",
-                ));
-            };
-            let (agent_dev, peer) = AgentChannel::pair(ac.input_queue_size)?;
-            validate_transport_state_against_regions(
-                agent_dev.device_type(),
-                agent_dev.features(),
-                agent_dev.config_generation(),
-                agent_dev.queue_max_sizes(),
-                agent_state,
-                &regions,
-            )?;
-            next_transport += 1;
-            Some((agent_dev, peer))
-        }
-        None => None,
-    };
-    for disk in &config.extra.disks {
-        let Some(disk_state) = decoded.devices.transports.get(next_transport) else {
-            return Err(Error::SnapshotMalformed(
-                "missing extra disk transport state",
-            ));
-        };
-        validate_transport_state_against_regions(
-            disk.device_type(),
-            disk.features(),
-            disk.config_generation(),
-            disk.queue_max_sizes(),
-            disk_state,
-            &regions,
-        )?;
-        next_transport += 1;
-    }
-    for &(start, len) in &placed {
-        let Some(state) = decoded.devices.transports.get(next_transport) else {
-            return Err(Error::SnapshotMalformed(
-                "missing mapped device transport state",
-            ));
-        };
-        let pmem = Pmem::new(start, len)?;
-        validate_transport_state_against_regions(
-            pmem.device_type(),
-            pmem.features(),
-            pmem.config_generation(),
-            pmem.queue_max_sizes(),
-            state,
-            &regions,
-        )?;
-        next_transport += 1;
-    }
+    let (vm_cfg, vcpu_cfgs) = saved_platform_config::<A>(&decoded)?;
+    validate_saved_transports(&decoded, &regions)?;
+    let agent_channel = config
+        .agent_channel
+        .map(|ac| AgentChannel::pair(ac.input_queue_size))
+        .transpose()?;
 
     Ok(ValidatedRestore {
         regions,
@@ -2010,6 +2006,55 @@ impl<A: private::VividArch> Machine<A> {
         let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
+    }
+
+    /// Returns the sorted, merged, page-aligned `(image_offset, len)` ranges to place
+    /// before [`Self::restore_partial`] replays this snapshot. The coordinates are those
+    /// of its `missing` argument. Decoding needs neither KVM nor a RAM image.
+    ///
+    /// On x86-64 this covers KVM's wall-clock writes, enabled system-time mappings and
+    /// legacy PAE page-directory pointer reads on every vCPU. Vivid's serial and virtio
+    /// device restore accesses no guest RAM. The result covers restore through its return,
+    /// excluding caller callbacks and subsequent guest or device execution. Host compatibility
+    /// and whether KVM accepts the register values are checked by the restore itself.
+    /// The arm64 restore has not been examined and returns `PlatformError::Unsupported`.
+    pub fn restore_touched_ranges(state: &[u8]) -> Result<Vec<(u64, u64)>, Error> {
+        let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
+        let regions = A::ram_regions(decoded.config.ram_bytes)?;
+        let mut next = A::device_memory_start(decoded.config.ram_bytes);
+        for &len in &decoded.config.mapped {
+            place_mapped_length::<A>(&mut next, len)?;
+        }
+        let config = saved_platform_config::<A>(&decoded)?;
+        validate_saved_transports(&decoded, &regions)?;
+        let accesses = A::restore_accesses(&config, decoded.machine_view, decoded.isa_state)
+            .map_err(Error::Platform)?;
+
+        let page = dirty_page_bytes();
+        let mut pages = Vec::new();
+        let mut image_base = 0;
+        for (base, len) in regions {
+            for &(addr, width) in &accesses {
+                if let Some(off) = addr.checked_sub(base.raw()).filter(|&off| off < len) {
+                    let last = off + width.min(len - off) - 1;
+                    pages.extend((off / page..=last / page).map(|p| image_base + p * page));
+                }
+            }
+            image_base += len;
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let mut ranges = Vec::new();
+        for off in pages {
+            if let Some((start, len)) = ranges.last_mut()
+                && *start + *len == off
+            {
+                *len += page;
+            } else {
+                ranges.push((off, page));
+            }
+        }
+        Ok(ranges)
     }
 
     /// Rebuilds an unbooted Vivid machine from `config` and `state` whose guest RAM image is only

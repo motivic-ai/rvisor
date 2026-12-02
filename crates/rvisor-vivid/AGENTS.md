@@ -36,6 +36,7 @@ Vivid is a second job runtime beside the warden. The warden is a userspace Linux
   In version 3 and every later version, the first 44 bytes of the state blob hold the architecture magic at 0..8, the little-endian format version at 8..12 and the SHA-256 digest of the magic followed by the machine view's bytes at 12..44.
   A worker can read this header without a monitor, and restore verifies the digest against the saved view.
   Before loading, mapping or preparing guest RAM, an x86-64 restore checks the guest CPUID, saved MSR list and extended-state size, validates the saved ISA state, and sets the saved TSC frequency on every vCPU.
+  On x86-64, `restore_touched_ranges` decodes the snapshot alone and returns the RAM image ranges to make resident before `restore_partial` for the wall clock, system time and legacy PAE page-directory pointers. The ranges cover the restore through its return, before guest and device threads run.
   The frequency must be between 1 and 2,147,483,647 kHz and KVM must accept it.
   On hosts without `KVM_CAP_TSC_CONTROL`, KVM accepts a frequency within its tolerance without scaling and a faster one by catch-up, and Vivid takes KVM's answer.
   `IA32_TSX_CTRL` is saved wherever the first vCPU keeps a value written to it, because KVM in Linux 6.1 lets a guest write it and leaves it out of its MSR index list; no host with that MSR was at hand, so the selection and the write test are tested on other registers.

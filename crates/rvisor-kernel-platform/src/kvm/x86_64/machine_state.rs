@@ -33,6 +33,9 @@ const IRQCHIP_IDS: [u32; 3] = [
     KVM_IRQCHIP_IOAPIC,
 ];
 
+const WALL_CLOCK_NEW: u32 = 0x4b56_4d00;
+const SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+
 // MSR_KVM_ASYNC_PF_ACK (0x4b56_4d07) and IA32_UCODE_REV (0x8b) are omitted: neither holds guest state.
 const LISTED_MSRS: &[u32] = &[
     0x0000_0010, // IA32_TSC
@@ -58,8 +61,8 @@ const LISTED_MSRS: &[u32] = &[
     0xc000_0084, // SFMASK
     0xc000_0102, // KERNEL_GS_BASE
     0xc000_0103, // TSC_AUX
-    0x4b56_4d00, // MSR_KVM_WALL_CLOCK_NEW
-    0x4b56_4d01, // MSR_KVM_SYSTEM_TIME_NEW
+    WALL_CLOCK_NEW,
+    SYSTEM_TIME_NEW,
     0x4b56_4d06, // MSR_KVM_ASYNC_PF_INT
     0x4b56_4d02, // MSR_KVM_ASYNC_PF_EN
     0x4b56_4d03, // MSR_KVM_STEAL_TIME
@@ -611,6 +614,51 @@ fn decode_state(
         irqchips,
         vcpus,
     })
+}
+
+impl X86_64 {
+    /// Guest physical byte ranges accessed by KVM while replaying this saved ISA state,
+    /// including addresses that may fall outside the machine's memory slots.
+    pub fn restore_guest_ranges(
+        config: &(X86_64VmConfig, Vec<X86_64VcpuConfig>),
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<Vec<(u64, u64)>, PlatformError> {
+        use super::machine::{CR0_PG, CR4_PAE, EFER_LMA};
+        use rvisor_kernel_arch::x86_64::PAGE_SIZE;
+
+        let view = super::machine_view::decode(view)?;
+        let size = view.xsave_size as usize;
+        if size < KVM_XSAVE_MAX_SIZE || !size.is_multiple_of(4) {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let msrs: Vec<_> = view.msrs.iter().copied().map(u32::from_le_bytes).collect();
+        let decoded = decode_state(state, config, size, &msrs)?;
+        let mut ranges = Vec::new();
+        for vcpu in decoded.vcpus {
+            // KVM_SET_SREGS loads four 8-byte PDPTEs for legacy PAE paging.
+            let s = vcpu.sregs;
+            if s.cr0 & CR0_PG != 0 && s.cr4 & CR4_PAE != 0 && s.efer & EFER_LMA == 0 {
+                ranges.push((s.cr3 & !31, 32));
+            }
+            for (index, value) in vcpu.msrs {
+                match index {
+                    // kvm_write_wall_clock reads the version and writes pvclock_wall_clock.
+                    WALL_CLOCK_NEW if value != 0 => ranges.push((value, 12)),
+                    SYSTEM_TIME_NEW if value & 1 != 0 => {
+                        // kvm_gpc_activate faults in the page now. Its 32-byte
+                        // pvclock_vcpu_time_info must fit on that one page.
+                        let addr = value & !1;
+                        if addr % PAGE_SIZE <= PAGE_SIZE - 32 {
+                            ranges.push((addr, 32));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(ranges)
+    }
 }
 
 fn lock_for_restore(m: &Machine<X86_64>) -> Result<Vec<VcpuGuard<'_>>, PlatformError> {

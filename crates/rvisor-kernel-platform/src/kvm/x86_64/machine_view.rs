@@ -22,13 +22,13 @@ pub(super) fn encode(cpuid: &mut [KvmCpuidEntry2], msrs: &[u32], xsave_size: u32
 type Word = [u8; 4];
 type Entry = [Word; 7];
 
-struct View<'a> {
+pub(super) struct View<'a> {
     cpuid: &'a [Entry],
-    msrs: &'a [Word],
-    xsave_size: u32,
+    pub(super) msrs: &'a [Word],
+    pub(super) xsave_size: u32,
 }
 
-fn decode(bytes: &[u8]) -> Result<View<'_>, PlatformError> {
+pub(super) fn decode(bytes: &[u8]) -> Result<View<'_>, PlatformError> {
     let (words, tail) = bytes.as_chunks::<4>();
     let [size, count, words @ ..] = words else {
         return Err(PlatformError::InvalidArgument);
