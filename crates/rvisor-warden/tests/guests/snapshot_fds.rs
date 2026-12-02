@@ -69,7 +69,13 @@ global_asm!(
 
 fn check(ok: bool, status: c_int) {
     if !ok {
-        unsafe { _exit(status) }
+        let mut line = *b"check 00\n";
+        line[6] += (status / 10) as u8;
+        line[7] += (status % 10) as u8;
+        unsafe {
+            write(2, line.as_ptr().cast(), line.len());
+            _exit(status)
+        }
     }
 }
 
@@ -144,6 +150,7 @@ fn main() {
                 check(unsafe { fcntl(77, F_GETFD, 0) } == 0, 23);
             }
             Some("opened") => check(unsafe { open(c"/dev/null".as_ptr(), 0) } >= 0, 24),
+            Some("guestfs") => check(unsafe { open(c"/run/rvisor".as_ptr(), 0) } >= 0, 27),
             Some("baseline") => {}
             _ => unsafe { _exit(25) },
         }

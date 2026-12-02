@@ -582,7 +582,7 @@ fn snapshot_fd_tables(mode: &str) {
     let mut opts = CaptureOptions::durable_full(JobId::new(40, 5), HOST_ARCH);
     opts.parts = SnapshotParts::MEMORY;
     let result = guest.snapshot_live(&store, opts);
-    if matches!(mode, "inherited" | "opened") {
+    if matches!(mode, "inherited" | "opened" | "guestfs") {
         let Err(err) = result else {
             panic!("memory-only snapshot accepted changed open fds");
         };
@@ -630,6 +630,11 @@ fn fd_owner_memory_snapshot_restores_after_last_user_exits() {
 #[test]
 fn fd_owner_memory_snapshot_refuses_fd_opened_after_fork() {
     snapshot_fd_tables("opened");
+}
+
+#[test]
+fn fd_owner_memory_snapshot_refuses_guestfs_fd_opened_after_fork() {
+    snapshot_fd_tables("guestfs");
 }
 
 #[test]

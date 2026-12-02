@@ -2993,19 +2993,20 @@ impl FsSnapshotGuard {
         };
         if !allow_fs_capture {
             let thread = vfs.quiescence().register();
-            // Restore gives every task the baseline table, so every table in use has to match it.
-            let tables = match self.kernel.upgrade() {
-                Some(kernel) => kernel.fd_tables(),
-                None => self
-                    .init_fds(&vfs, &thread)
-                    .into_iter()
-                    .chain(self.fds.upgrade())
-                    .collect(),
-            };
-            if tables.is_empty() {
+            let Some(init) = self.init_fds(&vfs, &thread) else {
                 return Some("the sandbox filesystem is gone");
+            };
+            // Restore puts every task on one table: the baseline plus the guestfs descriptors
+            // captured from init's. Every table in use has to be that table's equal.
+            let (live, boot) = match self.kernel.upgrade() {
+                Some(kernel) => (kernel.fd_tables(), None),
+                None => (Vec::new(), self.fds.upgrade()),
+            };
+            let init_fds = fd_state(&init);
+            if live.iter().any(|fds| fd_state(fds) != init_fds) {
+                return Some("guest changed its open fds");
             }
-            for fds in &tables {
+            for fds in boot.iter().chain([&init]) {
                 let cur_fds = fd_state(fds);
                 if cur_fds != self.base_fds {
                     // Exempt open FDs mounted on `/run/rvisor`: they are captured into
