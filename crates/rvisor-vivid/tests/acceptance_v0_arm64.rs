@@ -2391,6 +2391,8 @@ fn linux_guest_uses_lazily_supplied_mapped_memory() {
     let extra = ExtraDevices {
         mapped: vec![Mapped::Lazy(LazyMapped {
             len,
+            missing: None,
+            prepare: None,
             resolve: Box::new(resolve),
         })],
         ..Default::default()
@@ -2482,6 +2484,8 @@ fn lazy_mapped_resolver_failure_ends_the_machine() {
     let extra = ExtraDevices {
         mapped: vec![Mapped::Lazy(LazyMapped {
             len: PMEM_ALIGN,
+            missing: None,
+            prepare: None,
             resolve: Box::new(resolve),
         })],
         ..Default::default()
@@ -2558,6 +2562,8 @@ fn mapped_memory_is_supplied_ahead_of_the_guest() {
         let (file, calls) = (open_disk(path, false), Arc::clone(calls));
         Mapped::Lazy(LazyMapped {
             len,
+            missing: None,
+            prepare: None,
             resolve: Box::new(move |memory, offset, _| {
                 calls.fetch_add(1, Ordering::AcqRel);
                 let unit = offset - offset % UNIT;
@@ -3074,10 +3080,14 @@ fn snapshot_and_restore_keep_mapped_memory() {
         vec![
             Mapped::Lazy(LazyMapped {
                 len: lens[0],
+                missing: None,
+                prepare: None,
                 resolve: restoring_resolver(open_disk(&image_path, false), &kept[0], &supplied[0]),
             }),
             Mapped::Lazy(LazyMapped {
                 len: lens[1],
+                missing: None,
+                prepare: None,
                 resolve: restoring_resolver(open_disk(&small_path, false), &kept[1], &supplied[1]),
             }),
         ],
