@@ -184,6 +184,7 @@ impl BoundedSandbox {
 
     fn kill_and_wait(&mut self, what: &str) -> Result<SandboxCompletion, WardenError> {
         let mut sandbox = self.0.take().expect("sandbox present");
+        sandbox.discard_console_output();
         let _ = sandbox.send_sigkill();
         match sandbox.recv_completion_timeout(SNAPSHOT_TEARDOWN_TIMEOUT) {
             Some(comp) => Ok(comp),
@@ -391,6 +392,7 @@ where
                 sigterm_forwarded = true;
                 let _ = sandbox.send_signal(SIGTERM);
             } else {
+                sandbox.discard_console_output();
                 let _ = sandbox.send_sigkill();
             }
         }
@@ -399,6 +401,7 @@ where
                 sigint_forwarded = true;
                 let _ = sandbox.send_signal(SIGINT);
             } else {
+                sandbox.discard_console_output();
                 let _ = sandbox.send_sigkill();
             }
         }
