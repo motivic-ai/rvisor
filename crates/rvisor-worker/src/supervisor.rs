@@ -14,9 +14,9 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobClass, BlobId, ColdBootOptions, ColdBootSpec, format_key, hash_index};
+use rvisor_blob::{BlobClass, ColdBootOptions, ColdBootSpec, format_key, hash_index};
 use rvisor_protocol::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime,
+    BlobId, CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime,
     MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem,
     SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage, is_supported_version,
 };
@@ -97,7 +97,7 @@ struct SandboxControlInner {
     terminate_deadline: Option<Instant>,
     terminated: bool,
     closed: bool,
-    stop_after_snapshot: bool,
+    stop_manifest: Option<BlobId>,
     exit_finalized: bool,
     exit_reason: Option<ExitReason>,
 }
@@ -238,7 +238,7 @@ impl SandboxControl {
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.exit_finalized {
-            guard.stop_after_snapshot = false;
+            guard.stop_manifest = None;
         }
         if guard.closed || guard.exit_finalized {
             return TerminateDelivery::AlreadyGone;
@@ -286,7 +286,7 @@ impl SandboxControl {
         self.force_fence_killed.store(true, Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.exit_finalized {
-            guard.stop_after_snapshot = false;
+            guard.stop_manifest = None;
         }
         if guard.closed || guard.exit_finalized {
             return;
@@ -412,16 +412,17 @@ impl SandboxControl {
         self.changed.notify_all();
     }
 
-    /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0) and mark its
-    /// coming forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
+    /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0), attach `manifest`
+    /// to be carried on the resulting [`ExitReason::Moved`] report, and mark its coming
+    /// forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
     /// Returns `false`, changing nothing, if the sandbox is already being terminated
     /// or is gone: that exit is someone else's and must not be rewritten.
-    pub fn stop_after_snapshot(&self) -> bool {
+    pub fn stop_after_snapshot(&self, manifest: BlobId) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed || guard.terminated {
             return false;
         }
-        guard.stop_after_snapshot = true;
+        guard.stop_manifest = Some(manifest);
         self.terminate_locked(&mut guard, 0);
         true
     }
@@ -432,7 +433,7 @@ impl SandboxControl {
     pub fn abandon_stop(&self, finish_wait: Duration) -> Option<ExitReason> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.exit_finalized {
-            guard.stop_after_snapshot = false;
+            guard.stop_manifest = None;
             return None;
         }
         let (guard, _) = self
@@ -442,16 +443,22 @@ impl SandboxControl {
         guard.exit_reason
     }
 
-    /// Apply the snapshot-stop rewrite to the final exit record, then publish it
-    /// to [`Self::wait_exited`] waiters. Call after the worker recorded the exit.
-    pub(crate) fn finalize_exit(&self, record: &mut ExitRecord) {
+    /// Apply the snapshot-stop rewrite to the final exit record, returning the
+    /// committed stop/move snapshot manifest when this exit is rewritten to (or
+    /// already is) [`ExitReason::Moved`] with a non-zero manifest attached.
+    pub(crate) fn finalize_exit(&self, record: &mut ExitRecord) -> Option<BlobId> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.exit_finalized = true;
-        if guard.stop_after_snapshot
-            && matches!(record.reason, ExitReason::Killed | ExitReason::Signaled)
+        if let Some(manifest) = guard.stop_manifest
+            && matches!(
+                record.reason,
+                ExitReason::Killed | ExitReason::Signaled | ExitReason::Moved
+            )
         {
             record.reason = ExitReason::Moved;
+            return (!manifest.is_zero()).then_some(manifest);
         }
+        None
     }
 
     pub(crate) fn mark_exited(&self, reason: ExitReason) {
@@ -2167,67 +2174,78 @@ mod tests {
         }
     }
 
+    fn sample_stop_manifest() -> BlobId {
+        BlobId::new(
+            rvisor_protocol::BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            [0x5A; 32],
+        )
+    }
+
     #[test]
     fn stop_after_snapshot_leaves_an_earlier_terminate_alone() {
         let control = SandboxControl::new();
         let _ = control.request_terminate(5_000);
-        assert!(!control.stop_after_snapshot());
+        assert!(!control.stop_after_snapshot(sample_stop_manifest()));
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn terminate_after_stop_after_snapshot_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         assert_eq!(
             control.request_terminate(1_000),
             TerminateDelivery::Delivered
         );
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn terminate_after_close_before_finalize_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         control.mark_closed();
         assert_eq!(
             control.request_terminate(1_000),
             TerminateDelivery::AlreadyGone
         );
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn force_fence_kill_after_stop_after_snapshot_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         control.mark_force_fence_killed();
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
 
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         control.mark_closed();
         control.mark_force_fence_killed();
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn terminate_after_finalize_returns_already_gone() {
+        let manifest = sample_stop_manifest();
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(manifest));
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), Some(manifest));
         assert_eq!(rec.reason, ExitReason::Moved);
         assert_eq!(
             control.request_terminate(1_000),
@@ -2237,21 +2255,44 @@ mod tests {
 
     #[test]
     fn abandoned_stop_records_the_late_exit_as_killed() {
+        let manifest = sample_stop_manifest();
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(manifest));
         assert_eq!(control.abandon_stop(Duration::from_millis(1)), None);
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
 
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(manifest));
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), Some(manifest));
         control.mark_exited(rec.reason);
         assert_eq!(
             control.abandon_stop(Duration::from_millis(1)),
             Some(ExitReason::Moved)
         );
+    }
+
+    #[test]
+    fn moved_exit_without_committed_stop_carries_no_manifest() {
+        let control = SandboxControl::new();
+        let mut rec = ExitRecord {
+            reason: ExitReason::Moved,
+            ..killed_record()
+        };
+        assert_eq!(control.finalize_exit(&mut rec), None);
+        assert_eq!(rec.reason, ExitReason::Moved);
+
+        // Non-kill exit (e.g. guest Exited on its own during stop) does not get manifest.
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
+        let mut rec = ExitRecord {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            ..killed_record()
+        };
+        assert_eq!(control.finalize_exit(&mut rec), None);
+        assert_eq!(rec.reason, ExitReason::Exited);
     }
 }

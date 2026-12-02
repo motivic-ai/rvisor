@@ -136,11 +136,7 @@ impl CliExit {
             e if worker_unavailable(e) => {
                 "the worker is busy or restarting; gave up after retrying for 3 s"
             }
-            Error::HttpStatus {
-                status: 409,
-                error: Some(code),
-                ..
-            } if code == "worker_job_not_found" => {
+            e if e.status_code() == Some(409) && e.error_code() == Some("worker_job_not_found") => {
                 "a worker on another machine also answers this when it does not have the API's --peer-key-file"
             }
             _ => return Self::from_sdk(err),
@@ -1738,7 +1734,7 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 .reclaimable
                 .map_or_else(|| "-".to_owned(), |b| b.to_string());
             let active = w
-                .active_sandboxes
+                .active_jobs
                 .map_or_else(|| "-".to_owned(), |n| n.to_string());
             println!(
                 "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
@@ -1935,7 +1931,7 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                     .reclaimable
                     .map_or_else(|| "-".to_owned(), |b| b.to_string());
                 let active = w
-                    .active_sandboxes
+                    .active_jobs
                     .map_or_else(|| "-".to_owned(), |n| n.to_string());
                 println!(
                     "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",

@@ -760,7 +760,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                             "cpu_millis_available": 63000,
                             "memory_mib_total": 65536,
                             "memory_mib_available": 65280,
-                            "active_sandboxes": active,
+                            "active_jobs": active,
                             "lease_term": 1,
                         }
                     ],

@@ -1040,7 +1040,12 @@ impl SnapshotEngine {
                                     .insert(slice.extent, (fc_desc.object_id, 0));
                                 continue;
                             }
-                            None => continue,
+                            None => {
+                                return Err(SnapshotError::InvalidManifest(format!(
+                                    "shared_anon object_id {:#x} is not referenced by any VMA",
+                                    fc_desc.object_id
+                                )));
+                            }
                             Some(SharedObjectKind::File) => {}
                         }
                     }

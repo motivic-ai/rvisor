@@ -19,9 +19,10 @@
 //! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]`: builds the
 //!   musl-static gate test binaries under `target/fixtures/` and fetches a pinned static musl
 //!   `busybox`; `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem;
-//!   `--vivid` builds the x86-64 Vivid guest kernel (`vmlinux`, `bzImage`, `kernel.config`),
-//!   64 MiB ext4 root filesystem (`rootfs.ext4`, with optional `--vivid-agent`), and `MANIFEST`
-//!   under `target/fixtures/x86_64-vivid/` (choices and costs in `BENCHMARKS.md`)
+//!   `--vivid` builds the x86-64 and/or arm64 Vivid guest kernel (`vmlinux`/`bzImage` on x86-64,
+//!   `Image` on arm64, plus `kernel.config`), 64 MiB ext4 root filesystem (`rootfs.ext4`, with
+//!   optional `--vivid-agent`), and `MANIFEST` under `target/fixtures/x86_64-vivid/` and
+//!   `target/fixtures/arm64-vivid/` (choices and costs in `BENCHMARKS.md`)
 //! - `-V`, `--version`, `version`: prints the `vN` binary version tag (`xtask v1`)
 
 mod untar;
@@ -141,7 +142,8 @@ fn print_usage() {
          \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]\n\
          \x20                                        Build musl-static gate test fixtures; with --ubuntu, also\n\
          \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem;\n\
-         \x20                                        with --vivid, build the x86-64 Vivid guest kernel and rootfs\n\
+         \x20                                        with --vivid, build the x86-64 and/or arm64 Vivid guest kernel\n\
+         \x20                                        and rootfs (`target/fixtures/{{x86_64,arm64}}-vivid/`)\n\
          \x20 -V, --version, version                 Print the `vN` binary version tag"
     );
 }
@@ -832,6 +834,12 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
     if vivid_agent.is_some() && !vivid {
         return Err("`--vivid-agent` requires `--vivid`".into());
     }
+    if vivid_agent.is_some() && arch == FixtureArch::All {
+        return Err(
+            "`--vivid-agent` is a single-architecture executable and cannot be combined with `--arch all` (pass `--arch x86_64` or `--arch arm64`)"
+                .into(),
+        );
+    }
     Ok(FixtureArgs {
         arch,
         ubuntu,
@@ -840,19 +848,49 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
     })
 }
 
+fn ensure_vivid_busybox(
+    root: &Path,
+    existing_dir: Option<&Path>,
+    arch: vivid_fixture::VividArch,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = existing_dir {
+        return Ok(dir.join("busybox"));
+    }
+    let (dir_name, apk_arch, sha256, machine) = match arch {
+        vivid_fixture::VividArch::Arm64 => (
+            "aarch64-linux-musl",
+            "aarch64",
+            BUSYBOX_APK_SHA256_AARCH64,
+            EM_AARCH64,
+        ),
+        vivid_fixture::VividArch::X86_64 => (
+            "x86_64-linux-musl",
+            "x86_64",
+            BUSYBOX_APK_SHA256_X86_64,
+            EM_X86_64,
+        ),
+    };
+    let dir = root.join("target").join("fixtures").join(dir_name);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    fetch_busybox(root, &dir, apk_arch, sha256, machine)?;
+    Ok(dir.join("busybox"))
+}
+
 fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
     let parsed = parse_fixture_args(args)?;
-    if parsed.vivid {
-        vivid_fixture::validate_vivid_arch(parsed.arch, env::consts::OS, env::consts::ARCH)?;
-    }
-    let x86_64_dir = match parsed.arch {
+    let vivid_arches = if parsed.vivid {
+        vivid_fixture::validate_vivid_arch(parsed.arch, env::consts::OS, env::consts::ARCH)?
+    } else {
+        &[]
+    };
+    let (arm64_dir, x86_64_dir) = match parsed.arch {
         FixtureArch::Arm64 => {
             let out_dir = build_arm64_fixtures(root)?;
             println!(
                 "==> Built musl-static arm64 fixtures in {}",
                 out_dir.display()
             );
-            None
+            (Some(out_dir), None)
         }
         FixtureArch::X86_64 => {
             let out_dir = build_x86_64_fixtures(root)?;
@@ -860,7 +898,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static x86_64 fixtures in {}",
                 out_dir.display()
             );
-            Some(out_dir)
+            (None, Some(out_dir))
         }
         FixtureArch::All => {
             let arm_dir = build_arm64_fixtures(root)?;
@@ -873,7 +911,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static x86_64 fixtures in {}",
                 x86_dir.display()
             );
-            Some(x86_dir)
+            (Some(arm_dir), Some(x86_dir))
         }
         FixtureArch::Auto => {
             let dirs = build_fixtures(root)?;
@@ -891,7 +929,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                     "==> Skipped x86_64 fixture (`{MUSL_X86_64_TARGET}` not installed; run `rustup target add {MUSL_X86_64_TARGET}` to enable)"
                 );
             }
-            dirs.x86_64
+            (Some(dirs.arm64), dirs.x86_64)
         }
     };
     if parsed.ubuntu {
@@ -910,34 +948,32 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
             );
         }
     }
-    if parsed.vivid {
-        let busybox_dir = match x86_64_dir {
-            Some(dir) => dir,
-            None => {
-                let dir = root
-                    .join("target")
-                    .join("fixtures")
-                    .join("x86_64-linux-musl");
-                fs::create_dir_all(&dir)
-                    .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-                fetch_busybox(root, &dir, "x86_64", BUSYBOX_APK_SHA256_X86_64, EM_X86_64)?;
-                dir
+    for &vivid_arch in vivid_arches {
+        let existing_dir = match vivid_arch {
+            vivid_fixture::VividArch::Arm64 => arm64_dir.as_deref(),
+            vivid_fixture::VividArch::X86_64 => x86_64_dir.as_deref(),
+        };
+        let busybox_path = ensure_vivid_busybox(root, existing_dir, vivid_arch)?;
+        let outcome = match vivid_arch {
+            vivid_fixture::VividArch::Arm64 => {
+                vivid_fixture::build_arm64(root, &busybox_path, parsed.vivid_agent.as_deref())?
+            }
+            vivid_fixture::VividArch::X86_64 => {
+                vivid_fixture::build_x86_64(root, &busybox_path, parsed.vivid_agent.as_deref())?
             }
         };
-        let outcome = vivid_fixture::build_x86_64(
-            root,
-            &busybox_dir.join("busybox"),
-            parsed.vivid_agent.as_deref(),
-        )?;
         if outcome.reused {
             println!(
-                "==> Reusing cached x86_64 Vivid fixture in {} (stamp and artifact digests verified)",
+                "==> Reusing cached {} Vivid fixture in {} (stamp and artifact digests verified)",
+                vivid_arch.name(),
                 outcome.out_dir.display()
             );
         } else {
             println!(
-                "==> Built x86_64 Vivid fixture (Linux {}, vmlinux, bzImage, kernel.config, rootfs.ext4, MANIFEST) in {}",
+                "==> Built {} Vivid fixture (Linux {}, {}) in {}",
+                vivid_arch.name(),
                 vivid_fixture::VIVID_KERNEL_VERSION,
+                vivid_arch.artifact_names().join(", "),
                 outcome.out_dir.display()
             );
         }
@@ -2701,6 +2737,24 @@ mod tests {
             }
         );
         assert_eq!(
+            parse(&["--vivid", "--arch", "arm64"]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::Arm64,
+                ubuntu: false,
+                vivid: true,
+                vivid_agent: None,
+            }
+        );
+        assert_eq!(
+            parse(&["--vivid", "--arch", "all"]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::All,
+                ubuntu: false,
+                vivid: true,
+                vivid_agent: None,
+            }
+        );
+        assert_eq!(
             parse(&[
                 "--vivid",
                 "--ubuntu",
@@ -2729,6 +2783,12 @@ mod tests {
         assert!(parse(&["--vivid-agent", "/tmp/agent"]).is_err());
         assert!(parse(&["--vivid", "--vivid-agent"]).is_err());
         assert!(parse(&["--vivid", "--vivid-agent="]).is_err());
+        let err_all_agent =
+            parse(&["--vivid", "--arch", "all", "--vivid-agent", "/tmp/agent"]).unwrap_err();
+        assert!(
+            err_all_agent.contains("--vivid-agent") && err_all_agent.contains("--arch all"),
+            "unexpected error: {err_all_agent}"
+        );
         assert!(parse(&["--arch", "riscv64"]).is_err());
     }
 

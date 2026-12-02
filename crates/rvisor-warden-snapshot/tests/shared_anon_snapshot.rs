@@ -27,11 +27,10 @@ use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     BlobProfile, CaptureInput, CaptureOptions, CommittedSnapshot, ExtentBacking, ExtentTreeConfig,
     ExtentTreeWriter, ExtentUpdate, FileContentDesc, HostResourceRebuilder, LogicalPageRange,
-    MemorySpaceDesc, RebuildContext, RestoreInput, RestoreOptions, RestoreResult,
-    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SchemaRegistry, SnapshotEngine, SnapshotError,
-    SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts, VmaSnapshotDesc,
-    address_space_object_id, file_content_object_id, is_shared_anon_object_id,
-    shared_anon_object_id,
+    MemorySpaceDesc, RebuildContext, RestoreInput, RestoreOptions, RestoreResult, SavedClocks,
+    SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode,
+    SnapshotParts, VmaSnapshotDesc, address_space_object_id, file_content_object_id,
+    is_shared_anon_object_id, shared_anon_object_id,
 };
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
@@ -1240,7 +1239,7 @@ fn commit_manifest_with_tree(
     memory_spaces: Vec<MemorySpaceDesc>,
 ) -> BlobId {
     let manifest = SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::Arm64,
@@ -1262,6 +1261,7 @@ fn commit_manifest_with_tree(
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     manifest.commit(store.as_ref()).unwrap().0
 }
@@ -2122,6 +2122,8 @@ fn munmap_and_exit_release_all_shared_anon_extents() {
 struct CountingStore {
     inner: MemoryStore,
     get_range_calls: AtomicU64,
+    fail_get_range_on: AtomicU64,
+    short_get_range_on: AtomicU64,
 }
 
 impl CountingStore {
@@ -2129,6 +2131,8 @@ impl CountingStore {
         Self {
             inner: MemoryStore::new(),
             get_range_calls: AtomicU64::new(0),
+            fail_get_range_on: AtomicU64::new(0),
+            short_get_range_on: AtomicU64::new(0),
         }
     }
 }
@@ -2152,8 +2156,15 @@ impl BlobStore for CountingStore {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
-        self.get_range_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_range(id, offset, len)
+        let call = self.get_range_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.fail_get_range_on.load(Ordering::Relaxed) == call {
+            return Err(rvisor_blob::BlobError::NotFound(*id));
+        }
+        let mut out = self.inner.get_range(id, offset, len)?;
+        if self.short_get_range_on.load(Ordering::Relaxed) == call {
+            out.truncate(out.len().saturating_sub(1));
+        }
+        Ok(out)
     }
 
     fn head(
@@ -2245,5 +2256,157 @@ fn warm_preload_and_profile_recorder_for_shared_anon_restore() {
     );
 
     teardown_sandbox(dst, &dst_thread, &[ra, rb], &restored.lazy_backing_files);
+    teardown_sandbox(src, &thread, &[as_b, as_a], &[]);
+}
+
+#[test]
+fn restore_rejects_unreferenced_shared_anon_object_id() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let src = TestSandbox::new();
+    let thread = src.quiescence.register();
+
+    let rw = Prot::READ.union(Prot::WRITE);
+    let va_kept = 0x1d00_0000u64;
+    let va_orphan = 0x1e00_0000u64;
+    let as_a = src.mm.create_address_space(&thread).unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            va_kept,
+            PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            va_orphan,
+            PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    write_bytes(&src.mm, as_a, va_kept, b"kept-shared-anon");
+    write_bytes(&src.mm, as_a, va_orphan, b"orphan-shared-anon");
+
+    let mut lineage = SnapshotLineage::new();
+    let snap = capture_spaces(
+        &src,
+        &store,
+        &[(1, as_a)],
+        CaptureOptions::durable_full(job(809), HostArch::Arm64),
+        &mut lineage,
+    );
+    assert_eq!(snap.manifest.file_contents.len(), 2);
+    let orphan_oid = snap.manifest.file_contents[1].object_id;
+    assert!(is_shared_anon_object_id(orphan_oid));
+
+    // Drop every VMA that names `orphan_oid` while keeping its FileContentDesc.
+    let mut altered = snap.manifest.clone();
+    for space in &mut altered.memory_spaces {
+        space.vmas.retain(|v| v.file_object_id != Some(orphan_oid));
+    }
+    let (altered_id, _) = altered.commit(store.as_ref()).unwrap();
+
+    assert_restore_invalid_manifest_no_leaks(&store, &altered_id);
+    teardown_sandbox(src, &thread, &[as_a], &[]);
+}
+
+#[test]
+fn restore_shared_anon_extent_blob_read_error_releases_allocated_extent() {
+    let counting = Arc::new(CountingStore::new());
+    let store: Arc<dyn BlobStore> = counting.clone();
+    let src = TestSandbox::new();
+    let thread = src.quiescence.register();
+
+    let rw = Prot::READ.union(Prot::WRITE);
+    let shared_va = 0x1f00_0000u64;
+    let as_a = src.mm.create_address_space(&thread).unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            shared_va,
+            2 * PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    write_bytes(&src.mm, as_a, shared_va, b"extent-page-0");
+    write_bytes(&src.mm, as_a, shared_va + PAGE_SIZE_U64, b"extent-page-1");
+    let as_b = src.mm.fork_cow(&thread, as_a).unwrap();
+
+    let mut lineage = SnapshotLineage::new();
+    let snap = capture_spaces(
+        &src,
+        &store,
+        &[(1, as_a), (2, as_b)],
+        CaptureOptions::durable_full(job(810), HostArch::Arm64),
+        &mut lineage,
+    );
+
+    let expect_failed_restore = |short_on: u64, fail_on: u64, what: &str| -> SnapshotError {
+        counting.get_range_calls.store(0, Ordering::Relaxed);
+        counting
+            .short_get_range_on
+            .store(short_on, Ordering::Relaxed);
+        counting.fail_get_range_on.store(fail_on, Ordering::Relaxed);
+
+        let dst = TestSandbox::new();
+        let dst_thread = dst.quiescence.register();
+        let frames_before = dst.pool.live_frames();
+        let schema = SchemaRegistry::new();
+        let mut r_in = RestoreInput {
+            schema_registry: &schema,
+            clock_rebase: &dst.clocks,
+            tasks: Some(&dst.tasks),
+            mm: Some(&dst.mm),
+            thread: Some(&dst_thread),
+            deferred: None,
+            tables: &mut [],
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        let err = SnapshotEngine::restore_snapshot(
+            &store,
+            &snap.manifest_id,
+            RestoreOptions::resume(1),
+            &mut r_in,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("expected restore error on {what}"));
+        assert_eq!(
+            counting.get_range_calls.load(Ordering::Relaxed),
+            1,
+            "expected exactly one get_range call on {what}"
+        );
+        assert_eq!(
+            dst.pool.live_frames(),
+            frames_before,
+            "allocated shared-anon extent must be released on {what}"
+        );
+        drop(dst.mm);
+        assert_eq!(dst.pool.live_frames(), 0);
+        err
+    };
+
+    // 1. Short blob read inside `restore_shared_anon_extent` after `alloc_extent`.
+    let err = expect_failed_restore(1, 0, "short read");
+    assert!(
+        matches!(err, SnapshotError::InvalidExtentTree(_)),
+        "expected InvalidExtentTree on short read, got {err:?}"
+    );
+
+    // 2. Store error inside `restore_shared_anon_extent` after `alloc_extent`.
+    let err = expect_failed_restore(0, 1, "store error");
+    assert!(
+        matches!(err, SnapshotError::Blob(_)),
+        "expected Blob error on failed read, got {err:?}"
+    );
+
     teardown_sandbox(src, &thread, &[as_b, as_a], &[]);
 }

@@ -1136,7 +1136,6 @@ impl SandboxInfo {
             .ok_or_else(|| Error::Protocol("expected JSON object for sandbox".into()))?;
         let id_str = obj
             .get("job_id")
-            .or_else(|| obj.get("sandbox_id"))
             .and_then(JsonValue::as_str)
             .ok_or_else(|| Error::Protocol("missing `job_id` in sandbox response".into()))?;
         let job_id = parse_job_id(id_str)
@@ -1237,12 +1236,9 @@ impl SandboxInfo {
     /// Parse step-0 plain-text `key=value\n` representation.
     pub fn from_kv_text(text: &str) -> Result<Self> {
         let map = parse_kv_lines(text);
-        let id_str = map
-            .get("job_id")
-            .or_else(|| map.get("sandbox_id"))
-            .ok_or_else(|| {
-                Error::Protocol("missing `job_id=` in plain-text sandbox response".into())
-            })?;
+        let id_str = map.get("job_id").ok_or_else(|| {
+            Error::Protocol("missing `job_id=` in plain-text sandbox response".into())
+        })?;
         let job_id = parse_job_id(id_str)
             .map_err(|e| Error::Protocol(format!("invalid job_id `{id_str}`: {e}")))?;
         let state = map
@@ -1436,11 +1432,7 @@ impl TerminateResponse {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for terminate response".into()))?;
-        let job_id = match obj
-            .get("job_id")
-            .or_else(|| obj.get("sandbox_id"))
-            .and_then(JsonValue::as_str)
-        {
+        let job_id = match obj.get("job_id").and_then(JsonValue::as_str) {
             Some(s) => parse_job_id(s).map_err(|e| Error::Protocol(e.to_string()))?,
             None => fallback_id,
         };
@@ -1470,7 +1462,7 @@ pub struct WorkerInfo {
     pub cpu_millis_available: Option<u32>,
     pub memory_mib_total: Option<u32>,
     pub memory_mib_available: Option<u32>,
-    pub active_sandboxes: Option<u32>,
+    pub active_jobs: Option<u32>,
     pub capacity: Option<u32>,
     pub lease_term: Option<u64>,
     pub identity: Option<String>,
@@ -1520,8 +1512,8 @@ impl WorkerInfo {
         if let Some(v) = self.memory_mib_available {
             obj.insert("memory_mib_available".into(), JsonValue::from(v));
         }
-        if let Some(v) = self.active_sandboxes {
-            obj.insert("active_sandboxes".into(), JsonValue::from(v));
+        if let Some(v) = self.active_jobs {
+            obj.insert("active_jobs".into(), JsonValue::from(v));
         }
         if let Some(v) = self.capacity {
             obj.insert("capacity".into(), JsonValue::from(v));
@@ -1599,9 +1591,8 @@ impl WorkerInfo {
             .get("memory_mib_available")
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-        let active_sandboxes = obj
+        let active_jobs = obj
             .get("active_jobs")
-            .or_else(|| obj.get("active_sandboxes"))
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         let capacity = obj
@@ -1630,7 +1621,7 @@ impl WorkerInfo {
             cpu_millis_available,
             memory_mib_total,
             memory_mib_available,
-            active_sandboxes,
+            active_jobs,
             capacity,
             lease_term,
             identity,
@@ -1680,6 +1671,14 @@ impl ExecRequest {
         if self.cmd.is_empty() {
             return Err(Error::InvalidInput("exec `cmd` must not be empty".into()));
         }
+        if let Some(ms) = self.timeout_ms
+            && !(1..=rvisor_protocol::MAX_EXEC_TIMEOUT_MS).contains(&ms)
+        {
+            return Err(Error::InvalidInput(format!(
+                "exec `timeout_ms` must be between 1 and {}, got {ms}",
+                rvisor_protocol::MAX_EXEC_TIMEOUT_MS
+            )));
+        }
         let mut obj = JsonObject::new();
         obj.insert(
             "cmd".into(),
@@ -1716,6 +1715,7 @@ pub struct ExecResponse {
     pub stdout: String,
     pub stderr: String,
     pub snapshot_id: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 impl ExecResponse {
@@ -1731,6 +1731,9 @@ impl ExecResponse {
                 None => JsonValue::Null,
             },
         );
+        if let Some(ms) = self.timeout_ms {
+            obj.insert("timeout_ms".into(), JsonValue::from(ms));
+        }
         JsonValue::Object(obj)
     }
 
@@ -1759,11 +1762,13 @@ impl ExecResponse {
             .get("snapshot_id")
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
+        let timeout_ms = obj.get("timeout_ms").and_then(JsonValue::as_u64);
         Ok(Self {
             exit_code,
             stdout,
             stderr,
             snapshot_id,
+            timeout_ms,
         })
     }
 }

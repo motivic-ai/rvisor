@@ -309,7 +309,7 @@ impl SimState {
             cpu_millis_available: Some(4000u32.saturating_sub(active.saturating_mul(250))),
             memory_mib_total: Some(4096),
             memory_mib_available: Some(4096u32.saturating_sub(active.saturating_mul(128))),
-            active_sandboxes: Some(active),
+            active_jobs: Some(active),
             capacity: Some(64),
             lease_term: Some(1),
             identity: Some("sim-worker-1".to_owned()),
@@ -1584,11 +1584,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
                 .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
             fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
-        if let Some(s) = obj
-            .get("job_id")
-            .or_else(|| obj.get("sandbox_id"))
-            .and_then(JsonValue::as_str)
-        {
+        if let Some(s) = obj.get("job_id").and_then(JsonValue::as_str) {
             fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
         }
         fields.manifest_digest = obj
@@ -1640,7 +1636,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         if let Some(s) = kv.get("runtime") {
             fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
-        if let Some(s) = kv.get("job_id").or_else(|| kv.get("sandbox_id")) {
+        if let Some(s) = kv.get("job_id") {
             fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
         }
         fields.manifest_digest = kv.get("manifest_digest").cloned();
