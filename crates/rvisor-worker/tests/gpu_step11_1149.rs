@@ -1304,7 +1304,10 @@ fn gpu_scrub_runs_again_at_every_worker_start() {
     let command = write_executable_script(
         root,
         "scrub",
-        &format!("#!/bin/sh\necho \"$1\" >> \"{}\"\n", calls.display()),
+        &format!(
+            "#!/bin/sh\necho \"$1\" >> \"{}\"\necho \"scrub: clean card=$1 stub\"\n",
+            calls.display()
+        ),
     );
     let scrubs = || {
         fs::read_to_string(&calls)
@@ -1616,7 +1619,7 @@ fn check_scrub_lifetime(test: &str, kill_worker: bool) {
     let body = if kill_worker {
         "echo $$ > pid; exec sleep 60"
     } else {
-        "exec 3>held; flock -x 3 || exit 1; sleep 60 & echo $! > pid; exit 0"
+        "exec 3>held; flock -x 3 || exit 1; sleep 60 & echo $! > pid; echo \"scrub: clean card=$1 stub\"; exit 0"
     };
     write_executable_script(
         root,

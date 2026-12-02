@@ -1273,6 +1273,9 @@ impl CommandGpuScrubber {
                 .arg("--")
                 .arg(&self.command)
                 .arg(slot.uuid.to_string())
+                // With `noexec` in these a shell runs nothing and exits 0.
+                .env_remove("SHELLOPTS")
+                .env_remove("BASHOPTS")
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(writer.try_clone()?))
@@ -1329,6 +1332,18 @@ impl GpuScrubber for CommandGpuScrubber {
         let mut status = None;
         let result = self.run(slot, &mut output, &mut status);
         output.end_line();
+        // Exit 0 alone is also what an interpreter that ran nothing answers.
+        let said_clean = output
+            .last
+            .strip_prefix("scrub: clean card=")
+            .and_then(|rest| rest.strip_prefix(slot.uuid.to_string().as_str()))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        let result = match result {
+            Ok(()) if !said_clean => Err(io::Error::other(
+                "scrub command exited 0 without its clean line",
+            )),
+            result => result,
+        };
         let status = status.map_or_else(|| "unavailable".into(), |s| s.to_string());
         let outcome = result
             .as_ref()

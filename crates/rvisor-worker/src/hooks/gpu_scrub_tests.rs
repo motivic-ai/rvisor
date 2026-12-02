@@ -52,7 +52,9 @@ if test -e fail || test -e "fail-$1"; then
     printf 'bad\377 card\n\n' >&2
     exit 17
 fi
-echo clean
+test -e silent && exit 0
+test -e other && set -- GPU-00000000-0000-0000-0000-0000000000ff
+echo "scrub: clean card=$1${suffix-} covered_mib=1"
 "#,
         );
         write_script(
@@ -154,6 +156,32 @@ fn dirty_start_scrubs_each_uuid_once() {
     fs::remove_file(f.0.join("block")).unwrap();
     until("both clean", || a.assignable_slots() == slots);
     assert_eq!(f.calls(), slots.map(|s| s.uuid.to_string()));
+}
+
+#[test]
+fn exit_zero_without_the_cards_clean_line_stays_dirty() {
+    for (control, value) in [("silent", ""), ("other", ""), ("suffix", "0")] {
+        let f = Fixture::new();
+        if control == "suffix" {
+            write_script(
+                &f.0.join("scrub"),
+                "#!/bin/sh\nsuffix=0 exec /bin/sh \"${0%/*}/body\" \"$@\"\n",
+            );
+        } else {
+            fs::write(f.0.join(control), value).unwrap();
+        }
+        let (a, _worker) = f.open(&[card(1)], "boot", BOUND);
+        until("exit 0 without the line leaves a failure", || {
+            failure(&a, &card(1)).is_some()
+        });
+        let reason = failure(&a, &card(1)).unwrap();
+        assert!(
+            reason.contains("without its clean line") && reason.contains("exit status: 0"),
+            "{control}: {reason}"
+        );
+        assert_eq!(f.calls(), [card(1).uuid.to_string()], "{control}");
+        assert!(a.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+    }
 }
 
 #[test]
