@@ -9,9 +9,8 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
 use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
 
@@ -26,23 +25,8 @@ use crate::transport::VolumeTransport;
 pub const DEFAULT_MAX_RECONNECT_RETRIES: usize = 2;
 
 /// Choose a non-zero random 64-bit client instance identifier for a new [`VolumeSession`].
-///
-/// Seeds SipHash from [`RandomState`] (backed by the OS CSPRNG via `getrandom` / `arc4random_buf`)
-/// and mixes in a per-process monotonic counter, PID, monotonic clock reading, and stack address.
 fn generate_client_instance() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    static START: OnceLock<Instant> = OnceLock::new();
-
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let elapsed_ns = START.get_or_init(Instant::now).elapsed().as_nanos();
-    let rs = RandomState::new();
-    let mut h = rs.build_hasher();
-    h.write_u64(seq);
-    h.write_u32(std::process::id());
-    h.write_u128(elapsed_ns);
-    h.write_usize((&seq as *const u64) as usize);
-    let val = h.finish();
-    if val == 0 { 1 } else { val }
+    RandomState::new().build_hasher().finish().max(1)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -138,8 +122,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
         )
     }
 
-    /// Open a session with an explicit automatic-reconnect retry budget, a fresh random
-    /// `client_instance`, and `next_seq` starting at `1`.
+    /// Open a session with an explicit automatic-reconnect retry budget and starting `next_seq` of `1`.
     pub fn open_with_retries(
         volume_id: VolumeId,
         job_id: JobId,
@@ -155,18 +138,12 @@ impl<T: VolumeTransport> VolumeSession<T> {
             initial_leases,
             transport,
             max_reconnect_retries,
-            None,
             1,
         )
     }
 
-    /// Open a session with explicit retry budget, optional restored `client_instance`, and
-    /// starting monotonic sequence counter (used by `restore_resume`).
-    ///
-    /// Sequence numbering continues from `initial_next_seq` only when `client_instance` is
-    /// `Some(id)` with `id != 0`; otherwise a fresh random non-zero `client_instance` is chosen
-    /// and sequence numbering starts at `1`.
-    #[allow(clippy::too_many_arguments)]
+    /// Open a session with explicit retry budget and starting monotonic sequence counter
+    /// (used by `restore_resume` so resumed RPCs continue from the snapshot's `next_seq`).
     pub fn open_with_options(
         volume_id: VolumeId,
         job_id: JobId,
@@ -174,13 +151,9 @@ impl<T: VolumeTransport> VolumeSession<T> {
         initial_leases: Vec<HeldLease>,
         transport: T,
         max_reconnect_retries: usize,
-        client_instance: Option<u64>,
         initial_next_seq: u64,
     ) -> Result<(Self, Vec<HeldLease>), VolumeClientError> {
-        let (client_instance, start_seq) = match client_instance {
-            Some(id) if id != 0 => (id, initial_next_seq.max(1)),
-            _ => (generate_client_instance(), 1),
-        };
+        let client_instance = generate_client_instance();
         let resp = transport.send_request(VolumeRequestEnvelope {
             session_id: 0,
             seq: 0,
@@ -216,7 +189,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
             job_id,
             client_instance,
             transport,
-            next_seq: AtomicU64::new(start_seq),
+            next_seq: AtomicU64::new(initial_next_seq.max(1)),
             max_reconnect_retries,
             reopen_lock: Mutex::new(()),
             state: Mutex::new(SessionState {

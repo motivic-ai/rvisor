@@ -31,7 +31,7 @@ use crate::proto::{
 pub const VOLUME_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVS";
 
 /// Current [`VolumeMountSnapshot`] binary schema version.
-pub const VOLUME_SNAPSHOT_VERSION: u16 = 2;
+pub const VOLUME_SNAPSHOT_VERSION: u16 = 1;
 
 /// Snapshot record of an active file lease held at checkpoint time.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -85,7 +85,6 @@ pub struct VolumeMountSnapshot {
     pub volume_id: VolumeId,
     pub job_id: JobId,
     pub placement_epoch: PlacementEpoch,
-    pub client_instance: u64,
     pub next_seq: u64,
     pub fsync_mode: VolumeFsyncMode,
     pub held_file_leases: Vec<SnapshotFileLease>,
@@ -126,7 +125,6 @@ impl VolumeMountSnapshot {
         w.put_u64(self.volume_id);
         w.put_job_id(self.job_id);
         w.put_u64(self.placement_epoch.0);
-        w.put_u64(self.client_instance);
         w.put_u64(self.next_seq);
         w.put_u8(self.fsync_mode as u8);
         w.put_u64(self.next_handle);
@@ -211,7 +209,6 @@ impl VolumeMountSnapshot {
         let volume_id = r.get_u64()?;
         let job_id = r.get_job_id()?;
         let placement_epoch = PlacementEpoch(r.get_u64()?);
-        let client_instance = r.get_u64()?;
         let next_seq = r.get_u64()?;
         let fsync_mode = VolumeFsyncMode::from_u8(r.get_u8()?)?;
         let next_handle = r.get_u64()?;
@@ -331,7 +328,6 @@ impl VolumeMountSnapshot {
             volume_id,
             job_id,
             placement_epoch,
-            client_instance,
             next_seq,
             fsync_mode,
             held_file_leases,

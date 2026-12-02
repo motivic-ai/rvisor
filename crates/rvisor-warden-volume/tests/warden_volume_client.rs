@@ -2551,24 +2551,16 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
         .unwrap();
 
     // Export mount state & verify deterministic binary manifest round-trip.
+    let orig_instance = parent.session_info().client_instance;
+    assert_ne!(orig_instance, 0);
     let snap = parent.export_mount_state();
-    assert_ne!(
-        snap.client_instance, 0,
-        "exported mount snapshot must carry non-zero client_instance"
-    );
+    assert_eq!(snap.version, 1);
     let encoded = snap.encode().unwrap();
     let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
     assert_eq!(decoded, snap);
 
-    // Legacy RVVS v1 snapshots are refused with UnsupportedVersion(1).
-    let mut legacy_v1 = encoded.clone();
-    legacy_v1[4..6].copy_from_slice(&1u16.to_le_bytes());
-    assert!(matches!(
-        VolumeMountSnapshot::decode(&legacy_v1),
-        Err(rvisor_protocol::WireError::UnsupportedVersion(1))
-    ));
-
-    // 1. RESUME: keeps job_id, client_instance, next_seq, held leases, local locks, dir lease, and dirty data at epoch 2!
+    // 1. RESUME: keeps job_id, next_seq, held leases, local locks, dir lease, and dirty data at epoch 2,
+    //    and opens a fresh client_instance!
     let (resumed, revoked) = SharedVolumeMount::restore_resume(
         &decoded,
         PlacementEpoch(2),
@@ -2580,10 +2572,11 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
     assert!(revoked.is_empty());
     assert_eq!(resumed.session_info().job_id, JobId::new(0, 100));
     assert_eq!(resumed.session_info().placement_epoch, PlacementEpoch(2));
-    assert_eq!(
-        resumed.session_info().client_instance,
-        snap.client_instance,
-        "restore_resume must preserve client_instance alongside next_seq"
+    let resumed_instance = resumed.session_info().client_instance;
+    assert_ne!(resumed_instance, 0);
+    assert_ne!(
+        resumed_instance, orig_instance,
+        "restore_resume must allocate a fresh client_instance"
     );
     assert_eq!(resumed.session_info().next_seq, snap.next_seq);
     assert_eq!(
@@ -2618,12 +2611,16 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
     )
     .unwrap();
     assert_eq!(clone.session_info().job_id, JobId::new(0, 200));
+    let clone_instance = clone.session_info().client_instance;
+    assert_ne!(clone_instance, 0);
     assert_ne!(
-        clone.session_info().client_instance,
-        snap.client_instance,
-        "restore_clone must allocate a fresh client_instance"
+        clone_instance, orig_instance,
+        "restore_clone must allocate a fresh client_instance distinct from the original"
     );
-    assert_ne!(clone.session_info().client_instance, 0);
+    assert_ne!(
+        clone_instance, resumed_instance,
+        "restore_clone must allocate a fresh client_instance distinct from the resumed mount"
+    );
     assert_eq!(clone.session_info().next_seq, 1);
     assert!(clone.file_lease(f_changed.inode).is_none());
     assert!(clone.file_lease(f_stable.inode).is_none());
@@ -10250,4 +10247,74 @@ fn reconnect_racing_reopen_serializes_open_session_and_stores_servers_current_id
         VolumeResponse::Getattr { .. }
     ));
     assert_eq!(transport.state.lock().unwrap().open_calls, opens_before);
+}
+
+#[test]
+fn restore_resume_same_epoch_from_older_snapshot_does_not_replay_cached_reply_of_different_request()
+{
+    let srv = MockVolumeServer::new(342);
+    let blobs = MockBlobStore::new();
+    let job = JobId::new(0, 42);
+
+    let orig = SharedVolumeMount::mount(
+        MountConfig::new(342, job, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let orig_instance = orig.session_info().client_instance;
+    assert_ne!(orig_instance, 0);
+
+    // Take a mount snapshot before the original mount issues another mutating request.
+    let snap = orig.export_mount_state();
+    let encoded = snap.encode().unwrap();
+    let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
+    let shared_seq = decoded.next_seq;
+
+    // Original mount keeps running after the snapshot and creates "file_a.txt" under `shared_seq`.
+    let attr_a = orig.create(ROOT_INODE, "file_a.txt", 0o644, 0, 0).unwrap();
+    assert_eq!(
+        srv.lookup_child(ROOT_INODE, "file_a.txt"),
+        Some(attr_a.inode)
+    );
+
+    // Restore-resume from the older snapshot at the SAME placement epoch.
+    let (resumed, revoked) = SharedVolumeMount::restore_resume(
+        &decoded,
+        PlacementEpoch(1),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+    assert_eq!(resumed.session_info().next_seq, shared_seq);
+
+    // Run a different mutating request (`Create` of "file_b.txt") on the restored mount; it
+    // carries the exact same sequence number `shared_seq`.
+    let attr_b = resumed
+        .create(ROOT_INODE, "file_b.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Assert that "file_b.txt" exists on the service with its own inode and the reply is B's, not A's.
+    assert_ne!(
+        attr_b.inode, attr_a.inode,
+        "restored mount's Create(file_b.txt) must not receive cached Create(file_a.txt) reply"
+    );
+    assert_eq!(
+        srv.lookup_child(ROOT_INODE, "file_b.txt"),
+        Some(attr_b.inode),
+        "file_b.txt must exist on the service with the returned inode"
+    );
+    assert_eq!(
+        srv.lookup_child(ROOT_INODE, "file_a.txt"),
+        Some(attr_a.inode),
+        "file_a.txt must remain on the service with its own inode"
+    );
+    assert_ne!(
+        resumed.session_info().client_instance,
+        orig_instance,
+        "restore_resume must allocate a fresh client_instance"
+    );
 }
