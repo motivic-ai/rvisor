@@ -5742,6 +5742,7 @@ fn machine_arm64_missing_two_vcpus_fault_one_range_single_supply() {
                 return;
             };
 
+            let failed = AtomicBool::new(false);
             let run_until_report = |idx: usize, report_addr: u64| -> u8 {
                 loop {
                     match machine.vcpus[idx]
@@ -5754,8 +5755,15 @@ fn machine_arm64_missing_two_vcpus_fault_one_range_single_supply() {
                             write: true,
                             data,
                         } if addr == report_addr => return data[0],
+                        VmExit::Interrupted if failed.load(Ordering::SeqCst) => {
+                            panic!("vcpu {idx} stopped because the other one failed")
+                        }
                         VmExit::Interrupted => continue,
-                        other => panic!("unexpected vcpu {idx} exit: {other:?}"),
+                        other => {
+                            failed.store(true, Ordering::SeqCst);
+                            machine.vcpus[1 - idx].kicker().kick();
+                            panic!("unexpected vcpu {idx} exit: {other:?}")
+                        }
                     }
                 }
             };
