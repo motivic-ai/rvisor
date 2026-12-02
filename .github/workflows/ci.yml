@@ -253,7 +253,8 @@ jobs:
           ls -lah target/fixtures/x86_64-vivid
 
       - name: Let the runner's user open /dev/kvm
-        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.tests != 'none')
+        # Only on the Modal VMs: on the hosted fallback runner a KVM test fails with the device open.
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.tests != 'none' && startsWith(runner.name, 'rvisor-modal-'))
         run: |
           # A test that needs KVM skips, and so passes, when it cannot open the device. The runner
           # is single-use and its user already has sudo.
