@@ -447,7 +447,7 @@ where
     }
     if data_worker_socket.is_some() && job_id.is_none() && (image.is_some() || run_elf.is_some()) {
         return Err(
-            "`--data-worker-socket` requires `--job-id <shard>:<sequence>` (with `--image`, together with `--pager-socket`)"
+            "`--data-worker-socket` requires `--job-id <job_id>` (with `--image`, together with `--pager-socket`)"
                 .into(),
         );
     }
@@ -887,7 +887,7 @@ pub fn usage_text() -> &'static str {
      --volume <volume-id>,<guest-path>[,ro] mounts a shared volume over --pager-socket (repeatable;\n\
      <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
      --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
-     --data-worker-socket in direct mode (--run, --image) requires --job-id: the relay refuses job 0:0\n\
+     --data-worker-socket in direct mode (--run, --image) requires --job-id: the relay refuses the zero job id\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -1573,7 +1573,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=3:42",
+            "--job-id=job-001g00000000001a",
             "--data-worker-socket=/tmp/wd.sock",
         ])
         .unwrap() else {
@@ -1598,7 +1598,7 @@ mod tests {
             "--run",
             "/bin/guest",
             "--job-id",
-            "3:42",
+            "job-001g00000000001a",
             "--data-worker-socket",
             "/tmp/worker-data.sock",
             "--data-namespace",
