@@ -1,4 +1,4 @@
-name: mm_range_piece on the hosted arm64 runner (temporary branch, never merged)
+name: ring_spin on the hosted arm64 runner (temporary branch, never merged)
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ env:
 
 jobs:
   bench:
-    name: mm_range_piece at main dbd4af9f (arm64 runner sample ${{ matrix.sample }})
+    name: ring_spin at main 14af301a (arm64 runner sample ${{ matrix.sample }})
     runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     timeout-minutes: 45
     strategy:
@@ -25,7 +25,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dbd4af9f2a6dc638bcbdc56aea582d3be37f6793
+          ref: 14af301a064f8d1010e3ff548ded8d458d716dba
 
       - name: Read pinned Rust toolchain from rust-toolchain.toml
         id: toolchain
@@ -61,15 +61,15 @@ jobs:
           git rev-parse HEAD
 
       - name: Build the benchmark
-        run: cargo bench -p rvisor-kernel-platform --bench mm_range_piece --no-run
+        run: cargo bench -p rvisor-worker-data --bench ring_spin --no-run
 
-      - name: Three invocations back to back
+      - name: Two invocations back to back
         run: |
           set -u
-          for i in 1 2 3; do
+          for i in 1 2; do
             echo "=== invocation $i: load average: $(cat /proc/loadavg)"
             start=$(date +%s)
-            cargo bench -p rvisor-kernel-platform --bench mm_range_piece
+            cargo bench -p rvisor-worker-data --bench ring_spin
             echo "=== invocation $i: exit=$? seconds=$(( $(date +%s) - start ))"
           done
           echo "=== end: load average: $(cat /proc/loadavg)"
