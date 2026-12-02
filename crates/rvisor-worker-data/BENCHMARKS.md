@@ -341,7 +341,7 @@ cargo bench -p rvisor-worker-data --bench ring_spin -- --compare-defaults --roun
 - **(a) The spin itself:** how long `RingConsumer::pop_blocking` spins on an empty ring before it sleeps, for iteration counts and for time bounds.
 - **(b) A request the relay answers from memory:** `WardenDataClient::ring_append` of 64 bytes to an in-process `WorkerDataDaemon` over a ring pair, with 1 to 32 clients on their own connections. (b1) gives both sides the same bound; (b2) gives them different ones.
 - **(c) The same-worker queue:** a blocking `get` on `LocalShmQueueConsumer`, with a producer that puts one message every 10 µs, 100 µs, 1 ms or 10 ms.
-- **(d) A request the relay forwards upstream:** `OP_UPSTREAM_RELAY` to a stand-in that sleeps for a fixed time and answers. There is no data service and no network behind it. The relay's own spin is zero in these rows.
+- **(d) A request the relay forwards upstream:** `OP_UPSTREAM_RELAY` to a stand-in that sleeps for a fixed time and answers. There is no data service and no network behind it. The relay's own spin is zero in these rows. The delay is what the stand-in asks its sleep for; how long the sleep lasts is the host's, so a row's label is nominal (here a 250 µs row has a median round near 490 µs).
 - **The comparison** runs old and new defaults side by side in the same rounds. For (d) it adds two variants over the raw frames, one with no receive spin and one with a 20 µs spin on both halves, to tell the receive spin's effect from `WardenDataClient`'s.
 
 CPU per request is thread CPU time from `/proc/self/task/*/sched`. `wake` is the share of receives that slept. In the comparison's (d) table, `slow` counts the rounds whose median is at least 1.2 times the median round's.
@@ -349,7 +349,7 @@ CPU per request is thread CPU time from `/proc/self/task/*/sched`. `wake` is the
 ### Decided
 
 1. **The relay daemon and the warden client bound their spin by time, 20 µs, where they counted 1024 iterations.** On this host the two are the same: one iteration lasts 17 to 18 ns, so 1024 last 17.8 to 18.7 µs, and the comparison's (b) rows overlap in every column at every client count. A time bound does not change with what a pause costs on the CPU, which a count does. That is the reason for the change, and this host cannot show it: arm64 was not measured.
-   - Both sides have to spin (b2): with either at zero, one client makes 176,000 to 234,000 requests a second against 718,000 to 1,090,000, and the side that still spins burns 4.2 to 5.5 µs of CPU a request against 0.9 to 1.1.
+   - Both sides have to spin (b2): with either at zero, one client makes 176,000 to 234,000 requests a second against 718,000 to 1,090,000 for the `1024/1024` and `20us/20us` pairs, and the side that still spins burns 4.2 to 5.5 µs of CPU a request against 0.9 to 1.1.
    - A shorter bound costs tail latency under load (b1, 32 clients): the per-run p99 medians are 10.8 to 14.5 µs for 1024 iterations, 4096 iterations, 20 µs and 50 µs, and 18.9 to 21.3 µs for 256 iterations and 5 µs. One round of fifteen at 20 µs reached 36.6 µs.
    - A longer one buys nothing here: 4096 iterations and 50 µs overlap with 1024 and 20 µs in every row of (b1).
 2. **The same-worker queue's default count goes from 4096 to 1024.** A message every 10 µs is caught while spinning either way (median 0.40 and 0.41 µs; at most 0.2 % of receives sleep). At 1 ms and 10 ms both sleep on every message, the medians overlap, and the consumer's CPU per message falls from 92 [89 to 103] to 36 [35 to 41] µs and from 97 [94 to 107] to 40 [38 to 45].
@@ -361,7 +361,7 @@ CPU per request is thread CPU time from `/proc/self/task/*/sched`. `wake` is the
 
 ### Not measured
 
-- **arm64.** Part (a) says in seconds what 1024 iterations last there, which is what decides whether the count was ever right on that architecture.
+- **arm64.** Part (a) says in seconds what 1024 iterations last there, which is what decides whether the count was ever right on that architecture. The same-worker queue's default stays a count (decision 2), so on arm64 it is the one default of the three whose length the CPU decides.
 - **A real upstream.** The stand-in sleeps; a data service over a network was not run, and neither was a quiet or pinned host, which is what the slow mode in (d) needs to be settled.
 - Many wardens against one relay beyond 32 connections in one process.
 - The queue rows in the first section of this file were measured with 4096 iterations and were not run again.

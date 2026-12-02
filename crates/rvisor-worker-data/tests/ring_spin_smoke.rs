@@ -43,6 +43,21 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Answers after `0`, as an upstream a network away would.
+struct SlowUpstream(Duration);
+
+impl UpstreamDataRelay for SlowUpstream {
+    fn forward(
+        &self,
+        _job_id: JobId,
+        _object_id: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, WorkerDataError> {
+        std::thread::sleep(self.0);
+        Ok(payload.to_vec())
+    }
+}
+
 struct EchoUpstream;
 
 impl UpstreamDataRelay for EchoUpstream {
@@ -71,8 +86,11 @@ fn spin_policy_defaults_and_upstream_restore() {
         WorkerDataConfig::default().ring_spin_policy,
         SpinPolicy::Duration(DEFAULT_DATA_SPIN_BUDGET)
     );
-    let default_cli = parse_cli_args(&["--listen".into(), "unix:///tmp/unused.sock".into()])
-        .expect("parse default cli");
+    let default_cli = parse_cli_args(&[
+        "--listen".into(),
+        "unix:///nonexistent/ring-spin.sock".into(),
+    ])
+    .expect("parse default cli");
     match default_cli {
         CliParseOutcome::Run(cli) => {
             assert_eq!(
@@ -84,7 +102,7 @@ fn spin_policy_defaults_and_upstream_restore() {
     }
     let explicit_cli = parse_cli_args(&[
         "--listen".into(),
-        "unix:///tmp/unused.sock".into(),
+        "unix:///nonexistent/ring-spin.sock".into(),
         "--spin-iters".into(),
         "256".into(),
     ])
@@ -142,6 +160,33 @@ fn spin_policy_defaults_and_upstream_restore() {
         .upstream_relay(7, b"custom")
         .expect("upstream custom ok");
     assert_eq!(client.spin_policy(), (custom, custom));
+
+    client.close();
+    handle.shutdown();
+}
+
+/// Decision 3 of the `ring_spin` record: the warden does not spin for a forwarded reply. With a
+/// budget of a second and an upstream a millisecond away, a client that spun would never sleep.
+#[test]
+fn a_forwarded_request_sleeps_for_its_reply_whatever_the_clients_budget() {
+    let dir = TempDirGuard::new("ring-spin-forward-sleeps");
+    let sock = dir.0.join("relay.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .expect("create daemon")
+        .with_upstream_relay(Arc::new(SlowUpstream(Duration::from_millis(1))));
+    let handle = daemon.start_unix(&sock).expect("start unix daemon");
+
+    let mut client = WardenDataClient::connect_unix(&sock, JobId::new(0, 1)).expect("connect unix");
+    client.set_spin_policy(SpinPolicy::Duration(Duration::from_secs(1)));
+    let before = client.rx_wake_count();
+    for _ in 0..5 {
+        assert_eq!(client.upstream_relay(7, b"x").expect("forwarded"), b"x");
+    }
+    assert!(
+        client.rx_wake_count() - before >= 5,
+        "slept {} times for 5 forwarded replies",
+        client.rx_wake_count() - before
+    );
 
     client.close();
     handle.shutdown();

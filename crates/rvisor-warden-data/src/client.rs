@@ -215,6 +215,11 @@ impl WardenDataClient {
         )
     }
 
+    /// How many times this client slept in the kernel for a reply.
+    pub fn rx_wake_count(&self) -> u64 {
+        self.endpoint.rx().wake_count()
+    }
+
     /// Override the pre-sleep [`SpinPolicy`] on both halves of this client's ring endpoint.
     pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
         self.endpoint.tx_mut().set_spin_policy(policy);
