@@ -356,6 +356,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         worker_id: 42,
         identity: "fn-actuator-e2e-worker".into(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(1),
         total_cpu_millis: 16_000,

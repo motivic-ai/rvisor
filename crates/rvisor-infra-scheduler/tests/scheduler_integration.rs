@@ -165,6 +165,7 @@ fn join_worker(
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe,
         }),
         1,
@@ -687,6 +688,7 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
             max_protocol_version: 100,
             identity: "future-worker".into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: default_probe(HostArch::Arm64, false),
         }),
         1,
@@ -3261,5 +3263,104 @@ fn scheduler_sets_placed_at_unix_ms_and_forwards_environment_and_mesh_ids() {
     );
 
     drop(w);
+    drop(sched);
+}
+
+#[test]
+fn join_tunnel_addr_is_carried_to_summaries_and_invalid_values_are_refused() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    // 1. Unparseable, unspecified-IP, and port-0 tunnel_addr values are refused cleanly
+    //    without sending JoinResponse or registering the worker.
+    for (idx, bad) in [
+        "not-a-socket-addr",
+        "worker.local:45000",
+        "10.0.0.1",
+        "0.0.0.0:45000",
+        "[::]:45000",
+        "[::ffff:0.0.0.0]:45000",
+        "10.0.0.1:0",
+        "[fd00::1]:0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut s = TcpStream::connect(sched.local_addr()).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_frame(
+            &mut s,
+            &WorkerMessage::JoinRequest(JoinRequest {
+                min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                identity: format!("bad-tunnel-{idx}"),
+                listen_addr: "127.0.0.1:41000".into(),
+                tunnel_addr: bad.into(),
+                probe: default_probe(HostArch::X86_64, false),
+            }),
+            1,
+        );
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            s.read(&mut byte).unwrap_or(0),
+            0,
+            "invalid tunnel_addr {bad:?} must close stream without JoinResponse"
+        );
+        assert_eq!(
+            sched.worker_count(),
+            0,
+            "invalid tunnel_addr {bad:?} must not register a worker"
+        );
+    }
+
+    // 2. Empty, valid IPv4, and valid IPv6 tunnel_addr values join and propagate into
+    //    both scheduler summaries and the log server worker directory.
+    let mut conns = Vec::new();
+    let expected = [
+        ("tunnel-empty", ""),
+        ("tunnel-v4", "10.0.0.7:45000"),
+        ("tunnel-v6", "[fd00::7]:45000"),
+    ];
+    for (id, tunnel_addr) in expected {
+        let mut s = TcpStream::connect(sched.local_addr()).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        send_frame(
+            &mut s,
+            &WorkerMessage::JoinRequest(JoinRequest {
+                min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                identity: id.into(),
+                listen_addr: "127.0.0.1:41001".into(),
+                tunnel_addr: tunnel_addr.into(),
+                probe: default_probe(HostArch::X86_64, false),
+            }),
+            1,
+        );
+        match read_frame(&mut s) {
+            WorkerMessage::JoinResponse(_) => {}
+            other => panic!("expected JoinResponse for {id}, got {other:?}"),
+        }
+        conns.push(s);
+    }
+
+    wait_for_worker_count(&sched, 3, Duration::from_secs(2));
+    for (id, want) in expected {
+        let sched_w = sched
+            .workers()
+            .into_iter()
+            .find(|w| w.identity == id)
+            .expect("worker in scheduler summaries");
+        assert_eq!(sched_w.tunnel_addr, want);
+
+        let log_w = shared_log
+            .list_workers()
+            .into_iter()
+            .find(|w| w.identity == id)
+            .expect("worker in log directory");
+        assert_eq!(log_w.tunnel_addr, want);
+    }
+
+    drop(conns);
     drop(sched);
 }

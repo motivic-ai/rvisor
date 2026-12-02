@@ -77,6 +77,7 @@ fn join_at(
         max_protocol_version,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe,
     });
     stream.write_all(&join.encode_frame(1).unwrap()).unwrap();

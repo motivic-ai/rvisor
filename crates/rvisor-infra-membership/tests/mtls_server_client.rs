@@ -88,6 +88,7 @@ fn sample_join_request(identity: &str, listen_addr: &str) -> JoinRequest {
         max_protocol_version: 1,
         identity: identity.to_owned(),
         listen_addr: listen_addr.to_owned(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [0x11; 32],

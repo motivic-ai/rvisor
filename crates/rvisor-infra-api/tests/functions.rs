@@ -1225,6 +1225,7 @@ impl ReplicaHarness {
             worker_id: 42,
             identity: "fn-worker-42".into(),
             listen_addr: worker.addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(7),
             total_cpu_millis: 16_000,

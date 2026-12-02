@@ -159,6 +159,10 @@ pub struct JoinRequest {
     pub max_protocol_version: u16,
     pub identity: String,
     pub listen_addr: String,
+    /// UDP address (`ip:port`) other workers' switches send tunnelled sandbox traffic to,
+    /// or empty if this worker has no tunnel. Stored by membership and the scheduler and
+    /// read by the API and peer-directory consumers.
+    pub tunnel_addr: String,
     pub probe: HostProbe,
 }
 
@@ -753,6 +757,7 @@ impl WorkerMessage {
                 put_u16(&mut payload, m.max_protocol_version);
                 put_str(&mut payload, &m.identity)?;
                 put_str(&mut payload, &m.listen_addr)?;
+                put_str(&mut payload, &m.tunnel_addr)?;
                 payload.push(m.probe.arch as u8);
                 payload.extend_from_slice(&m.probe.cpu_feature_fingerprint);
                 put_u32(&mut payload, m.probe.total_memory_mib);
@@ -1137,6 +1142,7 @@ impl WorkerMessage {
                 let max_protocol_version = cur.get_u16()?;
                 let identity = cur.get_str("join_request.identity")?;
                 let listen_addr = cur.get_str("join_request.listen_addr")?;
+                let tunnel_addr = cur.get_str("join_request.tunnel_addr")?;
                 let arch = match cur.get_u8()? {
                     1 => HostArch::Arm64,
                     2 => HostArch::X86_64,
@@ -1190,6 +1196,7 @@ impl WorkerMessage {
                     max_protocol_version,
                     identity,
                     listen_addr,
+                    tunnel_addr,
                     probe: HostProbe {
                         arch,
                         cpu_feature_fingerprint,

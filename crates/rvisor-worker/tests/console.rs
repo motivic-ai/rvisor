@@ -1077,6 +1077,7 @@ fn api_stack_on(w: &Worker, log: SharedShardLog, peer_key: Option<&[u8]>) -> Api
         worker_id: WORKER_ID,
         identity: "w".into(),
         listen_addr: w.listen.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LEASE,
         total_cpu_millis: 8000,

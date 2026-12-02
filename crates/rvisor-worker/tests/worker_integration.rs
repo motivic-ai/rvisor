@@ -2760,9 +2760,14 @@ fn net_tunnel_socket_is_bound_before_join_request() {
 
     let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
     let (hdr, msg) = read_worker_frame(&mut conn);
-    assert!(
-        matches!(msg, WorkerMessage::JoinRequest(_)),
-        "expected JoinRequest, got {msg:?}"
+    let req = match msg {
+        WorkerMessage::JoinRequest(req) => req,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    assert_eq!(
+        req.tunnel_addr,
+        tunnel_addr.to_string(),
+        "JoinRequest must carry the bound tunnel address"
     );
 
     // At the moment the scheduler receives JoinRequest (before JoinResponse is sent),
@@ -2847,4 +2852,137 @@ fn net_tunnel_bind_failure_exits_before_attempting_join() {
     );
 
     drop(occupied);
+}
+
+#[test]
+fn join_request_carries_ephemeral_tunnel_addr_with_real_port() {
+    let tmp = TempDir::new("rvisor-net-ephemeral-tunnel-join");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let cp = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    let cp_addr = cp.local_addr().unwrap();
+
+    let child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-worker"))
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--journal-dir")
+            .arg(&journal_dir)
+            .arg("--net")
+            .arg("--net-tunnel-bind")
+            .arg("127.0.0.1:0"),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
+    let (hdr, msg) = read_worker_frame(&mut conn);
+    let req = match msg {
+        WorkerMessage::JoinRequest(req) => req,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    let parsed: SocketAddr = req
+        .tunnel_addr
+        .parse()
+        .expect("tunnel_addr must parse as a SocketAddr");
+    assert_eq!(
+        parsed.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+    assert_ne!(
+        parsed.port(),
+        0,
+        "JoinRequest must carry the OS-assigned tunnel port, not 0"
+    );
+
+    let bind_err = UdpSocket::bind(parsed)
+        .expect_err("reported tunnel_addr must be actively bound by the worker");
+    assert_eq!(bind_err.kind(), ErrorKind::AddrInUse);
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            worker_id: 72,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x44; 32],
+            telemetry_interval_ms: 500,
+        }),
+        hdr.correlation_id,
+    );
+
+    drop(conn);
+    let output = child.wait_with_output();
+    assert!(
+        output.status.success(),
+        "worker should exit cleanly on CP EOF: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn join_request_has_empty_tunnel_addr_without_net() {
+    let tmp = TempDir::new("rvisor-no-net-tunnel-join");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let cp = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    let cp_addr = cp.local_addr().unwrap();
+
+    let child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-worker"))
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--journal-dir")
+            .arg(&journal_dir),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
+    let (hdr, msg) = read_worker_frame(&mut conn);
+    let req = match msg {
+        WorkerMessage::JoinRequest(req) => req,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    assert!(
+        req.tunnel_addr.is_empty(),
+        "without --net JoinRequest::tunnel_addr must be empty, got {:?}",
+        req.tunnel_addr
+    );
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            worker_id: 73,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x55; 32],
+            telemetry_interval_ms: 500,
+        }),
+        hdr.correlation_id,
+    );
+
+    drop(conn);
+    let output = child.wait_with_output();
+    assert!(
+        output.status.success(),
+        "worker should exit cleanly on CP EOF: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

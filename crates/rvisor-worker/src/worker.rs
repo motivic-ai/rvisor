@@ -2179,11 +2179,16 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     // Anchor lease grant time BEFORE sending JoinRequest so network RTT never
     // shifts the worker fence past the control plane's grant window.
     let join_start = Instant::now();
+    let tunnel_addr = bound_net
+        .as_ref()
+        .map(|net| net.tunnel_addr().to_string())
+        .unwrap_or_default();
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity,
         listen_addr: bound_addr.to_string(),
+        tunnel_addr,
         probe: probe.clone(),
     });
     // Frame `JoinRequest` at `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `gpu_classes`

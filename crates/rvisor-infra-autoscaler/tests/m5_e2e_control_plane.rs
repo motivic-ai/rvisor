@@ -978,6 +978,7 @@ fn make_join_request(
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: format!("127.0.0.1:{port}"),
+        tunnel_addr: String::new(),
         probe: make_probe(reclaimable, cpu_millis, mem_mib, 0x42),
     }
 }

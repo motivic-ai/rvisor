@@ -333,6 +333,7 @@ impl BenchMockWorker {
             worker_id: BENCH_WORKER_ID,
             identity: "bench-fn-store-worker".into(),
             listen_addr: addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(1),
             total_cpu_millis: 64_000,

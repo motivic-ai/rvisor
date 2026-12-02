@@ -158,6 +158,7 @@ fn join(sched: &SchedulerServer, identity: &str, reclaimable: bool) -> (TcpStrea
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: probe(reclaimable),
         }),
         1,

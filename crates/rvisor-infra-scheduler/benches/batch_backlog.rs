@@ -108,6 +108,7 @@ fn join_worker(sched: &SchedulerServer, idx: usize, spawned: Arc<AtomicU64>) -> 
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: format!("bench-worker-{idx}"),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe,
     });
     stream

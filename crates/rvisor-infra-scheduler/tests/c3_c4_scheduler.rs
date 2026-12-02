@@ -146,6 +146,7 @@ fn join_mock_worker(
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [0x11; 32],

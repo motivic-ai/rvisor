@@ -2631,12 +2631,17 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
         let mut out = String::new();
         for w in &workers {
             let w_state = if w.draining { "draining" } else { "ready" };
+            let _ = write!(
+                out,
+                "worker_id={} state={} endpoint={}",
+                w.worker_id, w_state, w.listen_addr
+            );
+            if !w.tunnel_addr.is_empty() {
+                let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
+            }
             let _ = writeln!(
                 out,
-                "worker_id={} state={} endpoint={} arch={} active_jobs={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
-                w.worker_id,
-                w_state,
-                w.listen_addr,
+                " arch={} active_jobs={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
                 host_arch_str(w.arch),
                 w.active_jobs,
                 w.lease_term.0,
@@ -2665,12 +2670,17 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
         let mut out = String::new();
         for w in &workers {
             let w_state = if w.draining { "draining" } else { "ready" };
+            let _ = write!(
+                out,
+                "worker_id={} state={} endpoint={}",
+                w.worker_id, w_state, w.listen_addr
+            );
+            if !w.tunnel_addr.is_empty() {
+                let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
+            }
             let _ = writeln!(
                 out,
-                "worker_id={} state={} endpoint={} arch={} active_jobs={} lease_term={} identity={}",
-                w.worker_id,
-                w_state,
-                w.listen_addr,
+                " arch={} active_jobs={} lease_term={} identity={}",
                 host_arch_str(w.arch),
                 w.active_jobs,
                 w.lease_term.0,
@@ -3718,6 +3728,12 @@ pub(crate) fn membership_worker_to_json(w: &MembershipWorkerView) -> JsonValue {
     if !w.listen_addr.is_empty() {
         obj.insert("endpoint".into(), JsonValue::from(w.listen_addr.as_str()));
     }
+    if !w.tunnel_addr.is_empty() {
+        obj.insert(
+            "tunnel_addr".into(),
+            JsonValue::from(w.tunnel_addr.as_str()),
+        );
+    }
     obj.insert("arch".into(), JsonValue::from(host_arch_str(w.arch)));
     obj.insert("lease_term".into(), JsonValue::from(w.lease_term.0));
     obj.insert("draining".into(), JsonValue::from(w.draining));
@@ -3759,6 +3775,12 @@ pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     );
     if !w.listen_addr.is_empty() {
         obj.insert("endpoint".into(), JsonValue::from(w.listen_addr.as_str()));
+    }
+    if !w.tunnel_addr.is_empty() {
+        obj.insert(
+            "tunnel_addr".into(),
+            JsonValue::from(w.tunnel_addr.as_str()),
+        );
     }
     obj.insert("arch".into(), JsonValue::from(host_arch_str(w.arch)));
     obj.insert("reclaimable".into(), JsonValue::from(w.reclaimable));

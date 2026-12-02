@@ -88,8 +88,8 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
 ///
-/// [`SpawnSource::ImageBuild`] (source tag 3), [`ExitReport::result`], and `SpawnItem`'s
-/// `environment_id` and `mesh_ids` (encoded after `tenant_id` from
+/// [`SpawnSource::ImageBuild`] (source tag 3), [`ExitReport::result`], [`JoinRequest::tunnel_addr`],
+/// and `SpawnItem`'s `environment_id` and `mesh_ids` (encoded after `tenant_id` from
 /// [`SPAWN_TENANT_PROTOCOL_VERSION`]) are part of the current layout with no version of their
 /// own; scheduler and workers deploy together.
 ///

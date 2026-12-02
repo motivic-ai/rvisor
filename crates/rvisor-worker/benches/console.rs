@@ -376,6 +376,7 @@ impl Stack {
             worker_id: 11,
             identity: "bench".into(),
             listen_addr: listen.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LEASE,
             total_cpu_millis: 8000,

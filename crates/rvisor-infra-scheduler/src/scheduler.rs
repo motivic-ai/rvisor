@@ -561,6 +561,7 @@ struct WorkerEntry {
     worker_id: WorkerId,
     identity: String,
     listen_addr: String,
+    tunnel_addr: String,
     probe: HostProbe,
     shape_class: ShapeClassId,
     locality: WorkerLocality,
@@ -594,6 +595,7 @@ impl WorkerEntry {
             worker_id: self.worker_id,
             identity: self.identity.clone(),
             listen_addr: self.listen_addr.clone(),
+            tunnel_addr: self.tunnel_addr.clone(),
             arch: self.probe.arch,
             lease_term: self.lease_term,
             total_cpu_millis: self.probe.total_cpu_millis,
@@ -3249,6 +3251,16 @@ fn handle_worker_connection(
         return;
     };
 
+    // 2b. Validate tunnel_addr before registering: non-empty values must parse as a socket
+    //     address with a non-unspecified IP and a non-zero port so peers can send traffic to it.
+    if let Err(msg) = rvisor_infra_membership::validate_tunnel_addr(&join_req.tunnel_addr) {
+        eprintln!(
+            "rvisor-infra-scheduler: refusing worker join (identity={:?}): {msg}",
+            join_req.identity
+        );
+        return;
+    }
+
     // 3. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
     //    WITHOUT publishing to `state.workers` or evicting any older connection yet.
     let (worker_id, lease_term, lease_expires_at) = {
@@ -3358,6 +3370,7 @@ fn handle_worker_connection(
                 worker_id,
                 identity: join_req.identity,
                 listen_addr: join_req.listen_addr,
+                tunnel_addr: join_req.tunnel_addr,
                 probe: join_req.probe,
                 shape_class,
                 locality,
@@ -5080,6 +5093,7 @@ mod tests {
                     worker_id,
                     identity: "w1".into(),
                     listen_addr: addr.to_string(),
+                    tunnel_addr: String::new(),
                     probe,
                     shape_class: DEFAULT_JOIN_SHAPE_CLASS,
                     locality: WorkerLocality::default(),
@@ -5211,5 +5225,32 @@ mod tests {
         // Empty result vector (0 of 3) and truncated result vector (1 of 3).
         run_case(0);
         run_case(1);
+    }
+
+    #[test]
+    fn validate_tunnel_addr_rejects_unusable_addresses_naming_field() {
+        for good in ["", "127.0.0.1:45000", "10.0.0.7:45000", "[fd00::7]:45000"] {
+            assert!(
+                rvisor_infra_membership::validate_tunnel_addr(good).is_ok(),
+                "expected {good:?} to be valid"
+            );
+        }
+        for bad in [
+            "not-an-addr",
+            "worker.internal:45000",
+            "10.0.0.7",
+            "0.0.0.0:45000",
+            "[::]:45000",
+            "[::ffff:0.0.0.0]:45000",
+            "10.0.0.7:0",
+            "[fd00::7]:0",
+        ] {
+            let err = rvisor_infra_membership::validate_tunnel_addr(bad)
+                .expect_err("unusable tunnel_addr must be refused");
+            assert!(
+                err.contains("tunnel_addr"),
+                "error for {bad:?} must name tunnel_addr, got {err:?}"
+            );
+        }
     }
 }

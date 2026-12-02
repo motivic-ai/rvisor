@@ -146,6 +146,7 @@ fn join_worker(addr: SocketAddr, identity: &str, probe: HostProbe) -> (TcpStream
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe,
     });
     send_frame(&mut stream, &join, 1);

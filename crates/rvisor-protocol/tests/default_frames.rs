@@ -30,6 +30,7 @@ fn join() -> JoinRequest {
         max_protocol_version: 2,
         identity: "worker-a".into(),
         listen_addr: "127.0.0.1:41234".into(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [0x33; 32],

@@ -1246,6 +1246,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: config.identity.clone(),
         listen_addr: bound_listen.clone(),
+        tunnel_addr: String::new(),
         probe: config.host_probe(),
     });
     write_frame(&mut stream, 1, &join_req).map_err(|e| format!("send JoinRequest: {e}"))?;

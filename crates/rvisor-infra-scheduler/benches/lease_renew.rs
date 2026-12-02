@@ -122,6 +122,7 @@ fn run(arm: Arm, trial: usize) -> (Vec<Duration>, Duration) {
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: "bench".into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [0x11; 32],

@@ -1289,6 +1289,7 @@ fn start_api(w: &Worker, log: SharedShardLog, peer_key: Option<&[u8]>) -> (ApiSe
         worker_id: WORKER_ID,
         identity: "w".into(),
         listen_addr: w.listen.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LEASE,
         total_cpu_millis: 8000,

@@ -319,6 +319,7 @@ fn start_three_shards(
                 worker_id: 77,
                 identity: "worker-77".into(),
                 listen_addr: w_addr.to_string(),
+                tunnel_addr: String::new(),
                 arch: HostArch::X86_64,
                 lease_term: LeaseTerm(5),
                 total_cpu_millis: 16_000,

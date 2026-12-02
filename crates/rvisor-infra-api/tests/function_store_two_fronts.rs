@@ -616,6 +616,7 @@ impl AutoMockWorker {
             worker_id: WORKER_ID,
             identity: "two-fronts-worker".into(),
             listen_addr: addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(1),
             total_cpu_millis: 64_000,

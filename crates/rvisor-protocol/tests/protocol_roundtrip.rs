@@ -3,18 +3,18 @@
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
-    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
-    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT,
-    MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch,
-    PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason,
-    SPAWN_BARE_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
-    TerminateRequest, TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-    WardenTerminate, WireError, WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id,
-    is_supported_record_version, is_supported_version, negotiate_protocol_version,
-    validate_mesh_ids,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, GpuClass, GpuSlotClass,
+    HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JobCreateRequest, JobId, JobKind,
+    JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
+    MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MIN_SUPPORTED_PROTOCOL_VERSION,
+    MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
+    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
+    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
+    WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id, is_supported_record_version,
+    is_supported_version, negotiate_protocol_version, validate_mesh_ids,
 };
 
 #[test]
@@ -866,6 +866,7 @@ fn worker_and_warden_messages_roundtrip() {
             max_protocol_version: PROTOCOL_VERSION,
             identity: "worker-a".into(),
             listen_addr: "127.0.0.1:41234".into(),
+            tunnel_addr: "10.0.0.7:45000".into(),
             probe: HostProbe {
                 arch: HostArch::Arm64,
                 cpu_feature_fingerprint: [0x33; 32],
@@ -2467,4 +2468,130 @@ fn golden_bytes_for_fully_populated_v2_records() {
     ];
     assert_eq!(exit.encode().unwrap(), expected_exit);
     assert_eq!(ExitRecord::decode(&expected_exit).unwrap(), exit);
+}
+
+#[test]
+fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
+    let base_probe = |gpu_classes: Vec<GpuSlotClass>| HostProbe {
+        arch: HostArch::X86_64,
+        cpu_feature_fingerprint: [0x33; 32],
+        total_memory_mib: 16384,
+        total_cpu_millis: 8000,
+        has_kvm: true,
+        reclaimable: false,
+        reclaim_notice_ms: 0,
+        gpu_count: u16::try_from(gpu_classes.len()).unwrap(),
+        kernel_major: 6,
+        kernel_minor: 18,
+        page_size_bytes: 4096,
+        user_va_bits: 47,
+        warden_build_digest: [0x44; 32],
+        gpu_classes,
+    };
+
+    // Round-trip across every join frame version (1..=3 and JOIN_GPU_CLASSES_VERSION = 4)
+    // for empty, IPv4, and IPv6 tunnel_addr values.
+    for version in [
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        DEFAULT_FRAME_VERSION,
+        PROTOCOL_VERSION,
+        JOIN_GPU_CLASSES_VERSION,
+    ] {
+        for tunnel_addr in ["", "10.20.0.7:45000", "[fd00::7]:45000"] {
+            let gpu_classes = if version >= JOIN_GPU_CLASSES_VERSION {
+                vec![GpuSlotClass {
+                    class: GpuClass {
+                        pci_vendor_id: 0x10de,
+                        pci_device_id: 0x2330,
+                        memory_mib: 81_920,
+                        driver_version: "580.105.08".into(),
+                        mig_profile: String::new(),
+                    },
+                    model: "NVIDIA H100".into(),
+                    count: 1,
+                }]
+            } else {
+                Vec::new()
+            };
+            let msg = WorkerMessage::JoinRequest(JoinRequest {
+                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
+                identity: "worker-tunnel".into(),
+                listen_addr: "10.20.0.7:41234".into(),
+                tunnel_addr: tunnel_addr.into(),
+                probe: base_probe(gpu_classes),
+            });
+            let frame = msg
+                .encode_frame_with_version(version, 99)
+                .expect("encode join frame");
+            let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode join frame");
+            assert_eq!(hdr.version, version);
+            assert_eq!(hdr.correlation_id, 99);
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    // Truncation at every byte offset of the payload fails with BufferTooShort.
+    let sample = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "worker-trunc".into(),
+        listen_addr: "10.20.0.7:41234".into(),
+        tunnel_addr: "10.20.0.7:45000".into(),
+        probe: base_probe(Vec::new()),
+    });
+    let frame = sample.encode_frame(1).expect("encode sample");
+    let header_len = FrameHeader::WIRE_LEN;
+    let payload = &frame[header_len..];
+    for cut in 0..payload.len() {
+        let mut truncated = frame[..header_len + cut].to_vec();
+        truncated[8..12].copy_from_slice(&(cut as u32).to_le_bytes());
+        assert!(
+            matches!(
+                WorkerMessage::decode_frame(&truncated),
+                Err(WireError::BufferTooShort { .. })
+            ),
+            "expected BufferTooShort at payload cut {cut}"
+        );
+    }
+
+    // Invalid UTF-8 bytes inside tunnel_addr are rejected with the field name.
+    let mut bad_utf8 = frame.clone();
+    // Payload layout: min(2) + max(2) + identity(2 + 12) + listen_addr(2 + 15) + tunnel_len(2) + tunnel_bytes
+    let tunnel_bytes_offset = header_len + 2 + 2 + (2 + 12) + (2 + 15) + 2;
+    assert_eq!(
+        &bad_utf8[tunnel_bytes_offset..tunnel_bytes_offset + 15],
+        b"10.20.0.7:45000"
+    );
+    bad_utf8[tunnel_bytes_offset] = 0xff;
+    assert_eq!(
+        WorkerMessage::decode_frame(&bad_utf8),
+        Err(WireError::InvalidField("join_request.tunnel_addr"))
+    );
+
+    // String length bounds match listen_addr (u16::MAX accepted, u16::MAX + 1 rejected).
+    let max_len_join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "w".into(),
+        listen_addr: "127.0.0.1:4000".into(),
+        tunnel_addr: "a".repeat(u16::MAX as usize),
+        probe: base_probe(Vec::new()),
+    });
+    let max_frame = max_len_join.encode_frame(2).expect("u16::MAX must encode");
+    let (_, decoded) = WorkerMessage::decode_frame(&max_frame).expect("u16::MAX must decode");
+    assert_eq!(decoded, max_len_join);
+
+    let over_len_join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "w".into(),
+        listen_addr: "127.0.0.1:4000".into(),
+        tunnel_addr: "a".repeat(u16::MAX as usize + 1),
+        probe: base_probe(Vec::new()),
+    });
+    assert_eq!(
+        over_len_join.encode_frame(3),
+        Err(WireError::InvalidField("string_len"))
+    );
 }

@@ -578,6 +578,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w-cpu".into(),
         listen_addr: "127.0.0.1:9000".into(),
+        tunnel_addr: String::new(),
         probe: probe_no_gpu,
     });
     let frame_v1 = join_v1
@@ -626,6 +627,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w-gpu".into(),
         listen_addr: "127.0.0.1:9001".into(),
+        tunnel_addr: String::new(),
         probe: probe_with_gpu,
     });
     let frame_v4 = join_v4
