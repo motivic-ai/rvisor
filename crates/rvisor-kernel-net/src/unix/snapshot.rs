@@ -791,6 +791,9 @@ fn decode_unix_sol_options(cur: &mut Cursor<'_>) -> Result<SocketOptions, Snapsh
         ));
     }
     let last_error = cur.read_i32()?;
+    if last_error < 0 {
+        return Err(SnapshotError::InvalidData("invalid Unix socket SO_ERROR"));
+    }
     Ok(SocketOptions {
         reuse_addr: (flags & UNIX_OPT_REUSE_ADDR) != 0,
         reuse_port: (flags & UNIX_OPT_REUSE_PORT) != 0,
