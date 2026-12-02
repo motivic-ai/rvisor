@@ -747,6 +747,7 @@ impl Worker {
             inherit_warden_stdout: std::env::var_os("RVISOR_M6_DEMO1_GUEST_STDOUT").is_some(),
             peer_key_file: None,
             net,
+            vivid: None,
             spec_validator: None,
             snapshot_committed_hook: None,
             cgroup_root: None,

@@ -550,7 +550,9 @@ mod linux {
         .map(|(tree, _, store)| (tree, store.0))?;
 
         let cache = BaseDiskCache::new(dir.path.join("base"));
-        let base_path = cache.path_for(tree.root_blob()).map_err(|e| text(&e))?;
+        let base_path = cache
+            .path_for(tree.root_blob(), tree.total_size())
+            .map_err(|e| text(&e))?;
         let ensure = |tree: &ExtentTree| {
             cache
                 .ensure(tree.root_blob(), tree, &mut StoreSource(&store))
@@ -696,7 +698,7 @@ mod linux {
         )
         .map(|(tree, _, _)| tree)?;
         let lower_base = cache
-            .path_for(lower_tree.root_blob())
+            .path_for(lower_tree.root_blob(), lower_tree.total_size())
             .map_err(|e| text(&e))?;
         phase(
             "lower_on_empty_cache",

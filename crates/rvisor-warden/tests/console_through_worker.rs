@@ -204,6 +204,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
+        vivid: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,

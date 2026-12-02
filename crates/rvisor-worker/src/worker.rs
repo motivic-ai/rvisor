@@ -38,7 +38,7 @@ use crate::cgroup::{
     CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN,
     detect_delegated_cgroup_root,
 };
-use crate::cli::WorkerConfig;
+use crate::cli::{VividConfig, WorkerConfig};
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
@@ -796,6 +796,8 @@ pub struct WorkerShared {
     telemetry_interval_ms: u32,
     pool: WardenPool,
     net: Option<WorkerNet>,
+    /// Set when this worker advertises the `vivid` runtime.
+    vivid: Option<VividConfig>,
     data_config: Option<WardenDataConfig>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
@@ -1169,6 +1171,7 @@ impl WorkerShared {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            vivid: None,
             data_config: None,
             snapshot_backend,
             spec_validator: None,
@@ -1466,6 +1469,10 @@ impl WorkerShared {
 
     pub(crate) fn has_data_endpoint(&self) -> bool {
         self.data_config.is_some()
+    }
+
+    pub(crate) fn vivid(&self) -> Option<&VividConfig> {
+        self.vivid.as_ref()
     }
 
     pub(crate) fn warden_data_args(&self, tenant_id: TenantId) -> Vec<String> {
@@ -2097,10 +2104,11 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                let outcome = if active.is_image_build || active.runtime == JobRuntime::Bare {
-                    PreemptionOutcome::Terminate
-                } else {
+                let warden = active.runtime == JobRuntime::Rvisor && !active.is_image_build;
+                let outcome = if warden {
                     PreemptionOutcome::Move
+                } else {
+                    PreemptionOutcome::Terminate
                 };
                 exposure.register_job(active.job_id, initial_bytes, outcome, Instant::now());
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
@@ -2112,8 +2120,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                         control_endpoint: endpoint,
                     },
                 );
-                let is_checkpointable =
-                    !active.is_image_build && !matches!(active.runtime, JobRuntime::Bare);
+                let is_checkpointable = warden;
                 recovered_sandboxes.insert(
                     active.job_id,
                     ActiveSandboxEntry {
@@ -2177,11 +2184,14 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
 
     // 1. Fast host capability probe (off network/DNS).
     let probe_start = Instant::now();
-    let probe = probe_host(&ProbeOptions {
+    let mut probe = probe_host(&ProbeOptions {
         reclaimable: config.reclaimable,
         reclaim_notice_ms: config.reclaim_notice_ms,
         warden_bin: warden_bin.clone(),
     });
+    let tool_dirs: Vec<PathBuf> =
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    let vivid = crate::vivid::advertise(config.vivid.clone(), &mut probe, &tool_dirs);
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
@@ -2585,6 +2595,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
         pool,
         net,
+        vivid,
         data_config,
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
@@ -3306,7 +3317,7 @@ fn process_single_spawn_item(
     leader_term: LeaderTerm,
     lease_term: LeaseTerm,
     item: SpawnItem,
-) -> io::Result<()> {
+) -> io::Result<Option<JoinHandle<()>>> {
     let admission = if let Some(ref validator) = shared.spec_validator {
         // Phase 1: check fencing, tombstones, idempotency, deadline, and draining
         // before performing any spec lookup outside the worker state mutex.
@@ -3441,12 +3452,13 @@ fn process_single_spawn_item(
                 decision: AdmitDecision::Admitted,
             });
             let _ = writer.send(&reply, correlation_id);
-            if let Err(err) = spawn_fresh_supervisor(Arc::clone(shared), *launch_spec) {
-                eprintln!("rvisor-worker: failed to spawn supervisor thread: {err}");
+            match spawn_fresh_supervisor(Arc::clone(shared), *launch_spec) {
+                Ok(handle) => return Ok(Some(handle)),
+                Err(err) => eprintln!("rvisor-worker: failed to spawn supervisor thread: {err}"),
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3468,17 +3480,20 @@ fn admit_fresh_item(
     let bare = matches!(item.source, SpawnSource::Bare { .. });
     let is_image_build = matches!(item.source, SpawnSource::ImageBuild { .. });
     let self_supervised = bare || is_image_build;
-    let gpu_count =
-        u16::from(!self_supervised && shared.gpu_every_job && shared.gpu_broker.is_some());
+    let vivid = item.runtime == JobRuntime::Vivid;
+    // An rvisor sandbox under a warden: the one kind with a pool, a console, a NIC, GPUs
+    // and, so far, a snapshot.
+    let warden = !self_supervised && !vivid;
+    let gpu_count = u16::from(warden && shared.gpu_every_job && shared.gpu_broker.is_some());
     let self_bin = if self_supervised && bare::SUPPORTED {
         env::current_exe().ok()
     } else {
         None
     };
-    let outcome = if self_supervised {
-        PreemptionOutcome::Terminate
-    } else {
+    let outcome = if warden {
         PreemptionOutcome::Move
+    } else {
+        PreemptionOutcome::Terminate
     };
 
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
@@ -3492,11 +3507,11 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
-    } else if bare != (item.runtime == JobRuntime::Bare) {
+    } else if bare != (item.runtime == JobRuntime::Bare) || (is_image_build && vivid) {
         Some(RefusalReason::InvalidSpec)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
         || (self_supervised && self_bin.is_none())
-        || item.runtime == JobRuntime::Vivid
+        || (vivid && shared.vivid.is_none())
     {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
@@ -3532,7 +3547,7 @@ fn admit_fresh_item(
     // GPU jobs, self-supervised jobs (bare and image-build), and data-scoped
     // jobs must never consume an idle pre-started warden (data-scoped jobs
     // carry a per-tenant `--data-namespace` at warden spawn time).
-    let prestarted = if self_supervised || gpu_count > 0 || shared.has_data_endpoint() {
+    let prestarted = if !warden || gpu_count > 0 || shared.has_data_endpoint() {
         None
     } else {
         shared.pool.try_acquire()
@@ -3562,7 +3577,7 @@ fn admit_fresh_item(
     let runtime = if self_supervised {
         JobRuntime::Bare
     } else {
-        JobRuntime::Rvisor
+        item.runtime
     };
     let console = match runtime {
         JobRuntime::Rvisor => match &prestarted {
@@ -3600,7 +3615,7 @@ fn admit_fresh_item(
             control: Arc::clone(&control),
             console: console.clone(),
             tenant_id: item.tenant_id,
-            is_checkpointable: !self_supervised,
+            is_checkpointable: warden,
             has_gpu: gpu_count > 0,
         },
     );
@@ -3623,7 +3638,11 @@ fn admit_fresh_item(
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
-    let job_dir = self_supervised.then(|| bare::job_dir(&exit_journal_path));
+    let job_dir = (!warden).then(|| bare::job_dir(&exit_journal_path));
+    let warden_bin = match &shared.vivid {
+        Some(config) if vivid => config.monitor_bin.clone(),
+        _ => self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+    };
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
@@ -3632,7 +3651,8 @@ fn admit_fresh_item(
         max_warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
-        warden_bin: self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+        runtime,
+        warden_bin,
         job_dir,
         inherit_warden_stdout: shared.inherit_warden_stdout,
         blob_dir: shared.blob_dir.clone(),
@@ -5371,6 +5391,7 @@ mod tests {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            vivid: None,
             data_config: None,
             snapshot_backend: backend,
             spec_validator: None,
@@ -6538,6 +6559,7 @@ mod tests {
             max_warden_protocol_version: PROTOCOL_VERSION,
             socket_path,
             exit_journal_path,
+            runtime: JobRuntime::Bare,
             warden_bin: stub_bin,
             job_dir: Some(bare_job_dir),
             inherit_warden_stdout: false,
@@ -6565,6 +6587,397 @@ mod tests {
 
         let exits = exit_calls.lock().unwrap();
         assert_eq!(*exits, vec![(job_id, attempt.0, epoch)]);
+    }
+
+    fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
+        SpawnItem {
+            request_id: [job_id.sequence as u8; 16],
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(2),
+            source,
+            mode: rvisor_protocol::SpawnMode::Clone,
+            runtime: JobRuntime::Vivid,
+            limits: JobLimits {
+                cpu_millis: 500,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: now_unix_ms() + 60_000,
+            tenant_id: 7,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+        }
+    }
+
+    /// A worker with `vivid` set, a control-plane writer, and the end its replies arrive on.
+    fn vivid_test_worker(
+        tmp: &TestTempDir,
+        vivid: Option<VividConfig>,
+        hooks: Vec<Arc<dyn JobLifecycleHook>>,
+    ) -> (Arc<WorkerShared>, Arc<FrameWriter>, TcpStream) {
+        let mut inner = Arc::try_unwrap(make_test_shared(
+            tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        inner.vivid = vivid;
+        inner.job_lifecycle_hooks = hooks;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
+        (Arc::new(inner), writer, server)
+    }
+
+    fn spawn_one(shared: &Arc<WorkerShared>, writer: &Arc<FrameWriter>, item: SpawnItem) {
+        let batch = SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        };
+        handle_spawn_batch(shared, writer, 9, batch).unwrap();
+    }
+
+    const VIVID_COLD_BOOT: SpawnSource = SpawnSource::ColdBoot { spec: BlobId::ZERO };
+
+    /// What the stand-in monitor does with its start.
+    #[derive(Clone, Copy, PartialEq)]
+    enum MonitorStart {
+        Ready,
+        Refused,
+        /// Keeps answering lease renewals and never says `Ready`.
+        AnswersRenewalsOnly,
+    }
+
+    fn exercise_vivid_launch(
+        source: SpawnSource,
+        monitor: MonitorStart,
+        on_ready: impl FnOnce(&WorkerShared, SpawnItem, rvisor_warden_control::WardenControlMessage),
+    ) -> JournalData {
+        use rvisor_warden_control::{ExitJournal, WardenControlMessage};
+        use std::os::unix::net::UnixListener;
+
+        struct Seen(Arc<Mutex<Vec<JobRuntime>>>);
+        impl JobLifecycleHook for Seen {
+            fn after_spawn(&self, ctx: &JobSpawnContext) -> io::Result<()> {
+                self.0.lock().unwrap().push(ctx.runtime);
+                Ok(())
+            }
+            fn on_exit_committed(&self, _: JobId, _: u32, _: PlacementEpoch) {}
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-vivid-launch");
+        let monitor_bin = tmp.0.join("monitor");
+        crate::vivid::write_script(
+            &monitor_bin,
+            r#"printf '%s\n' "$@" > "$2/argv.tmp" && mv "$2/argv.tmp" "$2/argv"
+exec sleep 20"#,
+        );
+        let runtimes = Arc::new(Mutex::new(Vec::new()));
+        let (mut shared, writer, mut replies) = vivid_test_worker(
+            &tmp,
+            Some(VividConfig {
+                monitor_bin,
+                monitor_args: vec!["--kernel=/boot/vmlinux".into()],
+            }),
+            vec![Arc::new(Seen(Arc::clone(&runtimes)))],
+        );
+
+        Arc::get_mut(&mut shared).unwrap().net =
+            Some(WorkerNet::start(&crate::net::NetConfig::default(), 1, 0, [0; 32]).unwrap());
+        let job_id = JobId::new(3, 41);
+        let mut item = vivid_item(job_id, source);
+        if monitor == MonitorStart::AnswersRenewalsOnly {
+            item.deadline_unix_ms = now_unix_ms() + 800;
+        }
+        let create_deadline = Instant::now() + Duration::from_millis(800);
+        let (socket, journal) = shared.sandbox_paths(job_id, item.attempt, item.epoch);
+        let dir = bare::job_dir(&journal);
+        thread::scope(|scope| {
+            if let Some(handle) =
+                process_single_spawn_item(&shared, &writer, 9, LeaderTerm(1), LeaseTerm(1), item)
+                    .unwrap()
+            {
+                scope.spawn(move || handle.join().unwrap());
+            }
+            let mut reply = || {
+                read_worker_frame(&mut replies)
+                    .unwrap()
+                    .expect("worker reply")
+                    .1
+            };
+            assert!(
+                matches!(reply(), WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted)
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join("argv").exists() {
+                assert!(Instant::now() < deadline, "monitor did not publish argv");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let args: Vec<_> = fs::read_to_string(dir.join("argv"))
+                .unwrap()
+                .lines()
+                .map(PathBuf::from)
+                .collect();
+            assert_eq!(
+                args,
+                [
+                    Path::new("--job-dir"),
+                    &dir,
+                    Path::new("--control-socket"),
+                    &socket,
+                    Path::new("--exit-journal"),
+                    &journal,
+                    Path::new("--kernel=/boot/vmlinux"),
+                ]
+            );
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("accept monitor connection: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let crate::wire::FrameRead::Frame(_, start) = crate::wire::WardenFrameReader::new()
+                .read_next(&mut stream)
+                .unwrap()
+            else {
+                panic!("missing start frame")
+            };
+            let mut try_send = |msg, seq| {
+                crate::wire::write_warden_frame_with_version(
+                    &mut stream,
+                    DEFAULT_FRAME_VERSION,
+                    &msg,
+                    seq,
+                )
+            };
+            if monitor == MonitorStart::AnswersRenewalsOnly {
+                // Renewal answers keep arriving well past the create deadline. The launch
+                // has to fail while they still do, not when the stand-in gives up.
+                let failed = AtomicBool::new(false);
+                let gave_up = AtomicBool::new(false);
+                thread::scope(|acks| {
+                    acks.spawn(|| {
+                        let until = create_deadline + Duration::from_secs(3);
+                        while !failed.load(Ordering::Acquire) {
+                            if Instant::now() >= until {
+                                gave_up.store(true, Ordering::Release);
+                                break;
+                            }
+                            let _ = try_send(WardenControlMessage::RenewLeaseAck, 1);
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    });
+                    let event = reply();
+                    failed.store(true, Ordering::Release);
+                    assert!(
+                        matches!(&event, WorkerMessage::SpawnReadyEvent(ev)
+                            if matches!(&ev.outcome, ReadyOutcome::Failed { message, .. } if message.contains("create deadline"))),
+                        "{event:?}"
+                    );
+                });
+                assert!(
+                    !gave_up.load(Ordering::Acquire),
+                    "the launch outlived its create deadline while renewals were answered"
+                );
+                return;
+            }
+            let mut send = |msg, seq| try_send(msg, seq).unwrap();
+            let record = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                worker_id: 1,
+                attempt: item.attempt,
+                epoch: item.epoch,
+                reason: ExitReason::Exited,
+                exit_code: 42,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            };
+            if monitor == MonitorStart::Refused {
+                ExitJournal::write_atomic(&journal, &record).unwrap();
+                send(
+                    WardenControlMessage::Error {
+                        code: -95,
+                        message: "start refused".into(),
+                    },
+                    1,
+                );
+                assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(&ev.outcome, ReadyOutcome::Failed { code: -95, message } if message == "start refused")));
+            } else {
+                send(WardenControlMessage::Ready, 1);
+                assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(ev.outcome, ReadyOutcome::Ready { .. })));
+                assert_eq!(*runtimes.lock().unwrap(), [JobRuntime::Vivid]);
+                on_ready(&shared, item, start);
+                ExitJournal::write_atomic(&journal, &record).unwrap();
+                send(WardenControlMessage::Exited(record), 2);
+            }
+        });
+        assert!(!dir.exists(), "job directory survived");
+        assert!(!socket.exists(), "socket survived");
+        assert!(!journal.exists(), "exit journal survived");
+        shared.journal.load().unwrap()
+    }
+
+    #[test]
+    fn a_vivid_job_starts_under_the_monitor_and_leaves_nothing_behind() {
+        exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |shared, item, _| {
+            assert_eq!(shared.net().unwrap().attached_sandbox_count(), 0);
+            let state = shared.state.lock().unwrap();
+            let entry = &state.sandboxes[&item.job_id];
+            assert_eq!(entry.record.runtime, JobRuntime::Vivid);
+            assert!(!entry.is_checkpointable && !entry.has_gpu && entry.console.is_none());
+        });
+    }
+
+    #[test]
+    fn vivid_cold_boot_carries_the_remaining_fenced_lease() {
+        exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::Ready,
+            |shared, item, start| {
+                let rvisor_warden_control::WardenControlMessage::StartColdBoot(start) = start
+                else {
+                    panic!("expected StartColdBoot")
+                };
+                assert_eq!(
+                    (start.job_id, start.attempt, start.epoch, start.spec_blob),
+                    (item.job_id, item.attempt, item.epoch, BlobId::ZERO)
+                );
+                let remaining = shared.remaining_fenced_lease_ms();
+                assert!(remaining > 0 && (remaining..=25_000).contains(&start.lease_deadline_ms));
+            },
+        );
+    }
+
+    #[test]
+    fn vivid_manifest_start_carries_the_manifest_spec_and_mode() {
+        let manifest = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [7; 32]);
+        let spec = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [8; 32]);
+        exercise_vivid_launch(
+            SpawnSource::Manifest { manifest, spec },
+            MonitorStart::Ready,
+            |_, item, start| {
+                let rvisor_warden_control::WardenControlMessage::StartFromManifest(start) = start
+                else {
+                    panic!("expected StartFromManifest")
+                };
+                assert_eq!(
+                    (start.job_id, start.manifest, start.spec_blob, start.mode),
+                    (item.job_id, manifest, spec, item.mode)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn vivid_exposure_terminates_a_fresh_job() {
+        exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |shared, item, _| {
+            assert_eq!(
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .exposure
+                    .job_preemption_outcome(item.job_id),
+                Some(PreemptionOutcome::Terminate)
+            );
+        });
+    }
+
+    #[test]
+    fn vivid_failed_start_reports_the_refusal_and_cleans_up() {
+        let data = exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::Refused,
+            |_, _, _| unreachable!(),
+        );
+        assert!(data.active_jobs.is_empty());
+        assert_eq!(data.completed_requests[0].outcome, CompletedOutcome::Failed);
+    }
+
+    #[test]
+    fn a_monitor_that_answers_renewals_is_not_ready_after_the_create_deadline() {
+        let data = exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::AnswersRenewalsOnly,
+            |_, _, _| unreachable!(),
+        );
+        assert!(data.active_jobs.is_empty());
+    }
+
+    #[test]
+    fn vivid_committed_exit_removes_the_monitor_journal() {
+        let data = exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |_, _, _| {});
+        assert!(data.active_jobs.is_empty());
+        assert_eq!(data.exit_outbox.len(), 1);
+        assert_eq!(data.exit_outbox[0].record.exit_code, 42);
+    }
+
+    /// Without a monitor a Vivid item is not run here; with one, only a sandbox's sources
+    /// go with the runtime.
+    #[test]
+    fn a_vivid_item_needs_a_monitor_and_a_sandbox_source() {
+        let tmp = TestTempDir::new("rvisor-unit-vivid-refuse");
+        let monitor = VividConfig {
+            monitor_bin: tmp.0.join("never-started"),
+            monitor_args: Vec::new(),
+        };
+        let spec = BlobId::ZERO;
+        for (n, (vivid, source, reason)) in [
+            (
+                None,
+                SpawnSource::ColdBoot { spec },
+                RefusalReason::UnsupportedBuild,
+            ),
+            (
+                Some(monitor.clone()),
+                SpawnSource::ImageBuild { spec },
+                RefusalReason::InvalidSpec,
+            ),
+            (
+                Some(monitor),
+                SpawnSource::Bare { spec },
+                RefusalReason::InvalidSpec,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (shared, writer, mut replies) = vivid_test_worker(&tmp, vivid, Vec::new());
+            spawn_one(
+                &shared,
+                &writer,
+                vivid_item(JobId::new(3, 50 + n as u64), source),
+            );
+            let reply = read_worker_frame(&mut replies).unwrap().expect("a reply").1;
+            assert!(
+                matches!(
+                    &reply,
+                    WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(reason)
+                ),
+                "{source:?}: {reply:?}"
+            );
+            assert!(shared.state.lock().unwrap().sandboxes.is_empty());
+        }
     }
 
     #[test]
@@ -8110,6 +8523,7 @@ mod tests {
             socket_path: sock_path,
             exit_journal_path,
             blob_dir: shared.blob_dir.clone(),
+            runtime: JobRuntime::Rvisor,
             warden_bin: shared.warden_bin.clone(),
             inherit_warden_stdout: false,
             warden_protocol_version: PROTOCOL_VERSION,

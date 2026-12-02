@@ -543,6 +543,7 @@ fn make_in_process_worker_config(
         spec_validator: None,
         snapshot_committed_hook: None,
         net: None,
+        vivid: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,

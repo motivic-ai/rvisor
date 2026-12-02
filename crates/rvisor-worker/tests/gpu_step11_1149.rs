@@ -1011,6 +1011,7 @@ fn run_broker_job(gpu_every_job: bool) {
         gpu_broker_gid: None,
         nvidia_driver_layer: Some(driver_layer.clone()),
         net: None,
+        vivid: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
