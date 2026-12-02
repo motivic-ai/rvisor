@@ -546,11 +546,6 @@ pub const CHECKPOINT_HELPER_BIN: &str = "rvisor-gpu-checkpoint";
 
 const BINARY_CATALOG: &[BinarySpec] = &[
     BinarySpec {
-        name: CHECKPOINT_HELPER_BIN,
-        caps: COMPUTE,
-        required_for: CapabilityMask::NONE,
-    },
-    BinarySpec {
         name: "nvidia-smi",
         caps: UTILITY,
         required_for: UTILITY,
@@ -563,6 +558,11 @@ const BINARY_CATALOG: &[BinarySpec] = &[
     BinarySpec {
         name: "nvidia-persistenced",
         caps: UTILITY,
+        required_for: CapabilityMask::NONE,
+    },
+    BinarySpec {
+        name: CHECKPOINT_HELPER_BIN,
+        caps: COMPUTE,
         required_for: CapabilityMask::NONE,
     },
     BinarySpec {

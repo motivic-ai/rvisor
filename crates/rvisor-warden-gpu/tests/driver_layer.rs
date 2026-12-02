@@ -256,28 +256,34 @@ fn capability_filtering_selects_only_requested_families() {
     }
     write_file(&bin_dir.join("nvidia-smi"), &elf64(ET_EXEC, EM_X86_64, b""));
 
-    // The checkpoint helper is optional: a layer without it is valid and says so.
-    let without_helper = DriverLayerManifest::discover(&DriverLayerConfig::new(
-        host.path(),
-        ver,
-        DriverLayerArch::X86_64,
-        CapabilityMask::COMPUTE,
-    ))
-    .expect("compute-only discovery without the helper");
-    assert!(without_helper.entry(CHECKPOINT_HELPER_BIN).is_none());
-    assert!(
-        without_helper
-            .warnings
-            .iter()
-            .any(|w| w.contains(CHECKPOINT_HELPER_BIN)),
-        "{:?}",
-        without_helper.warnings
-    );
+    // The checkpoint helper is optional for every capability: a layer without it, or with
+    // a file of that name that is not an ELF binary, is valid and says so.
+    let all_caps = CapabilityMask::COMPUTE
+        .union(CapabilityMask::UTILITY)
+        .union(CapabilityMask::VIDEO)
+        .union(CapabilityMask::GRAPHICS);
+    let helper_path = bin_dir.join(CHECKPOINT_HELPER_BIN);
+    for (state, warning) in [
+        ("absent", "optional binary rvisor-gpu-checkpoint not found"),
+        ("not ELF", "skipping optional binary rvisor-gpu-checkpoint"),
+    ] {
+        let manifest = DriverLayerManifest::discover(&DriverLayerConfig::new(
+            host.path(),
+            ver,
+            DriverLayerArch::X86_64,
+            all_caps,
+        ))
+        .unwrap_or_else(|e| panic!("discovery with the helper {state}: {e}"));
+        assert!(manifest.entry(CHECKPOINT_HELPER_BIN).is_none(), "{state}");
+        assert!(
+            manifest.warnings.iter().any(|w| w.contains(warning)),
+            "{state}: {:?}",
+            manifest.warnings
+        );
+        write_file(&helper_path, b"#!/bin/sh\n");
+    }
 
-    write_file(
-        &bin_dir.join(CHECKPOINT_HELPER_BIN),
-        &elf64(ET_DYN, EM_X86_64, b""),
-    );
+    write_file(&helper_path, &elf64(ET_DYN, EM_X86_64, b""));
 
     // COMPUTE only: gets libcuda.so and the checkpoint helper, NOT libnvidia-ml.so,
     // nvidia-smi, video, or graphics.
@@ -330,6 +336,7 @@ fn capability_filtering_selects_only_requested_families() {
     assert!(media.entry("libGLX_nvidia.so").is_some());
     assert!(media.entry("libnvidia-glcore.so").is_some());
     assert!(media.entry("libcuda.so").is_none());
+    assert!(media.entry(CHECKPOINT_HELPER_BIN).is_none());
 }
 
 #[test]
