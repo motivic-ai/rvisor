@@ -470,8 +470,10 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
             staged_dir.display()
         )));
     }
+    // The walk and the spool check use one resolved path.
+    let staged_dir = &staged_dir.canonicalize()?;
 
-    let tree = TreeState::for_directory(cfg.ingest_options.max_total_inodes, staged_dir)?;
+    let tree = TreeState::for_directory(cfg.ingest_options.max_total_inodes, staged_dir);
     let mut entries = Vec::new();
     let mut walk_count = 0u64;
     let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(staged_dir.to_path_buf(), Vec::new())];

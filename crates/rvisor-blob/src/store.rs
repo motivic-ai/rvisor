@@ -435,6 +435,13 @@ impl LocalDirStore {
 }
 
 fn acquire_stripe_lock(path: &Path) -> Result<File, BlobError> {
+    // The store never makes a link here, and creating through one writes outside the store.
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(BlobError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("stripe lock {} is a symbolic link", path.display()),
+        )));
+    }
     let file = OpenOptions::new()
         .write(true)
         .create(true)

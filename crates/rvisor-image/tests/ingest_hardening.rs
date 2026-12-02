@@ -978,66 +978,137 @@ fn directory_ingest_resolves_the_spool_path_only_when_spilling() {
     }
 }
 
+/// A store that runs `hook` before it puts the 65,537-byte file of the tests below.
+struct HookOnLargePut {
+    store: LocalDirStore,
+    hook: Box<dyn Fn() + Send + Sync>,
+}
+
+impl BlobStore for HookOnLargePut {
+    fn put(
+        &self,
+        id: &rvisor_blob::BlobId,
+        data: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        if data.len() == 65_537 {
+            (self.hook)();
+        }
+        self.store.put(id, data)
+    }
+
+    fn get(&self, id: &rvisor_blob::BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.store.get(id)
+    }
+
+    fn get_range(
+        &self,
+        id: &rvisor_blob::BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.store.get_range(id, offset, len)
+    }
+
+    fn head(
+        &self,
+        id: &rvisor_blob::BlobId,
+    ) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        self.store.head(id)
+    }
+
+    fn delete(
+        &self,
+        id: &rvisor_blob::BlobId,
+        version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        self.store.delete(id, version)
+    }
+
+    fn list(
+        &self,
+        class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(rvisor_blob::BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        self.store.list(class)
+    }
+}
+
+fn mtime_100() -> std::time::SystemTime {
+    std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100)
+}
+
+fn set_mtime_100(dir: &Path) {
+    fs::File::open(dir)
+        .unwrap()
+        .set_modified(mtime_100())
+        .unwrap();
+}
+
 #[test]
 fn directory_ingest_rejects_a_spool_that_appears_before_the_first_spill() {
-    use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta};
-    use std::time::SystemTime;
-
-    struct CreateSpoolOnPut {
-        store: LocalDirStore,
-        spool: PathBuf,
-        mtime: SystemTime,
-    }
-
-    impl BlobStore for CreateSpoolOnPut {
-        fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
-            if data.len() == 65_537 {
-                fs::create_dir(&self.spool)?;
-                fs::File::open(&self.spool)?.set_modified(self.mtime)?;
-            }
-            self.store.put(id, data)
-        }
-
-        fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
-            self.store.get(id)
-        }
-
-        fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
-            self.store.get_range(id, offset, len)
-        }
-
-        fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
-            self.store.head(id)
-        }
-
-        fn delete(&self, id: &BlobId, version: Option<&str>) -> Result<bool, BlobError> {
-            self.store.delete(id, version)
-        }
-
-        fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
-            self.store.list(class)
-        }
-    }
-
     let tmp = TempDir::new("late-spool");
     let root = tmp.path().join("src");
     fs::create_dir_all(root.join("z")).unwrap();
     fs::write(root.join("a"), vec![0u8; 65_537]).unwrap();
     fs::write(root.join("b"), b"x").unwrap();
-    let store = CreateSpoolOnPut {
+    let spool = root.join("z/spool");
+    let late = spool.clone();
+    let store = HookOnLargePut {
         store: LocalDirStore::open(tmp.path().join("store")).unwrap(),
-        spool: root.join("z/spool"),
-        mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        hook: Box::new(move || {
+            fs::create_dir(&late).unwrap();
+            set_mtime_100(&late);
+        }),
     };
     let opts = IngestOptions::default()
-        .with_spool_dir(&store.spool)
+        .with_spool_dir(&spool)
         .with_small_file_memory_budget(0);
     let res = ingest_dir(&store, &root, ImageConfig::default(), &opts);
     assert_eq!(
-        fs::metadata(&store.spool).unwrap().modified().unwrap(),
-        store.mtime
+        fs::metadata(&spool).unwrap().modified().unwrap(),
+        mtime_100()
     );
     assert!(matches!(res, Err(ImageError::InvalidPath(_))), "{res:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_ingest_walks_the_source_it_resolved_when_a_link_to_it_moves() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("retarget");
+    for side in ["old", "new"] {
+        let src = tmp.path().join(side).join("src");
+        fs::create_dir_all(src.join("z")).unwrap();
+        fs::write(src.join("a"), vec![0u8; 65_537]).unwrap();
+        fs::write(src.join("b"), side).unwrap();
+        set_mtime_100(&src.join("z"));
+    }
+    let current = tmp.path().join("current");
+    symlink(tmp.path().join("old"), &current).unwrap();
+    let (new, next, link) = (
+        tmp.path().join("new"),
+        tmp.path().join("next"),
+        current.clone(),
+    );
+    let store = HookOnLargePut {
+        store: LocalDirStore::open(tmp.path().join("store")).unwrap(),
+        hook: Box::new(move || {
+            symlink(&new, &next).unwrap();
+            fs::rename(&next, &link).unwrap();
+        }),
+    };
+    // Inside the tree the link now names, outside the one being read.
+    let opts = IngestOptions::default()
+        .with_spool_dir(tmp.path().join("new/src/z"))
+        .with_small_file_memory_budget(0);
+    let res = ingest_dir(&store, &current.join("src"), ImageConfig::default(), &opts).unwrap();
+    assert_eq!(fs::read_link(&current).unwrap(), tmp.path().join("new"));
+
+    let reader = ImageReader::load(&store, &res.image_id).unwrap();
+    let b = reader.resolve_path("/b").unwrap().unwrap();
+    assert_eq!(reader.read_file(&store, b).unwrap(), b"old");
+    let z = reader.resolve_path("/z").unwrap().unwrap();
+    assert_eq!(reader.getattr(z).unwrap().mtime_sec, 100);
 }
 
 #[test]
