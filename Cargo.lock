@@ -1651,6 +1651,7 @@ dependencies = [
  "mio",
  "nix",
  "ring",
+ "rustix",
  "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",

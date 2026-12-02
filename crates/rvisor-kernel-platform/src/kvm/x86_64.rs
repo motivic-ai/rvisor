@@ -45,6 +45,7 @@
 mod cpuid;
 pub mod machine;
 mod machine_state;
+mod machine_view;
 mod uapi;
 
 pub use machine::{
