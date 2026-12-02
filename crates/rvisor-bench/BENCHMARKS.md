@@ -4264,8 +4264,9 @@ them were is not verified.
   rvisor-infra-scheduler -p rvisor-infra-data -p rvisor-worker`, then for each grid `bash
   crates/rvisor-bench/dashboard_load/grid.sh --calibrate target/release <out> 3 res-100k` with an `<out>` that
   does not exist yet (the driver reuses a calibration it finds there), back to back. A grid whose calibration
-  exits 1 stops there, so only grids 2 and 5 have runs. The counts in the first table are fields of the last line
-  of each `<out>/*.jsonl`; the second table is
+  exits 1 stops there, so only grids 2 and 5 have runs. In the first table the rates and exit statuses are the
+  driver's status lines (raw below), the refused and cleanup counts are fields of the last line of each
+  `<out>/*.jsonl`, and the fenced workers are from the workers' stderr, which is also the second table:
   `grep -h " self_fence cause=" <out>/*.logs/rvisor-bench-null-worker-*.err`.
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
 - **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0; its `MemTotal` is
@@ -4277,9 +4278,11 @@ them were is not verified.
   the worker sent the renewal it answers. The first renewal goes out 12,500 ms after that and another every
   2,000 ms while none is answered. At 25,000 ms the worker fences itself: it drops its jobs without reporting an
   exit for them, takes no later reply, and refuses every later terminate, which the API answers `409 stale_term`.
-  So a worker that fences with seven renewals pending sent seven in its last 12,500 ms and applied a grant from
-  none of them; more than seven pending means it had applied one from a reply that came more than 2,000 ms after
-  its request. The lines do not say when the scheduler received a renewal or answered it.
+  These are deadlines: a fence line records how many renewals were pending and how long ago the last one went
+  out, not when each was sent. At most seven fit between a grant and its fence, so more than seven pending means
+  some were carried over a grant: the worker had sent a retry before it processed the reply to an older request,
+  that is, it processed at least one grant 2,000 ms or more after sending the request for it. The lines do not say
+  where a reply spent that time, nor when the scheduler received a renewal or answered it.
 
 Every step, in order. "Refused" are terminates the API refused, with the second of the harness's window in which
 the first was counted; "left" are sandboxes the cleanup could not terminate, of those the step created.
@@ -4301,8 +4304,8 @@ the first was counted; "left" are sandboxes the cleanup could not terminate, of 
 
 Every refusal counted is `409` with code `stale_term`, in the churn and in the cleanup, except in grid 2's run 3,
 whose 57,367 are 47,994 of those, 7 `503 worker_not_found`, 4 `502 worker_unreachable` and 9,362 refused
-connections. No create failed in any step. Grid 3's calibration exited 1 for the one sandbox its cleanup left;
-its churn was clean.
+connections. Every failed churn call was a terminate, and no step had a seed failure. Grid 3's calibration exited
+1 for the one sandbox its cleanup left; its churn was clean.
 
 The fences of grids 4 to 6, from the workers' stderr (raw lines below):
 
@@ -4315,7 +4318,7 @@ The fences of grids 4 to 6, from the workers' stderr (raw lines below):
 | grid 5, `res-100k` run 3 | 8 of 8 | 125,000 to 129,001 | 7 to 9 | 4,958 to 5,513 |
 | grid 6, calibration | 8 of 8 | 175,001, all | 7 each | 1,224 to 1,299 |
 
-All 35 lines say `cause=lease_expired` with the last grant exactly 25,000 ms old.
+All 35 lines say `cause=lease_expired` and `grant_age_ms=25000`, which is printed in whole milliseconds.
 
 **What is decided from it**
 
