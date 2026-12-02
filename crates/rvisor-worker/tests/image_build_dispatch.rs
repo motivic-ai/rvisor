@@ -727,8 +727,8 @@ fn recovered_build_exit_without_result_file_downgrades_to_failed() {
         mem_byte_ms_total: 0,
     };
     ExitJournal::write_atomic(&exit_journal_path, &exit_rec).expect("write exit journal");
-    let store = JournalStore::open(journal_dir).expect("open worker journal");
-    store
+    JournalStore::open(journal_dir)
+        .expect("open worker journal")
         .save(&JournalData {
             highest_leader_term: LeaderTerm(1),
             tombstones: Vec::new(),
