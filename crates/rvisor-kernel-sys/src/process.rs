@@ -7,7 +7,7 @@
 //! this crate never creates OS threads (Rule H1).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -27,8 +27,7 @@ use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
     CAP_SYS_ADMIN, ExitStatus, ForkOptions, FutexKey, FutexMemError, GuestFutexMemory,
-    RLIM_INFINITY, RLIMIT_STACK, RobustListState, TaskTables, ThreadCloneOptions, WaitKind,
-    WaitResult,
+    RLIMIT_STACK, RobustListState, TaskTables, ThreadCloneOptions, WaitKind, WaitResult,
 };
 
 use crate::elf::{ElfImage, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf, load_elf64};
@@ -209,6 +208,13 @@ const fn guest_hwcap_pair(_cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) 
     (0, 0)
 }
 
+/// A command and the live processes forked from it, including reparented children.
+struct SupervisedCommand {
+    exit: Option<std::sync::mpsc::Sender<TaskExit>>,
+    live: HashSet<Handle<ThreadGroup>>,
+    cancelled: bool,
+}
+
 /// Sandbox-wide process state shared by every task of one sandbox.
 pub struct Kernel {
     platform: Arc<dyn Platform>,
@@ -234,6 +240,8 @@ pub struct Kernel {
     shared_files_tasks: Mutex<HashSet<Handle<Task>>>,
     exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
+    has_supervised: AtomicBool,
+    supervised: Mutex<HashMap<Handle<ThreadGroup>, SupervisedCommand>>,
     stats: Mutex<RunLoopStats>,
     syscall_trace: OnceLock<SyscallTrace>,
 }
@@ -301,6 +309,8 @@ impl Kernel {
             shared_files_tasks: Mutex::new(HashSet::new()),
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
+            has_supervised: AtomicBool::new(false),
+            supervised: Mutex::new(HashMap::new()),
             stats: Mutex::new(RunLoopStats::default()),
             syscall_trace: OnceLock::new(),
         })
@@ -360,6 +370,103 @@ impl Kernel {
     /// Exit of the init process's last thread, once it has exited.
     pub fn init_exit(&self) -> Option<TaskExit> {
         *self.init_exit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Apply the guest stack limit to a newly loaded ELF program.
+    pub fn apply_exec_stack_limit(&self, group: Handle<ThreadGroup>, spec: &mut ElfLoadSpec<'_>) {
+        if let Ok(limit) = self.tasks.rlimit(group, RLIMIT_STACK) {
+            spec.stack_size = limit.cur.clamp(64 * 1024, 128 * 1024 * 1024);
+        }
+    }
+
+    /// A cancelled command can still have children handling their pending SIGKILL.
+    pub fn has_supervised_commands(&self) -> bool {
+        self.has_supervised.load(Ordering::Acquire)
+    }
+
+    /// Observe the final exit of a supervisor-launched thread group. Its parent
+    /// can call wait4 concurrently, so capture the status at its point of publication.
+    pub fn watch_supervised_exit(
+        &self,
+        tg: Handle<ThreadGroup>,
+    ) -> std::sync::mpsc::Receiver<TaskExit> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut commands = self.supervised.lock().unwrap_or_else(|e| e.into_inner());
+        commands.insert(
+            tg,
+            SupervisedCommand {
+                exit: Some(sender),
+                live: HashSet::from([tg]),
+                cancelled: false,
+            },
+        );
+        self.has_supervised.store(true, Ordering::Release);
+        receiver
+    }
+
+    // Inherit supervision from the calling process even for CLONE_PARENT, setsid
+    // and double forks. A cancelled command cannot start any more guest children.
+    fn supervise_fork(&self, parent: Handle<ThreadGroup>, child: Handle<ThreadGroup>) -> bool {
+        if self.has_supervised.load(Ordering::Acquire) {
+            let mut commands = self.supervised.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(command) = commands.values_mut().find(|c| c.live.contains(&parent)) {
+                if command.cancelled {
+                    return false;
+                }
+                command.live.insert(child);
+            }
+        }
+        true
+    }
+
+    fn supervised_exit(
+        &self,
+        tg: Handle<ThreadGroup>,
+    ) -> Option<std::sync::mpsc::Sender<TaskExit>> {
+        if !self.has_supervised.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut commands = self.supervised.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, cmd) = commands
+            .iter_mut()
+            .find(|(_, cmd)| cmd.live.contains(&tg))?;
+        let root = *root;
+        cmd.live.remove(&tg);
+        let exit = if root == tg { cmd.exit.take() } else { None };
+        if cmd.live.is_empty() {
+            commands.remove(&root);
+            self.has_supervised
+                .store(!commands.is_empty(), Ordering::Release);
+        }
+        exit
+    }
+
+    /// Release supervision after collecting output. On timeout/overflow, fence
+    /// further forks and signal the entire command, even after its leader exited.
+    pub fn finish_supervised(
+        &self,
+        root: Handle<ThreadGroup>,
+        cancel: bool,
+        thread: &RegisteredThread,
+    ) {
+        let mut commands = self.supervised.lock().unwrap_or_else(|e| e.into_inner());
+        if !cancel {
+            commands.remove(&root);
+            self.has_supervised
+                .store(!commands.is_empty(), Ordering::Release);
+            return;
+        }
+        if let Some(command) = commands.get_mut(&root) {
+            command.cancelled = true;
+            let live: Vec<_> = command.live.iter().copied().collect();
+            drop(commands);
+            for group in live {
+                let _ = self
+                    .tasks
+                    .queue_group_signal(group, SIGKILL, SigInfo::default(), thread);
+                self.vcpus.kick_thread_group(&self.tasks, group);
+            }
+        }
     }
 
     /// Run-loop counters summed over every task that has finished.
@@ -647,6 +754,12 @@ impl Kernel {
             {
                 vfs.pty_registry().disassociate(pty, true, thread);
                 vfs.session_clear_tty(sid, Some(pty), thread);
+            }
+            if let Some(observer) = self.supervised_exit(thread_group) {
+                let mut deferred = rvisor_kernel_table::DeferredList::new();
+                let _ = tasks.reap_thread_group(thread_group, thread, &mut deferred);
+                tasks.drain_deferred_list(&mut deferred, thread, |_| {});
+                let _ = observer.send(exit);
             }
             if is_init {
                 *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
@@ -1310,7 +1423,14 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
         files,
         fs_ctx,
     };
-    if let Err(back) = kernel.spawn(new_task) {
+    let spawn = if flags & CLONE_THREAD == 0
+        && !kernel.supervise_fork(ctx.thread_group, new_task.thread_group)
+    {
+        Err(new_task)
+    } else {
+        kernel.spawn(new_task)
+    };
+    if let Err(back) = spawn {
         kernel
             .vforks
             .lock()
@@ -1615,11 +1735,19 @@ impl<'a> Executable<'a> {
         if argv.is_empty() {
             argv.push(path.to_vec());
         }
+        let file = if image.exe.script().is_some() {
+            let mut rewritten = argv.clone();
+            let file = resolve_scripts(vfs, thread, fs_ctx, image, &mut rewritten)?;
+            *argv = rewritten;
+            file
+        } else {
+            image.exe
+        };
         Ok(Self {
             vfs,
             thread,
             fs_ctx,
-            file: Some(resolve_scripts(vfs, thread, fs_ctx, image, argv)?),
+            file: Some(file),
         })
     }
 
@@ -1846,16 +1974,7 @@ fn execve_inner(
     let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
-    // Honor `RLIMIT_STACK`: when unlimited (`RLIM_INFINITY`), map a generous 128 MiB
-    // lazy anonymous stack VMA (zero upfront physical pages until touched).
-    const MAX_EXEC_STACK_SIZE: u64 = 128 * 1024 * 1024;
-    if let Ok(rl) = ctx.tasks.rlimit(ctx.thread_group, RLIMIT_STACK) {
-        spec.stack_size = if rl.cur == RLIM_INFINITY {
-            MAX_EXEC_STACK_SIZE
-        } else {
-            rl.cur.clamp(64 * 1024, MAX_EXEC_STACK_SIZE)
-        };
-    }
+    kernel.apply_exec_stack_limit(ctx.thread_group, &mut spec);
     spec.execfn = Some(&path);
     spec.vdso_base = ctx.mm.vdso_base();
     (spec.hwcap, spec.hwcap2) = kernel.guest_hwcap();

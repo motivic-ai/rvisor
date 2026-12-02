@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ const RENEW_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RESIZE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const REATTACH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXITED_FOLLOWUP_TIMEOUT: Duration = Duration::from_millis(200);
-const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
+pub(crate) const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_POLL_STEP: Duration = Duration::from_millis(10);
 const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
@@ -108,6 +108,7 @@ pub struct SandboxControl {
     /// or `0` when none is pending. Written lock-free from the console thread and flushed
     /// on the sandbox's own supervisor thread once the warden session negotiates >= v3.
     pending_resize: AtomicU32,
+    in_flight_execs: AtomicUsize,
 }
 
 impl Default for SandboxControl {
@@ -132,6 +133,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -153,6 +155,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -462,6 +465,14 @@ impl SandboxControl {
             .wait_timeout_while(guard, timeout, |g| g.exit_reason.is_none())
             .unwrap_or_else(|e| e.into_inner());
         guard.exit_reason
+    }
+
+    pub(crate) fn can_exec(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.is_alive()
+    }
+
+    pub(crate) fn in_flight_execs(&self) -> &AtomicUsize {
+        &self.in_flight_execs
     }
 
     /// Record that the warden reported (or was re-attached in) `Running`.
