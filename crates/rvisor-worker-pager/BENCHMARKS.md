@@ -1100,3 +1100,80 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; fini
 2. **Warm local pager cache hits are `722.05×` faster than cold on-demand S3 (`1.55 ms` vs `1,120.00 ms`):** Confirms the value of retaining warm working sets in `PagerCache` under `--max-tenant-bytes`.
 3. **Not measured in this run:** Cross-region WAN S3 latency (this run measured in-region `us-east-1c` -> `s3.us-east-1.amazonaws.com`; cross-region RTT multiplies sequential demand latency proportionally more than parallel prefetch).
 
+---
+
+## Warm Cached Page-Read Round Trip vs Client Ring Spin Policy (Issue #1546)
+
+Measures a warm cache-hit `PagerClient::resolve_blob` round trip (4 KiB range across 16 pre-warmed 256 KiB fetch units) through the real `PagerClient` and `PagerDaemon` over `RingPair` + `SCM_RIGHTS`, varying the client ring's pre-sleep spin policy (`iter=0`, `iter=128` default, `iter=4096`, `time=20us`) while the daemon ring stays at the shipped default (`DEFAULT_SPIN_ITERS = 128`).
+
+### Command
+
+```sh
+cargo test --release -p rvisor-worker-pager --test bench bench_warm_resolve_spin_policy -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- **Commit:** `68ec349719f45e72965bbc3dbb60416a03e73f58` (`storage/ring-spin-measure`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`optimized`)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **Host load (`uptime`):** before `41.27, 44.50, 50.45`; after `41.27, 44.50, 50.45` (192 vCPUs, shared and active; run immediately after `rvisor-ring::bench_spin_policy_vs_service_time`)
+
+### Summary (3 Repetitions, median `[min..max]`, `n = 2000`/policy)
+
+| Client ring policy | p50 (µs) | p95 (µs) | p99 (µs) | Client `wake_frac` | Daemon `srv_wake` |
+|---|---:|---:|---:|---:|---:|
+| `iter=0` | `28.13 [15.24..36.06]` | `40.80 [31.26..46.89]` | `48.53 [39.23..57.38]` | `1.0000 [1.0000..1.0000]` | `0.9970 [0.9965..0.9980]` |
+| `iter=128` (default) | `15.12 [13.74..35.82]` | `37.52 [30.93..46.26]` | `45.87 [37.38..54.51]` | `0.9990 [0.9985..0.9990]` | `0.9995 [0.9965..0.9995]` |
+| `iter=4096` | `12.63 [ 9.95..15.82]` | `20.38 [13.35..31.67]` | `25.07 [20.07..41.03]` | `0.0000 [0.0000..0.0030]` | `1.0000 [0.9935..1.0000]` |
+| `time=20us` | `13.38 [ 9.92..15.21]` | `24.28 [12.71..26.30]` | `39.04 [19.19..42.42]` | `0.0290 [0.0010..0.0305]` | `0.9960 [0.9845..0.9970]` |
+
+### Reading
+
+- **The shipped default (`iter=128`, ~2.87 µs on this host) pays a client `eventfd` wake on 99.85–99.90% of warm cached page reads.** A warm pager resolve (`openat` + `flock` + `SCM_RIGHTS` send) takes longer than ~2.9 µs, so `iter=128` expires and sleeps in `poll(2)` on nearly every call, matching `iter=0` in wake fraction (`0.9990` vs `1.0000`) and tail latency (`p95 37.52` vs `40.80 µs`, `p99 45.87` vs `48.53 µs`).
+- **`time=20us` avoids 97–99.9% of client wakes (`wake_frac 0.0010..0.0305`), and `iter=4096` (~106 µs on this host) avoids 99.7–100% (`0.0000..0.0030`).**
+- **Daemon-side wakes:** With the daemon ring left at the default `iter=128`, `srv_wake` stays at `0.9845..1.0000` across all client policies because client-side `recv_all_fds` + fd `close` + next request encode exceeds ~2.9 µs.
+- **Spread vs gaps:** On client wake fraction, the gap (~97–100 percentage points) is orders of magnitude larger than the spread (`<= 0.03`). On `p95`, `time=20us` (`12.71..26.30 µs`) is completely below `iter=0` (`31.26..46.89 µs`) and `iter=128` (`30.93..46.26 µs`). On `p50` alone, the shared host's wakeup variance (`13.74..35.82 µs` for `iter=128` vs `9.95..15.82 µs` for `iter=4096` and `9.92..15.21 µs` for `time=20us`) causes slight range overlap across repetitions even though `iter=4096` and `time=20us` beat `iter=128` on rep 1 and rep 3.
+- **Not changed / not run:** `DEFAULT_SPIN_ITERS` remains `128` pending lead decision. **`arm64` was not run**, and **the build host is a shared cloud VM** (load average ~41 across 192 vCPUs).
+
+### Raw Output (All 3 Repetitions)
+
+```text
+running 1 test
+test bench_warm_resolve_spin_policy ... 
+
+=== 6. WARM CACHE-HIT PAGE RESOLVE VS CLIENT RING SPIN POLICY (release, 3 reps, n=2000/policy) ===
+
+--- Repetition 1/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    36.06 |    46.89 |    57.38 |    1.0000 |    0.9980
+  iter=128   |  2000 |    35.82 |    46.26 |    54.51 |    0.9985 |    0.9995
+  iter=4096  |  2000 |     9.95 |    13.35 |    20.07 |    0.0000 |    1.0000
+  time=20us  |  2000 |    13.38 |    24.28 |    42.42 |    0.0305 |    0.9845
+
+--- Repetition 2/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    28.13 |    40.80 |    48.53 |    1.0000 |    0.9965
+  iter=128   |  2000 |    13.74 |    37.52 |    45.87 |    0.9990 |    0.9995
+  iter=4096  |  2000 |    15.82 |    31.67 |    41.03 |    0.0030 |    0.9935
+  time=20us  |  2000 |    15.21 |    26.30 |    39.04 |    0.0290 |    0.9970
+
+--- Repetition 3/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    15.24 |    31.26 |    39.23 |    1.0000 |    0.9970
+  iter=128   |  2000 |    15.12 |    30.93 |    37.38 |    0.9990 |    0.9965
+  iter=4096  |  2000 |    12.63 |    20.38 |    25.07 |    0.0000 |    1.0000
+  time=20us  |  2000 |     9.92 |    12.71 |    19.19 |    0.0010 |    0.9960
+
+--- 3-Repetition Summary (median [min..max]) ---
+  policy     |   p50_us med [min..max] |   p95_us med [min..max] |   p99_us med [min..max] |     wake med [min..max] | srv_wake med [min..max]
+  iter=0     |  28.13 [ 15.24.. 36.06] |  40.80 [ 31.26.. 46.89] |  48.53 [ 39.23.. 57.38] | 1.0000 [1.0000..1.0000] | 0.9970 [0.9965..0.9980]
+  iter=128   |  15.12 [ 13.74.. 35.82] |  37.52 [ 30.93.. 46.26] |  45.87 [ 37.38.. 54.51] | 0.9990 [0.9985..0.9990] | 0.9995 [0.9965..0.9995]
+  iter=4096  |  12.63 [  9.95.. 15.82] |  20.38 [ 13.35.. 31.67] |  25.07 [ 20.07.. 41.03] | 0.0000 [0.0000..0.0030] | 1.0000 [0.9935..1.0000]
+  time=20us  |  13.38 [  9.92.. 15.21] |  24.28 [ 12.71.. 26.30] |  39.04 [ 19.19.. 42.42] | 0.0290 [0.0010..0.0305] | 0.9960 [0.9845..0.9970]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.04s
+```
+
