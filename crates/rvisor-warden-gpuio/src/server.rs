@@ -21,7 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -228,8 +228,6 @@ struct UdsIoctlJob {
 
 struct WorkerState {
     epoch: u64,
-    // A new epoch can only be published once this count reaches zero.
-    running: usize,
     active_ring: Option<Arc<IoctlRing>>,
     uds_queue: VecDeque<UdsIoctlJob>,
 }
@@ -238,16 +236,22 @@ struct WorkerHub {
     state: Mutex<WorkerState>,
     cv: Condvar,
     has_uds_jobs: AtomicBool,
+    // The number of ioctls a worker is executing, and `FENCED` from a fence until the next
+    // activation. No ioctl starts while fenced, and a new epoch is published only at `FENCED`
+    // with a count of zero.
+    gate: AtomicUsize,
     max_uds_queue: usize,
 }
+
+const FENCED: usize = 1 << (usize::BITS - 1);
 
 struct RunningIoctl<'a>(&'a WorkerHub);
 
 impl Drop for RunningIoctl<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.running -= 1;
-        if state.running == 0 && state.active_ring.is_none() {
+        if self.0.gate.fetch_sub(1, Ordering::SeqCst) == FENCED + 1 {
+            // The waiter reads the gate under this mutex before it sleeps.
+            drop(self.0.state.lock().unwrap_or_else(|e| e.into_inner()));
             self.0.cv.notify_all();
         }
     }
@@ -258,22 +262,26 @@ impl WorkerHub {
         Self {
             state: Mutex::new(WorkerState {
                 epoch: 0,
-                running: 0,
                 active_ring: None,
                 uds_queue: VecDeque::new(),
             }),
             cv: Condvar::new(),
             has_uds_jobs: AtomicBool::new(false),
+            gate: AtomicUsize::new(FENCED),
             max_uds_queue: workers.saturating_mul(64).max(64),
         }
     }
 
     fn activate(&self, epoch: u64) -> Result<Arc<IoctlRing>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.running != 0 {
+        let ring = Arc::new(IoctlRing::create()?);
+        if self
+            .gate
+            .compare_exchange(FENCED, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Err(BrokerError::Busy);
         }
-        let ring = Arc::new(IoctlRing::create()?);
         state.epoch = epoch;
         state.active_ring = Some(Arc::clone(&ring));
         self.cv.notify_all();
@@ -282,11 +290,12 @@ impl WorkerHub {
 
     fn wait_for_idle(&self, timeout: Duration) -> Result<()> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (state, _) = self
+        let idle = || self.gate.load(Ordering::SeqCst) & !FENCED == 0;
+        let _state = self
             .cv
-            .wait_timeout_while(state, timeout, |s| s.running != 0)
+            .wait_timeout_while(state, timeout, |_| !idle())
             .unwrap_or_else(|e| e.into_inner());
-        if state.running == 0 {
+        if idle() {
             Ok(())
         } else {
             Err(BrokerError::CommitDrainTimeout)
@@ -319,21 +328,25 @@ impl WorkerHub {
         if guard.uds_queue.is_empty() {
             self.has_uds_jobs.store(false, Ordering::SeqCst);
         }
-        guard.running += 1;
+        self.gate.fetch_add(1, Ordering::SeqCst);
         Some((job, RunningIoctl(self)))
     }
 
+    /// Counts an ioctl claimed from `ring` as running, unless the hub is fenced or the ring is
+    /// one an earlier fence revoked.
     fn start_ring_ioctl(&self, ring: &IoctlRing) -> Option<RunningIoctl<'_>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if ring.is_revoked() {
-            return None;
-        }
-        state.running += 1;
-        Some(RunningIoctl(self))
+        self.gate
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |gate| {
+                (gate & FENCED == 0).then_some(gate + 1)
+            })
+            .ok()?;
+        let running = RunningIoctl(self);
+        (!ring.is_revoked()).then_some(running)
     }
 
     fn fence(&self) -> Vec<UdsIoctlJob> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.gate.fetch_or(FENCED, Ordering::SeqCst);
         if let Some(ring) = guard.active_ring.take() {
             ring.revoke();
         }
