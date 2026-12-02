@@ -91,47 +91,47 @@ Four ways to restore a paused x86-64 machine with one vCPU and 256 MiB of RAM fr
 The guest is hand-assembled. Before the save it fills 64 MiB with non-zero bytes; after the restore it reads 32 pages, writes 32 pages and emits one byte on the serial port, which is the reply. `restore_us` is from the call of the restore function (and `populate_ram`, where an arm has it) to its return; `reply_us` is from the same start to the reply byte being seen. `rss_kib` is the process's resident set from `/proc/self/statm` right after the reply: it counts a page of a mapped image only once this process has touched it, so for the mapped arms the rest of the image is in the page cache, shared by every machine restored from the file, and is not in this figure. Each trial builds a new machine and drops the previous one; the four arms alternate within the invocation and their order is reversed on every second trial; 30 trials per arm.
 
 - **Command:** `cargo bench -p rvisor-vivid --bench restore_ram`
-- **Commit:** `b253ab32` on the pull request branch; the commit that adds this record changes no code.
+- **Commit:** `3ba81538` on the pull request branch; the commit that adds this record changes no code.
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
-- **Machine:** Intel Xeon 6975P-C, 96 of 192 CPUs online, 743 GiB RAM, a KVM guest with nested VT-x; Ubuntu 24.04.5, Linux `7.0.0-1017-aws`. A shared host: other builds and one of my own test loops ran beside these runs; the load average before each invocation is in the raw output.
+- **Machine:** Intel Xeon 6975P-C, 96 of 192 CPUs online, 743 GiB RAM, a KVM guest with nested VT-x; Ubuntu 24.04.5, Linux `7.0.0-1017-aws`. A shared host with other builds and tests running; the load average before each invocation is in the raw output.
 - **Image:** on `ext4`, in the page cache (read once before the first trial). Evicting it before each trial needs `posix_fadvise`, which `rvisor-vivid` cannot call without `unsafe`, so the cold case is not measured.
 
 Medians of the three back-to-back invocations, lowest to highest:
 
 | arm | `restore_us` | `reply_us` | `rss_kib` |
 |---|---|---|---|
-| `eager` | 60146.1 to 66036.4 | 64991.7 to 70667.0 | 68516 to 68548 |
-| `mapped` | 2170.7 to 2717.0 | 6785.7 to 7229.8 | 3280 to 3312 |
-| `mapped_pop_all` | 6722.2 to 6980.5 | 11278.1 to 11665.3 | 265092 to 265124 |
-| `mapped_pop_touch` | 2081.3 to 2705.8 | 7052.4 to 7411.9 | 3332 to 3364 |
+| `eager` | 60130.4 to 67371.1 | 64980.6 to 72335.4 | 68508 to 68512 |
+| `mapped` | 2516.9 to 2993.5 | 7106.7 to 7457.8 | 3272 to 3276 |
+| `mapped_pop_all` | 6645.6 to 7944.1 | 11449.4 to 13142.8 | 265084 to 265088 |
+| `mapped_pop_touch` | 2238.8 to 2899.6 | 6996.4 to 7647.2 | 3324 to 3328 |
 
 **Decided from it:**
 
-- **The mapped restore is the faster one for a warm local image.** Its median time to the reply is 6.8 to 7.2 ms against 65.0 to 70.7 ms for the eager copy, and no trial of one overlaps any trial of the other (the slowest mapped reply of the 90 is 10.3 ms, the fastest eager one 62.9 ms). In every arm the median reply is 4.5 to 5.1 ms after the median return of the restore (starting the threads and the guest's own work); the restore itself is 2.2 to 2.7 ms against 60.1 to 66.0 ms.
-- **Populating the whole image ahead is not worth it for this guest.** It adds 4.35 to 4.49 ms to the median reply in each invocation, which is about ten times the 0.44 ms by which the `mapped` median moves between invocations, and it brings the whole image into the resident set. It stays a call the embedder makes, never a default.
-- **Populating only the touched ranges: nothing decided.** Its median reply is 0.10 to 0.27 ms slower than `mapped` in these three invocations, which is inside the 0.44 ms spread of the `mapped` median between invocations. `restore_mapped` populates nothing.
+- **The mapped restore is the faster one for a warm local image.** Its median time to the reply is 7.1 to 7.5 ms against 65.0 to 72.3 ms for the eager copy, and no trial of one overlaps any trial of the other (the slowest mapped reply of the 90 is 10.8 ms, the fastest eager one 63.0 ms). In every arm the median reply is 4.3 to 5.2 ms after the median return of the restore (starting the threads and the guest's own work); the restore itself is 2.5 to 3.0 ms against 60.1 to 67.4 ms.
+- **Populating the whole image ahead is not worth it for this guest.** It adds 4.23 to 6.02 ms to the median reply in each invocation, against a 0.35 ms spread of the `mapped` median between invocations, and it brings the whole image into the resident set. It stays a call the embedder makes, never a default.
+- **Populating only the touched ranges: nothing decided.** Its median reply differs from `mapped` by -0.12 to +0.19 ms across these three invocations, the sign changing between them, against a 0.35 ms spread of the `mapped` median between invocations. `restore_mapped` populates nothing.
 
 **Not measured:** an image that is not in the page cache; a partly resident image (the second half of the issue, with the storage swath); a Linux guest, which touches far more than 64 pages before it replies, so the two populate arms may come out differently there; RAM above 3.25 GiB (two regions); more than one vCPU; bare metal.
 
 ```text
-# Invocation 1, loadavg before: 8.99 7.40 8.44 11/6831 83257
+# Invocation 1, loadavg before: 19.14 13.22 11.64 6/6738 863648
 restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
-arm=eager            | restore_us: median= 60146.1 min= 58786.6 max= 63072.2 | reply_us: median= 64991.7 min= 62935.6 max= 68158.5 | rss_kib: median=  68540 min=  68540 max=  68540
-arm=mapped           | restore_us: median=  2420.4 min=  1879.9 max=  4077.7 | reply_us: median=  7124.1 min=  5125.2 max=  9209.8 | rss_kib: median=   3304 min=   3304 max=   3304
-arm=mapped_pop_all   | restore_us: median=  6771.4 min=  5854.1 max=  8435.9 | reply_us: median= 11478.5 min=  8820.0 max= 13487.0 | rss_kib: median= 265116 min= 265116 max= 265116
-arm=mapped_pop_touch | restore_us: median=  2081.3 min=  1594.9 max=  4037.9 | reply_us: median=  7219.4 min=  4857.0 max=  8785.0 | rss_kib: median=   3356 min=   3356 max=   3356
+arm=eager            | restore_us: median= 60130.4 min= 58700.8 max= 62840.6 | reply_us: median= 64980.6 min= 63024.5 max= 68093.0 | rss_kib: median=  68512 min=  68512 max=  68512
+arm=mapped           | restore_us: median=  2811.9 min=  1654.2 max=  3736.6 | reply_us: median=  7106.7 min=  5933.1 max=  8905.2 | rss_kib: median=   3276 min=   3276 max=   3276
+arm=mapped_pop_all   | restore_us: median=  6645.6 min=  6067.2 max=  7572.8 | reply_us: median= 11449.4 min= 10316.5 max= 13615.0 | rss_kib: median= 265088 min= 265088 max= 265088
+arm=mapped_pop_touch | restore_us: median=  2238.8 min=  1564.6 max=  3244.0 | reply_us: median=  7175.4 min=  5901.1 max=  8954.7 | rss_kib: median=   3328 min=   3328 max=   3328
 
-# Invocation 2, loadavg before: 8.37 7.32 8.40 14/6822 86079
+# Invocation 2, loadavg before: 18.49 13.18 11.64 10/6710 866733
 restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
-arm=eager            | restore_us: median= 66036.4 min= 58598.7 max= 74178.7 | reply_us: median= 70667.0 min= 64241.3 max= 76833.9 | rss_kib: median=  68516 min=  68516 max=  68516
-arm=mapped           | restore_us: median=  2170.7 min=  1540.0 max=  5056.9 | reply_us: median=  6785.7 min=  4642.7 max=  9693.2 | rss_kib: median=   3280 min=   3280 max=   3280
-arm=mapped_pop_all   | restore_us: median=  6722.2 min=  5970.2 max= 10135.8 | reply_us: median= 11278.1 min=  8923.4 max= 17087.4 | rss_kib: median= 265092 min= 265092 max= 265092
-arm=mapped_pop_touch | restore_us: median=  2211.5 min=  1628.2 max=  5726.3 | reply_us: median=  7052.4 min=  5247.8 max= 10096.9 | rss_kib: median=   3332 min=   3332 max=   3332
+arm=eager            | restore_us: median= 60732.6 min= 59397.3 max= 63767.6 | reply_us: median= 65610.8 min= 63830.8 max= 68746.3 | rss_kib: median=  68508 min=  68508 max=  68508
+arm=mapped           | restore_us: median=  2993.5 min=  1799.5 max=  4021.2 | reply_us: median=  7457.8 min=  5689.8 max=  8560.3 | rss_kib: median=   3272 min=   3272 max=   3272
+arm=mapped_pop_all   | restore_us: median=  6972.4 min=  6104.7 max=  8500.4 | reply_us: median= 11690.3 min=  9621.4 max= 14924.6 | rss_kib: median= 265084 min= 265084 max= 265084
+arm=mapped_pop_touch | restore_us: median=  2899.6 min=  1612.9 max=  3636.5 | reply_us: median=  7647.2 min=  6392.7 max=  9010.3 | rss_kib: median=   3324 min=   3324 max=   3324
 
-# Invocation 3, loadavg before: 8.34 7.33 8.40 125/7123 100400
+# Invocation 3, loadavg before: 16.10 12.84 11.54 5/6710 871215
 restore_ram: trials=30 ram_mib=256 vcpus=1 fill_mib=64 read_pages=32 write_pages=32 fs_type=ext4 page_cache=warm (eviction omitted: posix_fadvise unavailable under forbid(unsafe_code))
-arm=eager            | restore_us: median= 64913.8 min= 62872.4 max= 74480.2 | reply_us: median= 69597.1 min= 67557.2 max= 78631.5 | rss_kib: median=  68548 min=  68548 max=  68548
-arm=mapped           | restore_us: median=  2717.0 min=  1640.6 max=  5825.5 | reply_us: median=  7229.8 min=  5675.8 max= 10294.9 | rss_kib: median=   3312 min=   3312 max=   3312
-arm=mapped_pop_all   | restore_us: median=  6980.5 min=  6070.0 max= 10032.3 | reply_us: median= 11665.3 min=  9450.0 max= 14417.5 | rss_kib: median= 265124 min= 265124 max= 265124
-arm=mapped_pop_touch | restore_us: median=  2705.8 min=  1788.1 max=  3673.9 | reply_us: median=  7411.9 min=  5384.3 max= 10190.3 | rss_kib: median=   3364 min=   3364 max=   3364
+arm=eager            | restore_us: median= 67371.1 min= 59633.4 max= 75859.2 | reply_us: median= 72335.4 min= 64402.6 max= 80829.3 | rss_kib: median=  68508 min=  68508 max=  68508
+arm=mapped           | restore_us: median=  2516.9 min=  1736.2 max=  6109.8 | reply_us: median=  7118.7 min=  4894.2 max= 10844.7 | rss_kib: median=   3272 min=   3272 max=   3272
+arm=mapped_pop_all   | restore_us: median=  7944.1 min=  6032.7 max= 12188.3 | reply_us: median= 13142.8 min= 10328.1 max= 18153.6 | rss_kib: median= 265084 min= 265084 max= 265084
+arm=mapped_pop_touch | restore_us: median=  2483.9 min=  1682.6 max=  5174.8 | reply_us: median=  6996.4 min=  5584.5 max= 12682.4 | rss_kib: median=   3324 min=   3324 max=   3324
 ```
