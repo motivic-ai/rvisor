@@ -1757,28 +1757,30 @@ class DashboardLoadTests(unittest.TestCase):
                 rendered = report_mod.format_report(report_mod.summarize_file(out))
                 self.assertRegex(rendered, rf"cleanup\s+{route}\s+http_{status}\s+{re.escape(code)}")
 
-    def test_run_closes_and_keeps_its_error_when_cleanup_or_a_close_fails(self) -> None:
+    def test_run_closes_everything_when_cleanup_or_a_close_fails(self) -> None:
         client_cls = load_mod._import_rvisor()[0]
         client_init, client_close = client_cls.__init__, client_cls.close
         writer_close = load_mod._JsonlWriter.close
+        stop_close = load_mod._StopEvent.close
 
         def full_disk(writer: Any) -> None:
             writer_close(writer)
             raise OSError("disk full")
 
-        for cleanup_fails, close_fails, create_failures, expected in (
-            (True, False, [], "LookupError('cleanup')"),
-            (False, True, ["drop_after_commit", "401", "503", "503", "503"], "401"),
-            (False, True, [], "OSError('disk full')"),
+        for cleanup_fails, close_fails, create_failures, expected, context_status in (
+            (True, False, [], "LookupError('cleanup')", None),
+            (False, True, ["drop_after_commit", "401", "503", "503", "503"], "OSError('disk full')", 401),
+            (False, True, [], "OSError('disk full')", None),
         ):
             state = _FakeApiState(api_key="k", create_failures=create_failures)
             handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
             with (
-                self.subTest(expected=expected),
+                self.subTest(expected=expected, context_status=context_status),
                 _FakeApiServer(state) as srv,
                 tempfile.TemporaryDirectory() as tmp,
                 mock.patch.object(client_cls, "__init__", autospec=True, side_effect=client_init) as opened,
                 mock.patch.object(client_cls, "close", autospec=True, side_effect=client_close) as closed,
+                mock.patch.object(load_mod._StopEvent, "close", autospec=True, side_effect=stop_close) as stopped,
                 mock.patch.object(
                     load_mod._JsonlWriter,
                     "close",
@@ -1791,28 +1793,30 @@ class DashboardLoadTests(unittest.TestCase):
                     autospec=True,
                     side_effect=LookupError("cleanup") if cleanup_fails else load_mod.LifecycleTracker.unterminated_ids,
                 ),
-                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
             ):
                 cfg = load_mod.LoadConfig(
                     out=str(Path(tmp) / "run.jsonl"), resources=1, viewers=0, seed_concurrency=1, duration=0.2
                 )
-                with self.assertRaises(Exception) as ctx:
-                    load_mod.run_load(cfg, api_url=srv.url, api_key="k", install_signal_handlers=True)
-                if expected == "401":
-                    self.assertEqual(getattr(ctx.exception, "status", None), 401)
-                    self.assertIn("close failed: OSError('disk full')", stderr.getvalue())
-                else:
-                    self.assertEqual(repr(ctx.exception), expected)
-                leaked = [
-                    call.args[0]
-                    for call in opened.call_args_list
-                    if mock.call(call.args[0]) not in closed.call_args_list
-                ]
-                for client in leaked:
-                    client_close(client)
+                try:
+                    with self.assertRaises(Exception) as ctx:
+                        load_mod.run_load(cfg, api_url=srv.url, api_key="k", install_signal_handlers=True)
+                finally:
+                    # A leaked client would block the fake server's shutdown; a leaked handler outlives the test.
+                    leaked = [
+                        call.args[0]
+                        for call in opened.call_args_list
+                        if mock.call(call.args[0]) not in closed.call_args_list
+                    ]
+                    for client in leaked:
+                        client_close(client)
+                    installed = {sig: signal.getsignal(sig) for sig in handlers}
+                    for sig, prev in handlers.items():
+                        signal.signal(sig, prev)
+                self.assertEqual(repr(ctx.exception), expected)
+                self.assertEqual(getattr(ctx.exception.__context__, "status", None), context_status)
                 self.assertEqual(leaked, [])
-                self.assertEqual(written.call_count, 1)
-                self.assertEqual({sig: signal.getsignal(sig) for sig in handlers}, handlers)
+                self.assertEqual((written.call_count, stopped.call_count), (1, 1))
+                self.assertEqual(installed, handlers)
 
     def test_churn_401_counts_in_auth_errors(self) -> None:
         for op_kind in ("create", "terminate"):
@@ -3461,6 +3465,7 @@ class DashboardLoadTests(unittest.TestCase):
             load_mod._parse_http_error(b'{"error":{"code":"bad","message":"lone \\ud800 surrogate"}}'),
             ("bad", "lone ? surrogate"),
         )
+        self.assertEqual(load_mod._filter_message("key fixture\ud800token end", "fixture?token"), "key [redacted] end")
         one_char_bearer = load_mod._filter_message("Authorization: Bearer supersecret", "B")
         self.assertEqual(one_char_bearer, "Authorization: Bearer [redacted]")
         self.assertNotIn("supersecret", one_char_bearer)
