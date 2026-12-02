@@ -567,11 +567,18 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         "expected the worker's id in `rvisor ls`, got:\n{ls_stdout}"
     );
 
-    let resumed = run_cli(
-        &url,
-        None,
-        &["--json", "create", "--mode", "resume", "--job-id", &job_id],
+    // Only a stopped job is resumed: a running one is refused, and so is one that exited.
+    let resume = ["--json", "create", "--mode", "resume", "--job-id", &job_id];
+    let refused = run_cli(&url, None, &resume);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("resume_conflict"),
+        "expected resume_conflict for a running job, got: {}",
+        String::from_utf8_lossy(&refused.stderr)
     );
+    let stopped = run_cli(&url, None, &["snapshot", &job_id, "--mode", "stop"]);
+    assert!(stopped.status.success());
+    let resumed = run_cli(&url, None, &resume);
     assert!(
         resumed.status.success(),
         "resume failed: {}",
@@ -585,6 +592,18 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         .unwrap()
         .to_owned();
     assert_eq!(resumed_id, job_id);
+    assert!(
+        run_cli(&url, None, &["terminate", &job_id])
+            .status
+            .success()
+    );
+    let refused = run_cli(&url, None, &resume);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("resume_conflict"),
+        "expected resume_conflict for a terminated job, got: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
 
     // 3. CLI usage error returns exit code 2 (and preserves --job-id flag name in error).
     let missing_val = run_cli(&url, None, &["create", "--job-id"]);

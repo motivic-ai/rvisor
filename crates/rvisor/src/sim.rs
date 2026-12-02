@@ -1900,6 +1900,16 @@ fn handle_create_sandbox(
                     "sandbox not found",
                 );
             };
+            // The log's rule: a stop is resumed, and any other end is final.
+            if sb.state != "stopped" {
+                return RawResponse::error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "resume_conflict",
+                    &format!("job {target_id} is {}, not stopped", sb.state),
+                );
+            }
             let next_epoch = sb.epoch.map_or(1, |e| e.0 + 1);
             sb.epoch = Some(PlacementEpoch(next_epoch));
             sb.state = "running".to_owned();
