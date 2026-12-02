@@ -1416,6 +1416,7 @@ def run_m3_tier(
         """A terminated job is not started again under its id, by id or by handle (#2122),
         whether or not it was snapshotted while it ran. Such a snapshot starts a new job."""
         started: list[rvisor.Sandbox] = []
+        expected_over = "rvrp" if os.environ.get("RVISOR_RPC_URL", "").strip() else "http"
 
         def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
             final = sb.wait(timeout=10.0, poll_interval=0.005)
@@ -1423,11 +1424,20 @@ def run_m3_tier(
                 raise AssertionError(f"expected a terminal job, got {final}")
             if (final.last_snapshot is not None) != snapshotted:
                 raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
-            refusals = []
-            for how, resume in (
+            ways = [
                 ("by id", lambda: rvisor.Sandbox.resume(sb.id, wait_ready=wait_ready)),
                 ("by handle", lambda: sb.resume(wait_ready=wait_ready)),
-            ):
+            ]
+            if snapshotted:
+                # Naming the snapshot is what sends a resume over RVRP when the client has it.
+                ways.append((
+                    "with its snapshot",
+                    lambda: rvisor.Sandbox.resume(
+                        sb.id, manifest_digest=final.last_snapshot, wait_ready=wait_ready
+                    ),
+                ))
+            refusals = []
+            for how, resume in ways:
                 try:
                     started.append(resume())
                 except rvisor.ApiError as exc:
@@ -1436,7 +1446,10 @@ def run_m3_tier(
                             f"resume {how} of a terminated job: expected a refusal of the request, "
                             f"got {exc.status}/{exc.code}"
                         ) from exc
-                    refusals.append(f"{exc.status}/{exc.code}")
+                    over = "rvrp" if "rvrp:" in str(exc) else "http"
+                    if how == "with its snapshot" and over != expected_over:
+                        raise AssertionError(f"resume {how} went over {over}: {exc}") from exc
+                    refusals.append(f"{exc.status}/{exc.code} {over}")
                 else:
                     raise AssertionError(
                         f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
@@ -1470,7 +1483,8 @@ def run_m3_tier(
             paused.terminate(grace_ms=0)
             refusals += refused(paused, snapshotted=True)
             return (
-                f"terminated={plain.id},{kept.id},{paused.id}: resume refused ({', '.join(refusals)}); "
+                f"terminated={plain.id},{kept.id},{paused.id}: {len(refusals)} resumes refused "
+                f"({', '.join(sorted(set(refusals)))}); "
                 f"the snapshot of {kept.id} starts {clone.id}"
             )
         finally:
