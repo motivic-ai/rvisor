@@ -389,6 +389,11 @@ impl DataSessionSnapshot {
         guardian: &LeaseGuardian,
         now: Instant,
     ) -> Result<RestoredDataSession, WardenDataError> {
+        if self.job_id.is_zero() {
+            return Err(WardenDataError::Snapshot(
+                "DataSessionSnapshot job_id must not be zero".into(),
+            ));
+        }
         let mut seen = HashSet::with_capacity(self.held_leases.len());
         let mut pending = Vec::with_capacity(self.held_leases.len());
         for lease in &self.held_leases {
@@ -450,6 +455,11 @@ impl DataSessionSnapshot {
         now: Instant,
         now_wall_ms: u64,
     ) -> Result<HandoverRestoreResult, WardenDataError> {
+        if self.job_id.is_zero() {
+            return Err(WardenDataError::Snapshot(
+                "DataSessionSnapshot job_id must not be zero".into(),
+            ));
+        }
         let mut seen = HashSet::with_capacity(self.held_leases.len());
         let mut viable_records = Vec::with_capacity(self.held_leases.len());
         let mut viable_snapshots = Vec::with_capacity(self.held_leases.len());
@@ -524,6 +534,9 @@ impl DataSessionSnapshot {
     /// - Preserves read-only Ring cursor positions.
     /// - **Strips 100% of held locks/leases** from `guardian` (zero leases inherited!).
     /// - **Strips 100% of in-flight queue claims** (zero claims inherited!).
+    ///
+    /// `new_job_id` is not checked here: the relay refuses `JobId::ZERO` at `Hello` and
+    /// [`Self::encode`] refuses it in a snapshot.
     pub fn restore_clone(
         &self,
         new_job_id: JobId,

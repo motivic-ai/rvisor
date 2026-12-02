@@ -1216,31 +1216,10 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             return;
         };
 
-        let negotiated = match negotiate_version(min_version, max_version) {
-            Ok(v) => v,
-            Err(err) => {
-                let (code, msg) = err.to_wire();
-                if encode_error_fitting_frame(
-                    &mut tx_buf,
-                    WORKER_DATA_PROTO_VERSION,
-                    frame.header.req_id,
-                    code,
-                    &msg,
-                    max_frame_bytes,
-                )
-                .is_ok()
-                {
-                    let _ = send_with_shutdown(
-                        &mut endpoint,
-                        &tx_buf,
-                        &shared.shutdown,
-                        poll_interval,
-                        Duration::from_secs(5),
-                    );
-                }
-                endpoint.close();
-                return;
-            }
+        // decode_request_view has already refused a range without a common version.
+        let Ok(negotiated) = negotiate_version(min_version, max_version) else {
+            endpoint.close();
+            return;
         };
 
         if encode_hello_ack_into(

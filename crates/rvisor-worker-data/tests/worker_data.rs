@@ -2070,6 +2070,8 @@ fn colliding_folded_job_ids_isolate_ring_cursors_and_upstream_identity() {
     assert_eq!((u64::from(job_a.shard) << 48) ^ job_a.sequence, 1);
     assert_eq!((u64::from(job_b.shard) << 48) ^ job_b.sequence, 1);
     assert_ne!(job_a, job_b);
+    // Same sequence as job A on another shard: one key if the shard were dropped.
+    let job_c = JobId::new(1, 1);
 
     let dir = TempTestDir::new("job-id-collision");
     let sock = dir.path().join("relay.sock");
@@ -2107,6 +2109,15 @@ fn colliding_folded_job_ids_isolate_ring_cursors_and_upstream_identity() {
     assert_eq!((b1.start_seq, b1.next_seq), (0, 5));
     assert_eq!(b1.items[0].payload, b"msg-0");
     assert_eq!(b1.items[4].payload, b"msg-4");
+
+    // Job C starts at 0 as well and fetches [0, 3).
+    let mut client_c = WardenDataClient::connect_unix(&sock, job_c).unwrap();
+    let ring_c = client_c.ring_create_or_open("shared-ring", 32).unwrap();
+    assert_eq!(ring_c.ring_id, ring_a.ring_id);
+    let c1 = client_c
+        .ring_fetch(ring_c.ring_id, SHARED_READER_ID, 3, 0)
+        .unwrap();
+    assert_eq!((c1.start_seq, c1.next_seq), (0, 3));
 
     // Job A fetches next item -> seq 2 (unaffected by Job B advancing to 5).
     let a2 = client_a
@@ -2172,10 +2183,53 @@ fn colliding_folded_job_ids_isolate_ring_cursors_and_upstream_identity() {
     );
     assert_eq!(&up_a[JobId::WIRE_LEN + 8..], b"payload-a");
     assert_eq!(&up_b[JobId::WIRE_LEN + 8..], b"payload-b");
+    let up_c = client_c.upstream_relay(99, b"payload-c").unwrap();
+    assert_eq!(
+        JobId::from_le_bytes(up_c[0..JobId::WIRE_LEN].try_into().unwrap()),
+        job_c
+    );
+
+    // The state a daemon hands to its successor keeps one cursor per job.
+    let snap = handle.export_state();
+    let ring_snap = snap
+        .rings
+        .iter()
+        .find(|r| r.name == "shared-ring")
+        .expect("shared-ring in the exported state");
+    let mut cursors: Vec<(JobId, u64, u64)> = ring_snap
+        .state
+        .cursors
+        .iter()
+        .map(|c| (c.job_id, c.reader_id, c.next_seq))
+        .collect();
+    cursors.sort();
+    let mut want = vec![
+        (job_a, SHARED_READER_ID, 5),
+        (job_b, SHARED_READER_ID, 2),
+        (job_c, SHARED_READER_ID, 3),
+    ];
+    want.sort();
+    assert_eq!(cursors, want);
 
     client_a_reconnected.close();
     client_b_reconnected.close();
+    client_c.close();
     assert!(handle.shutdown_with_timeout(Duration::from_secs(2)));
+
+    let sock2 = dir.path().join("relay-next.sock");
+    let next = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle2 = next.start_unix(&sock2).unwrap();
+    handle2.import_state(snap).unwrap();
+    for (job, resume_at) in [(job_a, 5), (job_b, 2), (job_c, 3)] {
+        let mut client = WardenDataClient::connect_unix(&sock2, job).unwrap();
+        let ring = client.ring_create_or_open("shared-ring", 0).unwrap();
+        let got = client
+            .ring_fetch(ring.ring_id, SHARED_READER_ID, 1, 0)
+            .unwrap();
+        assert_eq!((got.start_seq, got.next_seq), (resume_at, resume_at + 1));
+        client.close();
+    }
+    assert!(handle2.shutdown_with_timeout(Duration::from_secs(2)));
 }
 
 #[test]

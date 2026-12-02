@@ -1550,3 +1550,73 @@ fn m7_on_deadline_breach_callback_reentering_guardian_never_deadlocks() {
             .is_valid()
     );
 }
+
+#[test]
+fn data_session_snapshot_v2_carries_the_whole_job_id_in_ten_bytes() {
+    let job = JobId::new(0x1234, 0x0123_4567_89ab_cdef);
+    let guardian = LeaseGuardian::new();
+    let snap = DataSessionSnapshot::capture(job, Vec::new(), &guardian, Vec::new());
+    let bytes = snap.encode().unwrap();
+    #[rustfmt::skip]
+    let want: [u8; 28] = [
+        b'R', b'V', b'D', b'S',
+        0x02, 0x00,
+        0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+    ];
+    assert_eq!(bytes, want);
+
+    let decoded = DataSessionSnapshot::decode(&bytes).unwrap();
+    assert_eq!(decoded.job_id, job);
+    let resumed = decoded
+        .restore_resume(&LeaseGuardian::new(), Instant::now())
+        .unwrap();
+    assert_eq!(resumed.job_id, job);
+
+    let mut zero = decoded.clone();
+    zero.job_id = JobId::ZERO;
+    assert!(matches!(
+        zero.restore_resume(&LeaseGuardian::new(), Instant::now()),
+        Err(WardenDataError::Snapshot(_))
+    ));
+    assert!(matches!(
+        zero.restore_handover(&LeaseGuardian::new(), Instant::now(), 0),
+        Err(WardenDataError::Snapshot(_))
+    ));
+}
+
+#[test]
+fn rvdr_hello_v2_bytes_are_pinned_and_decoded_by_the_worker() {
+    use rvisor_worker_data::RequestView;
+
+    let job = JobId::new(0x1234, 0x0123_4567_89ab_cdef);
+    let mut frame = Vec::new();
+    rvisor_warden_data::proto::encode_hello_into(&mut frame, 0x0807_0605_0403_0201, 2, 2, job)
+        .unwrap();
+    #[rustfmt::skip]
+    let want: [u8; 34] = [
+        b'R', b'V', b'D', b'R',
+        0x02, 0x00,
+        0x01,
+        0x01,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        14, 0, 0, 0,
+        0x02, 0x00,
+        0x02, 0x00,
+        0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+    ];
+    assert_eq!(frame, want);
+
+    let view = rvisor_worker_data::proto::decode_request_view(&want).unwrap();
+    assert_eq!(view.header.req_id, 0x0807_0605_0403_0201);
+    match view.request {
+        RequestView::Hello {
+            min_version,
+            max_version,
+            job_id,
+        } => assert_eq!((min_version, max_version, job_id), (2, 2, job)),
+        other => panic!("not a Hello: {other:?}"),
+    }
+}
