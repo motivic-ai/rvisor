@@ -154,11 +154,11 @@ fn n1_resume_prevents_concurrent_duplicate_live_job() {
     );
     assert_eq!(log.job(sid).unwrap().state, JobState::Placed);
 
-    // Record a valid terminal exit for the current placement.
+    // Record a stop for the current placement: the exit a resume comes back from.
     let exit = ExitRecord {
         record_version: RECORD_VERSION,
         job_id: sid,
-        reason: ExitReason::Exited,
+        reason: ExitReason::Moved,
         worker_id: 101,
         epoch: PlacementEpoch(1),
         attempt: Attempt(1),

@@ -68,11 +68,10 @@ fn pager_client_blobstore_roundtrip_and_local_span_hit_caching() {
     let sock_path = tmp.path().join("pager.sock");
 
     let backing = Arc::new(LocalDirStore::open(&store_dir).expect("open backing"));
-    let daemon = PagerDaemon::new(
-        PagerConfig::new(&cache_dir),
-        Arc::clone(&backing) as Arc<dyn PagerBlobStore>,
-    )
-    .expect("start daemon");
+    let mut cfg = PagerConfig::new(&cache_dir);
+    cfg.fetch_unit_bytes = 256 * 1024;
+    let daemon = PagerDaemon::new(cfg, Arc::clone(&backing) as Arc<dyn PagerBlobStore>)
+        .expect("start daemon");
     daemon.bind_unix(&sock_path).expect("bind unix");
 
     let job_id = JobId::new(1, 10);
@@ -337,7 +336,10 @@ fn pager_cache_blobstore_direct_in_process_roundtrip() {
     let backing = Arc::new(LocalDirStore::open(tmp.path().join("store")).expect("open"));
     let cache = Arc::new(
         PagerCache::open(
-            CacheConfig::new(tmp.path().join("cache")),
+            CacheConfig {
+                fetch_unit_bytes: 256 * 1024,
+                ..CacheConfig::new(tmp.path().join("cache"))
+            },
             Arc::clone(&backing) as Arc<dyn PagerBlobStore>,
         )
         .expect("open cache"),

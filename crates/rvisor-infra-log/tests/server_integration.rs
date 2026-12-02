@@ -313,7 +313,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
     let exit_rec = ExitRecord {
         record_version: RECORD_VERSION,
         job_id,
-        reason: ExitReason::Exited,
+        reason: ExitReason::Moved,
         worker_id: worker1.worker_id,
         epoch: PlacementEpoch(1),
         attempt: Attempt(1),

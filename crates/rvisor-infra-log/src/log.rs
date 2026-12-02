@@ -1084,8 +1084,9 @@ impl ShardLog {
     /// - Refuses requests (including retries) when `now_unix_ms > deadline_unix_ms`.
     /// - For `CreateMode::Create`, allocates a monotonic shard-local `JobId { shard, sequence }`
     ///   independent of `log_index`.
-    /// - For `CreateMode::Resume`, rejects shard mismatches and already-live jobs, and
-    ///   re-activates stopped/exited jobs while preserving `JobId` and `next_epoch`.
+    /// - For `CreateMode::Resume`, rejects shard mismatches, already-live jobs and jobs whose
+    ///   last exit is not a stop, and re-activates a stopped job while preserving `JobId` and
+    ///   `next_epoch`.
     pub fn append_create(
         &mut self,
         leader_term: LeaderTerm,
@@ -2486,15 +2487,6 @@ where
                 return Err(LogError::InvalidJobId(target));
             }
             let existing = job_get(target.sequence).ok_or(LogError::JobNotFound(target))?;
-            if (request.expected_incarnation != 0 || request.flags.resume_require_stopped())
-                && state_machine_version < SHARD_SM_VERSION_V2
-            {
-                return Err(LogError::UnsupportedCapability {
-                    feature: "resume_precondition",
-                    required: SHARD_SM_VERSION_V2,
-                    effective: state_machine_version,
-                });
-            }
             if existing.state.is_live() {
                 return Err(LogError::JobAlreadyLive(target));
             }
@@ -2522,10 +2514,12 @@ where
                     last_exit_reason: existing.last_exit.map(|e| e.reason),
                 });
             }
-            if request.flags.resume_require_stopped()
-                && !existing
-                    .last_exit
-                    .is_some_and(|e| e.reason == ExitReason::Moved)
+            // Only a stop is resumed: any other exit is final for this id, and its snapshots
+            // start new jobs. A stop is recorded only at state machine version 2, so before
+            // that nothing is resumed.
+            if !existing
+                .last_exit
+                .is_some_and(|e| e.reason == ExitReason::Moved)
             {
                 return Err(LogError::ResumePreconditionFailed {
                     job_id: target,
