@@ -16,7 +16,7 @@ use crate::reservations::{ReservationTracker, ShardReservation};
 use crate::table::{WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable};
 
 const REPLAY_MAGIC: [u8; 4] = *b"RVRP";
-const REPLAY_VERSION: u32 = 1;
+const REPLAY_VERSION: u32 = 2;
 
 /// Error decoding a [`RecordedBatch`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -626,6 +626,28 @@ mod tests {
         assert_eq!(
             RecordedBatch::decode(&bad_aff),
             Err(ReplayDecodeError::InvalidDiscriminant("affinity_tier", 5))
+        );
+    }
+
+    #[test]
+    fn replay_decode_rejects_v1_format() {
+        let batch = RecordedBatch {
+            batch_id: 1,
+            shard_id: 0,
+            seed: 9,
+            sample_k: 0,
+            workers: Vec::new(),
+            remembered_localities: Vec::new(),
+            requests: Vec::new(),
+            reservations: Vec::new(),
+            live_outcomes: Vec::new(),
+        };
+        let mut bin = batch.encode();
+        assert_eq!(bin[4..8], REPLAY_VERSION.to_le_bytes());
+        bin[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            RecordedBatch::decode(&bin),
+            Err(ReplayDecodeError::UnsupportedVersion(1))
         );
     }
 }

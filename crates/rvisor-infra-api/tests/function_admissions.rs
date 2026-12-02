@@ -218,6 +218,7 @@ impl AdmissionHarness {
             reclaimable: false,
             draining: false,
             active_jobs: 0,
+            tunnel_addr: String::new(),
         });
 
         let tenants = TenantRegistry::new();
@@ -260,7 +261,7 @@ impl AdmissionHarness {
         self.log
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0, 0),
             )
             .expect("append placement");
         self.log.report_ready(ReadyReport {
@@ -290,6 +291,8 @@ impl AdmissionHarness {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: self.clock.load(Ordering::Acquire),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .expect("append exit");

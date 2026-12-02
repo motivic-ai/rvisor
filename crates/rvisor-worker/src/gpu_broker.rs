@@ -218,7 +218,7 @@ pub struct GpuBrokerConfig {
     pub cgroup_parent: PathBuf,
     /// Directory where active broker records and Unix sockets are stored.
     pub state_dir: PathBuf,
-    /// Executable invoked with `--personality gpuio --socket <path> --job-id <shard:seq>`.
+    /// Executable invoked with `--personality gpuio --socket <path> --job-id <job_id>`.
     pub broker_binary: PathBuf,
     /// Non-root UID the broker process runs as. UID `0` is strictly refused.
     pub broker_uid: u32,
@@ -834,7 +834,7 @@ impl GpuBrokerManager {
             .arg("--socket")
             .arg(&socket_path)
             .arg("--job-id")
-            .arg(format!("{}:{}", job_id.shard, job_id.sequence))
+            .arg(job_id.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1210,8 +1210,8 @@ impl GpuBrokerManager {
         }
 
         let payload = format!(
-            "{BROKER_RECORD_HEADER}\njob_id={}:{}\npid={}\ncgroup_path={cgroup_str}\nsocket_path={socket_str}\n",
-            record.job_id.shard, record.job_id.sequence, record.pid
+            "{BROKER_RECORD_HEADER}\njob_id={}\npid={}\ncgroup_path={cgroup_str}\nsocket_path={socket_str}\n",
+            record.job_id, record.pid
         );
 
         let final_path = self.record_path(record.job_id);
@@ -1258,8 +1258,7 @@ fn parse_broker_record(text: &str) -> Option<PersistedGpuBrokerRecord> {
         return None;
     }
     let job_raw = lines.next()?.strip_prefix("job_id=")?;
-    let (shard_s, seq_s) = job_raw.split_once(':')?;
-    let job_id = JobId::new(shard_s.parse().ok()?, seq_s.parse().ok()?);
+    let job_id = job_raw.parse::<JobId>().ok()?;
     let pid = lines.next()?.strip_prefix("pid=")?.parse().ok()?;
     let cgroup_path = PathBuf::from(lines.next()?.strip_prefix("cgroup_path=")?);
     let socket_path = PathBuf::from(lines.next()?.strip_prefix("socket_path=")?);

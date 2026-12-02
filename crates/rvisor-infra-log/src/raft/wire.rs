@@ -1,4 +1,4 @@
-//! Compact little-endian binary wire framing (`b"RVRF"`, v1) for replicated Raft RPCs.
+//! Compact little-endian binary wire framing (`b"RVRF"`, v2) for replicated Raft RPCs.
 //!
 //! Zero external dependencies. Enforces [`MAX_RAFT_FRAME_PAYLOAD`] (32 MiB) on
 //! both encode and decode and uses stream-safe bounded reads (`min(64 KiB)`
@@ -19,8 +19,9 @@ pub type NodeId = u64;
 /// 4-byte binary frame magic identifying Raft peer-to-peer frames (`"RVRF"`).
 pub const RAFT_FRAME_MAGIC: [u8; 4] = *b"RVRF";
 
-/// Current Raft wire protocol version.
-pub const RAFT_WIRE_VERSION: u16 = 1;
+/// Current Raft wire protocol version. A frame at any other version is refused, so replicas whose
+/// builds disagree on the layout of the commands inside entries exchange nothing.
+pub const RAFT_WIRE_VERSION: u16 = 2;
 
 /// Maximum permitted Raft frame payload length (32 MiB).
 pub const MAX_RAFT_FRAME_PAYLOAD: u32 = 32 * 1024 * 1024;
@@ -1201,6 +1202,26 @@ mod tests {
             let decoded = read_raft_frame(&mut &wire[..]).expect("decode");
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn frame_of_the_previous_wire_version_is_refused() {
+        let rpc = RaftRpc::RequestVote {
+            term: LeaderTerm(1),
+            candidate_id: 1,
+            last_log_index: 0,
+            last_log_term: LeaderTerm(0),
+            force: false,
+        };
+        let mut frame = rpc.encode_frame().expect("encode");
+        assert_eq!(frame[4..6], 2u16.to_le_bytes());
+        assert_eq!(read_raft_frame(&mut &frame[..]).expect("decode"), rpc);
+
+        frame[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            read_raft_frame(&mut &frame[..]),
+            Err(RaftWireError::Wire(WireError::UnsupportedVersion(1)))
+        ));
     }
 
     #[test]

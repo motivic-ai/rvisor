@@ -50,7 +50,7 @@ use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{
     RouterTokenScope, dispatch_internal_router_tokens, router_scope_forbidden,
 };
-use crate::routes::{ApiState, extract_bearer_token, format_job_id, get_non_null};
+use crate::routes::{ApiState, extract_bearer_token, get_non_null};
 use crate::routes_m5::{parse_json_body_object, require_admin};
 use crate::service_auth::{
     SERVICE_AUTH_SNAPSHOT_PATH, SERVICE_AUTH_VERIFY_PATH, handle_internal_service_auth_snapshot,
@@ -1412,7 +1412,7 @@ fn handle_internal_alias_lookup(req: &HttpRequest, state: &ApiState) -> HttpResp
     obj.insert("network_id".into(), JsonValue::from(network_id));
     obj.insert("alias".into(), JsonValue::from(normalized_alias));
     obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
-    obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
@@ -1618,7 +1618,7 @@ fn handle_internal_ingress_wakeup(
             let mut out = JsonObject::new();
             out.insert("ready".into(), JsonValue::from(true));
             out.insert("endpoint".into(), JsonValue::from(res.endpoint.to_string()));
-            out.insert("job_id".into(), JsonValue::from(format_job_id(res.job_id)));
+            out.insert("job_id".into(), JsonValue::from(res.job_id.to_string()));
             out.insert(
                 "directory_version".into(),
                 JsonValue::from(res.directory_version),

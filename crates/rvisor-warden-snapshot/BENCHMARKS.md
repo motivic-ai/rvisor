@@ -2523,3 +2523,259 @@ Case                                   | Workload        | STW Pause [ms]       
 1024 MiB sparse shared-anon (live)     | 1% rewritten    |   20.379 [  19.668..  21.648] |   28.974 [  28.695..  32.540] |      194460 |      194588
 1024 MiB sparse shared-anon (stop)     | full (stop)     |    0.202 [   0.192..   0.224] |  424.153 [ 383.940.. 661.010] |           0 |    10985408
 ```
+
+
+## Fetch from the fault or from the blob unit (#1980)
+
+Three consecutive optimized runs at `acd504b6` on a shared Intel Xeon 6975P-C virtual
+machine (192 vCPUs), x86-64 Linux 7.0.0-1017-aws, Ubuntu 24.04.5, rustc 1.100.0,
+Cargo's `bench` profile. Each run is
+
+```sh
+cargo bench -p rvisor-warden-snapshot --bench snapshot_s3_nvme_sweep
+```
+
+with `RVISOR_BENCH_NVME_DIR` pointing at a fresh directory on the host's ext4 root
+volume and the default 64 MiB working set. The one-minute load average at the start
+of the runs was 12.8, 7.4 and 4.6; the load was other users of the host. The harness
+is the one of the section above: a stand-in platform, a fresh guest address space per
+restore, a local page cache that can be warm, MockS3 on loopback. The AWS S3 column is
+empty because the runs were given no AWS credentials.
+
+One invocation measures both ways of choosing what a fault on a lazily restored page
+reads, at six unit sizes:
+
+- **fault** (`RestoreOptions::blob_aligned_fetch = false`, the behaviour before this
+  change): the read starts at the faulting page and runs forward for up to
+  `fetch_unit_pages`, clamped to the extent.
+- **blob unit** (`true`): the read is the `fetch_unit_pages` unit of the blob that
+  holds the page, counted from byte zero of the blob and clamped to the extent, so it
+  can start before the faulting page.
+
+`BlobReads` and `ReadAmp` are the same in all three runs. `ReadAmp` is bytes returned
+by the blob store over bytes the pass touched. Times are the lowest and highest of
+the three runs.
+
+**Ascending, 16 MiB (Suite 2a).** Both shapes make the same reads and fetch each byte
+once at every unit size (256, 64, 32, 16, 4, 2 reads at
+64 KiB through 8 MiB). Local times differ by under 1.6 ms between the shapes. MockS3
+times overlap except at 64 KiB, where the blob-unit row took 62.58–69.28 ms and the
+fault row 48.51–58.19 ms for the same 256 reads and the same bytes. The blob-unit rows
+run after the fault rows in one process; the cause was not looked for, and nothing is
+decided from the ascending times.
+
+**Descending, 16 MiB, last page first (Suite 2c).**
+
+| unit | reads, fault | ReadAmp, fault | local, fault (ms) | MockS3, fault (ms) | reads, blob unit | ReadAmp, blob unit | local, blob unit (ms) | MockS3, blob unit (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 64 KiB | 4096 | 15.94x | 157.34–202.24 | 781.99–860.45 | 256 | 1.00x | 6.61–6.85 | 57.93–69.53 |
+| 256 KiB | 4096 | 63.02x | 715.07–787.92 | 1507.61–1548.57 | 64 | 1.00x | 6.05–6.29 | 28.73–32.82 |
+| 512 KiB | 4096 | 124.03x | 1247.94–1273.06 | 3094.97–3361.78 | 32 | 1.00x | 5.45–155.65 | 24.40–30.48 |
+| 1 MiB | 4096 | 240.06x | 2847.67–2957.22 | 5432.19–6063.02 | 16 | 1.00x | 6.37–8.54 | 19.01–22.30 |
+| 4 MiB | 4096 | 768.25x | 9486.62–10106.37 | 14307.47–14654.31 | 4 | 1.00x | 7.74–8.63 | 18.35–21.52 |
+| 8 MiB | 4096 | 1024.50x | 8905.87–10169.10 | 13522.36–14307.45 | 2 | 1.00x | 7.34–8.33 | 18.02–21.39 |
+
+Read from the fault, every one of the 4096 faults reads a full unit forward and all
+but the first page of it is already present, so the bytes fetched grow with the unit.
+Read by blob unit, a descending pass makes the reads of an ascending one. The 155.65 ms
+in the 512 KiB blob-unit row is one run; the other two are 7.23 ms and 5.45 ms.
+
+**Scattered, 256 reads of 4 KiB across 48 MiB, 248 distinct pages (Suite 2b).**
+
+| unit | reads, fault | ReadAmp, fault | local p95, fault (µs) | local total, fault (ms) | MockS3 total, fault (ms) | reads, blob unit | ReadAmp, blob unit | local p95, blob unit (µs) | local total, blob unit (ms) | MockS3 total, blob unit (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 64 KiB | 219 | 14.10x | 24.2–25.5 | 4.72–4.86 | 41.94–49.84 | 215 | 13.87x | 24.4–25.3 | 4.49–4.89 | 40.10–55.79 |
+| 256 KiB | 149 | 37.85x | 84.3–86.5 | 10.90–11.03 | 50.87–67.38 | 136 | 35.10x | 87.7–91.9 | 9.59–10.13 | 44.21–52.28 |
+| 512 KiB | 109 | 54.77x | 169.0–180.8 | 15.37–16.16 | 60.21–72.41 | 88 | 45.42x | 172.9–178.8 | 12.56–13.28 | 47.81–53.61 |
+| 1 MiB | 78 | 75.44x | 355.1–365.8 | 22.59–23.38 | 77.32–81.60 | 48 | 49.55x | 321.2–353.2 | 14.37–15.13 | 46.18–49.22 |
+| 4 MiB | 40 | 125.04x | 1441.2–1504.2 | 62.24–66.81 | 104.88–121.01 | 12 | 49.55x | 8.0–20.8 | 16.18–16.90 | 42.10–48.21 |
+| 8 MiB | 28 | 179.25x | 2311.2–2512.7 | 87.40–103.81 | 120.53–138.88 | 6 | 49.55x | 5.1–5.3 | 16.28–17.98 | 35.69–39.58 |
+
+The scattered pass reads each unit of the blob at most once, so fewer reads and fewer
+bytes at every unit size, and the bytes stop growing at 49.55 times the touched bytes,
+which is every blob the pass touches read once. Read from the fault, two faults in one
+unit read overlapping ranges and the bytes keep growing with the unit. At 256 KiB the
+difference is small: 136 reads against 149, 35.10x against 37.85x, 9.59–10.13 ms
+against 10.90–11.03 ms on the local store, with p95 a few microseconds higher. From
+1 MiB up the local and MockS3 totals of the blob-unit rows are below the fault rows in
+every run. The p95 of the 4 MiB and 8 MiB blob-unit rows is small because fewer than
+one fault in twenty reads anything; the total column carries those reads.
+
+### What this decides
+
+`RestoreOptions::resume` reads by blob unit. A descending or out-of-order walk no
+longer fetches a byte more than once, an ascending walk is unchanged in reads and
+bytes, and no row here fetches more bytes by blob unit than from the fault. The unit
+size stays where it was; this record does not choose it.
+
+### What was not run
+
+- The snapshot is a full capture, where every extent starts at byte zero of its blob,
+  so a unit counted from the blob and one counted from the extent are the same ranges
+  here. Counting from the blob is held by a test on a delta capture
+  (`blob_aligned_fetch_never_reads_across_a_unit_boundary_of_the_blob`), not by a
+  number in this record.
+- Two faults in one unit at the same time: each reads the unit. The harness faults
+  from one thread.
+- A fill unit larger than the page-in unit, shared between faults or between
+  sandboxes (the worker pager), and warm against per-file cold runs.
+- Which order a real guest or the GPU helper touches pages in, a real guest, AWS S3,
+  arm64.
+
+### Raw output (three runs, Suite 2)
+
+##### run 1
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |       256 |   1.00x |          6.67 ms |         48.51 ms |                —
+256 KiB / 64p   | fault      |        64 |   1.00x |          5.77 ms |         21.67 ms |                —
+512 KiB / 128p  | fault      |        32 |   1.00x |          4.80 ms |         19.14 ms |                —
+1 MiB / 256p    | fault      |        16 |   1.00x |          5.19 ms |         18.95 ms |                —
+4 MiB / 1024p   | fault      |         4 |   1.00x |          6.43 ms |         16.55 ms |                —
+8 MiB / 2048p   | fault      |         2 |   1.00x |          7.41 ms |         15.70 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.34 ms |         63.40 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          4.55 ms |         22.52 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          4.54 ms |         18.61 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          5.17 ms |         17.27 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          6.33 ms |         17.17 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          5.99 ms |         14.57 ms |                —
+
+--- Suite 2c: fetch_unit descending 16.0 MiB cold fault, last page first (BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |      4096 |  15.94x |        157.34 ms |        803.00 ms |                —
+256 KiB / 64p   | fault      |      4096 |  63.02x |        715.07 ms |       1511.65 ms |                —
+512 KiB / 128p  | fault      |      4096 | 124.03x |       1272.68 ms |       3144.96 ms |                —
+1 MiB / 256p    | fault      |      4096 | 240.06x |       2849.56 ms |       5432.19 ms |                —
+4 MiB / 1024p   | fault      |      4096 | 768.25x |      10106.37 ms |      14307.47 ms |                —
+8 MiB / 2048p   | fault      |      4096 | 1024.50x |       8905.87 ms |      13522.36 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.85 ms |         58.51 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          6.29 ms |         28.73 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |        155.65 ms |         30.48 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          7.59 ms |         19.02 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          7.96 ms |         20.66 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          8.33 ms |         21.39 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault, total for the pass (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp | LocalDirStore                 | MockS3                        | AWS S3                       
+----------------+------------+-----------+---------+-------------------------------+-------------------------------+------------------------------
+64 KiB / 16p    | fault      |       219 |  14.10x |   21.1 /   24.5 us,   4.86 ms |  178.3 /  223.2 us,  41.94 ms | —                            
+256 KiB / 64p   | fault      |       149 |  37.85x |   56.0 /   85.8 us,  11.03 ms |  305.4 /  413.9 us,  50.87 ms | —                            
+512 KiB / 128p  | fault      |       109 |  54.77x |    5.1 /  170.6 us,  15.41 ms |    5.9 /  674.1 us,  63.81 ms | —                            
+1 MiB / 256p    | fault      |        78 |  75.44x |    4.6 /  357.5 us,  23.02 ms |    5.3 / 1154.8 us,  77.32 ms | —                            
+4 MiB / 1024p   | fault      |        40 | 125.04x |    4.4 / 1504.2 us,  66.81 ms |    4.8 / 3686.5 us, 121.01 ms | —                            
+8 MiB / 2048p   | fault      |        28 | 179.25x |    4.5 / 2311.2 us,  89.47 ms |    4.7 / 5189.1 us, 134.15 ms | —                            
+64 KiB / 16p    | blob unit  |       215 |  13.87x |   20.7 /   24.4 us,   4.83 ms |  178.1 /  224.4 us,  41.01 ms | —                            
+256 KiB / 64p   | blob unit  |       136 |  35.10x |   46.0 /   88.6 us,   9.61 ms |  311.0 /  356.5 us,  47.19 ms | —                            
+512 KiB / 128p  | blob unit  |        88 |  45.42x |    4.5 /  172.9 us,  12.93 ms |    5.1 /  596.0 us,  51.00 ms | —                            
+1 MiB / 256p    | blob unit  |        48 |  49.55x |    4.3 /  353.2 us,  15.13 ms |    4.7 / 1040.8 us,  49.22 ms | —                            
+4 MiB / 1024p   | blob unit  |        12 |  49.55x |    3.9 /    8.0 us,  16.58 ms |    4.2 /    6.5 us,  48.21 ms | —                            
+8 MiB / 2048p   | blob unit  |         6 |  49.55x |    3.9 /    5.3 us,  17.03 ms |    4.1 /    6.0 us,  39.58 ms | —                            
+```
+
+##### run 2
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |       256 |   1.00x |          6.53 ms |         58.19 ms |                —
+256 KiB / 64p   | fault      |        64 |   1.00x |          5.39 ms |         23.37 ms |                —
+512 KiB / 128p  | fault      |        32 |   1.00x |          4.63 ms |         21.47 ms |                —
+1 MiB / 256p    | fault      |        16 |   1.00x |          5.56 ms |         16.89 ms |                —
+4 MiB / 1024p   | fault      |         4 |   1.00x |          6.61 ms |         15.43 ms |                —
+8 MiB / 2048p   | fault      |         2 |   1.00x |          7.53 ms |         14.17 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.43 ms |         62.58 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          5.13 ms |         22.27 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          4.25 ms |         18.35 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          5.01 ms |         17.01 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          6.35 ms |         15.33 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          6.41 ms |         12.81 ms |                —
+
+--- Suite 2c: fetch_unit descending 16.0 MiB cold fault, last page first (BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |      4096 |  15.94x |        202.24 ms |        781.99 ms |                —
+256 KiB / 64p   | fault      |      4096 |  63.02x |        787.92 ms |       1548.57 ms |                —
+512 KiB / 128p  | fault      |      4096 | 124.03x |       1247.94 ms |       3094.97 ms |                —
+1 MiB / 256p    | fault      |      4096 | 240.06x |       2957.22 ms |       5501.29 ms |                —
+4 MiB / 1024p   | fault      |      4096 | 768.25x |       9486.62 ms |      14654.31 ms |                —
+8 MiB / 2048p   | fault      |      4096 | 1024.50x |      10000.29 ms |      14307.45 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.80 ms |         57.93 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          6.24 ms |         29.51 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          7.23 ms |         24.40 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          8.54 ms |         19.01 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          8.63 ms |         21.52 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          7.34 ms |         18.02 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault, total for the pass (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp | LocalDirStore                 | MockS3                        | AWS S3                       
+----------------+------------+-----------+---------+-------------------------------+-------------------------------+------------------------------
+64 KiB / 16p    | fault      |       219 |  14.10x |   20.3 /   25.5 us,   4.72 ms |  180.7 /  368.5 us,  48.13 ms | —                            
+256 KiB / 64p   | fault      |       149 |  37.85x |   54.3 /   86.5 us,  10.90 ms |  304.8 /  488.8 us,  55.96 ms | —                            
+512 KiB / 128p  | fault      |       109 |  54.77x |    5.1 /  180.8 us,  16.16 ms |    5.5 /  618.4 us,  60.21 ms | —                            
+1 MiB / 256p    | fault      |        78 |  75.44x |    4.9 /  365.8 us,  23.38 ms |    5.0 / 1223.4 us,  81.60 ms | —                            
+4 MiB / 1024p   | fault      |        40 | 125.04x |    4.5 / 1471.3 us,  62.24 ms |    4.6 / 3342.0 us, 104.88 ms | —                            
+8 MiB / 2048p   | fault      |        28 | 179.25x |    4.6 / 2512.7 us, 103.81 ms |    4.5 / 4795.7 us, 120.53 ms | —                            
+64 KiB / 16p    | blob unit  |       215 |  13.87x |   21.1 /   25.3 us,   4.89 ms |  177.5 /  213.5 us,  40.10 ms | —                            
+256 KiB / 64p   | blob unit  |       136 |  35.10x |   48.4 /   91.9 us,  10.13 ms |  292.1 /  354.7 us,  44.21 ms | —                            
+512 KiB / 128p  | blob unit  |        88 |  45.42x |    4.5 /  178.8 us,  13.28 ms |    4.8 /  563.7 us,  47.81 ms | —                            
+1 MiB / 256p    | blob unit  |        48 |  49.55x |    4.2 /  331.0 us,  15.02 ms |    4.5 /  989.4 us,  47.28 ms | —                            
+4 MiB / 1024p   | blob unit  |        12 |  49.55x |    4.0 /   11.4 us,  16.90 ms |    4.1 /    6.0 us,  42.10 ms | —                            
+8 MiB / 2048p   | blob unit  |         6 |  49.55x |    3.9 /    5.1 us,  17.98 ms |    3.9 /    5.6 us,  37.43 ms | —                            
+```
+
+##### run 3
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |       256 |   1.00x |          6.51 ms |         56.81 ms |                —
+256 KiB / 64p   | fault      |        64 |   1.00x |          5.58 ms |         27.70 ms |                —
+512 KiB / 128p  | fault      |        32 |   1.00x |          5.00 ms |         24.57 ms |                —
+1 MiB / 256p    | fault      |        16 |   1.00x |          5.29 ms |         19.44 ms |                —
+4 MiB / 1024p   | fault      |         4 |   1.00x |          6.54 ms |         17.61 ms |                —
+8 MiB / 2048p   | fault      |         2 |   1.00x |          7.47 ms |         16.11 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          5.95 ms |         69.28 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          5.34 ms |         22.76 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          4.24 ms |         18.78 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          4.78 ms |         20.72 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          5.88 ms |         14.51 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          6.00 ms |         13.76 ms |                —
+
+--- Suite 2c: fetch_unit descending 16.0 MiB cold fault, last page first (BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |      4096 |  15.94x |        175.83 ms |        860.45 ms |                —
+256 KiB / 64p   | fault      |      4096 |  63.02x |        751.78 ms |       1507.61 ms |                —
+512 KiB / 128p  | fault      |      4096 | 124.03x |       1273.06 ms |       3361.78 ms |                —
+1 MiB / 256p    | fault      |      4096 | 240.06x |       2847.67 ms |       6063.02 ms |                —
+4 MiB / 1024p   | fault      |      4096 | 768.25x |       9527.69 ms |      14440.01 ms |                —
+8 MiB / 2048p   | fault      |      4096 | 1024.50x |      10169.10 ms |      13751.66 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.61 ms |         69.53 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          6.05 ms |         32.82 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          5.45 ms |         24.55 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          6.37 ms |         22.30 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          7.74 ms |         18.35 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          7.55 ms |         18.66 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault, total for the pass (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp | LocalDirStore                 | MockS3                        | AWS S3                       
+----------------+------------+-----------+---------+-------------------------------+-------------------------------+------------------------------
+64 KiB / 16p    | fault      |       219 |  14.10x |   21.0 /   24.2 us,   4.77 ms |  180.2 /  432.4 us,  49.84 ms | —                            
+256 KiB / 64p   | fault      |       149 |  37.85x |   55.4 /   84.3 us,  10.94 ms |  320.1 /  640.1 us,  67.38 ms | —                            
+512 KiB / 128p  | fault      |       109 |  54.77x |    4.8 /  169.0 us,  15.37 ms |    5.6 /  817.9 us,  72.41 ms | —                            
+1 MiB / 256p    | fault      |        78 |  75.44x |    4.7 /  355.1 us,  22.59 ms |    5.2 / 1242.3 us,  81.48 ms | —                            
+4 MiB / 1024p   | fault      |        40 | 125.04x |    4.4 / 1441.2 us,  66.18 ms |    4.6 / 3481.3 us, 113.85 ms | —                            
+8 MiB / 2048p   | fault      |        28 | 179.25x |    4.4 / 2408.5 us,  87.40 ms |    4.5 / 5167.7 us, 138.88 ms | —                            
+64 KiB / 16p    | blob unit  |       215 |  13.87x |   19.9 /   24.5 us,   4.49 ms |  183.1 /  465.4 us,  55.79 ms | —                            
+256 KiB / 64p   | blob unit  |       136 |  35.10x |   49.1 /   87.7 us,   9.59 ms |  301.8 /  588.3 us,  52.28 ms | —                            
+512 KiB / 128p  | blob unit  |        88 |  45.42x |    4.5 /  173.9 us,  12.56 ms |    4.9 /  769.1 us,  53.61 ms | —                            
+1 MiB / 256p    | blob unit  |        48 |  49.55x |    4.2 /  321.2 us,  14.37 ms |    4.4 /  978.2 us,  46.18 ms | —                            
+4 MiB / 1024p   | blob unit  |        12 |  49.55x |    3.9 /   20.8 us,  16.18 ms |    3.9 /    9.1 us,  43.37 ms | —                            
+8 MiB / 2048p   | blob unit  |         6 |  49.55x |    3.9 /    5.1 us,  16.28 ms |    3.8 /    5.3 us,  35.69 ms | —                            
+```

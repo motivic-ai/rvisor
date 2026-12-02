@@ -193,6 +193,8 @@ fn fake_warden_race_helper() {
                     attempt: start.attempt,
                     exit_code: 9,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
                 let _ = server.notify_exited(rec);
@@ -328,6 +330,8 @@ fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id: JobId) {
                 memory_mib: 256,
             },
             deadline_unix_ms: now_unix_ms() + 60_000,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }],
     };
     write_worker_msg(cp_stream, &WorkerMessage::SpawnBatch(batch), 10);
