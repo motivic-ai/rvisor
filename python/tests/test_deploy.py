@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+import pickle
 import signal
 import subprocess
 import sys
@@ -230,6 +231,28 @@ class DeployedFunctionTests(unittest.TestCase):
         self.assertEqual(call.result().value, "done")
         self.assertEqual(proc.wait(timeout=10), 0)
         self.assertIn("stopping after 2 calls", proc.stderr.read())
+
+    def test_a_call_past_its_deadline_is_not_run_and_the_delivery_count_is_passed_on(self) -> None:
+        ran: list[int] = []
+
+        def run(deadline_in: float, attempts: int) -> tuple[bool, rvisor.FutureHandle]:
+            name = f"call-{len(ran)}-{attempts}"
+            handle, _ = rvisor.Future(name, namespace="tenant-7", codec="bytes", data_client=self.data)
+            raw = replica.encode_call(call_id="c", future=name, args=pickle.dumps(((1,), {})),
+                                      deadline_unix_ms=int((time.time() + deadline_in) * 1000))
+            done = replica.run_call(lambda x: ran.append(x) or x, raw, attempts=attempts, namespace="tenant-7",
+                                    job_id="job-here", data_client=self.data)
+            return done, handle
+
+        done, handle = run(-1.0, 1)
+        self.assertEqual((done, ran), (False, []))
+        with self.assertRaises(rvisor.TimeoutError):
+            handle.get(timeout=0.2)
+        done, handle = run(10.0, 3)
+        answer = replica.decode_result(handle.get(timeout=5))
+        self.assertEqual((done, ran, answer["job_id"], answer["attempts"]), (True, [1], "job-here", 3))
+        self.assertFalse(replica.run_call(lambda: 1, b"not a call", attempts=1, namespace="tenant-7", job_id="j",
+                                          data_client=self.data))
 
     def test_a_replica_without_its_environment_says_so(self) -> None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("RVISOR_")}
