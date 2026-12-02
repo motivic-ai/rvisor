@@ -1419,7 +1419,7 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
     // 2. A decodable command that returns a deterministic error (wrong-tenant OpenSession)
     //    must still advance last_applied_index and NOT poison the state machine.
     let mut bad_tenant_open = Vec::new();
-    bad_tenant_open.extend_from_slice(&4u16.to_le_bytes()); // LOG_CMD_VERSION = 4
+    bad_tenant_open.extend_from_slice(&5u16.to_le_bytes()); // LOG_CMD_VERSION = 5
     bad_tenant_open.push(2u8); // LogCommand::OpenSession tag
     bad_tenant_open.extend_from_slice(&700u64.to_le_bytes()); // volume_id
     bad_tenant_open.extend_from_slice(&8u64.to_le_bytes()); // wrong tenant_id
@@ -1533,8 +1533,13 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
         ("v1", vec![1u8, 0u8, 1u8], "version 1"),
         ("v2", vec![2u8, 0u8, 1u8], "version 2"),
         ("v3", vec![3u8, 0u8, 1u8], "version 3"),
-        ("truncated", vec![4u8], "truncated"),
-        ("unknown tag", vec![4u8, 0u8, 255u8], "version 4"),
+        (
+            "v4",
+            announce_pause_at_version(4),
+            "unsupported command version 4",
+        ),
+        ("truncated", vec![5u8], "truncated"),
+        ("unknown tag", vec![5u8, 0u8, 255u8], "version 5"),
     ] {
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut sm = VolumeRaftStateMachine::new().with_stop_signal(Arc::clone(&stop_flag));
@@ -1775,11 +1780,17 @@ where
 
 fn encode_v2_announce_pause(job_id: JobId, until_unix_ms: u64) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&4u16.to_le_bytes()); // LOG_CMD_VERSION = 4
+    out.extend_from_slice(&5u16.to_le_bytes()); // LOG_CMD_VERSION = 5
     out.push(4u8); // LogCommand::AnnouncePause tag
     out.extend_from_slice(&job_id.to_le_bytes());
     out.extend_from_slice(&until_unix_ms.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes()); // announced_epoch = PlacementEpoch(0)
+    out
+}
+
+fn announce_pause_at_version(version: u16) -> Vec<u8> {
+    let mut out = encode_v2_announce_pause(job(1), 1);
+    out[..2].copy_from_slice(&version.to_le_bytes());
     out
 }
 
@@ -1991,10 +2002,9 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             "follower node 3 did not apply valid v2 entry"
         );
 
-        // Commit an undecodable v5 entry followed by another valid entry so leader_commit >= bad_idx
+        // Commit a complete v6 entry followed by another valid entry so leader_commit >= bad_idx
         // is guaranteed to reach follower Node 3.
-        let bad_v5 = vec![5u8, 0u8, 1u8];
-        let bad_receipt = leader.propose(bad_v5).unwrap();
+        let bad_receipt = leader.propose(announce_pause_at_version(6)).unwrap();
         let _ = leader
             .propose(encode_v2_announce_pause(job(11), 6_000))
             .unwrap();
@@ -2015,8 +2025,9 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             .fatal_error()
             .expect("poisoned follower must retain fatal_error after stopping");
         assert!(
-            n3_fatal.contains(&bad_receipt.index.to_string()) && n3_fatal.contains('5'),
-            "follower fatal_error must name index {} and version 5, got: {n3_fatal}",
+            n3_fatal.contains(&bad_receipt.index.to_string())
+                && n3_fatal.contains("unsupported command version 6"),
+            "follower fatal_error must name index {} and version 6, got: {n3_fatal}",
             bad_receipt.index
         );
 
@@ -2094,12 +2105,12 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
         }
         n1.shutdown();
 
-        // Restart validation on Node 3's state dir must refuse the v5 record at startup.
+        // Restart validation on Node 3's state dir must refuse the v6 record at startup.
         let restart_err = validate_raft_state_dir(&dir3, WalDurability::Fdatasync)
             .expect_err("restarting poisoned follower node 3 must refuse at startup");
         assert!(
-            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("version 5")),
-            "expected CorruptLog naming version 5, got: {restart_err:?}"
+            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("unsupported command version 6")),
+            "expected CorruptLog naming version 6, got: {restart_err:?}"
         );
     }
 }
@@ -3112,7 +3123,7 @@ fn snapshot_hydration_rejects_an_unsupported_tree_payload() {
 
     // The Raft state machine has no blob store. Its current-format snapshot can
     // refer to a tree whose version is discovered only at service hydration.
-    let mut record = 4u16.to_le_bytes().to_vec();
+    let mut record = 5u16.to_le_bytes().to_vec();
     record.push(9); // RootFlushed
     record.extend(1u64.to_le_bytes());
     record.extend(old_root.to_bytes());

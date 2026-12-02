@@ -55,6 +55,7 @@ const MIN_CHECKPOINT_DRIVER_MAJOR: u32 = 550;
 
 const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration for `rvisor-bench gpu-snapshot`.
 #[derive(Clone, Debug, PartialEq)]
@@ -2119,7 +2120,7 @@ pub(crate) fn spawn_gpuio_broker(
     ))
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<(String, String, Duration), String> {
@@ -2203,6 +2204,8 @@ fn parse_ready_pid(line: &str) -> Option<u32> {
 }
 
 const GPU_CHECKPOINT_RESUME_PREFIX: &str = "rvisor-warden: GPU checkpoint resume took ";
+const GPU_CHECKPOINT_RESUME_FAILED_PREFIX: &str =
+    "rvisor-warden: GPU checkpoint resume failed after ";
 const GPU_CHECKPOINT_RESUME_SUFFIX: &str = " ms";
 const GPU_CHECKPOINT_RESUME_READ_PREFIX: &str = "rvisor-warden: GPU checkpoint resume read: ";
 
@@ -2387,6 +2390,34 @@ impl ControlWardenSession {
         self.child.inner_mut().id()
     }
 
+    pub(crate) fn control_writer(&self) -> Result<std::os::unix::net::UnixStream, String> {
+        self.conn
+            .try_clone()
+            .map_err(|e| format!("clone control socket: {e}"))
+    }
+
+    pub(crate) fn wait_for_exit(&mut self) -> Result<std::process::ExitStatus, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let error = loop {
+            match self.child.inner_mut().try_wait() {
+                Ok(Some(status)) => {
+                    self.child.mark_reaped();
+                    return Ok(status);
+                }
+                Err(e) => break format!("try_wait warden: {e}"),
+                Ok(None) => {}
+            }
+            if Instant::now() >= deadline {
+                break "warden did not exit within 30s".to_owned();
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        match self.child.kill_and_wait_for(REAP_TIMEOUT) {
+            Ok(()) => Err(error),
+            Err(e) => Err(format!("{error}; warden {e}")),
+        }
+    }
+
     pub(crate) fn set_read_timeout(&mut self, timeout: Duration) {
         let _ = self.conn.set_read_timeout(Some(timeout));
     }
@@ -2398,20 +2429,32 @@ impl ControlWardenSession {
             .unwrap_or_default()
     }
 
-    pub(crate) fn resume_read_line(&self, timeout: Duration) -> String {
+    fn stderr_line(&self, prefix: &str, timeout: Duration) -> Option<String> {
         let deadline = Instant::now() + timeout;
         loop {
             let found = self.stderr_lines.lock().ok().and_then(|g| {
                 g.iter()
-                    .find_map(|l| l.trim().strip_prefix(GPU_CHECKPOINT_RESUME_READ_PREFIX))
+                    .find_map(|l| l.trim().strip_prefix(prefix))
                     .map(str::to_owned)
             });
-            match found {
-                Some(line) => return line,
-                None if Instant::now() >= deadline => return String::new(),
-                None => thread::sleep(Duration::from_millis(5)),
+            if found.is_some() || Instant::now() >= deadline {
+                return found;
             }
+            thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    pub(crate) fn resume_read_line(&self, timeout: Duration) -> String {
+        self.stderr_line(GPU_CHECKPOINT_RESUME_READ_PREFIX, timeout)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn helper_failed_ms(&self) -> Option<f64> {
+        self.stderr_line(GPU_CHECKPOINT_RESUME_FAILED_PREFIX, Duration::from_secs(2))?
+            .strip_suffix(GPU_CHECKPOINT_RESUME_SUFFIX)?
+            .parse::<u64>()
+            .ok()
+            .map(|ms| ms as f64)
     }
 
     pub(crate) fn wait_helper_resume_ms(&self, timeout: Duration) -> Result<f64, String> {
@@ -2437,15 +2480,26 @@ impl ControlWardenSession {
     }
 
     pub(crate) fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+        Self::send_on(&mut self.conn, msg, seq)
+    }
+
+    pub(crate) fn send_on(
+        conn: &mut std::os::unix::net::UnixStream,
+        msg: &WardenControlMessage,
+        seq: u64,
+    ) -> Result<(), String> {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, seq)
             .map_err(|e| format!("encode control frame: {e}"))?;
-        self.conn
-            .write_all(&frame)
+        conn.write_all(&frame)
             .map_err(|e| format!("write control frame: {e}"))
     }
 
     pub(crate) fn recv(&mut self) -> Result<WardenControlMessage, String> {
+        self.recv_frame().map(|(_, message)| message)
+    }
+
+    pub(crate) fn recv_frame(&mut self) -> Result<(u64, WardenControlMessage), String> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         self.conn.read_exact(&mut hdr).map_err(|e| {
             format!(
@@ -2467,7 +2521,7 @@ impl ControlWardenSession {
                 )
             })?;
         WardenControlMessage::decode_frame(&full)
-            .map(|(_, m)| m)
+            .map(|(header, message)| (header.correlation_id, message))
             .map_err(|e| format!("decode control message: {e}"))
     }
 

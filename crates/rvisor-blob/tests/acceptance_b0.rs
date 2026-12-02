@@ -153,6 +153,7 @@ fn b0_index_envelope_roundtrip_and_reference_extraction() {
         IndexKind::VolumeTreeNode,
         IndexKind::WorkingSetList,
         IndexKind::BuildIndex,
+        IndexKind::VividSnapshot,
     ] {
         let env = IndexEnvelope::new(
             kind,
@@ -273,8 +274,8 @@ fn b0_rejects_corrupt_or_truncated_index_envelope() {
         ));
     }
 
-    // 4. Invalid kinds (0, 9, u16::MAX).
-    for bad_kind in [0u16, 9, u16::MAX] {
+    // 4. Invalid kinds (0, 10, u16::MAX).
+    for bad_kind in [0u16, 10, u16::MAX] {
         let mut buf = valid_bytes.clone();
         buf[6..8].copy_from_slice(&bad_kind.to_le_bytes());
         assert!(matches!(
