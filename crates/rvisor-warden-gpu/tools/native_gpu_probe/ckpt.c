@@ -135,7 +135,9 @@ struct hold {
 };
 
 static unsigned char pattern_byte(size_t pos) {
-    return (unsigned char)((((uint64_t)pos * 0x9e3779b97f4a7c15ULL) >> 56) ^ 0xcdU);
+    uint64_t x = (uint64_t)pos * 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    return (unsigned char)((x >> 56) ^ 0xcdU);
 }
 
 // One launch of add_one over the device memory; 0 with no kernel loaded.
@@ -360,6 +362,25 @@ static int parse_u64_field(const char *p, size_t *out) {
     if (errno || end == p || (*end != '\0' && *end != ' ')) return 0;
     *out = (size_t)v;
     return 1;
+}
+
+static int parse_unique_u64_field(const char *line, const char *key, size_t *out) {
+    size_t klen = strlen(key);
+    int found = 0;
+    const char *p = line;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *tok = p;
+        while (*p && *p != ' ') p++;
+        if ((size_t)(p - tok) >= klen && strncmp(tok, key, klen) == 0) {
+            size_t val = 0;
+            if (found || !parse_u64_field(tok + klen, &val)) return 0;
+            *out = val;
+            found = 1;
+        }
+    }
+    return found;
 }
 
 static void run_subcmd(const char *const argv[], int use_path, int close_fd1, int close_fd2,
@@ -742,9 +763,8 @@ static int cycle_main(const char *self_exe, const char *helper_path, size_t mib)
     int verify_ok = 0;
     size_t mismatches = 1;
     if (got_verify) {
-        const char *mm = strstr(out, "mismatches=");
         size_t parsed = 0;
-        int mm_ok = mm && (mm == out || mm[-1] == ' ') && parse_u64_field(mm + 11, &parsed);
+        int mm_ok = parse_unique_u64_field(out, "mismatches=", &parsed);
         if (mm_ok) mismatches = parsed;
         if (mm_ok && strncmp(out, "VERIFY ok ", 10) == 0 && mismatches == 0) verify_ok = 1;
     }

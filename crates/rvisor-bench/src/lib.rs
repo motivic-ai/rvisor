@@ -176,6 +176,7 @@ mod tests {
             runsc_wrapper_ms: None,
             iters: 1,
             warmup: 0,
+            column_order: gpu::ColumnOrder::Rotated,
             rows: vec![],
             all_measured_passed: true,
         };
