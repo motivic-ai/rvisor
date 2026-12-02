@@ -250,6 +250,7 @@ impl MockVolumeState {
             ROOT_INODE,
             ServerInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: ROOT_INODE,
                     parent: ROOT_INODE,
                     kind: FileKind::Directory,
@@ -376,6 +377,10 @@ impl SharedMockVolumeServer {
             .get(&env.session_id)
             .ok_or(VolumeClientError::StaleSession(env.session_id))?;
 
+        let target = match &env.request {
+            VolumeRequest::Symlink { target, .. } => Some(target.clone()),
+            _ => None,
+        };
         match env.request {
             VolumeRequest::Lookup { parent, name } => {
                 let dir = st
@@ -511,6 +516,7 @@ impl SharedMockVolumeServer {
                 let ino = st.next_inode;
                 st.next_inode += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Regular,
@@ -542,6 +548,14 @@ impl SharedMockVolumeServer {
                 mode,
                 uid,
                 gid,
+            }
+            | VolumeRequest::Symlink {
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+                ..
             } => {
                 let now = st.next_time_ms();
                 let parent_node = st
@@ -557,16 +571,21 @@ impl SharedMockVolumeServer {
                 let ino = st.next_inode;
                 st.next_inode += 1;
                 let attr = InodeAttr {
+                    symlink_target: target.clone(),
                     inode: ino,
                     parent,
-                    kind: FileKind::Directory,
+                    kind: if target.is_some() {
+                        FileKind::Symlink
+                    } else {
+                        FileKind::Directory
+                    },
                     mode,
                     uid,
                     gid,
-                    size: 0,
+                    size: target.as_ref().map_or(0, |t| t.len() as u64),
                     mtime_unix_ms: now,
                     atime_unix_ms: now,
-                    nlink: 2,
+                    nlink: if target.is_some() { 1 } else { 2 },
                 };
                 st.inodes.insert(
                     ino,
@@ -578,7 +597,9 @@ impl SharedMockVolumeServer {
                 );
                 let p = st.inodes.get_mut(&parent).unwrap();
                 p.children.insert(name, ino);
-                p.attr.nlink += 1;
+                if target.is_none() {
+                    p.attr.nlink += 1;
+                }
                 p.attr.mtime_unix_ms = now;
                 Ok(VolumeResponse::Attr { attr })
             }
@@ -838,6 +859,7 @@ impl SharedMockVolumeServer {
                 st.next_inode += u64::from(count);
                 st.dir_leases.insert(dir_inode, (job_id, epoch));
                 Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count: count,
@@ -860,6 +882,10 @@ impl SharedMockVolumeServer {
                 }
                 let mut applied = 0u32;
                 for op in ops {
+                    let target = match &op {
+                        DirBatchOp::Symlink { target, .. } => Some(target.clone()),
+                        _ => None,
+                    };
                     match op {
                         DirBatchOp::CreateFile {
                             parent,
@@ -879,6 +905,7 @@ impl SharedMockVolumeServer {
                                 MockVolumeState::apply_extent_delta(&mut ext_map, delta);
                             }
                             let attr = InodeAttr {
+                                symlink_target: None,
                                 inode,
                                 parent,
                                 kind: FileKind::Regular,
@@ -911,18 +938,33 @@ impl SharedMockVolumeServer {
                             uid,
                             gid,
                             mtime_unix_ms,
+                        }
+                        | DirBatchOp::Symlink {
+                            parent,
+                            inode,
+                            name,
+                            mode,
+                            uid,
+                            gid,
+                            mtime_unix_ms,
+                            ..
                         } => {
                             let attr = InodeAttr {
+                                symlink_target: target.clone(),
                                 inode,
                                 parent,
-                                kind: FileKind::Directory,
+                                kind: if target.is_some() {
+                                    FileKind::Symlink
+                                } else {
+                                    FileKind::Directory
+                                },
                                 mode,
                                 uid,
                                 gid,
-                                size: 0,
+                                size: target.as_ref().map_or(0, |t| t.len() as u64),
                                 mtime_unix_ms,
                                 atime_unix_ms: mtime_unix_ms,
-                                nlink: 2,
+                                nlink: if target.is_some() { 1 } else { 2 },
                             };
                             st.inodes.insert(
                                 inode,
@@ -934,7 +976,9 @@ impl SharedMockVolumeServer {
                             );
                             if let Some(p) = st.inodes.get_mut(&parent) {
                                 p.children.insert(name, inode);
-                                p.attr.nlink += 1;
+                                if target.is_none() {
+                                    p.attr.nlink += 1;
+                                }
                             }
                             applied += 1;
                         }
@@ -1268,7 +1312,7 @@ fn single_sandbox_full_vfs_lifecycle() {
         5
     );
 
-    // Symlink & readlink (local to mount in protocol v1)
+    // Symlink & readlink
     sb.vfs
         .symlink(&sb.thread, sb.ctx, b"beta.txt", b"/vol/sub/link_beta")
         .unwrap();
@@ -2647,6 +2691,7 @@ enum RpcTag {
     OpenSession,
     Create,
     Mkdir,
+    Symlink,
     Unlink,
     Rename,
     Setattr,
@@ -2664,6 +2709,7 @@ fn classify_request(req: &VolumeRequest) -> RpcTag {
         VolumeRequest::OpenSession { .. } => RpcTag::OpenSession,
         VolumeRequest::Create { .. } => RpcTag::Create,
         VolumeRequest::Mkdir { .. } => RpcTag::Mkdir,
+        VolumeRequest::Symlink { .. } => RpcTag::Symlink,
         VolumeRequest::Unlink { .. } => RpcTag::Unlink,
         VolumeRequest::Rename { .. } => RpcTag::Rename,
         VolumeRequest::Setattr { .. } => RpcTag::Setattr,
@@ -3493,11 +3539,11 @@ fn truncate_ftruncate_and_o_trunc_issue_single_rpc_each() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 16: Local-only symlinks (symlink, readlink, rename, unlink) emit zero mutation RPCs
+// Test 16: Symlink lifecycle through the shared namespace
 // ---------------------------------------------------------------------------
 
 #[test]
-fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
+fn symlink_lifecycle_uses_volume_namespace() {
     let server = SharedMockVolumeServer::new(1601);
     let blobs = MockBlobStore::new();
     let sb = SandboxVfs::new();
@@ -3512,6 +3558,24 @@ fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
         false,
     );
 
+    let reader = SandboxVfs::new();
+    let _reader_mount = reader.mount_volume(b"/vol", &server, &blobs, 1601, JobId::new(16, 2));
+    let target = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/target.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, target, b"shared data")
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, target).unwrap();
+
     let _ = transport.take_rpcs();
     sb.vfs
         .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/sym_a")
@@ -3520,11 +3584,63 @@ fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
         sb.vfs.readlink(&sb.thread, sb.ctx, b"/vol/sym_a").unwrap(),
         b"target.txt"
     );
+    assert_eq!(
+        sb.vfs.symlink(&sb.thread, sb.ctx, b"other", b"/vol/sym_a"),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        reader
+            .vfs
+            .readlink(&reader.thread, reader.ctx, b"/vol/sym_a")
+            .unwrap(),
+        b"target.txt"
+    );
+    let fd = reader
+        .vfs
+        .open(
+            &reader.thread,
+            reader.ctx,
+            &reader.fds,
+            b"/vol/sym_a",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(reader.read_all(fd), b"shared data");
+    reader.vfs.close(&reader.thread, &reader.fds, fd).unwrap();
+    let dir = reader
+        .vfs
+        .open(
+            &reader.thread,
+            reader.ctx,
+            &reader.fds,
+            b"/vol",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            0,
+        )
+        .unwrap();
+    let entries = reader
+        .vfs
+        .readdir(&reader.thread, &reader.fds, dir, 128)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == b"sym_a" && e.d_type == rvisor_kernel_fs::DT_LNK)
+    );
+    reader.vfs.close(&reader.thread, &reader.fds, dir).unwrap();
     sb.vfs
         .rename(&sb.thread, sb.ctx, b"/vol/sym_a", b"/vol/sym_b", 0)
         .unwrap();
     assert_eq!(
         sb.vfs.readlink(&sb.thread, sb.ctx, b"/vol/sym_b").unwrap(),
+        b"target.txt"
+    );
+    assert_eq!(
+        reader
+            .vfs
+            .readlink(&reader.thread, reader.ctx, b"/vol/sym_b")
+            .unwrap(),
         b"target.txt"
     );
     sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/sym_b").unwrap();
@@ -3533,19 +3649,19 @@ fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
         Err(Errno::ENOENT)
     );
 
-    let rpcs = transport.take_rpcs();
-    assert!(
-        !rpcs.iter().any(|t| matches!(
-            t,
-            RpcTag::Create | RpcTag::Mkdir | RpcTag::Rename | RpcTag::Unlink | RpcTag::Setattr
-        )),
-        "local symlink lifecycle must not emit mutating volume RPCs: {rpcs:?}"
+    assert_eq!(
+        reader.vfs.lstat(&reader.thread, reader.ctx, b"/vol/sym_b"),
+        Err(Errno::ENOENT)
     );
+    let rpcs = transport.take_rpcs();
+    for op in [RpcTag::Symlink, RpcTag::Rename, RpcTag::Unlink] {
+        assert!(rpcs.contains(&op), "missing {op:?} in {rpcs:?}");
+    }
     assert!(handle.take_last_error().is_none());
 }
 
 #[test]
-fn local_symlink_survives_the_mounts_own_changes_in_its_directory() {
+fn symlink_survives_the_mounts_own_changes_in_its_directory() {
     let server = SharedMockVolumeServer::new(1652);
     let blobs = MockBlobStore::new();
     let sb = SandboxVfs::new();
@@ -3559,7 +3675,7 @@ fn local_symlink_survives_the_mounts_own_changes_in_its_directory() {
         assert_eq!(
             sb.vfs
                 .readlink(&sb.thread, sb.ctx, b"/vol/d/sym")
-                .unwrap_or_else(|e| panic!("local symlink lost after {after}: {e:?}")),
+                .unwrap_or_else(|e| panic!("symlink lost after {after}: {e:?}")),
             b"target.txt"
         );
     };
@@ -3732,7 +3848,7 @@ fn kept_directory_revalidates_again_after_its_attributes_change() {
     // record must describe the entry again afterwards.
     sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d/child").unwrap();
 
-    // So a local symlink made under it now survives later walks through the directory.
+    // So a symlink made under it now survives later walks through the directory.
     sb.vfs
         .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/d/sym")
         .unwrap();
@@ -3747,11 +3863,11 @@ fn kept_directory_revalidates_again_after_its_attributes_change() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 17: Local symlink rename overwriting real file / symlink & real file overwriting symlink
+// Test 17: Cross-mount visibility when a rename replaces a regular file or symlink
 // ---------------------------------------------------------------------------
 
 #[test]
-fn local_symlink_and_real_file_cross_overwrites_stay_consistent() {
+fn symlink_and_real_file_cross_overwrites_stay_consistent() {
     let server = SharedMockVolumeServer::new(1701);
     let blobs = MockBlobStore::new();
     let sb_a = SandboxVfs::new();
@@ -3769,8 +3885,7 @@ fn local_symlink_and_real_file_cross_overwrites_stay_consistent() {
     );
     let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1701, JobId::new(17, 2));
 
-    // 1. rename(local_symlink, real_file): must unlink the replaced real volume file on the
-    //    server (no ghost file visible to Sandbox B) and clean up replaced_ino locally.
+    // Replace a regular file with a dangling symlink.
     let fd = sb_a
         .vfs
         .open(
@@ -3810,10 +3925,17 @@ fn local_symlink_and_real_file_cross_overwrites_stay_consistent() {
         sb_b.vfs
             .stat(&sb_b.thread, sb_b.ctx, b"/vol/real_victim.txt"),
         Err(Errno::ENOENT),
-        "overwritten real volume file must be unlinked on the server"
+        "following the dangling replacement fails"
     );
 
-    // 2. rename(local_symlink_1, local_symlink_2): replaces destination symlink cleanly.
+    assert_eq!(
+        sb_b.vfs
+            .readlink(&sb_b.thread, sb_b.ctx, b"/vol/real_victim.txt")
+            .unwrap(),
+        b"new-target"
+    );
+
+    // Replace the symlink with a different symlink.
     sb_a.vfs
         .symlink(&sb_a.thread, sb_a.ctx, b"sym2-target", b"/vol/sym_2")
         .unwrap();
@@ -3833,8 +3955,13 @@ fn local_symlink_and_real_file_cross_overwrites_stay_consistent() {
         b"sym2-target"
     );
 
-    // 3. rename(real_file, local_symlink): replaces local symlink with the real volume file,
-    //    removing the local symlink tracking so both mounts see the real file at the dst path.
+    assert_eq!(
+        sb_b.vfs
+            .readlink(&sb_b.thread, sb_b.ctx, b"/vol/real_victim.txt")
+            .unwrap(),
+        b"sym2-target"
+    );
+    // Replace that symlink with a regular file.
     let fd2 = sb_a
         .vfs
         .open(
@@ -5623,10 +5750,12 @@ fn dir_lease_install_same_epoch_preserves_pending_batch() {
                     epoch,
                     ino_start,
                     ino_count,
+                    ..
                 } = resp
                 {
                     grant_hook.set((epoch, ino_start, ino_count));
                     return Some(Ok(VolumeResponse::DirLeaseGranted {
+                        ownership: Default::default(),
                         epoch,
                         ino_start,
                         ino_count,
@@ -5638,6 +5767,7 @@ fn dir_lease_install_same_epoch_preserves_pending_batch() {
                     grant_hook.wait("first AcquireDirLease grant from server");
                 release_hook.wait("main thread to release second AcquireDirLease response");
                 return Some(Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count,
@@ -6078,8 +6208,8 @@ fn volume_fs_flush_all_and_release_idle_and_has_local_symlinks() {
     sb.vfs
         .symlink(&sb.thread, sb.ctx, b"data.txt", b"/vol/dir/link")
         .unwrap();
-    assert!(handle.has_local_symlinks());
-    assert!(handle.volume_fs().has_local_symlinks());
+    assert!(!handle.has_local_symlinks());
+    assert!(!handle.volume_fs().has_local_symlinks());
 
     sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/dir/link").unwrap();
     assert!(!handle.has_local_symlinks());

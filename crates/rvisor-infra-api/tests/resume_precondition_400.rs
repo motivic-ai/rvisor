@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer};
 use rvisor_infra_log::rpc::{ControlMessage, read_control_frame, write_control_frame};
-use rvisor_infra_log::{LogServer, ShardLog, SharedShardLog};
+use rvisor_infra_log::{LogServer, ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
-    Attempt, CreateMode, Digest, ExitReason, ExitRecord, JobId, LeaderTerm, PlacementEpoch,
-    PlacementKind, PlacementRecord, RECORD_VERSION,
+    Attempt, BlobClass, BlobId, BlobTag, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm,
+    JobId, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION,
 };
 
 type HookFn = Box<dyn FnOnce() + Send>;
@@ -194,22 +194,23 @@ impl Stack {
 
     fn exit(&self, job_id: JobId, epoch: u64, reason: ExitReason) {
         self.shared
-            .append_exit(
-                LeaderTerm(1),
-                ExitRecord {
-                    record_version: RECORD_VERSION,
-                    job_id,
-                    worker_id: 7,
-                    attempt: Attempt(1),
-                    epoch: PlacementEpoch(epoch),
-                    exit_code: 0,
-                    reason,
-                    exited_at_unix_ms: 2_000 + epoch,
-                    cpu_usec_total: 0,
-                    mem_byte_ms_total: 0,
-                },
-            )
+            .append_exit(LeaderTerm(1), exit_record(job_id, epoch, reason))
             .unwrap();
+    }
+}
+
+fn exit_record(job_id: JobId, epoch: u64, reason: ExitReason) -> ExitRecord {
+    ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 7,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(epoch),
+        exit_code: 0,
+        reason,
+        exited_at_unix_ms: 2_000 + epoch,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -263,6 +264,70 @@ fn job_id_of(body: &str) -> JobId {
     let start = body.find(needle).expect("job_id in response") + needle.len();
     let end = body[start..].find('"').unwrap() + start;
     body[start..end].parse::<JobId>().expect("job id text")
+}
+
+#[test]
+fn digest_free_resume_racing_a_stop_conflicts_then_uses_the_stop_manifest() {
+    let stack = Stack::start();
+    let (status, body) = stack.post("/v1/sandboxes", "{}");
+    assert_eq!(status, 201, "{body}");
+    let job_id = job_id_of(&body);
+    stack.place(job_id, 1);
+    stack.shared.report_ready(ReadyReport {
+        job_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: String::new(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    let index = stack.shared.ping().2;
+    let manifest = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0xA1; 32],
+    );
+    let shared = stack.shared.clone();
+    stack
+        .proxy
+        .as_ref()
+        .unwrap()
+        .arm_before_resume_append(move || {
+            shared
+                .append_exit_with_result(
+                    LeaderTerm(1),
+                    exit_record(job_id, 1, ExitReason::Moved),
+                    Some(manifest),
+                )
+                .unwrap();
+        });
+
+    let resume = format!(
+        r#"{{"mode":"resume","job_id":"{job_id}","request_id":"00000000000000000000000000000432"}}"#
+    );
+    let (status, body) = stack.post("/v1/sandboxes", &resume);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
+    let stopped = stack.shared.query_job(job_id);
+    assert_eq!(stopped.incarnation, 1);
+    assert_eq!(stopped.current_snapshot(), Some(manifest.digest));
+    assert_eq!(
+        stopped.create_request.unwrap().flags.mode(),
+        CreateMode::Create
+    );
+    assert_eq!(
+        stack.shared.ping().2,
+        index + 1,
+        "only the stop was appended"
+    );
+
+    let (status, body) = stack.post("/v1/sandboxes", &resume);
+    assert_eq!(status, 201, "{body}");
+    let resumed = stack.shared.query_job(job_id);
+    assert_eq!(resumed.incarnation, 2);
+    let record = resumed.create_request.unwrap();
+    assert_eq!(record.flags.mode(), CreateMode::Resume);
+    assert_eq!(record.manifest_digest, manifest.digest);
 }
 
 #[test]

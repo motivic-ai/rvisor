@@ -5433,14 +5433,8 @@ fn dict_scan_is_pure_read_no_version_or_dirty_change() {
         )
         .unwrap(),
     );
-    let srv_a = DataServer::bind(
-        ListenEndpoint::Tcp("127.0.0.1:0".into()),
-        Arc::clone(&svc_a),
-    )
-    .unwrap()
-    .spawn();
-
-    let mut ca = DataClient::connect(srv_a.bound_addr()).unwrap();
+    // No reaper on A: this test's calls are the only sender of its deltas.
+    let (_srv_a, mut ca) = serve_and_connect_no_reaper(Arc::clone(&svc_a));
     let mut cb = DataClient::connect(srv_b.bound_addr()).unwrap();
     let da = ca
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "pure", "d"))
