@@ -24,7 +24,7 @@ use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -1891,6 +1891,7 @@ fn run_debugfs(
     fake_time: &str,
     timeout: Duration,
 ) -> Result<(), ImageError> {
+    // It runs in `xattr_dir`, where a path relative to this process means something else.
     let mut cmd = Command::new(debugfs);
     cmd.current_dir(xattr_dir)
         .env_clear()
@@ -1899,8 +1900,8 @@ fn run_debugfs(
         .env("LC_ALL", "C")
         .arg("-w")
         .arg("-f")
-        .arg(script_path)
-        .arg(img_path);
+        .arg(path::absolute(script_path)?)
+        .arg(path::absolute(img_path)?);
 
     let (status, stderr) = run_command_with_timeout(cmd, "debugfs", timeout)?;
     let unexpected: Vec<&str> = stderr

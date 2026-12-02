@@ -3954,6 +3954,8 @@ struct MmInner {
     vcpu_bpf_initialized: bool,
     fd_cache: Vec<Option<CachedFd>>,
     next_victim: usize,
+    /// The stub is reaped: no request can be answered any more, and none is sent.
+    stub_gone: bool,
 }
 
 /// One guest mapping as last given to `map` / `protect`.
@@ -4293,6 +4295,7 @@ impl StubProcess {
                 vcpu_bpf_initialized: false,
                 fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
                 next_victim: 0,
+                stub_gone: false,
             }),
             slot0_init_lock: Mutex::new(()),
             thread_slots: (0..MAX_VCPU_THREADS).map(|_| OnceLock::new()).collect(),
@@ -5074,6 +5077,13 @@ impl StubProcess {
         sys::tgkill(self.pid, tid, sig)
     }
 
+    fn reaped(&self) -> bool {
+        *self
+            .reap_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Non-blocking check whether the stub has exited; reaps under `reap_lock` when `is_child`,
     /// or polls `pidfd` (`POLLIN`) when adopted (`!is_child`, where `wait4` would return `ECHILD`).
     fn poll_stub_exited(&self) -> bool {
@@ -5197,6 +5207,9 @@ impl StubProcess {
         args: [u64; 6],
         fd: Option<i32>,
     ) -> Result<(), PlatformError> {
+        if guard.stub_gone {
+            return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+        }
         let prev_seq = guard.mm_seq;
         let next_seq = prev_seq.wrapping_add(1);
         // `mm_ack_seq` is only a spin hint (a guest can forge it); reset it anyway so an
@@ -5223,7 +5236,16 @@ impl StubProcess {
         if self.spin_adaptive {
             self.mm_backoff.done();
         }
-        match reply? {
+        let status = match reply {
+            Ok(status) => status,
+            Err(err) => {
+                // A wait that fails has found the stub gone or ended it, unless the stub is
+                // not this warden's to end (handed over or staged).
+                guard.stub_gone = self.reaped();
+                return Err(err);
+            }
+        };
+        match status {
             0 => Ok(()),
             254 if matches!(cmd, CMD_MMAP | CMD_MMAP_INSTALL | CMD_MMAP_FD) => {
                 Err(PlatformError::InvalidAddress)
@@ -5322,8 +5344,9 @@ impl StubProcess {
     /// Sends `cmd` over `[addr, addr + len)` piece by piece ([`mm_range_pieces`]), so that each
     /// reply stays inside [`INTERNAL_RPC_TIMEOUT_NS`] however much the range holds.
     ///
-    /// An error on the first piece is returned with the stub as it was. An error on a later
-    /// piece ends the stub: the range is then applied in part, which no caller accounts for.
+    /// An error the stub answers the first piece with is returned with the stub alive, as one
+    /// RPC leaves it. An error on a later piece ends the stub: the range is then applied in
+    /// part, which no caller accounts for.
     fn mm_range_rpc_locked(
         &self,
         mm: &mut MmInner,
@@ -5336,6 +5359,7 @@ impl StubProcess {
             if let Err(err) = self.mm_rpc_locked(mm, cmd, [at, piece, arg, 0, 0, 0], None) {
                 if at != addr {
                     self.terminate_and_reap();
+                    mm.stub_gone = self.reaped();
                 }
                 return Err(err);
             }
@@ -7593,6 +7617,7 @@ impl SeccompTrapPlatform {
                 vcpu_bpf_initialized: false,
                 fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
                 next_victim: 0,
+                stub_gone: false,
             }),
             slot0_init_lock: Mutex::new(()),
             thread_slots,
@@ -9481,6 +9506,80 @@ mod tests {
             None,
             "the stub outlived a range applied in part"
         );
+    }
+
+    #[test]
+    fn requests_to_an_ended_stub_fail_without_waiting() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_core::Host;
+        use std::time::Instant;
+
+        const BASE: u64 = 0x8_0000_0000;
+        const LATER: usize = 20;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+        let backing = host
+            .alloc_backing(MM_RANGE_RPC_MAX_BYTES as usize)
+            .expect("alloc backing");
+        let one_page =
+            |space: SpaceId| plat.protect(space, GuestRange::new(BASE, 4096), Prot::READ);
+        let gone: Result<(), PlatformError> = Err(PlatformError::Backend(Errno::ESRCH.raw()));
+        // Without the note that the stub is gone, each request waits out one 50 ms poll.
+        let budget = Duration::from_nanos(FUTEX_POLL_NS as u64 * LATER as u64 / 2);
+
+        // Ended by the platform: a range applied in part.
+        let space = plat.new_address_space().expect("new_address_space");
+        plat.map(
+            space,
+            GuestRange::new(BASE, MM_RANGE_RPC_MAX_BYTES),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: 0,
+                len: MM_RANGE_RPC_MAX_BYTES,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map one piece");
+        one_page(space).expect("the stub answers");
+        assert!(
+            plat.protect(
+                space,
+                GuestRange::new(BASE, 2 * MM_RANGE_RPC_MAX_BYTES),
+                Prot::READ
+            )
+            .is_err()
+        );
+        // Noted by the call that ended it, so not even the next request waits.
+        assert!(
+            plat.spaces
+                .get(space, space.0 as usize)
+                .expect("space")
+                .lock_mm()
+                .stub_gone
+        );
+        let start = Instant::now();
+        for _ in 0..LATER {
+            assert_eq!(one_page(space), gone);
+        }
+        assert!(start.elapsed() < budget, "{:?}", start.elapsed());
+
+        // Ended from outside: one request finds out, at a poll, and the ones after it do not
+        // wait.
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        one_page(space).expect_err("nothing is mapped there");
+        sys::kill(pid, SIGKILL).expect("kill the stub");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while one_page(space) != gone {
+            assert!(Instant::now() < deadline, "the killed stub still answers");
+        }
+        let start = Instant::now();
+        for _ in 0..LATER {
+            assert_eq!(one_page(space), gone);
+        }
+        assert!(start.elapsed() < budget, "{:?}", start.elapsed());
     }
 
     #[test]
