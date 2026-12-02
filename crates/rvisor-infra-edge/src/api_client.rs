@@ -398,6 +398,8 @@ struct DirectoryCacheState {
     /// Persistent live pools keyed by `service_id` so refreshes reconcile in-place
     /// without resetting active `InFlightLease` counters.
     pools_by_service: HashMap<String, Arc<ServicePool>>,
+    /// Keys of `pools_by_service` whose pool is a `SingleJob` route's, not a replica pool's.
+    single_job_services: HashSet<String>,
     /// Highest `directory_version` applied to each service's live pool (`ReplicaPool` keyed by
     /// `service_id`, `SingleJob` keyed by `job:<shard>:<sequence>`). Cleared when `directory_epoch`
     /// changes.
@@ -486,6 +488,7 @@ impl ApiIngressDirectory {
             state: RwLock::new(DirectoryCacheState {
                 by_host: HashMap::new(),
                 pools_by_service: HashMap::new(),
+                single_job_services: HashSet::new(),
                 applied_version_by_service: HashMap::new(),
                 hostnames_by_service: HashMap::new(),
                 directory_epoch: None,
@@ -569,18 +572,17 @@ impl ApiIngressDirectory {
         st.directory_restarts_observed
     }
 
-    /// Return the sorted `service_id`s of the replica pools in `pools_by_service`. Single-job
-    /// routes (`job:<shard>:<sequence>`) are left out: the wake route knows no such service.
-    pub(crate) fn service_ids_snapshot(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .state
-            .read()
-            .unwrap()
+    /// Return the sorted `service_id`s of the replica pools in `pools_by_service`. The pools of
+    /// single-job routes are left out: the wake route knows no such service.
+    pub fn replica_pool_service_ids(&self) -> Vec<String> {
+        let st = self.state.read().unwrap();
+        let mut ids: Vec<String> = st
             .pools_by_service
             .keys()
-            .filter(|id| !id.starts_with("job:"))
+            .filter(|id| !st.single_job_services.contains(*id))
             .cloned()
             .collect();
+        drop(st);
         ids.sort();
         ids
     }
@@ -986,9 +988,11 @@ impl ApiIngressDirectory {
                             target.max_held.map(|n| n as usize),
                         );
                         reconcile_replica_pool(&pool, target, now_ms);
+                        st.single_job_services.remove(&service_id);
                     }
                     ApiIngressTarget::SingleJob(target) => {
                         reconcile_single_job_pool(&pool, target);
+                        st.single_job_services.insert(service_id.clone());
                     }
                 }
                 st.applied_version_by_service
@@ -5016,11 +5020,11 @@ mod tests {
     }
 
     #[test]
-    fn service_ids_snapshot_is_sorted_and_leaves_out_single_job_routes() {
+    fn replica_pool_service_ids_are_sorted_and_keep_any_adopted_name() {
         let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
             "127.0.0.1:9".parse().unwrap(),
         )));
-        for id in ["svc-b", "job:1:2", "svc-a"] {
+        for id in ["svc-b", "job:runner", "svc-a"] {
             let pool = Arc::new(ServicePool::new(
                 id.into(),
                 7,
@@ -5030,7 +5034,10 @@ mod tests {
             ));
             dir.adopt_service_pool(pool).expect("adopt");
         }
-        assert_eq!(dir.service_ids_snapshot(), ["svc-a", "svc-b"]);
+        assert_eq!(
+            dir.replica_pool_service_ids(),
+            ["job:runner", "svc-a", "svc-b"]
+        );
     }
 
     #[test]

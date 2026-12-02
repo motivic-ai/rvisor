@@ -29,7 +29,7 @@ use rvisor_infra_edge::proxy_tier::{
     AcmeChallengeLookup, AcmeHttp01Server, BalancingPolicy, ExposureMode, HashKeySource, HoldStats,
     IngressDirectory, IngressResolveError, ProxyTierConfig, ProxyTierServer, ReplicaState,
     ReplicaWakeup, RequestContext, ScaleFromZeroConfig, ScaleFromZeroCoordinator,
-    ScaleFromZeroError, TLS_ALERT_FATAL_INTERNAL_ERROR, WakeDemand,
+    ScaleFromZeroError, ServicePool, TLS_ALERT_FATAL_INTERNAL_ERROR, WakeDemand,
 };
 use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
 use rvisor_protocol::JobId;
@@ -5452,6 +5452,39 @@ fn single_job_lookup_json(
             }}
         }}"#
     )
+}
+
+#[test]
+fn replica_pool_service_ids_leave_out_a_resolved_single_job_route() {
+    let endpoint: SocketAddr = "127.0.0.1:41212".parse().unwrap();
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+                200,
+                "OK",
+                single_job_lookup_json("sj.apps.rvisor.local", "1:43", 10, endpoint),
+            ),
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
+        ApiClientConfig::new(api_server.addr()).with_bearer_token("sj-tok"),
+    ));
+    // A replica pool may carry any name, including one that looks like a single-job key.
+    dir.adopt_service_pool(Arc::new(ServicePool::new(
+        "job:runner".into(),
+        100,
+        7,
+        BalancingPolicy::RoundRobin,
+        false,
+    )))
+    .expect("adopt");
+
+    let resolved = dir
+        .resolve_hostname("sj.apps.rvisor.local")
+        .expect("single_job lookup");
+    assert_eq!(resolved.service_id, "job:1:43");
+    assert_eq!(dir.replica_pool_service_ids(), ["job:runner"]);
 }
 
 #[test]

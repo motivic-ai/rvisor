@@ -632,8 +632,15 @@ fn cold_service_held_reports_then_in_flight_then_stops() {
     // Wait for initial wake + at least 2 periodic reports while held.
     let held_posts = recorder.wait_until(
         Duration::from_secs(5),
-        "initial wake and 2 periodic held reports",
-        |entries| entries.len() >= 3,
+        "the wake and 2 periodic held reports",
+        |entries| {
+            entries.iter().any(|p| p.timeout_ms == hold_timeout_ms)
+                && entries
+                    .iter()
+                    .filter(|p| p.timeout_ms == expected_report_timeout_ms)
+                    .count()
+                    >= 2
+        },
     );
     assert_eq!(coord.held_count("svc-cold"), 1);
     // The wake and the first report race, so tell them apart by `timeout_ms`, not by position.

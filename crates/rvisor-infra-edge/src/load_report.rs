@@ -286,7 +286,7 @@ fn run_pass(
         let Some(dir) = directory_weak.upgrade() else {
             return PassOutcome::Stop;
         };
-        dir.service_ids_snapshot()
+        dir.replica_pool_service_ids()
     };
 
     {
