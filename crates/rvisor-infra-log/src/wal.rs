@@ -68,15 +68,11 @@ pub(crate) enum WalPayload {
         result: Option<BlobId>,
     },
     TermAdvance(LeaderTerm),
-    /// Kind 5. An N-1 binary refuses a WAL holding one as corruption: no downgrade after the
-    /// first owner record (rollout rule at `ShardCommand::ManifestOwner`).
-    ///
-    /// Legacy records (40 bytes) omit `job_id` and decode with `job_id: None`; new records
-    /// (50 bytes) append `job_id` so WAL replay also restores `JobEntry::last_snapshot`.
+    /// Records the job and tenant that own a snapshot manifest.
     ManifestOwner {
         tenant_id: TenantId,
         manifest: Digest,
-        job_id: Option<JobId>,
+        job_id: JobId,
     },
     /// Kind 6. Removes `(tenant_id, manifest)` from `manifest_owners` and clears `last_snapshot`
     /// on any job of `tenant_id` pointing at `manifest`.
@@ -500,13 +496,9 @@ fn encode_wal_frame(
             out[body_start + 8] = WAL_KIND_MANIFEST_OWNER;
             out[payload_start..payload_start + 8].copy_from_slice(&tenant_id.to_le_bytes());
             out[payload_start + 8..payload_start + 40].copy_from_slice(manifest);
-            if let Some(jid) = job_id {
-                out[payload_start + 40..payload_start + 40 + JobId::WIRE_LEN]
-                    .copy_from_slice(&jid.to_le_bytes());
-                40 + JobId::WIRE_LEN
-            } else {
-                40
-            }
+            out[payload_start + 40..payload_start + 40 + JobId::WIRE_LEN]
+                .copy_from_slice(&job_id.to_le_bytes());
+            40 + JobId::WIRE_LEN
         }
         WalPayload::RemoveManifestOwner {
             tenant_id,
@@ -621,28 +613,16 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             WalPayload::TermAdvance(term)
         }
         WAL_KIND_MANIFEST_OWNER => {
-            let tenant_id;
-            let manifest;
-            let job_id = if payload_bytes.len() == 40 {
-                tenant_id = u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap());
-                manifest = payload_bytes[8..40].try_into().unwrap();
-                None
-            } else if payload_bytes.len() == 40 + JobId::WIRE_LEN {
-                tenant_id = u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap());
-                manifest = payload_bytes[8..40].try_into().unwrap();
-                Some(JobId::from_le_bytes(
-                    payload_bytes[40..40 + JobId::WIRE_LEN].try_into().unwrap(),
-                ))
-            } else {
+            if payload_bytes.len() != 40 + JobId::WIRE_LEN {
                 return Err(LogError::Corruption(format!(
                     "WAL manifest owner payload length mismatch: got {}",
                     payload_bytes.len()
                 )));
-            };
+            }
             WalPayload::ManifestOwner {
-                tenant_id,
-                manifest,
-                job_id,
+                tenant_id: u64::from_le_bytes(payload_bytes[..8].try_into().unwrap()),
+                manifest: payload_bytes[8..40].try_into().unwrap(),
+                job_id: JobId::from_le_bytes(payload_bytes[40..].try_into().unwrap()),
             }
         }
         WAL_KIND_REMOVE_MANIFEST_OWNER => {
@@ -877,29 +857,14 @@ mod tests {
     }
 
     #[test]
-    fn wal_decodes_legacy_manifest_owner_and_remove_manifest_owner() {
-        let legacy = WalRecord {
-            log_index: 1,
-            payload: WalPayload::ManifestOwner {
-                tenant_id: 42,
-                manifest: [0xAB; 32],
-                job_id: None,
-            },
-        };
+    fn manifest_owner_records_round_trip() {
         let mut frame = [0u8; STACK_FRAME_CAP];
-        let legacy_len = encode_wal_frame(&legacy, &mut frame).unwrap();
-        // 8 prefix + 12 body header + 40 legacy payload = 60 bytes
-        assert_eq!(legacy_len, WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + 40);
-        let decoded_legacy =
-            decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..legacy_len]).expect("decode legacy");
-        assert_eq!(decoded_legacy, legacy);
-
         let with_job = WalRecord {
             log_index: 2,
             payload: WalPayload::ManifestOwner {
                 tenant_id: 42,
                 manifest: [0xCD; 32],
-                job_id: Some(JobId::new(3, 7)),
+                job_id: JobId::new(3, 7),
             },
         };
         let with_job_len = encode_wal_frame(&with_job, &mut frame).unwrap();

@@ -776,7 +776,7 @@ impl ShardLog {
                 payload: WalPayload::ManifestOwner {
                     tenant_id,
                     manifest,
-                    job_id: Some(job_id),
+                    job_id,
                 },
             })?;
         }
@@ -2315,28 +2315,21 @@ impl ShardLog {
                         "WAL manifest owner has zero digest at index {idx}"
                     )));
                 }
-                if let Some(jid) = job_id {
-                    if jid.shard != self.shard_id {
-                        return Err(LogError::Corruption(format!(
-                            "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
-                            jid, self.shard_id
-                        )));
-                    }
-                    if !self.jobs.contains_key(&jid.sequence) {
-                        return Err(LogError::Corruption(format!(
-                            "WAL manifest owner for unknown job {:?} at index {idx}",
-                            jid
-                        )));
-                    }
+                if job_id.shard != self.shard_id {
+                    return Err(LogError::Corruption(format!(
+                        "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
+                        job_id, self.shard_id
+                    )));
                 }
+                let entry = self.jobs.get_mut(&job_id.sequence).ok_or_else(|| {
+                    LogError::Corruption(format!(
+                        "WAL manifest owner for unknown job {job_id:?} at index {idx}"
+                    ))
+                })?;
                 self.log_index = idx;
                 self.manifest_owners.insert((tenant_id, manifest));
-                if let Some(jid) = job_id
-                    && let Some(entry) = self.jobs.get_mut(&jid.sequence)
-                {
-                    entry.last_snapshot = Some(manifest);
-                    entry.last_snapshot_incarnation = entry.incarnation;
-                }
+                entry.last_snapshot = Some(manifest);
+                entry.last_snapshot_incarnation = entry.incarnation;
             }
             WalPayload::RemoveManifestOwner {
                 tenant_id,
