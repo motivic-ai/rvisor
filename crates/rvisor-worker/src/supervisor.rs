@@ -654,91 +654,111 @@ pub fn probe_and_reattach_with_version(
         )
         .is_ok()
         {
-            match reader.read_next(&mut stream) {
-                Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Running))) => {
-                    if let Ok(write_stream) = stream.try_clone() {
-                        let _ = write_stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
-                        let control = Arc::new(SandboxControl::with_stream_and_version(
-                            write_stream,
+            let probe_deadline = Instant::now() + REATTACH_PROBE_TIMEOUT;
+            loop {
+                let rem = probe_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(rem));
+                match reader.read_next(&mut stream) {
+                    Ok(FrameRead::Frame(_, WardenControlMessage::GuestReady)) => continue,
+                    Ok(FrameRead::Frame(
+                        _,
+                        WardenControlMessage::Status(WardenStatus::Running),
+                    )) => {
+                        if let Ok(write_stream) = stream.try_clone() {
+                            let _ = write_stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
+                            let control = Arc::new(SandboxControl::with_stream_and_version(
+                                write_stream,
+                                warden_protocol_version,
+                            ));
+                            control.mark_ready();
+                            return RecoveryOutcome::StillAlive(ReattachedWarden {
+                                record: active.clone(),
+                                read_stream: stream,
+                                reader,
+                                control,
+                            });
+                        }
+                        break;
+                    }
+                    Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Idle))) => {
+                        // A warden reporting `Idle` either never started or reset to `Idle`
+                        // after a failed cold boot. Never mark it `Running`; ask it to
+                        // terminate cleanly and recover any exit record or synthesize `Failed`.
+                        let _ = write_warden_frame_with_version(
+                            &mut stream,
                             warden_protocol_version,
-                        ));
-                        control.mark_ready();
-                        return RecoveryOutcome::StillAlive(ReattachedWarden {
-                            record: active.clone(),
-                            read_stream: stream,
-                            reader,
-                            control,
-                        });
+                            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                            2,
+                        );
+                        if let Some(rec) = try_read_followup_exited(
+                            &mut stream,
+                            &mut reader,
+                            EXITED_FOLLOWUP_TIMEOUT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        if let Some(rec) = wait_for_exit_journal(
+                            &active.exit_journal_path,
+                            EXIT_JOURNAL_GRACE_WAIT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        return RecoveryOutcome::RecoveredExit {
+                            record: synthesized_exit(active, ExitReason::Failed, -1),
+                            consume_exit_journal: true,
+                        };
                     }
-                }
-                Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Idle))) => {
-                    // A warden reporting `Idle` either never started or reset to `Idle`
-                    // after a failed cold boot. Never mark it `Running`; ask it to
-                    // terminate cleanly and recover any exit record or synthesize `Failed`.
-                    let _ = write_warden_frame_with_version(
-                        &mut stream,
-                        warden_protocol_version,
-                        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
-                        2,
-                    );
-                    if let Some(rec) =
-                        try_read_followup_exited(&mut stream, &mut reader, EXITED_FOLLOWUP_TIMEOUT)
-                    {
+                    Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
                         return RecoveryOutcome::RecoveredExit {
                             record: rec,
                             consume_exit_journal: true,
                         };
                     }
-                    if let Some(rec) =
-                        wait_for_exit_journal(&active.exit_journal_path, EXIT_JOURNAL_GRACE_WAIT)
-                    {
+                    Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
+                        // Real `rvisor-warden-control` immediately sends a follow-up
+                        // `Exited(ExitRecord)` frame right after `Status(Exited)`.
+                        if let Some(rec) = try_read_followup_exited(
+                            &mut stream,
+                            &mut reader,
+                            EXITED_FOLLOWUP_TIMEOUT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        // Fall back to waiting briefly for the warden's atomic exit-journal rename.
+                        if let Some(rec) = wait_for_exit_journal(
+                            &active.exit_journal_path,
+                            EXIT_JOURNAL_GRACE_WAIT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        // Never fabricate a clean `ExitReason::Exited, exit_code: 0` when no
+                        // real `ExitRecord` was obtained.
                         return RecoveryOutcome::RecoveredExit {
-                            record: rec,
-                            consume_exit_journal: true,
+                            record: synthesized_exit(active, ExitReason::Failed, -1),
+                            consume_exit_journal: false,
                         };
                     }
-                    return RecoveryOutcome::RecoveredExit {
-                        record: synthesized_exit(active, ExitReason::Failed, -1),
-                        consume_exit_journal: true,
-                    };
-                }
-                Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
-                    return RecoveryOutcome::RecoveredExit {
-                        record: rec,
-                        consume_exit_journal: true,
-                    };
-                }
-                Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
-                    // Real `rvisor-warden-control` immediately sends a follow-up
-                    // `Exited(ExitRecord)` frame right after `Status(Exited)`.
-                    if let Some(rec) =
-                        try_read_followup_exited(&mut stream, &mut reader, EXITED_FOLLOWUP_TIMEOUT)
-                    {
-                        return RecoveryOutcome::RecoveredExit {
-                            record: rec,
-                            consume_exit_journal: true,
-                        };
+                    Ok(FrameRead::Eof) => {
+                        saw_socket_eof = true;
+                        break;
                     }
-                    // Fall back to waiting briefly for the warden's atomic exit-journal rename.
-                    if let Some(rec) =
-                        wait_for_exit_journal(&active.exit_journal_path, EXIT_JOURNAL_GRACE_WAIT)
-                    {
-                        return RecoveryOutcome::RecoveredExit {
-                            record: rec,
-                            consume_exit_journal: true,
-                        };
-                    }
-                    // Never fabricate a clean `ExitReason::Exited, exit_code: 0` when no
-                    // real `ExitRecord` was obtained.
-                    return RecoveryOutcome::RecoveredExit {
-                        record: synthesized_exit(active, ExitReason::Failed, -1),
-                        consume_exit_journal: false,
-                    };
+                    _ => break,
                 }
-                Ok(FrameRead::Eof) => {
-                    saw_socket_eof = true;
-                }
-                _ => {}
             }
         }
     }

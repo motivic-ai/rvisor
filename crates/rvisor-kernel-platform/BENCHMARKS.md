@@ -21297,3 +21297,1702 @@ Bare metal, where the KVM ioctls cost less and the ratio will differ; AMD; arm64
   destroy_vcpu+new_vcpu+run    | median=  371.46 us | min..max= 122.36..  864.53 us
   reset_vcpu+run               | Unsupported (default)
 ```
+
+## arm64 `SeccompTrapPlatform`: the stub reaps its vCPU slots, before and after (`fork_cost` on a native Arm VM, issue #1823)
+
+#1824 (`ebd3f941`) made the arm64 stub reap its vCPU slot processes, so a destroyed address space no longer leaves one orphan per slot for process 1. Two things in it can cost time: the fast path of `destroy_address_space` now waits until the killed vCPU processes have exited before it kills the stub, where it used to kill the stub without waiting for them, and the first `run` in every address space reads `/proc/<tid>/status` once. The change was developed under emulation, which shows behaviour and no timing, so the measurement was asked of devex on #1823, for pool targets 0 and 1, with the rule written before the run: if wall or CPU time per `fork` moves by more than the spread between runs, the way the fast path waits is changed; if not, the numbers are recorded and nothing else changes. The devex lead ran it and posted the raw output on #1823; the tables below are computed from that raw output and agree with the summary posted there, and the decision is the platform-arm64 lead's.
+
+### Environment
+
+- **Commits:** before `4afa23d2196cfba487251478ee2ef11d55d3495d`, the parent of the merge; after `ebd3f941442479efa95bc6196e5bf4ef689ce068`, #1824 on `main`. Under `crates/rvisor-kernel-platform` the two differ in `AGENTS.md`, `src/systrap/arm64.rs` and `tests/acceptance_systrap_arm64.rs` only.
+- **Machine:** one VM of the class the Arm CI jobs run in: Arm Neoverse-V2, 12 vCPUs reserved, 17,370 MiB visible, Linux 7.3.4.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`; `bench` profile (`optimized`) for `fork_cost`, `--release` for `rvisor-warden`.
+- **Order and load:** two checkouts on the one VM, each with its own build. Six invocations, alternating: before, after, before, after, before, after. The VM was not quiet: the two builds had just ended when the first pair started. 1-minute load at the start of each invocation: before 6.83, 3.64, 2.65; after 4.64, 3.03, 2.28.
+- **A difference from a bare `cargo bench`:** as in the section on #1757 above, process 1 of this VM session does not reap orphans, so each invocation ran under a small subreaper that reaps and counts the orphans the run leaves. It is a process of its own, outside the benchmark's; it had 21,480 orphans to reap during each "before" invocation and none during an "after" one, so it was at work beside one side only. One more "after" invocation ran with no subreaper at all.
+- **Not measured:** an idle VM, more than three runs a side, a second VM, bare metal, `runsc` (not installed; the tool leaves its column out), the shell rows (`FORK_COST_SHELL` not set). x86-64 is not part of this: the change is in `src/systrap/arm64.rs` only.
+
+### Command
+
+```bash
+# In each of the two checkouts:
+cargo build --release -p rvisor-warden
+# Three times a side, alternating between the checkouts:
+cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+### Orphans left by one invocation
+
+| | run 1 | run 2 | run 3 |
+|---|---:|---:|---:|
+| before `4afa23d2`, reaped by the subreaper | 21,480 | 21,480 | 21,480 |
+| after `ebd3f941`, reaped by the subreaper | 0 | 0 | 0 |
+
+The "after" invocation without a subreaper left no zombie, and four processes of the user (the shell and its children).
+
+One idle pooled stub (`/proc/<pid>/smaps_rollup`) is 28 kB resident and 24 kB proportional in all six invocations, as before the change.
+
+### Part 2, end to end: `fork` + child exit + `wait` under `rvisor-warden` (µs per `fork`, median of 5 rounds of 300 forks; each cell lists runs 1 / 2 / 3)
+
+The last column compares the range of the three "before" figures with the range of the three "after" figures.
+
+Parent has 0 dirty private pages, child writes 0:
+
+| | before `4afa23d2` | after `ebd3f941` | ranges |
+|---|---:|---:|---|
+| native Linux, wall | 60.0 / 44.1 / 34.7 | 46.7 / 39.4 / 37.2 | overlap |
+| systrap p=0, wall | 918.1 / 1164.1 / 701.2 | 1064.7 / 1128.0 / 944.3 | overlap |
+| systrap p=1, wall | 843.7 / 1168.7 / 562.3 | 1040.7 / 1000.4 / 1127.7 | overlap |
+| native Linux, CPU | 66.5 / 49.2 / 38.9 | 51.8 / 43.8 / 42.2 | overlap |
+| systrap p=0, CPU | 1320.8 / 1660.6 / 1045.9 | 1492.5 / 1591.2 / 1356.0 | overlap |
+| systrap p=1, CPU | 1854.4 / 2442.3 / 1409.7 | 2292.9 / 2081.5 / 2491.8 | overlap |
+
+Parent has 64 dirty private pages, child writes 4:
+
+| | before `4afa23d2` | after `ebd3f941` | ranges |
+|---|---:|---:|---|
+| native Linux, wall | 63.1 / 65.1 / 63.3 | 82.5 / 83.0 / 72.0 | after higher |
+| systrap p=0, wall | 937.1 / 1639.7 / 1016.9 | 1369.4 / 1328.9 / 1235.1 | overlap |
+| systrap p=1, wall | 858.1 / 1070.5 / 825.1 | 1119.1 / 1126.0 / 992.2 | overlap |
+| native Linux, CPU | 71.3 / 73.1 / 71.8 | 91.5 / 90.6 / 82.7 | after higher |
+| systrap p=0, CPU | 1492.1 / 2350.6 / 1597.6 | 2034.4 / 1974.6 / 1889.6 | overlap |
+| systrap p=1, CPU | 2031.7 / 2450.8 / 1940.0 | 2551.5 / 2635.0 / 2334.5 | overlap |
+
+Parent has 1024 dirty private pages, child writes 16:
+
+| | before `4afa23d2` | after `ebd3f941` | ranges |
+|---|---:|---:|---|
+| native Linux, wall | 262.7 / 305.4 / 258.5 | 442.4 / 437.3 / 250.0 | overlap |
+| systrap p=0, wall | 1222.3 / 1468.5 / 1042.0 | 1470.7 / 1691.7 / 1335.2 | overlap |
+| systrap p=1, wall | 1007.1 / 1181.9 / 882.9 | 1284.4 / 1463.2 / 950.3 | overlap |
+| native Linux, CPU | 271.1 / 313.9 / 265.1 | 453.1 / 448.8 / 258.0 | overlap |
+| systrap p=0, CPU | 1921.3 / 2243.2 / 1684.5 | 2263.9 / 2523.8 / 2003.6 | overlap |
+| systrap p=1, CPU | 2427.2 / 2796.9 / 2069.5 | 2857.1 / 3287.7 / 2212.3 | overlap |
+
+### Part 1, the platform alone: one address-space life cycle (`SeccompTrapPlatform`; µs; p50 of 200 cycles, CPU per cycle is self + children; each cell lists runs 1 / 2 / 3)
+
+Back to back, no pause between cycles:
+
+| `spin_ns`, pool | row | before `4afa23d2` | after `ebd3f941` | ranges |
+|---|---|---:|---:|---|
+| 50us, 0 | first `run` (to trap) | 24.2 / 24.1 / 24.7 | 38.2 / 32.6 / 26.3 | after higher |
+| 50us, 0 | `destroy_address_space` | 55.4 / 60.5 / 75.8 | 84.5 / 76.6 / 50.8 | overlap |
+| 50us, 0 | whole life cycle | 678.6 / 648.6 / 747.1 | 787.4 / 616.7 / 463.7 | overlap |
+| 50us, 0 | CPU per cycle | 1185.5 / 1200.6 / 1248.4 | 1271.4 / 1087.2 / 839.7 | overlap |
+| 50us, 1 | first `run` (to trap) | 29.3 / 22.5 / 33.5 | 50.4 / 43.8 / 34.5 | after higher |
+| 50us, 1 | `destroy_address_space` | 58.0 / 58.0 / 61.7 | 94.0 / 83.9 / 65.2 | after higher |
+| 50us, 1 | whole life cycle | 461.8 / 415.2 / 478.4 | 509.1 / 457.4 / 310.2 | overlap |
+| 50us, 1 | CPU per cycle | 1328.4 / 1210.1 / 1391.4 | 1456.9 / 1318.1 / 985.7 | overlap |
+| 0, 0 | first `run` (to trap) | 45.4 / 36.9 / 51.7 | 52.8 / 53.0 / 42.1 | overlap |
+| 0, 0 | `destroy_address_space` | 60.4 / 54.0 / 81.2 | 90.4 / 88.2 / 65.9 | overlap |
+| 0, 0 | whole life cycle | 1127.4 / 1001.5 / 1630.3 | 1124.6 / 1011.4 / 868.3 | overlap |
+| 0, 0 | CPU per cycle | 1438.5 / 1376.8 / 1727.2 | 1379.4 / 1338.3 / 1033.5 | overlap |
+| 0, 1 | first `run` (to trap) | 47.0 / 47.9 / 33.9 | 55.9 / 62.5 / 38.7 | overlap |
+| 0, 1 | `destroy_address_space` | 75.0 / 57.4 / 55.7 | 98.9 / 89.5 / 59.5 | overlap |
+| 0, 1 | whole life cycle | 1295.5 / 1350.6 / 712.0 | 830.4 / 804.5 / 681.5 | overlap |
+| 0, 1 | CPU per cycle | 1634.7 / 1635.8 / 1282.7 | 1485.7 / 1404.8 / 1074.2 | overlap |
+
+5 ms pause between cycles, outside the timed window:
+
+| `spin_ns`, pool | row | before `4afa23d2` | after `ebd3f941` | ranges |
+|---|---|---:|---:|---|
+| 50us, 0 | first `run` (to trap) | 24.0 / 19.7 / 17.9 | 64.7 / 48.6 / 33.1 | after higher |
+| 50us, 0 | `destroy_address_space` | 12.5 / 13.2 / 7.3 | 66.5 / 55.3 / 35.9 | after higher |
+| 50us, 0 | whole life cycle | 603.9 / 534.3 / 492.3 | 899.8 / 852.5 / 520.2 | overlap |
+| 50us, 0 | CPU per cycle | 1157.6 / 1016.5 / 946.9 | 1523.6 / 1423.8 / 952.4 | overlap |
+| 50us, 1 | first `run` (to trap) | 38.7 / 28.7 / 24.3 | 77.5 / 67.5 / 43.9 | after higher |
+| 50us, 1 | `destroy_address_space` | 16.1 / 14.8 / 13.1 | 63.0 / 57.5 / 35.5 | after higher |
+| 50us, 1 | whole life cycle | 442.3 / 335.1 / 289.7 | 592.7 / 532.4 / 333.4 | overlap |
+| 50us, 1 | CPU per cycle | 1429.5 / 1237.2 / 1098.6 | 1781.6 / 1499.2 / 1096.6 | overlap |
+| 0, 0 | first `run` (to trap) | 51.0 / 33.1 / 28.3 | 59.9 / 51.1 / 47.5 | overlap |
+| 0, 0 | `destroy_address_space` | 21.4 / 19.0 / 14.8 | 60.0 / 53.0 / 40.5 | after higher |
+| 0, 0 | whole life cycle | 1181.9 / 995.3 / 843.4 | 1131.2 / 1182.8 / 963.5 | overlap |
+| 0, 0 | CPU per cycle | 1546.3 / 1355.1 / 963.2 | 1468.1 / 1440.5 / 1146.5 | overlap |
+| 0, 1 | first `run` (to trap) | 44.0 / 35.9 / 27.0 | 71.9 / 60.2 / 44.3 | after higher |
+| 0, 1 | `destroy_address_space` | 27.1 / 20.7 / 15.5 | 68.2 / 58.5 / 43.3 | after higher |
+| 0, 1 | whole life cycle | 1318.7 / 766.9 / 645.5 | 1004.8 / 1036.5 / 727.0 | overlap |
+| 0, 1 | CPU per cycle | 1662.7 / 1443.2 / 1068.3 | 1708.5 / 1672.0 / 1209.4 | overlap |
+
+### Decision
+
+The fast path of `destroy_address_space` and the identity check on the first `run` stay as #1824 merged them.
+
+- **Orphans.** What the change is for holds on hardware: 21,480 orphans per invocation before, none after, with or without a subreaper.
+- **End to end, by the rule, nothing changes; the run does not show the change to be free.** In all twelve systrap cells of Part 2 (pool 0 and 1, wall and CPU, three workloads) the three "before" and the three "after" figures overlap. The median of three is higher after in all twelve, by 13.0 to 30.7%. The order of the runs does not explain that: "before" ran first in every pair while the load fell, which favours "after". Rows of Part 2 that the change cannot reach rose on the "after" runs too: the `ptrace` backend, which is of the same scale per `fork` and which the change does not touch, in all six of its cells, by 6.0 to 17.7% on the medians, overlapping in all six; native Linux by +26 to +30% at 64 pages (without overlap, on bases of about 63 µs wall and 72 µs CPU) and by +66% at 1024 pages, while it fell by 11% at 0 pages. Not everything untouched rose: in Part 1 the `PtracePlatform` whole life cycle and CPU per cycle are flat on the medians (-0.6% and -0.4%). And the systrap rises are proportionally larger than `ptrace`'s for the same workload and measure in eleven of the twelve cells (in µs, in ten). With three runs a side on this VM an end-to-end cost of the change cannot be separated from what the VM did between the two sides, so its size, if there is one, is not known from this run. Pool 2 and 4, which were not asked for and are in the raw output but not in the tables, are higher after in all twelve cells, by 12.8 to 30.1%; one of them (pool 4, 64 pages, wall) does not overlap, in the workload where native Linux does not overlap either.
+- **`destroy_address_space` costs 34 to 43 µs more where it used to return at once.** With a 5 ms pause between cycles its p50 was 7.3 to 27.1 µs before and 35.5 to 68.2 µs after, without overlap in any of the four configurations; the medians of three rise by 34.0 to 42.8 µs. That is the wait for the killed vCPU processes. Back to back it was 54.0 to 81.2 µs before and 50.8 to 98.9 µs after, overlapping in three of four.
+- **The first `run` is probably dearer, by an amount this run does not fix.** Higher after without overlap in five of eight configurations, and by 7.4 to 38.8 µs on the medians of three in all eight. One read of `/proc/<tid>/status` can cost that; rows the change does not touch moved by as much. The read is what makes a reused tid safe to signal, so it stays either way.
+- **Whole life cycle and CPU per cycle** overlap in all eight configurations, and the median of three is higher after in four of the eight for each.
+- **Size against a `fork`.** On the medians of three the two phases together add about 25 to 80 µs per address space, against 560 to 1,690 µs of wall time per `fork` in Part 2. Three runs a side on this VM do not resolve that.
+- **Not built.** The wait could move out of the fast path into the `DyingStubs` sweep: kill the vCPU processes, leave the stub alive with its guest memory unmapped, and kill it in a later sweep once they have exited. That is not only a matter of cost. The sweep runs only when an address space is next created, activated after a handover or destroyed, and the platform's drop reaps what is left, so a sandbox that stops forking would keep up to `MAX_DYING_STUBS` live stubs, with their threads and the backing descriptors they hold open, where today it keeps zombies. `destroy_address_space` would return with the stub not yet killed, and the acceptance tests check that it has been (`assert_pid_reapable_or_gone`). A vCPU process that does not exit would need a deadline of its own, and a stub would take two sweeps to reap instead of one. Anything of that shape would be judged on the paused `destroy_address_space` row and the back-to-back whole life cycle row, on hardware.
+
+### Raw output: the VM, the two commits and the builds
+
+Verbatim as posted on #1823.
+
+```
+=== vm ===
+cpus=12
+Mem:           17370         912       16970           0          14       16458
+7.3.4
+Architecture:                            aarch64
+CPU(s):                                  12
+Vendor ID:                               ARM
+Model name:                              Neoverse-V2
+process limit for this user: 15672
+=== commits ===
+before: 4afa23d2196cfba487251478ee2ef11d55d3495d [control] Worker exec test: publish the mock warden's probe file by rename (#183
+after: ebd3f941442479efa95bc6196e5bf4ef689ce068 [platform] arm64 systrap: the stub reaps its vCPU slots, so a destroyed address 
+files that differ under crates/rvisor-kernel-platform: crates/rvisor-kernel-platform/AGENTS.md crates/rvisor-kernel-platform/src/systrap/arm64.rs crates/rvisor-kernel-platform/tests/acceptance_systrap_arm64.rs 
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+=== build ===
+    Finished `release` profile [optimized] target(s) in 31.38s
+before warden build rc=0
+  Executable benches/fork_cost.rs (...)
+    Finished `release` profile [optimized] target(s) in 33.83s
+after warden build rc=0
+  Executable benches/fork_cost.rs (...)
+```
+
+### Raw output: `fork_cost` before (`4afa23d2`), run 1 of 3
+
+```
+=== before run 1 load=6.83 2.18 0.77 zombies-before=0 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/fork_cost.rs (target/release/build/rvisor-kernel-platform/2ee6e1bb5483c6b5/out/fork_cost-2ee6e1bb5483c6b5)
+=== Idle pooled stub memory (/proc/4754/smaps_rollup) ===
+  Rss:                  28 kB
+  Pss:                  24 kB
+  Pss_Anon:              4 kB
+  Pss_File:              0 kB
+  Pss_Shmem:            20 kB
+  Shared_Dirty:          8 kB
+  Private_Dirty:        20 kB
+
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 6.83 2.18 0.77
+-- Pattern: back-to-back (no pause) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    358.9 us | p10=    312.5 | p90=    459.5 | min=    295.9 | max=    671.2
+map x32                  | p50=    138.5 us | p10=     96.7 | p90=    153.6 | min=     82.8 | max=    392.9
+new_vcpu                 | p50=      3.1 us | p10=      1.8 | p90=      3.8 | min=      1.1 | max=      6.2
+first run (to trap)      | p50=     24.2 us | p10=     18.1 | p90=     31.3 | min=     15.5 | max=    235.8
+second run               | p50=      3.9 us | p10=      2.7 | p90=      4.8 | min=      2.3 | max=      9.2
+unmap x32                | p50=     89.3 us | p10=     61.7 | p90=     97.3 | min=     55.1 | max=    117.6
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=      1.8 | min=      0.2 | max=      2.7
+destroy_address_space    | p50=     55.4 us | p10=     10.9 | p90=    105.8 | min=      8.0 | max=    297.9
+whole life cycle         | p50=    678.6 us | p10=    624.8 | p90=    738.4 | min=    598.5 | max=    997.2
+cpu/cycle (rusage)       | total= 1185.5 us | self=  567.8 | children=  617.7
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     81.6 us | p10=     20.4 | p90=    455.7 | min=     13.9 | max=    544.7
+map x32                  | p50=    141.8 us | p10=    100.9 | p90=    182.0 | min=     83.7 | max=    467.2
+new_vcpu                 | p50=      2.8 us | p10=      0.2 | p90=     14.3 | min=      0.2 | max=     50.0
+first run (to trap)      | p50=     29.3 us | p10=     20.0 | p90=     45.7 | min=     15.7 | max=     61.2
+second run               | p50=      4.0 us | p10=      2.8 | p90=      6.8 | min=      2.1 | max=     54.4
+unmap x32                | p50=     92.4 us | p10=     63.6 | p90=    113.2 | min=     57.7 | max=    494.3
+destroy_vcpu             | p50=      2.9 us | p10=      0.2 | p90=      9.6 | min=      0.2 | max=     24.2
+destroy_address_space    | p50=     58.0 us | p10=     13.1 | p90=    105.7 | min=      9.3 | max=    145.6
+whole life cycle         | p50=    461.8 us | p10=    350.7 | p90=    785.0 | min=    305.5 | max=   1062.0
+cpu/cycle (rusage)       | total= 1328.4 us | self=  642.1 | children=  686.2
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     24.6 us | p10=     14.0 | p90=     91.2 | min=      9.3 | max=    417.2
+map x32                  | p50=    157.6 us | p10=    121.1 | p90=    183.2 | min=     98.3 | max=    420.9
+new_vcpu                 | p50=      4.2 us | p10=      0.2 | p90=     14.9 | min=      0.1 | max=    106.6
+first run (to trap)      | p50=     29.9 us | p10=     19.9 | p90=     44.9 | min=     16.3 | max=    382.0
+second run               | p50=      4.0 us | p10=      2.8 | p90=      9.8 | min=      2.2 | max=     27.9
+unmap x32                | p50=    102.2 us | p10=     73.1 | p90=    117.4 | min=     57.3 | max=    155.8
+destroy_vcpu             | p50=      4.7 us | p10=      0.5 | p90=     23.3 | min=      0.2 | max=     57.8
+destroy_address_space    | p50=     54.5 us | p10=     14.7 | p90=    168.3 | min=     11.0 | max=    418.7
+whole life cycle         | p50=    430.4 us | p10=    365.4 | p90=    554.0 | min=    241.4 | max=   1096.7
+cpu/cycle (rusage)       | total= 1416.6 us | self=  681.1 | children=  735.5
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     36.8 us | p10=     13.1 | p90=     92.7 | min=      9.4 | max=    205.1
+map x32                  | p50=    156.4 us | p10=    120.5 | p90=    185.4 | min=    104.2 | max=    350.4
+new_vcpu                 | p50=      3.3 us | p10=      0.2 | p90=     17.2 | min=      0.1 | max=     81.5
+first run (to trap)      | p50=     32.8 us | p10=     20.2 | p90=     47.3 | min=     15.3 | max=    248.2
+second run               | p50=      4.0 us | p10=      2.8 | p90=      8.9 | min=      2.2 | max=     88.2
+unmap x32                | p50=    101.9 us | p10=     75.1 | p90=    117.2 | min=     62.6 | max=    543.5
+destroy_vcpu             | p50=      3.9 us | p10=      0.3 | p90=     19.0 | min=      0.2 | max=     97.3
+destroy_address_space    | p50=     73.3 us | p10=     15.1 | p90=    189.4 | min=      9.1 | max=    338.2
+whole life cycle         | p50=    440.0 us | p10=    349.9 | p90=    548.9 | min=    283.7 | max=    846.9
+cpu/cycle (rusage)       | total= 1427.7 us | self=  685.4 | children=  742.3
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    402.2 us | p10=    287.7 | p90=    474.8 | min=    248.0 | max=    511.9
+map x32                  | p50=    289.3 us | p10=    266.1 | p90=    594.1 | min=    256.0 | max=    731.0
+new_vcpu                 | p50=      1.6 us | p10=      1.2 | p90=      2.9 | min=      1.1 | max=      5.7
+first run (to trap)      | p50=     45.4 us | p10=     27.9 | p90=     54.8 | min=     23.0 | max=     70.0
+second run               | p50=     18.2 us | p10=      9.4 | p90=     20.1 | min=      8.9 | max=    120.0
+unmap x32                | p50=    253.7 us | p10=    235.3 | p90=    553.6 | min=    229.8 | max=    636.1
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      2.0 | min=      0.2 | max=      8.2
+destroy_address_space    | p50=     60.4 us | p10=     15.8 | p90=    127.7 | min=     13.1 | max=    151.2
+whole life cycle         | p50=   1127.4 us | p10=    908.4 | p90=   1744.5 | min=    830.6 | max=   1939.1
+cpu/cycle (rusage)       | total= 1438.5 us | self=  573.9 | children=  864.6
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     30.2 us | p10=     11.4 | p90=     80.0 | min=      8.0 | max=    111.9
+map x32                  | p50=    603.1 us | p10=    334.7 | p90=    658.3 | min=    305.3 | max=   1079.0
+new_vcpu                 | p50=      5.3 us | p10=      3.4 | p90=     11.9 | min=      1.6 | max=     20.2
+first run (to trap)      | p50=     47.0 us | p10=     31.0 | p90=     54.2 | min=     21.9 | max=    141.1
+second run               | p50=     18.7 us | p10=      9.4 | p90=     20.1 | min=      7.9 | max=     42.0
+unmap x32                | p50=    519.1 us | p10=    247.0 | p90=    558.9 | min=    236.8 | max=    777.9
+destroy_vcpu             | p50=      0.9 us | p10=      0.4 | p90=      2.5 | min=      0.3 | max=     10.1
+destroy_address_space    | p50=     75.0 us | p10=     19.5 | p90=    136.5 | min=     14.2 | max=    144.1
+whole life cycle         | p50=   1295.5 us | p10=    742.6 | p90=   1423.4 | min=    661.5 | max=   1527.7
+cpu/cycle (rusage)       | total= 1634.7 us | self=  694.1 | children=  940.6
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     36.8 us | p10=     11.2 | p90=     68.9 | min=      7.6 | max=     99.0
+map x32                  | p50=    595.4 us | p10=    327.3 | p90=    658.7 | min=    304.7 | max=    773.6
+new_vcpu                 | p50=      7.2 us | p10=      4.0 | p90=     12.8 | min=      2.8 | max=     20.4
+first run (to trap)      | p50=     37.3 us | p10=     27.2 | p90=     54.9 | min=     19.7 | max=    136.4
+second run               | p50=     11.7 us | p10=      9.4 | p90=     20.3 | min=      7.1 | max=     24.0
+unmap x32                | p50=    524.8 us | p10=    246.9 | p90=    565.3 | min=    237.3 | max=    654.1
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      0.7 | min=      0.2 | max=      1.4
+destroy_address_space    | p50=     69.9 us | p10=     18.2 | p90=    134.6 | min=     14.2 | max=    302.3
+whole life cycle         | p50=   1282.7 us | p10=    721.1 | p90=   1425.1 | min=    675.4 | max=   1586.0
+cpu/cycle (rusage)       | total= 1625.2 us | self=  672.2 | children=  953.1
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     26.6 us | p10=     12.9 | p90=     71.2 | min=     11.0 | max=     88.2
+map x32                  | p50=    424.8 us | p10=    325.7 | p90=    651.8 | min=    302.8 | max=    714.8
+new_vcpu                 | p50=      6.5 us | p10=      4.0 | p90=     11.2 | min=      2.8 | max=     20.0
+first run (to trap)      | p50=     35.1 us | p10=     26.5 | p90=     52.7 | min=     19.7 | max=    112.4
+second run               | p50=     10.3 us | p10=      9.1 | p90=     20.3 | min=      7.3 | max=     31.4
+unmap x32                | p50=    259.6 us | p10=    242.1 | p90=    560.7 | min=    234.4 | max=    669.8
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.9 | min=      0.2 | max=     10.3
+destroy_address_space    | p50=     71.3 us | p10=     17.1 | p90=    130.9 | min=     13.6 | max=    191.4
+whole life cycle         | p50=    834.4 us | p10=    717.7 | p90=   1413.6 | min=    671.3 | max=   1493.6
+cpu/cycle (rusage)       | total= 1590.5 us | self=  658.6 | children=  931.9
+-- Pattern: paused (5ms between cycles, outside timed window, long enough for refill) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    401.6 us | p10=    331.5 | p90=    496.5 | min=    297.0 | max=    591.9
+map x32                  | p50=    110.0 us | p10=     91.8 | p90=    158.1 | min=     83.2 | max=    176.5
+new_vcpu                 | p50=      1.8 us | p10=      1.4 | p90=      2.9 | min=      1.2 | max=      7.4
+first run (to trap)      | p50=     24.0 us | p10=     17.2 | p90=     27.3 | min=     14.5 | max=     42.0
+second run               | p50=      3.9 us | p10=      2.7 | p90=      4.4 | min=      2.1 | max=      6.6
+unmap x32                | p50=     68.8 us | p10=     59.6 | p90=    103.8 | min=     56.8 | max=    121.8
+destroy_vcpu             | p50=      1.4 us | p10=      0.3 | p90=      2.2 | min=      0.3 | max=      4.1
+destroy_address_space    | p50=     12.5 us | p10=      8.7 | p90=     16.6 | min=      7.3 | max=     22.0
+whole life cycle         | p50=    603.9 us | p10=    532.1 | p90=    794.3 | min=    475.4 | max=    911.1
+cpu/cycle (rusage)       | total= 1157.6 us | self=  523.1 | children=  634.5
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     97.5 us | p10=     76.1 | p90=    116.9 | min=     52.1 | max=    156.3
+map x32                  | p50=    170.9 us | p10=    110.5 | p90=    197.3 | min=     92.0 | max=    218.8
+new_vcpu                 | p50=     10.1 us | p10=      0.2 | p90=     13.7 | min=      0.2 | max=     73.7
+first run (to trap)      | p50=     38.7 us | p10=     23.8 | p90=     51.0 | min=     15.0 | max=    103.4
+second run               | p50=      3.9 us | p10=      2.7 | p90=     10.3 | min=      2.6 | max=     26.5
+unmap x32                | p50=    104.5 us | p10=     74.5 | p90=    120.0 | min=     64.6 | max=    131.6
+destroy_vcpu             | p50=      3.7 us | p10=      0.4 | p90=     13.7 | min=      0.3 | max=     28.0
+destroy_address_space    | p50=     16.1 us | p10=     12.8 | p90=     21.9 | min=      9.6 | max=     28.0
+whole life cycle         | p50=    442.3 us | p10=    346.1 | p90=    493.3 | min=    245.0 | max=    563.4
+cpu/cycle (rusage)       | total= 1429.5 us | self=  678.5 | children=  751.0
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=    104.0 us | p10=     88.7 | p90=    114.4 | min=     54.1 | max=    141.1
+map x32                  | p50=    165.6 us | p10=    115.4 | p90=    196.7 | min=     94.0 | max=    221.8
+new_vcpu                 | p50=     10.8 us | p10=      0.2 | p90=     19.5 | min=      0.2 | max=     73.4
+first run (to trap)      | p50=     39.7 us | p10=     26.1 | p90=     50.4 | min=     15.2 | max=     84.6
+second run               | p50=      4.0 us | p10=      2.7 | p90=     10.7 | min=      2.5 | max=     26.3
+unmap x32                | p50=     98.6 us | p10=     74.9 | p90=    119.1 | min=     65.0 | max=    133.8
+destroy_vcpu             | p50=      4.1 us | p10=      0.7 | p90=     10.5 | min=      0.3 | max=     25.1
+destroy_address_space    | p50=     13.7 us | p10=     10.9 | p90=     17.6 | min=      8.5 | max=     25.3
+whole life cycle         | p50=    435.1 us | p10=    362.7 | p90=    497.3 | min=    314.8 | max=    541.1
+cpu/cycle (rusage)       | total= 1456.5 us | self=  702.9 | children=  753.6
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=    109.8 us | p10=     84.5 | p90=    125.0 | min=     63.9 | max=    258.7
+map x32                  | p50=    185.6 us | p10=    127.6 | p90=    212.0 | min=    103.9 | max=    333.1
+new_vcpu                 | p50=     11.7 us | p10=      0.2 | p90=     19.6 | min=      0.2 | max=     84.0
+first run (to trap)      | p50=     45.3 us | p10=     30.1 | p90=     59.6 | min=     12.5 | max=    108.6
+second run               | p50=      4.0 us | p10=      2.8 | p90=     10.8 | min=      2.3 | max=     40.9
+unmap x32                | p50=    110.6 us | p10=     79.3 | p90=    131.9 | min=     66.0 | max=    378.0
+destroy_vcpu             | p50=      4.5 us | p10=      0.7 | p90=     12.5 | min=      0.3 | max=     41.2
+destroy_address_space    | p50=     17.2 us | p10=     13.8 | p90=     23.2 | min=     10.6 | max=     62.8
+whole life cycle         | p50=    486.6 us | p10=    401.8 | p90=    540.8 | min=    319.6 | max=    927.8
+cpu/cycle (rusage)       | total= 1603.7 us | self=  777.4 | children=  826.3
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    487.1 us | p10=    391.8 | p90=    542.7 | min=    349.0 | max=    662.1
+map x32                  | p50=    303.3 us | p10=    272.5 | p90=    604.8 | min=    262.3 | max=    639.1
+new_vcpu                 | p50=      1.9 us | p10=      1.4 | p90=      2.5 | min=      1.2 | max=      3.4
+first run (to trap)      | p50=     51.0 us | p10=     32.3 | p90=     54.9 | min=     25.4 | max=     66.8
+second run               | p50=     19.1 us | p10=      9.8 | p90=     20.2 | min=      6.9 | max=     22.8
+unmap x32                | p50=    268.7 us | p10=    247.4 | p90=    561.2 | min=    238.5 | max=    909.6
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.4 | min=      0.2 | max=      2.1
+destroy_address_space    | p50=     21.4 us | p10=     16.6 | p90=     31.4 | min=     13.4 | max=     35.5
+whole life cycle         | p50=   1181.9 us | p10=   1011.5 | p90=   1774.9 | min=    966.9 | max=   2082.9
+cpu/cycle (rusage)       | total= 1546.3 us | self=  618.6 | children=  927.7
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     84.7 us | p10=     58.9 | p90=    110.7 | min=     45.2 | max=    126.9
+map x32                  | p50=    604.7 us | p10=    336.1 | p90=    662.4 | min=    313.5 | max=    734.4
+new_vcpu                 | p50=      5.8 us | p10=      4.0 | p90=     11.6 | min=      2.9 | max=     21.5
+first run (to trap)      | p50=     44.0 us | p10=     29.2 | p90=     53.8 | min=     25.2 | max=     68.7
+second run               | p50=     13.1 us | p10=      9.4 | p90=     20.4 | min=      7.9 | max=     28.4
+unmap x32                | p50=    524.7 us | p10=    248.9 | p90=    566.2 | min=    238.4 | max=    598.6
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.7 | min=      0.3 | max=      2.0
+destroy_address_space    | p50=     27.1 us | p10=     18.6 | p90=     32.4 | min=     16.2 | max=     45.8
+whole life cycle         | p50=   1318.7 us | p10=    755.8 | p90=   1415.6 | min=    723.1 | max=   1477.0
+cpu/cycle (rusage)       | total= 1662.7 us | self=  692.1 | children=  970.6
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     81.3 us | p10=     55.5 | p90=    108.1 | min=     44.5 | max=    123.6
+map x32                  | p50=    369.4 us | p10=    322.7 | p90=    666.0 | min=    286.5 | max=    710.8
+new_vcpu                 | p50=      5.8 us | p10=      3.8 | p90=     15.8 | min=      2.7 | max=    249.8
+first run (to trap)      | p50=     35.6 us | p10=     26.7 | p90=     54.2 | min=     21.4 | max=     86.1
+second run               | p50=     11.0 us | p10=      9.3 | p90=     20.1 | min=      7.0 | max=     24.5
+unmap x32                | p50=    265.7 us | p10=    244.1 | p90=    565.8 | min=    233.7 | max=    608.2
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.8 | min=      0.3 | max=      3.3
+destroy_address_space    | p50=     23.1 us | p10=     16.6 | p90=     32.2 | min=     14.3 | max=     56.5
+whole life cycle         | p50=    818.1 us | p10=    718.8 | p90=   1406.7 | min=    655.1 | max=   1491.9
+cpu/cycle (rusage)       | total= 1600.1 us | self=  664.7 | children=  935.4
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     66.9 us | p10=     47.6 | p90=     90.8 | min=     39.4 | max=    127.0
+map x32                  | p50=    342.2 us | p10=    313.5 | p90=    648.2 | min=    281.5 | max=    724.8
+new_vcpu                 | p50=      5.0 us | p10=      3.7 | p90=     12.1 | min=      2.5 | max=     20.7
+first run (to trap)      | p50=     29.7 us | p10=     23.9 | p90=     51.0 | min=     18.7 | max=     62.5
+second run               | p50=     10.0 us | p10=      9.3 | p90=     19.3 | min=      7.4 | max=     24.1
+unmap x32                | p50=    248.8 us | p10=    236.5 | p90=    554.0 | min=    230.9 | max=    598.9
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.7 | min=      0.2 | max=      1.1
+destroy_address_space    | p50=     17.3 us | p10=     14.6 | p90=     27.4 | min=     13.4 | max=     34.1
+whole life cycle         | p50=    735.6 us | p10=    675.8 | p90=   1341.8 | min=    640.9 | max=   1490.7
+cpu/cycle (rusage)       | total= 1328.0 us | self=  534.5 | children=  793.4
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    257.3 us | p10=    230.8 | p90=    398.2 | min=    216.1 | max=    537.1
+map x32                  | p50=    222.7 us | p10=    202.5 | p90=    362.6 | min=    185.1 | max=    384.8
+new_vcpu                 | p50=      0.2 us | p10=      0.2 | p90=      0.5 | min=      0.1 | max=      0.8
+first run (to trap)      | p50=    130.6 us | p10=     95.6 | p90=    199.4 | min=     89.0 | max=    220.3
+second run               | p50=      9.7 us | p10=      7.9 | p90=     18.8 | min=      6.0 | max=     22.9
+unmap x32                | p50=    200.4 us | p10=    187.4 | p90=    339.9 | min=    180.0 | max=    352.8
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      0.5 | min=      0.2 | max=      1.0
+destroy_address_space    | p50=     56.6 us | p10=     46.4 | p90=    107.5 | min=     41.9 | max=    132.9
+whole life cycle         | p50=    944.2 us | p10=    826.7 | p90=   1195.6 | min=    765.6 | max=   1390.6
+cpu/cycle (rusage)       | total= 1629.5 us | self= 1139.7 | children=  489.7
+load average at end: 5.94 2.14 0.77
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 5.94 2.14 0.77
+runsc: not found, column left out
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     60.0 | min=     38.6 | max=     71.2 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=    918.1 | min=    892.5 | max=   1007.7 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=    843.7 | min=    780.2 | max=   1026.4 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    767.3 | min=    720.0 | max=    845.8 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=    820.2 | min=    695.2 | max=    902.9 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1151.4 | min=   1038.1 | max=   1325.0 | n=5
+native Linux               | cpu us/fork  | median=     66.5 | min=     43.1 | max=     78.2 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1320.8 | min=   1307.1 | max=   1434.6 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   1854.4 | min=   1746.4 | max=   2101.1 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   1863.9 | min=   1781.1 | max=   1997.3 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   1996.5 | min=   1755.9 | max=   2178.4 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   1605.7 | min=   1437.0 | max=   1798.5 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     63.1 | min=     60.3 | max=     87.6 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=    937.1 | min=    894.3 | max=   1162.1 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=    858.1 | min=    770.7 | max=    928.9 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    808.0 | min=    805.9 | max=    875.7 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=    871.0 | min=    843.7 | max=   1027.2 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1269.9 | min=   1187.9 | max=   1387.1 | n=5
+native Linux               | cpu us/fork  | median=     71.3 | min=     67.5 | max=     96.1 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1492.1 | min=   1445.0 | max=   1760.2 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2031.7 | min=   1863.8 | max=   2040.5 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2101.2 | min=   2078.4 | max=   2117.1 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2180.9 | min=   2061.1 | max=   2200.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2078.9 | min=   1996.3 | max=   2288.6 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    262.7 | min=    254.5 | max=   1057.5 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1222.3 | min=   1025.9 | max=   2416.6 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1007.1 | min=    927.8 | max=   2254.7 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1003.5 | min=    919.9 | max=   1524.3 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1088.6 | min=    913.9 | max=   1938.0 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   2111.7 | min=   1561.8 | max=   2568.2 | n=5
+native Linux               | cpu us/fork  | median=    271.1 | min=    260.2 | max=   1080.1 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1921.3 | min=   1659.2 | max=   3429.0 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2427.2 | min=   2187.0 | max=   4725.7 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2291.3 | min=   2253.9 | max=   3668.0 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2658.5 | min=   2280.6 | max=   4165.8 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   4007.3 | min=   3043.9 | max=   4620.0 | n=5
+load average at end: 4.64 2.19 0.83
+reap-run: reaped 21480 orphans
+=== before run 1 rc=0 zombies-after=0 ===
+```
+
+### Raw output: `fork_cost` after (`ebd3f941`), run 1 of 3
+
+```
+=== after run 1 load=4.64 2.19 0.83 zombies-before=0 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/fork_cost.rs (target/release/build/rvisor-kernel-platform/2ee6e1bb5483c6b5/out/fork_cost-2ee6e1bb5483c6b5)
+=== Idle pooled stub memory (/proc/94705/smaps_rollup) ===
+  Rss:                  28 kB
+  Pss:                  24 kB
+  Pss_Anon:              4 kB
+  Pss_File:              0 kB
+  Pss_Shmem:            20 kB
+  Shared_Dirty:          8 kB
+  Private_Dirty:        20 kB
+
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 4.64 2.19 0.83
+-- Pattern: back-to-back (no pause) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    457.2 us | p10=    306.7 | p90=    534.4 | min=    272.5 | max=   2247.8
+map x32                  | p50=    101.1 us | p10=     84.8 | p90=    159.1 | min=     77.7 | max=    202.1
+new_vcpu                 | p50=      3.5 us | p10=      1.9 | p90=      6.3 | min=      0.4 | max=     10.0
+first run (to trap)      | p50=     38.2 us | p10=     30.0 | p90=     47.1 | min=     27.4 | max=    137.9
+second run               | p50=      3.1 us | p10=      2.7 | p90=      4.4 | min=      2.0 | max=      6.0
+unmap x32                | p50=     71.2 us | p10=     62.9 | p90=    112.7 | min=     58.6 | max=    175.3
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      2.4 | min=      0.2 | max=      7.1
+destroy_address_space    | p50=     84.5 us | p10=     37.7 | p90=    138.5 | min=     33.3 | max=   1077.1
+whole life cycle         | p50=    787.4 us | p10=    582.1 | p90=    912.8 | min=    523.6 | max=   2500.8
+cpu/cycle (rusage)       | total= 1271.4 us | self=  564.1 | children=  707.3
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     68.2 us | p10=     11.1 | p90=    528.6 | min=      8.2 | max=   1285.6
+map x32                  | p50=    117.6 us | p10=     90.5 | p90=    191.3 | min=     78.4 | max=    473.8
+new_vcpu                 | p50=      4.1 us | p10=      0.2 | p90=     26.0 | min=      0.1 | max=    129.6
+first run (to trap)      | p50=     50.4 us | p10=     30.1 | p90=     89.2 | min=     25.3 | max=    385.6
+second run               | p50=      3.7 us | p10=      2.7 | p90=     12.7 | min=      2.1 | max=     37.2
+unmap x32                | p50=     86.8 us | p10=     68.0 | p90=    130.5 | min=     59.4 | max=    320.9
+destroy_vcpu             | p50=      0.5 us | p10=      0.3 | p90=     21.5 | min=      0.2 | max=     60.6
+destroy_address_space    | p50=     94.0 us | p10=     41.5 | p90=    156.0 | min=     35.0 | max=    513.1
+whole life cycle         | p50=    509.1 us | p10=    397.1 | p90=    887.4 | min=    351.2 | max=   1531.3
+cpu/cycle (rusage)       | total= 1456.9 us | self=  683.9 | children=  773.0
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     56.8 us | p10=     11.9 | p90=    100.5 | min=      8.3 | max=    523.3
+map x32                  | p50=    126.3 us | p10=     99.0 | p90=    206.3 | min=     90.8 | max=    464.9
+new_vcpu                 | p50=      6.2 us | p10=      0.2 | p90=     27.9 | min=      0.1 | max=     93.3
+first run (to trap)      | p50=     45.6 us | p10=     29.0 | p90=     87.2 | min=     25.7 | max=    170.4
+second run               | p50=      3.0 us | p10=      2.4 | p90=      9.8 | min=      2.0 | max=     41.3
+unmap x32                | p50=     84.2 us | p10=     69.2 | p90=    136.4 | min=     62.4 | max=    545.5
+destroy_vcpu             | p50=      0.7 us | p10=      0.3 | p90=     23.6 | min=      0.2 | max=     43.5
+destroy_address_space    | p50=     80.5 us | p10=     40.8 | p90=    171.9 | min=     32.4 | max=    415.3
+whole life cycle         | p50=    436.1 us | p10=    374.2 | p90=    597.1 | min=    254.9 | max=    987.7
+cpu/cycle (rusage)       | total= 1459.8 us | self=  700.9 | children=  758.9
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     32.7 us | p10=     11.1 | p90=     89.8 | min=      8.1 | max=    289.9
+map x32                  | p50=    128.3 us | p10=    100.3 | p90=    213.3 | min=     85.1 | max=    326.9
+new_vcpu                 | p50=      4.6 us | p10=      0.2 | p90=     25.3 | min=      0.1 | max=    123.7
+first run (to trap)      | p50=     54.0 us | p10=     29.6 | p90=    143.4 | min=     25.6 | max=    416.8
+second run               | p50=      3.2 us | p10=      2.7 | p90=     10.4 | min=      1.8 | max=     21.5
+unmap x32                | p50=     86.4 us | p10=     69.1 | p90=    141.8 | min=     62.0 | max=    293.8
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=     20.7 | min=      0.2 | max=     70.6
+destroy_address_space    | p50=     82.2 us | p10=     41.7 | p90=    202.8 | min=     33.4 | max=    358.6
+whole life cycle         | p50=    495.2 us | p10=    370.6 | p90=    626.4 | min=    256.6 | max=    848.9
+cpu/cycle (rusage)       | total= 1512.5 us | self=  717.9 | children=  794.6
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    395.6 us | p10=    314.8 | p90=    549.4 | min=    289.2 | max=    789.0
+map x32                  | p50=    283.9 us | p10=    266.6 | p90=    600.5 | min=    250.5 | max=    778.7
+new_vcpu                 | p50=      4.3 us | p10=      3.2 | p90=      6.9 | min=      2.6 | max=     21.2
+first run (to trap)      | p50=     52.8 us | p10=     43.9 | p90=     74.7 | min=     36.8 | max=    101.8
+second run               | p50=     10.0 us | p10=      9.2 | p90=     18.9 | min=      6.7 | max=     81.8
+unmap x32                | p50=    250.2 us | p10=    240.4 | p90=    560.5 | min=    233.1 | max=    753.8
+destroy_vcpu             | p50=      0.6 us | p10=      0.2 | p90=      3.2 | min=      0.2 | max=      5.8
+destroy_address_space    | p50=     90.4 us | p10=     48.1 | p90=    147.1 | min=     38.8 | max=    530.7
+whole life cycle         | p50=   1124.6 us | p10=    982.1 | p90=   1850.6 | min=    921.3 | max=   2105.8
+cpu/cycle (rusage)       | total= 1379.4 us | self=  549.6 | children=  829.8
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     21.6 us | p10=      9.8 | p90=     66.9 | min=      7.1 | max=    192.3
+map x32                  | p50=    355.0 us | p10=    322.8 | p90=    662.0 | min=    302.3 | max=    907.0
+new_vcpu                 | p50=      9.3 us | p10=      5.1 | p90=     27.8 | min=      4.0 | max=     45.6
+first run (to trap)      | p50=     55.9 us | p10=     43.8 | p90=     81.1 | min=     38.4 | max=    108.7
+second run               | p50=     10.1 us | p10=      9.4 | p90=     19.6 | min=      7.4 | max=     32.1
+unmap x32                | p50=    257.8 us | p10=    246.3 | p90=    572.8 | min=    237.2 | max=    721.3
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      1.8 | min=      0.2 | max=      9.1
+destroy_address_space    | p50=     98.9 us | p10=     41.1 | p90=    148.8 | min=     34.7 | max=    186.9
+whole life cycle         | p50=    830.4 us | p10=    760.6 | p90=   1447.7 | min=    698.5 | max=   1722.8
+cpu/cycle (rusage)       | total= 1485.7 us | self=  634.5 | children=  851.2
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     22.0 us | p10=     13.9 | p90=     75.7 | min=      9.9 | max=     99.5
+map x32                  | p50=    375.3 us | p10=    333.7 | p90=    678.4 | min=    298.6 | max=    784.5
+new_vcpu                 | p50=     12.7 us | p10=      6.1 | p90=     24.7 | min=      4.3 | max=     40.1
+first run (to trap)      | p50=     56.0 us | p10=     46.8 | p90=     80.1 | min=     40.2 | max=    285.4
+second run               | p50=     10.0 us | p10=      9.3 | p90=     18.1 | min=      7.1 | max=    195.8
+unmap x32                | p50=    267.4 us | p10=    251.7 | p90=    578.6 | min=    241.5 | max=    689.7
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.9 | min=      0.2 | max=      1.0
+destroy_address_space    | p50=    106.7 us | p10=     42.1 | p90=    150.6 | min=     35.3 | max=    218.2
+whole life cycle         | p50=    879.0 us | p10=    787.8 | p90=   1498.1 | min=    730.0 | max=   1686.3
+cpu/cycle (rusage)       | total= 1625.2 us | self=  700.7 | children=  924.4
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     21.1 us | p10=     11.4 | p90=     77.0 | min=      9.3 | max=    145.8
+map x32                  | p50=    388.9 us | p10=    346.3 | p90=    687.9 | min=    320.3 | max=    890.9
+new_vcpu                 | p50=     10.6 us | p10=      5.8 | p90=     25.0 | min=      3.6 | max=     49.0
+first run (to trap)      | p50=     59.7 us | p10=     47.3 | p90=     84.0 | min=     40.5 | max=    220.4
+second run               | p50=     10.0 us | p10=      9.3 | p90=     19.5 | min=      8.4 | max=     23.5
+unmap x32                | p50=    266.7 us | p10=    249.0 | p90=    585.7 | min=    238.0 | max=    785.6
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      1.1 | min=      0.3 | max=     13.2
+destroy_address_space    | p50=     93.0 us | p10=     42.4 | p90=    155.5 | min=     34.7 | max=    291.9
+whole life cycle         | p50=    893.4 us | p10=    802.2 | p90=   1517.3 | min=    740.1 | max=   1683.0
+cpu/cycle (rusage)       | total= 1677.2 us | self=  711.3 | children=  965.9
+-- Pattern: paused (5ms between cycles, outside timed window, long enough for refill) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    562.5 us | p10=    465.8 | p90=    755.4 | min=    401.9 | max=   1103.6
+map x32                  | p50=    106.1 us | p10=     93.9 | p90=    182.4 | min=     84.3 | max=    381.5
+new_vcpu                 | p50=      5.1 us | p10=      3.8 | p90=      9.2 | min=      2.5 | max=     14.5
+first run (to trap)      | p50=     64.7 us | p10=     49.8 | p90=     83.6 | min=     39.6 | max=    104.1
+second run               | p50=      3.1 us | p10=      2.7 | p90=      4.6 | min=      2.2 | max=      6.3
+unmap x32                | p50=     77.1 us | p10=     68.5 | p90=    123.6 | min=     60.2 | max=    248.9
+destroy_vcpu             | p50=      1.8 us | p10=      0.5 | p90=      3.8 | min=      0.3 | max=     10.8
+destroy_address_space    | p50=     66.5 us | p10=     52.8 | p90=     92.6 | min=     43.0 | max=    111.7
+whole life cycle         | p50=    899.8 us | p10=    772.1 | p90=   1227.6 | min=    686.4 | max=   1639.6
+cpu/cycle (rusage)       | total= 1523.6 us | self=  705.6 | children=  818.0
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=    120.3 us | p10=     94.5 | p90=    174.6 | min=     66.4 | max=    257.6
+map x32                  | p50=    184.6 us | p10=    128.8 | p90=    269.2 | min=     98.9 | max=    484.8
+new_vcpu                 | p50=     14.1 us | p10=      0.9 | p90=     59.8 | min=      0.2 | max=    129.8
+first run (to trap)      | p50=     77.5 us | p10=     56.6 | p90=    113.2 | min=     45.4 | max=    329.9
+second run               | p50=      2.9 us | p10=      2.4 | p90=      9.4 | min=      1.9 | max=     25.9
+unmap x32                | p50=    103.5 us | p10=     80.0 | p90=    138.2 | min=     70.9 | max=    213.8
+destroy_vcpu             | p50=      0.8 us | p10=      0.4 | p90=      7.0 | min=      0.3 | max=     47.9
+destroy_address_space    | p50=     63.0 us | p10=     50.3 | p90=     90.5 | min=     43.1 | max=    806.5
+whole life cycle         | p50=    592.7 us | p10=    473.2 | p90=    816.0 | min=    408.7 | max=   1389.2
+cpu/cycle (rusage)       | total= 1781.6 us | self=  866.6 | children=  915.0
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=    128.4 us | p10=     95.8 | p90=    168.7 | min=     56.1 | max=    784.5
+map x32                  | p50=    188.7 us | p10=    126.1 | p90=    252.2 | min=    103.4 | max=    468.1
+new_vcpu                 | p50=     14.4 us | p10=      0.5 | p90=     39.6 | min=      0.2 | max=    347.5
+first run (to trap)      | p50=     80.5 us | p10=     60.1 | p90=    130.5 | min=     32.6 | max=    795.8
+second run               | p50=      3.7 us | p10=      2.5 | p90=     11.8 | min=      1.9 | max=     68.0
+unmap x32                | p50=    106.5 us | p10=     82.3 | p90=    135.1 | min=     71.6 | max=    292.1
+destroy_vcpu             | p50=      0.6 us | p10=      0.3 | p90=      5.0 | min=      0.2 | max=     73.8
+destroy_address_space    | p50=     67.5 us | p10=     52.7 | p90=     87.8 | min=     43.7 | max=    268.4
+whole life cycle         | p50=    608.1 us | p10=    492.4 | p90=    736.3 | min=    430.9 | max=   2010.5
+cpu/cycle (rusage)       | total= 1776.6 us | self=  876.5 | children=  900.1
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=    132.4 us | p10=     97.3 | p90=    165.9 | min=     70.2 | max=    816.1
+map x32                  | p50=    211.7 us | p10=    131.5 | p90=    271.7 | min=    114.2 | max=    354.7
+new_vcpu                 | p50=     20.4 us | p10=      0.4 | p90=     47.0 | min=      0.2 | max=    100.4
+first run (to trap)      | p50=     82.0 us | p10=     64.0 | p90=    133.8 | min=     33.7 | max=    352.0
+second run               | p50=      3.7 us | p10=      2.4 | p90=     13.2 | min=      2.1 | max=     38.4
+unmap x32                | p50=    114.7 us | p10=     86.1 | p90=    140.2 | min=     75.4 | max=    270.9
+destroy_vcpu             | p50=      0.7 us | p10=      0.4 | p90=      8.4 | min=      0.2 | max=     90.4
+destroy_address_space    | p50=     64.4 us | p10=     51.8 | p90=     82.1 | min=     40.6 | max=    107.7
+whole life cycle         | p50=    643.0 us | p10=    538.7 | p90=    758.8 | min=    451.6 | max=   1501.2
+cpu/cycle (rusage)       | total= 1871.6 us | self=  928.4 | children=  943.2
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    445.5 us | p10=    372.8 | p90=    600.7 | min=    335.7 | max=   2941.0
+map x32                  | p50=    284.3 us | p10=    268.1 | p90=    609.0 | min=    258.3 | max=    655.6
+new_vcpu                 | p50=      3.7 us | p10=      2.9 | p90=      5.9 | min=      2.5 | max=    374.6
+first run (to trap)      | p50=     59.9 us | p10=     49.5 | p90=     84.1 | min=     44.9 | max=    422.5
+second run               | p50=     10.3 us | p10=      9.5 | p90=     19.6 | min=      9.0 | max=     26.6
+unmap x32                | p50=    254.3 us | p10=    242.0 | p90=    562.5 | min=    225.9 | max=    617.5
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      0.6 | min=      0.2 | max=      6.0
+destroy_address_space    | p50=     60.0 us | p10=     49.4 | p90=     84.0 | min=     42.2 | max=    109.4
+whole life cycle         | p50=   1131.2 us | p10=   1020.2 | p90=   1932.1 | min=    962.6 | max=   3650.4
+cpu/cycle (rusage)       | total= 1468.1 us | self=  580.8 | children=  887.3
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     91.5 us | p10=     61.4 | p90=    136.9 | min=     45.3 | max=    197.9
+map x32                  | p50=    419.7 us | p10=    328.4 | p90=    704.6 | min=    306.6 | max=    987.4
+new_vcpu                 | p50=      7.3 us | p10=      4.4 | p90=     13.6 | min=      2.8 | max=     21.9
+first run (to trap)      | p50=     71.9 us | p10=     48.1 | p90=     94.1 | min=     42.0 | max=    355.2
+second run               | p50=     11.8 us | p10=      9.4 | p90=     20.2 | min=      8.3 | max=     29.8
+unmap x32                | p50=    272.0 us | p10=    248.3 | p90=    568.6 | min=    239.6 | max=    613.9
+destroy_vcpu             | p50=      0.7 us | p10=      0.3 | p90=      1.1 | min=      0.3 | max=      2.1
+destroy_address_space    | p50=     68.2 us | p10=     50.6 | p90=     84.1 | min=     38.2 | max=    114.6
+whole life cycle         | p50=   1004.8 us | p10=    787.3 | p90=   1573.2 | min=    733.3 | max=   1843.8
+cpu/cycle (rusage)       | total= 1708.5 us | self=  755.5 | children=  953.0
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=    108.6 us | p10=     81.5 | p90=    144.7 | min=     46.0 | max=    381.5
+map x32                  | p50=    676.5 us | p10=    394.9 | p90=    731.6 | min=    311.3 | max=   1059.8
+new_vcpu                 | p50=      6.9 us | p10=      5.6 | p90=     11.0 | min=      4.4 | max=     34.2
+first run (to trap)      | p50=     82.8 us | p10=     63.9 | p90=    101.5 | min=     44.2 | max=    129.9
+second run               | p50=     19.3 us | p10=      9.6 | p90=     20.7 | min=      8.7 | max=     28.8
+unmap x32                | p50=    552.0 us | p10=    260.4 | p90=    580.7 | min=    239.6 | max=    818.4
+destroy_vcpu             | p50=      0.7 us | p10=      0.4 | p90=      2.2 | min=      0.2 | max=    235.8
+destroy_address_space    | p50=     69.5 us | p10=     63.4 | p90=     82.1 | min=     43.1 | max=     96.0
+whole life cycle         | p50=   1523.4 us | p10=    958.7 | p90=   1614.1 | min=    755.3 | max=   2090.8
+cpu/cycle (rusage)       | total= 1939.9 us | self=  883.4 | children= 1056.5
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     87.7 us | p10=     60.2 | p90=    123.7 | min=     45.2 | max=    238.5
+map x32                  | p50=    440.9 us | p10=    338.3 | p90=    694.6 | min=    322.9 | max=   1010.5
+new_vcpu                 | p50=      6.2 us | p10=      3.8 | p90=     12.3 | min=      2.6 | max=    277.2
+first run (to trap)      | p50=     63.0 us | p10=     48.0 | p90=     93.9 | min=     43.9 | max=    333.6
+second run               | p50=     10.4 us | p10=      9.4 | p90=     20.1 | min=      8.1 | max=     29.6
+unmap x32                | p50=    267.3 us | p10=    245.2 | p90=    566.0 | min=    233.2 | max=    621.5
+destroy_vcpu             | p50=      0.8 us | p10=      0.3 | p90=      2.3 | min=      0.2 | max=      3.9
+destroy_address_space    | p50=     62.2 us | p10=     50.0 | p90=     84.6 | min=     40.8 | max=    132.7
+whole life cycle         | p50=    973.0 us | p10=    798.9 | p90=   1536.0 | min=    754.2 | max=   1915.5
+cpu/cycle (rusage)       | total= 1687.8 us | self=  734.8 | children=  953.0
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    251.6 us | p10=    218.6 | p90=    392.7 | min=    203.7 | max=    538.7
+map x32                  | p50=    218.9 us | p10=    204.7 | p90=    348.9 | min=    181.5 | max=    482.2
+new_vcpu                 | p50=      3.2 us | p10=      2.6 | p90=      4.5 | min=      2.3 | max=      5.8
+first run (to trap)      | p50=    138.3 us | p10=    107.0 | p90=    201.5 | min=    101.0 | max=    229.6
+second run               | p50=     16.4 us | p10=      8.1 | p90=     21.3 | min=      6.6 | max=     35.5
+unmap x32                | p50=    201.3 us | p10=    189.0 | p90=    321.6 | min=    178.4 | max=    359.3
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=      0.6 | min=      0.2 | max=      0.7
+destroy_address_space    | p50=     71.5 us | p10=     47.3 | p90=    106.1 | min=     44.1 | max=    113.8
+whole life cycle         | p50=    938.9 us | p10=    835.3 | p90=   1141.2 | min=    779.0 | max=   1300.8
+cpu/cycle (rusage)       | total= 1623.3 us | self= 1139.5 | children=  483.8
+load average at end: 3.92 2.12 0.82
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 3.92 2.12 0.82
+runsc: not found, column left out
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     46.7 | min=     36.1 | max=     58.9 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1064.7 | min=    994.3 | max=   1323.7 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1040.7 | min=    877.4 | max=   1101.0 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    918.0 | min=    792.2 | max=   1006.9 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1011.4 | min=    810.6 | max=   1099.1 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1325.8 | min=   1237.0 | max=   1368.7 | n=5
+native Linux               | cpu us/fork  | median=     51.8 | min=     40.3 | max=     64.3 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1492.5 | min=   1418.3 | max=   1804.7 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2292.9 | min=   1843.7 | max=   2441.0 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2208.7 | min=   1913.7 | max=   2367.2 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2424.3 | min=   2024.2 | max=   2597.9 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   1823.4 | min=   1696.3 | max=   1887.9 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     82.5 | min=     72.5 | max=    118.0 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1369.4 | min=   1222.4 | max=   1418.5 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1119.1 | min=   1071.2 | max=   1160.3 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1121.9 | min=   1065.7 | max=   1156.2 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1111.1 | min=   1056.6 | max=   1167.5 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1629.5 | min=   1499.0 | max=   1693.2 | n=5
+native Linux               | cpu us/fork  | median=     91.5 | min=     79.9 | max=    128.8 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   2034.4 | min=   1862.2 | max=   2109.5 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2551.5 | min=   2438.2 | max=   2732.6 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2740.0 | min=   2634.8 | max=   2750.2 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2726.3 | min=   2647.1 | max=   2832.0 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2672.5 | min=   2508.1 | max=   2712.9 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    442.4 | min=    364.2 | max=    521.3 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1470.7 | min=   1314.7 | max=   1690.5 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1284.4 | min=   1134.1 | max=   1293.6 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1245.7 | min=   1158.4 | max=   1326.9 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1279.5 | min=   1170.3 | max=   1330.3 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   2111.1 | min=   1863.0 | max=   2205.4 | n=5
+native Linux               | cpu us/fork  | median=    453.1 | min=    371.5 | max=    531.6 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   2263.9 | min=   2070.9 | max=   2493.5 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2857.1 | min=   2574.9 | max=   2944.2 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2956.8 | min=   2573.0 | max=   3123.4 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2998.3 | min=   2832.7 | max=   3169.8 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   4063.8 | min=   3638.0 | max=   4131.3 | n=5
+load average at end: 3.64 2.22 0.90
+reap-run: reaped 0 orphans
+=== after run 1 rc=0 zombies-after=0 ===
+```
+
+### Raw output: `fork_cost` before (`4afa23d2`), run 2 of 3
+
+```
+=== before run 2 load=3.64 2.22 0.90 zombies-before=0 ===
+    Finished `bench` profile [optimized] target(s) in 0.04s
+     Running benches/fork_cost.rs (target/release/build/rvisor-kernel-platform/2ee6e1bb5483c6b5/out/fork_cost-2ee6e1bb5483c6b5)
+=== Idle pooled stub memory (/proc/184655/smaps_rollup) ===
+  Rss:                  28 kB
+  Pss:                  24 kB
+  Pss_Anon:              4 kB
+  Pss_File:              0 kB
+  Pss_Shmem:            20 kB
+  Shared_Dirty:          8 kB
+  Private_Dirty:        20 kB
+
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 3.64 2.22 0.90
+-- Pattern: back-to-back (no pause) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    315.8 us | p10=    270.2 | p90=    676.8 | min=    232.9 | max=   1592.0
+map x32                  | p50=    138.2 us | p10=     89.2 | p90=    151.0 | min=     80.9 | max=    311.2
+new_vcpu                 | p50=      3.2 us | p10=      1.8 | p90=      5.8 | min=      1.2 | max=     35.0
+first run (to trap)      | p50=     24.1 us | p10=     17.8 | p90=     32.5 | min=     14.0 | max=     44.2
+second run               | p50=      3.9 us | p10=      2.7 | p90=      4.9 | min=      2.0 | max=    197.7
+unmap x32                | p50=     89.9 us | p10=     59.6 | p90=    128.0 | min=     52.8 | max=    186.9
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      1.8 | min=      0.2 | max=      9.8
+destroy_address_space    | p50=     60.5 us | p10=     12.0 | p90=    120.4 | min=      7.7 | max=    342.7
+whole life cycle         | p50=    648.6 us | p10=    489.7 | p90=   1096.0 | min=    433.2 | max=   2073.8
+cpu/cycle (rusage)       | total= 1200.6 us | self=  565.0 | children=  635.5
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     69.2 us | p10=     14.3 | p90=    425.7 | min=      7.4 | max=    712.4
+map x32                  | p50=    128.3 us | p10=     91.9 | p90=    181.2 | min=     80.6 | max=    549.6
+new_vcpu                 | p50=      3.4 us | p10=      0.3 | p90=     13.6 | min=      0.2 | max=     72.6
+first run (to trap)      | p50=     22.5 us | p10=     16.4 | p90=     35.7 | min=     14.1 | max=    233.9
+second run               | p50=      3.2 us | p10=      2.6 | p90=      6.0 | min=      2.2 | max=     83.9
+unmap x32                | p50=     73.7 us | p10=     60.6 | p90=    110.7 | min=     54.7 | max=    129.1
+destroy_vcpu             | p50=      1.7 us | p10=      0.2 | p90=      7.2 | min=      0.2 | max=     28.9
+destroy_address_space    | p50=     58.0 us | p10=     12.5 | p90=    100.8 | min=      7.4 | max=    393.3
+whole life cycle         | p50=    415.2 us | p10=    297.8 | p90=    786.8 | min=    258.7 | max=   1167.9
+cpu/cycle (rusage)       | total= 1210.1 us | self=  568.1 | children=  642.0
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     38.4 us | p10=      8.4 | p90=     93.4 | min=      5.3 | max=    801.6
+map x32                  | p50=    115.5 us | p10=     93.7 | p90=    169.3 | min=     82.9 | max=    431.3
+new_vcpu                 | p50=      3.0 us | p10=      0.2 | p90=     15.7 | min=      0.1 | max=     57.0
+first run (to trap)      | p50=     22.8 us | p10=     16.1 | p90=     41.7 | min=     13.1 | max=    240.1
+second run               | p50=      3.6 us | p10=      2.7 | p90=      7.3 | min=      2.2 | max=     25.5
+unmap x32                | p50=     72.4 us | p10=     62.4 | p90=    114.0 | min=     57.3 | max=    345.6
+destroy_vcpu             | p50=      2.7 us | p10=      0.3 | p90=     18.3 | min=      0.2 | max=     91.8
+destroy_address_space    | p50=     64.9 us | p10=     10.3 | p90=    142.5 | min=      6.6 | max=    749.5
+whole life cycle         | p50=    337.6 us | p10=    272.7 | p90=    569.5 | min=    183.3 | max=   1124.0
+cpu/cycle (rusage)       | total= 1233.9 us | self=  579.0 | children=  654.9
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     30.2 us | p10=      9.0 | p90=    183.8 | min=      6.9 | max=    523.6
+map x32                  | p50=    118.9 us | p10=     95.6 | p90=    203.3 | min=     90.0 | max=    350.6
+new_vcpu                 | p50=      3.4 us | p10=      0.2 | p90=     31.7 | min=      0.1 | max=    120.2
+first run (to trap)      | p50=     19.1 us | p10=     15.2 | p90=     37.2 | min=     14.0 | max=    181.6
+second run               | p50=      3.1 us | p10=      2.7 | p90=      5.1 | min=      2.0 | max=    100.5
+unmap x32                | p50=     77.7 us | p10=     63.0 | p90=    141.8 | min=     58.2 | max=    423.2
+destroy_vcpu             | p50=      1.8 us | p10=      0.3 | p90=     26.8 | min=      0.2 | max=    122.5
+destroy_address_space    | p50=     69.8 us | p10=     11.9 | p90=    214.9 | min=      5.5 | max=   1016.5
+whole life cycle         | p50=    403.6 us | p10=    281.5 | p90=    804.9 | min=    209.5 | max=   1972.2
+cpu/cycle (rusage)       | total= 1477.7 us | self=  716.2 | children=  761.6
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    338.2 us | p10=    269.5 | p90=    467.0 | min=    244.7 | max=   1228.3
+map x32                  | p50=    289.3 us | p10=    276.4 | p90=    600.0 | min=    259.2 | max=    666.9
+new_vcpu                 | p50=      2.7 us | p10=      2.1 | p90=      4.6 | min=      1.2 | max=     50.4
+first run (to trap)      | p50=     36.9 us | p10=     29.0 | p90=     57.8 | min=     23.8 | max=    173.1
+second run               | p50=     10.8 us | p10=      9.7 | p90=     20.2 | min=      7.2 | max=     34.3
+unmap x32                | p50=    256.0 us | p10=    245.4 | p90=    556.7 | min=    239.1 | max=    687.9
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.5 | min=      0.2 | max=      6.4
+destroy_address_space    | p50=     54.0 us | p10=     15.8 | p90=    126.9 | min=     13.8 | max=    895.4
+whole life cycle         | p50=   1001.5 us | p10=    894.9 | p90=   1767.9 | min=    836.4 | max=   2852.1
+cpu/cycle (rusage)       | total= 1376.8 us | self=  548.1 | children=  828.6
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     30.1 us | p10=      9.8 | p90=     85.7 | min=      8.3 | max=    102.5
+map x32                  | p50=    616.7 us | p10=    331.3 | p90=    652.6 | min=    305.7 | max=    815.8
+new_vcpu                 | p50=      5.1 us | p10=      3.8 | p90=      8.7 | min=      2.3 | max=     27.2
+first run (to trap)      | p50=     47.9 us | p10=     27.6 | p90=     55.0 | min=     23.0 | max=     88.1
+second run               | p50=     19.1 us | p10=      9.5 | p90=     21.5 | min=      7.1 | max=     26.8
+unmap x32                | p50=    534.3 us | p10=    249.9 | p90=    559.1 | min=    242.4 | max=    679.1
+destroy_vcpu             | p50=      0.5 us | p10=      0.2 | p90=      1.4 | min=      0.2 | max=     28.3
+destroy_address_space    | p50=     57.4 us | p10=     21.4 | p90=    137.8 | min=     15.0 | max=    269.3
+whole life cycle         | p50=   1350.6 us | p10=    721.6 | p90=   1428.4 | min=    646.1 | max=   1604.6
+cpu/cycle (rusage)       | total= 1635.8 us | self=  701.9 | children=  933.9
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     25.4 us | p10=     11.1 | p90=     68.3 | min=      7.0 | max=    140.5
+map x32                  | p50=    408.0 us | p10=    324.7 | p90=    657.6 | min=    299.9 | max=    812.6
+new_vcpu                 | p50=      6.3 us | p10=      3.8 | p90=     10.3 | min=      3.4 | max=     53.0
+first run (to trap)      | p50=     36.7 us | p10=     25.6 | p90=     54.6 | min=     21.7 | max=     81.1
+second run               | p50=     10.7 us | p10=      9.2 | p90=     20.7 | min=      6.8 | max=     35.2
+unmap x32                | p50=    292.0 us | p10=    239.0 | p90=    558.3 | min=    229.7 | max=    734.2
+destroy_vcpu             | p50=      0.5 us | p10=      0.2 | p90=      1.3 | min=      0.2 | max=      8.2
+destroy_address_space    | p50=     68.7 us | p10=     18.0 | p90=    136.3 | min=     14.6 | max=    377.1
+whole life cycle         | p50=    891.0 us | p10=    690.5 | p90=   1410.6 | min=    633.7 | max=   1663.2
+cpu/cycle (rusage)       | total= 1566.1 us | self=  660.4 | children=  905.8
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     23.6 us | p10=     11.8 | p90=     64.3 | min=      8.5 | max=     89.6
+map x32                  | p50=    350.9 us | p10=    317.9 | p90=    648.4 | min=    289.0 | max=    759.5
+new_vcpu                 | p50=      6.1 us | p10=      3.5 | p90=     10.8 | min=      2.3 | max=     22.2
+first run (to trap)      | p50=     31.9 us | p10=     26.0 | p90=     52.8 | min=     22.5 | max=     78.3
+second run               | p50=     10.1 us | p10=      9.2 | p90=     19.9 | min=      7.8 | max=     23.5
+unmap x32                | p50=    254.6 us | p10=    239.5 | p90=    557.6 | min=    232.1 | max=    643.9
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=      2.3 | min=      0.2 | max=      9.4
+destroy_address_space    | p50=     64.0 us | p10=     16.3 | p90=    125.4 | min=     14.1 | max=    161.1
+whole life cycle         | p50=    768.6 us | p10=    686.9 | p90=   1385.0 | min=    622.7 | max=   1479.0
+cpu/cycle (rusage)       | total= 1481.2 us | self=  615.5 | children=  865.6
+-- Pattern: paused (5ms between cycles, outside timed window, long enough for refill) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    339.3 us | p10=    300.5 | p90=    454.2 | min=    270.7 | max=    515.3
+map x32                  | p50=     94.9 us | p10=     84.2 | p90=    153.4 | min=     80.0 | max=    173.0
+new_vcpu                 | p50=      2.8 us | p10=      2.4 | p90=      4.0 | min=      2.2 | max=      9.4
+first run (to trap)      | p50=     19.7 us | p10=     16.0 | p90=     27.0 | min=     14.4 | max=     36.6
+second run               | p50=      3.1 us | p10=      2.7 | p90=      4.3 | min=      2.3 | max=      5.3
+unmap x32                | p50=     60.5 us | p10=     56.2 | p90=     98.5 | min=     53.4 | max=    114.6
+destroy_vcpu             | p50=      1.2 us | p10=      0.3 | p90=      1.8 | min=      0.2 | max=      5.1
+destroy_address_space    | p50=     13.2 us | p10=     10.2 | p90=     17.1 | min=      9.2 | max=     24.0
+whole life cycle         | p50=    534.3 us | p10=    493.9 | p90=    754.1 | min=    448.7 | max=    833.9
+cpu/cycle (rusage)       | total= 1016.5 us | self=  458.1 | children=  558.4
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     82.0 us | p10=     59.2 | p90=     93.6 | min=     41.9 | max=    127.5
+map x32                  | p50=    124.3 us | p10=    107.3 | p90=    193.4 | min=     88.7 | max=    241.3
+new_vcpu                 | p50=      9.0 us | p10=      6.0 | p90=     14.5 | min=      4.9 | max=     51.1
+first run (to trap)      | p50=     28.7 us | p10=     22.0 | p90=     39.1 | min=     16.8 | max=     78.9
+second run               | p50=      3.1 us | p10=      2.5 | p90=      4.3 | min=      2.2 | max=      7.9
+unmap x32                | p50=     71.4 us | p10=     63.6 | p90=    115.7 | min=     58.1 | max=    127.5
+destroy_vcpu             | p50=      2.0 us | p10=      0.4 | p90=      4.3 | min=      0.3 | max=      7.9
+destroy_address_space    | p50=     14.8 us | p10=     11.6 | p90=     18.4 | min=      8.3 | max=     25.8
+whole life cycle         | p50=    335.1 us | p10=    302.5 | p90=    454.9 | min=    278.7 | max=    495.8
+cpu/cycle (rusage)       | total= 1237.2 us | self=  574.7 | children=  662.5
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     87.1 us | p10=     69.8 | p90=    122.0 | min=     46.1 | max=    177.4
+map x32                  | p50=    126.4 us | p10=     99.8 | p90=    199.0 | min=     90.8 | max=    355.8
+new_vcpu                 | p50=      7.5 us | p10=      0.2 | p90=     17.2 | min=      0.2 | max=     99.5
+first run (to trap)      | p50=     30.2 us | p10=     16.1 | p90=     43.7 | min=     13.3 | max=     76.2
+second run               | p50=      3.1 us | p10=      2.6 | p90=      8.8 | min=      2.1 | max=     27.7
+unmap x32                | p50=     83.6 us | p10=     64.7 | p90=    116.0 | min=     58.2 | max=    163.4
+destroy_vcpu             | p50=      3.9 us | p10=      0.4 | p90=     18.4 | min=      0.3 | max=     35.0
+destroy_address_space    | p50=     17.2 us | p10=     13.2 | p90=     23.5 | min=     10.0 | max=     50.1
+whole life cycle         | p50=    362.8 us | p10=    317.0 | p90=    489.1 | min=    251.5 | max=    715.8
+cpu/cycle (rusage)       | total= 1368.1 us | self=  652.4 | children=  715.7
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     98.9 us | p10=     80.9 | p90=    130.6 | min=     44.9 | max=    182.2
+map x32                  | p50=    173.7 us | p10=    114.1 | p90=    207.8 | min=     90.1 | max=    234.0
+new_vcpu                 | p50=     12.5 us | p10=      9.3 | p90=     52.7 | min=      0.2 | max=     95.1
+first run (to trap)      | p50=     37.1 us | p10=     27.7 | p90=     45.2 | min=     14.0 | max=     55.9
+second run               | p50=      3.5 us | p10=      2.5 | p90=      4.5 | min=      2.2 | max=     17.6
+unmap x32                | p50=    102.7 us | p10=     71.6 | p90=    118.9 | min=     64.9 | max=    214.9
+destroy_vcpu             | p50=      2.7 us | p10=      0.4 | p90=      4.9 | min=      0.3 | max=     20.0
+destroy_address_space    | p50=     17.8 us | p10=     14.0 | p90=     22.9 | min=     10.4 | max=     28.1
+whole life cycle         | p50=    457.3 us | p10=    354.7 | p90=    515.6 | min=    300.0 | max=    577.7
+cpu/cycle (rusage)       | total= 1417.8 us | self=  691.3 | children=  726.6
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    383.6 us | p10=    324.3 | p90=    508.2 | min=    291.7 | max=    613.9
+map x32                  | p50=    286.6 us | p10=    269.5 | p90=    602.6 | min=    258.2 | max=    621.5
+new_vcpu                 | p50=      2.9 us | p10=      2.3 | p90=      4.2 | min=      2.0 | max=      6.4
+first run (to trap)      | p50=     33.1 us | p10=     28.8 | p90=     54.9 | min=     26.7 | max=     59.4
+second run               | p50=     10.3 us | p10=      9.6 | p90=     19.5 | min=      7.0 | max=     28.8
+unmap x32                | p50=    256.1 us | p10=    242.3 | p90=    564.1 | min=    234.1 | max=    579.4
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      0.5 | min=      0.2 | max=      1.3
+destroy_address_space    | p50=     19.0 us | p10=     15.2 | p90=     32.0 | min=     13.8 | max=     35.2
+whole life cycle         | p50=    995.3 us | p10=    910.6 | p90=   1746.5 | min=    873.8 | max=   1817.5
+cpu/cycle (rusage)       | total= 1355.1 us | self=  531.8 | children=  823.3
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     67.6 us | p10=     48.9 | p90=     90.4 | min=     39.1 | max=    114.0
+map x32                  | p50=    343.9 us | p10=    314.3 | p90=    648.6 | min=    291.2 | max=    733.7
+new_vcpu                 | p50=      6.0 us | p10=      3.8 | p90=     12.7 | min=      3.3 | max=     37.6
+first run (to trap)      | p50=     35.9 us | p10=     28.1 | p90=     56.3 | min=     26.1 | max=     89.8
+second run               | p50=     10.2 us | p10=      9.3 | p90=     19.8 | min=      7.4 | max=     32.4
+unmap x32                | p50=    262.0 us | p10=    242.1 | p90=    559.5 | min=    233.5 | max=    591.8
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      0.7 | min=      0.2 | max=      2.0
+destroy_address_space    | p50=     20.7 us | p10=     16.8 | p90=     32.2 | min=     15.1 | max=     56.9
+whole life cycle         | p50=    766.9 us | p10=    700.5 | p90=   1370.2 | min=    654.1 | max=   1442.3
+cpu/cycle (rusage)       | total= 1443.2 us | self=  586.5 | children=  856.6
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     69.5 us | p10=     51.4 | p90=     90.0 | min=     46.9 | max=    128.3
+map x32                  | p50=    352.9 us | p10=    326.4 | p90=    651.8 | min=    299.2 | max=    705.8
+new_vcpu                 | p50=      5.7 us | p10=      4.0 | p90=     12.9 | min=      3.2 | max=     21.4
+first run (to trap)      | p50=     35.9 us | p10=     28.1 | p90=     56.8 | min=     23.8 | max=     71.8
+second run               | p50=     10.4 us | p10=      9.5 | p90=     20.3 | min=      7.3 | max=     28.9
+unmap x32                | p50=    262.3 us | p10=    243.1 | p90=    557.7 | min=    234.0 | max=    606.1
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      0.6 | min=      0.2 | max=      1.2
+destroy_address_space    | p50=     21.1 us | p10=     16.8 | p90=     31.3 | min=     15.1 | max=     38.9
+whole life cycle         | p50=    774.7 us | p10=    711.3 | p90=   1370.4 | min=    674.5 | max=   1457.1
+cpu/cycle (rusage)       | total= 1453.1 us | self=  595.5 | children=  857.6
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     83.4 us | p10=     58.1 | p90=    103.7 | min=     46.5 | max=    134.4
+map x32                  | p50=    380.2 us | p10=    333.0 | p90=    660.9 | min=    303.8 | max=    991.7
+new_vcpu                 | p50=      6.5 us | p10=      4.0 | p90=     17.1 | min=      3.3 | max=     24.3
+first run (to trap)      | p50=     32.7 us | p10=     26.9 | p90=     52.2 | min=     22.0 | max=     68.7
+second run               | p50=     10.3 us | p10=      9.3 | p90=     19.6 | min=      9.0 | max=     36.0
+unmap x32                | p50=    261.6 us | p10=    242.0 | p90=    553.3 | min=    228.8 | max=    572.3
+destroy_vcpu             | p50=      0.6 us | p10=      0.3 | p90=      0.9 | min=      0.2 | max=      2.3
+destroy_address_space    | p50=     20.9 us | p10=     15.7 | p90=     32.0 | min=     14.4 | max=     41.6
+whole life cycle         | p50=    799.2 us | p10=    730.5 | p90=   1386.3 | min=    679.1 | max=   1754.2
+cpu/cycle (rusage)       | total= 1575.0 us | self=  658.8 | children=  916.1
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    311.1 us | p10=    235.4 | p90=    434.8 | min=    209.2 | max=    494.4
+map x32                  | p50=    232.6 us | p10=    209.3 | p90=    453.1 | min=    190.3 | max=    469.8
+new_vcpu                 | p50=      2.9 us | p10=      2.2 | p90=      5.4 | min=      2.1 | max=     16.3
+first run (to trap)      | p50=    140.8 us | p10=    105.0 | p90=    196.8 | min=     96.0 | max=    203.6
+second run               | p50=     10.7 us | p10=      8.2 | p90=     25.9 | min=      6.8 | max=     34.8
+unmap x32                | p50=    312.2 us | p10=    190.5 | p90=    329.8 | min=    182.9 | max=    465.7
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      1.9 | min=      0.1 | max=      2.3
+destroy_address_space    | p50=     71.7 us | p10=     49.0 | p90=     85.9 | min=     43.5 | max=    128.5
+whole life cycle         | p50=   1092.3 us | p10=    835.2 | p90=   1323.3 | min=    772.4 | max=   1530.5
+cpu/cycle (rusage)       | total= 1828.0 us | self= 1292.8 | children=  535.1
+load average at end: 3.08 2.14 0.89
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 3.08 2.14 0.89
+runsc: not found, column left out
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     44.1 | min=     36.9 | max=     78.6 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1164.1 | min=    973.9 | max=   1511.5 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1168.7 | min=    980.1 | max=   1289.3 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1278.4 | min=    927.6 | max=   2036.8 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1088.2 | min=    779.8 | max=   1485.1 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1576.8 | min=   1168.6 | max=   2660.4 | n=5
+native Linux               | cpu us/fork  | median=     49.2 | min=     41.1 | max=     89.3 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1660.6 | min=   1395.7 | max=   2055.5 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2442.3 | min=   2003.7 | max=   2907.9 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2736.8 | min=   2197.7 | max=   4410.3 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2648.9 | min=   1987.1 | max=   3235.4 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2082.5 | min=   1672.7 | max=   3283.7 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     65.1 | min=     61.3 | max=    119.2 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1639.7 | min=   1146.7 | max=   1737.9 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1070.5 | min=    996.7 | max=   1109.7 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1084.9 | min=   1075.8 | max=   1144.1 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1011.4 | min=    940.0 | max=   1221.4 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1403.0 | min=   1319.5 | max=   1489.3 | n=5
+native Linux               | cpu us/fork  | median=     73.1 | min=     68.5 | max=    131.2 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   2350.6 | min=   1765.2 | max=   2432.8 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2450.8 | min=   2287.1 | max=   2718.9 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2770.9 | min=   2566.0 | max=   2839.0 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2621.2 | min=   2428.0 | max=   2935.1 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2361.0 | min=   2266.3 | max=   2481.1 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    305.4 | min=    288.5 | max=    584.5 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1468.5 | min=   1330.6 | max=   1648.5 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1181.9 | min=   1033.1 | max=   1306.7 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1163.4 | min=    974.1 | max=   1286.9 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1208.6 | min=   1168.6 | max=   1247.1 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1971.1 | min=   1714.1 | max=   2209.5 | n=5
+native Linux               | cpu us/fork  | median=    313.9 | min=    294.4 | max=    597.2 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   2243.2 | min=   2072.3 | max=   2424.4 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2796.9 | min=   2477.0 | max=   3147.1 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2763.9 | min=   2412.3 | max=   3045.3 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2922.3 | min=   2670.6 | max=   3022.2 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   3780.2 | min=   3429.3 | max=   4131.3 | n=5
+load average at end: 3.03 2.23 0.96
+reap-run: reaped 21480 orphans
+=== before run 2 rc=0 zombies-after=0 ===
+```
+
+### Raw output: `fork_cost` after (`ebd3f941`), run 2 of 3
+
+```
+=== after run 2 load=3.03 2.23 0.96 zombies-before=0 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/fork_cost.rs (target/release/build/rvisor-kernel-platform/2ee6e1bb5483c6b5/out/fork_cost-2ee6e1bb5483c6b5)
+=== Idle pooled stub memory (/proc/12801/smaps_rollup) ===
+  Rss:                  28 kB
+  Pss:                  24 kB
+  Pss_Anon:              4 kB
+  Pss_File:              0 kB
+  Pss_Shmem:            20 kB
+  Shared_Dirty:          8 kB
+  Private_Dirty:        20 kB
+
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 3.03 2.23 0.96
+-- Pattern: back-to-back (no pause) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    316.3 us | p10=    251.2 | p90=    439.8 | min=    228.8 | max=    483.1
+map x32                  | p50=     96.4 us | p10=     85.2 | p90=    149.8 | min=     76.3 | max=    229.0
+new_vcpu                 | p50=      2.1 us | p10=      1.2 | p90=      2.9 | min=      0.3 | max=      8.4
+first run (to trap)      | p50=     32.6 us | p10=     26.7 | p90=     41.5 | min=     23.5 | max=     53.7
+second run               | p50=      2.8 us | p10=      2.7 | p90=      4.3 | min=      2.3 | max=     22.0
+unmap x32                | p50=     61.6 us | p10=     55.3 | p90=    103.6 | min=     53.4 | max=    375.4
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      1.3 | min=      0.2 | max=      2.0
+destroy_address_space    | p50=     76.6 us | p10=     32.7 | p90=    106.1 | min=     28.9 | max=    415.1
+whole life cycle         | p50=    616.7 us | p10=    483.3 | p90=    789.6 | min=    446.4 | max=    954.3
+cpu/cycle (rusage)       | total= 1087.2 us | self=  489.9 | children=  597.3
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     66.0 us | p10=     14.7 | p90=    433.7 | min=      8.3 | max=    666.8
+map x32                  | p50=    141.9 us | p10=     96.0 | p90=    176.5 | min=     81.1 | max=    220.4
+new_vcpu                 | p50=      6.2 us | p10=      0.3 | p90=     12.7 | min=      0.1 | max=     38.9
+first run (to trap)      | p50=     43.8 us | p10=     32.0 | p90=     59.1 | min=     26.6 | max=    279.1
+second run               | p50=      3.1 us | p10=      2.5 | p90=      5.8 | min=      2.0 | max=     16.8
+unmap x32                | p50=     90.6 us | p10=     64.7 | p90=    118.4 | min=     57.6 | max=    392.6
+destroy_vcpu             | p50=      0.7 us | p10=      0.2 | p90=      5.6 | min=      0.2 | max=     15.0
+destroy_address_space    | p50=     83.9 us | p10=     40.5 | p90=    126.7 | min=     31.4 | max=    150.2
+whole life cycle         | p50=    457.4 us | p10=    367.2 | p90=    813.0 | min=    315.0 | max=   1165.3
+cpu/cycle (rusage)       | total= 1318.1 us | self=  624.9 | children=  693.2
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     44.9 us | p10=     11.4 | p90=     78.3 | min=      7.6 | max=    486.3
+map x32                  | p50=    119.0 us | p10=     97.0 | p90=    178.3 | min=     87.1 | max=    345.9
+new_vcpu                 | p50=      2.2 us | p10=      0.2 | p90=     13.5 | min=      0.1 | max=     83.3
+first run (to trap)      | p50=     44.2 us | p10=     28.7 | p90=     76.1 | min=     23.2 | max=    256.5
+second run               | p50=      3.1 us | p10=      2.5 | p90=      8.4 | min=      2.0 | max=     14.3
+unmap x32                | p50=     75.2 us | p10=     62.9 | p90=    120.0 | min=     56.1 | max=    267.5
+destroy_vcpu             | p50=      0.7 us | p10=      0.3 | p90=     12.8 | min=      0.2 | max=     64.2
+destroy_address_space    | p50=     86.2 us | p10=     37.9 | p90=    152.4 | min=     34.3 | max=    308.9
+whole life cycle         | p50=    391.0 us | p10=    332.0 | p90=    541.3 | min=    243.5 | max=    777.7
+cpu/cycle (rusage)       | total= 1306.3 us | self=  618.6 | children=  687.7
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     44.3 us | p10=     10.4 | p90=     76.8 | min=      7.0 | max=    126.7
+map x32                  | p50=    121.8 us | p10=    100.3 | p90=    174.6 | min=     88.2 | max=    382.5
+new_vcpu                 | p50=      2.9 us | p10=      0.2 | p90=     10.9 | min=      0.1 | max=     74.8
+first run (to trap)      | p50=     41.0 us | p10=     27.0 | p90=     63.5 | min=     23.6 | max=    151.7
+second run               | p50=      3.4 us | p10=      2.7 | p90=      8.4 | min=      2.2 | max=     88.5
+unmap x32                | p50=     77.4 us | p10=     64.2 | p90=    119.6 | min=     58.6 | max=    338.2
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=     14.2 | min=      0.2 | max=     28.6
+destroy_address_space    | p50=     88.4 us | p10=     42.0 | p90=    154.4 | min=     31.6 | max=    284.7
+whole life cycle         | p50=    412.2 us | p10=    328.2 | p90=    513.0 | min=    265.1 | max=    721.9
+cpu/cycle (rusage)       | total= 1333.0 us | self=  610.0 | children=  722.9
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    328.0 us | p10=    262.1 | p90=    439.3 | min=    243.8 | max=    495.9
+map x32                  | p50=    281.9 us | p10=    264.7 | p90=    585.4 | min=    257.8 | max=    723.8
+new_vcpu                 | p50=      2.5 us | p10=      2.0 | p90=      3.4 | min=      1.1 | max=     11.4
+first run (to trap)      | p50=     53.0 us | p10=     41.9 | p90=     70.2 | min=     36.1 | max=    146.1
+second run               | p50=     10.4 us | p10=      9.4 | p90=     19.9 | min=      7.5 | max=     24.2
+unmap x32                | p50=    244.7 us | p10=    235.8 | p90=    548.2 | min=    229.7 | max=    624.6
+destroy_vcpu             | p50=      1.4 us | p10=      0.2 | p90=      2.1 | min=      0.2 | max=      4.5
+destroy_address_space    | p50=     88.2 us | p10=     48.9 | p90=    128.1 | min=     40.7 | max=    199.8
+whole life cycle         | p50=   1011.4 us | p10=    917.1 | p90=   1727.4 | min=    869.2 | max=   1890.8
+cpu/cycle (rusage)       | total= 1338.3 us | self=  534.7 | children=  803.6
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     20.1 us | p10=      8.7 | p90=     60.9 | min=      6.3 | max=     96.9
+map x32                  | p50=    348.5 us | p10=    313.9 | p90=    632.2 | min=    293.5 | max=    737.4
+new_vcpu                 | p50=      4.4 us | p10=      3.2 | p90=      9.9 | min=      2.4 | max=     16.4
+first run (to trap)      | p50=     62.5 us | p10=     42.6 | p90=     76.3 | min=     37.7 | max=    195.7
+second run               | p50=     18.0 us | p10=      9.2 | p90=     19.9 | min=      6.9 | max=     22.7
+unmap x32                | p50=    250.5 us | p10=    238.4 | p90=    545.7 | min=    229.9 | max=    737.5
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      0.7 | min=      0.2 | max=      6.7
+destroy_address_space    | p50=     89.5 us | p10=     43.2 | p90=    134.7 | min=     31.6 | max=    208.4
+whole life cycle         | p50=    804.5 us | p10=    736.7 | p90=   1407.2 | min=    667.7 | max=   1594.4
+cpu/cycle (rusage)       | total= 1404.8 us | self=  595.3 | children=  809.5
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     24.0 us | p10=     12.1 | p90=     76.6 | min=      7.8 | max=     94.9
+map x32                  | p50=    430.3 us | p10=    323.9 | p90=    637.8 | min=    289.1 | max=    719.8
+new_vcpu                 | p50=      7.1 us | p10=      3.6 | p90=     11.6 | min=      2.7 | max=     94.5
+first run (to trap)      | p50=     62.2 us | p10=     48.1 | p90=     80.7 | min=     41.9 | max=    188.9
+second run               | p50=     10.5 us | p10=      9.1 | p90=     20.2 | min=      8.6 | max=     40.9
+unmap x32                | p50=    264.4 us | p10=    242.1 | p90=    552.3 | min=    236.5 | max=    692.5
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.7 | min=      0.2 | max=      1.6
+destroy_address_space    | p50=     91.4 us | p10=     45.4 | p90=    149.6 | min=     30.8 | max=    198.4
+whole life cycle         | p50=    904.5 us | p10=    761.1 | p90=   1424.0 | min=    692.3 | max=   1555.1
+cpu/cycle (rusage)       | total= 1597.6 us | self=  682.5 | children=  915.1
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     23.9 us | p10=     10.5 | p90=     71.8 | min=      7.5 | max=    200.2
+map x32                  | p50=    410.0 us | p10=    327.3 | p90=    645.3 | min=    302.4 | max=    742.2
+new_vcpu                 | p50=      5.2 us | p10=      3.5 | p90=      9.9 | min=      3.1 | max=     18.5
+first run (to trap)      | p50=     59.2 us | p10=     43.0 | p90=     78.0 | min=     36.3 | max=    131.9
+second run               | p50=     10.8 us | p10=      9.1 | p90=     19.8 | min=      6.5 | max=     25.3
+unmap x32                | p50=    258.4 us | p10=    239.4 | p90=    543.9 | min=    234.0 | max=    621.0
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      1.4 | min=      0.2 | max=     10.8
+destroy_address_space    | p50=     86.5 us | p10=     47.2 | p90=    143.6 | min=     34.6 | max=    189.0
+whole life cycle         | p50=    885.1 us | p10=    741.8 | p90=   1429.6 | min=    674.3 | max=   1594.4
+cpu/cycle (rusage)       | total= 1542.5 us | self=  647.9 | children=  894.6
+-- Pattern: paused (5ms between cycles, outside timed window, long enough for refill) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    498.2 us | p10=    446.8 | p90=    545.8 | min=    381.3 | max=   1663.7
+map x32                  | p50=    143.8 us | p10=    118.5 | p90=    156.5 | min=     95.9 | max=    179.7
+new_vcpu                 | p50=      3.2 us | p10=      2.7 | p90=      4.5 | min=      1.8 | max=     58.6
+first run (to trap)      | p50=     48.6 us | p10=     41.0 | p90=     56.6 | min=     34.1 | max=    252.1
+second run               | p50=      4.2 us | p10=      2.7 | p90=      5.0 | min=      2.2 | max=      6.6
+unmap x32                | p50=     98.7 us | p10=     76.3 | p90=    110.6 | min=     61.8 | max=    245.6
+destroy_vcpu             | p50=      2.0 us | p10=      1.8 | p90=      2.5 | min=      1.3 | max=     49.6
+destroy_address_space    | p50=     55.3 us | p10=     50.6 | p90=     62.6 | min=     45.8 | max=    110.5
+whole life cycle         | p50=    852.5 us | p10=    769.1 | p90=    923.7 | min=    652.0 | max=   2456.9
+cpu/cycle (rusage)       | total= 1423.8 us | self=  638.2 | children=  785.5
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=    109.9 us | p10=     94.8 | p90=    116.9 | min=     65.1 | max=    144.0
+map x32                  | p50=    174.0 us | p10=    117.1 | p90=    189.1 | min=    105.2 | max=    226.2
+new_vcpu                 | p50=     11.3 us | p10=      0.3 | p90=     20.8 | min=      0.2 | max=     69.2
+first run (to trap)      | p50=     67.5 us | p10=     59.7 | p90=     97.1 | min=     52.7 | max=    131.3
+second run               | p50=      3.9 us | p10=      2.7 | p90=      9.3 | min=      2.0 | max=     14.4
+unmap x32                | p50=    107.0 us | p10=     81.1 | p90=    120.3 | min=     73.6 | max=    146.0
+destroy_vcpu             | p50=      0.7 us | p10=      0.5 | p90=      4.0 | min=      0.2 | max=     19.9
+destroy_address_space    | p50=     57.5 us | p10=     50.3 | p90=     66.7 | min=     43.7 | max=    111.6
+whole life cycle         | p50=    532.4 us | p10=    474.8 | p90=    560.8 | min=    425.7 | max=    624.1
+cpu/cycle (rusage)       | total= 1499.2 us | self=  732.6 | children=  766.6
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     90.3 us | p10=     70.2 | p90=    103.7 | min=     48.4 | max=    116.7
+map x32                  | p50=    137.1 us | p10=    106.6 | p90=    197.5 | min=     95.2 | max=    227.3
+new_vcpu                 | p50=      9.1 us | p10=      0.2 | p90=     15.6 | min=      0.1 | max=     53.9
+first run (to trap)      | p50=     56.2 us | p10=     44.2 | p90=     90.7 | min=     27.7 | max=    140.4
+second run               | p50=      3.4 us | p10=      2.5 | p90=      9.2 | min=      2.1 | max=     23.3
+unmap x32                | p50=     83.2 us | p10=     71.3 | p90=    120.1 | min=     64.4 | max=    153.2
+destroy_vcpu             | p50=      1.9 us | p10=      0.3 | p90=      9.7 | min=      0.2 | max=     27.7
+destroy_address_space    | p50=     49.5 us | p10=     40.1 | p90=     67.4 | min=     33.2 | max=    163.2
+whole life cycle         | p50=    456.2 us | p10=    395.2 | p90=    530.8 | min=    368.6 | max=    657.6
+cpu/cycle (rusage)       | total= 1427.9 us | self=  679.1 | children=  748.9
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     98.4 us | p10=     81.7 | p90=    112.3 | min=     54.7 | max=    151.9
+map x32                  | p50=    143.3 us | p10=    107.7 | p90=    202.2 | min=     95.4 | max=    367.8
+new_vcpu                 | p50=     10.0 us | p10=      0.2 | p90=     21.3 | min=      0.2 | max=     87.4
+first run (to trap)      | p50=     64.6 us | p10=     46.7 | p90=    112.2 | min=     28.0 | max=    165.9
+second run               | p50=      3.9 us | p10=      2.5 | p90=     10.0 | min=      2.1 | max=     32.5
+unmap x32                | p50=     88.2 us | p10=     72.5 | p90=    126.7 | min=     65.5 | max=    151.9
+destroy_vcpu             | p50=      2.8 us | p10=      0.4 | p90=      7.7 | min=      0.2 | max=     21.4
+destroy_address_space    | p50=     53.6 us | p10=     42.2 | p90=     69.5 | min=     37.3 | max=    101.4
+whole life cycle         | p50=    498.2 us | p10=    424.6 | p90=    563.4 | min=    374.1 | max=    744.6
+cpu/cycle (rusage)       | total= 1510.2 us | self=  725.6 | children=  784.5
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    495.5 us | p10=    439.5 | p90=    532.0 | min=    397.1 | max=    672.1
+map x32                  | p50=    280.6 us | p10=    267.5 | p90=    584.4 | min=    257.9 | max=    621.5
+new_vcpu                 | p50=      3.3 us | p10=      2.5 | p90=      4.8 | min=      2.2 | max=     17.7
+first run (to trap)      | p50=     51.1 us | p10=     45.4 | p90=     72.7 | min=     40.4 | max=     81.0
+second run               | p50=     10.4 us | p10=      9.5 | p90=     19.6 | min=      6.8 | max=     27.7
+unmap x32                | p50=    251.7 us | p10=    240.1 | p90=    542.9 | min=    231.5 | max=    569.3
+destroy_vcpu             | p50=      1.5 us | p10=      1.3 | p90=      2.0 | min=      1.1 | max=      5.3
+destroy_address_space    | p50=     53.0 us | p10=     44.6 | p90=     70.4 | min=     32.9 | max=    105.6
+whole life cycle         | p50=   1182.8 us | p10=   1117.8 | p90=   1722.5 | min=   1086.1 | max=   1812.2
+cpu/cycle (rusage)       | total= 1440.5 us | self=  595.5 | children=  845.0
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     82.3 us | p10=     57.8 | p90=    114.2 | min=     45.3 | max=    152.1
+map x32                  | p50=    475.7 us | p10=    338.5 | p90=    659.8 | min=    310.0 | max=    785.1
+new_vcpu                 | p50=      6.4 us | p10=      4.0 | p90=     12.9 | min=      3.0 | max=     21.1
+first run (to trap)      | p50=     60.2 us | p10=     50.5 | p90=     84.2 | min=     44.3 | max=    136.0
+second run               | p50=     10.6 us | p10=      9.4 | p90=     20.1 | min=      8.5 | max=     26.4
+unmap x32                | p50=    280.6 us | p10=    247.5 | p90=    556.6 | min=    238.4 | max=    585.3
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      0.8 | min=      0.2 | max=      1.7
+destroy_address_space    | p50=     58.5 us | p10=     50.6 | p90=     74.9 | min=     39.0 | max=     98.3
+whole life cycle         | p50=   1036.5 us | p10=    802.5 | p90=   1463.4 | min=    764.5 | max=   1632.3
+cpu/cycle (rusage)       | total= 1672.0 us | self=  727.0 | children=  944.9
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=    100.5 us | p10=     73.2 | p90=    126.6 | min=     57.5 | max=    155.1
+map x32                  | p50=    625.7 us | p10=    359.6 | p90=    652.7 | min=    333.1 | max=    905.9
+new_vcpu                 | p50=      6.1 us | p10=      4.8 | p90=     12.8 | min=      3.0 | max=     23.8
+first run (to trap)      | p50=     77.1 us | p10=     60.7 | p90=     85.9 | min=     52.5 | max=    123.9
+second run               | p50=     19.0 us | p10=      9.4 | p90=     20.8 | min=      8.6 | max=     37.0
+unmap x32                | p50=    531.2 us | p10=    251.7 | p90=    552.6 | min=    242.7 | max=    577.7
+destroy_vcpu             | p50=      0.6 us | p10=      0.2 | p90=      0.8 | min=      0.2 | max=      1.6
+destroy_address_space    | p50=     67.7 us | p10=     60.4 | p90=     75.5 | min=     44.9 | max=    101.4
+whole life cycle         | p50=   1421.2 us | p10=    889.1 | p90=   1472.6 | min=    804.6 | max=   1695.7
+cpu/cycle (rusage)       | total= 1796.3 us | self=  797.9 | children=  998.5
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     87.0 us | p10=     62.6 | p90=    116.0 | min=     48.1 | max=    140.3
+map x32                  | p50=    465.3 us | p10=    340.3 | p90=    679.9 | min=    311.6 | max=   1027.0
+new_vcpu                 | p50=      6.5 us | p10=      4.1 | p90=     13.6 | min=      2.6 | max=     34.9
+first run (to trap)      | p50=     67.2 us | p10=     48.8 | p90=     87.4 | min=     39.4 | max=    114.4
+second run               | p50=     11.8 us | p10=      9.3 | p90=     19.7 | min=      7.4 | max=     26.4
+unmap x32                | p50=    274.8 us | p10=    248.2 | p90=    557.1 | min=    239.0 | max=    576.4
+destroy_vcpu             | p50=      1.4 us | p10=      0.4 | p90=      4.5 | min=      0.3 | max=     10.4
+destroy_address_space    | p50=     65.3 us | p10=     51.0 | p90=     80.0 | min=     36.5 | max=     95.0
+whole life cycle         | p50=    984.4 us | p10=    812.5 | p90=   1500.9 | min=    745.0 | max=   1876.6
+cpu/cycle (rusage)       | total= 1677.9 us | self=  727.7 | children=  950.1
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    284.7 us | p10=    230.5 | p90=    418.9 | min=    210.1 | max=    546.3
+map x32                  | p50=    320.3 us | p10=    214.1 | p90=    346.1 | min=    201.7 | max=    447.4
+new_vcpu                 | p50=      4.8 us | p10=      3.6 | p90=      6.7 | min=      2.9 | max=      8.8
+first run (to trap)      | p50=    128.9 us | p10=     99.2 | p90=    156.6 | min=     91.0 | max=    198.7
+second run               | p50=      9.7 us | p10=      7.7 | p90=     16.2 | min=      5.8 | max=     21.7
+unmap x32                | p50=    197.2 us | p10=    183.0 | p90=    324.5 | min=    175.8 | max=    421.2
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.5 | min=      0.1 | max=      0.7
+destroy_address_space    | p50=     74.4 us | p10=     47.2 | p90=     98.7 | min=     39.7 | max=    113.5
+whole life cycle         | p50=   1084.5 us | p10=    844.6 | p90=   1248.9 | min=    786.6 | max=   1306.1
+cpu/cycle (rusage)       | total= 1768.9 us | self= 1246.5 | children=  522.4
+load average at end: 2.56 2.15 0.95
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 2.56 2.15 0.95
+runsc: not found, column left out
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     39.4 | min=     36.3 | max=     71.3 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1128.0 | min=    990.9 | max=   1327.5 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1000.4 | min=    951.5 | max=   1051.0 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    952.3 | min=    859.0 | max=    994.1 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=    982.0 | min=    840.6 | max=   1033.5 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1199.9 | min=   1146.0 | max=   1323.9 | n=5
+native Linux               | cpu us/fork  | median=     43.8 | min=     40.5 | max=     78.1 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1591.2 | min=   1417.3 | max=   1804.1 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2081.5 | min=   2003.5 | max=   2180.3 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2258.1 | min=   2079.5 | max=   2271.2 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2301.6 | min=   2087.5 | max=   2389.8 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   1702.2 | min=   1639.2 | max=   1824.3 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     83.0 | min=     78.4 | max=    105.4 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1328.9 | min=   1205.0 | max=   1544.9 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1126.0 | min=   1067.3 | max=   1171.6 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1051.2 | min=    961.6 | max=   1090.0 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1079.6 | min=   1055.6 | max=   1127.9 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1490.7 | min=   1395.8 | max=   1560.6 | n=5
+native Linux               | cpu us/fork  | median=     90.6 | min=     85.5 | max=    114.2 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1974.6 | min=   1814.5 | max=   2208.9 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2635.0 | min=   2469.5 | max=   2780.7 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2476.1 | min=   2388.9 | max=   2697.4 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2623.6 | min=   2549.1 | max=   2663.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2447.7 | min=   2381.2 | max=   2515.6 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    437.3 | min=    303.0 | max=    581.7 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1691.7 | min=   1431.6 | max=   1833.1 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1463.2 | min=   1319.5 | max=   1687.2 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1528.8 | min=   1210.1 | max=   3281.9 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1469.7 | min=   1198.1 | max=   2233.0 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   2216.2 | min=   1849.9 | max=   3335.3 | n=5
+native Linux               | cpu us/fork  | median=    448.8 | min=    312.7 | max=    594.7 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   2523.8 | min=   2231.0 | max=   2738.7 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   3287.7 | min=   3170.3 | max=   3707.5 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   3377.5 | min=   2902.7 | max=   6348.7 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   3229.4 | min=   2953.9 | max=   4793.9 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   4008.6 | min=   3594.2 | max=   5373.6 | n=5
+load average at end: 2.65 2.20 1.01
+reap-run: reaped 0 orphans
+=== after run 2 rc=0 zombies-after=0 ===
+```
+
+### Raw output: `fork_cost` before (`4afa23d2`), run 3 of 3
+
+```
+=== before run 3 load=2.65 2.20 1.01 zombies-before=0 ===
+    Finished `bench` profile [optimized] target(s) in 0.04s
+     Running benches/fork_cost.rs (target/release/build/rvisor-kernel-platform/2ee6e1bb5483c6b5/out/fork_cost-2ee6e1bb5483c6b5)
+=== Idle pooled stub memory (/proc/102752/smaps_rollup) ===
+  Rss:                  28 kB
+  Pss:                  24 kB
+  Pss_Anon:              4 kB
+  Pss_File:              0 kB
+  Pss_Shmem:            20 kB
+  Shared_Dirty:          8 kB
+  Private_Dirty:        20 kB
+
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 2.65 2.20 1.01
+-- Pattern: back-to-back (no pause) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    447.5 us | p10=    362.2 | p90=    485.8 | min=    319.7 | max=    856.0
+map x32                  | p50=    138.2 us | p10=     97.1 | p90=    151.9 | min=     85.1 | max=    271.8
+new_vcpu                 | p50=      3.4 us | p10=      2.0 | p90=      4.6 | min=      1.5 | max=     10.4
+first run (to trap)      | p50=     24.7 us | p10=     22.2 | p90=     32.0 | min=     17.4 | max=     38.6
+second run               | p50=      4.0 us | p10=      3.1 | p90=      4.6 | min=      2.2 | max=      8.8
+unmap x32                | p50=     90.1 us | p10=     65.5 | p90=    100.4 | min=     59.4 | max=    144.1
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      2.1 | min=      0.2 | max=      2.7
+destroy_address_space    | p50=     75.8 us | p10=     11.0 | p90=    107.1 | min=      8.1 | max=    136.3
+whole life cycle         | p50=    747.1 us | p10=    651.9 | p90=    826.2 | min=    523.9 | max=   1153.9
+cpu/cycle (rusage)       | total= 1248.4 us | self=  578.4 | children=  670.0
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     89.7 us | p10=     18.8 | p90=    476.4 | min=     14.7 | max=    666.6
+map x32                  | p50=    165.5 us | p10=    134.0 | p90=    196.5 | min=     87.4 | max=    488.3
+new_vcpu                 | p50=     10.8 us | p10=      1.6 | p90=     23.5 | min=      0.2 | max=     40.9
+first run (to trap)      | p50=     33.5 us | p10=     24.7 | p90=     41.6 | min=     18.1 | max=     65.6
+second run               | p50=      4.0 us | p10=      2.7 | p90=      6.6 | min=      2.2 | max=     34.4
+unmap x32                | p50=    103.4 us | p10=     88.5 | p90=    114.8 | min=     63.5 | max=    738.0
+destroy_vcpu             | p50=      3.0 us | p10=      0.3 | p90=      9.2 | min=      0.2 | max=     29.7
+destroy_address_space    | p50=     61.7 us | p10=     14.8 | p90=    123.4 | min=     11.6 | max=    226.4
+whole life cycle         | p50=    478.4 us | p10=    414.4 | p90=    826.0 | min=    371.6 | max=   1496.8
+cpu/cycle (rusage)       | total= 1391.4 us | self=  690.0 | children=  701.5
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     26.8 us | p10=     15.6 | p90=     96.5 | min=     11.0 | max=    670.0
+map x32                  | p50=    168.1 us | p10=    139.2 | p90=    191.0 | min=    112.7 | max=    411.1
+new_vcpu                 | p50=     10.5 us | p10=      0.2 | p90=     26.8 | min=      0.1 | max=    102.6
+first run (to trap)      | p50=     32.3 us | p10=     24.1 | p90=     41.6 | min=     20.2 | max=    471.1
+second run               | p50=      4.1 us | p10=      3.2 | p90=      6.5 | min=      2.0 | max=     35.2
+unmap x32                | p50=    102.6 us | p10=     86.6 | p90=    116.6 | min=     68.4 | max=    147.9
+destroy_vcpu             | p50=      3.0 us | p10=      0.3 | p90=     18.3 | min=      0.2 | max=     46.5
+destroy_address_space    | p50=     35.5 us | p10=     17.1 | p90=    140.4 | min=     11.9 | max=    289.2
+whole life cycle         | p50=    457.9 us | p10=    393.6 | p90=    540.7 | min=    277.9 | max=   1005.5
+cpu/cycle (rusage)       | total= 1421.3 us | self=  696.2 | children=  725.1
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     36.3 us | p10=     15.2 | p90=     92.6 | min=     10.4 | max=    231.3
+map x32                  | p50=    162.0 us | p10=    140.2 | p90=    183.4 | min=    113.5 | max=    462.8
+new_vcpu                 | p50=      8.8 us | p10=      0.2 | p90=     16.1 | min=      0.1 | max=     30.6
+first run (to trap)      | p50=     31.0 us | p10=     23.4 | p90=     39.8 | min=     18.4 | max=    123.5
+second run               | p50=      4.0 us | p10=      2.8 | p90=      6.2 | min=      1.9 | max=    178.3
+unmap x32                | p50=    101.3 us | p10=     88.3 | p90=    114.3 | min=     67.8 | max=    508.9
+destroy_vcpu             | p50=      3.3 us | p10=      0.3 | p90=     25.8 | min=      0.2 | max=    119.0
+destroy_address_space    | p50=     86.5 us | p10=     16.9 | p90=    139.6 | min=     10.6 | max=    292.4
+whole life cycle         | p50=    443.1 us | p10=    379.9 | p90=    532.3 | min=    295.4 | max=    841.0
+cpu/cycle (rusage)       | total= 1408.3 us | self=  688.7 | children=  719.6
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    359.9 us | p10=    317.7 | p90=    470.7 | min=    293.0 | max=    879.1
+map x32                  | p50=    576.7 us | p10=    556.5 | p90=    589.5 | min=    266.1 | max=    716.0
+new_vcpu                 | p50=      3.0 us | p10=      1.6 | p90=      3.9 | min=      1.4 | max=     19.5
+first run (to trap)      | p50=     51.7 us | p10=     36.0 | p90=     55.8 | min=     30.4 | max=    295.2
+second run               | p50=     19.2 us | p10=      9.5 | p90=     20.6 | min=      8.6 | max=     64.2
+unmap x32                | p50=    533.2 us | p10=    510.6 | p90=    552.1 | min=    238.9 | max=    974.7
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.7 | min=      0.2 | max=      0.8
+destroy_address_space    | p50=     81.2 us | p10=     30.2 | p90=    133.2 | min=     20.5 | max=    154.4
+whole life cycle         | p50=   1630.3 us | p10=   1537.1 | p90=   1773.2 | min=   1048.9 | max=   2243.1
+cpu/cycle (rusage)       | total= 1727.2 us | self=  738.2 | children=  989.0
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     20.5 us | p10=      8.6 | p90=     56.3 | min=      5.9 | max=    128.0
+map x32                  | p50=    329.0 us | p10=    303.7 | p90=    633.0 | min=    287.1 | max=    751.4
+new_vcpu                 | p50=      4.6 us | p10=      2.5 | p90=      9.6 | min=      2.1 | max=     24.8
+first run (to trap)      | p50=     33.9 us | p10=     26.3 | p90=     52.9 | min=     24.3 | max=     65.6
+second run               | p50=     10.3 us | p10=      9.2 | p90=     19.6 | min=      7.2 | max=     24.0
+unmap x32                | p50=    243.6 us | p10=    233.2 | p90=    541.7 | min=    223.1 | max=    559.8
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      0.7 | min=      0.2 | max=      3.7
+destroy_address_space    | p50=     55.7 us | p10=     14.7 | p90=    104.5 | min=     13.1 | max=    159.0
+whole life cycle         | p50=    712.0 us | p10=    662.1 | p90=   1350.6 | min=    617.0 | max=   1492.0
+cpu/cycle (rusage)       | total= 1282.7 us | self=  530.8 | children=  751.9
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     19.3 us | p10=      9.4 | p90=     61.1 | min=      6.7 | max=     72.2
+map x32                  | p50=    328.8 us | p10=    303.7 | p90=    620.2 | min=    274.8 | max=    748.0
+new_vcpu                 | p50=      4.6 us | p10=      3.0 | p90=     10.3 | min=      2.2 | max=     21.1
+first run (to trap)      | p50=     30.1 us | p10=     26.4 | p90=     48.5 | min=     24.2 | max=     56.2
+second run               | p50=      9.8 us | p10=      9.0 | p90=     18.9 | min=      6.7 | max=     23.7
+unmap x32                | p50=    242.9 us | p10=    232.2 | p90=    536.4 | min=    228.0 | max=    673.3
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=      4.3 | min=      0.2 | max=      9.7
+destroy_address_space    | p50=     58.6 us | p10=     14.1 | p90=     98.3 | min=     12.2 | max=    129.4
+whole life cycle         | p50=    715.7 us | p10=    657.7 | p90=   1299.6 | min=    623.4 | max=   1418.7
+cpu/cycle (rusage)       | total= 1295.3 us | self=  533.6 | children=  761.7
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     22.7 us | p10=     10.6 | p90=     53.7 | min=      7.1 | max=     93.7
+map x32                  | p50=    347.1 us | p10=    314.1 | p90=    639.2 | min=    300.9 | max=    700.8
+new_vcpu                 | p50=      4.7 us | p10=      2.4 | p90=      9.4 | min=      0.1 | max=     17.9
+first run (to trap)      | p50=     32.3 us | p10=     26.8 | p90=     51.2 | min=     23.5 | max=     77.8
+second run               | p50=     10.0 us | p10=      9.1 | p90=     19.0 | min=      6.7 | max=     23.6
+unmap x32                | p50=    249.0 us | p10=    237.1 | p90=    544.2 | min=    228.4 | max=    640.6
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      2.9 | min=      0.2 | max=     10.3
+destroy_address_space    | p50=     61.6 us | p10=     15.6 | p90=    119.2 | min=     13.4 | max=    139.8
+whole life cycle         | p50=    744.9 us | p10=    675.3 | p90=   1357.3 | min=    624.6 | max=   1475.4
+cpu/cycle (rusage)       | total= 1402.9 us | self=  571.4 | children=  831.5
+-- Pattern: paused (5ms between cycles, outside timed window, long enough for refill) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    309.6 us | p10=    281.1 | p90=    449.7 | min=    263.3 | max=    565.1
+map x32                  | p50=     92.0 us | p10=     82.1 | p90=    144.7 | min=     74.9 | max=    176.9
+new_vcpu                 | p50=      2.3 us | p10=      1.4 | p90=      3.2 | min=      1.2 | max=      5.2
+first run (to trap)      | p50=     17.9 us | p10=     15.2 | p90=     25.5 | min=     14.0 | max=     43.1
+second run               | p50=      3.0 us | p10=      2.7 | p90=      4.3 | min=      2.0 | max=     19.0
+unmap x32                | p50=     57.4 us | p10=     54.0 | p90=     95.9 | min=     52.5 | max=    126.9
+destroy_vcpu             | p50=      1.3 us | p10=      0.3 | p90=      1.8 | min=      0.2 | max=      2.4
+destroy_address_space    | p50=      7.3 us | p10=      6.8 | p90=     11.0 | min=      6.1 | max=     13.7
+whole life cycle         | p50=    492.3 us | p10=    460.2 | p90=    734.1 | min=    429.7 | max=    804.0
+cpu/cycle (rusage)       | total=  946.9 us | self=  432.8 | children=  514.1
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     67.8 us | p10=     56.9 | p90=     91.7 | min=     36.1 | max=   1071.4
+map x32                  | p50=    108.3 us | p10=     90.0 | p90=    176.7 | min=     82.0 | max=    268.3
+new_vcpu                 | p50=      7.6 us | p10=      0.2 | p90=     15.9 | min=      0.2 | max=    248.9
+first run (to trap)      | p50=     24.3 us | p10=     16.8 | p90=     35.2 | min=     13.5 | max=     49.8
+second run               | p50=      3.1 us | p10=      2.6 | p90=      4.7 | min=      2.0 | max=     11.8
+unmap x32                | p50=     64.9 us | p10=     58.2 | p90=    106.5 | min=     55.7 | max=    123.6
+destroy_vcpu             | p50=      2.8 us | p10=      1.5 | p90=     16.6 | min=      0.3 | max=     29.4
+destroy_address_space    | p50=     13.1 us | p10=      9.1 | p90=     18.2 | min=      8.1 | max=    307.7
+whole life cycle         | p50=    289.7 us | p10=    268.2 | p90=    449.0 | min=    250.5 | max=   1290.5
+cpu/cycle (rusage)       | total= 1098.6 us | self=  529.1 | children=  569.6
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     56.6 us | p10=     46.6 | p90=     67.0 | min=     34.3 | max=    748.7
+map x32                  | p50=    102.1 us | p10=     93.6 | p90=    118.7 | min=     83.4 | max=    355.4
+new_vcpu                 | p50=      7.2 us | p10=      4.7 | p90=     14.3 | min=      0.2 | max=     25.4
+first run (to trap)      | p50=     26.3 us | p10=     22.7 | p90=     30.2 | min=     14.6 | max=    302.0
+second run               | p50=      2.9 us | p10=      2.5 | p90=      4.7 | min=      2.1 | max=     10.8
+unmap x32                | p50=     59.2 us | p10=     57.2 | p90=     64.1 | min=     54.3 | max=    319.3
+destroy_vcpu             | p50=      2.6 us | p10=      1.5 | p90=      5.3 | min=      0.3 | max=     18.7
+destroy_address_space    | p50=      8.8 us | p10=      8.1 | p90=     12.8 | min=      7.7 | max=     18.4
+whole life cycle         | p50=    269.8 us | p10=    252.1 | p90=    291.7 | min=    237.3 | max=   1748.0
+cpu/cycle (rusage)       | total=  961.4 us | self=  464.6 | children=  496.8
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     55.3 us | p10=     51.3 | p90=     60.3 | min=     36.5 | max=     66.3
+map x32                  | p50=    109.3 us | p10=     97.8 | p90=    124.0 | min=     87.8 | max=    378.0
+new_vcpu                 | p50=      7.3 us | p10=      6.3 | p90=     15.5 | min=      0.2 | max=     34.2
+first run (to trap)      | p50=     23.7 us | p10=     19.9 | p90=     26.8 | min=     15.9 | max=     54.4
+second run               | p50=      2.9 us | p10=      2.5 | p90=      4.1 | min=      2.0 | max=      7.7
+unmap x32                | p50=     60.3 us | p10=     58.0 | p90=     64.3 | min=     56.4 | max=     78.8
+destroy_vcpu             | p50=      2.7 us | p10=      1.5 | p90=      4.7 | min=      0.3 | max=      8.8
+destroy_address_space    | p50=     10.4 us | p10=      9.0 | p90=     13.6 | min=      7.6 | max=     20.2
+whole life cycle         | p50=    273.6 us | p10=    259.9 | p90=    293.2 | min=    243.3 | max=    530.2
+cpu/cycle (rusage)       | total=  964.8 us | self=  462.5 | children=  502.3
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    279.7 us | p10=    261.7 | p90=    294.5 | min=    250.2 | max=    534.7
+map x32                  | p50=    266.9 us | p10=    258.5 | p90=    278.8 | min=    250.8 | max=    291.6
+new_vcpu                 | p50=      2.1 us | p10=      1.3 | p90=      2.6 | min=      1.2 | max=      6.2
+first run (to trap)      | p50=     28.3 us | p10=     26.7 | p90=     30.5 | min=     23.2 | max=     52.0
+second run               | p50=     10.0 us | p10=      9.4 | p90=     10.6 | min=      6.4 | max=     15.2
+unmap x32                | p50=    238.9 us | p10=    233.1 | p90=    248.3 | min=    225.8 | max=    263.9
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.4 | min=      0.2 | max=      0.9
+destroy_address_space    | p50=     14.8 us | p10=     14.5 | p90=     15.2 | min=     13.8 | max=     24.4
+whole life cycle         | p50=    843.4 us | p10=    819.5 | p90=    864.7 | min=    805.3 | max=   1095.0
+cpu/cycle (rusage)       | total=  963.2 us | self=  376.9 | children=  586.3
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     51.0 us | p10=     36.2 | p90=     73.2 | min=     34.2 | max=    217.5
+map x32                  | p50=    301.1 us | p10=    283.2 | p90=    347.8 | min=    267.8 | max=    664.8
+new_vcpu                 | p50=      3.6 us | p10=      3.0 | p90=      6.1 | min=      2.1 | max=     46.0
+first run (to trap)      | p50=     27.0 us | p10=     24.1 | p90=     36.6 | min=     22.8 | max=     78.9
+second run               | p50=      9.7 us | p10=      9.1 | p90=     11.0 | min=      6.8 | max=     14.9
+unmap x32                | p50=    235.9 us | p10=    229.6 | p90=    249.0 | min=    220.8 | max=    297.1
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.6 | min=      0.3 | max=      2.8
+destroy_address_space    | p50=     15.5 us | p10=     14.9 | p90=     18.4 | min=     14.1 | max=     40.0
+whole life cycle         | p50=    645.5 us | p10=    613.4 | p90=    717.4 | min=    595.2 | max=   1331.7
+cpu/cycle (rusage)       | total= 1068.3 us | self=  435.7 | children=  632.6
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     50.7 us | p10=     36.0 | p90=     58.2 | min=     32.4 | max=     76.7
+map x32                  | p50=    300.8 us | p10=    285.8 | p90=    328.8 | min=    270.1 | max=    396.6
+new_vcpu                 | p50=      3.6 us | p10=      3.2 | p90=      6.1 | min=      2.2 | max=      9.8
+first run (to trap)      | p50=     26.3 us | p10=     24.4 | p90=     33.1 | min=     22.5 | max=     44.6
+second run               | p50=      9.8 us | p10=      9.1 | p90=     11.0 | min=      7.0 | max=     14.3
+unmap x32                | p50=    236.3 us | p10=    229.7 | p90=    249.3 | min=    224.7 | max=    275.1
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.6 | min=      0.3 | max=      2.3
+destroy_address_space    | p50=     14.8 us | p10=     14.2 | p90=     16.5 | min=     13.4 | max=     21.9
+whole life cycle         | p50=    642.5 us | p10=    622.2 | p90=    680.7 | min=    593.9 | max=    731.2
+cpu/cycle (rusage)       | total= 1030.5 us | self=  418.5 | children=  612.0
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     54.4 us | p10=     38.6 | p90=     65.8 | min=     33.7 | max=    120.0
+map x32                  | p50=    318.5 us | p10=    298.6 | p90=    360.9 | min=    275.2 | max=    421.0
+new_vcpu                 | p50=      3.8 us | p10=      2.7 | p90=      6.4 | min=      2.2 | max=     13.5
+first run (to trap)      | p50=     27.3 us | p10=     24.8 | p90=     33.8 | min=     23.8 | max=     41.6
+second run               | p50=      9.7 us | p10=      9.2 | p90=     11.0 | min=      6.8 | max=     14.8
+unmap x32                | p50=    238.5 us | p10=    232.4 | p90=    248.3 | min=    226.7 | max=    288.8
+destroy_vcpu             | p50=      0.5 us | p10=      0.3 | p90=      1.4 | min=      0.2 | max=      8.2
+destroy_address_space    | p50=     16.2 us | p10=     15.3 | p90=     19.3 | min=     14.2 | max=     27.5
+whole life cycle         | p50=    673.2 us | p10=    641.6 | p90=    718.7 | min=    614.3 | max=    791.1
+cpu/cycle (rusage)       | total= 1083.3 us | self=  437.5 | children=  645.8
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    206.7 us | p10=    195.4 | p90=    223.7 | min=    184.2 | max=    273.3
+map x32                  | p50=    217.8 us | p10=    198.1 | p90=    315.9 | min=    185.4 | max=    404.4
+new_vcpu                 | p50=      3.0 us | p10=      2.1 | p90=      4.5 | min=      2.0 | max=      7.5
+first run (to trap)      | p50=    104.6 us | p10=    101.0 | p90=    110.5 | min=     92.5 | max=    147.3
+second run               | p50=     10.3 us | p10=      8.3 | p90=     11.4 | min=      6.7 | max=     16.2
+unmap x32                | p50=    189.3 us | p10=    175.9 | p90=    202.2 | min=    174.8 | max=    244.5
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.3 | min=      0.2 | max=      0.4
+destroy_address_space    | p50=     49.0 us | p10=     46.5 | p90=     51.8 | min=     40.7 | max=     73.3
+whole life cycle         | p50=    793.2 us | p10=    757.9 | p90=    876.5 | min=    733.4 | max=    942.4
+cpu/cycle (rusage)       | total= 1384.0 us | self=  984.7 | children=  399.4
+load average at end: 2.24 2.13 1.00
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 2.24 2.13 1.00
+runsc: not found, column left out
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     34.7 | min=     33.8 | max=     36.1 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=    701.2 | min=    690.4 | max=    879.1 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=    562.3 | min=    540.3 | max=    707.3 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    557.9 | min=    553.9 | max=    632.1 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=    586.8 | min=    575.1 | max=    645.1 | n=5
+rvisor-warden ptrace       | wall us/fork | median=    862.0 | min=    845.5 | max=    928.7 | n=5
+native Linux               | cpu us/fork  | median=     38.9 | min=     37.7 | max=     40.4 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1045.9 | min=   1033.5 | max=   1268.2 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   1409.7 | min=   1363.3 | max=   1600.3 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   1434.8 | min=   1404.7 | max=   1556.9 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   1484.5 | min=   1463.9 | max=   1657.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   1239.0 | min=   1230.3 | max=   1388.3 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     63.3 | min=     57.4 | max=     69.2 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1016.9 | min=    896.3 | max=   1258.8 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=    825.1 | min=    760.6 | max=    920.2 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    801.0 | min=    716.1 | max=    842.7 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=    744.2 | min=    707.6 | max=    838.1 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1163.2 | min=   1080.0 | max=   1249.4 | n=5
+native Linux               | cpu us/fork  | median=     71.8 | min=     64.0 | max=     78.7 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1597.6 | min=   1439.5 | max=   1860.7 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   1940.0 | min=   1866.8 | max=   2030.7 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   1983.3 | min=   1883.6 | max=   2099.6 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   1947.9 | min=   1885.2 | max=   2179.6 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2049.1 | min=   1941.8 | max=   2156.4 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    258.5 | min=    225.1 | max=    292.7 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1042.0 | min=    955.2 | max=   1144.4 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=    882.9 | min=    829.8 | max=    905.0 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    883.3 | min=    799.0 | max=    986.7 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=    977.4 | min=    822.6 | max=   1012.8 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1512.9 | min=   1489.0 | max=   1536.7 | n=5
+native Linux               | cpu us/fork  | median=    265.1 | min=    230.9 | max=    300.4 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1684.5 | min=   1581.6 | max=   1787.3 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2069.5 | min=   1961.1 | max=   2097.4 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2283.6 | min=   1993.8 | max=   2373.9 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2266.8 | min=   2095.3 | max=   2411.9 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   3074.5 | min=   3035.0 | max=   3102.7 | n=5
+load average at end: 2.28 2.14 1.03
+reap-run: reaped 21480 orphans
+=== before run 3 rc=0 zombies-after=0 ===
+```
+
+### Raw output: `fork_cost` after (`ebd3f941`), run 3 of 3
+
+```
+=== after run 3 load=2.28 2.14 1.03 zombies-before=0 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/fork_cost.rs (target/release/build/rvisor-kernel-platform/2ee6e1bb5483c6b5/out/fork_cost-2ee6e1bb5483c6b5)
+=== Idle pooled stub memory (/proc/192703/smaps_rollup) ===
+  Rss:                  28 kB
+  Pss:                  24 kB
+  Pss_Anon:              4 kB
+  Pss_File:              0 kB
+  Pss_Shmem:            20 kB
+  Shared_Dirty:          8 kB
+  Private_Dirty:        20 kB
+
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 2.28 2.14 1.03
+-- Pattern: back-to-back (no pause) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    241.2 us | p10=    224.0 | p90=    260.1 | min=    207.0 | max=    497.8
+map x32                  | p50=     85.8 us | p10=     80.7 | p90=     96.8 | min=     76.1 | max=    300.1
+new_vcpu                 | p50=      2.0 us | p10=      1.2 | p90=      2.5 | min=      0.3 | max=      4.5
+first run (to trap)      | p50=     26.3 us | p10=     24.5 | p90=     30.8 | min=     22.5 | max=    264.6
+second run               | p50=      2.8 us | p10=      2.6 | p90=      3.2 | min=      2.1 | max=      6.9
+unmap x32                | p50=     55.7 us | p10=     54.0 | p90=     59.4 | min=     50.9 | max=    102.6
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      1.3 | min=      0.2 | max=      2.0
+destroy_address_space    | p50=     50.8 us | p10=     27.2 | p90=     70.8 | min=     25.8 | max=    130.4
+whole life cycle         | p50=    463.7 us | p10=    441.3 | p90=    492.4 | min=    421.4 | max=    897.6
+cpu/cycle (rusage)       | total=  839.7 us | self=  384.9 | children=  454.8
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     42.5 us | p10=      9.3 | p90=    257.9 | min=      6.2 | max=    467.6
+map x32                  | p50=    103.6 us | p10=     82.1 | p90=    122.9 | min=     75.7 | max=    273.0
+new_vcpu                 | p50=      6.4 us | p10=      1.8 | p90=     11.5 | min=      0.2 | max=     18.2
+first run (to trap)      | p50=     34.5 us | p10=     26.3 | p90=     43.2 | min=     23.5 | max=    259.9
+second run               | p50=      2.8 us | p10=      2.3 | p90=      4.7 | min=      1.9 | max=     35.1
+unmap x32                | p50=     61.4 us | p10=     55.7 | p90=     71.6 | min=     53.2 | max=    128.8
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      1.5 | min=      0.2 | max=     23.5
+destroy_address_space    | p50=     65.2 us | p10=     30.0 | p90=     81.8 | min=     26.7 | max=    178.1
+whole life cycle         | p50=    310.2 us | p10=    279.5 | p90=    517.0 | min=    265.0 | max=    782.1
+cpu/cycle (rusage)       | total=  985.7 us | self=  455.2 | children=  530.5
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     22.6 us | p10=      8.3 | p90=     47.2 | min=      6.3 | max=     72.9
+map x32                  | p50=    111.8 us | p10=     99.1 | p90=    127.7 | min=     83.3 | max=    386.1
+new_vcpu                 | p50=      8.0 us | p10=      4.6 | p90=     11.9 | min=      0.2 | max=     54.3
+first run (to trap)      | p50=     39.7 us | p10=     29.9 | p90=     49.0 | min=     21.6 | max=    343.3
+second run               | p50=      2.9 us | p10=      2.3 | p90=      5.1 | min=      1.9 | max=      8.9
+unmap x32                | p50=     65.5 us | p10=     59.4 | p90=     75.5 | min=     55.5 | max=    166.4
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      0.4 | min=      0.2 | max=     33.0
+destroy_address_space    | p50=     63.2 us | p10=     31.2 | p90=     83.8 | min=     25.7 | max=    159.1
+whole life cycle         | p50=    313.1 us | p10=    285.9 | p90=    368.3 | min=    241.1 | max=    666.4
+cpu/cycle (rusage)       | total= 1031.3 us | self=  477.1 | children=  554.2
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     19.7 us | p10=      8.6 | p90=     56.4 | min=      5.9 | max=    149.7
+map x32                  | p50=    110.9 us | p10=     94.7 | p90=    143.7 | min=     84.3 | max=    348.2
+new_vcpu                 | p50=      6.9 us | p10=      0.2 | p90=     13.1 | min=      0.1 | max=     21.8
+first run (to trap)      | p50=     40.2 us | p10=     25.4 | p90=     52.9 | min=     22.1 | max=    218.7
+second run               | p50=      2.9 us | p10=      2.4 | p90=      5.0 | min=      1.9 | max=      8.3
+unmap x32                | p50=     68.4 us | p10=     62.5 | p90=     83.4 | min=     56.8 | max=    154.9
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=     17.6 | min=      0.2 | max=     31.9
+destroy_address_space    | p50=     69.0 us | p10=     32.2 | p90=     97.4 | min=     26.6 | max=    507.4
+whole life cycle         | p50=    326.0 us | p10=    297.1 | p90=    414.2 | min=    265.0 | max=    743.2
+cpu/cycle (rusage)       | total= 1088.7 us | self=  501.5 | children=  587.2
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    262.7 us | p10=    237.0 | p90=    435.7 | min=    225.5 | max=    474.4
+map x32                  | p50=    265.6 us | p10=    252.5 | p90=    280.5 | min=    245.0 | max=    665.7
+new_vcpu                 | p50=      2.3 us | p10=      2.0 | p90=      3.3 | min=      1.1 | max=      9.2
+first run (to trap)      | p50=     42.1 us | p10=     37.3 | p90=     49.1 | min=     33.7 | max=    406.9
+second run               | p50=      9.7 us | p10=      9.1 | p90=     10.5 | min=      6.7 | max=     19.8
+unmap x32                | p50=    232.6 us | p10=    226.4 | p90=    243.5 | min=    223.5 | max=    557.5
+destroy_vcpu             | p50=      1.3 us | p10=      1.2 | p90=      1.7 | min=      1.1 | max=      3.4
+destroy_address_space    | p50=     65.9 us | p10=     33.9 | p90=     86.0 | min=     26.6 | max=    139.5
+whole life cycle         | p50=    868.3 us | p10=    837.1 | p90=   1082.0 | min=    810.1 | max=   1788.0
+cpu/cycle (rusage)       | total= 1033.5 us | self=  407.3 | children=  626.2
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     13.4 us | p10=      7.9 | p90=     42.5 | min=      6.0 | max=    233.8
+map x32                  | p50=    314.2 us | p10=    293.8 | p90=    344.8 | min=    262.7 | max=    668.9
+new_vcpu                 | p50=      3.5 us | p10=      2.3 | p90=      5.9 | min=      1.2 | max=     21.1
+first run (to trap)      | p50=     38.7 us | p10=     36.0 | p90=     60.0 | min=     32.4 | max=    169.6
+second run               | p50=      9.6 us | p10=      9.1 | p90=     13.8 | min=      7.9 | max=     54.5
+unmap x32                | p50=    236.1 us | p10=    230.5 | p90=    245.8 | min=    226.5 | max=    561.1
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      0.4 | min=      0.2 | max=      1.1
+destroy_address_space    | p50=     59.5 us | p10=     29.0 | p90=     83.0 | min=     27.5 | max=    116.6
+whole life cycle         | p50=    681.5 us | p10=    654.1 | p90=    748.0 | min=    633.8 | max=   1386.5
+cpu/cycle (rusage)       | total= 1074.2 us | self=  437.6 | children=  636.6
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     28.5 us | p10=      9.4 | p90=     68.4 | min=      7.3 | max=    112.0
+map x32                  | p50=    346.0 us | p10=    296.2 | p90=    647.6 | min=    278.3 | max=    884.4
+new_vcpu                 | p50=      4.9 us | p10=      3.2 | p90=      9.9 | min=      2.2 | max=     24.9
+first run (to trap)      | p50=     51.6 us | p10=     39.5 | p90=     83.0 | min=     35.2 | max=    187.8
+second run               | p50=     11.1 us | p10=      9.2 | p90=     20.2 | min=      7.2 | max=     24.7
+unmap x32                | p50=    243.4 us | p10=    231.9 | p90=    543.7 | min=    224.6 | max=    683.5
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      3.6 | min=      0.2 | max=     10.4
+destroy_address_space    | p50=     65.8 us | p10=     30.0 | p90=    153.7 | min=     26.9 | max=    185.7
+whole life cycle         | p50=    746.7 us | p10=    667.9 | p90=   1455.0 | min=    630.7 | max=   1809.2
+cpu/cycle (rusage)       | total= 1392.1 us | self=  608.3 | children=  783.8
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     15.2 us | p10=      9.0 | p90=     44.6 | min=      7.9 | max=     63.4
+map x32                  | p50=    318.4 us | p10=    296.9 | p90=    392.5 | min=    281.5 | max=    700.4
+new_vcpu                 | p50=      3.7 us | p10=      2.6 | p90=      6.8 | min=      1.3 | max=     22.4
+first run (to trap)      | p50=     41.2 us | p10=     37.4 | p90=     58.3 | min=     34.0 | max=    113.7
+second run               | p50=      9.6 us | p10=      9.0 | p90=     13.8 | min=      6.9 | max=    165.3
+unmap x32                | p50=    238.0 us | p10=    232.2 | p90=    255.4 | min=    227.3 | max=    558.7
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      1.4 | min=      0.2 | max=      7.4
+destroy_address_space    | p50=     61.5 us | p10=     28.8 | p90=     92.1 | min=     26.7 | max=    129.4
+whole life cycle         | p50=    697.3 us | p10=    661.7 | p90=    794.3 | min=    629.9 | max=   1427.8
+cpu/cycle (rusage)       | total= 1150.2 us | self=  461.1 | children=  689.1
+-- Pattern: paused (5ms between cycles, outside timed window, long enough for refill) --
+--- SeccompTrapPlatform (spin_ns=50us, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    292.5 us | p10=    268.5 | p90=    332.0 | min=    249.0 | max=    510.6
+map x32                  | p50=     88.6 us | p10=     81.1 | p90=    100.6 | min=     76.0 | max=    176.2
+new_vcpu                 | p50=      2.4 us | p10=      1.4 | p90=      3.3 | min=      1.2 | max=     20.2
+first run (to trap)      | p50=     33.1 us | p10=     29.4 | p90=     42.3 | min=     24.8 | max=     54.3
+second run               | p50=      3.0 us | p10=      2.7 | p90=      4.7 | min=      2.2 | max=      5.4
+unmap x32                | p50=     57.1 us | p10=     54.8 | p90=     63.8 | min=     53.0 | max=    114.0
+destroy_vcpu             | p50=      1.3 us | p10=      0.3 | p90=      1.8 | min=      0.2 | max=      5.6
+destroy_address_space    | p50=     35.9 us | p10=     33.2 | p90=     59.1 | min=     26.8 | max=     71.4
+whole life cycle         | p50=    520.2 us | p10=    487.9 | p90=    580.2 | min=    457.0 | max=    865.5
+cpu/cycle (rusage)       | total=  952.4 us | self=  429.2 | children=  523.2
+--- SeccompTrapPlatform (spin_ns=50us, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     59.6 us | p10=     52.9 | p90=     75.1 | min=     34.9 | max=     85.0
+map x32                  | p50=    112.3 us | p10=    100.3 | p90=    128.9 | min=     89.5 | max=    231.4
+new_vcpu                 | p50=      8.1 us | p10=      4.7 | p90=     12.3 | min=      0.2 | max=     24.1
+first run (to trap)      | p50=     43.9 us | p10=     37.9 | p90=     53.6 | min=     24.6 | max=     77.8
+second run               | p50=      2.9 us | p10=      2.4 | p90=      5.0 | min=      1.9 | max=     10.9
+unmap x32                | p50=     67.0 us | p10=     62.2 | p90=     75.1 | min=     59.1 | max=    127.8
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      2.4 | min=      0.3 | max=     19.5
+destroy_address_space    | p50=     35.5 us | p10=     30.7 | p90=     42.6 | min=     27.9 | max=     72.8
+whole life cycle         | p50=    333.4 us | p10=    310.0 | p90=    372.2 | min=    298.4 | max=    517.3
+cpu/cycle (rusage)       | total= 1096.6 us | self=  519.9 | children=  576.7
+--- SeccompTrapPlatform (spin_ns=50us, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     60.5 us | p10=     54.3 | p90=     69.9 | min=     37.7 | max=     78.9
+map x32                  | p50=    110.2 us | p10=     98.5 | p90=    131.0 | min=     84.4 | max=    217.9
+new_vcpu                 | p50=      8.6 us | p10=      5.1 | p90=     14.7 | min=      0.2 | max=     53.9
+first run (to trap)      | p50=     47.0 us | p10=     41.1 | p90=     59.2 | min=     24.4 | max=     79.3
+second run               | p50=      2.9 us | p10=      2.5 | p90=      5.2 | min=      2.2 | max=      9.2
+unmap x32                | p50=     67.7 us | p10=     63.1 | p90=     75.3 | min=     58.0 | max=    130.2
+destroy_vcpu             | p50=      0.3 us | p10=      0.3 | p90=      0.4 | min=      0.2 | max=     20.6
+destroy_address_space    | p50=     35.2 us | p10=     30.5 | p90=     45.1 | min=     27.2 | max=     74.2
+whole life cycle         | p50=    336.9 us | p10=    316.4 | p90=    381.7 | min=    305.0 | max=    495.5
+cpu/cycle (rusage)       | total= 1099.3 us | self=  515.2 | children=  584.0
+--- SeccompTrapPlatform (spin_ns=50us, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     64.3 us | p10=     48.9 | p90=     79.9 | min=     37.8 | max=    122.2
+map x32                  | p50=    121.3 us | p10=    103.5 | p90=    161.1 | min=     84.8 | max=    223.6
+new_vcpu                 | p50=      8.5 us | p10=      0.5 | p90=     14.0 | min=      0.2 | max=    124.6
+first run (to trap)      | p50=     46.2 us | p10=     37.2 | p90=     63.3 | min=     27.2 | max=     99.3
+second run               | p50=      2.8 us | p10=      2.4 | p90=      4.7 | min=      2.0 | max=     13.6
+unmap x32                | p50=     72.4 us | p10=     66.1 | p90=     96.9 | min=     59.5 | max=    170.2
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      7.5 | min=      0.3 | max=     27.0
+destroy_address_space    | p50=     39.5 us | p10=     32.6 | p90=     58.1 | min=     28.1 | max=     71.1
+whole life cycle         | p50=    363.2 us | p10=    330.1 | p90=    467.4 | min=    296.9 | max=    594.9
+cpu/cycle (rusage)       | total= 1214.9 us | self=  572.4 | children=  642.5
+--- SeccompTrapPlatform (spin_ns=0, pool=0) (n=200, warmup=10) ---
+new_address_space        | p50=    325.4 us | p10=    293.1 | p90=    410.9 | min=    267.7 | max=    610.7
+map x32                  | p50=    275.9 us | p10=    264.5 | p90=    296.7 | min=    251.8 | max=    669.0
+new_vcpu                 | p50=      2.7 us | p10=      2.2 | p90=      4.1 | min=      1.3 | max=      9.3
+first run (to trap)      | p50=     47.5 us | p10=     43.1 | p90=     69.9 | min=     38.2 | max=    105.5
+second run               | p50=     10.3 us | p10=      9.6 | p90=     19.2 | min=      8.2 | max=     24.3
+unmap x32                | p50=    249.2 us | p10=    240.4 | p90=    275.5 | min=    226.6 | max=    587.7
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.3 | min=      0.2 | max=      0.9
+destroy_address_space    | p50=     40.5 us | p10=     36.0 | p90=     65.8 | min=     32.6 | max=     80.3
+whole life cycle         | p50=    963.5 us | p10=    906.9 | p90=   1105.0 | min=    870.0 | max=   1890.0
+cpu/cycle (rusage)       | total= 1146.5 us | self=  444.2 | children=  702.2
+--- SeccompTrapPlatform (spin_ns=0, pool=1) (n=200, warmup=10) ---
+new_address_space        | p50=     60.3 us | p10=     39.9 | p90=     76.6 | min=     36.9 | max=    103.0
+map x32                  | p50=    318.6 us | p10=    302.1 | p90=    348.1 | min=    291.6 | max=    706.0
+new_vcpu                 | p50=      4.4 us | p10=      3.1 | p90=     11.1 | min=      2.3 | max=     28.0
+first run (to trap)      | p50=     44.3 us | p10=     40.4 | p90=     66.6 | min=     38.6 | max=    311.9
+second run               | p50=      9.8 us | p10=      9.2 | p90=     12.2 | min=      7.0 | max=     21.6
+unmap x32                | p50=    245.8 us | p10=    237.1 | p90=    270.2 | min=    230.0 | max=    600.9
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      0.5 | min=      0.3 | max=      1.5
+destroy_address_space    | p50=     43.3 us | p10=     39.2 | p90=     55.9 | min=     31.1 | max=    268.6
+whole life cycle         | p50=    727.0 us | p10=    699.2 | p90=    822.2 | min=    673.3 | max=   1471.9
+cpu/cycle (rusage)       | total= 1209.4 us | self=  500.4 | children=  709.0
+--- SeccompTrapPlatform (spin_ns=0, pool=2) (n=200, warmup=10) ---
+new_address_space        | p50=     63.6 us | p10=     44.6 | p90=     82.0 | min=     40.2 | max=    113.9
+map x32                  | p50=    328.2 us | p10=    303.5 | p90=    372.7 | min=    288.8 | max=    737.8
+new_vcpu                 | p50=      4.9 us | p10=      3.7 | p90=     11.7 | min=      2.5 | max=     28.3
+first run (to trap)      | p50=     46.1 us | p10=     39.0 | p90=     63.0 | min=     36.2 | max=    306.3
+second run               | p50=      9.9 us | p10=      9.1 | p90=     13.9 | min=      7.5 | max=     21.9
+unmap x32                | p50=    242.8 us | p10=    234.7 | p90=    264.0 | min=    229.0 | max=    611.6
+destroy_vcpu             | p50=      0.3 us | p10=      0.2 | p90=      0.6 | min=      0.2 | max=      1.0
+destroy_address_space    | p50=     43.9 us | p10=     38.9 | p90=     52.8 | min=     30.2 | max=    103.8
+whole life cycle         | p50=    743.0 us | p10=    703.8 | p90=    861.8 | min=    674.7 | max=   1507.0
+cpu/cycle (rusage)       | total= 1258.8 us | self=  529.2 | children=  729.5
+--- SeccompTrapPlatform (spin_ns=0, pool=4) (n=200, warmup=10) ---
+new_address_space        | p50=     69.0 us | p10=     48.5 | p90=     91.6 | min=     41.8 | max=    175.1
+map x32                  | p50=    336.1 us | p10=    314.6 | p90=    637.0 | min=    295.0 | max=    747.4
+new_vcpu                 | p50=      5.1 us | p10=      3.7 | p90=     12.0 | min=      2.5 | max=     24.9
+first run (to trap)      | p50=     48.6 us | p10=     41.1 | p90=     79.7 | min=     38.6 | max=    171.7
+second run               | p50=      9.9 us | p10=      9.3 | p90=     19.2 | min=      7.9 | max=     28.2
+unmap x32                | p50=    248.6 us | p10=    236.4 | p90=    553.4 | min=    230.5 | max=    590.0
+destroy_vcpu             | p50=      0.4 us | p10=      0.3 | p90=      1.5 | min=      0.2 | max=     20.6
+destroy_address_space    | p50=     46.7 us | p10=     40.6 | p90=     77.7 | min=     31.0 | max=     94.0
+whole life cycle         | p50=    774.9 us | p10=    726.6 | p90=   1401.5 | min=    688.6 | max=   1611.5
+cpu/cycle (rusage)       | total= 1315.6 us | self=  557.0 | children=  758.6
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    241.1 us | p10=    226.1 | p90=    307.3 | min=    215.6 | max=    527.3
+map x32                  | p50=    217.5 us | p10=    200.2 | p90=    317.0 | min=    184.1 | max=    332.4
+new_vcpu                 | p50=      3.4 us | p10=      2.7 | p90=      4.5 | min=      2.5 | max=      8.6
+first run (to trap)      | p50=    106.3 us | p10=     96.1 | p90=    140.3 | min=     93.2 | max=    386.7
+second run               | p50=      9.0 us | p10=      7.8 | p90=     16.7 | min=      6.4 | max=     19.2
+unmap x32                | p50=    190.8 us | p10=    180.0 | p90=    202.6 | min=    177.1 | max=    260.7
+destroy_vcpu             | p50=      0.2 us | p10=      0.2 | p90=      0.4 | min=      0.2 | max=      3.8
+destroy_address_space    | p50=     50.8 us | p10=     45.8 | p90=    106.2 | min=     41.9 | max=    172.3
+whole life cycle         | p50=    881.1 us | p10=    800.9 | p90=    983.7 | min=    769.5 | max=   1456.2
+cpu/cycle (rusage)       | total= 1483.4 us | self= 1042.3 | children=  441.1
+load average at end: 2.01 2.08 1.02
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 2.01 2.08 1.02
+runsc: not found, column left out
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     37.2 | min=     36.0 | max=     63.0 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=    944.3 | min=    879.0 | max=   1933.9 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=   1127.7 | min=    811.4 | max=   1671.5 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=   1420.9 | min=    736.2 | max=   1871.5 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1235.8 | min=    815.9 | max=   2424.9 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1636.9 | min=   1009.8 | max=   2900.7 | n=5
+native Linux               | cpu us/fork  | median=     42.2 | min=     38.7 | max=     79.2 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1356.0 | min=   1266.3 | max=   2632.2 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2491.8 | min=   1806.6 | max=   3486.4 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   3122.3 | min=   1744.0 | max=   3940.0 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2766.0 | min=   1930.0 | max=   4860.0 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2258.4 | min=   1487.6 | max=   3481.7 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     72.0 | min=     64.8 | max=     94.5 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1235.1 | min=   1028.3 | max=   1378.1 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=    992.2 | min=    789.0 | max=   1335.1 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    994.0 | min=    795.4 | max=   1205.3 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=   1040.9 | min=    856.4 | max=   1129.5 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1321.9 | min=   1154.7 | max=   1575.6 | n=5
+native Linux               | cpu us/fork  | median=     82.7 | min=     73.2 | max=    107.3 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   1889.6 | min=   1607.7 | max=   2051.7 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2334.5 | min=   1899.7 | max=   2874.3 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2453.7 | min=   2018.6 | max=   2867.1 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2341.0 | min=   2226.2 | max=   2699.0 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2261.0 | min=   2055.5 | max=   2593.6 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    250.0 | min=    238.0 | max=    278.9 | n=5
+rvisor-warden systrap p=0  | wall us/fork | median=   1335.2 | min=   1074.5 | max=   1393.1 | n=5
+rvisor-warden systrap p=1  | wall us/fork | median=    950.3 | min=    908.4 | max=   1282.1 | n=5
+rvisor-warden systrap p=2  | wall us/fork | median=    953.0 | min=    900.4 | max=   1053.3 | n=5
+rvisor-warden systrap p=4  | wall us/fork | median=    977.6 | min=    886.2 | max=   1147.2 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1581.3 | min=   1564.4 | max=   1654.0 | n=5
+native Linux               | cpu us/fork  | median=    258.0 | min=    245.1 | max=    286.5 | n=5
+rvisor-warden systrap p=0  | cpu us/fork  | median=   2003.6 | min=   1729.2 | max=   2107.2 | n=5
+rvisor-warden systrap p=1  | cpu us/fork  | median=   2212.3 | min=   2188.5 | max=   2901.7 | n=5
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2205.8 | min=   2182.9 | max=   2495.3 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   2395.9 | min=   2147.4 | max=   2683.4 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   3163.9 | min=   3162.3 | max=   3234.6 | n=5
+load average at end: 1.82 2.03 1.04
+reap-run: reaped 0 orphans
+=== after run 3 rc=0 zombies-after=0 ===
+```
+
+### Raw output: after (`ebd3f941`), once more without the subreaper
+
+As posted on #1823, where the poster kept only the end of this run's output.
+
+```
+=== after, once more without the subreaper: what is left for process 1 ===
+rvisor-warden systrap p=2  | cpu us/fork  | median=   2536.3 | min=   2451.9 | max=   3739.6 | n=5
+rvisor-warden systrap p=4  | cpu us/fork  | median=   3215.6 | min=   2636.8 | max=   4780.3 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   4098.9 | min=   3299.3 | max=   6505.2 | n=5
+load average at end: 2.04 2.04 1.09
+=== rc=0 zombies-after=0 processes of this user=4 ===
+=== finished ===
+```
