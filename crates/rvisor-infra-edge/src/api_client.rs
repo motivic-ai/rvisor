@@ -507,6 +507,32 @@ impl ApiIngressDirectory {
         }
     }
 
+    /// Register a caller-owned [`ServicePool`] for `pool.service_id()` so every subsequent
+    /// applied lookup for that service reconciles this same `Arc<ServicePool>` in place.
+    ///
+    /// Returns [`ApiClientError::InvalidInput`] if `pool.service_id()` is empty or a pool is
+    /// already present for that service (whether adopted earlier or created by a prior lookup).
+    ///
+    /// Every lookup targeting `pool.service_id()` must match `pool.tenant_id()`. A mismatched
+    /// lookup fails closed with [`IngressResolveError::NotFound`] without mutating the adopted
+    /// pool.
+    pub fn adopt_service_pool(&self, pool: Arc<ServicePool>) -> Result<(), ApiClientError> {
+        let service_id = pool.service_id();
+        if service_id.trim().is_empty() {
+            return Err(ApiClientError::InvalidInput(
+                "cannot adopt service pool with empty service_id".into(),
+            ));
+        }
+        let mut st = self.state.write().unwrap();
+        if st.pools_by_service.contains_key(service_id) {
+            return Err(ApiClientError::InvalidInput(format!(
+                "service pool already registered for `{service_id}`"
+            )));
+        }
+        st.pools_by_service.insert(service_id.to_owned(), pool);
+        Ok(())
+    }
+
     /// Return the latest observed `directory_version` from `rvisor-infra-api`.
     pub fn directory_version(&self) -> u64 {
         self.state.read().unwrap().directory_version
@@ -924,6 +950,28 @@ impl ApiIngressDirectory {
                     false,
                 ),
             };
+
+            if st
+                .pools_by_service
+                .get(&service_id)
+                .is_some_and(|existing| existing.tenant_id() != tenant_id)
+            {
+                // Fail closed without mutating the existing pool, recording `cache_key` under
+                // `hostnames_by_service`, or advancing `applied_version_by_service`.
+                if !host_has_newer && make_room(&mut st.by_host, cache_key, now) {
+                    st.by_host.insert(
+                        cache_key.to_owned(),
+                        CachedLookupEntry::Negative {
+                            error: IngressResolveError::NotFound,
+                            directory_version: Some(lookup.directory_version),
+                            expires_at: now + self.config.negative_ttl,
+                        },
+                    );
+                }
+                drop(st);
+                notify_directory_restart(restart);
+                return Err(IngressResolveError::NotFound);
+            }
 
             st.hostnames_by_service
                 .entry(service_id.clone())
@@ -4826,5 +4874,254 @@ mod tests {
         assert_eq!(clamp_retry_after(Some(0)), MIN_VERSION_RETRY_AFTER);
         assert_eq!(clamp_retry_after(Some(2)), Duration::from_secs(2));
         assert_eq!(clamp_retry_after(Some(30)), Duration::from_secs(5));
+    }
+
+    struct TestPoolLookup<'a> {
+        hostname: &'a str,
+        directory_version: u64,
+        service_id: &'a str,
+        tenant_id: u64,
+        network_id: u64,
+        policy: BalancingPolicy,
+        scale_from_zero: bool,
+        hold_timeout_ms: Option<u64>,
+        max_held: Option<u32>,
+        replicas: Vec<(JobId, SocketAddr)>,
+    }
+
+    fn make_replica_pool_lookup(spec: TestPoolLookup<'_>) -> ApiIngressLookup {
+        ApiIngressLookup {
+            routable: true,
+            hostname: spec.hostname.to_owned(),
+            directory_version: spec.directory_version,
+            tenant_id: spec.tenant_id,
+            domain_kind: ApiDomainKind::PlatformWildcard,
+            exposure_mode: ExposureMode::SharedProxy,
+            cert_id: None,
+            cert_tenant_id: None,
+            ownership_state: ApiOwnershipState::PlatformWildcard,
+            target: ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
+                service_id: spec.service_id.to_owned(),
+                tenant_id: spec.tenant_id,
+                network_id: spec.network_id,
+                balancing_policy: spec.policy,
+                scale_from_zero: spec.scale_from_zero,
+                drain_timeout_ms: 5_000,
+                hold_timeout_ms: spec.hold_timeout_ms,
+                max_held: spec.max_held,
+                replicas: spec
+                    .replicas
+                    .into_iter()
+                    .map(|(job_id, endpoint)| ApiReplicaEntry {
+                        job_id,
+                        endpoint,
+                        state: ApiReplicaState::Healthy,
+                        reported_load_score: None,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    #[test]
+    fn adopt_service_pool_reconciles_same_arc_and_refuses_duplicate() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+
+        // Empty service_id is refused.
+        let empty_pool = Arc::new(ServicePool::new(
+            "   ".into(),
+            7,
+            10,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        assert!(matches!(
+            dir.adopt_service_pool(empty_pool),
+            Err(ApiClientError::InvalidInput(_))
+        ));
+
+        let pool = Arc::new(ServicePool::new(
+            "svc-adopt".into(),
+            7,
+            10,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        dir.adopt_service_pool(Arc::clone(&pool))
+            .expect("first adopt succeeds");
+        assert!(Arc::ptr_eq(
+            &pool,
+            &dir.get_service_pool("svc-adopt")
+                .expect("adopted pool present")
+        ));
+
+        // A second adoption for the same service is refused.
+        let dup = Arc::new(ServicePool::new(
+            "svc-adopt".into(),
+            7,
+            10,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        assert!(matches!(
+            dir.adopt_service_pool(dup),
+            Err(ApiClientError::InvalidInput(_))
+        ));
+
+        let ep1: SocketAddr = "127.0.0.1:18081".parse().unwrap();
+        let ep2: SocketAddr = "127.0.0.1:18082".parse().unwrap();
+        let lookup1 = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "adopt.apps.rvisor.local",
+            directory_version: 1,
+            service_id: "svc-adopt",
+            tenant_id: 7,
+            network_id: 10,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(2_500),
+            max_held: Some(12),
+            replicas: vec![(JobId::new(1, 1), ep1)],
+        });
+        let resolved1 = dir
+            .apply_lookup_to_cache("adopt.apps.rvisor.local", lookup1, Instant::now())
+            .expect("apply lookup 1");
+        assert!(Arc::ptr_eq(&pool, &resolved1.pool));
+        assert!(Arc::ptr_eq(
+            &pool,
+            &dir.get_service_pool("svc-adopt").unwrap()
+        ));
+        assert_eq!(pool.policy(), BalancingPolicy::LeastInFlight);
+        assert!(pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), Some(Duration::from_millis(2_500)));
+        assert_eq!(pool.max_held(), Some(12));
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep1)]);
+
+        // A higher-version lookup swaps members on the exact same Arc.
+        let lookup2 = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "adopt.apps.rvisor.local",
+            directory_version: 2,
+            service_id: "svc-adopt",
+            tenant_id: 7,
+            network_id: 10,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 2), ep2)],
+        });
+        let resolved2 = dir
+            .apply_lookup_to_cache("adopt.apps.rvisor.local", lookup2, Instant::now())
+            .expect("apply lookup 2");
+        assert!(Arc::ptr_eq(&pool, &resolved2.pool));
+        assert_eq!(pool.policy(), BalancingPolicy::RoundRobin);
+        assert!(!pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), None);
+        assert_eq!(pool.max_held(), None);
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 2), ep2)]);
+
+        // Adopting a pool for a service that already exists via lookup is also refused.
+        let other_lookup = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "other.apps.rvisor.local",
+            directory_version: 3,
+            service_id: "svc-other",
+            tenant_id: 7,
+            network_id: 10,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 3), ep1)],
+        });
+        dir.apply_lookup_to_cache("other.apps.rvisor.local", other_lookup, Instant::now())
+            .expect("apply other lookup");
+        let late_pool = Arc::new(ServicePool::new(
+            "svc-other".into(),
+            7,
+            10,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        assert!(matches!(
+            dir.adopt_service_pool(late_pool),
+            Err(ApiClientError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn adopt_service_pool_rejects_tenant_mismatch_without_mutating_pool() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+
+        let ep_evil: SocketAddr = "127.0.0.1:19999".parse().unwrap();
+        let ep_good: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+
+        let pool = Arc::new(ServicePool::new(
+            "svc-guard".into(),
+            7,
+            10,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        dir.adopt_service_pool(Arc::clone(&pool)).unwrap();
+
+        // Wrong tenant -> fails closed with NotFound, negative-cached, pool untouched, hostname
+        // not registered.
+        let wrong_tenant = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "evil-tenant.apps.rvisor.local",
+            directory_version: 10,
+            service_id: "svc-guard",
+            tenant_id: 99,
+            network_id: 10,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(1_234),
+            max_held: Some(5),
+            replicas: vec![(JobId::new(9, 1), ep_evil)],
+        });
+        assert_eq!(
+            dir.apply_lookup_to_cache(
+                "evil-tenant.apps.rvisor.local",
+                wrong_tenant,
+                Instant::now()
+            )
+            .err(),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(
+            dir.resolve_hostname_cached("evil-tenant.apps.rvisor.local")
+                .and_then(Result::err),
+            Some(IngressResolveError::NotFound)
+        );
+        assert!(pool.eligible_replicas().is_empty());
+        assert_eq!(pool.policy(), BalancingPolicy::RoundRobin);
+        assert!(!pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), None);
+        assert_eq!(pool.max_held(), None);
+        assert!(dir.hostnames_for_service("svc-guard").is_empty());
+
+        // Matching tenant even at a lower version than the rejected mismatch (and with a different
+        // network_id) still applies cleanly because mismatched lookups never advance
+        // applied_version_by_service and network_id is not compared.
+        let good = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "good.apps.rvisor.local",
+            directory_version: 5,
+            service_id: "svc-guard",
+            tenant_id: 7,
+            network_id: 20,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 1), ep_good)],
+        });
+        let resolved = dir
+            .apply_lookup_to_cache("good.apps.rvisor.local", good, Instant::now())
+            .expect("matching lookup applies");
+        assert!(Arc::ptr_eq(&pool, &resolved.pool));
+        assert_eq!(resolved.network_id, 20);
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
     }
 }

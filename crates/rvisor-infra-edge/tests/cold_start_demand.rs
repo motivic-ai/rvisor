@@ -1133,10 +1133,10 @@ fn clearing_hold_settings_restores_edge_defaults() {
 }
 
 /// Mirrors the `DirectoryVersionWatcher` refresh callback wired by
-/// `rvisor-infra-edge service-router` in `src/lib.rs`.
+/// `rvisor-infra-edge service-router` in `src/lib.rs` (the directory adopts the router's pool,
+/// so refreshes reconcile it in place and the callback only wakes the coordinator).
 fn attach_cli_style_watcher_callback(
     watcher: &DirectoryVersionWatcher,
-    dir: Arc<ApiIngressDirectory>,
     pool: Arc<ServicePool>,
     coord: &Arc<ScaleFromZeroCoordinator>,
     refreshes: Option<Arc<AtomicUsize>>,
@@ -1145,12 +1145,6 @@ fn attach_cli_style_watcher_callback(
     watcher.set_on_refresh(Arc::new(move |svc_id| {
         if svc_id != pool.service_id() {
             return;
-        }
-        if let Some(resolved_pool) = dir.get_service_pool(svc_id) {
-            pool.set_hold_settings(resolved_pool.hold_timeout(), resolved_pool.max_held());
-            for (job_id, endpoint) in resolved_pool.eligible_replicas() {
-                pool.upsert_replica_state(job_id, endpoint, true, None);
-            }
         }
         if let Some(counter) = &refreshes {
             counter.fetch_add(1, Ordering::AcqRel);
@@ -1428,6 +1422,9 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let dir_a = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
             api_cfg_a.clone(),
         )));
+        dir_a
+            .adopt_service_pool(Arc::clone(&pool_a))
+            .expect("adopt pool A");
         let watcher_a = Arc::new(DirectoryVersionWatcher::new(
             api_cfg_a.clone(),
             Arc::clone(&dir_a),
@@ -1448,7 +1445,6 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let refreshes_a = Arc::new(AtomicUsize::new(0));
         attach_cli_style_watcher_callback(
             &watcher_a,
-            Arc::clone(&dir_a),
             Arc::clone(&pool_a),
             &coord_a,
             Some(Arc::clone(&refreshes_a)),
@@ -1560,6 +1556,9 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let dir_b = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
             api_cfg_b.clone(),
         )));
+        dir_b
+            .adopt_service_pool(Arc::clone(&pool_b))
+            .expect("adopt pool B");
         let watcher_b = Arc::new(DirectoryVersionWatcher::new(
             api_cfg_b.clone(),
             Arc::clone(&dir_b),
@@ -1577,13 +1576,7 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
             },
             Arc::clone(&wakeup_b),
         ));
-        attach_cli_style_watcher_callback(
-            &watcher_b,
-            Arc::clone(&dir_b),
-            Arc::clone(&pool_b),
-            &coord_b,
-            None,
-        );
+        attach_cli_style_watcher_callback(&watcher_b, Arc::clone(&pool_b), &coord_b, None);
 
         let mut router_b = ServiceRouter::start(
             ServiceRouterConfig {
