@@ -12,8 +12,9 @@
 //! written. Then the other shape of root: the image as one read-only EROFS lower (`fsck.erofs`
 //! over it where erofs-utils is installed), the lower as an extent tree in the store, its file
 //! on a worker with an empty cache, and an empty ext4 upper per job in place of a copy. Each
-//! line has the wall and CPU time, this process's peak memory and the bytes it had read from and
-//! written to a block device (the tools are separate processes, counted in the CPU time only).
+//! line has the wall and CPU time, this process's peak memory and the bytes read from and
+//! written to a block device (the tools are child processes: their CPU time and device bytes are
+//! counted, their memory is not).
 //! Everything is under a new directory in `--work`, removed at the end unless `--keep` is given.
 //! Nothing here boots a guest.
 
@@ -531,7 +532,7 @@ mod linux {
         let lower_path = dir.path.join("root-lower.erofs");
         phase(
             "image_to_erofs",
-            || build_root_lower(&store, &image_id, &[], &lower_path).map_err(|e| text(&e)),
+            || build_root_lower(&store, &image_id, &lower_path).map_err(|e| text(&e)),
             |s| {
                 format!(
                     "size_bytes={} allocated_bytes={} meta_bytes={} inodes={} xattrs={}",

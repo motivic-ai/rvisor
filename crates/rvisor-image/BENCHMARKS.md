@@ -1332,7 +1332,7 @@ cargo bench -q -p rvisor-image --bench root_disk_control -- <corpus> --work <dir
 
 ### Environment
 
-- **Commit:** `00dd6f99` (`storage/native-ext4`), every run.
+- **Commit:** `00dd6f99` (`storage/native-ext4`), each of the 17 runs; the two under "After the review" are at `73db232b`.
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
 - **Tools:** e2fsprogs 1.47.0 (`mke2fs`, `debugfs`, `e2fsck`)
 - **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
