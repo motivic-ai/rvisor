@@ -11045,10 +11045,12 @@ One thread runs eight cases per trial, starting from a different case each trial
 figure is the median of eight trials of 2,048 frames with the lowest and highest trial.
 "flat" is the former envelope: the seal, peek and open of `main` at `8a2209d5` copied
 into the benchmark (the regional key, a 16-byte prefix, a `salt || seq` nonce), doing
-the same checks and returning the same shapes as the product functions. "subkey" is the
-product code: a 26-byte prefix and the sender's derived key. "derive" is one HKDF-SHA256
-derivation; "derive + open" is what a receiver does for the first frame of a sender it
-does not know. The two "router" rows time `EdgeRouter::handle_inter_region_frame` on
+the checks that code did at `8a2209d5` and returning the shapes the product functions
+return. "subkey" is the product code: a 26-byte prefix and the sender's derived key.
+"derive" is one HKDF-SHA256 derivation; "derive + open" is the cryptographic part of
+receiving the first frame of a sender the receiver does not know (the derivation and the
+open, for a prepared identity; no replay admission and no routing). The two "router"
+rows time `EdgeRouter::handle_inter_region_frame` on
 frames sealed beforehand by `route_internet_packet`: "known" is one sender the receiver
 already holds a window for; "first" is one frame from each of 2,048 new senders to a
 receiver that starts with one, so 1,985 of them also evict a sender from the 64 live
@@ -11108,8 +11110,9 @@ What the numbers say:
   25 to 31 ns more; in both runs the slowest flat trial is faster than the fastest subkey
   trial.
 - **Sealing a 64-byte packet** takes 356.2 and 355.5 ns against 341.3 and 346.8 flat,
-  9 to 15 ns more by the medians; the trial ranges separate in the first run and overlap
-  in the second, so a difference of that size is likely and not established.
+  14.9 ns more in the first run and 8.7 ns more in the second by the medians; the trial
+  ranges separate in the first run and overlap in the second, so no difference is
+  established.
 - **A 1,352-byte packet:** sealing differs by -17 and +6 ns in 3,400 with overlapping
   ranges in both runs; opening by +48 ns with separate ranges in the first run and +13 ns
   with overlapping ranges in the second. No difference is established at this size.

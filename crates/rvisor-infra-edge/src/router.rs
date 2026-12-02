@@ -3065,6 +3065,29 @@ mod tests {
     }
 
     #[test]
+    fn relay_receive_key_rotation_clears_retired_senders_and_the_floor() {
+        let mut rx = relay_router(2);
+        retire_delivered_sender(&mut rx);
+        rx.region_peers.get_mut(&1).unwrap().rx.floor = 77;
+        let new_key = [0x33; 32];
+        rx.try_add_remote_region_peer(RemoteRegionPeer {
+            rx_key: new_key,
+            ..relay_peer(2)
+        })
+        .unwrap();
+        assert!(rx.region_peers[&1].rx == RxWindows::default());
+
+        let mut tx = relay_router(1);
+        tx.try_add_remote_region_peer(RemoteRegionPeer {
+            tx_key: new_key,
+            ..relay_peer(1)
+        })
+        .unwrap();
+        set_relay_sender(&mut tx, [7; 16], 1);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+    }
+
+    #[test]
     fn relay_concurrent_senders_with_matching_outer_bytes() {
         let send = |middle| {
             std::thread::spawn(move || {
@@ -3132,6 +3155,22 @@ mod tests {
         assert!(relayed(&mut rx, &held_back));
         assert!(!relayed(&mut rx, &held_back));
         assert!(!relayed(&mut rx, &delivered));
+    }
+
+    #[test]
+    fn relay_bad_tag_from_a_retired_sender_keeps_its_bound() {
+        let mut rx = relay_router(2);
+        let (delivered, held_back) = retire_delivered_sender(&mut rx);
+        let before = rx.region_peers[&1].rx.clone();
+        let mut forged = held_back.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            rx.handle_inter_region_frame(&forged, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+        assert!(rx.region_peers[&1].rx == before);
+        assert!(!relayed(&mut rx, &delivered));
+        assert!(relayed(&mut rx, &held_back));
     }
 
     #[test]
