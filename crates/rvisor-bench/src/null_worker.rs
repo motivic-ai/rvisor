@@ -14,7 +14,7 @@ use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -297,6 +297,12 @@ pub struct NullWorkerState {
     last_renew_sent_at: Option<Instant>,
     // Unlike the retry timer, retain this timestamp across successful grants.
     last_renewal: Option<Instant>,
+    /// Time from decoding the last post-join control-plane frame to handling it.
+    inbound_wait: Duration,
+    /// Frames counted behind that frame, including one the reader may still be enqueueing.
+    inbound_backlog: usize,
+    /// Cumulative post-join frames handed to control-plane flushes.
+    sent_frames: u64,
     diagnostics: Diagnostics,
     highest_leader_term: LeaderTerm,
     draining: bool,
@@ -358,6 +364,9 @@ impl NullWorkerState {
             pending_lease_renews: VecDeque::new(),
             last_renew_sent_at: None,
             last_renewal: None,
+            inbound_wait: Duration::ZERO,
+            inbound_backlog: 0,
+            sent_frames: 0,
             diagnostics: Diagnostics::default(),
             highest_leader_term: LeaderTerm(0),
             draining: false,
@@ -452,12 +461,28 @@ impl NullWorkerState {
 
     fn record_self_fence(&mut self, cause: &str, now: Instant) {
         self.diagnostics.record(format_args!(
-            "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={}",
+            "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={} inbound_wait_ms={} inbound_backlog={} sent_frames={}",
             now.saturating_duration_since(self.lease_granted_at).as_millis(),
             self.pending_lease_renews.len(),
             optional(self.last_renewal.map(|t| now.saturating_duration_since(t).as_millis())),
             self.active.len(),
+            self.inbound_wait.as_millis(),
+            self.inbound_backlog,
+            self.sent_frames,
         ));
+    }
+
+    /// Cache this control-plane frame's wait and backlog before dispatch, so a response-handler
+    /// fence reports this frame. A timer fence uses the last sample, or the initial zeros.
+    pub fn note_inbound(&mut self, waited: Duration, backlog: usize) {
+        self.inbound_wait = waited;
+        self.inbound_backlog = backlog;
+    }
+
+    /// Count the whole batch before encoding and writing it. Each renewal or fence line
+    /// records the count before the flush that follows it.
+    pub fn note_sent(&mut self, frames: usize) {
+        self.sent_frames = self.sent_frames.saturating_add(frames as u64);
     }
 
     fn trigger_self_fence(&mut self, cause: &str, now: Instant) {
@@ -700,9 +725,10 @@ impl NullWorkerState {
             }
             let reason = reason.label();
             state.diagnostics.record(format_args!(
-                "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={}",
+                "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={} inbound_wait_ms={} inbound_backlog={} sent_frames={}",
                 resp.accepted, resp.worker_id, resp.lease_term.0, state.lease_term.0,
                 resp.lease_duration_ms, resp.fence_margin_ms,
+                state.inbound_wait.as_millis(), state.inbound_backlog, state.sent_frames,
             ));
         };
         if resp.worker_id != self.worker_id {
@@ -1406,7 +1432,7 @@ const DIRECT_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_ACCEPT_POLL: Duration = Duration::from_millis(10);
 
 enum InboundEvent {
-    Frame(FrameHeader, WorkerMessage),
+    Frame(FrameHeader, WorkerMessage, Instant),
     DirectRpc {
         hdr: FrameHeader,
         msg: WorkerMessage,
@@ -1451,12 +1477,13 @@ fn log_diagnostics(stderr: &mut impl Write, state: &mut NullWorkerState, elapsed
 /// framed RPCs (such as `TerminateRequest` routed directly from `rvisor-infra-api`)
 /// on `--listen`.
 pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
-    run_null_worker_with_stderr(config, &mut io::stderr())
+    run_null_worker_with_stderr(config, &mut io::stderr(), || {})
 }
 
 fn run_null_worker_with_stderr(
     config: NullWorkerConfig,
     stderr: &mut impl Write,
+    reader_finished: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     let started = Instant::now();
     // Bind our advertised listen socket first so `--listen 127.0.0.1:0` resolves
@@ -1533,11 +1560,15 @@ fn run_null_worker_with_stderr(
         .map_err(|e| format!("clone control-plane socket: {e}"))?;
     let (tx, rx) = mpsc::channel::<InboundEvent>();
     let cp_tx = tx.clone();
+    let backlog = Arc::new(AtomicUsize::new(0));
+    let read_backlog = Arc::clone(&backlog);
     let reader = thread::spawn(move || {
         loop {
             match read_frame_or_eof(&mut read_stream) {
                 Ok(Some((hdr, msg))) => {
-                    if cp_tx.send(InboundEvent::Frame(hdr, msg)).is_err() {
+                    read_backlog.fetch_add(1, AtomicOrdering::Relaxed);
+                    let event = InboundEvent::Frame(hdr, msg, Instant::now());
+                    if cp_tx.send(event).is_err() {
                         break;
                     }
                 }
@@ -1551,6 +1582,7 @@ fn run_null_worker_with_stderr(
                 }
             }
         }
+        reader_finished();
     });
 
     let stop_listener = Arc::new(AtomicBool::new(false));
@@ -1567,6 +1599,7 @@ fn run_null_worker_with_stderr(
     let (path, io_result) = loop {
         let now = Instant::now();
         state.poll_timers(now, &mut out);
+        state.note_sent(out.len());
         let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
@@ -1595,7 +1628,9 @@ fn run_null_worker_with_stderr(
 
         let now = Instant::now();
         let path = match event {
-            InboundEvent::Frame(hdr, msg) => {
+            InboundEvent::Frame(hdr, msg, read_at) => {
+                let behind = backlog.fetch_sub(1, AtomicOrdering::Relaxed) - 1;
+                state.note_inbound(now.saturating_duration_since(read_at), behind);
                 state.handle_message(hdr, msg, now, &mut out);
                 "control_reply_write"
             }
@@ -1616,6 +1651,7 @@ fn run_null_worker_with_stderr(
             InboundEvent::Disconnected => break ("control_closed", Ok(())),
             InboundEvent::Error(e) => break ("control_read", Err(e)),
         };
+        state.note_sent(out.len());
         let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
@@ -2064,7 +2100,7 @@ mod tests {
         assert_eq!(
             st.diagnostics.lines,
             [
-                "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1"
+                "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1 inbound_wait_ms=0 inbound_backlog=0 sent_frames=0"
             ]
         );
     }
@@ -2091,12 +2127,14 @@ mod tests {
         );
         assert!(!st.is_self_fenced());
         out.clear();
+        st.note_inbound(Duration::from_millis(1_234), 7);
+        st.note_sent(3);
         st.poll_timers(now + Duration::from_millis(15_010), &mut out);
         assert!(out.is_empty());
         assert_eq!(
             st.diagnostics.lines,
             [
-                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0"
+                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0 inbound_wait_ms=1234 inbound_backlog=7 sent_frames=3"
             ]
         );
     }
@@ -2114,6 +2152,8 @@ mod tests {
         let fenced = now + Duration::from_millis(25_000);
         st.poll_timers(fenced, &mut Vec::new());
         st.handle_terminate(1, req, fenced, 0, &mut Vec::new());
+        st.note_inbound(Duration::from_millis(13), 5);
+        st.note_sent(8);
         for id in 0..40 {
             st.handle_lease_renew_response(id, resp, fenced);
         }
@@ -2129,6 +2169,10 @@ mod tests {
                 .lines()
                 .filter(|line| line.contains(&format!("renewal reason={reason} ")))
                 .map(|line| {
+                    assert!(
+                        line.ends_with(" inbound_wait_ms=13 inbound_backlog=5 sent_frames=8"),
+                        "{line}"
+                    );
                     line.split_once("correlation_id=")
                         .unwrap()
                         .1
@@ -2187,8 +2231,9 @@ mod tests {
 
     #[test]
     fn stale_reply_arrives_before_stderr_and_clean_exit_reports_its_total() {
-        // The join line passes. Every later write waits until the peer has read its
-        // reply and let go of the gate, or has gone.
+        use rustix::event::{PollFd, PollFlags, poll};
+
+        // The join line passes. The stale refusal line blocks until the peer opens the gate.
         struct GatedStderr {
             bytes: Vec<u8>,
             release: Option<mpsc::Receiver<()>>,
@@ -2210,9 +2255,10 @@ mod tests {
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let (release, gate) = mpsc::channel::<()>();
+        let (reader_done, drained) = mpsc::channel();
+        const QUEUED: Duration = Duration::from_millis(2);
         let worker = thread::spawn(move || {
             let mut stderr = GatedStderr {
                 bytes: Vec::new(),
@@ -2221,29 +2267,21 @@ mod tests {
             let result = run_null_worker_with_stderr(
                 NullWorkerConfig {
                     control_plane: addr.to_string(),
+                    startup_delay: Duration::from_millis(1),
                     ..NullWorkerConfig::default()
                 },
                 &mut stderr,
+                move || {
+                    let _ = reader_done.send(());
+                },
             );
             (result, String::from_utf8(stderr.bytes).unwrap())
         });
         let peer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut cp = loop {
-                match listener.accept() {
-                    Ok((cp, _)) => break cp,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        assert!(
-                            !worker.is_finished(),
-                            "the worker ended before it connected"
-                        );
-                        assert!(Instant::now() < deadline, "the worker did not connect");
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(e) => panic!("accept: {e}"),
-                }
-            };
-            cp.set_nonblocking(false).unwrap();
+            let timeout = Duration::from_secs(5).try_into().unwrap();
+            let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+            assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1, "join timed out");
+            let (mut cp, _) = listener.accept().unwrap();
             cp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (join, _) = read_frame_or_eof(&mut cp).unwrap().unwrap();
             write_frame(
@@ -2253,13 +2291,41 @@ mod tests {
                     negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                     worker_id: 7,
                     lease_term: LeaseTerm(3),
-                    lease_duration_ms: 60_000,
+                    lease_duration_ms: 86_400_000,
                     fence_margin_ms: 500,
                     tunnel_key: [0; 32],
                     telemetry_interval_ms: 500,
                 }),
             )
             .unwrap();
+            let mut received = 0;
+            let mut read_post_join = |cp: &mut TcpStream| {
+                let frame = read_frame_or_eof(cp).unwrap().unwrap();
+                received += 1;
+                frame
+            };
+            write_frame(
+                &mut cp,
+                41,
+                &WorkerMessage::SpawnBatch(SpawnBatch {
+                    leader_term: LeaderTerm(1),
+                    lease_term: LeaseTerm(3),
+                    items: vec![sample_item(1, 1, 1, 100, 64), sample_item(2, 2, 1, 100, 64)],
+                }),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_post_join(&mut cp).1,
+                    WorkerMessage::SpawnAdmitReply(_)
+                ));
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_post_join(&mut cp).1,
+                    WorkerMessage::SpawnReadyEvent(_)
+                ));
+            }
             write_frame(
                 &mut cp,
                 42,
@@ -2272,30 +2338,65 @@ mod tests {
                 }),
             )
             .unwrap();
-            (read_frame_or_eof(&mut cp), cp)
+            let (header, message) = read_post_join(&mut cp);
+            assert_eq!(header.correlation_id, 42);
+            assert!(
+                matches!(message, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::StaleTerm)
+            );
+
+            // The prior flushes sent two admits, two delayed readies (timer) and the stale
+            // terminate. Neither renewal response generates output. Wait for reader EOF while
+            // stderr still holds the main loop, so exactly one frame is behind 43 and none
+            // behind 44, and hold it a little longer so both have waited a measurable time.
+            for id in [43, 44] {
+                write_frame(
+                    &mut cp,
+                    id,
+                    &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                        worker_id: 8,
+                        lease_term: LeaseTerm(3),
+                        lease_duration_ms: 60_000,
+                        fence_margin_ms: 500,
+                        accepted: true,
+                    }),
+                )
+                .unwrap();
+            }
+            cp.shutdown(Shutdown::Write).unwrap();
+            drained.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(QUEUED);
+            (received, cp)
         }));
         // However the peer fared, the gate opens, the connection ends and the worker is joined.
         drop(release);
         drop(listener);
-        let peer = peer.map(|(reply, cp)| {
-            // Half-closed, the socket stays open until the worker has left. If the
-            // half-close failed it is closed whole, so the worker is not left reading.
-            let closed = cp.shutdown(Shutdown::Write);
-            (reply, closed.is_ok().then_some(cp), closed)
-        });
         let (result, stderr) = worker.join().unwrap();
-        let (reply, _cp, closed) = peer.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        closed.unwrap();
+        let (received, _cp) = peer.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         result.unwrap();
         let first = stderr.lines().next().unwrap();
         assert!(first.contains(" join lease_term=3 "), "{first}");
-        let (header, message) = reply.unwrap().unwrap();
-        assert_eq!(header.correlation_id, 42);
-        assert!(
-            matches!(message, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::StaleTerm)
-        );
         assert!(stderr.contains(" refused op=terminate reason=LeaseTerm count=1 "));
-        assert!(stderr.contains(" exit path=control_closed active_jobs=0 error=-\n"));
+        for (id, backlog) in [(43, 1), (44, 0)] {
+            let line = stderr
+                .lines()
+                .find(|line| {
+                    line.contains(&format!(
+                        " renewal reason=wrong_worker correlation_id={id} "
+                    ))
+                })
+                .unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    " inbound_backlog={backlog} sent_frames={received}"
+                )),
+                "{line}"
+            );
+            let waited = line.split(" inbound_wait_ms=").nth(1).unwrap();
+            let waited: u128 = waited.split(' ').next().unwrap().parse().unwrap();
+            assert!(waited >= QUEUED.as_millis(), "{line}");
+        }
+        assert_eq!(received, 5);
+        assert!(stderr.contains(" exit path=control_closed active_jobs=2 error=-\n"));
         assert!(stderr.contains(
             " refusals SelfFenced=0 LeaseTerm=1 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n"
         ));
