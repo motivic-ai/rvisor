@@ -359,7 +359,9 @@ where
                     break;
                 }
                 MonitorEvent::GuestReady => {
-                    if let Err(err) = notify_guest_ready(&server, &sandbox, &term_state, &mut ready_sent) {
+                    if let Err(err) =
+                        notify_guest_ready(&server, &sandbox, &term_state, &mut ready_sent)
+                    {
                         snapshots.join();
                         let _ = sandbox.send_sigkill();
                         drop(sandbox);
@@ -408,7 +410,9 @@ where
         match event_rx.recv_timeout(wait) {
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
             Ok(MonitorEvent::GuestReady) => {
-                if let Err(err) = notify_guest_ready(&server, &sandbox, &term_state, &mut ready_sent) {
+                if let Err(err) =
+                    notify_guest_ready(&server, &sandbox, &term_state, &mut ready_sent)
+                {
                     snapshots.join();
                     let _ = sandbox.send_sigkill();
                     drop(sandbox);
