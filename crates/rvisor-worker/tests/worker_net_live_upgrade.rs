@@ -1321,7 +1321,7 @@ fn send_edge_syn(
     edge: &UdpSocket,
     net: &WorkerNet,
     job: JobId,
-    region: u16,
+    dst_region: u16,
     key: [u8; 32],
 ) -> Vec<u8> {
     let syn = build_ipv6_tcp_packet(
@@ -1339,8 +1339,8 @@ fn send_edge_syn(
         job,
         42,
         PlacementEpoch(1),
-        region,
-        region,
+        net.switch().region_id(),
+        dst_region,
         TunnelFlags::EDGE_INGRESS,
         syn.len() as u32,
     );
@@ -1378,18 +1378,15 @@ fn send_and_check_edge_reply(net: &WorkerNet, nic: &WardenNicHandle, edge: &UdpS
     }));
 }
 
-fn assert_edge_is_quiet(edge: &UdpSocket) {
-    edge.set_read_timeout(Some(Duration::from_millis(50)))
+fn assert_edge_is_quiet(edge: &UdpSocket, unexpected: &str) {
+    edge.set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
-    let err = edge
-        .recv(&mut [0; 1])
-        .expect_err("edge received a datagram");
     assert!(
         matches!(
-            err.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            edge.recv(&mut [0; 1]),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
         ),
-        "{err}"
+        "expected 300 ms without {unexpected}"
     );
 }
 
@@ -1412,11 +1409,12 @@ fn net_edge_delivers_signed_ingress_and_returns_signed_reply_to_sender() {
 fn assert_edge_ingress_dropped(
     edges: &[&UdpSocket],
     sender: &UdpSocket,
+    dst_region: u16,
     key: [u8; 32],
     drops: fn(&rvisor_worker_switch::SwitchStats) -> u64,
 ) {
     let (net, nic) = edge_worker(edges, EgressPolicy::deny_all());
-    send_edge_syn(sender, &net, EDGE_JOB, REGION, key);
+    send_edge_syn(sender, &net, EDGE_JOB, dst_region, key);
     assert!(wait_until(Duration::from_secs(5), || {
         drops(&net.switch().stats()) == 1
     }));
@@ -1426,20 +1424,28 @@ fn assert_edge_ingress_dropped(
 
 #[test]
 fn net_edge_drops_signed_ingress_from_unlisted_sender() {
-    assert_edge_ingress_dropped(&[&edge_socket()], &edge_socket(), TEST_KEY, |s| {
+    assert_edge_ingress_dropped(&[&edge_socket()], &edge_socket(), REGION, TEST_KEY, |s| {
         s.edge_ingress_unauthenticated_drops
+    });
+}
+
+#[test]
+fn net_edge_drops_ingress_to_another_region_from_listed_sender() {
+    let edge = edge_socket();
+    assert_edge_ingress_dropped(&[&edge], &edge, REGION + 1, TEST_KEY, |s| {
+        s.edge_ingress_invalid_drops
     });
 }
 
 #[test]
 fn net_edge_drops_bad_mac_from_listed_sender() {
     let edge = edge_socket();
-    assert_edge_ingress_dropped(&[&edge], &edge, [13; 32], |s| s.crypto_auth_drops);
+    assert_edge_ingress_dropped(&[&edge], &edge, REGION, [13; 32], |s| s.crypto_auth_drops);
 }
 
 #[test]
 fn net_edge_drops_signed_ingress_when_no_edges_are_configured() {
-    assert_edge_ingress_dropped(&[], &edge_socket(), TEST_KEY, |s| {
+    assert_edge_ingress_dropped(&[], &edge_socket(), REGION, TEST_KEY, |s| {
         s.edge_ingress_unauthenticated_drops
     });
 }
@@ -1451,7 +1457,8 @@ fn net_edge_unlearned_reply_goes_to_first_listed_edge() {
     let (net, nic) = edge_worker(&[&first, &second], EgressPolicy::deny_all());
     send_and_check_edge_reply(&net, &nic, &first);
     assert_eq!(net.switch().stats().edge_ingress_reply_fallback_sends, 1);
-    assert_edge_is_quiet(&second);
+    assert_edge_is_quiet(&first, "a second fallback reply at the first edge");
+    assert_edge_is_quiet(&second, "a fallback reply at the second edge");
 }
 
 #[test]
@@ -1464,10 +1471,19 @@ fn net_edge_does_not_tunnel_allowed_outbound_traffic_without_an_uplink() {
         EgressPolicy::allow_cidrs(vec![IpCidr::v4(dst, 32)]),
     );
     let syn = build_ipv4_tcp_packet(LOCAL_IP, dst, 40000, 443, 1, 0, tcp_flags::SYN, 65535, &[]);
+    let before = net.switch().stats();
     nic.tx_send(NicFrame::new_ip(syn)).unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         net.switch().stats().egress_forwarded_datagrams == 1
     }));
-    assert_edge_is_quiet(&first);
-    assert_edge_is_quiet(&second);
+    assert_eq!(
+        net.switch().stats().egress_no_route_drops,
+        before.egress_no_route_drops + 1
+    );
+    assert_edge_is_quiet(&first, "outbound traffic at the first edge");
+    assert_edge_is_quiet(&second, "outbound traffic at the second edge");
+    assert_eq!(
+        net.switch().stats().tunnel_tx_datagrams,
+        before.tunnel_tx_datagrams
+    );
 }

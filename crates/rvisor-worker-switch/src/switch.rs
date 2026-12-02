@@ -479,6 +479,8 @@ pub struct SwitchStats {
     pub gso_segments_emitted: u64,
     pub gro_frames_delivered: u64,
     pub egress_forwarded_datagrams: u64,
+    /// Allowed egress datagrams discarded without an uplink, outbound edge, or egress sink.
+    pub egress_no_route_drops: u64,
     /// Frames handed to the [`EgressUplink`].
     pub egress_uplink_frames: u64,
     /// Frames dropped because the attached [`EgressUplink`] was not running.
@@ -3153,7 +3155,11 @@ impl Switch {
                         payload: seg,
                     });
                 }
-                self.state.lock().unwrap().stats.egress_forwarded_datagrams += 1;
+                let mut st = self.state.lock().unwrap();
+                st.stats.egress_forwarded_datagrams += 1;
+                if edge_addr.is_none() && self.egress_sink.is_none() {
+                    st.stats.egress_no_route_drops += 1;
+                }
             }
         }
     }
@@ -3312,6 +3318,7 @@ impl Switch {
                 || header.flags.contains(TunnelFlags::HAIRPIN_RETURN)
                 || header.msg_type != TunnelMessageType::Data
                 || header.src_region_id != self.config.region_id
+                || header.dst_region_id != self.config.region_id
             {
                 self.state.lock().unwrap().stats.edge_ingress_invalid_drops += 1;
                 return;

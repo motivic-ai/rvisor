@@ -529,6 +529,50 @@ fn inbound_edge_ingress_rejects_unexpected_combinations() {
 }
 
 #[test]
+fn edge_ingress_requires_local_destination_region() {
+    let edge = EdgePeer::bind();
+    let sw = spawn_switch(&[edge.addr], Arc::new(ManualClock::new(1_000)));
+    let job = JobId::new(1, 150);
+    let epoch = PlacementEpoch(3);
+    let (ip, nic) = register_sandbox(&sw, job, 111, epoch, u64::MAX, RateLimits::UNLIMITED);
+    let syn = build_ipv6_tcp_packet(
+        edge_ip(1),
+        ip,
+        40100,
+        8080,
+        1,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    );
+    let mut header = TunnelHeader::data(
+        job,
+        111,
+        epoch,
+        REGION,
+        REGION + 1,
+        TunnelFlags::EDGE_INGRESS,
+        syn.len() as u32,
+    );
+    edge.send_header(sw.local_tunnel_addr(), header, &syn);
+    poll_until("foreign destination processed", &sw, || {
+        sw.stats().tunnel_rx_datagrams == 1
+    });
+    assert_eq!(sw.stats().edge_ingress_invalid_drops, 1);
+    assert!(recv_one(&nic).is_none());
+    assert_eq!(sw.edge_ingress_peer_count(), 0);
+
+    header.dst_region_id = REGION;
+    edge.send_header(sw.local_tunnel_addr(), header, &syn);
+    poll_until("local destination delivered", &sw, || {
+        sw.stats().edge_ingress_delivered == 1
+    });
+    assert_eq!(recv_one(&nic).unwrap().payload, syn);
+    assert_eq!(sw.edge_ingress_peer_count(), 1);
+}
+
+#[test]
 fn replies_bypass_deny_all_and_uplink_and_filter_protocols_and_syn() {
     let edge = EdgePeer::bind();
     let clock = Arc::new(ManualClock::new(1_000));
@@ -1282,7 +1326,18 @@ fn net_edge_reply_address_takes_precedence_over_regional_egress_edge() {
         .extend([region_edge.addr, reply_edge.addr]);
     let sw = spawn_switch_with_config(cfg, Arc::new(ManualClock::new(1_000)));
     assert_unlearned_reply_reaches(&sw, &reply_edge);
-    assert!(region_edge.try_recv().is_none());
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        sw.poll_once();
+        assert!(
+            reply_edge.try_recv().is_none() && region_edge.try_recv().is_none(),
+            "expected no duplicate fallback or reply to the regional edge for 300 ms"
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn assert_unlearned_reply_reaches(sw: &Switch, edge: &EdgePeer) {

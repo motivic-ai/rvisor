@@ -785,6 +785,12 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                 .into(),
         );
     }
+    if net_tunnel_bind_set && net_config.edge_addrs.contains(&net_config.tunnel_bind) {
+        return Err(format!(
+            "--net-edge value `{}` matches --net-tunnel-bind",
+            net_config.tunnel_bind
+        ));
+    }
     if net_config.egress_uplink != EgressUplinkMode::Host
         && (!net_config.egress_uplink_allow.is_empty() || !net_config.egress_uplink_deny.is_empty())
     {
@@ -1106,6 +1112,22 @@ mod tests {
             err.contains("--net-edge") && err.contains(duplicate),
             "{err}"
         );
+    }
+
+    #[test]
+    fn net_edge_rejects_own_tunnel_bind_in_either_order() {
+        let edge = "--net-edge=[::1]:45000";
+        let bind = "--net-tunnel-bind=[::1]:45000";
+        for args in [["--net", edge, bind], ["--net", bind, edge]] {
+            let err = parse(&args).unwrap_err();
+            assert!(
+                err.contains("--net-edge")
+                    && err.contains("--net-tunnel-bind")
+                    && err.contains("[::1]:45000"),
+                "{err}"
+            );
+        }
+        assert!(parse(&["--net", edge, "--net-tunnel-bind=[::1]:0"]).is_ok());
     }
 
     #[test]
