@@ -2,11 +2,17 @@
 //! and sorted u64 register ids, a u32 count and sorted (u64 id, u64 value) pairs,
 //! then GICD_TYPER, GICD_IIDR and GICD_TYPER2 (u32).
 //!
-//! Not covered, so equal views do not show these equal: a host whose cores are of more
-//! than one kind (KVM reports the boot core's identification, and the two host reads are
-//! of the building thread's core), and what a guest can read that KVM gives userspace no
-//! way to: `ICC_CTLR_EL1.RSS` and `.ExtRange` as a guest with direct access to the CPU
-//! interface reads them, and `DBGAUTHSTATUS_EL1`.
+//! Not covered: a host whose cores are of more than one kind. A guest reads `MIDR_EL1`,
+//! `REVIDR_EL1` and `AIDR_EL1` from the core it runs on and KVM reports one core's, so two
+//! such hosts can have equal views; the two host reads, and on Linux 6.2 the cache
+//! geometry, are of the calling thread's core, so one such host can give two views that
+//! differ. sysfs lists every core's identification (`cpuN/regs/identification`), but
+//! reading it costs a directory listing and some file reads per core for every machine
+//! built, which a host with one kind of core pays for nothing.
+//!
+//! Also not covered, so equal views do not show these equal, is what a guest can read
+//! that KVM gives userspace no way to: `ICC_CTLR_EL1.RSS` and `.ExtRange` as a guest with
+//! direct access to the CPU interface reads them, and `DBGAUTHSTATUS_EL1`.
 
 use std::os::fd::RawFd;
 
