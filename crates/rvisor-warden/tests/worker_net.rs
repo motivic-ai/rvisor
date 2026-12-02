@@ -235,15 +235,6 @@ fn first_aaaa(m: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
-// A well-formed NXDOMAIN to this question: the only reply that means "no such name".
-fn nxdomain(m: &[u8], q: &[u8]) -> bool {
-    m.len() >= q.len()
-        && m[0..2] == q[0..2]
-        && m[2] & 0x80 != 0
-        && m[3] & 0x0f == 3
-        && m[12..q.len()] == q[12..]
-}
-
 fn resolve(name: &str) -> Result<[u8; 16], c_int> {
     let fd = unsafe { socket(AF_INET6, SOCK_DGRAM, 0) };
     if fd < 3 {
@@ -437,6 +428,64 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
 }
 "#;
 
+// Compiled into this test binary and, as source text, into the guest.
+macro_rules! also_in_guest {
+    ($($item:item)*) => {
+        $($item)*
+        const ALSO_IN_GUEST: &str = stringify!($($item)*);
+    };
+}
+
+// The switch's NXDOMAIN to query `q` and nothing else: a response to a standard query, not
+// truncated, with that id, that one question and no records. The only reply that means
+// "no such name".
+also_in_guest! {
+    fn nxdomain(m: &[u8], q: &[u8]) -> bool {
+        m.len() == q.len()
+            && m[0..2] == q[0..2]
+            && m[2] & 0xfa == 0x80
+            && m[3] & 0x0f == 3
+            && m[4..12] == [0, 1, 0, 0, 0, 0, 0, 0]
+            && m[12..] == q[12..]
+    }
+}
+
+#[test]
+fn only_the_exact_nxdomain_reply_means_no_such_name() {
+    let q = [
+        &[0x52, 0x56, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
+        &[1, b'a', 0, 0, 28, 0, 1],
+    ]
+    .concat();
+    let mut ok = q.clone();
+    ok[2] = 0x81;
+    ok[3] = 0x83;
+    assert!(nxdomain(&ok, &q));
+    let altered = |at: usize, to: u8| {
+        let mut m = ok.clone();
+        m[at] = to;
+        m
+    };
+    for (what, m) in [
+        ("another id", altered(1, 0x57)),
+        ("not a response", altered(2, 0x01)),
+        ("another opcode", altered(2, 0x89)),
+        ("truncated", altered(2, 0x83)),
+        ("SERVFAIL", altered(3, 0x82)),
+        ("NOERROR", altered(3, 0x80)),
+        ("no question", altered(5, 0)),
+        ("two questions", altered(5, 2)),
+        ("an answer declared", altered(7, 1)),
+        ("an authority declared", altered(9, 1)),
+        ("an additional declared", altered(11, 1)),
+        ("another question", altered(13, b'b')),
+        ("bytes after the question", [&ok[..], &[0]].concat()),
+        ("cut short", ok[..ok.len() - 1].to_vec()),
+    ] {
+        assert!(!nxdomain(&m, &q), "{what}");
+    }
+}
+
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
@@ -453,7 +502,7 @@ fn guest_elf() -> &'static [u8] {
     ELF.get_or_init(|| {
         let tmp = TempDir::new("rvisor-worker-net-guest-build");
         let (src, bin) = (tmp.0.join("guest.rs"), tmp.0.join("guest"));
-        fs::write(&src, GUEST_SRC).expect("write guest source");
+        fs::write(&src, format!("{GUEST_SRC}{ALSO_IN_GUEST}\n")).expect("write guest source");
         let child = Command::new("rustc")
             .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
             .args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"])
