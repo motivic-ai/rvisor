@@ -7942,7 +7942,7 @@ load average: 6.12, 5.75, 6.70
     ./target/object_scan_base --only-create-or-open
     ./target/object_scan_new  --only-create-or-open
     ```
-- **Commits:** base `e7ba0803`; change `e7ba0803` + uncommitted.
+- **Commits:** base `e7ba0803`; change `07ffef4f`. The tree that ran the alternating pairs and the first three full runs was this commit's before it was committed, without the reaper and small-catalog rows of the bench; the three further runs ran the bench as committed.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`bench` profile, optimized).
 - **Machine:** x86-64 Intel(R) Xeon(R) Platinum 8488C (1 socket, 32 cores / 64 threads), 247 GiB RAM, Linux `7.0.0-1014-aws`. **Shared host:** 1-minute load average 11.00–12.34 during the alternating pairs and 7.69–10.62 during the three full runs.
 - **What runs:** standalone in-memory `DataService` behind `DataServer` over loopback TCP (`127.0.0.1:0`).
@@ -7959,7 +7959,7 @@ load average: 6.12, 5.75, 6.70
 | Pair 3 (`base`, `new`) | 151,544 ops/s (p50 24.5 us, p99 39.7 us) | 150,932 ops/s (p50 25.3 us, p99 39.4 us) | 0.996 |
 | **Spread (min–max, med)** | **134,901–158,004 (med 151,544)**; p99 38.3–45.2 us | **143,711–150,932 (med 150,327)**; p99 39.0–39.9 us | **0.910–1.114 (med 0.996)** |
 
-### Summary across the 3 full runs (`e7ba0803` + uncommitted)
+### Summary across the 3 full runs (`07ffef4f`)
 
 | Workload | Run 1 | Run 2 | Run 3 | Spread (min–max) |
 |---|---|---|---|---|
@@ -8048,7 +8048,7 @@ CreateOrOpenObject existing (4t, rand)           150932 ops/s  p50=   25.3us  p9
  01:19:24 up 29 days,  7:37, 13 users,  load average: 11.00, 10.02, 8.26
 ```
 
-### Raw output, 3 full runs + smoke run (`e7ba0803` + uncommitted)
+### Raw output, 3 full runs + smoke run (`07ffef4f`)
 
 ```text
  01:19:36 up 29 days,  7:37, 12 users,  load average: 10.62, 9.97, 8.26
