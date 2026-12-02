@@ -6,8 +6,11 @@
 //! for: one page (nothing supplied ahead), 64 KiB, 2 MiB, or 8 MiB. On mapped memory the
 //! root is `/dev/pmem0` mounted with `dax` and a fetch is a call to the device's resolver; on
 //! the disk the root is `/dev/vda` and a fetch is a read that reaches a window for the first
-//! time. Two more arms hold nothing back: a plain mapped file and a plain disk. The order of
-//! the arms rotates by one each trial.
+//! time. Two more arms hold nothing back: a plain mapped file and a plain disk. One more
+//! mapped arm, `2Mahead`, also supplies ahead of the guest: a host thread fetches the 2 MiB
+//! windows one after another from the moment the machine is built, in the order a run before
+//! the trials asked for them, and maps each through `PreparedMachine::mapped_memory`. The
+//! order of the arms rotates by one each trial.
 //!
 //! Each run boots, runs a first command, and then four pieces of work beside a shell loop that
 //! notes its own longest pause: programs it has not run, a walk of a directory tree, the small
@@ -31,7 +34,7 @@ fn main() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod bench {
     use core::sync::atomic::{AtomicU64, Ordering};
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use std::fs::{self, File, OpenOptions};
     use std::io;
     use std::os::fd::AsFd as _;
@@ -65,6 +68,8 @@ mod bench {
         ("8M", Some(8 * 1024 * 1024)),
         ("all", None),
     ];
+    /// The window of the arm that also supplies ahead of the guest.
+    const AHEAD_WINDOW: Option<u64> = Some(2 * 1024 * 1024);
     const PHASES: [&str; 4] = ["exec", "meta", "files", "read"];
     const CORPUS_DIRS: u64 = 160;
     /// The small files read are those of every eighth directory.
@@ -119,7 +124,8 @@ mod bench {
     struct Origin {
         window: u64,
         cost: Cost,
-        fetched: Mutex<BTreeSet<u64>>,
+        /// When each window asked for is there, and the windows in the order asked for.
+        asked: Mutex<(BTreeMap<u64, Instant>, Vec<u64>)>,
         requests: AtomicU64,
         bytes: AtomicU64,
     }
@@ -129,24 +135,46 @@ mod bench {
             Arc::new(Self {
                 window,
                 cost,
-                fetched: Mutex::default(),
+                asked: Mutex::default(),
                 requests: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
             })
         }
 
-        /// One fetch for the windows of `[offset, offset + len)` that were not fetched before.
+        /// One fetch for the windows of `[offset, offset + len)` that nobody asked for before,
+        /// and a wait for those another thread's fetch is still bringing.
         fn fetch(&self, offset: u64, len: u64) {
             let (first, last) = (offset / self.window, (offset + len - 1) / self.window);
-            let new = {
-                let mut fetched = self.fetched.lock().expect("fetched");
-                (first..=last).filter(|unit| fetched.insert(*unit)).count() as u64
+            let there = {
+                let mut asked = self.asked.lock().expect("asked");
+                let (ready, order) = &mut *asked;
+                let new: Vec<u64> = (first..=last)
+                    .filter(|unit| !ready.contains_key(unit))
+                    .collect();
+                if !new.is_empty() {
+                    let bytes = new.len() as u64 * self.window;
+                    self.requests.fetch_add(1, Ordering::AcqRel);
+                    self.bytes.fetch_add(bytes, Ordering::AcqRel);
+                    let at = Instant::now() + self.cost.of(bytes);
+                    ready.extend(new.iter().map(|unit| (*unit, at)));
+                    order.extend(new);
+                }
+                (first..=last)
+                    .filter_map(|unit| ready.get(&unit))
+                    .max()
+                    .copied()
             };
-            if new != 0 {
-                self.requests.fetch_add(1, Ordering::AcqRel);
-                self.bytes.fetch_add(new * self.window, Ordering::AcqRel);
-                thread::sleep(self.cost.of(new * self.window));
+            let wait = there.map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            if !wait.is_zero() {
+                thread::sleep(wait);
             }
+        }
+
+        /// The windows in the order they were first asked for.
+        fn order(&self) -> Vec<u64> {
+            self.asked.lock().expect("asked").1.clone()
         }
 
         fn counts(&self) -> (u64, u64) {
@@ -200,6 +228,8 @@ mod bench {
         private_kib_ready: Option<f64>,
         private_kib_end: Option<f64>,
         phases: [Phase; PHASES.len()],
+        /// The origin's windows in the order the run asked for them.
+        order: Vec<u64>,
     }
 
     fn env_number(name: &str, default: u64, max: u64) -> u64 {
@@ -371,12 +401,14 @@ mod bench {
         line
     }
 
-    /// One boot of one arm, from a cold start to the end of the four pieces of work.
+    /// One boot of one arm, from a cold start to the end of the four pieces of work. With
+    /// `ahead`, a host thread also fetches those windows in that order and maps each.
     fn run_one(
         vmlinux: &Path,
         image: &Path,
         mapped: bool,
         window: Option<u64>,
+        ahead: Option<&[u64]>,
         cost: Cost,
         scratch: &Path,
     ) -> Option<Run> {
@@ -420,12 +452,27 @@ mod bench {
 
         let mut kernel = File::open(vmlinux).expect("open vmlinux");
         let t0 = Instant::now();
-        let mut machine = match X86_64Machine::start(config(root_disk, extra, cmdline), &mut kernel)
-        {
-            Ok(machine) => StopOnDrop(machine),
+        let prepared = match X86_64Machine::build(config(root_disk, extra, cmdline), &mut kernel) {
+            Ok(prepared) => prepared,
             Err(rvisor_vivid::Error::Platform(PlatformError::Unsupported)) => return None,
-            Err(err) => panic!("X86_64Machine::start: {err:?}"),
+            Err(err) => panic!("X86_64Machine::build: {err:?}"),
         };
+        let supplier = ahead.zip(origin.as_ref()).map(|(order, origin)| {
+            let memory = prepared.mapped_memory(0).expect("the root's memory");
+            let (origin, file, order) = (Arc::clone(origin), open(image, false), order.to_vec());
+            thread::spawn(move || {
+                for unit in order {
+                    let at = unit * origin.window;
+                    origin.fetch(at, PAGE);
+                    let len = origin.window.min(image_len - at);
+                    // Refused once the machine is gone.
+                    if memory.map_piece(at, file.as_fd(), at, len).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let mut machine = StopOnDrop(prepared.start().expect("PreparedMachine::start"));
         let mut run = Run::default();
         wait_for(&machine.0, "VIVID-FIXTURE-READY");
         run.ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -505,6 +552,11 @@ mod bench {
         if mapped {
             run.private_kib_end = Some(private_kib(&mut machine.0));
         }
+        drop(machine);
+        if let Some(supplier) = supplier {
+            supplier.join().expect("the supplying thread");
+        }
+        run.order = origin.as_ref().map_or(Vec::new(), |origin| origin.order());
         Some(run)
     }
 
@@ -557,18 +609,32 @@ mod bench {
         );
         println!("image: the fixture's root file system and {corpus}");
 
-        let arms: Vec<(bool, &str, Option<u64>)> = [false, true]
+        let unsupported = || println!("mapped_ahead: no kernel-mode userfaultfd on this host");
+        // What the `2Mahead` arm supplies ahead: the windows one run asked for, in its order.
+        let Some(asked) = run_one(&vmlinux, &image, true, AHEAD_WINDOW, None, cost, &scratch)
+        else {
+            return unsupported();
+        };
+        let order = asked.order;
+        println!(
+            "2Mahead: supplies {} windows of 2 MiB, in the order a run before the trials asked",
+            order.len()
+        );
+
+        let mut arms: Vec<(bool, &str, Option<u64>, bool)> = [false, true]
             .into_iter()
-            .flat_map(|mapped| WINDOWS.map(|(label, window)| (mapped, label, window)))
+            .flat_map(|mapped| WINDOWS.map(|(label, window)| (mapped, label, window, false)))
             .collect();
+        arms.push((true, "2Mahead", AHEAD_WINDOW, true));
         let mut runs: Vec<Vec<Run>> = arms.iter().map(|_| Vec::new()).collect();
         for trial in 0..trials {
             for step in 0..arms.len() {
                 let index = (trial + step) % arms.len();
-                let (mapped, label, window) = arms[index];
-                let Some(run) = run_one(&vmlinux, &image, mapped, window, cost, &scratch) else {
-                    println!("mapped_ahead: no kernel-mode userfaultfd on this host");
-                    return;
+                let (mapped, label, window, ahead) = arms[index];
+                let ahead = ahead.then_some(order.as_slice());
+                let Some(run) = run_one(&vmlinux, &image, mapped, window, ahead, cost, &scratch)
+                else {
+                    return unsupported();
                 };
                 let root = if mapped { "mapped" } else { "blk" };
                 println!(
@@ -597,7 +663,7 @@ mod bench {
         }
 
         println!("summary: median (min..max) over {trials} runs");
-        for (&(mapped, label, _), runs) in arms.iter().zip(&runs) {
+        for (&(mapped, label, _, _), runs) in arms.iter().zip(&runs) {
             let root = if mapped { "mapped" } else { "blk" };
             let private = |of: fn(&Run) -> Option<f64>| {
                 if mapped {
@@ -607,7 +673,7 @@ mod bench {
                 }
             };
             println!(
-                "root={root:<6} fetch={label:<3} | ready_ms={} | first_command_ms={} | \
+                "root={root:<6} fetch={label:<7} | ready_ms={} | first_command_ms={} | \
                  requests_to_ready={} | kib_to_ready={} | async_ready_at_first_command={} | \
                  private_kib_at_ready={} | private_kib_at_end={}",
                 spread(runs, |r| r.ready_ms),
@@ -620,7 +686,7 @@ mod bench {
             );
             for (index, name) in PHASES.iter().enumerate() {
                 println!(
-                    "root={root:<6} fetch={label:<3} work={name:<5} | wait_ms={} | \
+                    "root={root:<6} fetch={label:<7} work={name:<5} | wait_ms={} | \
                      loop_longest_pause_ms={} | requests={} | kib={} | async_ready={}",
                     spread(runs, |r| r.phases[index].wait_ms),
                     spread(runs, |r| r.phases[index].pause_ms),
