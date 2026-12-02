@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod common;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64_linux {
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::{self, Read, Write};
@@ -120,14 +123,48 @@ mod x86_64_linux {
         env!("CARGO_BIN_EXE_rvisor-vivid-monitor")
     }
 
-    fn kvm_and_fixture() -> Option<(PathBuf, PathBuf)> {
+    fn kvm_available() -> bool {
         match Kvm::open() {
-            Ok(_) => {}
-            Err(PlatformError::Unsupported) => {
-                eprintln!("skipping Vivid monitor test: /dev/kvm is not available on this host");
-                return None;
-            }
+            Ok(_) => true,
+            Err(PlatformError::Unsupported) => false,
             Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_reports_host_capabilities() {
+        let kvm = kvm_available();
+        let userfaultfd = super::common::missing_watch_available();
+        let (status, stdout, stderr) =
+            ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        assert_eq!(status.code(), Some(0), "{stderr}");
+        assert_eq!(
+            stdout,
+            format!(
+                "kvm={} userfaultfd={} arch=x86_64\n",
+                u8::from(kvm),
+                u8::from(userfaultfd)
+            ),
+            "{stderr}"
+        );
+        let mut reasons = stderr.lines();
+        for (key, available) in [("kvm", kvm), ("userfaultfd", userfaultfd)] {
+            if !available {
+                let prefix = format!("rvisor-vivid-monitor: {key}: ");
+                let reason = reasons.next().expect("missing probe diagnostic");
+                assert!(
+                    reason.strip_prefix(&prefix).is_some_and(|s| !s.is_empty()),
+                    "{reason}"
+                );
+            }
+        }
+        assert_eq!(reasons.next(), None, "{stderr}");
+    }
+
+    fn kvm_and_fixture() -> Option<(PathBuf, PathBuf)> {
+        if !kvm_available() {
+            eprintln!("skipping Vivid monitor test: /dev/kvm is not available on this host");
+            return None;
         }
 
         if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {

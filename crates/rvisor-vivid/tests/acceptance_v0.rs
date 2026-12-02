@@ -10,6 +10,9 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+#[cfg(target_arch = "x86_64")]
+mod common;
+
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -3140,6 +3143,7 @@ mod x86_64_machine_tests {
     };
     use rvisor_vivid::{EM_X86_64, Error, GuestAddress};
 
+    use super::common::missing_watch_available;
     use super::{TempDir, encode_blk_hdr};
 
     const BOOT_DEADLINE: Duration = Duration::from_secs(30);
@@ -6104,19 +6108,6 @@ mod x86_64_machine_tests {
             "the guest's writes reached the mapped file"
         );
         assert_eq!(disk_line(&small_path, 0), "host-pmem1-0\n");
-    }
-
-    /// Whether this host lets a process watch its own memory for first touches.
-    fn missing_watch_available() -> bool {
-        let ram = GuestRam::reserve(PMEM_ALIGN).expect("reserve");
-        match ram.watch_missing(&[(0, PMEM_ALIGN)], |_, _| Ok(())) {
-            Ok(_) => true,
-            Err(PlatformError::Unsupported) => {
-                eprintln!("skipping Vivid lazy mapped memory test: no kernel-mode userfaultfd");
-                false
-            }
-            Err(err) => panic!("watch_missing: {err:?}"),
-        }
     }
 
     pub(super) fn run_linux_guest_uses_lazily_supplied_mapped_memory() {
