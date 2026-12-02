@@ -516,6 +516,8 @@ impl UsageEstimator for EqPeakHoldEstimator {
 /// Static + dynamic hardware profile of a worker tracked by [`WorkerCapacityLedger`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerHardwareProfile {
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub worker_id: WorkerId,
     pub arch: HostArch,
     pub cpu_caps: u64,
@@ -625,7 +627,7 @@ pub enum FeasibilityReject {
         required_mib: u64,
         free_mib: u64,
     },
-    /// The job's runtime is one no worker runs yet.
+    /// The worker cannot run this job or restore its snapshot.
     UnsupportedRuntime(JobRuntime),
 }
 
@@ -878,10 +880,13 @@ impl WorkerCapacityLedger {
             }
         }
 
-        match constraints.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare => Ok(snap),
-            JobRuntime::Vivid => Err(FeasibilityReject::UnsupportedRuntime(constraints.runtime)),
-        }
+        crate::stages::check_runtime(
+            constraints.runtime,
+            self.profile.vivid,
+            self.profile.vivid_partial_restore,
+        )
+        .map_err(|_| FeasibilityReject::UnsupportedRuntime(constraints.runtime))?;
+        Ok(snap)
     }
 
     /// Places a job onto this worker after enforcing [`Self::check_hard_feasibility`].
