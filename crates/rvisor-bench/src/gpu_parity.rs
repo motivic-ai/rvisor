@@ -1655,14 +1655,16 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
 /// may have moved by more than this against its monotonic clock between two samples of a
 /// `ClockWatch` that runs from before the source starts, when a probe's realtime moves by more
 /// than this against its monotonic clock between two of its stamps, or when the harness reads a
-/// line at a wall-clock time further than this from the line's own. A step no larger than this,
-/// one that comes and goes between two samples (10 ms apart when the sampler gets to run), and a
-/// probe clock that is wrong by the time its line spent on the way are not seen. A step that is
-/// not seen can move the window of the source's gap across a whole stall.
+/// line at a wall-clock time further than this from the line's own. A step whose samples allow
+/// no more than this, one that comes and goes between two samples (the sampler sleeps 10 ms after
+/// each and may be kept from running), and a probe clock that is wrong by the time its line spent
+/// on the way are not seen. A step that is not seen can move the window of the source's gap
+/// across a whole stall.
 const CLOCK_STEP_LIMIT: Duration = Duration::from_millis(100);
 
 /// The lowest and highest wall-clock minus monotonic reading of the host that its samples allow,
-/// one before the watch is returned and then one every 10 ms until it is dropped.
+/// the first before the watch is returned and then one after every 10 ms of sleep until it is
+/// dropped.
 struct ClockWatch {
     stop: Arc<AtomicBool>,
     range: Arc<Mutex<Option<(i128, i128)>>>,
@@ -1670,21 +1672,23 @@ struct ClockWatch {
 }
 
 impl ClockWatch {
-    fn start() -> Self {
+    fn start() -> Result<Self, String> {
         let watch = Self {
             stop: Arc::default(),
             range: Arc::default(),
             t0: Instant::now(),
         };
         let (stop, range, t0) = (Arc::clone(&watch.stop), Arc::clone(&watch.range), watch.t0);
-        let _ = (0..100).find(|_| sample_clock(t0, &range));
+        if !(0..100).any(|_| sample_clock(t0, &range)) {
+            return Err("the host's clocks could not be sampled before the row".to_owned());
+        }
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 sample_clock(t0, &range);
                 thread::sleep(Duration::from_millis(10));
             }
         });
-        watch
+        Ok(watch)
     }
 
     fn check(&self) -> Result<(), String> {
@@ -1700,12 +1704,12 @@ impl Drop for ClockWatch {
 }
 
 fn sample_clock(t0: Instant, range: &Mutex<Option<(i128, i128)>>) -> bool {
-    let Some((lo, hi)) = clock_offsets(t0.elapsed(), realtime_ns(), t0.elapsed()) else {
+    let Some(offsets) = clock_offsets(t0.elapsed(), realtime_ns(), t0.elapsed()) else {
         return false;
     };
     range
         .lock()
-        .map(|mut range| *range = Some(widen(Some(widen(*range, lo)), hi)))
+        .map(|mut range| *range = Some(widen(*range, offsets)))
         .is_ok()
 }
 
@@ -1721,10 +1725,8 @@ fn clock_offsets(before: Duration, real_ns: u64, after: Duration) -> Option<(i12
     })
 }
 
-fn widen(range: Option<(i128, i128)>, offset: i128) -> (i128, i128) {
-    range.map_or((offset, offset), |(lo, hi)| {
-        (lo.min(offset), hi.max(offset))
-    })
+fn widen(range: Option<(i128, i128)>, (low, high): (i128, i128)) -> (i128, i128) {
+    range.map_or((low, high), |(lo, hi)| (lo.min(low), hi.max(high)))
 }
 
 fn check_clock_range(range: Option<(i128, i128)>) -> Result<(), String> {
@@ -2177,7 +2179,12 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         })
         .map_err(|e| format!("put cold boot spec: {e}"))?;
 
-    let clock = ctx.config.clone_live.then(ClockWatch::start);
+    let clock = ctx
+        .config
+        .clone_live
+        .then(ClockWatch::start)
+        .transpose()
+        .map_err(|e| format!("live snapshot clone: {e}"))?;
     let (mut broker1, mut s1) = spawn_warden(ctx, tmp.path(), 1)?;
     s1.send(
         &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
@@ -2984,14 +2991,15 @@ mod tests {
         // The host's own samples: the spread between any two, in either order.
         let range = [7, 7 + i128::from(limit), 9]
             .into_iter()
-            .fold(None, |range, offset| Some(widen(range, offset)));
+            .fold(None, |range, offset| Some(widen(range, (offset, offset))));
         assert_eq!(check_clock_range(range), Ok(()));
-        let error = check_clock_range(Some(widen(range, 6))).unwrap_err();
+        let error = check_clock_range(Some(widen(range, (6, 6)))).unwrap_err();
         assert!(
             error.contains("the host's wall clock may have moved by"),
             "{error}"
         );
-        assert!(check_clock_range(Some(widen(range, 8 + i128::from(limit)))).is_err());
+        let above = 8 + i128::from(limit);
+        assert!(check_clock_range(Some(widen(range, (above, above)))).is_err());
         assert!(check_clock_range(None).is_err());
         // A sample is the interval its two monotonic readings leave for the offset, so a step
         // just over the limit is not hidden by where the wall-clock reading fell between them.
@@ -3004,14 +3012,13 @@ mod tests {
                 T0 + 2_000_750_000 - step,
                 ns(2_000_800_000),
             );
-            let (lo, hi) = stepped.unwrap();
-            check_clock_range(Some(widen(Some(widen(steady, lo)), hi)))
+            check_clock_range(Some(widen(steady, stepped.unwrap())))
         };
         assert_eq!(spread(99_000_000), Ok(()));
         assert!(spread(100_500_000).is_err());
         assert_eq!(clock_offsets(ns(5), 9, ns(1_000_006)), None);
         assert_eq!(clock_offsets(ns(5), 9, ns(1_000_005)), Some((-999_996, 4)));
-        assert_eq!(ClockWatch::start().check(), Ok(()));
+        assert_eq!(ClockWatch::start().and_then(|watch| watch.check()), Ok(()));
 
         // The clone's check is stamped 12 s back; its next launch is not.
         let clone = [
