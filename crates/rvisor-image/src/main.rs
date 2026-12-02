@@ -5,7 +5,7 @@
 use std::env;
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -280,11 +280,14 @@ fn apply_budget_args(mut opts: IngestOptions, args: &Args) -> IngestOptions {
 }
 
 fn run(args: &Args) -> Result<(), String> {
-    let store = LocalDirStore::open(&args.blob_dir)
-        .map_err(|e| format!("cannot open blob dir `{}`: {e}", args.blob_dir.display()))?;
+    let open_store = || {
+        LocalDirStore::open(&args.blob_dir)
+            .map_err(|e| format!("cannot open blob dir `{}`: {e}", args.blob_dir.display()))
+    };
     let started = Instant::now();
-    let image_id = match args.command.as_str() {
+    let (store, image_id) = match args.command.as_str() {
         "pull" => {
+            let store = open_store()?;
             let mut opts = PullOptions::default()
                 .with_insecure_http(args.insecure_http)
                 .with_ingest(apply_budget_args(IngestOptions::default(), args));
@@ -308,9 +311,22 @@ fn run(args: &Args) -> Result<(), String> {
                 pulled.pull_stats.blobs_reused,
             );
             print_stats(&pulled.ingest_stats, started);
-            pulled.image_id
+            (store, pulled.image_id)
         }
         "import" => {
+            let path = Path::new(&args.target);
+            let format = args
+                .format
+                .as_deref()
+                .unwrap_or_else(|| match path.is_dir() {
+                    true if path.join("oci-layout").is_file() => "oci",
+                    true => "dir",
+                    false => "docker-save",
+                });
+            if format == "dir" {
+                check_blob_dir(path, &args.blob_dir)?;
+            }
+            let store = open_store()?;
             let mut opts = apply_budget_args(IngestOptions::default(), args);
             if let Some(tag) = &args.tag {
                 opts = opts.with_repo_tag(tag);
@@ -318,16 +334,14 @@ fn run(args: &Args) -> Result<(), String> {
             if let Some(platform) = &args.platform {
                 opts = opts.with_platform(platform.clone());
             }
-            let ingested = import(
-                &store,
-                Path::new(&args.target),
-                args.format.as_deref(),
-                &opts,
-            )?;
+            let ingested = import(&store, path, format, &opts)?;
             print_stats(&ingested.stats, started);
-            ingested.image_id
+            (store, ingested.image_id)
         }
-        _ => args.image_id.expect("parsed with the command"),
+        _ => (
+            open_store()?,
+            args.image_id.expect("parsed with the command"),
+        ),
     };
     let reader = ImageReader::load(&store, &image_id).map_err(err)?;
     let config = reader.config();
@@ -374,22 +388,43 @@ fn run(args: &Args) -> Result<(), String> {
     .map_err(err)
 }
 
+fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
+    let source = source.canonicalize().map_err(err)?;
+    let message = "--blob-dir must be outside the source directory";
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(blob_dir).map_err(err)?.components() {
+        if component == Component::ParentDir {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        match resolved.canonicalize() {
+            Ok(path) => resolved = path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Opening the store would create this directory, even before a later `..`.
+                if resolved.starts_with(&source) {
+                    return Err(message.into());
+                }
+            }
+            Err(e) => return Err(err(e)),
+        }
+    }
+    if resolved.starts_with(&source) {
+        return Err(message.into());
+    }
+    Ok(())
+}
+
 fn import(
     store: &LocalDirStore,
     path: &Path,
-    format: Option<&str>,
+    format: &str,
     opts: &IngestOptions,
 ) -> Result<rvisor_image::IngestResult, String> {
-    let is_dir = path.is_dir();
-    let format = format.unwrap_or(match is_dir {
-        true if path.join("oci-layout").is_file() => "oci",
-        true => "dir",
-        false => "docker-save",
-    });
     let open = || File::open(path).map_err(|e| format!("`{}`: {e}", path.display()));
     match format {
         "dir" => ingest_dir(store, path, ImageConfig::default(), opts),
-        "oci" if is_dir => ingest_oci_dir(store, path, opts),
+        "oci" if path.is_dir() => ingest_oci_dir(store, path, opts),
         "oci" => ingest_oci_tar(store, open()?, opts),
         "docker-save" => ingest_docker_save(store, open()?, opts),
         _ => ingest_rootfs_tar(store, open()?, ImageConfig::default(), opts),

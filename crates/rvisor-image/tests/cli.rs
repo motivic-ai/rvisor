@@ -25,7 +25,7 @@ impl TempDir {
             "rvisor-image-cli-{label}-{}-{n}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).expect("create temp dir");
+        fs::create_dir(&path).expect("create temp dir");
         Self(path)
     }
 
@@ -75,6 +75,44 @@ fn tree(root: &Path) {
     fs::set_permissions(root.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(root.join("etc/os-release"), b"NAME=test\n").unwrap();
     symlink("os-release", root.join("etc/link")).unwrap();
+}
+
+#[test]
+fn directory_import_rejects_a_blob_dir_under_the_source() {
+    let tmp = TempDir::new("overlap");
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"), vec![0u8; 65_537]).unwrap();
+    let alias = tmp.path().join("alias");
+    symlink(&src, &alias).unwrap();
+
+    for (blobs, format) in [
+        (src.join("z"), Some("dir")),
+        (alias.join("z/nested"), None),
+        (tmp.path().join("missing/../src/z"), None),
+        (src.join("missing/../../external"), None),
+        (alias, None),
+    ] {
+        let mut args = vec![
+            "import",
+            src.to_str().unwrap(),
+            "--blob-dir",
+            blobs.to_str().unwrap(),
+        ];
+        if let Some(format) = format {
+            args.extend(["--format", format]);
+        }
+        args.extend(["--", "/a"]);
+        let out = run(&args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("--blob-dir") && stderr.contains("source"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 1);
+        assert!(!tmp.path().join("missing").exists());
+    }
 }
 
 #[test]

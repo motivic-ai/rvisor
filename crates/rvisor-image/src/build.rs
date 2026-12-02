@@ -88,6 +88,7 @@ pub fn ingest_build_context<S: BlobStore + ?Sized>(
     context_dir: &Path,
     opts: &IngestOptions,
 ) -> Result<BuildContext, ImageError> {
+    opts.check_spool_outside(context_dir)?;
     let ignore_path = context_dir.join(".dockerignore");
     let ignore = match fs::symlink_metadata(&ignore_path) {
         Ok(meta) => {

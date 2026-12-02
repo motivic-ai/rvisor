@@ -166,6 +166,21 @@ impl IngestOptions {
         self
     }
 
+    pub(crate) fn check_spool_outside(&self, source: &Path) -> Result<(), ImageError> {
+        let spool = match self.spool_dir.canonicalize() {
+            Ok(path) => path,
+            // A missing directory matters only when a file needs to spill.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if spool.starts_with(source.canonicalize()?) {
+            return Err(ImageError::InvalidPath(
+                "spool directory must be outside the source directory".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn pack_limit(&self) -> usize {
         if self.pack_small_files {
             self.small_file_threshold
@@ -635,6 +650,8 @@ pub fn ingest_rootfs_tar<S: BlobStore + ?Sized>(
 }
 
 /// Ingest a local host directory tree as a single-layer image into `store`.
+/// The caller must place a filesystem-backed store outside `root`. The spool directory
+/// must also be outside `root`.
 pub fn ingest_dir<S: BlobStore + ?Sized>(
     store: &S,
     root: &Path,
@@ -648,6 +665,8 @@ pub fn ingest_dir<S: BlobStore + ?Sized>(
 /// Ingest a local host directory tree applying optional `.dockerignore` rules, returning
 /// `(IngestResult, ignored_entries)`. When `normalize_owner` is `true`, host `uid`/`gid` are
 /// normalized to `0:0` so build contexts and step cache keys stay deterministic across hosts.
+/// The caller must place a filesystem-backed store outside `root`. The spool directory
+/// must also be outside `root`.
 pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     store: &S,
     root: &Path,
@@ -657,6 +676,7 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<(IngestResult, u64), ImageError> {
     opts.validate()?;
+    opts.check_spool_outside(root)?;
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
         return Err(ImageError::InvalidPath(format!(

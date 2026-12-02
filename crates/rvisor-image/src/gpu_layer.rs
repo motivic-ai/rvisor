@@ -455,6 +455,7 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
     cfg: &GpuUserspaceLayerConfig,
 ) -> Result<IngestResult, ImageError> {
     cfg.validate()?;
+    cfg.ingest_options.check_spool_outside(staged_dir)?;
     let root_meta = fs::symlink_metadata(staged_dir)?;
     if !root_meta.is_dir() {
         return Err(ImageError::InvalidPath(format!(

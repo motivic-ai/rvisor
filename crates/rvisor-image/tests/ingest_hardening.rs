@@ -902,6 +902,59 @@ fn pack_limit_is_inclusive_and_only_survivors_enter_the_packed_blob() {
     assert_eq!(blobs, [b"ABBZ".as_slice(), b"123"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn directory_ingests_reject_a_spool_in_the_source_before_reading_it() {
+    use rvisor_image::{
+        GpuUserspaceLayerConfig, ingest_build_context, ingest_gpu_userspace_layer_from_dir,
+    };
+    use std::time::SystemTime;
+
+    let tmp = TempDir::new("nested-spool");
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let root = tmp.path().join("src");
+    let spool = root.join("z");
+    fs::create_dir_all(&spool).unwrap();
+    fs::write(root.join("a"), b"abc").unwrap();
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    fs::File::open(&spool).unwrap().set_modified(mtime).unwrap();
+    let opts = IngestOptions::default()
+        .with_spool_dir(&spool)
+        .with_small_file_memory_budget(0);
+    let res = ingest_dir(&store, &root, ImageConfig::default(), &opts);
+    assert_eq!(fs::metadata(&spool).unwrap().modified().unwrap(), mtime);
+    assert!(matches!(res, Err(ImageError::InvalidPath(_))), "{res:?}");
+
+    // A missing spool is used only when a file actually spills.
+    let missing = opts.clone().with_spool_dir(root.join("missing"));
+    ingest_dir(
+        &store,
+        &root,
+        ImageConfig::default(),
+        &missing.clone().with_small_file_memory_budget(3),
+    )
+    .unwrap();
+    assert!(
+        matches!(ingest_dir(&store, &root, ImageConfig::default(), &missing), Err(ImageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(!root.join("missing").exists());
+
+    // Resolve the spool alias before reading .dockerignore or the staged GPU tree.
+    let alias = tmp.path().join("spool-alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let opts = opts.with_spool_dir(alias);
+    fs::write(root.join(".dockerignore"), [0xff]).unwrap();
+    assert!(matches!(
+        ingest_build_context(&store, &root, &opts),
+        Err(ImageError::InvalidPath(_))
+    ));
+    let gpu = GpuUserspaceLayerConfig::new("1.0").with_ingest_options(opts);
+    assert!(matches!(
+        ingest_gpu_userspace_layer_from_dir(&store, &root, &gpu),
+        Err(ImageError::InvalidPath(_))
+    ));
+}
+
 #[test]
 fn host_and_byte_sources_use_the_configured_packing_budget() {
     use rvisor_image::{
