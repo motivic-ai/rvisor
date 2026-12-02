@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod error;
 pub mod external;
 pub mod job_disk;
+pub mod lazy_disk;
 pub mod mtls;
 pub mod peer;
 pub mod presence;
@@ -40,6 +41,7 @@ pub use job_disk::{
     BaseDiskCache, DEFAULT_DISK_WINDOW_BYTES, DiskTreeWriteOptions, DiskTreeWriteStats, JobDisk,
     MaterializeStats, materialize, write_disk_tree,
 };
+pub use lazy_disk::{LazyDiskStats, LazyJobDisk, SPAN_CACHE_BLOBS};
 #[cfg(unix)]
 pub use mtls::SvidSighupReloader;
 pub use mtls::{

@@ -724,7 +724,7 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         println!("(no sandboxes)");
     } else {
         println!(
-            "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+            "{:<20} {:<16} {:<8} {:<10} {:<10} {:<10}",
             "JOB_ID", "STATE", "RUNTIME", "WORKER", "TIER", "EXIT_CODE"
         );
         for sb in &list {
@@ -738,7 +738,7 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |e| e.exit_code.to_string());
             println!(
-                "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+                "{:<20} {:<16} {:<8} {:<10} {:<10} {:<10}",
                 sb.id_string(),
                 sb.state,
                 runtime,
@@ -1808,7 +1808,7 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
             println!("(no sandboxes)");
         } else {
             println!(
-                "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                "{:<20} {:<16} {:<10} {:<10} {:<10}",
                 "JOB_ID", "STATE", "TENANT", "WORKER", "TIER"
             );
             for item in &resp.sandboxes {
@@ -1821,7 +1821,7 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
                     .map_or_else(|| "-".to_owned(), |w| w.to_string());
                 let tier = item.info.tier.map_or("-", job_tier_str);
                 println!(
-                    "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                    "{:<20} {:<16} {:<10} {:<10} {:<10}",
                     item.info.id_string(),
                     item.info.state,
                     tenant,
@@ -2025,12 +2025,12 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 println!("(no aliases for tenant {})", resp.tenant_id);
             } else {
                 println!(
-                    "{:<24} {:<14} {:<10} {:<10}",
+                    "{:<24} {:<20} {:<10} {:<10}",
                     "ALIAS", "JOB_ID", "TENANT", "NETWORK"
                 );
                 for a in &resp.aliases {
                     println!(
-                        "{:<24} {:<14} {:<10} {:<10}",
+                        "{:<24} {:<20} {:<10} {:<10}",
                         a.alias, a.job_id, a.tenant_id, a.network_id
                     );
                 }

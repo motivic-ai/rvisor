@@ -2,8 +2,8 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::fs::File;
-use std::io::{Read, Seek, Write};
-use std::os::fd::AsFd;
+use std::io::{self, Read, Seek, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use rvisor_kernel_core::{Host, PlatformError};
 use rvisor_kernel_platform::{
-    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch, POLLIN,
-    POLLOUT, PollFd, VcpuFd, VmExit, dirty_page_bytes, poll_fds,
+    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch,
+    MissingWatch, POLLIN, POLLOUT, PollFd, VcpuFd, VmExit, dirty_page_bytes, poll_fds,
 };
 
 use crate::agent_channel::{AgentChannel, AgentSocket};
@@ -26,7 +26,9 @@ use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
 use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
 use crate::pmem::{PMEM_ALIGN, Pmem};
-use crate::ram_image::{RamPiece, RegionPiece, plan_ram_pieces};
+use crate::ram_image::{
+    RamImage, RamPiece, RegionPiece, WatchedImage, plan_missing_ranges, plan_ram_pieces,
+};
 use crate::serial::Serial8250;
 use crate::snapshot::{
     DecodedSnapshot, DeviceSnapshotState, DiskSnapshotConfig, MachineSnapshotConfig,
@@ -96,12 +98,77 @@ pub struct ExtraDevices {
     /// Further virtio block devices, attached in this order after the agent channel. With a
     /// root disk the guest names them `/dev/vdb`, `/dev/vdc` and so on.
     pub disks: Vec<Block<Box<dyn BlockBackend>>>,
-    /// Files the guest gets as persistent-memory disks (`/dev/pmem0`, `/dev/pmem1`, and so on),
-    /// attached in this order after the disks. A filesystem on one, mounted with `dax`, maps the
-    /// file's pages into guest processes without a copy. Each file is mapped privately: what the
-    /// guest writes stays in the machine and never reaches the file. A file's length is a
-    /// non-zero multiple of 2 MiB, and the file must not shrink while the machine has it.
-    pub mapped: Vec<File>,
+    /// Memory the guest gets as persistent-memory disks (`/dev/pmem0`, `/dev/pmem1`, and so on),
+    /// attached in this order after the disks. A filesystem on one, mounted with `dax`, maps its
+    /// pages into guest processes without a copy. What the guest writes stays in the machine:
+    /// every page can be written and a written page is the machine's own, so a machine can come
+    /// to hold its RAM and the whole length of its mapped memory. Each length is a non-zero
+    /// multiple of 2 MiB.
+    pub mapped: Vec<Mapped>,
+}
+
+/// The memory of one persistent-memory disk.
+pub enum Mapped {
+    /// The whole of a file, mapped privately: the guest's writes never reach it. The file must
+    /// not shrink while the machine has it: a guest's read of a range that is gone does not
+    /// complete, and the machine does not end with an error for it.
+    File(File),
+    /// Memory with nothing in it at start, supplied when the guest first touches it.
+    Lazy(LazyMapped),
+}
+
+impl From<File> for Mapped {
+    fn from(file: File) -> Self {
+        Self::File(file)
+    }
+}
+
+/// Memory of `len` bytes that `resolve` supplies.
+///
+/// `resolve(memory, offset, len)` is called for each first touch of a page that has not been
+/// supplied, with the page's range, on the one thread the device has for it. The calls come
+/// one at a time: while it works on one page, every other first touch of the device waits
+/// behind it. The vCPU or monitor thread that touched the page waits until that page is
+/// there; `resolve` may supply more than it was asked for. It must return.
+///
+/// If it fails, or returns without supplying the page, the page stays inaccessible. A vCPU
+/// that touches it ends the machine with a platform error. A monitor or device thread that
+/// touches it, through [`Machine::read_guest_memory`] or a buffer the guest handed a device,
+/// is killed by `SIGSEGV`, and the process with it. Retry what can be retried inside it.
+/// Needs kernel-mode `userfaultfd` on the host.
+pub struct LazyMapped {
+    /// Bytes of memory the guest sees.
+    pub len: u64,
+    /// Supplies the pages of a range.
+    pub resolve: MappedResolver,
+}
+
+/// A [`LazyMapped`] resolver: `(memory, offset, len)`.
+pub type MappedResolver =
+    Box<dyn FnMut(&MappedMemory<'_>, u64, u64) -> Result<(), PlatformError> + Send>;
+
+/// What a [`LazyMapped`] resolver supplies pages through. Offsets and lengths are multiples of
+/// the host page size; a page that is already there is left as it is.
+pub struct MappedMemory<'a> {
+    ram: &'a GuestRam,
+}
+
+impl MappedMemory<'_> {
+    /// Copies `bytes` in at `offset`.
+    pub fn fill(&self, offset: u64, bytes: &[u8]) -> Result<(), PlatformError> {
+        self.ram.fill(offset, bytes)
+    }
+
+    /// Maps `len` bytes of `file` from `file_offset` privately at `offset`, without a copy.
+    pub fn map_piece(
+        &self,
+        offset: u64,
+        file: BorrowedFd<'_>,
+        file_offset: u64,
+        len: u64,
+    ) -> Result<(), PlatformError> {
+        self.ram.map_piece(offset, file, file_offset, len)
+    }
 }
 
 /// Configuration for building a Vivid machine.
@@ -355,12 +422,15 @@ mod private {
     use std::sync::Mutex;
 
     use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::{Kicker, Kvm, Machine as KvmMachine, MachineArch, VmExit};
+    use rvisor_kernel_platform::{
+        Kicker, Kvm, Machine as KvmMachine, MachineArch, MissingWatch, VmExit,
+    };
 
     use crate::error::Error;
     use crate::loader::LoadedKernel;
     use crate::mem::{GuestAddress, GuestMemory};
     use crate::output::ConsoleOutput;
+    use crate::ram_image::WatchedImage;
     use crate::serial::Serial8250;
 
     use super::{BuiltConfig, MachineExit, MmioDeviceSlot, RunControl};
@@ -379,6 +449,12 @@ mod private {
         // `kickers` precedes `machine` so kickers drop their `RunPage` references before `machine`.
         pub(super) kickers: Vec<Kicker>,
         pub machine: KvmMachine<A>,
+        // After `machine`, so no vCPU can wait on a page when the watches end, and before
+        // `mem`, so they end while the memory they watch is still mapped.
+        pub(super) _device_watches: Vec<MissingWatch>,
+        // Dropped after `machine` (and after vCPU/device threads join) and before `mem`. Its
+        // own drop closes the `RamImage` handle before the watches end.
+        pub(super) _missing_watches: Option<WatchedImage>,
         pub(super) mem: GuestMemory,
     }
 
@@ -870,6 +946,7 @@ struct UnbootedMachine<A: private::VividArch> {
     agent_channel_peer: Option<UnixStream>,
     devices: Vec<MmioDeviceSlot>,
     machine: KvmMachine<A>,
+    device_watches: Vec<MissingWatch>,
     mem: GuestMemory,
     mmio_specs: Vec<(u64, u32)>,
     has_root_disk: bool,
@@ -1078,8 +1155,12 @@ fn build_unbooted<A: private::VividArch>(
     }
 
     let mut device_memory = A::device_memory_start(config.ram_bytes);
-    for (index, file) in config.extra.mapped.iter().enumerate() {
-        let len = file.metadata().map_err(|e| Error::Io(e.kind()))?.len();
+    let mut device_watches = Vec::new();
+    for (index, mapped) in config.extra.mapped.into_iter().enumerate() {
+        let len = match &mapped {
+            Mapped::File(file) => file.metadata().map_err(|e| Error::Io(e.kind()))?.len(),
+            Mapped::Lazy(lazy) => lazy.len,
+        };
         if len == 0 || !len.is_multiple_of(PMEM_ALIGN) {
             return Err(Error::Device(
                 "a mapped file's length is not a non-zero multiple of 2 MiB",
@@ -1089,10 +1170,21 @@ fn build_unbooted<A: private::VividArch>(
             "no guest address available for a mapped file",
         ))?;
         device_memory = start.checked_add(len);
-        let ram = GuestRam::reserve(len).map_err(Error::Platform)?;
-        ram.map_piece(0, file.as_fd(), 0, len)
-            .map_err(Error::Platform)?;
-        let ram = Arc::new(ram);
+        let ram = Arc::new(GuestRam::reserve(len).map_err(Error::Platform)?);
+        match mapped {
+            Mapped::File(file) => ram
+                .map_piece(0, file.as_fd(), 0, len)
+                .map_err(Error::Platform)?,
+            Mapped::Lazy(LazyMapped { mut resolve, .. }) => {
+                let watched = Arc::clone(&ram);
+                let watch = ram
+                    .watch_missing(&[(0, len)], move |offset, len| {
+                        resolve(&MappedMemory { ram: &watched }, offset, len)
+                    })
+                    .map_err(Error::Platform)?;
+                device_watches.push(watch);
+            }
+        }
         let ram_slot = u32::try_from(regions.len() + index)
             .map_err(|_| Error::Device("mapped file memory slot overflow"))?;
         machine
@@ -1121,6 +1213,7 @@ fn build_unbooted<A: private::VividArch>(
         agent_channel_peer,
         devices,
         machine,
+        device_watches,
         mem,
         mmio_specs,
         has_root_disk,
@@ -1192,6 +1285,7 @@ fn attach_device<A: private::VividArch>(
 fn finish_shared<A: private::VividArch>(
     unbooted: UnbootedMachine<A>,
     cmdline: String,
+    missing_watches: Option<WatchedImage>,
 ) -> Arc<SharedState<A>> {
     let kickers = unbooted.machine.vcpus.iter().map(|v| v.kicker()).collect();
     let total_threads = unbooted.devices.len() + unbooted.machine.vcpus.len();
@@ -1208,6 +1302,8 @@ fn finish_shared<A: private::VividArch>(
         devices: unbooted.devices,
         kickers,
         machine: unbooted.machine,
+        _device_watches: unbooted.device_watches,
+        _missing_watches: missing_watches,
         mem: unbooted.mem,
     })
 }
@@ -1399,6 +1495,18 @@ fn restore_into_shared<A: private::VividArch>(
     Ok(())
 }
 
+fn io_error_to_platform(err: &io::Error) -> PlatformError {
+    if let Some(code) = err.raw_os_error() {
+        return PlatformError::Backend(code);
+    }
+    match err.kind() {
+        io::ErrorKind::OutOfMemory => PlatformError::OutOfMemory,
+        io::ErrorKind::InvalidInput => PlatformError::InvalidArgument,
+        io::ErrorKind::Unsupported => PlatformError::Unsupported,
+        _ => PlatformError::Backend(5), // EIO
+    }
+}
+
 /// A validated, loaded Vivid machine whose vCPUs have not yet been started.
 pub struct PreparedMachine<A: private::VividArch> {
     shared: Arc<SharedState<A>>,
@@ -1518,7 +1626,7 @@ impl<A: private::VividArch> Machine<A> {
         )?;
 
         Ok(PreparedMachine {
-            shared: finish_shared(unbooted, cmdline),
+            shared: finish_shared(unbooted, cmdline, None),
         })
     }
 
@@ -1557,7 +1665,7 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             None,
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, Some(ram))?;
         Ok(PreparedMachine { shared })
     }
@@ -1589,7 +1697,96 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             Some(&planned),
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), None);
+        restore_into_shared(&shared, &validated.decoded, None)?;
+        Ok(PreparedMachine { shared })
+    }
+
+    /// Rebuilds an unbooted Vivid machine from `config` and `state` whose guest RAM image is only
+    /// partly resident on the host.
+    ///
+    /// Validates `config`, `state`, and `missing` before opening KVM or reserving memory, reserves
+    /// every RAM region, calls `prepare(handle)` to place resident ranges, then switches `handle`
+    /// to missing-only mode and watches `missing` via `userfaultfd` before restoring ISA and
+    /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
+    /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
+    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
+    ///
+    /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
+    /// or panics they are closed for good. Otherwise they are closed while the watches are set
+    /// up, serve the missing ranges for the life of the machine, and are closed again before
+    /// the machine's watches end; see [`RamImage`].
+    ///
+    /// If the resolver `R` returns an error (or returns `Ok(())` without supplying the faulting
+    /// page), that page becomes inaccessible: a vCPU touching it ends the machine with
+    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], while a monitor or device thread
+    /// touching it takes `SIGSEGV`.
+    ///
+    /// The cause of a failure does not come back through this API: an error from `prepare` is
+    /// returned as [`Error::Io`] with its kind only, and an error from the resolver shows only
+    /// as the machine's fatal exit. A caller that needs the cause records it inside `prepare`
+    /// and the resolver.
+    pub fn restore_partial<P, R>(
+        config: MachineConfig,
+        state: &[u8],
+        missing: &[(u64, u64)],
+        prepare: P,
+    ) -> Result<PreparedMachine<A>, Error>
+    where
+        P: FnOnce(RamImage) -> io::Result<R>,
+        R: FnMut(u64, u64) -> io::Result<()> + Send + 'static,
+    {
+        let validated = validate_restore_inputs::<A>(&config, state)?;
+        let page_size = dirty_page_bytes();
+        let planned_missing = plan_missing_ranges(&validated.regions, missing, page_size)?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let kvm_machine =
+            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            validated.agent_channel,
+            &validated.regions,
+            kvm_machine,
+            Some(&[]),
+        )?;
+
+        let region_rams = unbooted.mem.region_rams();
+        let handle = RamImage::new(&region_rams, page_size, planned_missing.merged_image_ranges)?;
+        // Dropped on every way out of here, a panic in `prepare` included; that closes the handle.
+        let mut watched = WatchedImage::new(handle.clone());
+        let resolver = prepare(handle).map_err(|err| Error::Io(err.kind()))?;
+
+        watched.watch(|| {
+            let mut watches = Vec::with_capacity(planned_missing.per_region.len());
+            if planned_missing.per_region.is_empty() {
+                return Ok(watches);
+            }
+            let resolver = Arc::new(Mutex::new(resolver));
+            for region_plan in planned_missing.per_region {
+                let (_, ram) =
+                    region_rams
+                        .get(region_plan.region_index)
+                        .ok_or(Error::SnapshotMalformed(
+                            "missing region index out of bounds",
+                        ))?;
+                let resolver_cb = Arc::clone(&resolver);
+                let image_base = region_plan.image_base;
+                let watch = ram
+                    .watch_missing(&region_plan.ranges, move |region_offset, len| {
+                        let image_offset = image_base + region_offset;
+                        let mut cb = lock_unpoison(&resolver_cb);
+                        (cb)(image_offset, len).map_err(|err| io_error_to_platform(&err))
+                    })
+                    .map_err(Error::Platform)?;
+                watches.push(watch);
+            }
+            Ok(watches)
+        })?;
+
+        let shared = finish_shared(unbooted, String::new(), Some(watched));
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
     }

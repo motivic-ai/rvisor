@@ -23105,7 +23105,7 @@ On the systrap backend a guest `munmap` or `mprotect` reaches the stub process a
 
 - **Layout.** Every mapping is its own `Platform::map` of a `memfd` backing, and neighbours alternate between two backings, so the host cannot merge them. Before timing, the stub's `/proc/<pid>/maps` must show exactly the expected number of mappings of exactly the expected size inside the piece.
 - **`touch`.** `yes`: a guest loop on a vCPU of the space wrote one byte to every page first, and the stub's `/proc/<pid>/smaps` must show the whole piece resident. `no`: nothing touched it, and the resident size must be zero.
-- **`sib`.** The number of further vCPUs of the same space spinning in guest code during the timed calls.
+- **`sib`.** The number of further vCPUs of the same space spinning in guest code during the timed calls. Each leaves guest code for one system call per 2,000,000 iterations of its loop, so it is in guest code for most of a timed call, not all of it.
 - **Columns.** Minimum, median and maximum over the rounds in microseconds for `protect` and for `unmap`; `prot%` and `unmp%` are the maximum as a share of the 500 ms deadline; `map_med` and `tch_med` are the medians of the set-up (the `map` calls, the touch loop). A call that ended the stub would be reported as `TIMEOUT`; a cell that would not fit under `vm.max_map_count` as `SKIP`. Neither occurred.
 - One unmeasured pass, then 10 measured rounds, the order of the cells reversed every other round, a fresh address space for every cell in every round. The two backings and the platform are shared by all cells, so the backing pages are in memory after the first pass.
 

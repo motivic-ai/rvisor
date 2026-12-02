@@ -31,5 +31,9 @@ harness = false
 name = "fill_unit"
 harness = false
 
+[[bench]]
+name = "lazy_disk"
+harness = false
+
 [lints]
 workspace = true

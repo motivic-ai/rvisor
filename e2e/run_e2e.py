@@ -1313,7 +1313,10 @@ def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
     return results
 
 
-def run_m3_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[CaseResult]:
+def run_m3_tier(
+    *, strict: bool, guest: rvisor.Image | None = None, ubuntu: bool = False
+) -> list[CaseResult]:
+    """`ubuntu`: the stack has the Ubuntu image, whose shell lets the fork case read the guest."""
     results: list[CaseResult] = []
     wait_ready = True if guest is not None else None
 
@@ -1333,12 +1336,44 @@ def run_m3_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
                 )
 
     def case_fork_sandbox() -> str:
-        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as parent:
-            child = parent.fork(tier=rvisor.JobTier.SPOT)
+        def marker(sb: rvisor.Sandbox, write: str | None = None) -> str:
+            script = "cat /tmp/marker" if write is None else f"printf {write} > /tmp/marker"
+            res = sb.exec("/bin/sh", "-c", script, timeout=10)
+            if res.exit_code != 0:
+                raise AssertionError(f"marker in {sb.id}: {res}")
+            return res.stdout
+
+        if ubuntu:
+            start = rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], wait_ready=True)
+        else:
+            start = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+        with start as parent:
+            if ubuntu:
+                marker(parent, "before-fork")
+            request_id = rvisor.generate_request_id()
+            child = parent.fork(
+                tier=rvisor.JobTier.SPOT, request_id=request_id, wait_ready=True if ubuntu else wait_ready
+            )
             try:
                 if child.id == parent.id:
                     raise AssertionError("fork returned identical job_id")
-                return f"parent={parent.id} -> fork={child.id}"
+                if child.info.tier != rvisor.JobTier.SPOT:
+                    raise AssertionError(f"fork asked for spot, child is {child.info.tier}")
+                retried = parent.fork(tier=rvisor.JobTier.SPOT, request_id=request_id)
+                if retried.id != child.id:
+                    raise AssertionError(f"retried fork made {retried.id}, the first made {child.id}")
+                if not ubuntu:
+                    return f"parent={parent.id} -> fork={child.id} (tier and retry checked)"
+                # The child starts with the parent's files, and neither sees the other's writes.
+                if (seen := marker(child)) != "before-fork":
+                    raise AssertionError(f"child does not have the parent's file: {seen!r}")
+                marker(child, "child")
+                if (seen := marker(parent)) != "before-fork":
+                    raise AssertionError(f"the child's write reached the parent: {seen!r}")
+                marker(parent, "parent-later")
+                if (seen := marker(child)) != "child":
+                    raise AssertionError(f"the parent's write reached the child: {seen!r}")
+                return f"parent={parent.id} -> fork={child.id} (tier, retry, contents, isolation)"
             finally:
                 child.terminate()
 
@@ -4044,15 +4079,15 @@ def main(argv: list[str] | None = None) -> int:
             all_results.extend(run_rpc_tier(strict=args.strict, require_rpc=direct_real))
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
+        ubuntu = bool(
+            (local_stack.ubuntu_image_id if local_stack else None)
+            or client_env.get("RVISOR_UBUNTU_IMAGE_ID")
+            or (not args.self_test and os.environ.get("RVISOR_UBUNTU_IMAGE_ID"))
+        )
         if "m2" in tiers:
-            ubuntu = bool(
-                (local_stack.ubuntu_image_id if local_stack else None)
-                or client_env.get("RVISOR_UBUNTU_IMAGE_ID")
-                or (not args.self_test and os.environ.get("RVISOR_UBUNTU_IMAGE_ID"))
-            )
             all_results.extend(run_m2_tier(strict=args.strict, ubuntu=ubuntu))
         if "m3" in tiers:
-            all_results.extend(run_m3_tier(strict=args.strict, guest=guest))
+            all_results.extend(run_m3_tier(strict=args.strict, guest=guest, ubuntu=ubuntu))
         if "m5" in tiers:
             all_results.extend(run_m5_tier(strict=args.strict))
         if "net" in tiers:
