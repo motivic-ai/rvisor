@@ -228,25 +228,6 @@ impl Drop for PollWaitGuard<'_> {
     }
 }
 
-fn file_wait_queues(
-    vfs: &Vfs,
-    thread: &RegisteredThread,
-    file: Handle<FileDescription>,
-    caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
-) -> Result<Vec<Handle<WaitQueue>>, Errno> {
-    let mut wqs = Ok(Vec::new());
-    let _ = vfs.with_pinned_file_ops(thread, file, |ops, ctx| {
-        wqs = if ctx.kind == FileKind::SIGNALFD {
-            vfs.signalfd_store()
-                .wait_queue_for(ctx, caller.map(|(_, tg)| tg))
-        } else {
-            Ok(ops.wait_queues(ctx))
-        };
-        Ok(())
-    });
-    wqs
-}
-
 /// POSIX `poll(2)` helper across `entries`, registering `WaitQueue` entries on every
 /// valid FD, checking immediate readiness, blocking in [`WaitKind::Interruptible`] up
 /// to `deadline`, and unconditionally detaching all wait entries on exit (RAII cleanup).
@@ -314,7 +295,11 @@ pub fn poll_fds(
     let mut seen_queues: HashSet<Handle<WaitQueue>> = HashSet::new();
     let mut seen_listener_files: HashSet<Handle<FileDescription>> = HashSet::new();
     for fh in slot_files.iter().flatten().copied() {
-        let wqs = file_wait_queues(vfs, thread, fh, caller)?;
+        let mut wqs = Vec::new();
+        let _ = vfs.with_pinned_file_ops(thread, fh, |ops, ctx| {
+            wqs = ops.wait_queues(ctx);
+            Ok(())
+        });
         if !wqs.is_empty() {
             for q in wqs {
                 if seen_queues.insert(q) {
@@ -1173,13 +1158,11 @@ impl EpollRegistry {
             .push((ep.id, key));
 
         // 3. Attach to target's wait queues (or `ReadinessListener`) strictly OUTSIDE `EpollReady`!
-        let wqs = match file_wait_queues(vfs, thread, target_file, caller) {
-            Ok(wqs) => wqs,
-            Err(e) => {
-                self.rollback_interest(ep, fd, target_file, key, target_epoll_id);
-                return Err(e);
-            }
-        };
+        let mut wqs = Vec::new();
+        let _ = vfs.with_pinned_file_ops(thread, target_file, |ops, ctx| {
+            wqs = ops.wait_queues(ctx);
+            Ok(())
+        });
 
         let mut attached_wq: Vec<(Handle<WaitQueue>, Handle<WaitEntry>)> = Vec::new();
         let mut attached_listener: Option<ListenerCleanup> = None;

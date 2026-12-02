@@ -511,7 +511,32 @@ impl WaitTable {
         thread: &RegisteredThread,
         deferred: &mut DeferredList,
     ) -> Result<NotifyResult, HostError> {
-        self.notify_inner(queue, events, usize::MAX, false, thread, deferred, |_| {})
+        self.notify_inner(
+            queue,
+            events,
+            usize::MAX,
+            false,
+            false,
+            thread,
+            deferred,
+            |_| {},
+        )
+    }
+
+    /// Wake every [`WakeKind::Task`] entry of `queue` and no entry of another kind.
+    pub fn notify_tasks(&self, queue: Handle<WaitQueue>, thread: &RegisteredThread) -> usize {
+        let mut unused = DeferredList::new();
+        self.notify_inner(
+            queue,
+            0,
+            usize::MAX,
+            false,
+            true,
+            thread,
+            &mut unused,
+            |_| {},
+        )
+        .map_or(0, |r| r.task_wakes)
     }
 
     /// Notify at most `max_task_wakes` matching [`WakeKind::Task`] entries
@@ -529,6 +554,7 @@ impl WaitTable {
             events,
             max_task_wakes,
             false,
+            false,
             thread,
             deferred,
             |_| {},
@@ -545,7 +571,16 @@ impl WaitTable {
         thread: &RegisteredThread,
         deferred: &mut DeferredList,
     ) -> Result<NotifyResult, HostError> {
-        self.notify_inner(queue, events, usize::MAX, true, thread, deferred, |_| {})
+        self.notify_inner(
+            queue,
+            events,
+            usize::MAX,
+            true,
+            false,
+            thread,
+            deferred,
+            |_| {},
+        )
     }
 
     /// Notify **every** live [`WaitQueue`] in this table for a post-clone epoch
@@ -585,6 +620,7 @@ impl WaitTable {
             events,
             usize::MAX,
             false,
+            false,
             thread,
             deferred,
             on_inline_task_wake,
@@ -598,6 +634,7 @@ impl WaitTable {
         events: u32,
         max_task_wakes: usize,
         force_clone_reset: bool,
+        tasks_only: bool,
         thread: &RegisteredThread,
         deferred: &mut DeferredList,
         mut on_inline_task_wake: impl FnMut(Handle<Task>),
@@ -632,7 +669,7 @@ impl WaitTable {
                 let matched = force_clone_reset
                     || spec.interest_mask == 0
                     || (events & spec.interest_mask) != 0;
-                if matched {
+                if matched && (!tasks_only || spec.kind == WAKE_KIND_TASK) {
                     let matched_events = if force_clone_reset || spec.interest_mask == 0 {
                         events
                     } else {

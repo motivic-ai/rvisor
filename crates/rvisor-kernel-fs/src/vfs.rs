@@ -3080,14 +3080,14 @@ impl Vfs {
         flags: u32,
     ) -> Result<u32, Errno> {
         SignalFdStore::validate_flags(flags)?;
-        let task = owner.handle();
-        let tg = self
-            .tasks
-            .task_meta(thread, task)
-            .ok_or(Errno::ESRCH)?
-            .thread_group;
         if fd == -1 {
-            let id = self.signalfds.create(task, tg, mask);
+            let task = owner.handle();
+            let tg = self
+                .tasks
+                .task_meta(thread, task)
+                .ok_or(Errno::ESRCH)?
+                .thread_group;
+            let id = self.signalfds.create(thread, task, tg, mask)?;
             let mut open_flags = OpenFlags::RDWR;
             if (flags & SFD_NONBLOCK) != 0 {
                 open_flags |= OpenFlags::NONBLOCK;
@@ -3104,6 +3104,11 @@ impl Vfs {
             }
         } else {
             let fd_u32 = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+            let task = owner.handle();
+            let caller = self
+                .tasks
+                .task_meta(thread, task)
+                .map(|m| (task, m.thread_group));
             let pinned = fd_table.get_and_pin(thread, &self.files, fd_u32)?;
             let meta = {
                 let pin = thread.pin();
@@ -3112,7 +3117,7 @@ impl Vfs {
             let res = match meta {
                 Some(m) if FileKind::from_raw(m.kind) == FileKind::SIGNALFD => self
                     .signalfds
-                    .update_mask(m.backend_id, tg, mask, thread)
+                    .update_mask(m.backend_id, mask, caller, thread)
                     .map(|()| fd_u32),
                 Some(_) => Err(Errno::EINVAL),
                 None => Err(Errno::EBADF),

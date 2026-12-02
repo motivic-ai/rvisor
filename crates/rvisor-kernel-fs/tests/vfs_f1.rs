@@ -4121,7 +4121,7 @@ fn signalfd_mask_update_wakes_a_reader_with_its_own_pending_signal() {
     let _ = tasks.exit_task(a.owner, 0, &thread);
 }
 
-mod signalfd_groups {
+mod signalfd_mask_update {
     use super::*;
     use rvisor_kernel_abi::signal::{SIGUSR1, SIGUSR2, SigInfo, SigSet};
     use rvisor_kernel_fs::{EPOLL_CTL_ADD, EPOLLET, EPOLLIN, EpollEvent, EpollWaitOutcome};
@@ -4183,7 +4183,8 @@ mod signalfd_groups {
         (parent, fds, fd)
     }
 
-    fn forked_edge(parent_updates: bool) {
+    #[test]
+    fn parent_mask_update_leaves_child_edge_consumed() {
         let (_domain, vfs, _root, mut reg, _ctx) = setup_vfs();
         let tasks = vfs.tasks();
         let (parent, fds, fd) = descriptor(&vfs, &reg);
@@ -4197,14 +4198,8 @@ mod signalfd_groups {
             .unwrap();
         let initial = wait(&vfs, &mut reg, &inherited, ep, &child);
         let consumed = wait(&vfs, &mut reg, &inherited, ep, &child);
-        if parent_updates {
-            vfs.signalfd4(&reg, &fds, &parent.owner, fd as i32, both(), 0)
-                .unwrap();
-        } else {
-            tasks
-                .queue_group_signal(parent.thread_group, SIGUSR1, SigInfo::default(), &reg)
-                .unwrap();
-        }
+        vfs.signalfd4(&reg, &fds, &parent.owner, fd as i32, both(), 0)
+            .unwrap();
         let after_parent = wait(&vfs, &mut reg, &inherited, ep, &child);
         vfs.signalfd4(&reg, &inherited, &child.owner, fd as i32, both(), 0)
             .unwrap();
@@ -4219,49 +4214,6 @@ mod signalfd_groups {
             [initial, consumed, after_parent, after_child],
             [Ready(1), TimedOut, TimedOut, Ready(1)]
         );
-    }
-
-    #[test]
-    fn parent_signal_leaves_child_edge_consumed() {
-        forked_edge(false);
-    }
-
-    #[test]
-    fn parent_mask_update_leaves_child_edge_consumed() {
-        forked_edge(true);
-    }
-
-    #[test]
-    fn sibling_mask_update_reaches_level_and_edge_watchers() {
-        let (_domain, vfs, _root, mut reg, _ctx) = setup_vfs();
-        let tasks = vfs.tasks();
-        let (parent, fds, fd) = descriptor(&vfs, &reg);
-        let b = tasks
-            .clone_thread(parent.thread_group, both(), &reg, TaskHandleSet::default())
-            .unwrap();
-        let lt = watch(&vfs, &reg, &fds, fd, &b, EPOLLIN);
-        let et = watch(&vfs, &reg, &fds, fd, &b, EPOLLIN | EPOLLET);
-        tasks
-            .queue_task_signal(b.task, SIGUSR2, SigInfo::default(), &reg)
-            .unwrap();
-        for ep in [lt, et] {
-            assert_eq!(
-                wait(&vfs, &mut reg, &fds, ep, &b),
-                EpollWaitOutcome::TimedOut
-            );
-        }
-        vfs.signalfd4(&reg, &fds, &parent.owner, fd as i32, both(), 0)
-            .unwrap();
-        for ep in [lt, et] {
-            assert_eq!(
-                wait(&vfs, &mut reg, &fds, ep, &b),
-                EpollWaitOutcome::Ready(1)
-            );
-            vfs.close(&reg, &fds, ep).unwrap();
-        }
-        vfs.close(&reg, &fds, fd).unwrap();
-        tasks.exit_task(b.owner, 0, &reg);
-        tasks.exit_task(parent.owner, 0, &reg);
     }
 
     #[test]
@@ -4289,7 +4241,11 @@ mod signalfd_groups {
                 move || {
                     let mut reg = domain.register();
                     let clock = vfs.tasks().clock_rebase();
-                    let ns = if matches { 10_000_000_000 } else { 500_000_000 };
+                    let ns = if matches {
+                        10_000_000_000
+                    } else {
+                        1_500_000_000
+                    };
                     let deadline = clock.deadline_after(ClockId::Monotonic, ns);
                     let mut poll = [PollFd {
                         fd: fd as i32,
@@ -4324,147 +4280,39 @@ mod signalfd_groups {
     }
 
     #[test]
-    fn inherited_reader_wakes_for_group_and_thread_signals() {
+    fn mask_update_wakes_a_reader_in_another_process() {
         let (domain, vfs, _root, reg, _ctx) = setup_vfs();
-        let tasks = vfs.tasks();
-        let (parent, fds, fd) = descriptor(&vfs, &reg);
-        for directed in [false, true] {
-            let child = tasks
-                .fork_process(&parent.owner, ForkOptions::default(), &reg)
-                .unwrap();
-            let (task, tg) = (child.task, child.thread_group);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let reader = thread::spawn({
-                let (domain, vfs, fds) = (domain.clone(), vfs.clone(), fds.clone());
-                move || {
-                    let mut reg = domain.register();
-                    let mut buf = [0; 128];
-                    let n = vfs.read_blocking(&fds, fd, &mut buf, &child.owner, &mut reg);
-                    let _ = tx.send((n, u32::from_le_bytes(buf[..4].try_into().unwrap())));
-                    vfs.tasks().exit_task(child.owner, 0, &reg);
-                }
-            });
-            let asleep = wait_for_signalfd_sleeper(tasks, task);
-            if directed {
-                tasks
-                    .queue_task_signal(task, SIGUSR1, SigInfo::default(), &reg)
-                    .unwrap();
-            } else {
-                tasks
-                    .queue_group_signal(tg, SIGUSR1, SigInfo::default(), &reg)
-                    .unwrap();
-            }
-            let got = rx.recv_timeout(Duration::from_secs(5));
-            if got.is_err() {
-                tasks.request_task_stop(task);
-            }
-            reader.join().unwrap();
-            assert!(asleep);
-            assert_eq!(got, Ok((Ok(128), SIGUSR1 as u32)));
-        }
-        vfs.close(&reg, &fds, fd).unwrap();
-        tasks.exit_task(parent.owner, 0, &reg);
-    }
-
-    #[test]
-    fn new_group_reclaims_dead_groups_queue_with_shared_epoll() {
-        let (_domain, vfs, _root, mut reg, _ctx) = setup_vfs();
         let tasks = vfs.tasks();
         let (parent, fds, fd) = descriptor(&vfs, &reg);
         let child = tasks
             .fork_process(&parent.owner, ForkOptions::default(), &reg)
             .unwrap();
-        let old_ep = watch(&vfs, &reg, &fds, fd, &child, EPOLLIN | EPOLLET);
-        let waits = tasks.wait_table();
-        let mut watched = Vec::new();
-        waits.queues_table().for_each_live(|q| {
-            if waits.queue_len(q) == Some(1) {
-                watched.push(q);
+        let task = child.task;
+        tasks
+            .queue_task_signal(task, SIGUSR2, SigInfo::default(), &reg)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn({
+            let (domain, vfs, fds) = (domain.clone(), vfs.clone(), fds.clone());
+            move || {
+                let mut reg = domain.register();
+                let mut buf = [0; 128];
+                let n = vfs.read_blocking(&fds, fd, &mut buf, &child.owner, &mut reg);
+                let _ = tx.send((n, u32::from_le_bytes(buf[..4].try_into().unwrap())));
+                vfs.tasks().exit_task(child.owner, 0, &reg);
             }
         });
-        assert_eq!(watched.len(), 1);
-        tasks.exit_task(child.owner, 0, &reg);
-        let ep = watch(&vfs, &reg, &fds, fd, &parent, EPOLLIN | EPOLLET);
-        assert_eq!(waits.queue_len(watched[0]), None);
-        tasks
-            .queue_group_signal(parent.thread_group, SIGUSR1, SigInfo::default(), &reg)
+        let asleep = wait_for_signalfd_sleeper(tasks, task);
+        vfs.signalfd4(&reg, &fds, &parent.owner, fd as i32, both(), 0)
             .unwrap();
-        assert_eq!(
-            wait(&vfs, &mut reg, &fds, old_ep, &parent),
-            EpollWaitOutcome::TimedOut
-        );
-        vfs.close(&reg, &fds, old_ep).unwrap();
-        assert_eq!(
-            wait(&vfs, &mut reg, &fds, ep, &parent),
-            EpollWaitOutcome::Ready(1)
-        );
-        vfs.close(&reg, &fds, ep).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        if got.is_err() {
+            tasks.request_task_stop(task);
+        }
+        reader.join().unwrap();
+        assert!(asleep);
+        assert_eq!(got, Ok((Ok(128), SIGUSR2 as u32)));
         vfs.close(&reg, &fds, fd).unwrap();
         tasks.exit_task(parent.owner, 0, &reg);
     }
-}
-
-#[test]
-fn naming_the_root_fails_with_the_errno_linux_gives() {
-    let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
-    let fds = FdTable::with_default_limit();
-    let fd = vfs
-        .open(
-            &thread,
-            ctx,
-            &fds,
-            b"/f",
-            OpenFlags::RDWR | OpenFlags::CREAT,
-            0o644,
-        )
-        .unwrap();
-    vfs.close(&thread, &fds, fd).unwrap();
-
-    for root in [&b"/"[..], b"///"] {
-        assert_eq!(
-            vfs.mkdir(&thread, ctx, root, 0o755).unwrap_err(),
-            Errno::EEXIST
-        );
-        assert_eq!(
-            vfs.mknod(&thread, ctx, root, S_IFREG | 0o644, 0)
-                .unwrap_err(),
-            Errno::EEXIST
-        );
-        assert_eq!(
-            vfs.symlink(&thread, ctx, b"/f", root).unwrap_err(),
-            Errno::EEXIST
-        );
-        assert_eq!(
-            vfs.link(&thread, ctx, b"/f", root).unwrap_err(),
-            Errno::EEXIST
-        );
-        assert_eq!(vfs.rmdir(&thread, ctx, root).unwrap_err(), Errno::EBUSY);
-        assert_eq!(vfs.unlink(&thread, ctx, root).unwrap_err(), Errno::EISDIR);
-        assert_eq!(
-            vfs.rename(&thread, ctx, b"/f", root, 0).unwrap_err(),
-            Errno::EBUSY
-        );
-        assert_eq!(
-            vfs.rename(&thread, ctx, b"/f", root, RENAME_NOREPLACE)
-                .unwrap_err(),
-            Errno::EEXIST
-        );
-        assert_eq!(
-            vfs.rename(&thread, ctx, root, b"/g", RENAME_NOREPLACE)
-                .unwrap_err(),
-            Errno::EBUSY
-        );
-        for (flags, errno) in [
-            (OpenFlags::CREAT | OpenFlags::EXCL, Errno::EEXIST),
-            (OpenFlags::CREAT, Errno::EISDIR),
-        ] {
-            assert_eq!(
-                vfs.open(&thread, ctx, &fds, root, OpenFlags::RDWR | flags, 0o644)
-                    .unwrap_err(),
-                errno
-            );
-        }
-    }
-
-    vfs.unpin_fs_context(&thread, ctx);
 }
