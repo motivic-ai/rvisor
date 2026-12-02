@@ -1477,11 +1477,22 @@ fn fetch_busybox(
     res
 }
 
-/// Downloads the first of `urls` that yields the pinned digest.
+/// Downloads the first of `urls` that yields the pinned digest. Each source gets one minute, so
+/// a source that hangs leaves the next one time within the fixtures step.
 fn download_pinned_from(urls: &[&str], sha256: &str, dst: &Path) -> Result<(), String> {
+    const LIMITS: [&str; 8] = [
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "--retry",
+        "1",
+        "--retry-max-time",
+        "60",
+    ];
     let mut errors = Vec::new();
     for url in urls {
-        match download_pinned(url, sha256, dst) {
+        match download_pinned_within(url, sha256, dst, &LIMITS) {
             Ok(()) => return Ok(()),
             Err(e) => errors.push(e),
         }
@@ -1491,17 +1502,28 @@ fn download_pinned_from(urls: &[&str], sha256: &str, dst: &Path) -> Result<(), S
 
 /// Downloads `url` to `dst` unless `dst` already has the pinned digest.
 fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
-    if dst.is_file() && sha256_file(dst)? == sha256 {
-        return Ok(());
+    download_pinned_within(url, sha256, dst, &["--retry", "3", "--max-time", "300"])
+}
+
+/// A `dst` with any other digest is removed first, so a failed download leaves nothing there.
+fn download_pinned_within(
+    url: &str,
+    sha256: &str,
+    dst: &Path,
+    limits: &[&str],
+) -> Result<(), String> {
+    if dst.is_file() {
+        if sha256_file(dst)? == sha256 {
+            return Ok(());
+        }
+        fs::remove_file(dst).map_err(|e| format!("failed to remove {}: {e}", dst.display()))?;
     }
     if let Some(dir) = dst.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
     let tmp = unique_tmp_path(dst);
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--retry", "3", "--max-time", "300", "-o"])
-        .arg(&tmp)
-        .arg(url);
+    curl.arg("-fsSL").args(limits).arg("-o").arg(&tmp).arg(url);
     let res = run_checked(&mut curl, &format!("download {url}")).and_then(|()| {
         let got = sha256_file(&tmp)?;
         if got != sha256 {
@@ -3059,9 +3081,8 @@ mod tests {
 
     #[test]
     fn download_pinned_from_takes_the_first_source_with_the_pinned_bytes() {
-        let dir = env::temp_dir().join(format!("xtask-sources-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let scratch = ScratchDir::new("sources");
+        let dir = &scratch.0;
         let url = |name: &str| format!("file://{}", dir.join(name).display());
         fs::write(dir.join("other"), b"other\n").unwrap();
         fs::write(dir.join("pinned"), b"hello\n").unwrap();
@@ -3077,6 +3098,7 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"hello\n");
 
         let none = dir.join("none");
+        fs::write(&none, b"stale\n").unwrap();
         let err =
             download_pinned_from(&[&url("missing"), &url("other")], sha256, &none).unwrap_err();
         assert!(
@@ -3084,7 +3106,6 @@ mod tests {
             "{err}"
         );
         assert!(!none.exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

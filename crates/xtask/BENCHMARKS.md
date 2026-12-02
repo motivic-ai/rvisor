@@ -22,8 +22,10 @@ Download Alpine's prebuilt `busybox-static` rather than build busybox from sourc
   fixtures step failed on every runner without a cached copy (#2405, #2407).
 - The sizes and times below were measured with `-r14` at commit `961d658`; `-r15` is 640,197 bytes
   (x86_64) and 661,748 bytes (aarch64).
-- Each apk is pinned by sha256 in `crates/xtask/src/main.rs`; a mismatch fails the command and the
-  download is deleted. The verified apk is cached in `target/fixtures/downloads/`, so later runs need
+- Each apk is pinned by sha256 in `crates/xtask/src/main.rs`; a source whose bytes do not match is
+  passed over and its download deleted, and the command fails when no source yields the pinned bytes.
+  Each source gets one minute (`curl --max-time 60`, one retry within it), so a source that hangs
+  leaves the other time within CI's fixtures step. The verified apk is cached in `target/fixtures/downloads/`, so later runs need
   no network. `bin/busybox.static` is extracted with `tar` (no root, no `apk`), checked to be a
   little-endian ELF64 of the right `e_machine` with no `PT_INTERP` and no `PT_DYNAMIC`, then renamed
   into place.
