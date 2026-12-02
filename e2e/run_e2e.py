@@ -1297,7 +1297,7 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(
                     f"expected last_snapshot={snap.manifest_digest!r}, got {status.last_snapshot!r}"
                 )
-            if sb.resume() is not sb or sb.state == "stopped":
+            if sb.resume(wait_ready=True) is not sb or sb.state == "stopped":
                 raise AssertionError(f"handle failed to resume in place: {sb!r}")
             sb.pause()
             resumed = rvisor.Sandbox.resume(sb.id)

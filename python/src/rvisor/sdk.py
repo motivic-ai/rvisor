@@ -1079,7 +1079,7 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._info.is_missing or self.state == "stopped":
+        if self._info.is_missing or self.state.lower() == "stopped":
             return
         try:
             self.terminate()
