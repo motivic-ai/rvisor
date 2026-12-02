@@ -436,16 +436,13 @@ macro_rules! also_in_guest {
     };
 }
 
-// The switch's NXDOMAIN to query `q` and nothing else: a response to a standard query, not
-// truncated, with that id, that one question and no records. The only reply that means
-// "no such name".
+// The switch's NXDOMAIN to query `q`, byte for byte: that id, the flags it sets on a refusal
+// (`0x8183`), that one question and no records. The only reply that means "no such name".
 also_in_guest! {
     fn nxdomain(m: &[u8], q: &[u8]) -> bool {
         m.len() == q.len()
             && m[0..2] == q[0..2]
-            && m[2] & 0xfa == 0x80
-            && m[3] & 0x0f == 3
-            && m[4..12] == [0, 1, 0, 0, 0, 0, 0, 0]
+            && m[2..12] == [0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]
             && m[12..] == q[12..]
     }
 }
@@ -471,6 +468,8 @@ fn only_the_exact_nxdomain_reply_means_no_such_name() {
         ("not a response", altered(2, 0x01)),
         ("another opcode", altered(2, 0x89)),
         ("truncated", altered(2, 0x83)),
+        ("authoritative", altered(2, 0x85)),
+        ("a reserved bit set", altered(3, 0xc3)),
         ("SERVFAIL", altered(3, 0x82)),
         ("NOERROR", altered(3, 0x80)),
         ("no question", altered(5, 0)),
