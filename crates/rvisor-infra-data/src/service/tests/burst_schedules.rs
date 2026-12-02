@@ -111,6 +111,10 @@ fn admission_after_a_set_matches_the_reopened_wal() {
 }
 
 fn burst_adds(svc: &DataService, ids: &[u64]) -> Vec<StatusCode> {
+    burst_adds_for(svc, Caller::None, ids)
+}
+
+fn burst_adds_for(svc: &DataService, caller: Caller<'_>, ids: &[u64]) -> Vec<StatusCode> {
     let mut frames = Vec::new();
     for (stream, &oid) in (1..).zip(ids) {
         let mut w = BinWriter::new();
@@ -122,7 +126,7 @@ fn burst_adds(svc: &DataService, ids: &[u64]) -> Vec<StatusCode> {
         });
     }
     let mut replies = Vec::new();
-    svc.dispatch_durable_burst(1, Caller::None, &mut frames, &mut replies);
+    svc.dispatch_durable_burst(1, caller, &mut frames, &mut replies);
     replies
         .into_iter()
         .map(|(_, r)| r.map_or_else(|e| e.status_code(), |_| StatusCode::Ok))
@@ -388,5 +392,184 @@ fn failed_sync_leaves_both_near_limit_adds_at_the_applied_value() {
             i64::MAX - 1,
             i64::MAX - 1
         )
+    );
+}
+
+fn bounded_counter(node: &mut Node, mut req: CreateOrOpenReq, max: i64) -> u64 {
+    req.consistency = Consistency::Global;
+    req.max_val = Some(max);
+    node.client.create_or_open(&req).unwrap().object_id
+}
+
+#[test]
+fn bounded_add_rechecks_the_catalog_after_session_revocation() {
+    let dir = fresh_dir("burst-revoke");
+    let mut node = start(&dir.0);
+    let b = node.counter;
+    let job = JobId::new(0, 1);
+    let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
+    let a = bounded_counter(
+        &mut node,
+        CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid),
+        3,
+    );
+    let mut other = fixture_client(&node.srv);
+    let revoke = at_gate(node.srv.service(), b, move || {
+        other.session_open_fenced(60_000, job, 2)?;
+        Ok::<_, DataError>(other.counter_get(a, false).map_err(|e| e.status_code()))
+    });
+    let replies = node.pipelined_counter_adds([(b, 1), (a, 1), (a, 1)].into_iter());
+    let revoked = revoke.try_recv().unwrap().unwrap();
+    let live = node
+        .client
+        .counter_get(a, false)
+        .map_err(|e| e.status_code());
+    let before = node.log.last_index();
+    drop(node);
+    let mut node = start(&dir.0);
+    let reopened = node
+        .client
+        .counter_get(a, false)
+        .map_err(|e| e.status_code());
+    let after = node.log.last_index();
+    let absent = Err(StatusCode::NotFound);
+    assert_eq!((revoked, live, reopened), (absent, absent, absent));
+    assert_eq!((replies, after), (vec![Ok(1), absent, absent], before));
+}
+
+#[test]
+fn bounded_add_rechecks_shutdown_after_the_first_receipt() {
+    let dir = fresh_dir("burst-shutdown");
+    let mut node = start(&dir.0);
+    node.counter = bounded_counter(
+        &mut node,
+        CreateOrOpenReq::named(ObjectKind::Counter, "sync", "bounded"),
+        4,
+    );
+    let a = node.counter;
+    let svc = node.srv.service();
+    let log = &node.log;
+    let before = log.last_index();
+    log.set_bench_sync_delay(Duration::from_millis(300));
+    let (replies, appended) = thread::scope(|scope| {
+        let stop = scope.spawn(|| {
+            let appended = until(|| log.last_index() > before, PROGRESS);
+            svc.signal_shutdown();
+            appended
+        });
+        let replies = node.pipelined_counter_adds([(a, 1), (a, 1)].into_iter());
+        (replies, stop.join())
+    });
+    let entry = svc.lookup_object_unchecked(a).unwrap();
+    let PrimitiveBody::Counter(counter) = &entry.body else {
+        unreachable!()
+    };
+    let live = counter.get();
+    let reopened = node.counter_after_restart(&dir.0);
+    assert!(appended.unwrap());
+    assert_eq!(
+        (replies, live, reopened),
+        (vec![Ok(1), Err(StatusCode::Draining)], 1, 1)
+    );
+}
+
+#[test]
+fn bounded_add_rechecks_the_callers_grant() {
+    use rvisor_protocol::{Attempt, DATA_GRANT_OP_BIT1, DataGrant, DataGrantEntry, PlacementEpoch};
+
+    let dir = fresh_dir("burst-grant");
+    let clock = Arc::new(crate::ManualClock::new(1000));
+    let mut node = start_with(&dir.0, DataServiceConfig::default(), clock.clone());
+    let b = node.counter;
+    let a = bounded_counter(
+        &mut node,
+        CreateOrOpenReq::named(ObjectKind::Counter, "sync", "bounded"),
+        3,
+    );
+    let grant = JobGrant::new(DataGrant {
+        kid: 1,
+        job_id: JobId::new(0, 1),
+        incarnation: 1,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        worker_id: 1,
+        not_after_unix_ms: 1000,
+        ephemeral_kinds: 0,
+        audience: "data".into(),
+        namespace: "sync".into(),
+        holder: "spiffe://test/worker".into(),
+        entries: [b, a]
+            .map(|id| DataGrantEntry::new(id, ObjectKind::Counter as u8, DATA_GRANT_OP_BIT1))
+            .to_vec(),
+    });
+    let svc = node.srv.service();
+    let expire = at_gate(svc, b, move || clock.advance_ms(1));
+    let replies = burst_adds_for(svc, Caller::Job(&grant), &[b, a, a]);
+    expire.try_recv().unwrap();
+    node.counter = a;
+    let live = node.counter();
+    let reopened = node.counter_after_restart(&dir.0);
+    assert_eq!(
+        (replies, live, reopened),
+        (
+            vec![
+                StatusCode::Ok,
+                StatusCode::Unauthorized,
+                StatusCode::Unauthorized
+            ],
+            0,
+            0
+        )
+    );
+}
+
+#[test]
+fn gate_wait_excludes_another_objects_apply() {
+    let dir = fresh_dir("burst-timing");
+    let cfg = DataServiceConfig {
+        time_durable_writes: true,
+        ..Default::default()
+    };
+    let mut node = start_with(&dir.0, cfg, Arc::new(SystemClock::new()));
+    let a = node.counter;
+    let b = node
+        .client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b"))
+        .unwrap()
+        .object_id;
+    let svc = node.srv.service();
+    let a_entry = svc.lookup_object_unchecked(a).unwrap();
+    let b_entry = svc.lookup_object_unchecked(b).unwrap();
+    let before = svc.durable_timing();
+    let synced = node.log.synced_token();
+    let (parked, held, entered, done, replies) = thread::scope(|scope| {
+        let gate = b_entry.durable_gate.lock().unwrap();
+        let pause = Pause::install(svc, move |id, _| id == b);
+        let writer = scope.spawn(|| burst_adds(svc, &[a, b]));
+        let parked = pause.reached(1);
+        let queue = a_entry.pending_applies.inner.try_lock().ok();
+        let held = queue.is_some();
+        drop(pause);
+        let entered = until(
+            || {
+                svc.durable_timing().gate_waits == before.gate_waits + 2
+                    && node.log.synced_token() > synced
+            },
+            PROGRESS,
+        );
+        drop(gate);
+        thread::sleep(Duration::from_millis(250));
+        drop(queue);
+        let done = finished_in_time(svc, || writer.is_finished());
+        (parked, held, entered, done, writer.join())
+    });
+    let after = svc.durable_timing();
+    let wait = Duration::from_nanos(after.gate_wait_ns - before.gate_wait_ns);
+    assert!(parked && held && entered && done);
+    assert_eq!(replies.unwrap(), [StatusCode::Ok; 2]);
+    assert_eq!(after.gate_waits - before.gate_waits, 2);
+    assert!(
+        !wait.is_zero() && wait < Duration::from_millis(125),
+        "gate wait {wait:?}"
     );
 }

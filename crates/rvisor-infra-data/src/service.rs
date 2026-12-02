@@ -956,6 +956,7 @@ pub(crate) struct BufferedBurstFrame {
 enum BurstOpAction {
     CounterAdd {
         delta: i64,
+        payload: Vec<u8>,
     },
     DictPut {
         pairs: Vec<(Vec<u8>, StoredValue)>,
@@ -2556,13 +2557,26 @@ impl DataService {
         self.log.is_replicated()
     }
 
+    fn timed_gate_wait<T>(&self, lock: impl FnOnce() -> T) -> T {
+        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let result = lock();
+        if let Some(started) = started {
+            self.durable_timing
+                .gate_wait_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn lock_gate<'a>(&self, entry: &'a ObjectEntry) -> MutexGuard<'a, DurableGate> {
+        self.timed_gate_wait(|| entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn durable_gate<'a>(
         &self,
         entry: &'a ObjectEntry,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
-        self.durable_gate_with(entry, || {
-            entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner())
-        })
+        self.durable_gate_with(entry, || self.lock_gate(entry))
     }
 
     fn durable_gate_with<'a>(
@@ -2570,18 +2584,12 @@ impl DataService {
         entry: &'a ObjectEntry,
         lock: impl FnOnce() -> MutexGuard<'a, DurableGate>,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
-        let started = self.cfg.time_durable_writes.then(|| {
+        if self.cfg.time_durable_writes {
             self.durable_timing
                 .gate_waits
                 .fetch_add(1, Ordering::Relaxed);
-            Instant::now()
-        });
-        let mut gate = lock();
-        if let Some(started) = started {
-            self.durable_timing
-                .gate_wait_ns
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        let mut gate = lock();
         if self.is_shutdown() {
             return Err(DataError::Draining("service is shutting down".into()));
         }
@@ -3693,65 +3701,61 @@ impl DataService {
         let mut max_sync_tok = 0u64;
         let mut sync_resp_writer = BinWriter::with_capacity(1024);
 
+        let mut dispatch_sync = |slot_idx: usize, payload| {
+            let hdr = headers[slot_idx];
+            let (res, _) = self.dispatch_frame_for_caller(
+                conn_id,
+                caller,
+                hdr.opcode,
+                hdr.flags,
+                hdr.stream_id,
+                payload,
+                &mut sync_resp_writer,
+            );
+            let outcome = res.map(|()| sync_resp_writer.as_slice().to_vec());
+            shared_outputs.lock().unwrap_or_else(|e| e.into_inner())[slot_idx] = Some(outcome);
+        };
         for (slot_idx, frame) in frames.drain(..).enumerate() {
-            match self.prepare_burst_frame(caller, slot_idx, frame) {
+            let prepared = self.prepare_burst_frame(caller, slot_idx, frame);
+            if pending_run.first().is_some_and(|first| match &prepared {
                 BurstPrepareResult::Pipelineable(item) => {
-                    if !pending_run.is_empty()
-                        && pending_run[0].entry.meta.object_id != item.entry.meta.object_id
-                    {
-                        self.enqueue_same_object_burst_run(
-                            std::mem::take(&mut pending_run),
-                            &shared_outputs,
-                            &mut pending_drains,
-                            &mut max_sync_tok,
-                        );
-                    }
-                    pending_run.push(item);
+                    first.entry.meta.object_id != item.entry.meta.object_id
                 }
+                BurstPrepareResult::FallbackSync(_) => true,
+                BurstPrepareResult::ImmediateErr(..) => false,
+            }) {
+                self.enqueue_same_object_burst_run(
+                    std::mem::take(&mut pending_run),
+                    &shared_outputs,
+                    &mut pending_drains,
+                    &mut max_sync_tok,
+                    &mut dispatch_sync,
+                );
+            }
+            match prepared {
+                BurstPrepareResult::Pipelineable(item) => pending_run.push(item),
                 BurstPrepareResult::ImmediateErr(_hdr, err) => {
                     shared_outputs.lock().unwrap_or_else(|e| e.into_inner())[slot_idx] =
                         Some(Err(err));
                 }
-                BurstPrepareResult::FallbackSync(sync_frame) => {
-                    // Strict ordering barrier: flush and commit all prior enqueued burst ops
-                    // BEFORE running a conditional/bounded/remote/non-durable op!
-                    if !pending_run.is_empty() {
-                        self.enqueue_same_object_burst_run(
-                            std::mem::take(&mut pending_run),
-                            &shared_outputs,
-                            &mut pending_drains,
-                            &mut max_sync_tok,
-                        );
-                    }
+                BurstPrepareResult::FallbackSync(frame) => {
                     self.commit_burst_drains(
                         &mut pending_drains,
                         &mut max_sync_tok,
                         &shared_outputs,
                     );
-                    let (res, _recycled) = self.dispatch_frame_for_caller(
-                        conn_id,
-                        caller,
-                        sync_frame.hdr.opcode,
-                        sync_frame.hdr.flags,
-                        sync_frame.hdr.stream_id,
-                        sync_frame.payload,
-                        &mut sync_resp_writer,
-                    );
-                    let outcome = res.map(|()| sync_resp_writer.as_slice().to_vec());
-                    shared_outputs.lock().unwrap_or_else(|e| e.into_inner())[slot_idx] =
-                        Some(outcome);
+                    dispatch_sync(slot_idx, frame.payload);
                 }
             }
         }
 
-        if !pending_run.is_empty() {
-            self.enqueue_same_object_burst_run(
-                pending_run,
-                &shared_outputs,
-                &mut pending_drains,
-                &mut max_sync_tok,
-            );
-        }
+        self.enqueue_same_object_burst_run(
+            pending_run,
+            &shared_outputs,
+            &mut pending_drains,
+            &mut max_sync_tok,
+            &mut dispatch_sync,
+        );
         self.commit_burst_drains(&mut pending_drains, &mut max_sync_tok, &shared_outputs);
 
         let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
@@ -3805,7 +3809,10 @@ impl DataService {
                 BurstPrepareResult::Pipelineable(PreparedBurstItem {
                     slot_idx,
                     entry,
-                    action: BurstOpAction::CounterAdd { delta },
+                    action: BurstOpAction::CounterAdd {
+                        delta,
+                        payload: frame.payload,
+                    },
                 })
             }
             Opcode::DictPut => {
@@ -3987,7 +3994,7 @@ impl DataService {
     ) -> Result<MutexGuard<'e, DurableGate>, DataError> {
         self.durable_gate_with(entry, || {
             if !pending_drains.is_empty() {
-                match entry.durable_gate.try_lock() {
+                match self.timed_gate_wait(|| entry.durable_gate.try_lock()) {
                     Ok(gate) => return gate,
                     Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
@@ -3996,60 +4003,17 @@ impl DataService {
                     }
                 }
             }
-            entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner())
+            self.lock_gate(entry)
         })
-    }
-
-    fn prepare_burst_run_under_gate<'e>(
-        &self,
-        entry: &'e Arc<ObjectEntry>,
-        run: &mut Vec<PreparedBurstItem>,
-        pending_drains: &mut Vec<PendingBurstDrain<'_>>,
-        max_sync_tok: &mut u64,
-        outputs: &SharedBurstOutputs,
-    ) -> Result<Option<MutexGuard<'e, DurableGate>>, DataError> {
-        // A queue reserves sequence numbers while encoding. Dict and ring encoding
-        // only needs the frame, so keep it outside their gates.
-        let counter = match &entry.body {
-            PrimitiveBody::Queue(_) => {
-                return self
-                    .burst_gate(entry, pending_drains, max_sync_tok, outputs)
-                    .map(Some);
-            }
-            PrimitiveBody::Counter(counter) => counter,
-            _ => return Ok(None),
-        };
-        let mut gate = self.burst_gate(entry, pending_drains, max_sync_tok, outputs)?;
-        let pending = entry.pending_applies.pending_count();
-        // All frames met the delta cap. At 64 frames per slot and at most 65536
-        // slots including this one, their combined magnitude is at most 2^58.
-        if counter.is_safe_to_pipeline_add_with_pending(0, pending) {
-            return Ok(Some(gate));
-        }
-        if !pending_drains.is_empty() {
-            drop(gate);
-            self.commit_burst_drains(pending_drains, max_sync_tok, outputs);
-            gate = self.durable_gate(entry)?;
-        }
-        for item in run.drain(..) {
-            let BurstOpAction::CounterAdd { delta } = item.action else {
-                unreachable!()
-            };
-            let wal = encode_counter_add_wal(entry.meta.object_id, delta);
-            let reply = self
-                .serial_counter_add(entry, &mut gate, counter, delta, &wal)
-                .map(|value| value.to_le_bytes().to_vec());
-            outputs.lock().unwrap_or_else(|e| e.into_inner())[item.slot_idx] = Some(reply);
-        }
-        Ok(None)
     }
 
     fn enqueue_same_object_burst_run<'a>(
         &'a self,
-        mut run: Vec<PreparedBurstItem>,
+        run: Vec<PreparedBurstItem>,
         shared_outputs: &SharedBurstOutputs,
         pending_drains: &mut Vec<PendingBurstDrain<'a>>,
         max_sync_tok: &mut u64,
+        dispatch_sync: &mut impl FnMut(usize, Vec<u8>),
     ) {
         if run.is_empty() {
             return;
@@ -4092,27 +4056,43 @@ impl DataService {
             },
         }
 
-        let maybe_gate = match self.prepare_burst_run_under_gate(
-            &entry,
-            &mut run,
-            pending_drains,
-            max_sync_tok,
-            shared_outputs,
+        let slot_indices: Vec<_> = run.iter().map(|item| item.slot_idx).collect();
+        let mut acquire_gate =
+            || match self.burst_gate(&entry, pending_drains, max_sync_tok, shared_outputs) {
+                Ok(gate) => Some(gate),
+                Err(err) => {
+                    let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
+                    for &idx in &slot_indices {
+                        outs[idx] = Some(Err(err.clone()));
+                    }
+                    None
+                }
+            };
+        // Queues reserve sequence numbers during encoding. Dicts and rings encode outside the gate.
+        let mut maybe_gate = None;
+        if matches!(
+            entry.body,
+            PrimitiveBody::Counter(_) | PrimitiveBody::Queue(_)
         ) {
-            Ok(gate) => gate,
-            Err(err) => {
-                let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(gate) = acquire_gate() else { return };
+            // All deltas met the cap. At 64 frames per slot and at most 65536 slots
+            // including this one, their combined magnitude is at most 2^58.
+            if let PrimitiveBody::Counter(counter) = &entry.body
+                && !counter
+                    .is_safe_to_pipeline_add_with_pending(0, entry.pending_applies.pending_count())
+            {
+                drop(gate);
+                self.commit_burst_drains(pending_drains, max_sync_tok, shared_outputs);
                 for item in run {
-                    outs[item.slot_idx] = Some(Err(err.clone()));
+                    let BurstOpAction::CounterAdd { payload, .. } = item.action else {
+                        unreachable!()
+                    };
+                    dispatch_sync(item.slot_idx, payload);
                 }
                 return;
             }
-        };
-        if run.is_empty() {
-            return;
+            maybe_gate = Some(gate);
         }
-        let slot_indices: Vec<usize> = run.iter().map(|item| item.slot_idx).collect();
-
         let mut wal_payloads = Vec::with_capacity(if entry.meta.kind == ObjectKind::Counter {
             1
         } else {
@@ -4128,7 +4108,7 @@ impl DataService {
 
         for item in run {
             match item.action {
-                BurstOpAction::CounterAdd { delta } => {
+                BurstOpAction::CounterAdd { delta, .. } => {
                     apply_tasks.push(ApplyTask::CounterAdd {
                         slot_idx: item.slot_idx,
                         delta,
@@ -4291,18 +4271,8 @@ impl DataService {
             }
         }
 
-        let _gate = match maybe_gate {
-            Some(g) => g,
-            None => match self.burst_gate(&entry, pending_drains, max_sync_tok, shared_outputs) {
-                Ok(gate) => gate,
-                Err(err) => {
-                    let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
-                    for idx in slot_indices {
-                        outs[idx] = Some(Err(err.clone()));
-                    }
-                    return;
-                }
-            },
+        let Some(_gate) = maybe_gate.or_else(acquire_gate) else {
+            return;
         };
         if let Err(err) = self.ensure_object_logged(&entry) {
             drop(_gate);
@@ -7017,25 +6987,6 @@ impl DataService {
     // Counter (0x04xx)
     // -----------------------------------------------------------------------
 
-    fn serial_counter_add(
-        &self,
-        entry: &Arc<ObjectEntry>,
-        gate: &mut DurableGate,
-        counter: &CounterObject,
-        delta: i64,
-        wal: &[u8],
-    ) -> Result<i64, DataError> {
-        entry.pending_applies.wait_empty(self)?;
-        counter.validate_add(delta)?;
-        self.ensure_object_logged(entry)?;
-        self.commit_serial(entry, gate, wal, move |body| {
-            let PrimitiveBody::Counter(counter) = body else {
-                unreachable!()
-            };
-            counter.add(delta)
-        })?
-    }
-
     fn handle_counter_add(
         &self,
         caller: Caller<'_>,
@@ -7089,7 +7040,15 @@ impl DataService {
                 )?;
                 self.finish_pipelined_commit(&entry, enqueued)??
             } else {
-                self.serial_counter_add(&entry, &mut gate, counter, delta, &wal)?
+                entry.pending_applies.wait_empty(self)?;
+                counter.validate_add(delta)?;
+                self.ensure_object_logged(&entry)?;
+                self.commit_serial(&entry, &mut gate, &wal, move |body| {
+                    let PrimitiveBody::Counter(counter) = body else {
+                        unreachable!()
+                    };
+                    counter.add(delta)
+                })??
             }
         } else {
             counter.add(delta)?
@@ -9302,13 +9261,21 @@ mod tests {
     }
 
     fn start(dir: &Path) -> Node {
+        start_with(
+            dir,
+            DataServiceConfig::default(),
+            Arc::new(SystemClock::new()),
+        )
+    }
+
+    fn start_with(dir: &Path, cfg: DataServiceConfig, clock: Arc<dyn Clock>) -> Node {
         let log =
             Arc::new(LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
         let svc = DataService::open(
-            DataServiceConfig::default(),
+            cfg,
             Arc::clone(&log) as Arc<dyn DataLog>,
             Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
+            clock,
         )
         .unwrap();
         let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(svc))
