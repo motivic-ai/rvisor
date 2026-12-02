@@ -3412,6 +3412,37 @@ mod tests {
     }
 
     #[test]
+    fn a_record_of_an_earlier_presence_version_is_not_recovered() {
+        let dir = TempDir::new("old-presence");
+        let data: Vec<u8> = (0..2 * UNIT).map(|i| (i * 13 + i / 509) as u8).collect();
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &data).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open =
+            || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+        let job = JobId::new(1, 30);
+
+        let cache = open();
+        drop(cache.resolve(job, blob, 0, 4096).unwrap());
+        let file = cache.blob_file_path(&blob).unwrap();
+        let record = cache.presence_file_path(&blob).unwrap();
+        drop(cache);
+        // What a version 1 cache can have left: its record, and other bytes of the same length.
+        let old = PresenceRecord::decode(&fs::read(&record).unwrap()).unwrap();
+        fs::write(&record, old.encode_as(1)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, vec![0; data.len()]).unwrap();
+
+        let cache = open();
+        assert_eq!(cache.stats().recovered_blobs, 0);
+        let again = cache.resolve(job, blob, 0, 4096).unwrap();
+        assert!(read(&again.file, 0, 2 * UNIT) == data);
+    }
+
+    #[test]
     fn by_default_a_blob_is_one_upstream_read_that_ends_at_its_length() {
         let dir = TempDir::new("default-fill");
         let len = 3 * UNIT + 4096;
