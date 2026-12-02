@@ -69,6 +69,14 @@ pub enum MachineExit {
         /// Fatal exit or platform error observed on that vCPU.
         exit: FatalExit,
     },
+    /// A device thread got a platform error from guest memory: the guest handed the device a
+    /// buffer, or put a queue, in a page the host could not supply.
+    DeviceError {
+        /// Zero-based index of the device's virtio-mmio slot.
+        device: u32,
+        /// The platform error.
+        error: PlatformError,
+    },
 }
 
 /// Exit counters observed by vCPU threads on a Vivid [`Machine`].
@@ -132,9 +140,10 @@ impl From<File> for Mapped {
 /// there; `resolve` may supply more than it was asked for. It must return.
 ///
 /// If it fails, or returns without supplying the page, the page stays inaccessible. A vCPU
-/// that touches it ends the machine with a platform error. A monitor or device thread that
-/// touches it, through [`Machine::read_guest_memory`] or a buffer the guest handed a device,
-/// is killed by `SIGSEGV`, and the process with it. Retry what can be retried inside it.
+/// that touches it ends the machine with [`MachineExit::Error`], and a device thread that
+/// touches it, through a buffer the guest handed a device, ends it with
+/// [`MachineExit::DeviceError`]. [`Machine::read_guest_memory`] returns the platform error
+/// for it and the machine runs on. Retry what can be retried inside it.
 /// Needs kernel-mode `userfaultfd` on the host.
 ///
 /// Pages can also be supplied before the guest touches them, from any thread, through
@@ -778,12 +787,13 @@ fn drain_console(
     transport.is_active()
 }
 
+/// Returns the platform error a device event got from guest memory, if that ended the loop.
 fn run_device_loop(
     dev: &MmioDeviceSlot,
     control: &RunControl,
     mem: &GuestMemory,
     console_output: &ConsoleOutput,
-) {
+) -> Option<PlatformError> {
     loop {
         match control.lifecycle() {
             Lifecycle::Ended => break,
@@ -809,7 +819,7 @@ fn run_device_loop(
             Lifecycle::Running => {}
         }
 
-        let more = {
+        let (more, failed) = {
             let mut transport = lock_unpoison(&dev.transport);
             let queue_count = transport.queues().len();
             let mut more = false;
@@ -830,13 +840,17 @@ fn run_device_loop(
             {
                 more = true;
             }
-            more
+            (more, transport.take_host_error())
         };
+        if failed.is_some() {
+            return failed;
+        }
 
         if more && control.lifecycle() != Lifecycle::Ended {
             let _ = dev.notify.signal();
         }
     }
+    None
 }
 
 fn agent_channel_poll_state(
@@ -870,12 +884,13 @@ fn agent_channel_poll_state(
     (false, events)
 }
 
+/// Returns the platform error a device event got from guest memory, if that ended the loop.
 fn run_agent_channel_loop(
     dev: &MmioDeviceSlot,
     agent_sock: &AgentSocket,
     control: &RunControl,
     mem: &GuestMemory,
-) {
+) -> Option<PlatformError> {
     loop {
         match control.lifecycle() {
             Lifecycle::Ended => break,
@@ -923,24 +938,37 @@ fn run_agent_channel_loop(
             Lifecycle::Running => {}
         }
 
-        let more = {
+        let (more, failed) = {
             let mut transport = lock_unpoison(&dev.transport);
-            transport.host_event(mem, &dev.irq)
+            (
+                transport.host_event(mem, &dev.irq),
+                transport.take_host_error(),
+            )
         };
+        if failed.is_some() {
+            return failed;
+        }
         if more && control.lifecycle() != Lifecycle::Ended {
             let _ = dev.notify.signal();
         }
     }
+    None
 }
 
 fn device_loop<A: VividArch>(shared: Arc<SharedState<A>>, slot_idx: usize) {
     let Some(dev) = shared.devices.get(slot_idx) else {
         return;
     };
-    if let Some(agent_sock) = &dev.agent_socket {
-        run_agent_channel_loop(dev, agent_sock, &shared.control, &shared.mem);
+    let failed = if let Some(agent_sock) = &dev.agent_socket {
+        run_agent_channel_loop(dev, agent_sock, &shared.control, &shared.mem)
     } else {
-        run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output);
+        run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output)
+    };
+    if let Some(error) = failed {
+        shared.request_end(MachineExit::DeviceError {
+            device: slot_idx as u32,
+            error,
+        });
     }
 }
 
@@ -1978,8 +2006,9 @@ impl<A: private::VividArch> Machine<A> {
     ///
     /// If the resolver `R` returns an error (or returns `Ok(())` without supplying the faulting
     /// page), that page becomes inaccessible: a vCPU touching it ends the machine with
-    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], while a monitor or device thread
-    /// touching it takes `SIGSEGV`.
+    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], a device thread touching it
+    /// ends the machine with [`MachineExit::DeviceError`], and [`Machine::read_guest_memory`]
+    /// returns the platform error.
     ///
     /// The cause of a failure does not come back through this API: an error from `prepare` is
     /// returned as [`Error::Io`] with its kind only, and an error from the resolver shows only
@@ -2922,7 +2951,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),
@@ -3196,7 +3227,9 @@ mod tests {
             let ctrl_t = Arc::clone(&f.control);
             let mem_t = Arc::clone(&f.mem);
             let out_t = f.output.clone();
-            let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+            let worker = thread::spawn(move || {
+                run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+            });
             let _dev_guard = DeviceLoopGuard {
                 control: Arc::clone(&f.control),
                 dev: Arc::clone(&f.dev),
@@ -3266,7 +3299,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),
@@ -3433,7 +3468,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),
