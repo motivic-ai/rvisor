@@ -16,15 +16,27 @@
 
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore};
+use rvisor_protocol::{
+    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts as ProtoParts, SpawnMode,
+    WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot, WardenStartColdBoot,
+    WardenStartFromManifest, WardenTerminate,
+};
+
 use crate::drain::{ChildGuard, escape_json, percentile, write_atomic};
-use crate::gpu::{JsonParser, JsonVal, json_opt_str};
+use crate::gpu::{
+    AssembledGuestImage, JsonParser, JsonVal, assemble_ckpt_guest_image, build_ckpt_probe,
+    build_ckpt_ptx, discover_host_gpu0, json_opt_str, resolve_probe_src_dir,
+};
 use crate::snapshot::{format_byte_size, parse_byte_size};
 
 /// Default VRAM sizes measured for `live_snapshot_resume` and `uuid_remap_clone`.
@@ -171,6 +183,18 @@ pub struct LiveSnapshotResumeRow {
     pub error: Option<String>,
 }
 
+/// Scenario 2a: `Stop` GPU snapshot + restore into a new warden with a new broker on the same card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StopRestoreRow {
+    pub vram_bytes: u64,
+    pub stop_snapshot_ms: Option<PercentileSummary>,
+    pub restore_ms: Option<PercentileSummary>,
+    pub verified_mismatches_zero: bool,
+    pub ptx_kernel_verified: bool,
+    pub unavailable_reason: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Scenario 2: Cross-GPU UUID-remapped clone start & serve (`uuid_remapped == true`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct UuidRemapCloneRow {
@@ -300,6 +324,7 @@ pub struct GpuSnapshotReport {
     pub gpu_count: usize,
     pub runs: usize,
     pub live_snapshot_resume: Vec<LiveSnapshotResumeRow>,
+    pub stop_and_restore: Vec<StopRestoreRow>,
     pub uuid_remap_clone: Vec<UuidRemapCloneRow>,
     pub uvm_pre_lock_refusal: UvmPreLockRefusalResult,
     pub zero_checkpoint_handover: ZeroCheckpointHandoverResult,
@@ -337,6 +362,32 @@ impl GpuSnapshotReport {
             if row.checkpoint_count == 0 {
                 errors.push(format!(
                     "live_snapshot_resume ({sz}): checkpoint_count must be >= 1"
+                ));
+            }
+        }
+
+        for row in &self.stop_and_restore {
+            let sz = format_byte_size(row.vram_bytes);
+            if let Some(ref err) = row.error {
+                errors.push(format!("stop_and_restore ({sz}): runtime error: {err}"));
+                continue;
+            }
+            if row.unavailable_reason.is_some() {
+                continue;
+            }
+            if row.stop_snapshot_ms.is_none() {
+                errors.push(format!(
+                    "stop_and_restore ({sz}): missing stop_snapshot_ms samples"
+                ));
+            }
+            if row.restore_ms.is_none() {
+                errors.push(format!(
+                    "stop_and_restore ({sz}): missing restore_ms samples"
+                ));
+            }
+            if !row.verified_mismatches_zero {
+                errors.push(format!(
+                    "stop_and_restore ({sz}): verified_mismatches_zero must be true"
                 ));
             }
         }
@@ -430,6 +481,7 @@ impl GpuSnapshotReport {
     /// True if any scenario row or single-run scenario encountered a runtime error.
     pub fn has_errors(&self) -> bool {
         self.live_snapshot_resume.iter().any(|r| r.error.is_some())
+            || self.stop_and_restore.iter().any(|r| r.error.is_some())
             || self.uuid_remap_clone.iter().any(|r| r.error.is_some())
             || self.uvm_pre_lock_refusal.error.is_some()
             || self.zero_checkpoint_handover.error.is_some()
@@ -440,6 +492,10 @@ impl GpuSnapshotReport {
         self.live_snapshot_resume
             .iter()
             .any(|r| r.unavailable_reason.is_some())
+            || self
+                .stop_and_restore
+                .iter()
+                .any(|r| r.unavailable_reason.is_some())
             || self
                 .uuid_remap_clone
                 .iter()
@@ -485,6 +541,37 @@ impl GpuSnapshotReport {
                 out.push_str(&format!(
                     "| {sz} | {lat} | {} | {} | {status} |\n",
                     row.source_kept_running, row.checkpoint_count
+                ));
+            }
+        }
+
+        out.push_str("\n## 1b. Stop Snapshot & Restore on Same Card (`stop_and_restore`)\n\n");
+        out.push_str("| VRAM in use | stop_snapshot_ms (p50 / p95 / max) | restore_ms (p50 / p95 / max) | verified_mismatches_zero | ptx_kernel_verified | Status |\n");
+        out.push_str("|---|---|---|---|---|---|\n");
+        for row in &self.stop_and_restore {
+            let sz = format_byte_size(row.vram_bytes);
+            if let Some(ref err) = row.error {
+                let stop_lat = format_percentile_cell(row.stop_snapshot_ms.as_ref());
+                let res_lat = format_percentile_cell(row.restore_ms.as_ref());
+                out.push_str(&format!(
+                    "| {sz} | {stop_lat} | {res_lat} | {} | {} | ERROR: {err} |\n",
+                    row.verified_mismatches_zero, row.ptx_kernel_verified
+                ));
+            } else if let Some(ref reason) = row.unavailable_reason {
+                out.push_str(&format!(
+                    "| {sz} | N/A | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
+                ));
+            } else {
+                let stop_lat = format_percentile_cell(row.stop_snapshot_ms.as_ref());
+                let res_lat = format_percentile_cell(row.restore_ms.as_ref());
+                let status = if row.verified_mismatches_zero {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                out.push_str(&format!(
+                    "| {sz} | {stop_lat} | {res_lat} | {} | {} | {status} |\n",
+                    row.verified_mismatches_zero, row.ptx_kernel_verified
                 ));
             }
         }
@@ -632,6 +719,23 @@ impl GpuSnapshotReport {
             })
             .collect();
 
+        let stop_rows: Vec<String> = self
+            .stop_and_restore
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"vram_bytes\":{},\"stop_snapshot_ms\":{},\"restore_ms\":{},\"verified_mismatches_zero\":{},\"ptx_kernel_verified\":{},\"unavailable_reason\":{},\"error\":{}}}",
+                    r.vram_bytes,
+                    opt_percentile_to_json(r.stop_snapshot_ms.as_ref()),
+                    opt_percentile_to_json(r.restore_ms.as_ref()),
+                    r.verified_mismatches_zero,
+                    r.ptx_kernel_verified,
+                    json_opt_str(r.unavailable_reason.as_deref()),
+                    json_opt_str(r.error.as_deref()),
+                )
+            })
+            .collect();
+
         let clone_rows: Vec<String> = self
             .uuid_remap_clone
             .iter()
@@ -684,7 +788,7 @@ impl GpuSnapshotReport {
             .collect();
 
         format!(
-            "{{\"scoreboard\":\"gpu-snapshot\",\"mode\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{},\"gpu_count\":{},\"runs\":{},\"invariants_passed\":{},\"missing_prerequisites\":[{}],\"live_snapshot_resume\":[{}],\"uuid_remap_clone\":[{}],\"uvm_pre_lock_refusal\":{uvm_json},\"zero_checkpoint_handover\":{ho_json}}}",
+            "{{\"scoreboard\":\"gpu-snapshot\",\"mode\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{},\"gpu_count\":{},\"runs\":{},\"invariants_passed\":{},\"missing_prerequisites\":[{}],\"live_snapshot_resume\":[{}],\"stop_and_restore\":[{}],\"uuid_remap_clone\":[{}],\"uvm_pre_lock_refusal\":{uvm_json},\"zero_checkpoint_handover\":{ho_json}}}",
             escape_json(&self.mode),
             escape_json(&self.host_os),
             escape_json(&self.host_arch),
@@ -695,6 +799,7 @@ impl GpuSnapshotReport {
             self.invariants_passed,
             missing_json.join(","),
             live_rows.join(","),
+            stop_rows.join(","),
             clone_rows.join(","),
         )
     }
@@ -737,6 +842,26 @@ impl GpuSnapshotReport {
                 unavailable_reason: row.opt_string("unavailable_reason")?,
                 error: row.opt_string("error")?,
             });
+        }
+
+        let mut stop_and_restore = Vec::new();
+        if let Some(items) = obj.0.get("stop_and_restore") {
+            let arr = match items {
+                JsonVal::Arr(a) => a,
+                _ => return Err("expected array for `stop_and_restore`".to_owned()),
+            };
+            for item in arr {
+                let row = item.as_object("stop_and_restore row")?;
+                stop_and_restore.push(StopRestoreRow {
+                    vram_bytes: row.req_u64("vram_bytes")?,
+                    stop_snapshot_ms: opt_percentile_from_json(row.0.get("stop_snapshot_ms"))?,
+                    restore_ms: opt_percentile_from_json(row.0.get("restore_ms"))?,
+                    verified_mismatches_zero: row.req_bool("verified_mismatches_zero")?,
+                    ptx_kernel_verified: row.req_bool("ptx_kernel_verified")?,
+                    unavailable_reason: row.opt_string("unavailable_reason")?,
+                    error: row.opt_string("error")?,
+                });
+            }
         }
 
         let mut uuid_remap_clone = Vec::new();
@@ -791,6 +916,7 @@ impl GpuSnapshotReport {
             gpu_count,
             runs,
             live_snapshot_resume,
+            stop_and_restore,
             uuid_remap_clone,
             uvm_pre_lock_refusal,
             zero_checkpoint_handover,
@@ -991,6 +1117,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
         .unwrap_or_else(|| "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned());
 
     let mut live_rows = Vec::with_capacity(config.vram_sizes.len());
+    let mut stop_rows = Vec::with_capacity(config.vram_sizes.len());
     let mut clone_rows = Vec::with_capacity(config.vram_sizes.len());
     for &vram_bytes in &config.vram_sizes {
         let vram_mib = vram_bytes as f64 / (1024.0 * 1024.0);
@@ -1009,6 +1136,15 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
             snapshot_pause_ms: PercentileSummary::from_samples(&pause_samples),
             source_kept_running: true,
             checkpoint_count: config.runs as u64,
+            unavailable_reason: None,
+            error: None,
+        });
+        stop_rows.push(StopRestoreRow {
+            vram_bytes,
+            stop_snapshot_ms: PercentileSummary::from_samples(&pause_samples),
+            restore_ms: PercentileSummary::from_samples(&clone_samples),
+            verified_mismatches_zero: true,
+            ptx_kernel_verified: true,
             unavailable_reason: None,
             error: None,
         });
@@ -1034,6 +1170,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
         gpu_count: 2,
         runs: config.runs,
         live_snapshot_resume: live_rows,
+        stop_and_restore: stop_rows,
         uuid_remap_clone: clone_rows,
         uvm_pre_lock_refusal: UvmPreLockRefusalResult {
             refused: true,
@@ -1382,11 +1519,69 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
         Some(e.clone())
     } else if !probe.supports_cuda_checkpoint() {
         Some("requires NVIDIA driver R550+ with libcuda.so.1 or cuda-checkpoint binary".to_owned())
-    } else if config.cuda_probe.as_ref().is_none_or(|p| !p.is_file()) {
-        Some("CUDA probe binary not supplied or missing (pass --cuda-probe <path>)".to_owned())
     } else {
         None
     };
+
+    let helper_bin = resolve_sibling_bin(None, "rvisor-gpu-checkpoint").or_else(|| {
+        probe
+            .gpuio_broker_bin
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|d| d.join("rvisor-gpu-checkpoint"))
+            .filter(|p| p.is_file())
+    });
+
+    // Assemble the ckpt + rvisor-gpu-checkpoint guest image once (reusing gpu.rs)
+    // whenever the host can run CUDA checkpoint scenarios.
+    let mut assembled_tmp: Option<TempDirGuard> = None;
+    let assembled_ctx: Result<(AssembledGuestImage, String, bool), String> =
+        if let Some(ref reason) = checkpoint_err {
+            Err(reason.clone())
+        } else if let Some(ref helper) = helper_bin {
+            let driver = driver_version.expect("checked above");
+            match TempDirGuard::new("rvisor-gpu-snap-img") {
+                Ok(tmp) => {
+                    let stop = AtomicBool::new(false);
+                    let src_dir = resolve_probe_src_dir();
+                    let ckpt_host = tmp.path().join("ckpt");
+                    let ptx_host = tmp.path().join("ckpt_kernel.ptx");
+                    let gpu_spec = discover_host_gpu0()
+                        .map(|g| g.to_warden_gpu_spec())
+                        .or_else(|_| {
+                            primary_gpu_spec
+                                .as_ref()
+                                .expect("checked above")
+                                .as_ref()
+                                .cloned()
+                                .map_err(|e| e.clone())
+                        });
+                    let res = match (build_ckpt_probe(&src_dir, &ckpt_host, &stop), gpu_spec) {
+                        (Ok(ckpt_bin), Ok(spec)) => {
+                            let ptx_opt = build_ckpt_ptx(&src_dir, &ptx_host, &stop).ok();
+                            let has_ptx = ptx_opt.is_some();
+                            assemble_ckpt_guest_image(
+                                tmp.path(),
+                                driver,
+                                &ckpt_bin,
+                                helper,
+                                ptx_opt.as_deref(),
+                                &stop,
+                            )
+                            .map(|img| (img, spec, has_ptx))
+                        }
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                    };
+                    assembled_tmp = Some(tmp);
+                    res
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            Err("rvisor-gpu-checkpoint binary not found beside rvisor-bench".to_owned())
+        };
+    let _keep_assembled_tmp = assembled_tmp;
 
     let clone_gpu_spec = match (&checkpoint_err, clone_pair) {
         (None, Some((src, dst))) => Some(format_nvidia_gpu_spec(dst, &src.uuid, DEFAULT_GUEST_PCI)),
@@ -1399,13 +1594,15 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
             "cross-GPU UUID-remap clone requires >= 2 identical GPUs on this host (found {})",
             probe.gpus.len()
         ))
+    } else if config.cuda_probe.as_ref().is_none_or(|p| !p.is_file()) {
+        Some("CUDA probe binary not supplied or missing (pass --cuda-probe <path>)".to_owned())
     } else if let Some(Err(ref e)) = clone_gpu_spec {
         Some(format!("target GPU metadata incomplete: {e}"))
     } else {
         None
     };
 
-    let uvm_err = if let Some(ref e) = base_gpu_err {
+    let handover_err = if let Some(ref e) = base_gpu_err {
         Some(e.clone())
     } else if config.uvm_probe.as_ref().is_none_or(|p| !p.is_file()) {
         Some("UVM probe binary not supplied or missing (pass --uvm-probe <path>)".to_owned())
@@ -1414,9 +1611,10 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     };
 
     let mut live_snapshot_resume = Vec::with_capacity(config.vram_sizes.len());
+    let mut stop_and_restore = Vec::with_capacity(config.vram_sizes.len());
     let mut uuid_remap_clone = Vec::with_capacity(config.vram_sizes.len());
 
-    // 1. live_snapshot_resume
+    // 1. live_snapshot_resume + 1b. stop_and_restore
     if let Some(ref reason) = checkpoint_err {
         for &vram_bytes in &config.vram_sizes {
             live_snapshot_resume.push(LiveSnapshotResumeRow {
@@ -1427,11 +1625,19 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                 unavailable_reason: Some(reason.clone()),
                 error: None,
             });
+            stop_and_restore.push(StopRestoreRow {
+                vram_bytes,
+                stop_snapshot_ms: None,
+                restore_ms: None,
+                verified_mismatches_zero: false,
+                ptx_kernel_verified: false,
+                unavailable_reason: Some(reason.clone()),
+                error: None,
+            });
         }
-    } else {
+    } else if let Some(cuda_probe) = config.cuda_probe.as_deref().filter(|p| p.is_file()) {
         let warden = probe.warden_bin.as_deref().expect("checked above");
         let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
-        let cuda_probe = config.cuda_probe.as_deref().expect("checked above");
         let driver = driver_version.expect("checked above");
         let gpu_spec = primary_gpu_spec
             .as_ref()
@@ -1449,6 +1655,66 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                 config.runs,
             );
             live_snapshot_resume.push(row);
+            stop_and_restore.push(StopRestoreRow {
+                vram_bytes,
+                stop_snapshot_ms: None,
+                restore_ms: None,
+                verified_mismatches_zero: false,
+                ptx_kernel_verified: false,
+                unavailable_reason: Some("skipped when custom --cuda-probe is set".to_owned()),
+                error: None,
+            });
+        }
+    } else {
+        match &assembled_ctx {
+            Ok((image, gpu_spec, has_ptx)) => {
+                let warden = probe.warden_bin.as_deref().expect("checked above");
+                let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
+                let driver = driver_version.expect("checked above");
+                for &vram_bytes in &config.vram_sizes {
+                    live_snapshot_resume.push(run_control_live_snapshot_row(
+                        warden,
+                        broker,
+                        image,
+                        driver,
+                        gpu_spec,
+                        *has_ptx,
+                        vram_bytes,
+                        config.runs,
+                    ));
+                    stop_and_restore.push(run_control_stop_restore_row(
+                        warden,
+                        broker,
+                        image,
+                        driver,
+                        gpu_spec,
+                        *has_ptx,
+                        vram_bytes,
+                        config.runs,
+                    ));
+                }
+            }
+            Err(reason) => {
+                for &vram_bytes in &config.vram_sizes {
+                    live_snapshot_resume.push(LiveSnapshotResumeRow {
+                        vram_bytes,
+                        snapshot_pause_ms: None,
+                        source_kept_running: false,
+                        checkpoint_count: 0,
+                        unavailable_reason: Some(reason.clone()),
+                        error: None,
+                    });
+                    stop_and_restore.push(StopRestoreRow {
+                        vram_bytes,
+                        stop_snapshot_ms: None,
+                        restore_ms: None,
+                        verified_mismatches_zero: false,
+                        ptx_kernel_verified: false,
+                        unavailable_reason: Some(reason.clone()),
+                        error: None,
+                    });
+                }
+            }
         }
     }
 
@@ -1493,20 +1759,12 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     }
 
     // 3. uvm_pre_lock_refusal
-    let uvm_pre_lock_refusal = if let Some(ref reason) = uvm_err {
-        UvmPreLockRefusalResult {
-            refused: false,
-            refusal_latency_ms: None,
-            lock_call_count: 0,
-            sandbox_unaffected: false,
-            refusal_reason: String::new(),
-            unavailable_reason: Some(reason.clone()),
-            error: None,
-        }
-    } else {
+    let uvm_pre_lock_refusal = if let Some(uvm_probe) =
+        config.uvm_probe.as_deref().filter(|p| p.is_file())
+        && base_gpu_err.is_none()
+    {
         let warden = probe.warden_bin.as_deref().expect("checked above");
         let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
-        let uvm_probe = config.uvm_probe.as_deref().expect("checked above");
         let driver = driver_version.expect("checked above");
         let gpu_spec = primary_gpu_spec
             .as_ref()
@@ -1514,10 +1772,28 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
             .as_ref()
             .expect("checked above");
         run_native_uvm_refusal(warden, broker, uvm_probe, driver, gpu_spec)
+    } else {
+        match &assembled_ctx {
+            Ok((image, gpu_spec, _)) => {
+                let warden = probe.warden_bin.as_deref().expect("checked above");
+                let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
+                let driver = driver_version.expect("checked above");
+                run_control_uvm_refusal(warden, broker, image, driver, gpu_spec)
+            }
+            Err(reason) => UvmPreLockRefusalResult {
+                refused: false,
+                refusal_latency_ms: None,
+                lock_call_count: 0,
+                sandbox_unaffected: false,
+                refusal_reason: String::new(),
+                unavailable_reason: Some(reason.clone()),
+                error: None,
+            },
+        }
     };
 
     // 4. zero_checkpoint_handover
-    let zero_checkpoint_handover = if let Some(ref reason) = uvm_err {
+    let zero_checkpoint_handover = if let Some(ref reason) = handover_err {
         ZeroCheckpointHandoverResult {
             handover_pause_ms: None,
             checkpoint_count: 0,
@@ -1557,6 +1833,7 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
         gpu_count: probe.gpus.len(),
         runs: config.runs,
         live_snapshot_resume,
+        stop_and_restore,
         uuid_remap_clone,
         uvm_pre_lock_refusal,
         zero_checkpoint_handover,
@@ -1683,6 +1960,968 @@ fn run_command_with_timeout(
         return Err(format!("command exited with {status}: {detail}"));
     }
     Ok((stdout, stderr, elapsed))
+}
+
+fn parse_blob_id_hex(hex: &str) -> Result<BlobId, String> {
+    if hex.len() != BlobId::WIRE_LEN * 2 {
+        return Err(format!("invalid BlobId hex length: {}", hex.len()));
+    }
+    let mut bytes = [0u8; BlobId::WIRE_LEN];
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| "non-UTF8 BlobId hex".to_owned())?;
+        bytes[idx] =
+            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte `{s}` in BlobId"))?;
+    }
+    Ok(BlobId::from_bytes(bytes))
+}
+
+fn parse_ready_pid(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix("READY pid=")?;
+    let tok = rest.split_whitespace().next()?;
+    tok.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+#[cfg(unix)]
+struct ControlWardenSession {
+    child: ChildGuard,
+    conn: std::os::unix::net::UnixStream,
+    stdin: Option<std::process::ChildStdin>,
+    stdout_rx: mpsc::Receiver<String>,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl ControlWardenSession {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        warden: &Path,
+        control_sock: &Path,
+        blob_dir: &Path,
+        exit_journal: &Path,
+        broker_sock: &Path,
+        driver: &str,
+        gpu_spec: &str,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(warden);
+        cmd.args([
+            "--control-socket",
+            control_sock.to_str().ok_or("non-UTF8 control_sock")?,
+            "--blob-dir",
+            blob_dir.to_str().ok_or("non-UTF8 blob_dir")?,
+            "--exit-journal",
+            exit_journal.to_str().ok_or("non-UTF8 exit_journal")?,
+            "--gpu-broker",
+            broker_sock.to_str().ok_or("non-UTF8 broker_sock")?,
+            "--nvidia-driver",
+            driver,
+            "--nvidia-gpu",
+            gpu_spec,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn `{}`: {e}", warden.display()))?;
+        let mut guard = ChildGuard::new(child);
+        let stdin = guard.inner_mut().stdin.take();
+        let stdout = guard
+            .inner_mut()
+            .stdout
+            .take()
+            .ok_or("missing warden stdout")?;
+        let stderr = guard
+            .inner_mut()
+            .stderr
+            .take()
+            .ok_or("missing warden stderr")?;
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
+        let stderr_clone = Arc::clone(&stderr_lines);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut g) = stderr_clone.lock()
+                    && g.len() < 128
+                {
+                    g.push(line);
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = loop {
+            match std::os::unix::net::UnixStream::connect(control_sock) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    if let Ok(Some(st)) = guard.inner_mut().try_wait() {
+                        guard.mark_reaped();
+                        let err_tail = stderr_lines
+                            .lock()
+                            .map(|g| g.join(" | "))
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "rvisor-warden exited before control socket ready ({st}): {err_tail}"
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "connect to control socket `{}` failed: {e}",
+                        control_sock.display()
+                    ));
+                }
+            }
+        };
+        let _ = conn.set_read_timeout(Some(SCENARIO_TIMEOUT));
+        let _ = conn.set_write_timeout(Some(SCENARIO_TIMEOUT));
+        let mut session = Self {
+            child: guard,
+            conn,
+            stdin,
+            stdout_rx: rx,
+            stderr_lines,
+        };
+        session.send(
+            &WardenControlMessage::Hello {
+                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
+            },
+            0,
+        )?;
+        match session.recv()? {
+            WardenControlMessage::HelloAck { .. } => Ok(session),
+            other => Err(format!("control Hello expected HelloAck, got {other:?}")),
+        }
+    }
+
+    fn stderr_summary(&self) -> String {
+        self.stderr_lines
+            .lock()
+            .map(|g| g.join(" | "))
+            .unwrap_or_default()
+    }
+
+    fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, seq)
+            .map_err(|e| format!("encode control frame: {e}"))?;
+        self.conn
+            .write_all(&frame)
+            .map_err(|e| format!("write control frame: {e}"))
+    }
+
+    fn recv(&mut self) -> Result<WardenControlMessage, String> {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        self.conn.read_exact(&mut hdr).map_err(|e| {
+            format!(
+                "read control header failed: {e} (stderr: {})",
+                self.stderr_summary()
+            )
+        })?;
+        let len = FrameHeader::decode(&hdr)
+            .map_err(|e| format!("decode control header: {e}"))?
+            .payload_len as usize;
+        let mut full = hdr.to_vec();
+        full.resize(FrameHeader::WIRE_LEN + len, 0);
+        self.conn
+            .read_exact(&mut full[FrameHeader::WIRE_LEN..])
+            .map_err(|e| {
+                format!(
+                    "read control payload failed: {e} (stderr: {})",
+                    self.stderr_summary()
+                )
+            })?;
+        WardenControlMessage::decode_frame(&full)
+            .map(|(_, m)| m)
+            .map_err(|e| format!("decode control message: {e}"))
+    }
+
+    fn wait_stdout_line<F>(
+        &self,
+        pred: F,
+        timeout: Duration,
+    ) -> Result<(String, Vec<String>), String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!(
+                    "timed out waiting for stdout line; saw={seen:?}; stderr={}",
+                    self.stderr_summary()
+                ));
+            }
+            match self.stdout_rx.recv_timeout(rem) {
+                Ok(line) => {
+                    if pred(&line) {
+                        return Ok((line, seen));
+                    }
+                    seen.push(line);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "timed out waiting for stdout line; saw={seen:?}; stderr={}",
+                        self.stderr_summary()
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "warden stdout closed before expected line; saw={seen:?}; stderr={}",
+                        self.stderr_summary()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn write_stdin_line(&mut self) -> Result<(), String> {
+        let Some(ref mut stdin) = self.stdin else {
+            return Err("warden stdin already closed".to_owned());
+        };
+        stdin
+            .write_all(b"verify\n")
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("write warden stdin: {e}"))
+    }
+
+    fn exec(&mut self, seq: u64, argv: Vec<String>) -> Result<WardenExecResult, String> {
+        self.send(
+            &WardenControlMessage::Exec(WardenExec {
+                argv,
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: 30_000,
+            }),
+            seq,
+        )?;
+        match self.recv()? {
+            WardenControlMessage::ExecResult(res) => Ok(res),
+            WardenControlMessage::Error { code, message } => {
+                Err(format!("warden Exec error ({code}): {message}"))
+            }
+            other => Err(format!("unexpected response to Exec: {other:?}")),
+        }
+    }
+
+    fn wait_exited(&mut self) -> Result<ExitRecord, String> {
+        loop {
+            match self.recv()? {
+                WardenControlMessage::Exited(rec) => return Ok(rec),
+                WardenControlMessage::Error { code, message } => {
+                    return Err(format!("warden error before Exited ({code}): {message}"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        drop(self.stdin.take());
+        drop(self.conn);
+        let stderr_summary = || {
+            self.stderr_lines
+                .lock()
+                .map(|g| g.join(" | "))
+                .unwrap_or_default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.child.inner_mut().try_wait() {
+                Ok(Some(st)) => {
+                    self.child.mark_reaped();
+                    if st.success() {
+                        return Ok(());
+                    }
+                    return Err(format!("warden exited with {st}: {}", stderr_summary()));
+                }
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    self.child.kill_and_wait();
+                    return Err(format!(
+                        "warden did not exit within 15s: {}",
+                        stderr_summary()
+                    ));
+                }
+                Err(e) => {
+                    self.child.kill_and_wait();
+                    return Err(format!("try_wait warden: {e}"));
+                }
+            }
+        }
+    }
+}
+
+fn check_guest_state_running(
+    #[cfg(unix)] session: &mut ControlWardenSession,
+    seq: u64,
+    pid: u32,
+) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        let res = session.exec(
+            seq,
+            vec!["/bench/ckpt".into(), "state".into(), pid.to_string()],
+        )?;
+        match res {
+            WardenExecResult::Exited {
+                exit_code: 0,
+                stdout,
+                ..
+            } => {
+                let line = String::from_utf8_lossy(&stdout).trim().to_owned();
+                if !line.starts_with("state=running") {
+                    return Err(format!(
+                        "expected target pid {pid} state=running, got `{line}`"
+                    ));
+                }
+                Ok(line)
+            }
+            WardenExecResult::Exited {
+                exit_code,
+                stdout,
+                stderr,
+            } => Err(format!(
+                "ckpt state {pid} exited {exit_code}: stdout=`{}` stderr=`{}`",
+                String::from_utf8_lossy(&stdout).trim(),
+                String::from_utf8_lossy(&stderr).trim()
+            )),
+            WardenExecResult::Failed { code, message } => {
+                Err(format!("ckpt state {pid} exec failed ({code}): {message}"))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (seq, pid);
+        Err("control socket GPU snapshot requires Unix".to_owned())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_control_live_snapshot_row(
+    warden: &Path,
+    broker: &Path,
+    image: &AssembledGuestImage,
+    driver_version: &str,
+    gpu_spec: &str,
+    has_ptx: bool,
+    vram_bytes: u64,
+    runs: usize,
+) -> LiveSnapshotResumeRow {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            warden,
+            broker,
+            image,
+            driver_version,
+            gpu_spec,
+            has_ptx,
+            runs,
+        );
+        return LiveSnapshotResumeRow {
+            vram_bytes,
+            snapshot_pause_ms: None,
+            source_kept_running: false,
+            checkpoint_count: 0,
+            unavailable_reason: Some("control-socket GPU snapshot requires Unix".to_owned()),
+            error: None,
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        let mib = (vram_bytes / (1024 * 1024)).max(1);
+        let mut samples = Vec::with_capacity(runs);
+        let mut checkpoint_count = 0u64;
+
+        let image_blob = match parse_blob_id_hex(&image.image_id) {
+            Ok(id) => id,
+            Err(e) => {
+                return LiveSnapshotResumeRow {
+                    vram_bytes,
+                    snapshot_pause_ms: None,
+                    source_kept_running: false,
+                    checkpoint_count: 0,
+                    unavailable_reason: None,
+                    error: Some(e),
+                };
+            }
+        };
+
+        for run_idx in 0..runs {
+            let res: Result<f64, String> = (|| {
+                let tmp = TempDirGuard::new("rvisor-gpu-snap-live")?;
+                let broker_sock = tmp.path().join("gpuio.sock");
+                let control_sock = tmp.path().join("control.sock");
+                let journal = tmp.path().join("exit.journal");
+                let mut broker_guard = spawn_gpuio_broker(broker, &broker_sock)?;
+
+                let store = LocalDirStore::open(&image.blob_dir)
+                    .map_err(|e| format!("open blob dir: {e}"))?;
+                let mut env_vars = vec!["PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned()];
+                if has_ptx {
+                    env_vars.push("CKPT_PTX=/bench/ckpt_kernel.ptx".to_owned());
+                }
+                let (spec_blob, _) = store
+                    .put_cold_boot_spec(&ColdBootSpec {
+                        image: image_blob,
+                        argv: vec!["/bench/ckpt".into(), "hold".into(), mib.to_string()],
+                        env: env_vars,
+                        tty: false,
+                        options: Default::default(),
+                    })
+                    .map_err(|e| format!("put cold boot spec: {e}"))?;
+
+                let mut session = ControlWardenSession::spawn(
+                    warden,
+                    &control_sock,
+                    &image.blob_dir,
+                    &journal,
+                    &broker_sock,
+                    driver_version,
+                    gpu_spec,
+                )?;
+
+                session.send(
+                    &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                        job_id: JobId::new(20, 100 + run_idx as u64),
+                        worker_id: 1,
+                        attempt: Attempt(1),
+                        epoch: PlacementEpoch(1),
+                        spec_blob,
+                        lease_deadline_ms: 120_000,
+                    }),
+                    1,
+                )?;
+                match session.recv()? {
+                    WardenControlMessage::Ready => {}
+                    other => {
+                        return Err(format!(
+                            "StartColdBoot expected Ready, got {other:?} (stderr: {})",
+                            session.stderr_summary()
+                        ));
+                    }
+                }
+
+                let (ready_line, _) = session
+                    .wait_stdout_line(|l| l.starts_with("READY "), Duration::from_secs(60))?;
+                let target_pid = parse_ready_pid(&ready_line)
+                    .ok_or_else(|| format!("unparseable READY line: `{ready_line}`"))?;
+
+                let t0 = Instant::now();
+                session.send(
+                    &WardenControlMessage::Snapshot(WardenSnapshot {
+                        epoch: PlacementEpoch(1),
+                        mode: SnapshotMode::Fork,
+                        parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
+                    }),
+                    2,
+                )?;
+                let committed = match session.recv()? {
+                    WardenControlMessage::SnapshotCommitted(c) => c,
+                    WardenControlMessage::Error { code, message } => {
+                        let rollback_state = check_guest_state_running(&mut session, 3, target_pid)
+                            .unwrap_or_else(|e| format!("state-check-err: {e}"));
+                        let rollback_verify = session
+                            .write_stdin_line()
+                            .and_then(|()| {
+                                session.wait_stdout_line(
+                                    |l| l.starts_with("VERIFY "),
+                                    Duration::from_secs(30),
+                                )
+                            })
+                            .map(|(line, _)| line)
+                            .unwrap_or_else(|e| format!("verify-err: {e}"));
+                        eprintln!(
+                            "gpu-snapshot [live {mib}MiB run={run_idx}]: {ready_line} | snapshot refused ({code}): {message} | post-rollback: {rollback_state} | {rollback_verify}"
+                        );
+                        return Err(format!(
+                            "live GPU snapshot failed ({code}): {message} (stderr: {})",
+                            session.stderr_summary()
+                        ));
+                    }
+                    other => return Err(format!("unexpected snapshot reply: {other:?}")),
+                };
+                let pause_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let state_line = check_guest_state_running(&mut session, 3, target_pid)?;
+                session.write_stdin_line()?;
+                let (verify_line, verify_prior) = session
+                    .wait_stdout_line(|l| l.starts_with("VERIFY "), Duration::from_secs(60))?;
+                if !verify_line.starts_with("VERIFY ok mismatches=0") {
+                    return Err(format!(
+                        "device memory verification failed: `{verify_line}` (prior: {verify_prior:?})"
+                    ));
+                }
+                let exit = session.wait_exited()?;
+                if exit.reason != ExitReason::Exited || exit.exit_code != 0 {
+                    return Err(format!(
+                        "expected clean Exited(0), got {:?} ({})",
+                        exit.reason, exit.exit_code
+                    ));
+                }
+                session.finish()?;
+                broker_guard.kill_and_wait();
+                eprintln!(
+                    "gpu-snapshot [live {mib}MiB run={run_idx}]: {ready_line} | committed={}B pause_ms={pause_ms:.2} | {state_line} | {verify_line}",
+                    committed.bytes_written
+                );
+                Ok(pause_ms)
+            })();
+
+            match res {
+                Ok(ms) => {
+                    samples.push(ms);
+                    checkpoint_count += 1;
+                }
+                Err(e) => {
+                    return LiveSnapshotResumeRow {
+                        vram_bytes,
+                        snapshot_pause_ms: PercentileSummary::from_samples(&samples),
+                        source_kept_running: false,
+                        checkpoint_count,
+                        unavailable_reason: None,
+                        error: Some(e),
+                    };
+                }
+            }
+        }
+
+        LiveSnapshotResumeRow {
+            vram_bytes,
+            snapshot_pause_ms: PercentileSummary::from_samples(&samples),
+            source_kept_running: true,
+            checkpoint_count,
+            unavailable_reason: None,
+            error: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_control_stop_restore_row(
+    warden: &Path,
+    broker: &Path,
+    image: &AssembledGuestImage,
+    driver_version: &str,
+    gpu_spec: &str,
+    has_ptx: bool,
+    vram_bytes: u64,
+    runs: usize,
+) -> StopRestoreRow {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            warden,
+            broker,
+            image,
+            driver_version,
+            gpu_spec,
+            has_ptx,
+            runs,
+        );
+        return StopRestoreRow {
+            vram_bytes,
+            stop_snapshot_ms: None,
+            restore_ms: None,
+            verified_mismatches_zero: false,
+            ptx_kernel_verified: false,
+            unavailable_reason: Some("control-socket GPU restore requires Unix".to_owned()),
+            error: None,
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        let mib = (vram_bytes / (1024 * 1024)).max(1);
+        let mut stop_samples = Vec::with_capacity(runs);
+        let mut restore_samples = Vec::with_capacity(runs);
+
+        let image_blob = match parse_blob_id_hex(&image.image_id) {
+            Ok(id) => id,
+            Err(e) => {
+                return StopRestoreRow {
+                    vram_bytes,
+                    stop_snapshot_ms: None,
+                    restore_ms: None,
+                    verified_mismatches_zero: false,
+                    ptx_kernel_verified: false,
+                    unavailable_reason: None,
+                    error: Some(e),
+                };
+            }
+        };
+
+        for run_idx in 0..runs {
+            let res: Result<(f64, f64), String> = (|| {
+                let tmp = TempDirGuard::new("rvisor-gpu-snap-stop")?;
+                let broker1_sock = tmp.path().join("gpuio-1.sock");
+                let control1_sock = tmp.path().join("control-1.sock");
+                let journal1 = tmp.path().join("exit-1.journal");
+                let job_id = JobId::new(21, 100 + run_idx as u64);
+
+                let store = LocalDirStore::open(&image.blob_dir)
+                    .map_err(|e| format!("open blob dir: {e}"))?;
+                let mut env_vars = vec!["PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned()];
+                if has_ptx {
+                    env_vars.push("CKPT_PTX=/bench/ckpt_kernel.ptx".to_owned());
+                }
+                let (spec_blob, _) = store
+                    .put_cold_boot_spec(&ColdBootSpec {
+                        image: image_blob,
+                        argv: vec!["/bench/ckpt".into(), "hold".into(), mib.to_string()],
+                        env: env_vars,
+                        tty: false,
+                        options: Default::default(),
+                    })
+                    .map_err(|e| format!("put cold boot spec: {e}"))?;
+
+                let (manifest_id, target_pid, stop_ms) = {
+                    let mut broker1 = spawn_gpuio_broker(broker, &broker1_sock)?;
+                    let mut s1 = ControlWardenSession::spawn(
+                        warden,
+                        &control1_sock,
+                        &image.blob_dir,
+                        &journal1,
+                        &broker1_sock,
+                        driver_version,
+                        gpu_spec,
+                    )?;
+                    s1.send(
+                        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                            job_id,
+                            worker_id: 1,
+                            attempt: Attempt(1),
+                            epoch: PlacementEpoch(1),
+                            spec_blob,
+                            lease_deadline_ms: 120_000,
+                        }),
+                        1,
+                    )?;
+                    match s1.recv()? {
+                        WardenControlMessage::Ready => {}
+                        other => {
+                            return Err(format!(
+                                "source StartColdBoot expected Ready, got {other:?} (stderr: {})",
+                                s1.stderr_summary()
+                            ));
+                        }
+                    }
+                    let (ready_line, _) =
+                        s1.wait_stdout_line(|l| l.starts_with("READY "), Duration::from_secs(60))?;
+                    let target_pid = parse_ready_pid(&ready_line)
+                        .ok_or_else(|| format!("unparseable READY line: `{ready_line}`"))?;
+
+                    let t0 = Instant::now();
+                    s1.send(
+                        &WardenControlMessage::Snapshot(WardenSnapshot {
+                            epoch: PlacementEpoch(1),
+                            mode: SnapshotMode::Stop,
+                            parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
+                        }),
+                        2,
+                    )?;
+                    let committed = match s1.recv()? {
+                        WardenControlMessage::SnapshotCommitted(c) => c,
+                        WardenControlMessage::Error { code, message } => {
+                            return Err(format!(
+                                "Stop GPU snapshot failed ({code}): {message} (stderr: {})",
+                                s1.stderr_summary()
+                            ));
+                        }
+                        other => return Err(format!("unexpected Stop snapshot reply: {other:?}")),
+                    };
+                    let stop_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                    s1.send(
+                        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                        3,
+                    )?;
+                    let exit1 = s1.wait_exited()?;
+                    if exit1.reason != ExitReason::Moved {
+                        return Err(format!(
+                            "source warden after Stop snapshot expected Moved, got {:?}",
+                            exit1.reason
+                        ));
+                    }
+                    s1.finish()?;
+                    broker1.kill_and_wait();
+                    eprintln!(
+                        "gpu-snapshot [stop {mib}MiB run={run_idx}]: {ready_line} | committed={}B stop_ms={stop_ms:.2} | source exited Moved",
+                        committed.bytes_written
+                    );
+                    (committed.manifest, target_pid, stop_ms)
+                };
+
+                // Restore into a brand-new warden with a brand-new broker on the same card.
+                let broker2_sock = tmp.path().join("gpuio-2.sock");
+                let control2_sock = tmp.path().join("control-2.sock");
+                let journal2 = tmp.path().join("exit-2.journal");
+                let mut broker2 = spawn_gpuio_broker(broker, &broker2_sock)?;
+                let mut s2 = ControlWardenSession::spawn(
+                    warden,
+                    &control2_sock,
+                    &image.blob_dir,
+                    &journal2,
+                    &broker2_sock,
+                    driver_version,
+                    gpu_spec,
+                )?;
+
+                let t1 = Instant::now();
+                s2.send(
+                    &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                        job_id,
+                        worker_id: 2,
+                        attempt: Attempt(2),
+                        epoch: PlacementEpoch(2),
+                        manifest: manifest_id,
+                        spec_blob: BlobId::ZERO,
+                        mode: SpawnMode::Resume,
+                        lease_deadline_ms: 120_000,
+                    }),
+                    1,
+                )?;
+                match s2.recv()? {
+                    WardenControlMessage::Ready => {}
+                    WardenControlMessage::Error { code, message } => {
+                        return Err(format!(
+                            "StartFromManifest restore failed ({code}): {message} (stderr: {})",
+                            s2.stderr_summary()
+                        ));
+                    }
+                    other => {
+                        return Err(format!(
+                            "StartFromManifest expected Ready, got {other:?} (stderr: {})",
+                            s2.stderr_summary()
+                        ));
+                    }
+                }
+                let restore_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+                let state_line = check_guest_state_running(&mut s2, 2, target_pid)?;
+                s2.write_stdin_line()?;
+                let (verify_line, verify_prior) =
+                    s2.wait_stdout_line(|l| l.starts_with("VERIFY "), Duration::from_secs(60))?;
+                if !verify_line.starts_with("VERIFY ok mismatches=0") {
+                    return Err(format!(
+                        "restored target verification failed: `{verify_line}` (prior: {verify_prior:?})"
+                    ));
+                }
+                let exit2 = s2.wait_exited()?;
+                if exit2.reason != ExitReason::Exited || exit2.exit_code != 0 {
+                    return Err(format!(
+                        "restored warden expected Exited(0), got {:?} ({})",
+                        exit2.reason, exit2.exit_code
+                    ));
+                }
+                s2.finish()?;
+                broker2.kill_and_wait();
+                eprintln!(
+                    "gpu-snapshot [restore {mib}MiB run={run_idx}]: restore_ms={restore_ms:.2} | {state_line} | ptx={has_ptx} | {verify_line}"
+                );
+                Ok((stop_ms, restore_ms))
+            })();
+
+            match res {
+                Ok((stop_ms, restore_ms)) => {
+                    stop_samples.push(stop_ms);
+                    restore_samples.push(restore_ms);
+                }
+                Err(e) => {
+                    return StopRestoreRow {
+                        vram_bytes,
+                        stop_snapshot_ms: PercentileSummary::from_samples(&stop_samples),
+                        restore_ms: PercentileSummary::from_samples(&restore_samples),
+                        verified_mismatches_zero: false,
+                        ptx_kernel_verified: false,
+                        unavailable_reason: None,
+                        error: Some(e),
+                    };
+                }
+            }
+        }
+
+        StopRestoreRow {
+            vram_bytes,
+            stop_snapshot_ms: PercentileSummary::from_samples(&stop_samples),
+            restore_ms: PercentileSummary::from_samples(&restore_samples),
+            verified_mismatches_zero: true,
+            ptx_kernel_verified: has_ptx,
+            unavailable_reason: None,
+            error: None,
+        }
+    }
+}
+
+fn run_control_uvm_refusal(
+    warden: &Path,
+    broker: &Path,
+    image: &AssembledGuestImage,
+    driver_version: &str,
+    gpu_spec: &str,
+) -> UvmPreLockRefusalResult {
+    #[cfg(not(unix))]
+    {
+        let _ = (warden, broker, image, driver_version, gpu_spec);
+        return UvmPreLockRefusalResult {
+            refused: false,
+            refusal_latency_ms: None,
+            lock_call_count: 0,
+            sandbox_unaffected: false,
+            refusal_reason: String::new(),
+            unavailable_reason: Some("control-socket UVM refusal requires Unix".to_owned()),
+            error: None,
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        let res: Result<(f64, String), String> = (|| {
+            let image_blob = parse_blob_id_hex(&image.image_id)?;
+            let tmp = TempDirGuard::new("rvisor-gpu-snap-uvm")?;
+            let broker_sock = tmp.path().join("gpuio.sock");
+            let control_sock = tmp.path().join("control.sock");
+            let journal = tmp.path().join("exit.journal");
+            let mut broker_guard = spawn_gpuio_broker(broker, &broker_sock)?;
+
+            let store =
+                LocalDirStore::open(&image.blob_dir).map_err(|e| format!("open blob dir: {e}"))?;
+            let (spec_blob, _) = store
+                .put_cold_boot_spec(&ColdBootSpec {
+                    image: image_blob,
+                    argv: vec![
+                        "/bench/ckpt".into(),
+                        "hold".into(),
+                        "64".into(),
+                        "managed".into(),
+                    ],
+                    env: vec!["PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned()],
+                    tty: false,
+                    options: Default::default(),
+                })
+                .map_err(|e| format!("put cold boot spec: {e}"))?;
+
+            let mut session = ControlWardenSession::spawn(
+                warden,
+                &control_sock,
+                &image.blob_dir,
+                &journal,
+                &broker_sock,
+                driver_version,
+                gpu_spec,
+            )?;
+
+            session.send(
+                &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                    job_id: JobId::new(22, 1),
+                    worker_id: 1,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    spec_blob,
+                    lease_deadline_ms: 120_000,
+                }),
+                1,
+            )?;
+            match session.recv()? {
+                WardenControlMessage::Ready => {}
+                other => {
+                    return Err(format!(
+                        "managed StartColdBoot expected Ready, got {other:?} (stderr: {})",
+                        session.stderr_summary()
+                    ));
+                }
+            }
+            let (ready_line, _) =
+                session.wait_stdout_line(|l| l.starts_with("READY "), Duration::from_secs(60))?;
+            let target_pid = parse_ready_pid(&ready_line)
+                .ok_or_else(|| format!("unparseable READY line: `{ready_line}`"))?;
+
+            let t0 = Instant::now();
+            session.send(
+                &WardenControlMessage::Snapshot(WardenSnapshot {
+                    epoch: PlacementEpoch(1),
+                    mode: SnapshotMode::Fork,
+                    parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
+                }),
+                2,
+            )?;
+            let refusal_reason = match session.recv()? {
+                WardenControlMessage::Error { message, .. } => {
+                    if !message.contains("not checkpointable")
+                        && !message.contains("NotCheckpointable")
+                    {
+                        return Err(format!(
+                            "managed snapshot refused with unexpected error: `{message}`"
+                        ));
+                    }
+                    message
+                }
+                WardenControlMessage::SnapshotCommitted(c) => {
+                    return Err(format!(
+                        "managed-memory snapshot unexpectedly committed ({c:?})"
+                    ));
+                }
+                other => return Err(format!("unexpected reply to managed snapshot: {other:?}")),
+            };
+            let refusal_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let state_line = check_guest_state_running(&mut session, 3, target_pid)?;
+            session.write_stdin_line()?;
+            let (verify_line, verify_prior) =
+                session.wait_stdout_line(|l| l.starts_with("VERIFY "), Duration::from_secs(60))?;
+            if !verify_line.starts_with("VERIFY ok mismatches=0") {
+                return Err(format!(
+                    "managed target verification failed after refusal (refusal={refusal_reason:?}, state={state_line:?}): `{verify_line}` (prior: {verify_prior:?})"
+                ));
+            }
+            let exit = session.wait_exited()?;
+            if exit.reason != ExitReason::Exited || exit.exit_code != 0 {
+                return Err(format!(
+                    "managed target expected Exited(0) after refusal, got {:?} ({})",
+                    exit.reason, exit.exit_code
+                ));
+            }
+            session.finish()?;
+            broker_guard.kill_and_wait();
+            eprintln!(
+                "gpu-snapshot [managed]: {ready_line} | refused ({refusal_ms:.2}ms): {refusal_reason} | {state_line} | {verify_line}"
+            );
+            Ok((refusal_ms, refusal_reason))
+        })();
+
+        match res {
+            Ok((ms, reason)) => UvmPreLockRefusalResult {
+                refused: true,
+                refusal_latency_ms: Some(ms),
+                lock_call_count: 0,
+                sandbox_unaffected: true,
+                refusal_reason: reason,
+                unavailable_reason: None,
+                error: None,
+            },
+            Err(e) => UvmPreLockRefusalResult {
+                refused: false,
+                refusal_latency_ms: None,
+                lock_call_count: 0,
+                sandbox_unaffected: false,
+                refusal_reason: String::new(),
+                unavailable_reason: None,
+                error: Some(e),
+            },
+        }
+    }
 }
 
 /// Parsed telemetry emitted by the `live_snapshot_resume` probe.
