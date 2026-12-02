@@ -1513,6 +1513,11 @@ mod tests {
         assert!(g((1 << 44) - BLOCK, 0).is_ok());
         assert!(matches!(g(1 << 44, 0), Err(ImageError::InvalidFormat(_))));
         assert!(matches!(g(64 << 40, 0), Err(ImageError::InvalidFormat(_))));
+        // Whole inode-table blocks for every group can be one inode past 32 bits.
+        assert!(matches!(
+            g((1 << 44) - BLOCK, u64::from(u32::MAX)),
+            Err(ImageError::RootDiskTooSmall { .. })
+        ));
         assert!(matches!(
             g(2 << 30, 1_000_000),
             Err(ImageError::RootDiskTooSmall { .. })
@@ -1983,12 +1988,19 @@ mod tests {
                 }
             }
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let dir = Dir(std::env::temp_dir().join(format!(
-                "rvisor-ext4-unit-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            )));
-            std::fs::create_dir(&dir.0).expect("directory");
+            // The guard takes a directory this test created, never one that was there.
+            let dir = loop {
+                let dir = std::env::temp_dir().join(format!(
+                    "rvisor-ext4-unit-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => break Dir(dir),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!("{}: {e}", dir.display()),
+                }
+            };
             let path = dir.0.join("disk.img");
             let file = File::create_new(&path).expect("create");
             file.set_len(params.size_bytes).expect("size");

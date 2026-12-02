@@ -289,7 +289,7 @@ pub fn root_disk_key(image_id: &BlobId, opts: &RootDiskOptions) -> Digest {
         h.update(entry.gid.to_le_bytes());
     }
     if opts.writer == RootDiskWriter::Native {
-        h.update(b"native-ext4-v1");
+        h.update(b"native-ext4-v2");
     }
     h.finalize().into()
 }
@@ -599,12 +599,6 @@ impl MergedTree {
                 InodeKind::Symlink => {
                     let start = inode.data_start as usize;
                     let target = image.string_pool[start..start + inode.data_len as usize].to_vec();
-                    if target.is_empty() || target.contains(&0) {
-                        return Err(ImageError::InvalidFormat(format!(
-                            "image symlink (inode {}) has empty target or embedded NUL byte",
-                            inode.id.0
-                        )));
-                    }
                     NodePayload::Symlink(target)
                 }
                 InodeKind::CharDevice => NodePayload::CharDevice {
@@ -965,6 +959,13 @@ impl MergedTree {
                         .saturating_add(len.div_ceil(ROOT_DISK_BLOCK_SIZE));
                 }
                 NodePayload::Symlink(target) => {
+                    // No guest reads such a target back; one an overlay entry replaced is gone.
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "symlink {:?} has an empty target or a NUL byte in it",
+                            String::from_utf8_lossy(&abs_path)
+                        )));
+                    }
                     if target.len() > 60 {
                         summary.symlink_blocks += 1;
                     }

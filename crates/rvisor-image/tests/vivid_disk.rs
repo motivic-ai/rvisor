@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, Permissions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2285,6 +2285,41 @@ fn symlink_targets_a_guest_cannot_read_back_are_refused_by_both_writers() {
             );
         }
     }
+
+    // Such a symlink under an overlay entry is not on the disk, so the disk is built; under a
+    // second name the entry does not cover, it still is, and the build is refused.
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    for (second_name, name) in [(false, "replaced"), (true, "still-linked")] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        let bad = b.add_symlink(&[b"s"], b"ok\0tail", NodeSpec::symlink());
+        if second_name {
+            b.add_hardlink(&[b"t"], bad);
+        }
+        let (image_id, _) = b.finish(&store);
+        for writer in [RootDiskWriter::Tools, RootDiskWriter::Native] {
+            let out = tmp.path.join(format!("{name}.ext4"));
+            let mut opts = options(writer, 64 << 20, tmp.path.join("work"));
+            opts.overlay = vec![RootDiskOverlayEntry {
+                path: "/s".into(),
+                kind: RootDiskOverlayKind::File(b"replacement".to_vec()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            }];
+            let built = build_root_disk(&store, &image_id, &opts, &out);
+            if second_name {
+                let err = built.expect_err(name);
+                assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+            } else {
+                built.expect(name);
+                run_e2fsck(&out);
+                assert_eq!(debugfs_dump(&out, b"/s", &scratch), b"replacement");
+                fs::remove_file(&out).unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -2344,13 +2379,15 @@ fn native_symlink_lengths_device_numbers_zero_blocks_and_a_run_past_one_extent()
     // A block of zeros the image stores is a hole on the disk.
     let zeros = [vec![1u8; 4096], vec![0u8; 4096], vec![2u8; 4096]].concat();
     b.add_file(&store, &[b"zeros"], &zeros, NodeSpec::file(0o644));
-    // Longer than the free blocks that follow one another in two groups, so that a run on the
-    // disk is longer than one extent holds.
+    // One block more than an extent holds. On a 4 GiB disk the tables and the journal fill the
+    // first group, so the file starts in the second and runs on into the third.
     let piece = vec![3u8; 4 << 20];
-    let pieces: Vec<(u64, &[u8])> = (0..96).map(|i| (i << 22, piece.as_slice())).collect();
-    b.add_sparse_file(&store, &[b"run"], 96 << 22, &pieces, NodeSpec::file(0o644));
+    let mut pieces: Vec<(u64, &[u8])> = (0..32).map(|i| (i << 22, piece.as_slice())).collect();
+    pieces.push((32 << 22, &piece[..4096]));
+    let run_bytes = (32 << 22) + 4096;
+    b.add_sparse_file(&store, &[b"run"], run_bytes, &pieces, NodeSpec::file(0o644));
     let (image_id, _) = b.finish(&store);
-    let out = native_disk(&tmp, &store, &image_id, 1 << 30, "edges.ext4");
+    let out = native_disk(&tmp, &store, &image_id, 4 << 30, "edges.ext4");
 
     let l59 = debugfs_stat(&out, b"/l59", &scratch);
     assert_eq!(
@@ -2369,8 +2406,7 @@ fn native_symlink_lengths_device_numbers_zero_blocks_and_a_run_past_one_extent()
     assert_eq!(debugfs_stat(&out, b"/zeros", &scratch).blockcount, 16);
     assert!(debugfs_dump(&out, b"/zeros", &scratch) == zeros);
 
-    // No extent is longer than 32,768 blocks (one more would read as unwritten), one is that
-    // long, and together they are the file.
+    // The run on the disk is cut at 32,768 blocks: one more in an extent would read as unwritten.
     let run = String::from_utf8_lossy(&run_debugfs_r(&out, "stat /run")).into_owned();
     let extents = run.split("EXTENTS:").nth(1).expect("extents").trim();
     let lengths: Vec<u64> = extents
@@ -2382,10 +2418,11 @@ fn native_symlink_lengths_device_numbers_zero_blocks_and_a_run_past_one_extent()
             to.parse::<u64>().expect("to") - from.parse::<u64>().expect("from") + 1
         })
         .collect();
-    assert_eq!(lengths.iter().max(), Some(&32768), "{run}");
-    assert_eq!(lengths.iter().sum::<u64>(), 96 << 10, "{run}");
-    let read = debugfs_dump(&out, b"/run", &scratch);
-    assert!(read.len() == 96 << 22 && read.iter().all(|&b| b == 3));
+    assert_eq!(lengths, [32768, 1], "{run}");
+    {
+        let read = debugfs_dump(&out, b"/run", &scratch);
+        assert!(read == vec![3u8; run_bytes as usize]);
+    }
 
     // The copy of the superblock and the descriptors in the second group opens the disk too.
     let backup = Command::new(find_e2fsck())
@@ -2399,14 +2436,12 @@ fn native_symlink_lengths_device_numbers_zero_blocks_and_a_run_past_one_extent()
         String::from_utf8_lossy(&backup.stdout)
     );
 
-    // The superblock's copy of the journal's map ends with the journal's size: 8,192 blocks.
-    let disk = fs::read(&out).expect("read disk");
-    let word = |at: usize| u32::from_le_bytes(disk[at..at + 4].try_into().unwrap());
-    let journal_backup = 1024 + 0x10C;
-    assert_eq!(
-        (word(journal_backup + 15 * 4), word(journal_backup + 16 * 4)),
-        (0, 8192 * 4096)
-    );
+    // The superblock's copy of the journal's map ends with the journal's size: 16,384 blocks.
+    let mut words = [0u8; 8];
+    let disk = fs::File::open(&out).expect("open disk");
+    disk.read_exact_at(&mut words, 1024 + 0x10C + 15 * 4)
+        .expect("read");
+    assert_eq!(words, ((16384u64 * 4096) << 32).to_le_bytes());
 }
 
 #[test]
