@@ -1008,7 +1008,12 @@ mod tests {
             assert_eq!(pool.len(), 1);
             assert_eq!(pool[0].get_ref().peek(&mut [0u8; 1]).unwrap(), 0);
         }
-        let resp = transport.request("POST", "/v1/sandboxes/0:1/exec", &[], Some(b"{}"));
+        let resp = transport.request(
+            "POST",
+            "/v1/sandboxes/job-0000000000000001/exec",
+            &[],
+            Some(b"{}"),
+        );
         assert_eq!(resp.unwrap().status, 200);
         server.join().unwrap();
     }
@@ -1048,7 +1053,7 @@ mod tests {
         let resp = transport
             .request_with_read_timeout(
                 "POST",
-                "/v1/sandboxes/0:1/exec",
+                "/v1/sandboxes/job-0000000000000001/exec",
                 &[],
                 Some(b"{}"),
                 Duration::from_secs(120),

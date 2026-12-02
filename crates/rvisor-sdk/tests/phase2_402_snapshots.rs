@@ -156,30 +156,32 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
     let snap_hex_c = snap_hex.clone();
     let snap_upper_c = snap_upper.clone();
     let srv = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/sandboxes/0:1") => (
+        ("GET", "/v1/sandboxes/job-0000000000000001") => (
             200,
             "OK",
             "application/json",
-            format!(r#"{{"job_id":"0:1","state":"stopped","last_snapshot":"{snap_hex_c}"}}"#),
+            format!(
+                r#"{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot":"{snap_hex_c}"}}"#
+            ),
         ),
-        ("GET", "/v1/sandboxes/0:2") => (
+        ("GET", "/v1/sandboxes/job-0000000000000002") => (
             200,
             "OK",
             "application/json",
-            r#"{"job_id":"0:2","state":"running"}"#.to_owned(),
+            r#"{"job_id":"job-0000000000000002","state":"running"}"#.to_owned(),
         ),
-        ("GET", "/v1/sandboxes/0:3") => (
+        ("GET", "/v1/sandboxes/job-0000000000000003") => (
             200,
             "OK",
             "text/plain",
-            format!("job_id=0:3\nstate=stopped\nlast_snapshot={snap_upper_c}\n"),
+            format!("job_id=job-0000000000000003\nstate=stopped\nlast_snapshot={snap_upper_c}\n"),
         ),
         ("GET", "/v1/sandboxes") => (
             200,
             "OK",
             "application/json",
             format!(
-                r#"{{"sandboxes":[{{"job_id":"0:1","state":"stopped","last_snapshot":"{snap_hex_c}"}},{{"job_id":"0:2","state":"running","last_snapshot":null}}]}}"#
+                r#"{{"sandboxes":[{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot":"{snap_hex_c}"}},{{"job_id":"job-0000000000000002","state":"running","last_snapshot":null}}]}}"#
             ),
         ),
         _ => (
@@ -219,14 +221,17 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
     assert_eq!(listed[1].last_snapshot, None);
 
     // Invalid last_snapshot in JSON is rejected as Error::Protocol.
-    let bad_val = parse_json(r#"{"job_id":"0:9","state":"stopped","last_snapshot":"not-hex"}"#)
-        .expect("parse json");
+    let bad_val = parse_json(
+        r#"{"job_id":"job-0000000000000009","state":"stopped","last_snapshot":"not-hex"}"#,
+    )
+    .expect("parse json");
     assert!(matches!(
         SandboxInfo::from_json_value(&bad_val),
         Err(Error::Protocol(_))
     ));
-    let bad_type = parse_json(r#"{"job_id":"0:9","state":"stopped","last_snapshot":123}"#)
-        .expect("parse json");
+    let bad_type =
+        parse_json(r#"{"job_id":"job-0000000000000009","state":"stopped","last_snapshot":123}"#)
+            .expect("parse json");
     assert!(matches!(
         SandboxInfo::from_json_value(&bad_type),
         Err(Error::Protocol(_))
@@ -422,7 +427,7 @@ fn resume_without_manifest_digest_defaults_to_last_snapshot() {
                 201,
                 "Created",
                 "application/json",
-                r#"{"job_id":"0:7","state":"running"}"#.to_owned(),
+                r#"{"job_id":"job-0000000000000007","state":"running"}"#.to_owned(),
             );
         }
         (
@@ -469,7 +474,10 @@ fn resume_without_manifest_digest_defaults_to_last_snapshot() {
         let payload = parse_json(&recorded[idx].body).expect("parse request json");
         let obj = payload.as_object().expect("json object");
         assert_eq!(obj.get("mode").and_then(|v| v.as_str()), Some("resume"));
-        assert_eq!(obj.get("job_id").and_then(|v| v.as_str()), Some("0:7"));
+        assert_eq!(
+            obj.get("job_id").and_then(|v| v.as_str()),
+            Some("job-0000000000000007")
+        );
         assert!(
             !obj.contains_key("manifest_digest"),
             "request {idx} must omit manifest_digest when resuming from last_snapshot: {}",
@@ -480,7 +488,10 @@ fn resume_without_manifest_digest_defaults_to_last_snapshot() {
     let payload2 = parse_json(&recorded[2].body).expect("parse explicit request json");
     let obj2 = payload2.as_object().expect("json object");
     assert_eq!(obj2.get("mode").and_then(|v| v.as_str()), Some("resume"));
-    assert_eq!(obj2.get("job_id").and_then(|v| v.as_str()), Some("0:7"));
+    assert_eq!(
+        obj2.get("job_id").and_then(|v| v.as_str()),
+        Some("job-0000000000000007")
+    );
     assert_eq!(
         obj2.get("manifest_digest").and_then(|v| v.as_str()),
         Some(explicit_hex.as_str())

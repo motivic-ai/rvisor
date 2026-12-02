@@ -119,7 +119,9 @@ fn attach_sends_the_upgrade_and_reads_frames_that_share_a_segment_with_the_101()
     let head = server.join().unwrap();
     let lower = head.to_ascii_lowercase();
     assert!(
-        head.starts_with("GET /v1/sandboxes/3:41/attach?offset=7&kill_on_close=1 HTTP/1.1\r\n"),
+        head.starts_with(
+            "GET /v1/sandboxes/job-001g000000000019/attach?offset=7&kill_on_close=1 HTTP/1.1\r\n"
+        ),
         "{head}"
     );
     assert!(lower.contains("\r\nconnection: upgrade\r\n"), "{head}");
@@ -323,7 +325,7 @@ fn sandbox_output_returns_bytes_and_offsets() {
     assert_eq!(out.data, b"\xff\x00\x1b[m");
     let head = server.join().unwrap();
     assert!(
-        head.starts_with("GET /v1/sandboxes/0:9/output?offset=12 HTTP/1.1\r\n"),
+        head.starts_with("GET /v1/sandboxes/job-0000000000000009/output?offset=12 HTTP/1.1\r\n"),
         "{head}"
     );
 }
@@ -420,7 +422,7 @@ fn create_with_console_reads_the_job_id_and_buffered_first_output() {
         assert!(
             head.starts_with("POST /v1/sandboxes?stream_shell=1&offset=3&kill_on_close=1 HTTP/1.1")
         );
-        let mut resp=b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\nX-Rvisor-Job-Id: 3:41\r\n\r\n".to_vec();
+        let mut resp=b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\nX-Rvisor-Job-Id: job-001g000000000019\r\n\r\n".to_vec();
         resp.extend(frame(FRAME_OUTPUT, b"prompt"));
         stream.write_all(&resp).unwrap();
     });
@@ -445,7 +447,7 @@ fn create_with_console_reads_the_job_id_and_buffered_first_output() {
 #[test]
 fn create_with_console_accepts_the_existing_job_from_a_plain_server() {
     let (client, server) = serve_once(|_, mut stream| {
-        let json = r#"{"job_id":"3:41","state":"running"}"#;
+        let json = r#"{"job_id":"job-001g000000000019","state":"running"}"#;
         write!(
             stream,
             "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",

@@ -484,8 +484,7 @@ impl Stack {
         s.set_read_timeout(Some(WAIT)).unwrap();
         write!(
             s,
-            "GET /v1/sandboxes/0:{}/attach HTTP/1.1\r\nHost: b\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n",
-            job.sequence
+            "GET /v1/sandboxes/{job}/attach HTTP/1.1\r\nHost: b\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n"
         )
         .unwrap();
         let mut head = Vec::new();
@@ -510,8 +509,7 @@ impl Stack {
         let mut s = TcpStream::connect(self.api.local_addr()).unwrap();
         write!(
             s,
-            "POST /v1/sandboxes/0:{}/terminate HTTP/1.1\r\nHost: b\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            job.sequence
+            "POST /v1/sandboxes/{job}/terminate HTTP/1.1\r\nHost: b\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         )
         .unwrap();
         let mut body = String::new();

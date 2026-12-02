@@ -315,12 +315,12 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
 
     def case_missing_sandbox_404() -> str:
         try:
-            rvisor.Sandbox.from_id("0:999999999")
+            rvisor.Sandbox.from_id("job-0000000000xsnjfz")
         except rvisor.NotFoundError as exc:
             if exc.status != 404:
                 raise AssertionError(f"expected 404, got {exc.status}")
             return "404 NotFoundError verified"
-        raise AssertionError("expected NotFoundError for nonexistent sandbox 0:999999999")
+        raise AssertionError("expected NotFoundError for a sandbox that does not exist")
 
     def case_app_lifecycle() -> str:
         app = rvisor.App("e2e-g1-app")
@@ -469,7 +469,7 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         if again.status != rvisor.TerminateOutcome.ALREADY_EXITED:
             raise AssertionError(f"second RVRP terminate expected already_exited, got {again.status}")
         try:
-            c.get_sandbox("0:999999999")
+            c.get_sandbox("job-0000000000xsnjfz")
         except rvisor.NotFoundError as exc:
             if exc.status != 404:
                 raise AssertionError(f"expected 404 mapping, got {exc.status}") from exc

@@ -446,7 +446,7 @@ fn attach_ticket_json_serialization_and_validation() {
             "target_kind": "edge",
             "session_id": "0123456789abcdef0123456789abcdef",
             "expires_at_unix_ms": 1700000030000,
-            "fallback_attach_url": "/v1/sandboxes/0:7/attach"
+            "fallback_attach_url": "/v1/sandboxes/job-0000000000000007/attach"
         }"#,
     )
     .unwrap();
@@ -459,7 +459,7 @@ fn attach_ticket_json_serialization_and_validation() {
             target_kind: AttachTargetKind::Edge,
             session_id: "0123456789abcdef0123456789abcdef".into(),
             expires_at_unix_ms: 1_700_000_030_000,
-            fallback_attach_url: "/v1/sandboxes/0:7/attach".into(),
+            fallback_attach_url: "/v1/sandboxes/job-0000000000000007/attach".into(),
         }
     );
 
@@ -471,7 +471,7 @@ fn attach_ticket_json_serialization_and_validation() {
             "target_kind": "worker",
             "session_id": "short",
             "expires_at_unix_ms": 1700000030000,
-            "fallback_attach_url": "/v1/sandboxes/0:7/attach"
+            "fallback_attach_url": "/v1/sandboxes/job-0000000000000007/attach"
         }"#,
     )
     .unwrap();
@@ -509,14 +509,14 @@ fn mock_http_sends_binary_version_header_and_handles_all_phase2_endpoints() {
             "Created",
             "application/json",
             vec![(X_RVISOR_BINARY_VERSION_HEADER, BINARY_VERSION_TAG)],
-            r#"{"job_id":"0:7","state":"pending","tier":"on-demand"}"#.to_owned(),
+            r#"{"job_id":"job-0000000000000007","state":"pending","tier":"on-demand"}"#.to_owned(),
         ),
-        ("POST", "/v1/sandboxes/0:7/attach-ticket") => (
+        ("POST", "/v1/sandboxes/job-0000000000000007/attach-ticket") => (
             200,
             "OK",
             "application/json",
             vec![(X_RVISOR_BINARY_VERSION_HEADER, BINARY_VERSION_TAG)],
-            r#"{"ticket":"tok-abc","target_addr":"10.0.0.5:7443","target_kind":"worker","session_id":"0123456789abcdef0123456789abcdef","expires_at_unix_ms":1700000030000,"fallback_attach_url":"/v1/sandboxes/0:7/attach"}"#.to_owned(),
+            r#"{"ticket":"tok-abc","target_addr":"10.0.0.5:7443","target_kind":"worker","session_id":"0123456789abcdef0123456789abcdef","expires_at_unix_ms":1700000030000,"fallback_attach_url":"/v1/sandboxes/job-0000000000000007/attach"}"#.to_owned(),
         ),
         _ => (
             404,
@@ -559,7 +559,7 @@ fn mock_http_sends_binary_version_header_and_handles_all_phase2_endpoints() {
         .expect("create with constraints");
     assert_eq!(created.job_id, JobId::new(0, 7));
 
-    // 3. POST /v1/sandboxes/0:7/attach-ticket
+    // 3. POST /v1/sandboxes/job-0000000000000007/attach-ticket
     let ticket = client
         .issue_attach_ticket(
             JobId::new(0, 7),
@@ -572,7 +572,10 @@ fn mock_http_sends_binary_version_header_and_handles_all_phase2_endpoints() {
         .expect("issue_attach_ticket");
     assert_eq!(ticket.ticket, "tok-abc");
     assert_eq!(ticket.target_kind, AttachTargetKind::Worker);
-    assert_eq!(ticket.fallback_attach_url, "/v1/sandboxes/0:7/attach");
+    assert_eq!(
+        ticket.fallback_attach_url,
+        "/v1/sandboxes/job-0000000000000007/attach"
+    );
 
     // Verify outbound X-Rvisor-Binary-Version header on every request and payload contents.
     let recorded = srv.recorded.lock().unwrap();
