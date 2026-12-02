@@ -486,19 +486,21 @@ exec /sbin/vivid-init
             &format!(
                 "mkdir /corpus; d=0; \
                  while [ $d -lt {CORPUS_DIRS} ]; do mkdir /corpus/d$d || break; \
-                 /bin/busybox seq 1 40000 | \
-                 /bin/busybox split -b 4096 -a 3 - /corpus/d$d/f || break; d=$((d+1)); done; \
+                 (set -o pipefail; /bin/busybox seq 1 40000 | \
+                 /bin/busybox split -b 4096 -a 3 - /corpus/d$d/f) || break; d=$((d+1)); done; \
                  dd if=/dev/zero of=/corpus/big bs=65536 count=32 2>/dev/null && \
                  mkdir -p /lower /upper /newroot /mnt; rc=$?; \
                  n=$(ls /corpus/d$((d-1)) | wc -l); \
+                 t=$(set -- /corpus/d*/f*; echo $#); \
                  k=$(df -k / | tail -1 | while read fs blocks used rest; do echo $used; done); \
-                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n image_used_kib=$k rc=$rc\""
+                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n files=$t image_used_kib=$k rc=$rc\""
             ),
         );
         let line = wait_line(m, "CORPUS dirs=");
         assert!(
             field(&line, "dirs") == CORPUS_DIRS as f64
                 && field(&line, "files_a_dir") > 0.0
+                && field(&line, "files") == CORPUS_DIRS as f64 * field(&line, "files_a_dir")
                 && field(&line, "rc") == 0.0,
             "{line}"
         );
