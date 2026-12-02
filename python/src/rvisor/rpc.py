@@ -12,6 +12,7 @@ import threading
 from typing import Callable, Mapping, TypeVar
 
 from . import rvisor_edge_rvrpc as edge
+from .ids import format_job_id, format_worker_id, parse_job_id
 from .errors import (
     ApiError,
     ConfigurationError,
@@ -63,6 +64,7 @@ _STATE = {
     edge.SandboxState.PENDING: "pending",
     edge.SandboxState.RUNNING: "running",
     edge.SandboxState.EXITED: "exited",
+    edge.SandboxState.STOPPED: "stopped",
 }
 _SNAPSHOT_MODE = {
     SnapshotMode.FORK: edge.SnapshotMode.FORK,
@@ -216,7 +218,7 @@ class RpcTransport:
         raw = self._call(edge.METHOD_CREATE_SANDBOX, req.encode(), "CreateSandbox")
         resp = edge.CreateSandboxResponse.decode(raw)
         return SandboxInfo(
-            job_id=f"{resp.job_shard}:{resp.job_seq}",
+            job_id=format_job_id(resp.job_shard, resp.job_seq),
             state=_STATE[resp.state],
             tier=tier,
             preemption_outcome=preemption_outcome,
@@ -245,7 +247,7 @@ class RpcTransport:
         else:
             rpc_mode = edge.RestoreMode.RESUME
             assert job_id is not None
-            shard, seq = (int(p) for p in job_id.split(":"))
+            shard, seq = parse_job_id(job_id)
         req = edge.RestoreSandboxRequest(
             request_id=bytes.fromhex(request_id),
             manifest_digest=bytes.fromhex(manifest_digest),
@@ -262,7 +264,7 @@ class RpcTransport:
         raw = self._call(edge.METHOD_RESTORE_SANDBOX, req.encode(), "RestoreSandbox")
         resp = edge.CreateSandboxResponse.decode(raw)
         return SandboxInfo(
-            job_id=f"{resp.job_shard}:{resp.job_seq}",
+            job_id=format_job_id(resp.job_shard, resp.job_seq),
             state=_STATE[resp.state],
             tier=tier,
             preemption_outcome=preemption_outcome,
@@ -271,7 +273,7 @@ class RpcTransport:
         )
 
     def snapshot_sandbox(self, job_id: str, *, mode: SnapshotMode) -> Snapshot:
-        shard, seq = (int(p) for p in job_id.split(":"))
+        shard, seq = parse_job_id(job_id)
         req = edge.SnapshotSandboxRequest(
             job_shard=shard,
             job_seq=seq,
@@ -283,13 +285,13 @@ class RpcTransport:
         return Snapshot(
             snapshot_id=digest,
             manifest_digest=digest,
-            source_job_id=f"{resp.job_shard}:{resp.job_seq}",
+            source_job_id=format_job_id(resp.job_shard, resp.job_seq),
             mode=mode,
             captured_parts=resp.captured_parts,
         )
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
-        shard, seq = (int(p) for p in job_id.split(":"))
+        shard, seq = parse_job_id(job_id)
         req = edge.GetSandboxRequest(job_shard=shard, job_seq=seq)
         raw = self._call(edge.METHOD_GET_SANDBOX, req.encode(), "GetSandbox")
         return _info_from_record(edge.SandboxRecord.decode(raw))
@@ -301,7 +303,7 @@ class RpcTransport:
         return [_info_from_record(r) for r in edge.ListSandboxesResponse.decode(raw).sandboxes]
 
     def terminate_sandbox(self, job_id: str, grace_ms: int) -> TerminateResponse:
-        shard, seq = (int(p) for p in job_id.split(":"))
+        shard, seq = parse_job_id(job_id)
         req = edge.TerminateSandboxRequest(
             job_shard=shard, job_seq=seq, grace_ms=min(int(grace_ms), 0xFFFF_FFFF)
         )
@@ -320,7 +322,7 @@ class RpcTransport:
         delay_ms: int = 0,
     ) -> list[edge.ExecStreamChunk]:
         """Send one `StreamExec` request, half-close, and collect every output chunk."""
-        shard, seq = (int(p) for p in job_id.split(":"))
+        shard, seq = parse_job_id(job_id)
         req = edge.ExecStreamRequest(
             job_shard=shard,
             job_seq=seq,
@@ -354,25 +356,33 @@ class RpcTransport:
                 self._conn = None
 
 
-def _placement(worker_id: int, attempt: int, epoch: int) -> dict[str, int | None]:
+def _placement(worker_id: int, attempt: int, epoch: int) -> dict[str, int | str | None]:
     placed = worker_id != 0
     return {
-        "worker_id": worker_id if placed else None,
+        "worker_id": format_worker_id(worker_id) if placed else None,
         "attempt": attempt if placed else None,
         "epoch": epoch if placed else None,
     }
 
 
 def _info_from_record(r: edge.SandboxRecord) -> SandboxInfo:
-    """`RVRP` records carry `exit_code`/`exit_count` but not the exit reason or timestamp."""
-    exited = r.state == edge.SandboxState.EXITED or r.exit_count > 0
+    """`RVRP` records carry `exit_code`/`exit_count` but not the exit timestamp, and of the exit
+    reason only whether the job stopped (`moved`, resumable) or exited."""
+    stopped = r.state == edge.SandboxState.STOPPED
+    exited = stopped or r.state == edge.SandboxState.EXITED or r.exit_count > 0
     data: dict[str, object] = {
-        "job_id": f"{r.job_shard}:{r.job_seq}",
+        "job_id": format_job_id(r.job_shard, r.job_seq),
         "state": _STATE[r.state],
         "tier": _TIER_BACK[r.tier].value,
         "preemption_outcome": _PREEMPTION_BACK[r.preemption].value,
         **_placement(r.worker_id, r.attempt, r.epoch),
     }
     if exited:
-        data["exit"] = {"exit_code": r.exit_code, "exit_count": max(1, r.exit_count)}
+        data["exit"] = {
+            "reason": "moved" if stopped else "exited",
+            "exit_code": r.exit_code,
+            "exit_count": max(1, r.exit_count),
+        }
+    if any(r.last_snapshot):
+        data["last_snapshot"] = r.last_snapshot.hex()
     return SandboxInfo.from_dict(data)

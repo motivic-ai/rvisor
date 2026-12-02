@@ -5907,6 +5907,25 @@ fn lazy_read_with(
     order: &[(usize, u64)],
     configure: impl FnOnce(&mut RestoreOptions),
 ) -> (u64, u64, Option<BlobProfile>) {
+    let pages: Vec<(u64, [u8; PAGE_SIZE])> = order
+        .iter()
+        .map(|&(region, page)| {
+            (
+                FETCH_REGIONS[region].0 + page * PAGE_SIZE_U64,
+                fetch_test_page(region, page),
+            )
+        })
+        .collect();
+    lazy_read_pages(store, manifest_id, &pages, configure)
+}
+
+/// Restores lazily and reads the given `(address, expected page)` list in order.
+fn lazy_read_pages(
+    store: &Arc<dyn BlobStore>,
+    manifest_id: &BlobId,
+    pages: &[(u64, [u8; PAGE_SIZE])],
+    configure: impl FnOnce(&mut RestoreOptions),
+) -> (u64, u64, Option<BlobProfile>) {
     let q = QuiescenceDomain::new();
     let ts = TableSet::new(Arc::clone(&q));
     let mm = MmManager::new(
@@ -5939,13 +5958,9 @@ fn lazy_read_with(
     };
     let as_h = restored.restored_spaces[0].1;
     let mut got = [0u8; PAGE_SIZE];
-    for &(region, page) in order {
-        let va = FETCH_REGIONS[region].0 + page * PAGE_SIZE_U64;
-        mm.copy_in(as_h, va, &mut got).unwrap();
-        assert!(
-            got == fetch_test_page(region, page),
-            "region {region} page {page} differs"
-        );
+    for (va, expected) in pages {
+        mm.copy_in(as_h, *va, &mut got).unwrap();
+        assert!(got == *expected, "the page at {va:#x} differs");
     }
     let reads = restored.backings.iter().map(|b| b.stats().blob_reads).sum();
     let bytes = restored.backings.iter().map(|b| b.stats().bytes_read).sum();
@@ -6124,6 +6139,132 @@ fn blob_aligned_fetch_records_the_faulting_page_first_in_the_profile() {
         opts.preload_budget_bytes = PAGE_SIZE;
     });
     assert_eq!(reads, 0);
+}
+
+/// Captures one address space in full after `build` has filled it, with the file contents
+/// `build` returns.
+fn capture_one_space(
+    store: &Arc<dyn BlobStore>,
+    build: impl FnOnce(
+        &MmManager<MockPlatform>,
+        &rvisor_kernel_table::RegisteredThread,
+        rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
+    ) -> Vec<(
+        u64,
+        rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    )>,
+) -> BlobId {
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let mm = MmManager::new(
+        &ts,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let files = build(&mm, &reg, as_h);
+    let mut lineage = SnapshotLineage::new();
+    let cap = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[(1, as_h)],
+        file_contents: &files,
+        tables: &[],
+        secrets_provider: None,
+    };
+    let options = CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64);
+    let snap =
+        SnapshotEngine::capture_snapshot(&cap, store, options, &mut lineage, |_| {}).unwrap();
+    snap.manifest_id
+}
+
+/// Two mappings over one stored run: the unit that holds the first page of the second
+/// mapping starts in the first, and the read must not.
+#[test]
+fn blob_aligned_fetch_does_not_reach_before_the_start_of_a_mapping() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x5000_0000u64;
+    let manifest_id = capture_one_space(&store, |mm, reg, as_h| {
+        mm.mmap_anonymous(
+            reg,
+            as_h,
+            va,
+            32 * PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+        for p in 0..32u64 {
+            mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &page_pattern(80, p))
+                .unwrap();
+        }
+        mm.mprotect(
+            reg,
+            as_h,
+            va + 16 * PAGE_SIZE_U64,
+            16 * PAGE_SIZE_U64,
+            Prot::READ,
+        )
+        .unwrap();
+        Vec::new()
+    });
+
+    let pages: Vec<(u64, [u8; PAGE_SIZE])> = (16..32u64)
+        .chain(0..16)
+        .map(|p| (va + p * PAGE_SIZE_U64, page_pattern(80, p)))
+        .collect();
+    let (reads, bytes, _) = lazy_read_pages(&store, &manifest_id, &pages, |opts| {
+        opts.fetch_unit_pages = 32;
+    });
+    assert_eq!((reads, bytes), (2, 32 * PAGE_SIZE_U64));
+}
+
+/// A private file mapping with one private page: a fault on the file page after it reads
+/// that page of the file alone, so the private page is not covered by the file's bytes.
+#[test]
+fn a_fault_served_by_the_file_brings_in_no_file_page_before_it() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x5000_0000u64;
+    let manifest_id = capture_one_space(&store, |mm, reg, as_h| {
+        let fc = mm.create_file_content(reg).unwrap();
+        for p in 0..8u64 {
+            mm.write_file(fc, p * PAGE_SIZE_U64, &page_pattern(81, p))
+                .unwrap();
+        }
+        mm.mmap_file(
+            reg,
+            as_h,
+            va,
+            8 * PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        mm.copy_out(as_h, va + 2 * PAGE_SIZE_U64, &page_pattern(82, 2))
+            .unwrap();
+        vec![(1, fc)]
+    });
+
+    let pages = [
+        (va + 3 * PAGE_SIZE_U64, page_pattern(81, 3)),
+        (va + 2 * PAGE_SIZE_U64, page_pattern(82, 2)),
+        (va, page_pattern(81, 0)),
+    ];
+    lazy_read_pages(&store, &manifest_id, &pages, |opts| {
+        opts.fetch_unit_pages = 4;
+    });
 }
 
 #[test]

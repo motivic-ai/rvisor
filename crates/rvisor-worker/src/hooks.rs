@@ -1913,6 +1913,7 @@ mod tests {
             epoch: PlacementEpoch(1),
             source,
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
@@ -2069,6 +2070,7 @@ mod tests {
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_id },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,

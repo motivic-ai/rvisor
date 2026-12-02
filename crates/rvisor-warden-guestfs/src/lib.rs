@@ -53,7 +53,7 @@ pub use events::{EventCounters, EventKey};
 pub use hold::ActiveHold;
 pub use lifetime::Lifetime;
 pub use maintenance::{ActiveMaintenance, MaintenanceKind};
-pub use meta::{SandboxMeta, format_job_id, format_job_tier};
+pub use meta::{SandboxMeta, format_job_tier};
 pub use ready::GuestReadySink;
 pub use signal::{GuestSignalSink, parse_signal_spec};
 pub use snapshot::{

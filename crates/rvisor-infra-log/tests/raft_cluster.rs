@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -929,18 +929,29 @@ fn cluster_wal_crash_restart_recovery_and_torn_tail_truncation() {
     victim_node.kill();
     drop(victim_node);
 
-    // Inject a torn tail into victim's `raft.wal` to simulate a crash mid-write!
+    // Leave a group commit in victim's `raft.wal` as a crash mid-write does: its first sector
+    // on disk, the rest of the record still zero.
     let victim_dir = cluster.temp_dir.path().join(format!("node-{victim_id}"));
     let wal_path = victim_dir.join("raft.wal");
     {
+        let raw = fs::read(&wal_path).expect("read victim raft.wal");
+        let mut end = 32;
+        while raw.get(end..end + 4) == Some(&b"RREC"[..]) {
+            end += 24 + u32::from_le_bytes(raw[end + 4..end + 8].try_into().unwrap()) as usize;
+        }
+        assert!(end > 32 && raw[end..].iter().all(|&b| b == 0));
+        let mut torn = Vec::new();
+        torn.extend_from_slice(b"RREC");
+        torn.extend_from_slice(&2048u32.to_le_bytes());
+        torn.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        torn.extend_from_slice(&(end as u64).to_le_bytes());
+        torn.resize((end / 512 + 1) * 512 - end, 0xAA);
         let mut f = OpenOptions::new()
-            .append(true)
+            .write(true)
             .open(&wal_path)
             .expect("open victim raft.wal");
-        f.write_all(b"RREC").unwrap();
-        f.write_all(&256u32.to_le_bytes()).unwrap();
-        f.write_all(&0x1234_5678u32.to_le_bytes()).unwrap();
-        f.write_all(&[0xAA, 0xBB, 0xCC]).unwrap(); // truncated payload!
+        f.seek(SeekFrom::Start(end as u64)).unwrap();
+        f.write_all(&torn).unwrap();
         f.sync_all().unwrap();
     }
 
@@ -2189,6 +2200,82 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
                 .any(|r| r.manifest_blob == Some(m3) || r.result_blob == Some(m3)),
             "node {id} must not pin repeat manifest M3"
         );
+    }
+}
+
+/// A shard of several voters starts at state machine version 1 and stays there until its
+/// first stop. A job that ended for good there is not resumed either, on any voter.
+#[test]
+fn cluster_of_three_current_voters_refuses_a_resume_of_a_terminal_job() {
+    let cluster = ShardCluster::start_3node("terminal-resume", 4, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+
+    let created = leader
+        .append_creates(now_ms, vec![make_request(4, 1, now_ms + 120_000, 0)])
+        .expect("create");
+    assert_eq!(created.created_count, 1);
+    let job_id = JobId::new(4, 1);
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+            1_000,
+        ))
+        .expect("place");
+    let killed = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Killed,
+        worker_id: 101,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: now_ms + 5,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    assert!(matches!(
+        leader.append_exit(killed).expect("exit"),
+        ExitOutcome::Recorded { .. }
+    ));
+    assert_eq!(
+        leader.applied_state_machine_version().unwrap(),
+        SHARD_SM_VERSION_V1
+    );
+
+    let mut resume = make_request(4, 2, now_ms + 120_000, 0);
+    resume.flags = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::OnDemand,
+        PreemptionOutcome::Move,
+        false,
+    );
+    resume.job_id = job_id;
+    let answer = leader
+        .append_creates(now_ms + 10, vec![resume])
+        .expect("resume answered");
+    assert_eq!(answer.created_count, 0);
+    match &answer.items[..] {
+        [CreateBatchItem::Error(msg)] => {
+            assert!(msg.starts_with("resume precondition failed"), "{msg}")
+        }
+        other => panic!("a killed job was resumed: {other:?}"),
+    }
+
+    cluster.wait_all_applied(&[1, 2, 3], leader.commit_index(), Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited, "node {id}");
+        assert_eq!(entry.incarnation, 1, "node {id}");
+        assert_eq!(entry.last_exit, Some(killed), "node {id}");
     }
 }
 

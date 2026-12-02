@@ -1178,8 +1178,8 @@ impl SchedulerState {
                         unsupported_kind_refusals.load(Ordering::Relaxed)
                     };
                     eprintln!(
-                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {err} (total_unsupported_kind_refusals={count})",
-                        job_id.shard, job_id.sequence
+                        "rvisor-infra-scheduler: refusing job {} in placement queue: {err} (total_unsupported_kind_refusals={count})",
+                        job_id
                     );
                 }
                 continue;
@@ -1377,8 +1377,8 @@ impl SchedulerState {
                             unsupported_kind_refusals.load(Ordering::Relaxed)
                         };
                         eprintln!(
-                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
-                            cand.job_id.shard, cand.job_id.sequence
+                            "rvisor-infra-scheduler: refusing job {} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
+                            cand.job_id
                         );
                     }
                     continue;
@@ -2485,8 +2485,8 @@ impl SchedulerServer {
                     let rec = placement_exit(job_id, a, reason);
                     let msg = (reason == ExitReason::Failed).then(|| {
                         format!(
-                            "worker {worker_id} rejoined under lease {} without job {}:{}",
-                            lease_term.0, job_id.shard, job_id.sequence
+                            "worker {worker_id} rejoined under lease {} without job {}",
+                            lease_term.0, job_id
                         )
                     });
                     job.exiting = true;
@@ -4071,8 +4071,8 @@ fn handle_exit_report(
             .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
         if is_image_build {
             eprintln!(
-                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {}:{} from worker {}",
-                rec.job_id.shard, rec.job_id.sequence, session_worker_id
+                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {} from worker {}",
+                rec.job_id, session_worker_id
             );
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
@@ -4106,8 +4106,8 @@ fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>
             Ok(()) => result,
             Err(reason) => {
                 eprintln!(
-                    "rvisor-infra-scheduler: dropping unusable exit result for {}:{} ({}): appending exit without result",
-                    rec.job_id.shard, rec.job_id.sequence, reason
+                    "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
+                    rec.job_id, reason
                 );
                 None
             }
@@ -4618,8 +4618,8 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         RefusalKind::from_spawn_error(err),
                                     ) {
                                         eprintln!(
-                                            "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err}",
-                                            item.job_id.shard, item.job_id.sequence, item.log_index
+                                            "rvisor-infra-scheduler: refusing job {} at log_index {}: {err}",
+                                            item.job_id, item.log_index
                                         );
                                     }
                                 } else {
@@ -4668,8 +4668,8 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         .fetch_add(1, Ordering::Relaxed)
                                         .saturating_add(1);
                                     eprintln!(
-                                        "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err} (total_refusals={count})",
-                                        item.job_id.shard, item.job_id.sequence, item.log_index
+                                        "rvisor-infra-scheduler: refusing job {} at log_index {}: {err} (total_refusals={count})",
+                                        item.job_id, item.log_index
                                     );
                                 }
                             }
@@ -4803,6 +4803,7 @@ pub fn build_spawn_item(
         epoch,
         source,
         mode,
+        runtime: req.runtime,
         limits: JobLimits {
             cpu_millis: req.cpu_millis,
             memory_mib: req.memory_mib,
@@ -4909,6 +4910,7 @@ mod tests {
         )
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
+        assert_eq!(item.runtime, JobRuntime::Rvisor);
         assert_eq!(item.environment_id, 42);
         assert_eq!(item.mesh_ids, [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0]);
 
@@ -4940,6 +4942,7 @@ mod tests {
             }
         );
         assert_eq!(build_item.mode, SpawnMode::Clone);
+        assert_eq!(build_item.runtime, build_req.runtime);
 
         // Missing spec_digest fails closed with a named error.
         let missing_spec = JobCreateRequest {
@@ -5111,6 +5114,8 @@ mod tests {
                 reclaim_notice_ms: 0,
                 gpu_count: 0,
                 has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
                 kernel_major: 6,
                 kernel_minor: 10,
                 page_size_bytes: 4096,
@@ -5344,6 +5349,8 @@ mod tests {
                 reclaim_notice_ms: 0,
                 gpu_count: 0,
                 has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
                 kernel_major: 6,
                 kernel_minor: 10,
                 page_size_bytes: 4096,

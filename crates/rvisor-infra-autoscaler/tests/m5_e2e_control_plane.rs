@@ -47,6 +47,7 @@ use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, HashAlgorithm,
     HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobTier, JoinRequest, LeaseTerm,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION, ShardId, WorkerId,
+    format_worker_id,
 };
 
 // ============================================================================
@@ -954,6 +955,8 @@ fn make_probe(reclaimable: bool, cpu_millis: u32, mem_mib: u32, build_byte: u8) 
         total_memory_mib: mem_mib,
         total_cpu_millis: cpu_millis,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
         gpu_count: 0,
@@ -1195,7 +1198,7 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         assert!(
             admin_workers
                 .body
-                .contains(&format!(r#""worker_id":{wid}"#)),
+                .contains(&format!(r#""worker_id":"{}""#, format_worker_id(*wid))),
             "missing worker {wid} in {}",
             admin_workers.body
         );
@@ -1260,7 +1263,8 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         );
         let jid = extract_json_str(&resp.body, "job_id").expect("job_id");
         assert!(
-            jid.starts_with(&format!("{target_shard}:")),
+            jid.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard),
             "expected shard {target_shard} job_id, got {jid}"
         );
         expected_ta_jobs.insert(rid_hex, jid);
@@ -1288,7 +1292,10 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             resp.body
         );
         let jid = extract_json_str(&resp.body, "job_id").expect("job_id");
-        assert!(jid.starts_with(&format!("{target_shard}:")));
+        assert!(
+            jid.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard)
+        );
         expected_tb_jobs.insert(rid_hex, jid);
     }
 
@@ -1453,7 +1460,10 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             r1.body
         );
         let jid1 = extract_json_str(&r1.body, "job_id").expect("post-failover job_id");
-        assert!(jid1.starts_with(&format!("{target_shard}:")));
+        assert!(
+            jid1.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard)
+        );
 
         // Immediate retry with identical request_id -> must deduplicate to exact same JobId!
         let r2 = http_send(

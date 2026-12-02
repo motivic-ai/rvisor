@@ -432,8 +432,9 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
     // Late SessionOpenFenced(epoch=1) is rejected with FencingTokenStale.
     let stale_open = cli.session_open_fenced(60_000, job, 1).unwrap_err();
     assert!(
-        matches!(stale_open, DataError::FencingTokenStale(_)),
-        "stale epoch=1 open must fail with FencingTokenStale, got {stale_open:?}"
+        matches!(&stale_open, DataError::FencingTokenStale(msg)
+            if msg == "job-000g00000000001a placement_epoch 1 < active epoch 2"),
+        "stale epoch=1 open must fail with FencingTokenStale and name the job, got {stale_open:?}"
     );
 
     // Unrelated job's session is still healthy.

@@ -1397,8 +1397,9 @@ impl WorkerShared {
                             duration_ms: u64::try_from(exec.elapsed.as_millis())
                                 .unwrap_or(u64::MAX),
                         };
+                        let stopping = item.control.begin_stop(exec.manifest);
                         invoke_snapshot_committed_hook(self, event);
-                        let _ = item.control.stop_after_snapshot(exec.manifest);
+                        let _ = stopping && item.control.finish_stop();
                         report.checkpointed += 1;
                     } else {
                         let _ = item.control.request_terminate(grace_ms);
@@ -1790,6 +1791,7 @@ impl WorkerShared {
         socket_path: &Path,
         exit_journal_path: &Path,
     ) -> ExitReason {
+        control.wait_stop_published();
         // The exit is reported only once the output is drained, so whoever sees the job
         // exited can read all of it.
         let console = {
@@ -1960,6 +1962,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         config.data_namespace_prefix.clone(),
     )
     .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    // Taken first: a second worker on this directory stops before it touches a cgroup or warden.
+    let journal = JournalStore::open(config.journal_dir.clone())?;
     raise_nofile_soft_limit_to_hard();
     let peer_key = config
         .peer_key_file
@@ -1995,7 +1999,6 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         job_lifecycle_hooks.push(Arc::new(PagerLifecycleHook::new(admin_sock.clone())));
     }
     fs::create_dir_all(&config.blob_dir)?;
-    let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
 
     // Recover any prior state from `--journal-dir` (zero work on a fresh host).
@@ -3422,8 +3425,11 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
+    } else if bare != (item.runtime == JobRuntime::Bare) {
+        Some(RefusalReason::InvalidSpec)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
         || (self_supervised && self_bin.is_none())
+        || item.runtime == JobRuntime::Vivid
     {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
@@ -4308,8 +4314,8 @@ fn invoke_snapshot_committed_hook(shared: &WorkerShared, event: SnapshotCommitEv
         .is_err()
     {
         eprintln!(
-            "rvisor-worker: SnapshotCommittedHook panicked for job {}:{} snapshot_id={}",
-            event.job_id.shard, event.job_id.sequence, event.snapshot_id
+            "rvisor-worker: SnapshotCommittedHook panicked for job {} snapshot_id={}",
+            event.job_id, event.snapshot_id
         );
     }
 }
@@ -4424,8 +4430,10 @@ fn execute_snapshot_fenced(
                     // off-loop snapshot worker thread (never holding state mutex or blocking
                     // the control-plane read loop), BEFORE terminating a `Stop` sandbox or
                     // sending `SnapshotResponse` so downstream registries observe the commit
-                    // before the job can exit or callers act on the manifest. Guarded with
-                    // `catch_unwind` so a panicking hook never skips `Stop` termination.
+                    // before the job's exit is recorded or callers act on the manifest. The
+                    // warden ends a stopped sandbox by itself after its hold, so the manifest
+                    // is attached to the exit first and the record waits for the hook. Guarded
+                    // with `catch_unwind` so a panicking hook never skips `Stop` termination.
                     let event = SnapshotCommitEvent {
                         job_id: req.job_id,
                         snapshot_id: shared.next_snapshot_id(),
@@ -4435,9 +4443,11 @@ fn execute_snapshot_fenced(
                         captured_parts: exec.captured_parts,
                         duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
                     };
+                    let stop = matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move);
+                    let stopping = stop && control.begin_stop(exec.manifest);
                     invoke_snapshot_committed_hook(shared, event);
-                    if matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move) {
-                        let exit = if control.stop_after_snapshot(exec.manifest) {
+                    if stop {
+                        let exit = if stopping && control.finish_stop() {
                             control
                                 .wait_exited(STOP_EXIT_WAIT)
                                 .or_else(|| control.abandon_stop(STOP_EXIT_WAIT))
@@ -5280,8 +5290,13 @@ mod tests {
         backend: Arc<dyn SnapshotBackend>,
         snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
     ) -> Arc<WorkerShared> {
+        // One journal directory per worker state: some tests build several on one `tmp`.
+        static JOURNALS: AtomicU64 = AtomicU64::new(0);
         let blob_dir = tmp.0.join("blobs");
-        let journal_dir = tmp.0.join("journal");
+        let journal_dir = tmp.0.join(format!(
+            "journal-{}",
+            JOURNALS.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir_all(&blob_dir).unwrap();
         let journal = JournalStore::open(journal_dir).unwrap();
         Arc::new(WorkerShared {
@@ -5963,6 +5978,7 @@ mod tests {
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
             mode: rvisor_protocol::SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
@@ -6017,7 +6033,7 @@ mod tests {
 
     /// The job leaves the active table, its `Failed` exit enters the outbox and the exited
     /// table in the same journal write, and a terminate then answers `AlreadyExited`.
-    fn assert_failure_recorded(tmp: &TestTempDir, shared: &WorkerShared, job_id: JobId) {
+    fn assert_failure_recorded(shared: &WorkerShared, job_id: JobId) {
         let epoch = PlacementEpoch(1);
         {
             let state = shared.state.lock().unwrap();
@@ -6030,10 +6046,7 @@ mod tests {
             );
             assert_eq!(exit.result, BlobId::ZERO);
         }
-        let journaled = JournalStore::open(tmp.0.join("journal"))
-            .unwrap()
-            .load()
-            .unwrap();
+        let journaled = shared.journal.load().unwrap();
         assert!(
             journaled
                 .exit_outbox
@@ -6085,7 +6098,7 @@ mod tests {
             -10,
             "blob error".into(),
         );
-        assert_failure_recorded(&tmp, &shared, job_id);
+        assert_failure_recorded(&shared, job_id);
     }
 
     #[test]
@@ -6122,7 +6135,7 @@ mod tests {
                 })
             ))
         ));
-        assert_failure_recorded(&tmp, &shared, job_id);
+        assert_failure_recorded(&shared, job_id);
     }
 
     #[cfg(target_os = "linux")]
@@ -6448,6 +6461,7 @@ mod tests {
                 epoch,
                 source: SpawnSource::Bare { spec: BlobId::ZERO },
                 mode: rvisor_protocol::SpawnMode::Clone,
+                runtime: JobRuntime::Bare,
                 limits: JobLimits {
                     cpu_millis: 500,
                     memory_mib: 64,
@@ -8013,6 +8027,7 @@ mod tests {
                 memory_mib: 128,
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             source: SpawnSource::ColdBoot {
                 spec: BlobId::new(BlobTag(1), [0xAB; 32]),
             },

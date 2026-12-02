@@ -11,6 +11,10 @@ readme.workspace = true
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-platform = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-warden-control = { workspace = true }
+
 [lints]
 workspace = true
 
@@ -20,4 +24,12 @@ harness = false
 
 [[bench]]
 name = "restore_ram"
+harness = false
+
+[[bench]]
+name = "mapped_ahead"
+harness = false
+
+[[bench]]
+name = "mapped_cold"
 harness = false

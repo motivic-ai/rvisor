@@ -28,9 +28,9 @@ use rvisor_protocol::console::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ConsoleAttachRequest, ConsoleReadRequest,
     ConsoleStatus, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostArch, JobId, JobLimits,
-    JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, PlacementRecord,
-    RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
-    TerminateStatus, WardenControlMessage, WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementRecord, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
+    TerminateRequest, TerminateStatus, WardenControlMessage, WorkerMessage,
 };
 
 const LEADER: LeaderTerm = LeaderTerm(3);
@@ -460,6 +460,7 @@ impl Worker {
                 ),
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,
@@ -1138,9 +1139,8 @@ fn api_attach(
     let mut s = TcpStream::connect(api).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     let mut req = format!(
-        "GET /v1/sandboxes/{}:{}/attach{query} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n",
-        job.shard, job.sequence
-    )
+        "GET /v1/sandboxes/{}/attach{query} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n",
+        job)
     .into_bytes();
     req.extend_from_slice(early);
     s.write_all(&req).unwrap();
@@ -1153,13 +1153,12 @@ fn api_attach(
 fn api_create(stack: &ApiStack, w: &mut Worker, key: &str) -> JobId {
     let c = http(stack.api.local_addr(), "POST", "/v1/sandboxes", key);
     assert_eq!(c.status, 201, "{}", String::from_utf8_lossy(&c.body));
-    let seq: u64 = String::from_utf8_lossy(&c.body)
+    let job: JobId = String::from_utf8_lossy(&c.body)
         .lines()
-        .find_map(|l| l.strip_prefix("job_id=0:").map(str::to_owned))
+        .find_map(|l| l.strip_prefix("job_id=").map(str::to_owned))
         .unwrap()
         .parse()
         .unwrap();
-    let job = JobId::new(0, seq);
     w.spawn(job);
     stack
         .log
@@ -1177,7 +1176,7 @@ fn api_attach_and_output_through_the_real_worker() {
     let stack = api_stack(&w);
     let api = stack.api.local_addr();
     let job = api_create(&stack, &mut w, &stack.k1);
-    let path = |route: &str| format!("/v1/sandboxes/0:{}/{route}", job.sequence);
+    let path = |route: &str| format!("/v1/sandboxes/{}/{route}", job);
 
     let mut early = Vec::new();
     put_console_frame(&mut early, CONSOLE_STDIN, b"early\n");
@@ -1199,17 +1198,17 @@ fn api_attach_and_output_through_the_real_worker() {
     assert_eq!(out.header("x-rvisor-output-next"), Some("13"));
     assert_eq!(out.body, b" early\n");
 
-    let foreign = http(
-        api,
-        "GET",
-        &format!("/v1/sandboxes/0:{}", job.sequence),
-        &stack.k2,
-    );
+    let foreign = http(api, "GET", &format!("/v1/sandboxes/{}", job), &stack.k2);
     assert_eq!(foreign.status, 404);
     let r = http(api, "GET", &path("output"), &stack.k2);
     assert_eq!((r.status, &r.body), (404, &foreign.body));
     assert_eq!(api_attach(api, job, "", &stack.k2, &[]).err(), Some(404));
-    let unknown = http(api, "GET", "/v1/sandboxes/0:999/output", &stack.k1);
+    let unknown = http(
+        api,
+        "GET",
+        "/v1/sandboxes/job-00000000000000z7/output",
+        &stack.k1,
+    );
     assert_eq!(unknown.status, 404);
 
     c.send(CONSOLE_STDIN_EOF, &[]);
@@ -1254,7 +1253,7 @@ fn api_kill_on_close_terminates_through_the_real_worker() {
     let r = http(
         api,
         "GET",
-        &format!("/v1/sandboxes/0:{}/output", kept.sequence),
+        &format!("/v1/sandboxes/{}/output", kept),
         &stack.k1,
     );
     assert_eq!((r.status, r.body.as_slice()), (200, &b"ready\n"[..]));
@@ -1391,7 +1390,7 @@ fn api_with_the_peer_key_reaches_a_keyed_worker_and_a_wrong_key_does_not() {
     let out = http(
         api,
         "GET",
-        &format!("/v1/sandboxes/0:{}/output", job.sequence),
+        &format!("/v1/sandboxes/{}/output", job),
         &stack.k1,
     );
     assert_eq!((out.status, out.body.as_slice()), (200, &b"hello$ "[..]));
@@ -1401,7 +1400,7 @@ fn api_with_the_peer_key_reaches_a_keyed_worker_and_a_wrong_key_does_not() {
         let r = http(
             other.api.local_addr(),
             "GET",
-            &format!("/v1/sandboxes/0:{}/output", job.sequence),
+            &format!("/v1/sandboxes/{}/output", job),
             &other.k1,
         );
         assert_eq!(
@@ -1464,7 +1463,7 @@ fn a_busy_worker_is_not_reported_as_too_old() {
     let stack = api_stack(&w);
     let api = stack.api.local_addr();
     let job = api_create(&stack, &mut w, &stack.k1);
-    let path = format!("/v1/sandboxes/0:{}/output", job.sequence);
+    let path = format!("/v1/sandboxes/{}/output", job);
     assert_eq!(http(api, "GET", &path, &stack.k1).status, 200);
 
     let idle: Vec<TcpStream> = (0..32)
@@ -1567,6 +1566,7 @@ fn bare_job_has_no_console_on_attach_or_output() {
         epoch: EPOCH,
         source: SpawnSource::Bare { spec },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Bare,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

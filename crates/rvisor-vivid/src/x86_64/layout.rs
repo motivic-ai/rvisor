@@ -100,9 +100,45 @@ pub fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
     ])
 }
 
+/// Where guest physical memory that is not RAM starts: the first 1 GiB boundary at or above
+/// both the end of RAM and [`HIGH_RAM_START`].
+pub fn device_memory_start(ram_bytes: u64) -> Option<GuestAddress> {
+    const GIB: u64 = 1 << 30;
+    let &(base, len) = ram_regions(ram_bytes).ok()?.last()?;
+    let end = base.raw().checked_add(len)?.max(HIGH_RAM_START.raw());
+    end.checked_next_multiple_of(GIB).map(GuestAddress)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_memory_starts_at_a_gib_boundary_above_ram_and_four_gib() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(
+            device_memory_start(MIN_RAM_BYTES),
+            Some(GuestAddress(4 * GIB))
+        );
+        assert_eq!(
+            device_memory_start(MMIO_WINDOW_START),
+            Some(GuestAddress(4 * GIB))
+        );
+        // RAM above the device window continues at 4 GiB.
+        assert_eq!(
+            device_memory_start(MMIO_WINDOW_START + RAM_ALIGN),
+            Some(GuestAddress(5 * GIB))
+        );
+        assert_eq!(
+            device_memory_start(MMIO_WINDOW_START + GIB),
+            Some(GuestAddress(5 * GIB))
+        );
+        assert_eq!(
+            device_memory_start(MMIO_WINDOW_START + GIB + RAM_ALIGN),
+            Some(GuestAddress(6 * GIB))
+        );
+        assert_eq!(device_memory_start(0), None);
+    }
 
     #[test]
     fn ram_regions_boundaries_below_at_and_above_device_window() {

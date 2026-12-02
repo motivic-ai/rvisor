@@ -22,9 +22,9 @@ use rvisor_infra_registry::{
 };
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId,
-    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION, ReadyOutcome,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
+    JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION,
+    ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
 use rvisor_worker::{
@@ -265,7 +265,7 @@ fn error_resilience_with_root_stores_records_error_without_panicking() {
         .as_deref()
         .expect("last_error must be populated on RegistryError");
     assert!(
-        err_msg.contains("5:1"),
+        err_msg.contains("job-002g000000000001"),
         "expected job_id in error message, got: {err_msg}"
     );
     assert!(
@@ -559,6 +559,7 @@ fn make_spawn_item(req_byte: u8, shard: u16, seq: u64) -> SpawnItem {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

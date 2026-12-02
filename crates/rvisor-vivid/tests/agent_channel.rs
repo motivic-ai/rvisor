@@ -324,7 +324,10 @@ fn boot_fixture_with_disks(
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel,
-            extra: ExtraDevices { disks },
+            extra: ExtraDevices {
+                disks,
+                ..Default::default()
+            },
         },
         &mut kernel,
     )
