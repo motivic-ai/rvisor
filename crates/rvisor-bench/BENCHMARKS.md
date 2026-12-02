@@ -6262,8 +6262,9 @@ T 14:20:54 MemFree:181619 Cached:38082 Dirty:22 Writeback:0 Shmem:314 AnonHugePa
 ## GPU restore under a fault on one card: `Terminate` mid-restore, a stopped broker, and the helper's bound (`cargo xtask bench gpu-parity --restore-fault`, issue 2138)
 
 The parity scoreboard of the record above with one fault injected into the restore from the stop snapshot while it
-still reads from storage, and the same restores without a fault, on three wardens: the warden built at `ccd92d24`
-("base"), and two commits of pull request 2174 (kernel swath) passed with `--warden`. `--restore-fault` exists only in
+still reads from storage, and the same restores without a fault. The first chain (commands 1 to 11) is on three
+wardens: the warden built at `ccd92d24` ("base"), and two commits of pull request 2174 (kernel swath) passed with
+`--warden`; a second chain (commands 12 to 17) follows further down. `--restore-fault` exists only in
 the Warden column, and every invocation here selected the Warden column only.
 
 - **Commands (eleven invocations, in this order; `<bound>` and `<answer>` are the two other wardens, below):**
@@ -6289,7 +6290,8 @@ the Warden column, and every invocation here selected the Warden column only.
 - **Commit:** the scoreboard, the broker and the base warden are `ccd92d24ae584fbf488c02b12d65b5d0213391ca`, an
   ancestor of this branch's head. The merge with `main` that followed left `gpu_parity.rs` and `gpu_snapshot.rs` as
   they were and changed other files of the workspace, among them the command lines of the warden and of its broker
-  (`rvisor-warden/src/cli.rs`, `rvisor-warden-gpuio/src/cli.rs`); nothing was rerun after it. `<bound>` is
+  (`rvisor-warden/src/cli.rs`, `rvisor-warden-gpuio/src/cli.rs`); nothing of the first chain was rerun after it
+  (the second chain runs two of its configurations on the later base). `<bound>` is
   `rvisor-warden` of `fdee9be3e570f13be028b46ae4140dbf9d2eefba` ("progress bound": the helper's resume fails after
   180 s in which the warden's backing counters did not move, instead of after 180 s in total, and `Terminate` cancels
   it); `<answer>` is `rvisor-warden` of `6bd7c662c6fc6c61e1e563b8025fc664f0643d28`, its child ("answer first": a
@@ -6344,8 +6346,9 @@ from the start of the resume to the helper's return; times of single page reads 
 
 A failed row prints no values in the scoreboard's table. Its numeric cells below are from its row in the `--json`
 file (`rows[0].values`), which is printed after that invocation's output in the raw block; the answer is from the
-harness's `StartFromManifest reply:` line, the reason from `rows[0].error` and the exit status from the `exit=`
-line appended to each invocation's output.
+harness's `StartFromManifest reply:` line in a fault invocation and from the `StartFromManifest failed` text of
+`rows[0].error` in the one failed invocation without a fault, the reason from `rows[0].error` and the exit status
+from the `exit=` line appended to each invocation's output.
 
 ### `Terminate` while the destination reads
 
@@ -6438,17 +6441,20 @@ request 2093's head, plus a call of `InstalledSandboxGpus::abandon_broker()` whe
 more invocations, the same day on the same machine and card:
 
 - **Commands, in this order,** each with `--columns warden --runs 1 --vram-sizes 4GiB` and `--json <file>`:
+
   12. `cargo xtask bench gpu-parity --restore-fault stall-broker --restore-fault-after 10 --warden <abandon>/rvisor-warden`
   13. `--restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --warden <abandon>/rvisor-warden`
   14. command 12 again
   15. command 13 again
   16. command 13 without `--warden`
   17. command 12 without `--warden`.
+
 - **Commit:** the scoreboard, the broker and the base warden of this chain are `48baf950` of this branch (the
   commit before this one; it differs from this one in this file only). It is not the scoreboard of the first chain:
-  `main` changed the form of the job id on the command lines of the warden and its broker between `ccd92d24` and
-  `48baf950`, and a scoreboard from before that change cannot start a warden from after it. `gpu_parity.rs` and
-  `gpu_snapshot.rs` are the same at both. So the rows of this chain are compared with each other, and with the
+  between `ccd92d24` and `48baf950` the merge with `main` raised the control protocol's version from 5 to 6
+  (`PROTOCOL_VERSION` in `rvisor-protocol`, the only version accepted on the wire), so by the source a scoreboard
+  built at `ccd92d24` sends frames that a warden built at `6da54c28` refuses; that pairing was not tried.
+  `gpu_parity.rs` and `gpu_snapshot.rs` are the same at both. So the rows of this chain are compared with each other, and with the
   first chain only as outcomes. `<abandon>` was built with `cargo build --release -p rvisor-warden` in an extraction
   of its commit (`git archive`), with every source file touched first. After the chain the author compared both
   trees that had been built with their commits, blob by blob (2,263 and 2,267 files, none different); the output of
@@ -6492,19 +6498,25 @@ more invocations, the same day on the same machine and card:
 
 - **A stopped broker.** On "abandon" the row passes in both invocations: the start is answered with an `Error`
   206,731 ms and 206,810 ms after the
-  fault, the warden ends 20 ms and
-  10 ms after the answer with a success status, no
-  process of its tree is left and the card reads 0 MiB. The base of this chain behaves as the base of the first:
+  fault, the harness sees the warden's exit, with a success status,
+  20 ms and
+  10 ms after it has read the answer (it sends
+  `Terminate` and then polls every 10 ms), none of the processes recorded at the fault is alive 5 s later and the
+  card reads 0 MiB. The base of this chain behaves as the base of the first:
   no answer within the 600 s of the read, and no exit within 30 s of the harness's `Terminate`.
-- **The time to the answer** is about what it was on "answer first". By the kernel lead's account on issue 2138
+- **The time to the answer** in these two invocations is close to the one invocation on "answer first"
+  (207,970 ms, on the other scoreboard); they do not establish that it is the same. By the kernel lead's account on issue 2138
   the abandon is called where the warden kills the sandbox, which on this path is after the bound has fired, so it
   frees the teardown and does not shorten the wait for the bound.
 - **`Terminate`.** 781 ms and
   760 ms on "abandon"; the base answers `Ready` after
   24,263 ms.
 - **Limits.** 4 GiB only; each base once and each "abandon" row twice, on a shared virtual machine. `6da54c28` was
-  not the last head of pull request 2174 when this was written: its review asked for the kill to be pending before
-  the abandon and for two paths these rows do not take, so the rows are results for `6da54c28`.
+  the head of pull request 2174 when this was written and not meant to be its last: the kernel lead had accepted
+  three findings of its review and planned a successor (the kill is to be pending before the abandon; the
+  sandbox's GPU owner is to be kept until the last descriptor is closed, for a `Terminate` with a grace followed by
+  an escalation; the forced exit is not to depend on writing its diagnostic). These rows take none of the last two
+  paths, and they are results for `6da54c28`.
 
 ### What Is Decided vs Open
 
@@ -6520,14 +6532,14 @@ more invocations, the same day on the same machine and card:
   `Error` 699 ms and 1,500 ms after
   the `Terminate`; the base (command 2) answered `Ready` after 24,417 ms. On
   "answer first" the two invocations took 693 ms and
-  690 ms. Three passing observations at 4 GiB; whether the two wardens
+  690 ms. Three passing observations at 4 GiB in the first chain (commands 1, 9 and 11); whether the two wardens
   differ here is not established by them. The kernel lead states that on this path the answer follows the teardown
   on "answer first" too.
-- **Checked on a card: with the abandon call a stopped broker no longer holds the warden** (the second chain: the
-  row passes twice at 4 GiB on `6da54c28`, and fails on the base of the same scoreboard). On "answer first" alone
-  the start is answered and the process ends with status 1. The client-side call is pull request 2206 and the call
-  site pull request 2174; neither was on `main` when this was written, and `6da54c28` was not the latter's last
-  head.
+- **Checked on a card, at 4 GiB, twice: with the abandon call a stopped broker did not hold the warden** (the
+  second chain: the row passes in both invocations on `6da54c28`, and fails on the base of the same scoreboard).
+  On "answer first" alone the start is answered and the process ends with status 1. The client-side call is pull
+  request 2206 and the call site pull request 2174; neither was on `main` when this was written, and a successor of
+  `6da54c28` was planned.
 - **Open: 180 s as the value of the bound.** Nothing here varies it.
 - **Open: what evicts a kept snapshot on this host** (the record above). The `bpftrace` script printed its attach
   line and no event; its output carries no start or end time of its own.
@@ -6538,9 +6550,10 @@ more invocations, the same day on the same machine and card:
   stopped before the read starts or after it ends; a broker that is killed instead of stopped.
 - `terminate` at 40 GiB on the base warden and on "answer first" at this commit of the scoreboard; the base warden
   at 40 GiB with the cache kept and at 16 GiB in this chain (the record above has both at other commits).
-- With the abandon call: 16 GiB and 40 GiB, a `Terminate` with a grace followed by an escalation, and the head of
-  pull request 2174 that follows `6da54c28`.
-- Any repeat: every cell is one invocation, except `terminate` at 4 GiB on "answer first", which ran twice.
+- With the abandon call: 16 GiB and 40 GiB; a `Terminate` with a grace followed by an escalation; a forced exit
+  whose diagnostic cannot be written; and the planned successor of `6da54c28` on pull request 2174.
+- Repeats: every condition ran once, except three that ran twice: `terminate` at 4 GiB on "answer first"
+  (commands 9 and 11), and `stall-broker` and `terminate` at 4 GiB on "abandon" (commands 12 and 14, 13 and 15).
 - The native and `runsc` columns: the fault mode has none, and the four invocations without a fault did not select
   them. Another machine, a second card, MIG, arm64, bare metal.
 - Runs of an earlier, unpushed version of the fault mode are on issue 2138 as claims and are not part of this record.
