@@ -17,10 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JobId, JobLimits, JoinResponse,
-    LeaderTerm, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
+    ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime,
+    JoinResponse, LeaderTerm, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus,
+    WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -215,6 +216,7 @@ fn make_spawn_item_with_epoch(
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis,
             memory_mib,

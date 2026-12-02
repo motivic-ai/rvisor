@@ -182,6 +182,8 @@ fn sample_join_request(identity: &str, port: u16, idx: usize) -> JoinRequest {
             total_memory_mib: 65_536,
             total_cpu_millis: 16_000,
             has_kvm: true,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: idx.is_multiple_of(2),
             reclaim_notice_ms: if idx.is_multiple_of(2) { 120_000 } else { 0 },
             gpu_count: 0,

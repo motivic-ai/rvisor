@@ -3423,8 +3423,11 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
+    } else if bare != (item.runtime == JobRuntime::Bare) {
+        Some(RefusalReason::InvalidSpec)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
         || (self_supervised && self_bin.is_none())
+        || item.runtime == JobRuntime::Vivid
     {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
@@ -5969,6 +5972,7 @@ mod tests {
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
             mode: rvisor_protocol::SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
@@ -6451,6 +6455,7 @@ mod tests {
                 epoch,
                 source: SpawnSource::Bare { spec: BlobId::ZERO },
                 mode: rvisor_protocol::SpawnMode::Clone,
+                runtime: JobRuntime::Bare,
                 limits: JobLimits {
                     cpu_millis: 500,
                     memory_mib: 64,
@@ -8016,6 +8021,7 @@ mod tests {
                 memory_mib: 128,
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             source: SpawnSource::ColdBoot {
                 spec: BlobId::new(BlobTag(1), [0xAB; 32]),
             },

@@ -1192,6 +1192,8 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
                 total_memory_mib: 4096,
                 total_cpu_millis: 2000,
                 has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable: false,
                 reclaim_notice_ms: 0,
                 gpu_count: 0,
