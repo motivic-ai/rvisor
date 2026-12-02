@@ -376,6 +376,8 @@ pub struct MachineConfig {
     pub ram_bytes: u64,
     /// Number of vCPUs (`1..=MAX_VCPUS` for the target architecture).
     pub vcpus: u8,
+    /// Optional initial RAM disk supplied at boot.
+    pub initrd: Option<Vec<u8>>,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
     /// Configuration for the primary virtio console device (`hvc0`).
@@ -662,6 +664,7 @@ mod private {
         pub has_root_disk: bool,
         pub root_read_only: bool,
         pub mmio_devices: &'a [(u64, u32)],
+        pub initrd: Option<&'a [u8]>,
         pub extra_cmdline: &'a str,
     }
 
@@ -1883,6 +1886,7 @@ impl<A: private::VividArch> Machine<A> {
             .transpose()?;
         let ram_bytes = config.ram_bytes;
         let vcpus = config.vcpus;
+        let initrd = config.initrd.take();
         let extra_cmdline = core::mem::take(&mut config.extra_cmdline);
 
         let kvm = Kvm::open().map_err(Error::Platform)?;
@@ -1908,6 +1912,7 @@ impl<A: private::VividArch> Machine<A> {
                 has_root_disk: unbooted.has_root_disk,
                 root_read_only: unbooted.root_read_only,
                 mmio_devices: &unbooted.mmio_specs,
+                initrd: initrd.as_deref(),
                 extra_cmdline: &extra_cmdline,
             },
         )?;
@@ -1931,7 +1936,7 @@ impl<A: private::VividArch> Machine<A> {
     /// execution from the saved point.
     ///
     /// Refuses any configuration mismatch (reporting the differing field) before opening KVM,
-    /// allocating RAM, or reading from `ram`. `extra_cmdline` and `output_capacity` need not match
+    /// allocating RAM, or reading from `ram`. `initrd`, `extra_cmdline` and `output_capacity` need not match
     /// the saved machine.
     pub fn restore(
         config: MachineConfig,

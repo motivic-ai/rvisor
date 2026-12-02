@@ -198,6 +198,9 @@ impl VividArch for Arm64 {
         kernel: LoadedKernel,
         params: &BootParams<'_>,
     ) -> Result<String, Error> {
+        if params.initrd.is_some() {
+            return Err(Error::InitrdUnsupported);
+        }
         let mut mpidrs = Vec::with_capacity(machine.vcpus.len());
         for vcpu in &machine.vcpus {
             mpidrs.push(Arm64::mpidr(vcpu).map_err(Error::Platform)?);
@@ -373,6 +376,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 64 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 0,
@@ -392,6 +396,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 64 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 64,

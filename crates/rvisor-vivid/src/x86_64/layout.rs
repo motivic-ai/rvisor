@@ -1,6 +1,7 @@
 //! x86-64 guest physical memory layout for Linux direct boot.
 
 use crate::error::Error;
+use crate::loader::LoadedKernel;
 use crate::mem::GuestAddress;
 
 /// Guest physical address of the initial Global Descriptor Table (GDT).
@@ -98,6 +99,26 @@ pub fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         (GuestAddress(0), MMIO_WINDOW_START),
         (HIGH_RAM_START, high),
     ])
+}
+
+pub(super) fn initrd_address(
+    low_end: u64,
+    kernel: LoadedKernel,
+    size: u64,
+) -> Result<GuestAddress, Error> {
+    const PAGE_SIZE: u64 = 4096;
+    for (start, end) in [
+        (kernel.end.raw().max(LOW_MEM_RESERVED_END), low_end),
+        (LOW_MEM_RESERVED_END, kernel.start.raw().min(low_end)),
+    ] {
+        if let Some(top) = (end & !(PAGE_SIZE - 1)).checked_sub(size) {
+            let addr = top & !(PAGE_SIZE - 1);
+            if addr >= start {
+                return Ok(GuestAddress(addr));
+            }
+        }
+    }
+    Err(Error::InitrdTooLarge)
 }
 
 /// Where guest physical memory that is not RAM starts: the first 1 GiB boundary at or above

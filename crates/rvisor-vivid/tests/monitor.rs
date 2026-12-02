@@ -454,6 +454,115 @@ mod x86_64_linux {
         assert_dir_entries(dir.path(), &["exit.journal", "rootfs.ext4"]);
     }
 
+    /// A static x86-64 program that restarts the machine: `reboot(2)` with its magic numbers.
+    fn restarting_init() -> Vec<u8> {
+        const BASE: u64 = 0x40_0000;
+        const CODE_OFF: u64 = 120;
+        let code: [u8; 24] = [
+            0xb8, 0xa9, 0x00, 0x00, 0x00, // mov eax, 169
+            0xbf, 0xad, 0xde, 0xe1, 0xfe, // mov edi, 0xfee1dead
+            0xbe, 0x69, 0x19, 0x12, 0x28, // mov esi, 0x28121969
+            0xba, 0x67, 0x45, 0x23, 0x01, // mov edx, 0x01234567
+            0x0f, 0x05, // syscall
+            0xeb, 0xfe, // jmp .
+        ];
+        let len = CODE_OFF + code.len() as u64;
+        let mut elf = Vec::new();
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&(BASE + CODE_OFF).to_le_bytes());
+        elf.extend_from_slice(&64u64.to_le_bytes()); // program headers follow the header
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        for half in [64u16, 56, 1, 0, 0, 0] {
+            elf.extend_from_slice(&half.to_le_bytes());
+        }
+        elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf.extend_from_slice(&5u32.to_le_bytes()); // read and execute
+        for word in [0, BASE, BASE, len, len, 4096] {
+            elf.extend_from_slice(&word.to_le_bytes());
+        }
+        elf.extend_from_slice(&code);
+        elf
+    }
+
+    fn newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, rdev: (u32, u32), data: &[u8]) {
+        let ino = out.len() as u32 + 1;
+        out.extend_from_slice(b"070701");
+        for field in [
+            ino,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            rdev.0,
+            rdev.1,
+            name.len() as u32 + 1,
+            0,
+        ] {
+            write!(out, "{field:08x}").unwrap();
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+
+    /// With `--initrd` and no root disk, the guest's first program is the RAM disk's `/init`.
+    /// Without the RAM disk the kernel has no root and never restarts.
+    #[test]
+    fn monitor_boots_the_init_of_its_initial_ram_disk() {
+        let Some((vmlinux, _)) = kvm_and_fixture() else {
+            return;
+        };
+        let config = fs::read_to_string(vmlinux.with_file_name("kernel.config"))
+            .expect("read Vivid fixture kernel.config");
+        assert!(
+            config.lines().any(|line| line == "CONFIG_BLK_DEV_INITRD=y"),
+            "Vivid fixture is old: rebuild with CONFIG_BLK_DEV_INITRD=y"
+        );
+        let dir = TempDir::new("initrd");
+        let mut archive = Vec::new();
+        newc_entry(&mut archive, "dev", 0o040755, (0, 0), &[]);
+        newc_entry(&mut archive, "dev/console", 0o020600, (5, 1), &[]);
+        newc_entry(&mut archive, "init", 0o100755, (0, 0), &restarting_init());
+        newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
+        let initrd = dir.path().join("initrd.cpio");
+        fs::write(&initrd, archive).expect("write initrd");
+
+        let sock_path = dir.path().join("warden.sock");
+        let journal_path = dir.path().join("exit.journal");
+        let mut child = ChildGuard::spawn(&[
+            "--control-socket",
+            sock_path.to_str().expect("utf8 sock path"),
+            "--exit-journal",
+            journal_path.to_str().expect("utf8 journal path"),
+            "--kernel",
+            vmlinux.to_str().expect("utf8 kernel path"),
+            "--initrd",
+            initrd.to_str().expect("utf8 initrd path"),
+        ]);
+        let mut client =
+            connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+        let start = sample_cold_boot(309, 60_000);
+        send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(msg, WardenControlMessage::Ready);
+        let (_, msg) = recv_msg(&mut client, BOOT_EXIT_TIMEOUT);
+        let WardenControlMessage::Exited(record) = msg else {
+            panic!("expected Exited from the RAM disk's init, got {msg:?}");
+        };
+        assert_eq!(record.reason, ExitReason::Exited);
+        assert_eq!(record.exit_code, 0);
+    }
+
     #[test]
     fn monitor_start_failure_missing_kernel_and_unreadable_root_disk() {
         // Case A: nonexistent kernel path.

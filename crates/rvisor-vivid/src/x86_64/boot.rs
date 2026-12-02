@@ -10,7 +10,7 @@ use crate::mem::{GuestAddress, GuestMemory};
 use crate::x86_64::layout::{
     BOOT_PARAMS_ADDR, BOOT_PARAMS_SIZE, CMDLINE_ADDR, CMDLINE_MAX_SIZE, GDT_ADDR,
     INITIAL_STACK_TOP, IOAPIC_ADDR, LAPIC_ADDR, LOW_MEM_RESERVED_END, MIN_RAM_BYTES, MP_TABLE_ADDR,
-    PAGE_TABLE_SIZE, PD_ADDR, PDPT_ADDR, PML4_ADDR, ram_regions,
+    PAGE_TABLE_SIZE, PD_ADDR, PDPT_ADDR, PML4_ADDR, initrd_address, ram_regions,
 };
 
 const GDT_ENTRIES: usize = 4; // null, null, __BOOT_CS (0x10), __BOOT_DS (0x18); arch/x86/include/asm/segment.h:22-26
@@ -41,6 +41,8 @@ const BP_HDR_HEADER_OFF: usize = 0x202; // Documentation/x86/boot.rst:197, arch/
 const BP_HDR_VERSION_OFF: usize = 0x206; // Documentation/x86/boot.rst:198, arch/x86/include/uapi/asm/bootparam.h:77,225
 const BP_HDR_TYPE_OF_LOADER_OFF: usize = 0x210; // Documentation/x86/boot.rst:202, arch/x86/include/uapi/asm/bootparam.h:81,225
 const BP_HDR_LOADFLAGS_OFF: usize = 0x211; // Documentation/x86/boot.rst:203, arch/x86/include/uapi/asm/bootparam.h:82,225
+const BP_HDR_RAMDISK_IMAGE_OFF: usize = 0x218; // Documentation/x86/boot.rst:206
+const BP_HDR_RAMDISK_SIZE_OFF: usize = 0x21c; // Documentation/x86/boot.rst:207
 const BP_HDR_CMD_LINE_PTR_OFF: usize = 0x228; // Documentation/x86/boot.rst:212, arch/x86/include/uapi/asm/bootparam.h:91,225
 const BP_E820_TABLE_OFF: usize = 0x2d0; // Documentation/x86/zero-page.rst:44, arch/x86/include/uapi/asm/e820.h:4
 
@@ -129,6 +131,8 @@ pub struct BootConfig<'a> {
     pub vcpus: u8,
     /// ASCII kernel command line without interior NUL bytes.
     pub cmdline: &'a str,
+    /// Optional initial RAM disk.
+    pub initrd: Option<&'a [u8]>,
     /// Physical bounds and entry point of the loaded kernel image.
     pub kernel: LoadedKernel,
 }
@@ -197,7 +201,12 @@ fn write_cmdline(mem: &GuestMemory, cmdline: &str) -> Result<(), Error> {
     mem.write(CMDLINE_ADDR, &buf)
 }
 
-fn write_boot_params(mem: &GuestMemory, regions: &[(GuestAddress, u64)]) -> Result<(), Error> {
+fn write_boot_params(
+    mem: &GuestMemory,
+    regions: &[(GuestAddress, u64)],
+    ramdisk_image: u32,
+    ramdisk_size: u32,
+) -> Result<(), Error> {
     let mut bp = [0u8; BOOT_PARAMS_LEN];
 
     bp[BP_HDR_BOOT_FLAG_OFF..BP_HDR_BOOT_FLAG_OFF + 2]
@@ -208,6 +217,10 @@ fn write_boot_params(mem: &GuestMemory, regions: &[(GuestAddress, u64)]) -> Resu
         .copy_from_slice(&BOOT_PROTOCOL_VERSION.to_le_bytes());
     bp[BP_HDR_TYPE_OF_LOADER_OFF] = TYPE_OF_LOADER_UNDEFINED;
     bp[BP_HDR_LOADFLAGS_OFF] = LOADFLAGS_LOADED_HIGH;
+    bp[BP_HDR_RAMDISK_IMAGE_OFF..BP_HDR_RAMDISK_IMAGE_OFF + 4]
+        .copy_from_slice(&ramdisk_image.to_le_bytes());
+    bp[BP_HDR_RAMDISK_SIZE_OFF..BP_HDR_RAMDISK_SIZE_OFF + 4]
+        .copy_from_slice(&ramdisk_size.to_le_bytes());
     bp[BP_HDR_CMD_LINE_PTR_OFF..BP_HDR_CMD_LINE_PTR_OFF + 4]
         .copy_from_slice(&CMDLINE_PTR.to_le_bytes());
 
@@ -427,10 +440,19 @@ pub fn write_boot_data(mem: &GuestMemory, cfg: &BootConfig<'_>) -> Result<BootEn
     mem.check_range(CMDLINE_ADDR, CMDLINE_MAX_SIZE as u64)?;
     mem.check_range(MP_TABLE_ADDR, mp_total_len as u64)?;
 
+    let (ramdisk_image, ramdisk_size) = match cfg.initrd {
+        Some(bytes) if !bytes.is_empty() => {
+            let size = bytes.len() as u64;
+            let addr = initrd_address(regions[0].1, cfg.kernel, size)?;
+            mem.write(addr, bytes)?;
+            (addr.raw() as u32, size as u32)
+        }
+        _ => (0, 0),
+    };
     write_gdt(mem)?;
     write_page_tables(mem)?;
     write_cmdline(mem, cfg.cmdline)?;
-    write_boot_params(mem, &regions)?;
+    write_boot_params(mem, &regions, ramdisk_image, ramdisk_size)?;
     write_mp_table(mem, cfg.vcpus)?;
 
     Ok(BootEntry {
@@ -586,12 +608,63 @@ mod tests {
     }
 
     #[test]
+    fn initial_ram_disk_at_top_of_low_ram_is_named_in_boot_params() {
+        let mem = make_low_mem(MIN_RAM_BYTES as usize);
+        let bytes = [0xa5; 4097];
+        let cfg = BootConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            vcpus: 1,
+            cmdline: "",
+            initrd: Some(&bytes),
+            kernel: sample_kernel(),
+        };
+        let bp = write_boot_data(&mem, &cfg).expect("write boot data").rsi;
+        let image = u64::from(read_u32_le(&mem, bp + 0x218));
+        assert_eq!(image, MIN_RAM_BYTES - 8192);
+        assert_eq!(read_u32_le(&mem, bp + 0x21c), bytes.len() as u32);
+        assert_eq!(read_u64_le(&mem, bp + 0xc0), 0); // ext_ramdisk_image and ext_ramdisk_size
+        let mut copy = [0; 4097];
+        mem.read(GuestAddress(image), &mut copy).unwrap();
+        assert_eq!(copy, bytes);
+    }
+
+    #[test]
+    fn initial_ram_disk_uses_space_below_kernel_or_refuses_before_writing() {
+        let mem = make_low_mem(2 * 1024 * 1024);
+        let bytes = [0x55; 4097];
+        let mut cfg = BootConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            vcpus: 1,
+            cmdline: "",
+            initrd: Some(&bytes),
+            kernel: LoadedKernel {
+                start: GuestAddress(LOW_MEM_RESERVED_END + 4096),
+                end: GuestAddress(MIN_RAM_BYTES - 4096),
+                entry: GuestAddress(LOW_MEM_RESERVED_END + 8192),
+            },
+        };
+        assert_eq!(write_boot_data(&mem, &cfg), Err(Error::InitrdTooLarge));
+        assert_eq!(read_u32_le(&mem, BOOT_PARAMS_ADDR.raw() + 0x202), 0);
+
+        cfg.kernel.start = cfg.kernel.entry;
+        let bp = write_boot_data(&mem, &cfg).expect("fit below kernel").rsi;
+        assert_eq!(read_u32_le(&mem, bp + 0x218), LOW_MEM_RESERVED_END as u32);
+        assert_eq!(
+            initrd_address(MMIO_WINDOW_START, cfg.kernel, 1)
+                .unwrap()
+                .raw(),
+            MMIO_WINDOW_START - 4096
+        );
+    }
+
+    #[test]
     fn page_tables_identity_map_first_1gib_and_unmap_above() {
         let mem = make_low_mem(2 * 1024 * 1024);
         let cfg = BootConfig {
             ram_bytes: 256 * 1024 * 1024,
             vcpus: 1,
             cmdline: "console=hvc0",
+            initrd: None,
             kernel: sample_kernel(),
         };
         let entry = write_boot_data(&mem, &cfg).expect("write_boot_data");
@@ -626,6 +699,7 @@ mod tests {
             ram_bytes: 64 * 1024 * 1024,
             vcpus: 1,
             cmdline: "",
+            initrd: None,
             kernel: sample_kernel(),
         };
         let entry = write_boot_data(&mem, &cfg).expect("write_boot_data");
@@ -674,6 +748,7 @@ mod tests {
                 ram_bytes: ram_low,
                 vcpus: 1,
                 cmdline,
+                initrd: None,
                 kernel: sample_kernel(),
             },
         )
@@ -694,6 +769,8 @@ mod tests {
         mem.read(GuestAddress(bp + 0x211), &mut loadflags) // hdr.loadflags
             .expect("read hdr.loadflags");
         assert_eq!(loadflags[0], 0x01); // LOADED_HIGH
+        assert_eq!(read_u32_le(&mem, bp + 0x218), 0);
+        assert_eq!(read_u32_le(&mem, bp + 0x21c), 0);
         let cmd_ptr = read_u32_le(&mem, bp + 0x228); // hdr.cmd_line_ptr
         assert_eq!(cmd_ptr as u64, CMDLINE_ADDR.raw());
 
@@ -745,6 +822,7 @@ mod tests {
                 ram_bytes: ram_high,
                 vcpus: 2,
                 cmdline,
+                initrd: None,
                 kernel: sample_kernel(),
             },
         )
@@ -789,6 +867,7 @@ mod tests {
                     ram_bytes: 64 * 1024 * 1024,
                     vcpus,
                     cmdline: "",
+                    initrd: None,
                     kernel: sample_kernel(),
                 },
             )
@@ -927,6 +1006,7 @@ mod tests {
                         ram_bytes: MIN_RAM_BYTES,
                         vcpus,
                         cmdline: "",
+                        initrd: None,
                         kernel: sample_kernel(),
                     }
                 ),
@@ -942,6 +1022,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES - RAM_ALIGN,
                     vcpus: 1,
                     cmdline: "",
+                    initrd: None,
                     kernel: sample_kernel(),
                 }
             ),
@@ -960,6 +1041,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     cmdline: "ok",
+                    initrd: None,
                     kernel: sample_kernel(),
                 }
             ),
@@ -975,6 +1057,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     cmdline: &long_cmd,
+                    initrd: None,
                     kernel: sample_kernel(),
                 }
             ),
@@ -992,6 +1075,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     cmdline: &max_cmd,
+                    initrd: None,
                     kernel: sample_kernel(),
                 }
             )
@@ -1006,6 +1090,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     cmdline: "console=hvc0 \u{00e9}",
+                    initrd: None,
                     kernel: sample_kernel(),
                 }
             ),
@@ -1020,6 +1105,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     cmdline: "console=hvc0\0extra",
+                    initrd: None,
                     kernel: sample_kernel(),
                 }
             ),
@@ -1043,6 +1129,7 @@ mod tests {
                         ram_bytes: MIN_RAM_BYTES,
                         vcpus: 1,
                         cmdline: "",
+                        initrd: None,
                         kernel: LoadedKernel {
                             entry: GuestAddress(start),
                             start: GuestAddress(start),
@@ -1066,6 +1153,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     cmdline: "",
+                    initrd: None,
                     kernel: LoadedKernel {
                         entry: GuestAddress(MIN_RAM_BYTES),
                         start: GuestAddress(MIN_RAM_BYTES),
@@ -1099,6 +1187,7 @@ mod tests {
                     ram_bytes: two_gib,
                     vcpus: 1,
                     cmdline: "",
+                    initrd: None,
                     kernel: at_limit,
                 }
             )
@@ -1123,6 +1212,7 @@ mod tests {
                     ram_bytes: two_gib,
                     vcpus: 1,
                     cmdline: "",
+                    initrd: None,
                     kernel: above_limit,
                 }
             ),

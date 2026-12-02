@@ -70,6 +70,8 @@ pub struct MonitorConfig {
     pub exit_journal: PathBuf,
     /// Path to the uncompressed x86-64 ELF Linux kernel image.
     pub kernel: PathBuf,
+    /// Optional uncompressed cpio archive to load at boot.
+    pub initrd: Option<PathBuf>,
     /// Optional path to a writable root disk image (never created or copied).
     pub root_disk: Option<PathBuf>,
     /// Number of vCPUs (`1..=254`).
@@ -334,6 +336,17 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
         message: format!("failed to open kernel {}: {err}", config.kernel.display()),
     })?;
 
+    let initrd = config
+        .initrd
+        .as_ref()
+        .map(|path| {
+            fs::read(path).map_err(|err| StartFailure {
+                code: error_codes::IMAGE_RESOLVE_FAILED,
+                message: format!("failed to read initial RAM disk {}: {err}", path.display()),
+            })
+        })
+        .transpose()?;
+
     let root_disk = match config.root_disk.as_ref() {
         Some(path) => {
             let file = OpenOptions::new()
@@ -370,6 +383,7 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
     let machine_cfg = MachineConfig {
         ram_bytes,
         vcpus: config.vcpus,
+        initrd,
         extra_cmdline: config.cmdline.clone(),
         console: ConsoleConfig {
             output_capacity: CONSOLE_OUTPUT_RING_BYTES,

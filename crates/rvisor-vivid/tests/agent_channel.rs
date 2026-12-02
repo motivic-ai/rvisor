@@ -319,6 +319,7 @@ fn boot_fixture_with_disks(
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: console_config(),
             root_disk: Some(block),
@@ -1029,6 +1030,7 @@ fn agent_channel_20_start_stop_cycles_no_thread_or_fd_leak() {
         let cfg = MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: None,
@@ -1299,6 +1301,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: Some(open_restored_block()),
@@ -1322,6 +1325,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: Some(open_restored_block()),
@@ -1348,6 +1352,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: console_config(),
             root_disk: Some(open_restored_block()),
@@ -1420,6 +1425,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: console_config(),
                     root_disk: None,
@@ -1463,6 +1469,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: console_config(),
                 root_disk: None,
