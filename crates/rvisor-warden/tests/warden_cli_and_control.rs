@@ -948,6 +948,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         guest_cgroup: None,
         gpus: None,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
     };
@@ -1068,6 +1069,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         guest_cgroup: None,
         gpus: None,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
     };
@@ -1179,6 +1181,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
         };
@@ -1276,6 +1279,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
         };
@@ -1350,6 +1354,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
         };
@@ -1565,6 +1570,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         guest_cgroup: None,
         gpus: None,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
     };
@@ -1661,6 +1667,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
         };
