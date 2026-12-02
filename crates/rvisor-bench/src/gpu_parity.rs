@@ -1015,10 +1015,11 @@ struct Taken {
 fn snapshot(
     session: &mut ControlWardenSession,
     store: &LocalDirStore,
-    blob_dir: &Path,
+    ctx: &WardenCtx<'_>,
     mode: SnapshotMode,
     seq: u64,
 ) -> Result<(WardenSnapshotCommitted, Taken), String> {
+    let blob_dir = &ctx.image.blob_dir;
     let before = list_files(blob_dir)?;
     let request = realtime_ns();
     session.send(
@@ -1042,7 +1043,7 @@ fn snapshot(
     let ack = realtime_ns();
     let (files, bytes) = fsync_new_files(blob_dir, &before)?;
     let durable = realtime_ns();
-    verify_committed_gpu_manifest(store, &committed)?;
+    verify_committed_gpu_manifest(store, &committed, ctx.gpu_spec)?;
     let taken = Taken {
         request,
         ack,
@@ -1323,11 +1324,11 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     row.set("device_bytes", wait_serving(&log1)? as f64);
 
     let from_line = log_len(&log1);
-    let (live_committed, live) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Fork, 2)?;
+    let (live_committed, live) = snapshot(&mut s1, &store, ctx, SnapshotMode::Fork, 2)?;
     wait_served_after(&log1, from_line, live.durable)?;
     set_live_scores(row, &log_snapshot(&log1), &live)?;
 
-    let (stop_committed, stop) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Stop, 3)?;
+    let (stop_committed, stop) = snapshot(&mut s1, &store, ctx, SnapshotMode::Stop, 3)?;
     set_stop_scores(row, &stop);
     if let Some(b) = tree_peak_rss_bytes(s1.pid()) {
         row.set("source_peak_rss_bytes", b);
