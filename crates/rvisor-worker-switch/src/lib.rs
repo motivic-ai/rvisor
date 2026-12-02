@@ -41,10 +41,10 @@ pub use dns::{
     AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME,
     DNS_TYPE_HTTPS, DNS_TYPE_OPT, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
     DnsQuestion, DnsRecord, EDNS0_UDP_PAYLOAD_SIZE, InMemoryAliasDirectory, MockUpstreamResolver,
-    RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, SVC_PARAM_KEY_ECH,
-    SystemUpstreamResolver, TcpDnsTable, UdpUpstreamResolver, UpstreamResolver, build_dns_query,
-    build_svcb_rdata, build_udp_dns_reply, encode_dns_name, parse_resolv_conf,
-    strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
+    RCODE_FORMERR, RCODE_NOERROR, RCODE_NOTIMP, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
+    SVC_PARAM_KEY_ECH, SystemUpstreamResolver, TcpDnsOutcome, TcpDnsTable, UdpUpstreamResolver,
+    UpstreamResolver, build_dns_query, build_svcb_rdata, build_udp_dns_reply, encode_dns_name,
+    parse_resolv_conf, strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
 };
 pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,
@@ -52,7 +52,7 @@ pub use gso::{
 };
 pub use location::{
     InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
-    MESH_ID_BIT, MeshSet, MeshSetError,
+    MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
 };
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,

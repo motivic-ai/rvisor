@@ -8,6 +8,52 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+pub const DEFAULT_DIRECTORY_EPOCH: &str = "0123456789abcdef";
+#[allow(dead_code)]
+pub const DEFAULT_DIRECTORY_EPOCH_U64: u64 = 0x0123_4567_89ab_cdef;
+#[allow(dead_code)]
+pub const SECOND_DIRECTORY_EPOCH: &str = "fedcba9876543210";
+#[allow(dead_code)]
+pub const SECOND_DIRECTORY_EPOCH_U64: u64 = 0xfedc_ba98_7654_3210;
+
+#[allow(dead_code)]
+pub fn version_json(epoch: &str, version: u64) -> String {
+    format!(r#"{{"directory_epoch":"{epoch}","directory_version":{version}}}"#)
+}
+
+#[allow(dead_code)]
+pub fn error_json(code: &str, epoch: &str, version: u64) -> String {
+    format!(r#"{{"error":"{code}","directory_epoch":"{epoch}","directory_version":{version}}}"#)
+}
+
+#[allow(dead_code)]
+pub struct MockDirectoryEpoch(AtomicU64);
+
+#[allow(dead_code)]
+impl MockDirectoryEpoch {
+    pub fn new(epoch: u64) -> Self {
+        Self(AtomicU64::new(epoch))
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn hex(&self) -> String {
+        format!("{:016x}", self.get())
+    }
+
+    pub fn set(&self, epoch: u64) {
+        self.0.store(epoch, Ordering::Release);
+    }
+}
+
+impl Default for MockDirectoryEpoch {
+    fn default() -> Self {
+        Self::new(DEFAULT_DIRECTORY_EPOCH_U64)
+    }
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct MockHttpRequest {
@@ -87,6 +133,24 @@ impl MockHttpResponse {
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_headers.push((name.into(), value.into()));
         self
+    }
+
+    pub fn version_ok(epoch: &str, version: u64) -> Self {
+        Self::json(200, "OK", version_json(epoch, version))
+    }
+
+    pub fn wakeup_accepted(epoch: &str, version: u64) -> Self {
+        Self::json(202, "Accepted", version_json(epoch, version))
+    }
+
+    pub fn api_error(
+        status: u16,
+        reason: &'static str,
+        code: &str,
+        epoch: &str,
+        version: u64,
+    ) -> Self {
+        Self::json(status, reason, error_json(code, epoch, version))
     }
 }
 

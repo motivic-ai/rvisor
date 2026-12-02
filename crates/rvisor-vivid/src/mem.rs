@@ -1,6 +1,8 @@
 //! Guest physical address space composed of non-overlapping [`GuestRam`] regions.
 
 use core::sync::atomic::Ordering;
+#[cfg(target_arch = "x86_64")]
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use rvisor_kernel_platform::GuestRam;
@@ -200,6 +202,122 @@ impl GuestMemory {
             .store_u64(offset, value, order)
             .map_err(Error::Platform)
     }
+
+    /// Populates host page-table entries for `[image_offset, image_offset + len)`
+    /// in raw image order for read access without triggering copy-on-write.
+    pub(crate) fn populate_image_range(
+        &self,
+        image_offset: u64,
+        len: u64,
+        page_size: u64,
+    ) -> Result<(), Error> {
+        if page_size == 0 || !image_offset.is_multiple_of(page_size) {
+            return Err(Error::RamPieceNotAligned {
+                field: "image_offset",
+                value: image_offset,
+                align: page_size,
+            });
+        }
+        if !len.is_multiple_of(page_size) {
+            return Err(Error::RamPieceNotAligned {
+                field: "len",
+                value: len,
+                align: page_size,
+            });
+        }
+        let layout: Vec<(GuestAddress, u64)> = self
+            .regions
+            .iter()
+            .map(|r| (GuestAddress(r.base), r.end - r.base))
+            .collect();
+        let ranges = crate::ram_image::translate_image_range(&layout, image_offset, len)?;
+        for range in ranges {
+            if let Some(region) = self.regions.get(range.region_index) {
+                region
+                    .ram
+                    .populate_read(range.region_offset, range.len)
+                    .map_err(Error::Platform)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams every byte of every region to `out` in ascending guest physical address order.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn copy_all_to(&self, out: &mut dyn Write) -> Result<(), Error> {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        for region in &self.regions {
+            let len = region.ram.len();
+            let mut offset = 0u64;
+            while offset < len {
+                let take = usize::try_from(len - offset)
+                    .unwrap_or(CHUNK_BYTES)
+                    .min(CHUNK_BYTES);
+                let Some(slice) = buf.get_mut(..take) else {
+                    return Err(Error::SnapshotMalformed("RAM copy chunk out of bounds"));
+                };
+                region.ram.read(offset, slice).map_err(Error::Platform)?;
+                out.write_all(slice).map_err(|e| Error::Io(e.kind()))?;
+                offset += take as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills every region from `input` in ascending guest physical address order.
+    ///
+    /// When `assume_zeroed` is `true`, all-zero 4 KiB pages are not written so freshly allocated
+    /// anonymous backing stays untouched.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn fill_all_from(
+        &self,
+        input: &mut dyn Read,
+        assume_zeroed: bool,
+    ) -> Result<(), Error> {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        const SKIP_PAGE_BYTES: usize = 4096;
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        for region in &self.regions {
+            let len = region.ram.len();
+            let mut offset = 0u64;
+            while offset < len {
+                let take = usize::try_from(len - offset)
+                    .unwrap_or(CHUNK_BYTES)
+                    .min(CHUNK_BYTES);
+                let Some(slice) = buf.get_mut(..take) else {
+                    return Err(Error::SnapshotMalformed("RAM restore chunk out of bounds"));
+                };
+                input.read_exact(slice).map_err(|e| Error::Io(e.kind()))?;
+                if assume_zeroed {
+                    let mut pos = 0usize;
+                    while pos < slice.len() {
+                        let end = (pos + SKIP_PAGE_BYTES).min(slice.len());
+                        let Some(sub) = slice.get(pos..end) else {
+                            return Err(Error::SnapshotMalformed("RAM restore page out of bounds"));
+                        };
+                        if !is_all_zero(sub) {
+                            region
+                                .ram
+                                .write(offset + pos as u64, sub)
+                                .map_err(Error::Platform)?;
+                        }
+                        pos = end;
+                    }
+                } else {
+                    region.ram.write(offset, slice).map_err(Error::Platform)?;
+                }
+                offset += take as u64;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
 }
 
 #[inline]
@@ -233,6 +351,45 @@ mod tests {
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
         host.release_region(region.id).expect("release_region");
         Arc::new(ram)
+    }
+
+    #[test]
+    fn populate_image_range_checks_alignment_and_bounds_and_spans_regions() {
+        const PAGE: u64 = 4096;
+        let len = REGION_SIZE as u64;
+        let mem = GuestMemory::new([
+            (GuestAddress(0), alloc_ram(REGION_SIZE)),
+            (GuestAddress(0x1_0000_0000), alloc_ram(REGION_SIZE)),
+        ])
+        .expect("two regions");
+
+        assert_eq!(mem.populate_image_range(0, 2 * len, PAGE), Ok(()));
+        assert_eq!(mem.populate_image_range(len - PAGE, 2 * PAGE, PAGE), Ok(()));
+        assert_eq!(mem.populate_image_range(2 * len, 0, PAGE), Ok(()));
+        assert_eq!(
+            mem.populate_image_range(1, PAGE, PAGE),
+            Err(Error::RamPieceNotAligned {
+                field: "image_offset",
+                value: 1,
+                align: PAGE,
+            })
+        );
+        assert_eq!(
+            mem.populate_image_range(0, PAGE + 1, PAGE),
+            Err(Error::RamPieceNotAligned {
+                field: "len",
+                value: PAGE + 1,
+                align: PAGE,
+            })
+        );
+        assert_eq!(
+            mem.populate_image_range(2 * len - PAGE, 2 * PAGE, PAGE),
+            Err(Error::RamPieceOutOfBounds {
+                image_offset: 2 * len - PAGE,
+                len: 2 * PAGE,
+                ram_bytes: 2 * len,
+            })
+        );
     }
 
     #[test]
@@ -389,6 +546,54 @@ mod tests {
         assert_eq!(
             mem.store_u16(GuestAddress(0x20000), 1, Ordering::Acquire),
             Err(Error::InvalidOrdering)
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn copy_and_fill_round_trip_multi_region_and_reject_short_stream() {
+        use std::io::{Cursor, ErrorKind};
+
+        let src = GuestMemory::new([
+            (GuestAddress(0x1_0000_0000), alloc_ram(REGION_SIZE)),
+            (GuestAddress(0x0), alloc_ram(REGION_SIZE)),
+        ])
+        .expect("src mem");
+
+        src.write(GuestAddress(0x123), b"low-region-bytes")
+            .expect("write low");
+        src.write(GuestAddress(0x1_0000_0000 + 0x5000), b"high-region-bytes")
+            .expect("write high");
+
+        let mut blob = Vec::new();
+        src.copy_all_to(&mut blob).expect("copy_all_to");
+        assert_eq!(blob.len(), 2 * REGION_SIZE);
+        assert_eq!(&blob[0x123..0x123 + 16], b"low-region-bytes");
+        assert_eq!(
+            &blob[REGION_SIZE + 0x5000..REGION_SIZE + 0x5000 + 17],
+            b"high-region-bytes"
+        );
+
+        let dst = GuestMemory::new([
+            (GuestAddress(0x0), alloc_ram(REGION_SIZE)),
+            (GuestAddress(0x1_0000_0000), alloc_ram(REGION_SIZE)),
+        ])
+        .expect("dst mem");
+        dst.fill_all_from(&mut Cursor::new(&blob), true)
+            .expect("fill_all_from");
+
+        let mut back = Vec::new();
+        dst.copy_all_to(&mut back).expect("copy_all_to dst");
+        assert_eq!(back, blob);
+
+        let dst_short = GuestMemory::new([
+            (GuestAddress(0x0), alloc_ram(REGION_SIZE)),
+            (GuestAddress(0x1_0000_0000), alloc_ram(REGION_SIZE)),
+        ])
+        .expect("dst_short");
+        assert_eq!(
+            dst_short.fill_all_from(&mut Cursor::new(&blob[..blob.len() - 1]), true),
+            Err(Error::Io(ErrorKind::UnexpectedEof))
         );
     }
 }

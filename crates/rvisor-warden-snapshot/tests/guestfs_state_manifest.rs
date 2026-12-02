@@ -5,13 +5,11 @@
 
 use rvisor_blob::MemoryStore;
 use rvisor_protocol::{HostArch, JobId};
-use rvisor_warden_snapshot::{
-    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode, SnapshotParts,
-};
+use rvisor_warden_snapshot::{SavedClocks, SnapshotManifest, SnapshotMode, SnapshotParts};
 
 fn base_manifest(guestfs_state: Option<Vec<u8>>) -> SnapshotManifest {
     SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::X86_64,
@@ -37,6 +35,7 @@ fn base_manifest(guestfs_state: Option<Vec<u8>>) -> SnapshotManifest {
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state,
+        volume_mounts: Vec::new(),
     }
 }
 

@@ -178,7 +178,7 @@ pub enum Error {
         /// Entry point address from `e_entry`.
         entry: u64,
     },
-    /// Host I/O error while reading or seeking the kernel image.
+    /// Host I/O error while reading, seeking, or writing a kernel image or guest RAM stream.
     Io(io::ErrorKind),
     /// Requested vCPU count was zero or above the architecture's maximum.
     InvalidVcpuCount,
@@ -314,6 +314,52 @@ pub enum Error {
     MachineEnded,
     /// Operation requires the machine to be paused.
     NotPaused,
+    /// Saved machine state did not start with the expected magic bytes.
+    SnapshotBadMagic,
+    /// Saved machine state carried an unsupported format version.
+    SnapshotUnsupportedVersion(u32),
+    /// Saved machine state ended before decoding finished.
+    SnapshotTruncated,
+    /// Saved machine state failed structural or invariant validation.
+    SnapshotMalformed(&'static str),
+    /// Stored machine configuration differed from the target machine configuration.
+    SnapshotConfigMismatch {
+        /// Name of the configuration field that differed.
+        field: &'static str,
+    },
+    /// A guest RAM image piece had zero byte length.
+    RamPieceEmpty,
+    /// A guest RAM image piece offset or length was not aligned to the host page size.
+    RamPieceNotAligned {
+        /// Field that was misaligned (`"image_offset"`, `"file_offset"`, or `"len"`).
+        field: &'static str,
+        /// Misaligned byte value.
+        value: u64,
+        /// Required host page-size alignment in bytes.
+        align: u64,
+    },
+    /// A guest RAM image piece extended past `ram_bytes` or overflowed `u64`.
+    RamPieceOutOfBounds {
+        /// Piece offset in the raw guest RAM image.
+        image_offset: u64,
+        /// Piece length in bytes.
+        len: u64,
+        /// Total configured guest RAM in bytes.
+        ram_bytes: u64,
+    },
+    /// Two guest RAM image pieces overlapped in image offset space.
+    RamPieceOverlap,
+    /// A guest RAM image piece descriptor did not refer to a regular file.
+    RamPieceNotRegularFile,
+    /// A guest RAM image piece named a file range past the end of its backing file.
+    RamPieceFileTooShort {
+        /// Byte offset within the backing file.
+        file_offset: u64,
+        /// Piece length in bytes.
+        len: u64,
+        /// Actual byte length of the backing file.
+        file_len: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -430,7 +476,7 @@ impl fmt::Display for Error {
                     "ELF entry point {entry:#x} is outside all PT_LOAD segments"
                 )
             }
-            Self::Io(kind) => write!(f, "kernel image I/O error: {kind:?}"),
+            Self::Io(kind) => write!(f, "host I/O error: {kind:?}"),
             Self::InvalidVcpuCount => write!(f, "vCPU count is zero or above the maximum"),
             Self::CmdlineTooLong { len, max } => {
                 write!(f, "kernel command line length {len} exceeds maximum {max}")
@@ -523,6 +569,44 @@ impl fmt::Display for Error {
             }
             Self::MachineEnded => write!(f, "machine has already ended"),
             Self::NotPaused => write!(f, "machine is not paused"),
+            Self::SnapshotBadMagic => write!(f, "saved machine state has invalid magic"),
+            Self::SnapshotUnsupportedVersion(v) => {
+                write!(f, "unsupported saved machine state version {v}")
+            }
+            Self::SnapshotTruncated => write!(f, "saved machine state is truncated"),
+            Self::SnapshotMalformed(msg) => write!(f, "malformed saved machine state: {msg}"),
+            Self::SnapshotConfigMismatch { field } => {
+                write!(f, "saved machine configuration mismatch in {field}")
+            }
+            Self::RamPieceEmpty => write!(f, "guest RAM image piece has zero length"),
+            Self::RamPieceNotAligned {
+                field,
+                value,
+                align,
+            } => write!(
+                f,
+                "guest RAM image piece {field} {value:#x} is not aligned to {align:#x}"
+            ),
+            Self::RamPieceOutOfBounds {
+                image_offset,
+                len,
+                ram_bytes,
+            } => write!(
+                f,
+                "guest RAM image piece {image_offset:#x}..+{len:#x} exceeds ram_bytes {ram_bytes:#x}"
+            ),
+            Self::RamPieceOverlap => write!(f, "guest RAM image pieces overlap"),
+            Self::RamPieceNotRegularFile => {
+                write!(f, "guest RAM image piece descriptor is not a regular file")
+            }
+            Self::RamPieceFileTooShort {
+                file_offset,
+                len,
+                file_len,
+            } => write!(
+                f,
+                "guest RAM image piece file range {file_offset:#x}..+{len:#x} exceeds file length {file_len:#x}"
+            ),
         }
     }
 }

@@ -36,6 +36,7 @@ pub(super) const MAP_SHARED: c_int = 0x01;
 pub(super) const MAP_PRIVATE: c_int = 0x02;
 pub(super) const MAP_ANONYMOUS: c_int = 0x20;
 pub(super) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+pub(super) const MADV_POPULATE_READ: usize = 22;
 
 // ---------------------------------------------------------------------------
 // KVM UAPI constants (verified against `/usr/include/linux/kvm.h` & `asm/kvm.h`)

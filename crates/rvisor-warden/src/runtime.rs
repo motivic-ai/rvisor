@@ -874,11 +874,6 @@ impl RunningSandbox {
         fs_override: SandboxFsConfig,
         vdso_fast_path: bool,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
-        if !fs_override.volume_mounts.is_empty() {
-            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
-                "restoring a sandbox with mounted shared volumes is not supported yet".into(),
-            )));
-        }
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();
@@ -910,6 +905,29 @@ impl RunningSandbox {
 
         let is_clone = matches!(options.mode, RestoreMode::Clone { .. });
         let manifest = rvisor_warden_snapshot::SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        if is_clone && (!manifest.volume_mounts.is_empty() || !fs_override.volume_mounts.is_empty())
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                "cloning a sandbox with mounted shared volumes is not supported".into(),
+            )));
+        }
+        crate::volume::check_volume_mounts_match(
+            &manifest.volume_mounts,
+            &fs_override.volume_mounts,
+        )
+        .map_err(|msg| WardenError::Snapshot(SnapshotError::InvalidArgument(msg)))?;
+        if !manifest.volume_mounts.is_empty() {
+            if !manifest.fs_roots.iter().any(|r| r.fs_kind == RVFS_FS_KIND) {
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "manifest with volume_mounts requires RVFS0001 VFS state".into(),
+                )));
+            }
+            if fs_override.volume_pager.is_none() {
+                return Err(WardenError::Volume(
+                    "--volume requires --pager-socket".into(),
+                ));
+            }
+        }
         let mut image_roots = manifest
             .fs_roots
             .iter()
@@ -1030,6 +1048,9 @@ impl RunningSandbox {
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
             guest_cgroup_dir: fs_override.guest_cgroup_dir,
             export_root_at_exit: fs_override.export_root_at_exit,
+            volume_mounts: fs_override.volume_mounts,
+            volume_pager: fs_override.volume_pager,
+            volume_placement_epoch: fs_override.volume_placement_epoch,
             ..SandboxFsConfig::default()
         };
 
@@ -1395,7 +1416,7 @@ impl RunningSandbox {
                 restored.effective_job_id.shard,
                 restored.effective_job_id.sequence,
             ));
-            let (fs, restored_vfs) = SandboxFs::restore_with_image_root(
+            let (fs, restored_vfs) = match SandboxFs::restore_with_image_root(
                 &setup_thread,
                 &tasks,
                 content_host,
@@ -1406,7 +1427,14 @@ impl RunningSandbox {
                 init_resources.fd_table_id.max(1),
                 console_fds.as_ref(),
                 |vfs| net.register_with_vfs(vfs),
-            )?;
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(err);
+                }
+            };
 
             // Wire each extra live task's restored FdTable and FsContext (sharing pins).
             let mut extra_tasks = Vec::with_capacity(extra_task_specs.len());
