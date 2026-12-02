@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::{ExtentRun, Prot, RegionId};
 use rvisor_warden_gpuio::{
     ARENA_SLOT_ALIGN, ArenaLease, BrokerClient, BrokerError, BrokerFd, BrokerStateSnapshot,
@@ -76,8 +77,13 @@ impl GpuioBrokerTransport {
     /// Connects to a running `rvisor-warden-gpuio` broker at `socket_path` and
     /// attaches as the `Active` warden.
     pub fn attach_active(socket_path: impl AsRef<Path>) -> Result<Self, PassthroughError> {
-        let client = BrokerClient::connect(socket_path)
-            .map_err(|e| map_broker_error("attach_active", e, 0))?;
+        let client = BrokerClient::connect(socket_path).map_err(|e| match e {
+            BrokerError::Busy => PassthroughError::BrokerErrno {
+                op: "attach_active",
+                errno: Errno::EBUSY.raw(),
+            },
+            other => map_broker_error("attach_active", other, 0),
+        })?;
         Ok(Self::from_client(client))
     }
 
@@ -836,6 +842,10 @@ fn map_broker_error(op: &'static str, err: BrokerError, arena_capacity: usize) -
         BrokerError::Closed => PassthroughError::BrokerErrno {
             op,
             errno: LINUX_EPIPE,
+        },
+        BrokerError::CommitDrainTimeout => PassthroughError::BrokerErrno {
+            op,
+            errno: Errno::ETIMEDOUT.raw(),
         },
         other => PassthroughError::InvalidArgument(format!("{op}: {other}")),
     }
