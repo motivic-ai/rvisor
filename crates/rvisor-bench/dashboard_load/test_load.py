@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -492,15 +493,19 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     state.list_hits += 1
                     hit_no = state.list_hits
                     state.event_trace.append(("list", hit_no))
-                    lfault = state.list_faults.pop(0) if state.list_faults else None
+                    lfault = (
+                        state.list_faults.pop(0)
+                        if hit_no not in state.drop_on_list_calls and state.list_faults
+                        else None
+                    )
+                    if lfault is not None:
+                        state.served_faults[("sandboxes_list", lfault)] = (
+                            state.served_faults.get(("sandboxes_list", lfault), 0) + 1
+                        )
                 if hit_no in state.drop_on_list_calls:
                     self.close_connection = True
                     return
                 if lfault is not None and self._send_fault(lfault, record_path=rec_key):
-                    with state.lock:
-                        state.served_faults[("sandboxes_list", lfault)] = (
-                            state.served_faults.get(("sandboxes_list", lfault), 0) + 1
-                        )
                     return
                 if state.on_list is not None:
                     state.on_list(hit_no)
@@ -2194,11 +2199,7 @@ class DashboardLoadTests(unittest.TestCase):
                 state.terminate_failures.clear()
             return orig_term_retry(*args, **kwargs)
 
-        with (
-            _FakeApiServer(state) as srv,
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(load_mod, "_terminate_with_retry", side_effect=_cleanup_term_no_faults),
-        ):
+        with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "errors.jsonl"
             cfg = load_mod.LoadConfig(
                 out=str(out),
@@ -2211,13 +2212,20 @@ class DashboardLoadTests(unittest.TestCase):
                 churn_concurrency=1,
                 seed=13,
             )
-            complete = load_mod.run_load(cfg, api_url=srv.url, api_key="rv-err-key", on_phase=_after_seed)
+            with (
+                _FakeApiServer(state) as srv,
+                mock.patch.object(load_mod, "_terminate_with_retry", side_effect=_cleanup_term_no_faults),
+            ):
+                complete = load_mod.run_load(cfg, api_url=srv.url, api_key="rv-err-key", on_phase=_after_seed)
             self.assertEqual(state.live_count(), 0)
             self.assertTrue(complete["cleanup_all_terminated"])
 
-            v_503_obj = state.served_faults.get(("sandboxes_list", "503_obj"), 0)
-            v_503_empty = state.served_faults.get(("sandboxes_list", "503_empty"), 0)
-            v_drop = state.served_faults.get(("sandboxes_list", "drop"), 0)
+            with state.lock:
+                served = dict(state.served_faults)
+
+            v_503_obj = served.get(("sandboxes_list", "503_obj"), 0)
+            v_503_empty = served.get(("sandboxes_list", "503_empty"), 0)
+            v_drop = served.get(("sandboxes_list", "drop"), 0)
             self.assertGreaterEqual(v_503_obj, 6)
             self.assertGreaterEqual(v_503_empty, 6)
             self.assertGreaterEqual(v_drop, 6)
@@ -2251,9 +2259,9 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertNotIn("should-be-stripped", eb_json)
             self.assertNotIn('"headers"', eb_json)
 
-            t_503_obj = state.served_faults.get(("terminate", "503_obj"), 0)
-            t_503_empty = state.served_faults.get(("terminate", "503_empty"), 0)
-            t_drop_raw = state.served_faults.get(("terminate", "drop"), 0)
+            t_503_obj = served.get(("terminate", "503_obj"), 0)
+            t_503_empty = served.get(("terminate", "503_empty"), 0)
+            t_drop_raw = served.get(("terminate", "drop"), 0)
             self.assertEqual(t_drop_raw % 2, 0)
             t_drop = t_drop_raw // 2
             self.assertGreaterEqual(t_503_obj, 6)
@@ -3327,6 +3335,9 @@ class DashboardLoadTests(unittest.TestCase):
         key7 = "k123456"
         self.assertEqual(load_mod._filter_message(f"err {key8} end", key8), "err [redacted] end")
         self.assertEqual(load_mod._filter_message(f"err {key7} end", key7), f"err {key7} end")
+        twice = load_mod._filter_message(f"first {api_key} middle {api_key} end", api_key)
+        self.assertEqual(twice, "first [redacted] middle [redacted] end")
+        self.assertNotIn(api_key, twice)
         # Exact-match code rejection applies at any key length (M9); substring check requires >= 8 chars.
         self.assertEqual(
             load_mod._parse_http_error(json.dumps({"error": {"code": key7, "message": "m"}}), key7),
@@ -3886,6 +3897,275 @@ class DashboardLoadTests(unittest.TestCase):
             )
             self.assertEqual(p_retry.returncode, 0, p_retry.stderr)
             self.assertIn("### calibrate dry_run rate=120/s", p_retry.stdout)
+
+    def test_grid_dry_run_load_commands_match_origin_main(self) -> None:
+        grid_sh = str(_THIS_DIR / "grid.sh")
+        repo_root = _THIS_DIR.parents[2]
+        spec = "origin/main:crates/rvisor-bench/dashboard_load/grid.sh"
+        try:
+            git_proc = subprocess.run(
+                ["git", "show", spec],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            self.skipTest("git is unavailable")
+        if git_proc.returncode != 0 or not git_proc.stdout.strip():
+            self.skipTest(f"{spec} unavailable: {git_proc.stderr.strip()}")
+
+        def _non_stack_lines(stdout: str, script_dir: Path) -> list[str]:
+            prefix = f"{script_dir}/load.py"
+            return [
+                line.replace(prefix, "<here>/load.py")
+                for line in stdout.splitlines()
+                if not (line.startswith("DRY_RUN ") and " stack: " in line)
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main_dir = Path(tmp) / "main_dir"
+            main_dir.mkdir()
+            main_grid = main_dir / "grid.sh"
+            main_grid.write_text(git_proc.stdout, encoding="utf-8")
+            for label, extra in (("default", []), ("calibrate", ["--calibrate"])):
+                with self.subTest(dry_run_vs_main=label):
+                    out_a = Path(tmp) / f"out_{label}"
+                    cmd_tail = [*extra, "--dry-run", "/nonexistent", str(out_a), "2"]
+                    cur = subprocess.run(
+                        ["bash", grid_sh, *cmd_tail],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    ref = subprocess.run(
+                        ["bash", str(main_grid), *cmd_tail],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(cur.returncode, 0, cur.stderr)
+                    self.assertEqual(ref.returncode, 0, ref.stderr)
+                    self.assertEqual(
+                        _non_stack_lines(cur.stdout, _THIS_DIR),
+                        _non_stack_lines(ref.stdout, main_dir),
+                    )
+
+    def test_grid_log_dir_dry_run_and_restart_preservation(self) -> None:
+        grid_sh = str(_THIS_DIR / "grid.sh")
+
+        # 1. --dry-run prints stack commands with --log-dir and stack.log for every cell and calibrate.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_def = Path(tmp) / "out_def"
+            p_def = subprocess.run(
+                ["bash", grid_sh, "--dry-run", "/nonexistent", str(out_def), "2"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_def.returncode, 0, p_def.stderr)
+            stack_lines = [l for l in p_def.stdout.splitlines() if " stack: " in l]
+            load_lines = [
+                l for l in p_def.stdout.splitlines() if l.startswith("DRY_RUN ") and " stack: " not in l
+            ]
+            self.assertEqual(len(stack_lines), len(load_lines))
+            self.assertEqual(len(stack_lines), 18)
+            for cell in ("res-1k", "base", "res-100k", "view-1", "view-100", "rate-10", "rate-1000", "hist-10k", "hist-100k"):
+                for rep in (1, 2):
+                    log_dir = out_def / f"{cell}.{rep}.logs"
+                    self.assertTrue(
+                        any(
+                            l.startswith(f"DRY_RUN {cell}.{rep} stack: ")
+                            and f"--log-dir {log_dir} " in l
+                            and f">{log_dir}/stack.log 2>&1" in l
+                            for l in stack_lines
+                        ),
+                        f"missing stack dry-run line for {cell}.{rep}",
+                    )
+
+            out_cal = Path(tmp) / "out_cal"
+            p_cal = subprocess.run(
+                ["bash", grid_sh, "--calibrate", "--dry-run", "/nonexistent", str(out_cal), "1", "base"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cal.returncode, 0, p_cal.stderr)
+            cal_logs = out_cal / "calibrate.logs"
+            base_logs = out_cal / "base.1.logs"
+            self.assertIn(f"DRY_RUN calibrate stack: ", p_cal.stdout)
+            self.assertIn(f"--log-dir {cal_logs} ", p_cal.stdout)
+            self.assertIn(f">{cal_logs}/stack.log 2>&1", p_cal.stdout)
+            self.assertIn(f"DRY_RUN base.1 stack: ", p_cal.stdout)
+            self.assertIn(f"--log-dir {base_logs} ", p_cal.stdout)
+            self.assertIn(f">{base_logs}/stack.log 2>&1", p_cal.stdout)
+
+        # 2. Finished runs keep their logs; rerun cells set their earlier log dir aside and keep stack.log.
+        finished_cell = json.dumps(
+            {
+                "type": "complete",
+                "window_s": 1.0,
+                "auth_errors": 0,
+                "cleanup_all_terminated": True,
+                "cleanup_errors": 0,
+                "interrupted": False,
+                "signal": None,
+                "error": None,
+            },
+            separators=(",", ":"),
+        ) + "\n"
+        finished_cal = json.dumps(
+            {
+                "type": "complete",
+                "auth_errors": 0,
+                "cleanup_all_terminated": True,
+                "cleanup_errors": 0,
+                "calibrate": {"last_held_rate_per_s": 120.0},
+                "interrupted": False,
+                "signal": None,
+                "error": None,
+            },
+            separators=(",", ":"),
+        ) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "fake_bin"
+            fake_bin.mkdir()
+            args_log = tmp_path / "invocations.txt"
+            fake_rvisor = fake_bin / "rvisor"
+            fake_rvisor.write_text(
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$*" >> "{args_log}"\n'
+                'echo "stub-stack-out"\n'
+                'echo "stub-stack-err" >&2\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_rvisor, 0o755)
+
+            env = dict(os.environ)
+            if shutil.which("setsid") is None:
+                setsid_shim = fake_bin / "setsid"
+                setsid_shim.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    "os.setsid()\n"
+                    "os.execvp(sys.argv[1], sys.argv[1:])\n",
+                    encoding="utf-8",
+                )
+                os.chmod(setsid_shim, 0o755)
+                env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+
+            out1 = tmp_path / "run_cells"
+            out1.mkdir()
+            (out1 / "base.1.jsonl").write_text(finished_cell, encoding="utf-8")
+            (out1 / "base.1.logs").mkdir()
+            (out1 / "base.1.logs" / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+            (out1 / "res-1k.1.jsonl").write_text('{"type":"meta"}\n', encoding="utf-8")
+            (out1 / "res-1k.1.logs").mkdir()
+            (out1 / "res-1k.1.logs" / "stale.txt").write_text("old-log", encoding="utf-8")
+            (out1 / "other.logs").mkdir()
+            (out1 / "other.logs" / "keep.txt").write_text("sibling", encoding="utf-8")
+
+            p_cells = subprocess.run(
+                ["bash", grid_sh, str(fake_bin), str(out1), "1", "res-1k", "base"],
+                capture_output=True,
+                text=True,
+                env=env,
+                start_new_session=True,
+                umask=0o022,
+                check=False,
+            )
+            self.assertEqual(p_cells.returncode, 0, p_cells.stderr)
+            self.assertEqual((out1 / "base.1.logs" / "keep.txt").read_text(encoding="utf-8"), "do-not-delete")
+            self.assertEqual((out1 / "other.logs" / "keep.txt").read_text(encoding="utf-8"), "sibling")
+            self.assertFalse((out1 / "res-1k.1.logs" / "stale.txt").exists())
+            self.assertEqual((out1 / "res-1k.1.logs.prev1" / "stale.txt").read_text(encoding="utf-8"), "old-log")
+            self.assertEqual((out1 / "res-1k.1.logs").stat().st_mode & 0o777, 0o700)
+            stack_log = (out1 / "res-1k.1.logs" / "stack.log").read_text(encoding="utf-8")
+            self.assertIn("stub-stack-out", stack_log)
+            self.assertIn("stub-stack-err", stack_log)
+            self.assertEqual(list(out1.glob("state.*")), [])
+            invoked = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(invoked), 1)
+            self.assertIn(f"--log-dir {out1 / 'res-1k.1.logs'}", invoked[0])
+
+            # Calibrate: finished calibrate keeps calibrate.logs; unfinished calibrate sets the earlier one aside.
+            args_log.write_text("", encoding="utf-8")
+            out2 = tmp_path / "run_cal_skip"
+            out2.mkdir()
+            (out2 / "calibrate.jsonl").write_text(finished_cal, encoding="utf-8")
+            (out2 / "calibrate.logs").mkdir()
+            (out2 / "calibrate.logs" / "keep.txt").write_text("cal-kept", encoding="utf-8")
+            p_cal_skip = subprocess.run(
+                ["bash", grid_sh, "--calibrate", str(fake_bin), str(out2), "1", "base"],
+                capture_output=True,
+                text=True,
+                env=env,
+                start_new_session=True,
+                check=False,
+            )
+            self.assertEqual(p_cal_skip.returncode, 0, p_cal_skip.stderr)
+            self.assertEqual((out2 / "calibrate.logs" / "keep.txt").read_text(encoding="utf-8"), "cal-kept")
+            self.assertTrue((out2 / "base.1.logs" / "stack.log").is_file())
+            invoked2 = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(invoked2), 1)
+            self.assertIn(f"--log-dir {out2 / 'base.1.logs'}", invoked2[0])
+
+            args_log.write_text("", encoding="utf-8")
+            out3 = tmp_path / "run_cal_fresh"
+            out3.mkdir()
+            (out3 / "calibrate.logs").mkdir()
+            (out3 / "calibrate.logs" / "stale.txt").write_text("old-cal", encoding="utf-8")
+            (out3 / "calibrate.logs.prev1").mkdir()
+            (out3 / "calibrate.logs.prev1" / "older.txt").write_text("older-cal", encoding="utf-8")
+            # A name taken by a link that points nowhere is taken all the same.
+            (out3 / "calibrate.logs.prev2").symlink_to(out3 / "nowhere")
+            p_cal_fresh = subprocess.run(
+                ["bash", grid_sh, "--calibrate", str(fake_bin), str(out3), "1", "base"],
+                capture_output=True,
+                text=True,
+                env=env,
+                start_new_session=True,
+                umask=0o022,
+                check=False,
+            )
+            self.assertNotEqual(p_cal_fresh.returncode, 0)
+            self.assertFalse((out3 / "calibrate.logs" / "stale.txt").exists())
+            self.assertEqual((out3 / "calibrate.logs.prev3" / "stale.txt").read_text(encoding="utf-8"), "old-cal")
+            self.assertTrue((out3 / "calibrate.logs.prev2").is_symlink())
+            self.assertEqual((out3 / "calibrate.logs.prev1" / "older.txt").read_text(encoding="utf-8"), "older-cal")
+            self.assertEqual((out3 / "calibrate.logs").stat().st_mode & 0o777, 0o700)
+            self.assertIn("stub-stack-out", (out3 / "calibrate.logs" / "stack.log").read_text(encoding="utf-8"))
+            self.assertEqual(list(out3.glob("state.*")), [])
+            invoked3 = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(invoked3), 1)
+            self.assertIn(f"--log-dir {out3 / 'calibrate.logs'}", invoked3[0])
+
+            # An earlier log directory that cannot be set aside: no stack is started over it.
+            if os.geteuid() != 0:
+                args_log.write_text("", encoding="utf-8")
+                out4 = tmp_path / "run_locked"
+                (out4 / "res-1k.1.logs").mkdir(parents=True)
+                (out4 / "res-1k.1.logs" / "stack.log").write_text("earlier-attempt", encoding="utf-8")
+                os.chmod(out4, 0o555)
+                try:
+                    p_locked = subprocess.run(
+                        ["bash", grid_sh, str(fake_bin), str(out4), "1", "res-1k"],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        start_new_session=True,
+                        check=False,
+                    )
+                finally:
+                    os.chmod(out4, 0o755)
+                self.assertIn("### res-1k.1 log directory failed", p_locked.stdout)
+                self.assertEqual(args_log.read_text(encoding="utf-8"), "")
+                self.assertEqual(
+                    (out4 / "res-1k.1.logs" / "stack.log").read_text(encoding="utf-8"), "earlier-attempt"
+                )
 
     def test_timed_path_on_errors_and_surviving_mutations(self) -> None:
         # 1. TimeoutError / socket.timeout classification without "timeout" text in message.
