@@ -61,6 +61,7 @@ fn placed_job(log: &SharedShardLog, worker_id: WorkerId) -> JobId {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     let job = log
         .append_create(Some(TERM), create, 1_700_000_000_000)
