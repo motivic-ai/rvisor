@@ -1025,6 +1025,9 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
     );
 }
 
+// Pins the flags and that the real API accepts the report body on its wake route. It does not
+// pin the cadence: the API exposes nothing that counts reports (`tests/load_report.rs` does that
+// against the mock).
 #[test]
 fn live_cross_process_service_router_periodic_load_report_against_real_api() {
     let tmp = TempDir::new();

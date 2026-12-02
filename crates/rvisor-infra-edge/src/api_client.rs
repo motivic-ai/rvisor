@@ -569,7 +569,8 @@ impl ApiIngressDirectory {
         st.directory_restarts_observed
     }
 
-    /// Return a sorted snapshot of every `service_id` currently tracked in `pools_by_service`.
+    /// Return the sorted `service_id`s of the replica pools in `pools_by_service`. Single-job
+    /// routes (`job:<shard>:<sequence>`) are left out: the wake route knows no such service.
     pub(crate) fn service_ids_snapshot(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .state
@@ -577,6 +578,7 @@ impl ApiIngressDirectory {
             .unwrap()
             .pools_by_service
             .keys()
+            .filter(|id| !id.starts_with("job:"))
             .cloned()
             .collect();
         ids.sort();
@@ -5011,6 +5013,24 @@ mod tests {
                     .collect(),
             }),
         }
+    }
+
+    #[test]
+    fn service_ids_snapshot_is_sorted_and_leaves_out_single_job_routes() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+        for id in ["svc-b", "job:1:2", "svc-a"] {
+            let pool = Arc::new(ServicePool::new(
+                id.into(),
+                7,
+                10,
+                BalancingPolicy::RoundRobin,
+                false,
+            ));
+            dir.adopt_service_pool(pool).expect("adopt");
+        }
+        assert_eq!(dir.service_ids_snapshot(), ["svc-a", "svc-b"]);
     }
 
     #[test]

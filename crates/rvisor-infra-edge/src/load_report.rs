@@ -9,16 +9,16 @@
 //! post today, and the demand entry lapses by its own timeout.
 //!
 //! Posts run sequentially on the reporter's thread with the client's `io_timeout`; a slow API
-//! delays reports and never delays proxied requests. With `S` reporting services and an API that
-//! times out, an uncapped pass would take `S * io_timeout`, so each pass is capped at `period`
-//! and the next pass carries on in round-robin order from where the previous pass stopped so no
-//! service is starved.
+//! delays reports and never delays proxied requests. A pass visits every service once, in id
+//! order, so none is starved; with `S` reporting services and an API that times out a pass takes
+//! `S * io_timeout`, and the next starts at once. An entry whose life (three periods) is shorter
+//! than that lapses at the API until its next report.
 
 use std::collections::HashSet;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -80,8 +80,13 @@ struct ReporterShared {
 }
 
 impl ReporterShared {
+    // A panic on the reporter thread must not turn the router's teardown into a second panic.
+    fn lock(&self) -> MutexGuard<'_, ReporterState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn is_stopped(&self) -> bool {
-        self.state.lock().unwrap().stopped
+        self.lock().stopped
     }
 }
 
@@ -173,12 +178,7 @@ impl LoadReporter {
 
     /// Return `true` if `service_id` is currently inside a logged failure streak.
     pub fn is_in_failure_streak(&self, service_id: &str) -> bool {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .failing_services
-            .contains(service_id)
+        self.shared.lock().failing_services.contains(service_id)
     }
 
     /// Return `true` once the reporter thread has exited.
@@ -189,7 +189,7 @@ impl LoadReporter {
     /// Stop the reporter thread promptly, abort any in-flight HTTP POST, and join the thread.
     pub fn stop(&self) {
         let active = {
-            let mut st = self.shared.state.lock().unwrap();
+            let mut st = self.shared.lock();
             st.stopped = true;
             self.shared.cv.notify_all();
             st.active_stream.take()
@@ -197,7 +197,7 @@ impl LoadReporter {
         if let Some(stream) = active {
             let _ = stream.shutdown(Shutdown::Both);
         }
-        let handle = self.thread.lock().unwrap().take();
+        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = handle {
             let _ = h.join();
         }
@@ -230,32 +230,23 @@ fn reporter_loop(
 ) {
     let _exit_guard = ExitFlagGuard(&shared.thread_exited);
     let client = HttpApiClient::new(shared.client_config.clone());
-    let mut cursor_after: Option<String> = None;
     let mut next_wait = shared.period;
 
     loop {
         if !wait_or_stopped(&shared, next_wait) {
             return;
         }
-        let pass_start = Instant::now();
-        let pass_deadline = pass_start + shared.period;
-        match run_pass(
-            &shared,
-            &client,
-            &directory_weak,
-            coordinator_weak.as_ref(),
-            &mut cursor_after,
-            pass_deadline,
-        ) {
+        let next_pass = Instant::now() + shared.period;
+        match run_pass(&shared, &client, &directory_weak, coordinator_weak.as_ref()) {
             PassOutcome::Continue => {}
             PassOutcome::Stop => return,
         }
-        next_wait = pass_deadline.saturating_duration_since(Instant::now());
+        next_wait = next_pass.saturating_duration_since(Instant::now());
     }
 }
 
 fn wait_or_stopped(shared: &ReporterShared, wait: Duration) -> bool {
-    let mut st = shared.state.lock().unwrap();
+    let mut st = shared.lock();
     if st.stopped {
         return false;
     }
@@ -270,7 +261,10 @@ fn wait_or_stopped(shared: &ReporterShared, wait: Duration) -> bool {
         if left.is_zero() {
             break;
         }
-        let (guard, _) = shared.cv.wait_timeout(st, left).unwrap();
+        let (guard, _) = shared
+            .cv
+            .wait_timeout(st, left)
+            .unwrap_or_else(|e| e.into_inner());
         st = guard;
     }
     !st.stopped
@@ -281,8 +275,6 @@ fn run_pass(
     client: &HttpApiClient,
     directory_weak: &Weak<ApiIngressDirectory>,
     coordinator_weak: Option<&Weak<ScaleFromZeroCoordinator>>,
-    cursor_after: &mut Option<String>,
-    pass_deadline: Instant,
 ) -> PassOutcome {
     if shared.is_stopped() {
         return PassOutcome::Stop;
@@ -298,7 +290,7 @@ fn run_pass(
     };
 
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = shared.lock();
         if st.stopped {
             return PassOutcome::Stop;
         }
@@ -306,29 +298,10 @@ fn run_pass(
             .retain(|id| service_ids.binary_search(id).is_ok());
     }
 
-    if service_ids.is_empty() {
-        return PassOutcome::Continue;
-    }
-
-    let start_idx = match cursor_after.as_deref() {
-        Some(prev) => service_ids
-            .iter()
-            .position(|id| id.as_str() > prev)
-            .unwrap_or(0),
-        None => 0,
-    };
-
-    let mut posted_in_pass = 0usize;
-    let len = service_ids.len();
-    for offset in 0..len {
+    for service_id in &service_ids {
         if shared.is_stopped() {
             return PassOutcome::Stop;
         }
-        if posted_in_pass > 0 && Instant::now() >= pass_deadline {
-            break;
-        }
-
-        let service_id = &service_ids[(start_idx + offset) % len];
 
         // 2. Read live `in_flight` and `held` without holding the directory lock across the
         //    coordinator lock and without holding any lock or strong Arc across network I/O.
@@ -356,7 +329,7 @@ fn run_pass(
             shared.client_config.bearer_token.as_deref(),
             shared.client_config.io_timeout,
             |stream: &TcpStream| {
-                let mut st = shared.state.lock().unwrap();
+                let mut st = shared.lock();
                 if st.stopped {
                     false
                 } else {
@@ -365,7 +338,7 @@ fn run_pass(
                 }
             },
             || {
-                shared.state.lock().unwrap().active_stream = None;
+                shared.lock().active_stream = None;
             },
         );
 
@@ -382,33 +355,18 @@ fn run_pass(
         match parsed {
             Ok(_version) => {
                 shared.reports_sent.fetch_add(1, Ordering::AcqRel);
-                shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .failing_services
-                    .remove(service_id);
+                shared.lock().failing_services.remove(service_id);
             }
             Err(ApiClientError::ApiError { status: 404, .. }) => {
                 shared.reports_failed.fetch_add(1, Ordering::AcqRel);
-                shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .failing_services
-                    .remove(service_id);
+                shared.lock().failing_services.remove(service_id);
             }
             Err(err) => {
                 if shared.is_stopped() {
                     return PassOutcome::Stop;
                 }
                 shared.reports_failed.fetch_add(1, Ordering::AcqRel);
-                let first_in_streak = shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .failing_services
-                    .insert(service_id.clone());
+                let first_in_streak = shared.lock().failing_services.insert(service_id.clone());
                 if first_in_streak {
                     shared.error_logs_emitted.fetch_add(1, Ordering::AcqRel);
                     eprintln!(
@@ -417,9 +375,6 @@ fn run_pass(
                 }
             }
         }
-
-        *cursor_after = Some(service_id.clone());
-        posted_in_pass += 1;
     }
 
     PassOutcome::Continue

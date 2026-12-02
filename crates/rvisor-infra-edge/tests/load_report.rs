@@ -636,18 +636,25 @@ fn cold_service_held_reports_then_in_flight_then_stops() {
         |entries| entries.len() >= 3,
     );
     assert_eq!(coord.held_count("svc-cold"), 1);
-    assert_eq!(held_posts[0].service_id, "svc-cold");
-    assert_eq!(held_posts[0].queued, 1);
-    assert_eq!(held_posts[0].in_flight, 0);
-    assert_eq!(held_posts[0].timeout_ms, hold_timeout_ms);
-    assert!(!held_posts[0].wait);
-    for report in &held_posts[1..] {
-        assert_eq!(report.service_id, "svc-cold");
-        assert_eq!(report.queued, 1);
-        assert_eq!(report.in_flight, 0);
-        assert_eq!(report.timeout_ms, expected_report_timeout_ms);
-        assert!(!report.wait);
+    // The wake and the first report race, so tell them apart by `timeout_ms`, not by position.
+    assert_ne!(hold_timeout_ms, expected_report_timeout_ms);
+    for post in &held_posts {
+        assert_eq!(post.service_id, "svc-cold");
+        assert_eq!(post.queued, 1);
+        assert_eq!(post.in_flight, 0);
+        assert!(!post.wait);
     }
+    let wakes = held_posts
+        .iter()
+        .filter(|p| p.timeout_ms == hold_timeout_ms)
+        .count();
+    let reports = held_posts
+        .iter()
+        .filter(|p| p.timeout_ms == expected_report_timeout_ms)
+        .count();
+    assert_eq!(wakes, 1, "exactly one wake post: {held_posts:?}");
+    assert_eq!(reports, held_posts.len() - 1, "the rest are reports");
+    assert!(reports >= 2);
 
     // Make the replica ready; the held request is proxied and held open at the gated backend.
     ready.store(true, Ordering::Release);
@@ -829,13 +836,19 @@ fn hold_outlasts_short_demand_ttl_with_periodic_reports() {
         http_get(router_addr, "long.apps.rvisor.test")
     }));
 
-    // Wait for the initial wake post, then make the replica ready after 2.5 s.
-    let first_seen = recorder.wait_until(Duration::from_secs(5), "initial wake post", |e| {
-        !e.is_empty()
+    // Wait for the wake post (told from a report by its `timeout_ms`), then make the replica
+    // ready after 2.5 s.
+    let wake_timeout_ms = hold_ceiling.as_millis() as u64;
+    assert_ne!(wake_timeout_ms, expected_report_timeout_ms);
+    let seen = recorder.wait_until(Duration::from_secs(5), "wake post", |e| {
+        e.iter().any(|p| p.timeout_ms == wake_timeout_ms)
     });
-    let wake_at = first_seen[0].arrived_at;
-    assert_eq!(first_seen[0].queued, 1);
-    assert_eq!(first_seen[0].timeout_ms, hold_ceiling.as_millis() as u64);
+    let wake = seen
+        .iter()
+        .find(|p| p.timeout_ms == wake_timeout_ms)
+        .expect("wake post");
+    let wake_at = wake.arrived_at;
+    assert_eq!(wake.queued, 1);
 
     stop_gate.wait_delay(wake_delay);
     let ready_at = Instant::now();
@@ -873,6 +886,12 @@ fn hold_outlasts_short_demand_ttl_with_periodic_reports() {
             period * 3
         );
     }
+    let tail =
+        ready_at.saturating_duration_since(held_posts.last().expect("held posts").arrived_at);
+    assert!(
+        tail < period * 3,
+        "no report in the last {tail:?} of the hold; posts={held_posts:?}"
+    );
 
     drop(router);
     assert!(reporter.is_stopped());
@@ -1696,4 +1715,30 @@ fn wakeup_service_includes_live_in_flight_count() {
     assert_eq!(recorded[0].in_flight, 2);
     assert_eq!(recorded[0].timeout_ms, 5_000);
     assert!(!recorded[0].wait);
+}
+
+#[test]
+fn start_refuses_a_period_of_zero_or_above_twenty_seconds() {
+    let api_cfg = ApiClientConfig::new("127.0.0.1:9".parse().unwrap());
+    let dir = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
+        api_cfg.clone(),
+    )));
+    for bad in [Duration::ZERO, Duration::from_millis(20_001)] {
+        let err = LoadReporter::start(
+            LoadReporterConfig::new(api_cfg.clone()).with_period(bad),
+            &dir,
+            None,
+        )
+        .err()
+        .expect("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+    }
+    let reporter = LoadReporter::start(
+        LoadReporterConfig::new(api_cfg).with_period(Duration::from_secs(20)),
+        &dir,
+        None,
+    )
+    .expect("20 s is allowed");
+    reporter.stop();
+    assert!(reporter.is_stopped());
 }

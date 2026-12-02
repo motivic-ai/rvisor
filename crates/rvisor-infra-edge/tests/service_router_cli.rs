@@ -711,25 +711,27 @@ fn cli_router_validates_load_report_ms_range() {
         );
     }
 
-    // At the 1000 ms minimum, startup succeeds cleanly.
-    let mut ok_args = base_args_no_backend();
-    ok_args.extend(
-        [
-            "--api",
-            api.as_str(),
-            "--api-host-check",
-            "--scale-from-zero",
-            "--load-report-ms",
-            "1000",
-        ]
-        .into_iter()
-        .map(str::to_owned),
-    );
-    let (_child, _addr, ready) = spawn_router_with_args(&ok_args);
-    assert!(
-        ready.contains("members=api"),
-        "expected ready router with --load-report-ms 1000, got: {ready:?}"
-    );
+    // Both ends of the range start.
+    for ok in ["1000", "20000"] {
+        let mut ok_args = base_args_no_backend();
+        ok_args.extend(
+            [
+                "--api",
+                api.as_str(),
+                "--api-host-check",
+                "--scale-from-zero",
+                "--load-report-ms",
+                ok,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let (_child, _addr, ready) = spawn_router_with_args(&ok_args);
+        assert!(
+            ready.contains("members=api"),
+            "expected ready router with --load-report-ms {ok}, got: {ready:?}"
+        );
+    }
 }
 
 #[test]
