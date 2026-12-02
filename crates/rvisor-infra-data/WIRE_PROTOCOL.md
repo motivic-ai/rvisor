@@ -114,7 +114,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x000C` `OpenObject`:
   - Req: `namespace: str, name: str, kind: u8` (`0` = any kind)
   - Resp: `object_id: u64, created: u8` (always `0`), `kind: u8, consistency: u8, read_token: u128, write_token: u128` (same layout as `CreateOrOpenObject`).
-  - Resolves an existing named object without creating, writing, or forwarding: answers `NotFound` when absent, `KindMismatch` when `kind != 0` and differs, `InvalidArgument` when `name` is empty or `kind` is invalid. For a `Global` object homed in another region that this region has never opened, the local catalog does not know it, so `OpenObject` does not forward and answers `NotFound`. Pure read (sections 6 and 10).
+  - Resolves an existing named object without creating, writing, or forwarding: answers `NotFound` when absent, `KindMismatch` when `kind != 0` and differs, `InvalidArgument` when `name` is empty or `kind` is invalid. For a `Global` object homed in another region that this region has never opened, the local catalog does not know it, so `OpenObject` does not forward and answers `NotFound`. Pure read (sections 6 and 10). For a `Future`, `write_token` is `0` when the caller may read but not write in the object's namespace (`autoscaler` in a reserved namespace, section 10); `read_token` is returned to every caller the read is allowed to.
 - `0x000D` `ObjectScan`:
   - Req: `namespace: str` (non-empty; empty returns `InvalidArgument`), `kind_filter: u8` (`0` = all), `name_prefix: str`, `after_name: opt_str`, `limit: u32` (`0` = server max `200`; values above `200` are clamped to `200`).
   - Resp: `done: u8, cursor: str, count: u32` + `count * (object_id: u64, kind: u8, consistency: u8, name: str, count: u64)`.

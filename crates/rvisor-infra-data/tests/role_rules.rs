@@ -2589,6 +2589,41 @@ fn open_object_and_object_scan_role_rules_on_mtls() {
         assert_eq!(scan.entries[0].object_id, tenant_dict.object_id);
     }
 
+    // A Future in `rvisor.control`: a role that may only read there gets no write token.
+    let ctrl_fut = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            RESERVED_NS,
+            "secret-fut",
+        ))
+        .expect("api creates a future in rvisor.control");
+    assert_ne!(ctrl_fut.read_token, 0);
+    assert_ne!(ctrl_fut.write_token, 0);
+    let by_api = connect(&SvidRole::api(REGION_US, "api-4"))
+        .open_object(RESERVED_NS, "secret-fut", None)
+        .expect("api opens the future");
+    assert_eq!(by_api.read_token, ctrl_fut.read_token);
+    assert_eq!(by_api.write_token, ctrl_fut.write_token);
+    let by_autoscaler = connect(&SvidRole::autoscaler(REGION_US, "as-3"))
+        .open_object(RESERVED_NS, "secret-fut", None)
+        .expect("autoscaler opens the future");
+    assert_eq!(by_autoscaler.read_token, ctrl_fut.read_token);
+    assert_eq!(by_autoscaler.write_token, 0);
+
+    // In an ordinary namespace every role gets both tokens, as from `CreateOrOpenObject`.
+    let tenant_fut = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            "tenant-a",
+            "app-fut",
+        ))
+        .expect("api creates a future in tenant-a");
+    let by_worker = worker
+        .open_object("tenant-a", "app-fut", None)
+        .expect("worker opens the tenant future");
+    assert_eq!(by_worker.read_token, tenant_fut.read_token);
+    assert_eq!(by_worker.write_token, tenant_fut.write_token);
+
     drop(worker);
     drop(api);
     handle.shutdown();

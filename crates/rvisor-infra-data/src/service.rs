@@ -923,6 +923,18 @@ impl DataService {
             | Opcode::DeleteObject
             | Opcode::SyncDictDelta
             | Opcode::SyncCounterDelta => return true,
+            // Their payloads do not start with an object id.
+            Opcode::Hello
+            | Opcode::Ping
+            | Opcode::OpenSession
+            | Opcode::HeartbeatSession
+            | Opcode::CloseSession
+            | Opcode::SessionOpenFenced
+            | Opcode::ListObjects
+            | Opcode::OpenObject
+            | Opcode::ObjectScan
+            | Opcode::CancelStream
+            | Opcode::BlobRoots => return false,
             _ => {}
         }
         // Check Global remote-region forwarding or durable-default object writes ONLY when those
@@ -3639,7 +3651,16 @@ impl DataService {
             )));
         }
         let (read_token, write_token) = match &entry.body {
-            PrimitiveBody::Future(f) => f.tokens(),
+            PrimitiveBody::Future(f) => {
+                let (read_token, write_token) = f.tokens();
+                let may_write = authorize_reserved_write(
+                    caller,
+                    entry.meta.reserved_namespace,
+                    Opcode::OpenObject,
+                )
+                .is_ok();
+                (read_token, if may_write { write_token } else { 0 })
+            }
             _ => (0, 0),
         };
         CreateOrOpenResp {

@@ -18,7 +18,13 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::proto::{decode_error_payload, encode_error_payload};
 use rvisor_infra_data::{
-    BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DataClient, DataError, DataLog, DataServer, DataServerHandle, DataService, DataServiceConfig, DictDeltaEntry, DictScanEntry, DictTxWrite, DurabilityMode, ListenEndpoint, LocalWalDataLog, LockMode, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES, MAX_OBJECT_SCAN_EXAMINED, MAX_OBJECT_SCAN_LIMIT, ManualClock, OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectScanEntry, Opcode, RawFrameHeader, StatusCode, SystemClock,
+    BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION,
+    DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DataClient, DataError, DataLog, DataServer, DataServerHandle,
+    DataService, DataServiceConfig, DictDeltaEntry, DictScanEntry, DictTxWrite, DurabilityMode,
+    ListenEndpoint, LocalWalDataLog, LockMode, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT,
+    MAX_DICT_SCAN_PREVIEW_BYTES, MAX_OBJECT_SCAN_EXAMINED, MAX_OBJECT_SCAN_LIMIT, ManualClock,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectScanEntry, Opcode, RawFrameHeader, StatusCode,
+    SystemClock,
 };
 
 struct TempDirGuard {
@@ -6857,6 +6863,16 @@ fn object_scan_paging_prefixes_kind_filter_and_bounds() {
     // Kind filter rejecting > MAX_OBJECT_SCAN_EXAMINED (4096) names in a row:
     // "mid/" starts with 4300 Counters followed by 100 Dicts, 50 Queues, 50 Rings.
     const { assert!(4_300 > MAX_OBJECT_SCAN_EXAMINED) };
+    let first = client
+        .object_scan("ns-b", Some(ObjectKind::Dict), "mid/", None, 50)
+        .unwrap();
+    assert!(first.entries.is_empty());
+    assert!(!first.done);
+    assert_eq!(
+        first.cursor,
+        format!("mid/{:05}", MAX_OBJECT_SCAN_EXAMINED - 1),
+        "a page examines exactly MAX_OBJECT_SCAN_EXAMINED names"
+    );
     let (mid_dicts, pages, empty_pages) =
         walk_object_scan(&mut client, "ns-b", Some(ObjectKind::Dict), "mid/", 50);
     assert!(
@@ -6866,6 +6882,51 @@ fn object_scan_paging_prefixes_kind_filter_and_bounds() {
     let want_mid_dicts: Vec<String> = (4_300..4_400).map(|i| format!("mid/{i:05}")).collect();
     let got_mid_dicts: Vec<String> = mid_dicts.into_iter().map(|e| e.name).collect();
     assert_eq!(got_mid_dicts, want_mid_dicts);
+
+    // The examined cap reached exactly on the last name of the range: nothing follows, so the
+    // page is the last one. With one more name it is not, and the next page is empty and done.
+    let cap_name = |i: usize| format!("c/{i:05}");
+    for i in 0..MAX_OBJECT_SCAN_EXAMINED {
+        client
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Counter,
+                "ns-cap",
+                cap_name(i),
+            ))
+            .unwrap();
+    }
+    let at_cap = client
+        .object_scan("ns-cap", Some(ObjectKind::Dict), "c/", None, 50)
+        .unwrap();
+    assert!(at_cap.entries.is_empty());
+    assert!(at_cap.done);
+    assert_eq!(at_cap.cursor, cap_name(MAX_OBJECT_SCAN_EXAMINED - 1));
+
+    client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "ns-cap",
+            cap_name(MAX_OBJECT_SCAN_EXAMINED),
+        ))
+        .unwrap();
+    let past_cap = client
+        .object_scan("ns-cap", Some(ObjectKind::Dict), "c/", None, 50)
+        .unwrap();
+    assert!(past_cap.entries.is_empty());
+    assert!(!past_cap.done);
+    assert_eq!(past_cap.cursor, cap_name(MAX_OBJECT_SCAN_EXAMINED - 1));
+    let last = client
+        .object_scan(
+            "ns-cap",
+            Some(ObjectKind::Dict),
+            "c/",
+            Some(&past_cap.cursor),
+            50,
+        )
+        .unwrap();
+    assert!(last.entries.is_empty());
+    assert!(last.done);
+    assert_eq!(last.cursor, cap_name(MAX_OBJECT_SCAN_EXAMINED));
 
     srv.shutdown();
 }

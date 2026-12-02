@@ -406,18 +406,20 @@ fn bench_create_delete_churn(
     seed: u64,
 ) {
     let threads = 4usize;
-    let barrier = Arc::new(Barrier::new(threads + 1));
+    let barrier = Arc::new(Barrier::new(threads + 1 + usize::from(with_viewer)));
     let stop_viewer = Arc::new(AtomicBool::new(false));
 
     let viewer_handle = if with_viewer {
         let addr_v = addr.clone();
         let stop_v = Arc::clone(&stop_viewer);
+        let barrier = Arc::clone(&barrier);
         Some(thread::spawn(move || {
             let mut cli = DataClient::connect(&addr_v).expect("viewer connect");
             let mut ns_idx = 0usize;
             let mut after: Option<String> = None;
             let mut pages = 0u64;
             let mut page_lats = Vec::new();
+            barrier.wait();
             while !stop_v.load(Ordering::Relaxed) {
                 let ns = ns_name(ns_idx);
                 let t0 = Instant::now();
@@ -742,6 +744,7 @@ fn bench_lookup_model(namespaces: usize, per_ns: usize, lookups: usize, seed: u6
 }
 
 /// Time of one `DataService::tick_reaper` call (what the server's reaper thread runs every 25 ms).
+/// Called before the server is spawned, so no reaper thread runs beside it.
 fn bench_reaper_tick(label: &str, svc: &DataService) {
     let mut ms: Vec<f64> = (0..5)
         .map(|_| {
@@ -774,6 +777,12 @@ fn main() {
         cfg.namespaces
     );
 
+    if !cfg.only_create_or_open {
+        bench_reaper_tick(
+            &format!("Reaper tick, {actual_total}-object catalog"),
+            &svc1,
+        );
+    }
     let srv1 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc1))
         .expect("bind srv1")
         .spawn();
@@ -823,10 +832,6 @@ fn main() {
         cfg.scan_pages,
     );
 
-    bench_reaper_tick(
-        &format!("Reaper tick, {actual_total}-object catalog"),
-        &svc1,
-    );
     bench_create_delete_churn(
         "Create+Delete churn (4t, no viewer)",
         &addr1,
@@ -847,18 +852,17 @@ fn main() {
     srv1.shutdown();
     drop(svc1);
 
-    // The same churn on a small catalog. The service's reaper walks the whole catalog on every
-    // tick, which dominates the two rows above at the default size; here that pass is short, so
-    // these two rows differ by the viewer alone.
+    // The same churn on a small catalog, where one reaper tick is short. Namespaces hold 1,000
+    // objects, as above, so the viewer reads full pages.
     if actual_total > SMALL_CATALOG_OBJECTS {
-        let small_ns = 100;
+        let small_ns = 10;
         let svc = Arc::new(DataService::in_memory());
         seed_uniform_catalog(&svc, small_ns, SMALL_CATALOG_OBJECTS / small_ns);
+        bench_reaper_tick("Reaper tick, 10k catalog", &svc);
         let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
             .expect("bind small-catalog srv")
             .spawn();
         let addr = srv.bound_addr().clone();
-        bench_reaper_tick("Reaper tick, 10k catalog", &svc);
         bench_create_delete_churn(
             "Create+Delete churn, 10k catalog (4t, no viewer)",
             &addr,
