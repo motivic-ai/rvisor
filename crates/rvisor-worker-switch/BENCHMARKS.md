@@ -1720,7 +1720,7 @@ Payload derivation (matching `multihost_tunnel`): inner sandbox IPv6/UDP (`40 + 
 
 ### Environment (single-host loopback runs)
 
-- **Commit:** `1fccf03f5e1048b8bd8f81f2f932eef9a137695c` (`1fccf03f`, the parent of the commit recording these numbers, matching this file's convention of citing the exact benchmark code commit).
+- **Commit:** `81ee480c208fd9fb7e4d537b32695fa0d79b3188` (`81ee480c`, the parent of the commit recording these numbers, matching this file's convention of citing the exact benchmark code commit). The two-host runs below were made two commits later, after the header's MTU line was corrected; that change does not touch a measured path, and in single-host mode the line reads the loopback MTU as before.
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (optimised).
 - **Hardware / OS / Kernel:** Intel Xeon Platinum 8488C (1 socket, 32 cores / 64 hardware threads), 247 GiB RAM, KVM full virtualization (`x86_64`), Linux `7.0.0-1014-aws`, `net.core.rmem_max = 26214400`, `net.core.wmem_max = 4194304` (kernel-reported tunnel socket buffers `8388608/8388608` B), `lo` MTU `65536`, `UDP_SEGMENT` available on both switches.
 - **Host contention:** Shared build host with concurrent builds running (observed 1-minute load average ~`8–13`). Three back-to-back invocations were run per switch-loop mode to expose run-to-run spread.
@@ -1790,7 +1790,7 @@ All 3 busy-poll invocations exited `0` with all route counters verified (`same-w
 
 ### Two-process loopback functional check (not a performance measurement)
 
-At commit `1fccf03f`, roles `a` and `b` were also run as two separate processes over loopback (`RVISOR_NET_ROLE=b` started 1 s before `RVISOR_NET_ROLE=a` on an ephemeral port, default 5 rounds, event-driven `Switch::run`). Both processes exited `0` (`role=b done`, summary printed with no addresses/hostnames/interface names) and all route counters verified (`same-worker`: `sw1(local=13071648 mesh=13071648 tun_tx=0 tun_rx=0 drops(...=0))`; `cross-worker`: `sw1(local=0 mesh=5855664 tun_tx=5855664 tun_rx=110000 drops(...=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5083861 drops(...=0))`).
+At commit `81ee480c`, roles `a` and `b` were also run as two separate processes over loopback (`RVISOR_NET_ROLE=b` started 1 s before `RVISOR_NET_ROLE=a` on an ephemeral port, default 5 rounds, event-driven `Switch::run`). Both processes exited `0` (`role=b done`, summary printed with no addresses/hostnames/interface names) and all route counters verified (`same-worker`: `sw1(local=13071648 mesh=13071648 tun_tx=0 tun_rx=0 drops(...=0))`; `cross-worker`: `sw1(local=0 mesh=5855664 tun_tx=5855664 tun_rx=110000 drops(...=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5083861 drops(...=0))`).
 
 ### What these numbers say and what they do NOT decide
 
@@ -1817,19 +1817,164 @@ At commit `1fccf03f`, roles `a` and `b` were also run as two separate processes 
 ```sh
 # Host A (Switch 1 + Sandbox A + Sandbox B_local + benchmark driver):
 ulimit -n 65536
-RVISOR_NET_ROLE=a RVISOR_LISTEN=0.0.0.0:<port> cargo bench -q -p rvisor-worker-switch --bench mesh_paths
+RVISOR_NET_ROLE=a RVISOR_LISTEN=<host-a-ip>:<port> cargo bench -q -p rvisor-worker-switch --bench mesh_paths
 
 # Host B (Switch 2 + Sandbox B_remote + native UDP responder):
 ulimit -n 65536
 RVISOR_NET_ROLE=b RVISOR_NET_PEER_ADDR=<host-a-ip>:<port> cargo bench -q -p rvisor-worker-switch --bench mesh_paths
 
-# Optional busy-poll variant (set RVISOR_BENCH_BUSY_POLL=1 on Host A; propagated in HELLO):
-RVISOR_NET_ROLE=a RVISOR_LISTEN=0.0.0.0:<port> RVISOR_BENCH_BUSY_POLL=1 cargo bench -q -p rvisor-worker-switch --bench mesh_paths
+# Busy-poll variant: add RVISOR_BENCH_BUSY_POLL=1 on both hosts.
 ```
 
-Not yet run; the network lead runs it on two hosts and records it here.
+Run by the network lead: three back-to-back invocations per switch-loop mode, both roles started together, all twelve processes exited `0`.
 
-### Raw output (commit `1fccf03f`, single-host loopback)
+#### Environment (two-host runs)
+
+- **Commit:** `423abe86` (`423abe864b9cb273129f212288a927a5950b4f1a`), the benchmark code; this record is the commit after it.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised), built on each host from the same tree.
+- **Hosts:** two cloud VMs in one availability zone and one subnet, both Intel Xeon 6975P-C, Linux `7.0.0-1017-aws`, `x86_64`. Host A: 96 CPUs available to the process, 743 GiB RAM. Host B: 192 CPUs, 371 GiB RAM.
+- **Link:** the VMs' private network interfaces, MTU 9001 on both (the benchmark's header reports the link it routes the peer over), IPv4, no fragmentation of the 1,400 B tunnel datagram. Three ICMP echoes between them before the runs: 0.217 / 0.269 / 0.372 ms min / avg / max. The provider does not expose the path between the two VMs; nothing here says how many physical hops it has.
+- **Socket buffers:** 8 MiB receive and send on both tunnel sockets, as the kernel reported them (`net.core.rmem_max` 26214400 on A, 52428800 on B; `net.core.wmem_max` 4194304 on both).
+- **Contention:** both hosts are shared and were busy with other users' builds. One-minute load average at the start of each invocation, A / B: event-driven 1 11.56 / 66.66, event-driven 2 14.27 / 60.24, event-driven 3 10.27 / 49.45, busy-poll 1 16.17 / 64.36, busy-poll 2 11.01 / 64.95, busy-poll 3 12.89 / 53.51. Host B, which runs Switch 2 and the receiving sandbox, was the more heavily loaded throughout.
+
+#### Summaries (5 interleaved rounds each; median `[min-max]`), exactly as printed
+
+**event-driven 1**
+
+```text
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 56.84 [29.27-57.43] | 183.41 [171.73-189.06] | 117.28 [116.34-119.84] |
+| RTT p90 (us) | 60.78 [57.08-62.32] | 257.09 [203.17-266.64] | 133.32 [133.16-260.16] |
+| RTT p99 (us) | 76.72 [68.65-80.97] | 541.17 [430.34-611.11] | 323.87 [273.17-499.93] |
+| RTT p99.9 (us) | 286.21 [80.37-363.81] | 1092.52 [927.54-2205.86] | 859.27 [500.41-1847.87] |
+| RTT max (us) | 573.85 [393.39-1211.43] | 14851.06 [6878.16-20978.92] | 14287.06 [6352.05-21511.80] |
+| Bulk recv (pps) | 1122987 [1004832-1142619] | 291285 [171913-384827] | 441736 [404965-484203] |
+| Bulk recv (Mbit/s) | 11175.97 [10000.08-11371.34] | 2898.87 [1710.88-3829.80] | 4396.15 [4030.21-4818.79] |
+| Bulk loss (%) | 0.01 [0.00-1.64] | 22.76 [14.43-50.55] | 9.13 [0.40-16.69] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=16750240 mesh=16750240 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5825456 tun_tx=5658705 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=4130242 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+**event-driven 2**
+
+```text
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 57.40 [15.12-58.07] | 190.61 [180.31-195.41] | 114.77 [109.15-117.11] |
+| RTT p90 (us) | 60.04 [57.55-62.00] | 219.94 [204.41-267.90] | 130.36 [128.71-131.08] |
+| RTT p99 (us) | 75.36 [66.28-87.10] | 556.61 [447.74-620.12] | 151.25 [145.17-450.35] |
+| RTT p99.9 (us) | 305.23 [84.96-332.67] | 1076.71 [938.44-1461.08] | 586.39 [360.40-2696.12] |
+| RTT max (us) | 525.53 [422.47-3655.51] | 11087.64 [2944.28-13045.48] | 5724.83 [1450.36-12393.09] |
+| Bulk recv (pps) | 833156 [816318-1044154] | 329762 [290463-340870] | 460460 [441803-473883] |
+| Bulk recv (Mbit/s) | 8291.57 [8124.00-10391.42] | 3281.79 [2890.69-3392.33] | 4582.50 [4396.83-4716.09] |
+| Bulk loss (%) | 0.00 [0.00-0.01] | 13.14 [6.83-24.10] | 5.05 [2.55-9.14] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=13722784 mesh=13722784 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5801328 tun_tx=5801328 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5004192 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+**event-driven 3**
+
+```text
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 58.24 [57.67-58.81] | 188.30 [186.43-196.47] | 103.85 [102.85-113.64] |
+| RTT p90 (us) | 62.83 [59.97-63.92] | 239.10 [211.85-269.28] | 127.57 [116.80-130.46] |
+| RTT p99 (us) | 81.93 [72.77-124.26] | 443.39 [383.17-656.81] | 145.60 [135.00-371.50] |
+| RTT p99.9 (us) | 264.84 [185.76-413.41] | 1156.96 [750.25-3859.01] | 458.78 [173.72-2267.13] |
+| RTT max (us) | 557.79 [507.54-2987.40] | 8094.65 [4034.54-16395.00] | 4361.88 [606.23-13855.65] |
+| Bulk recv (pps) | 870512 [792577-1100624] | 313373 [312936-334516] | 453473 [392910-480828] |
+| Bulk recv (Mbit/s) | 8663.34 [7887.72-10953.41] | 3118.68 [3114.34-3329.10] | 4512.96 [3910.24-4785.20] |
+| Bulk loss (%) | 0.01 [0.00-0.01] | 14.68 [7.61-16.06] | 6.70 [1.12-19.20] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=13885472 mesh=13885472 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5655792 tun_tx=5655792 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=4912874 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+**busy-poll 1**
+
+```text
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 2.01 [1.99-3.28] | 97.91 [96.14-100.68] | 93.30 [88.60-94.57] |
+| RTT p90 (us) | 2.08 [2.06-3.38] | 129.58 [109.30-199.19] | 102.30 [94.76-103.38] |
+| RTT p99 (us) | 2.74 [2.30-12.65] | 268.80 [137.72-410.16] | 120.36 [105.64-130.52] |
+| RTT p99.9 (us) | 11.50 [11.21-35.79] | 879.71 [409.62-2967.54] | 329.00 [131.57-464.43] |
+| RTT max (us) | 14.02 [13.18-399.85] | 3320.80 [2825.72-8682.92] | 1936.54 [1437.96-3766.38] |
+| Bulk recv (pps) | 1156131 [982290-1195330] | 398730 [379873-415039] | 445995 [423415-458725] |
+| Bulk recv (Mbit/s) | 11505.81 [9775.75-11895.92] | 3968.16 [3780.50-4130.47] | 4438.55 [4213.82-4565.23] |
+| Bulk loss (%) | 0.00 [0.00-0.03] | 0.06 [0.00-4.32] | 1.61 [0.75-4.71] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=16856164 mesh=16856164 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=6175601 tun_tx=6175601 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=6113905 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+**busy-poll 2**
+
+```text
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 2.20 [2.04-2.49] | 98.12 [94.74-99.44] | 87.27 [84.31-89.85] |
+| RTT p90 (us) | 2.42 [2.23-2.59] | 107.69 [102.60-109.99] | 98.59 [96.47-101.03] |
+| RTT p99 (us) | 3.36 [2.39-3.58] | 121.82 [118.18-144.29] | 127.56 [111.66-167.85] |
+| RTT p99.9 (us) | 12.72 [10.94-13.02] | 407.04 [182.69-504.62] | 324.40 [259.22-844.47] |
+| RTT max (us) | 31.72 [14.10-108.75] | 4040.14 [2642.45-9959.71] | 2877.12 [1097.69-9564.66] |
+| Bulk recv (pps) | 1017126 [984556-1172331] | 357952 [353347-374264] | 403056 [375647-407240] |
+| Bulk recv (Mbit/s) | 10122.43 [9798.30-11667.03] | 3562.34 [3516.51-3724.67] | 4011.21 [3738.44-4052.86] |
+| Bulk loss (%) | 0.00 [0.00-0.06] | 0.17 [0.02-0.23] | 1.10 [0.04-7.96] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=16282945 mesh=16282945 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5521137 tun_tx=5521137 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5514321 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+**busy-poll 3**
+
+```text
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 2.02 [2.00-2.18] | 102.43 [95.85-103.22] | 95.65 [90.45-98.30] |
+| RTT p90 (us) | 2.08 [2.06-2.28] | 117.09 [101.45-145.17] | 109.73 [97.39-114.21] |
+| RTT p99 (us) | 2.71 [2.43-2.84] | 271.56 [111.03-483.07] | 254.63 [185.07-309.87] |
+| RTT p99.9 (us) | 11.76 [10.26-13.10] | 1315.05 [135.41-3473.85] | 997.96 [319.39-3095.62] |
+| RTT max (us) | 14.34 [13.46-20.23] | 7787.35 [1269.16-15350.92] | 7717.84 [2830.50-16426.22] |
+| Bulk recv (pps) | 1179464 [1025167-1200362] | 357331 [343615-358168] | 403602 [402115-413327] |
+| Bulk recv (Mbit/s) | 11738.03 [10202.46-11946.00] | 3556.16 [3419.66-3564.49] | 4016.65 [4001.85-4113.43] |
+| Bulk loss (%) | 0.00 [0.00-0.02] | 0.40 [0.05-0.60] | 0.75 [0.73-3.21] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=17455198 mesh=17455198 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5428064 tun_tx=5428064 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5411074 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+#### What the two-host numbers say and what they do NOT decide
+
+1. **The route.** In every round of all six invocations the counters matched the path and the run would have failed otherwise: `same-worker` frames were forwarded by the mesh rule on Switch 1 and no tunnel counter moved; `cross-worker` frames were forwarded by the mesh rule on Switch 1, left on its tunnel and arrived on Switch 2's tunnel, with zero isolation, authentication, epoch, rate-limit and lease drops on both switches.
+2. **Round trip, 64 B, event-driven `Switch::run` (what a worker runs).** Medians over the three invocations: `same-worker` 56.8-58.2 us, `cross-worker` 183.4-190.6 us, `native` UDP between the same two hosts 103.9-117.3 us. The ranges do not overlap. In each invocation the `cross-worker` p50 is 66-84 us above `native` on the same link in the same run: that is what two switches, two more rings, the RVTN header and HMAC, and the extra thread wake-ups (the frame passes two switch threads each way) cost at p50 on this pair of hosts. p99: `cross-worker` 443-557 us against `native` 146-324 us.
+3. **Round trip, busy-poll.** `same-worker` 2.0-2.2 us, `cross-worker` 97.9-102.4 us, `native` 87.3-95.7 us; `cross-worker` p50 is 5-11 us above `native` in the same run. Read with item 2, this is consistent with most of what the switch path adds to an event-driven round trip being the waking of sleeping threads rather than forwarding work; the benchmark does not measure that split directly. At p99 the busy-poll ranges of `cross-worker` (122-272 us) and `native` (120-255 us) overlap: nothing is decided between them there.
+4. **One-way bulk, 1,244 B payload, open loop.** The sender transmits as fast as it can and the receiver takes what it can; loss here means the sender outran the receiver, not that the path loses packets at a rate it can sustain. Event-driven: `cross-worker` delivered 2.9-3.3 Gbit/s (medians) with 13-23 % of datagrams lost, almost all in Switch 2's socket receive buffer (the `k_rcvbuf_drops` figure on each line of the raw output); `native` delivered 4.4-4.6 Gbit/s with 5-9 % lost. Busy-poll: `cross-worker` 3.6-4.0 Gbit/s with 0.06-0.4 % lost, `native` 4.0-4.4 Gbit/s with 0.75-1.6 % lost. `same-worker` is not comparable with the other two: it never leaves the host (8.3-11.7 Gbit/s through two shared-memory rings).
+5. **A gap this run exposed in the switch's own accounting.** In round 1 of the first event-driven invocation Switch 1 forwarded 1,500,160 frames by the mesh rule and counted 1,333,409 tunnel datagrams sent; every drop counter stayed zero. The 166,751 frames between the two are tunnel sends that did not succeed, and `SwitchStats` has no counter for those (`send_run` in `src/switch.rs` adds only the datagrams that were sent); why the sends failed was not captured. The benchmark accepts `tunnel_tx_datagrams <= frames` for that reason. It happened in one of the thirty two-host rounds. A counter for failed tunnel sends is a follow-up change to the switch; when it exists the benchmark's check becomes an equality.
+6. **What is NOT decided.** No default changes on these numbers. The hosts were shared and loaded, Host B heavily, so tails and bulk rates carry that noise; the p50 ordering in item 2 is larger than the spread, the p99 and bulk figures are indicative only. A sustainable rate at zero loss was not measured (that needs a rate-controlled sender). TCP, a GSO on/off comparison, a guest kernel's own stack, arm64, and a quiet pair of hosts were not measured.
+
+### Raw output (commit `81ee480c`, single-host loopback)
 
 <details>
 <summary>Default event-driven <code>Switch::run</code> — 3 invocations (verbatim)</summary>
@@ -2152,6 +2297,568 @@ env: arch=x86_64 os=linux kernel=7.0.0-1014-aws cpus=64 profile=release/bench (o
 === cumulative route counters verified across 5 rounds ===
   same-worker:  sw1(local=14505863 mesh=14505863 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
   cross-worker: sw1(local=0 mesh=6062064 tun_tx=6062064 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=6062064 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+</details>
+
+### Raw output (commit `423abe86`, two hosts over a private link, role `a`)
+
+Role `b` prints only `role=b connecting to role=a (deadline 600s)` and `role=b done`.
+
+<details>
+<summary>event-driven 1</summary>
+
+```text
+role=a waiting up to 900s for role=b
+=== mesh_paths: sandbox-to-sandbox shared-mesh paths (same-worker | cross-worker | native) ===
+mode=two-host rounds=5 rtt_iters=20000 rtt_warmup=2000 bulk_secs=3 switch_loop=event-driven (Switch::run)
+env: arch=x86_64 os=linux kernel=7.0.0-1017-aws cpus=96 profile=release/bench (optimized)
+payloads: rtt=64 B UDP (inner IPv6/UDP=112 B); bulk=1244 B UDP (inner IPv6/UDP=1292 B, tunnel UDP=1372 B [+48B RVTN +32B HMAC], on-wire=1400 B [IPv4=1400 B, IPv6=1420 B], native on-wire=1272 B)
+tunnel: intra-region HMAC-SHA256 enabled; switch1 UDP_SEGMENT=available, switch2 UDP_SEGMENT=available
+socket buffers rcv/snd bytes (kernel-reported): switch1 8388608/8388608, switch2 8388608/8388608
+mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unknown); tunnel bulk datagram=1400 B
+--- round 1/5 ---
+  rtt  64 B  same-worker   p50=   29.27 us  p90=   57.08 us  p99=   68.65 us  p99.9=   80.37 us  max=  393.39 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1142619 pps   11371.34 Mbit/s  sent=3428352  received=3428176  loss=0.01%
+    route[same-worker bulk]: sw1(local=3428352 mesh=3428352 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  189.06 us  p90=  266.64 us  p99=  611.11 us  p99.9= 1092.52 us  max=20978.92 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    384827 pps    3829.80 Mbit/s  sent=1500160  received=1158680  loss=22.76%  k_rcvbuf_drops=164943
+    route[cross-worker bulk]: sw1(local=0 mesh=1500160 tun_tx=1333409 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1158680 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1158680)
+  rtt  64 B  native        p50=  116.34 us  p90=  133.32 us  p99=  323.87 us  p99.9=  599.64 us  max= 6352.05 us  timeouts=0
+  bulk 1244 B  native        recv=    453571 pps    4513.94 Mbit/s  sent=1461184  received=1363417  loss=6.69%  k_rcvbuf_drops=28804
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 2/5 ---
+  rtt  64 B  same-worker   p50=   45.31 us  p90=   58.24 us  p99=   73.64 us  p99.9=  286.21 us  max= 1211.43 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1096208 pps   10909.46 Mbit/s  sent=3343808  received=3288963  loss=1.64%
+    route[same-worker bulk]: sw1(local=3343808 mesh=3343808 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  183.41 us  p90=  206.59 us  p99=  496.96 us  p99.9=  927.54 us  max= 6878.16 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    300144 pps    2987.03 Mbit/s  sent=1089408  received=900778  loss=17.31%  k_rcvbuf_drops=180794
+    route[cross-worker bulk]: sw1(local=0 mesh=1089408 tun_tx=1089408 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=900897 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=900778)
+  rtt  64 B  native        p50=  116.76 us  p90=  133.16 us  p99=  302.03 us  p99.9=  859.27 us  max=21511.80 us  timeouts=0
+  bulk 1244 B  native        recv=    404965 pps    4030.21 Mbit/s  sent=1461120  received=1217198  loss=16.69%  k_rcvbuf_drops=219585
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 3/5 ---
+  rtt  64 B  same-worker   p50=   57.43 us  p90=   60.78 us  p99=   76.72 us  p99.9=  319.44 us  max=  551.86 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1122987 pps   11175.97 Mbit/s  sent=3369408  received=3369120  loss=0.01%
+    route[same-worker bulk]: sw1(local=3369408 mesh=3369408 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  171.73 us  p90=  203.17 us  p99=  430.34 us  p99.9= 1854.92 us  max=18678.58 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    291285 pps    2898.87 Mbit/s  sent=1023936  received=876143  loss=14.43%  k_rcvbuf_drops=145296
+    route[cross-worker bulk]: sw1(local=0 mesh=1023936 tun_tx=1023936 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=878640 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=876143)
+  rtt  64 B  native        p50=  117.84 us  p90=  133.29 us  p99=  273.17 us  p99.9=  500.41 us  max=14287.06 us  timeouts=0
+  bulk 1244 B  native        recv=    441736 pps    4396.15 Mbit/s  sent=1461184  received=1327807  loss=9.13%  k_rcvbuf_drops=102322
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 4/5 ---
+  rtt  64 B  same-worker   p50=   56.84 us  p90=   62.32 us  p99=   79.00 us  p99.9=  269.95 us  max= 1040.69 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1124495 pps   11190.98 Mbit/s  sent=3374016  received=3373527  loss=0.01%
+    route[same-worker bulk]: sw1(local=3374016 mesh=3374016 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  187.84 us  p90=  260.93 us  p99=  583.62 us  p99.9= 2205.86 us  max=14851.06 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    188028 pps    1871.25 Mbit/s  sent=1056256  received=564071  loss=46.60%  k_rcvbuf_drops=481896
+    route[cross-worker bulk]: sw1(local=0 mesh=1056256 tun_tx=1056256 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=564071 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=564071)
+  rtt  64 B  native        p50=  117.28 us  p90=  260.16 us  p99=  499.93 us  p99.9= 1847.87 us  max=16077.10 us  timeouts=0
+  bulk 1244 B  native        recv=    484203 pps    4818.79 Mbit/s  sent=1461248  received=1455403  loss=0.40%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 5/5 ---
+  rtt  64 B  same-worker   p50=   57.31 us  p90=   60.96 us  p99=   80.97 us  p99.9=  363.81 us  max=  573.85 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1004832 pps   10000.08 Mbit/s  sent=3014656  received=3014628  loss=0.00%
+    route[same-worker bulk]: sw1(local=3014656 mesh=3014656 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  182.83 us  p90=  257.09 us  p99=  541.17 us  p99.9=  947.13 us  max= 7046.28 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    171913 pps    1710.88 Mbit/s  sent=1045696  received=517049  loss=50.55%  k_rcvbuf_drops=526259
+    route[cross-worker bulk]: sw1(local=0 mesh=1045696 tun_tx=1045696 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=517954 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=517049)
+  rtt  64 B  native        p50=  119.84 us  p90=  135.64 us  p99=  349.76 us  p99.9= 1830.06 us  max=10214.18 us  timeouts=0
+  bulk 1244 B  native        recv=    430753 pps    4286.86 Mbit/s  sent=1461248  received=1294377  loss=11.42%  k_rcvbuf_drops=143103
+    route[native]: plain UDP socket (no switch, no tunnel)
+
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 56.84 [29.27-57.43] | 183.41 [171.73-189.06] | 117.28 [116.34-119.84] |
+| RTT p90 (us) | 60.78 [57.08-62.32] | 257.09 [203.17-266.64] | 133.32 [133.16-260.16] |
+| RTT p99 (us) | 76.72 [68.65-80.97] | 541.17 [430.34-611.11] | 323.87 [273.17-499.93] |
+| RTT p99.9 (us) | 286.21 [80.37-363.81] | 1092.52 [927.54-2205.86] | 859.27 [500.41-1847.87] |
+| RTT max (us) | 573.85 [393.39-1211.43] | 14851.06 [6878.16-20978.92] | 14287.06 [6352.05-21511.80] |
+| Bulk recv (pps) | 1122987 [1004832-1142619] | 291285 [171913-384827] | 441736 [404965-484203] |
+| Bulk recv (Mbit/s) | 11175.97 [10000.08-11371.34] | 2898.87 [1710.88-3829.80] | 4396.15 [4030.21-4818.79] |
+| Bulk loss (%) | 0.01 [0.00-1.64] | 22.76 [14.43-50.55] | 9.13 [0.40-16.69] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=16750240 mesh=16750240 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5825456 tun_tx=5658705 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=4130242 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+</details>
+
+<details>
+<summary>event-driven 2</summary>
+
+```text
+role=a waiting up to 900s for role=b
+=== mesh_paths: sandbox-to-sandbox shared-mesh paths (same-worker | cross-worker | native) ===
+mode=two-host rounds=5 rtt_iters=20000 rtt_warmup=2000 bulk_secs=3 switch_loop=event-driven (Switch::run)
+env: arch=x86_64 os=linux kernel=7.0.0-1017-aws cpus=96 profile=release/bench (optimized)
+payloads: rtt=64 B UDP (inner IPv6/UDP=112 B); bulk=1244 B UDP (inner IPv6/UDP=1292 B, tunnel UDP=1372 B [+48B RVTN +32B HMAC], on-wire=1400 B [IPv4=1400 B, IPv6=1420 B], native on-wire=1272 B)
+tunnel: intra-region HMAC-SHA256 enabled; switch1 UDP_SEGMENT=available, switch2 UDP_SEGMENT=available
+socket buffers rcv/snd bytes (kernel-reported): switch1 8388608/8388608, switch2 8388608/8388608
+mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unknown); tunnel bulk datagram=1400 B
+--- round 1/5 ---
+  rtt  64 B  same-worker   p50=   58.07 us  p90=   62.00 us  p99=   87.10 us  p99.9=  313.38 us  max= 3655.51 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    982109 pps    9773.95 Mbit/s  sent=2946432  received=2946376  loss=0.00%
+    route[same-worker bulk]: sw1(local=2946432 mesh=2946432 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  193.55 us  p90=  219.94 us  p99=  620.12 us  p99.9= 1114.46 us  max= 2944.28 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    340870 pps    3392.33 Mbit/s  sent=1101056  received=1025889  loss=6.83%  k_rcvbuf_drops=71644
+    route[cross-worker bulk]: sw1(local=0 mesh=1101056 tun_tx=1101056 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1027123 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1025889)
+  rtt  64 B  native        p50=  117.11 us  p90=  131.08 us  p99=  149.88 us  p99.9=  360.40 us  max= 1450.36 us  timeouts=0
+  bulk 1244 B  native        recv=    464044 pps    4618.17 Mbit/s  sent=1462400  received=1395424  loss=4.58%  k_rcvbuf_drops=66118
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 2/5 ---
+  rtt  64 B  same-worker   p50=   57.69 us  p90=   60.75 us  p99=   75.36 us  p99.9=  304.37 us  max= 1329.35 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1044154 pps   10391.42 Mbit/s  sent=3133056  received=3132824  loss=0.01%
+    route[same-worker bulk]: sw1(local=3133056 mesh=3133056 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  190.61 us  p90=  262.52 us  p99=  607.42 us  p99.9= 1068.57 us  max= 4664.27 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    337906 pps    3362.84 Mbit/s  sent=1148608  received=1016901  loss=11.47%  k_rcvbuf_drops=129713
+    route[cross-worker bulk]: sw1(local=0 mesh=1148608 tun_tx=1148608 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1016901 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1016901)
+  rtt  64 B  native        p50=  109.15 us  p90=  129.28 us  p99=  283.84 us  p99.9=  869.58 us  max=12393.09 us  timeouts=0
+  bulk 1244 B  native        recv=    473883 pps    4716.09 Mbit/s  sent=1462464  received=1425113  loss=2.55%  k_rcvbuf_drops=19290
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 3/5 ---
+  rtt  64 B  same-worker   p50=   57.40 us  p90=   60.04 us  p99=   76.19 us  p99.9=  332.67 us  max=  525.53 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    824638 pps    8206.79 Mbit/s  sent=2474176  received=2474052  loss=0.01%
+    route[same-worker bulk]: sw1(local=2474176 mesh=2474176 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  180.31 us  p90=  213.35 us  p99=  447.74 us  p99.9= 1461.08 us  max=11087.64 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    329762 pps    3281.79 Mbit/s  sent=1140736  received=990862  loss=13.14%  k_rcvbuf_drops=147390
+    route[cross-worker bulk]: sw1(local=0 mesh=1140736 tun_tx=1140736 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=990862 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=990862)
+  rtt  64 B  native        p50=  114.77 us  p90=  128.71 us  p99=  145.17 us  p99.9=  400.34 us  max= 3891.09 us  timeouts=0
+  bulk 1244 B  native        recv=    441803 pps    4396.83 Mbit/s  sent=1461824  received=1328176  loss=9.14%  k_rcvbuf_drops=116782
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 4/5 ---
+  rtt  64 B  same-worker   p50=   57.32 us  p90=   59.55 us  p99=   73.81 us  p99.9=  305.23 us  max=  497.92 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    833156 pps    8291.57 Mbit/s  sent=2499840  received=2499784  loss=0.00%
+    route[same-worker bulk]: sw1(local=2499840 mesh=2499840 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  195.41 us  p90=  267.90 us  p99=  556.61 us  p99.9= 1076.71 us  max=13045.48 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    290463 pps    2890.69 Mbit/s  sent=1151680  received=874117  loss=24.10%  k_rcvbuf_drops=276681
+    route[cross-worker bulk]: sw1(local=0 mesh=1151680 tun_tx=1151680 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=874991 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=874117)
+  rtt  64 B  native        p50=  116.38 us  p90=  130.36 us  p99=  151.25 us  p99.9=  586.39 us  max= 5724.83 us  timeouts=0
+  bulk 1244 B  native        recv=    460460 pps    4582.50 Mbit/s  sent=1457536  received=1383977  loss=5.05%  k_rcvbuf_drops=53260
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 5/5 ---
+  rtt  64 B  same-worker   p50=   15.12 us  p90=   57.55 us  p99=   66.28 us  p99.9=   84.96 us  max=  422.47 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    816318 pps    8124.00 Mbit/s  sent=2449280  received=2449224  loss=0.00%
+    route[same-worker bulk]: sw1(local=2449280 mesh=2449280 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  182.92 us  p90=  204.41 us  p99=  493.02 us  p99.9=  938.44 us  max=12175.56 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    327358 pps    3257.86 Mbit/s  sent=1149248  received=984315  loss=14.35%  k_rcvbuf_drops=158188
+    route[cross-worker bulk]: sw1(local=0 mesh=1149248 tun_tx=1149248 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=984315 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=984315)
+  rtt  64 B  native        p50=  114.23 us  p90=  130.73 us  p99=  450.35 us  p99.9= 2696.12 us  max=10568.73 us  timeouts=0
+  bulk 1244 B  native        recv=    451515 pps    4493.47 Mbit/s  sent=1460928  received=1355493  loss=7.22%  k_rcvbuf_drops=1109
+    route[native]: plain UDP socket (no switch, no tunnel)
+
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 57.40 [15.12-58.07] | 190.61 [180.31-195.41] | 114.77 [109.15-117.11] |
+| RTT p90 (us) | 60.04 [57.55-62.00] | 219.94 [204.41-267.90] | 130.36 [128.71-131.08] |
+| RTT p99 (us) | 75.36 [66.28-87.10] | 556.61 [447.74-620.12] | 151.25 [145.17-450.35] |
+| RTT p99.9 (us) | 305.23 [84.96-332.67] | 1076.71 [938.44-1461.08] | 586.39 [360.40-2696.12] |
+| RTT max (us) | 525.53 [422.47-3655.51] | 11087.64 [2944.28-13045.48] | 5724.83 [1450.36-12393.09] |
+| Bulk recv (pps) | 833156 [816318-1044154] | 329762 [290463-340870] | 460460 [441803-473883] |
+| Bulk recv (Mbit/s) | 8291.57 [8124.00-10391.42] | 3281.79 [2890.69-3392.33] | 4582.50 [4396.83-4716.09] |
+| Bulk loss (%) | 0.00 [0.00-0.01] | 13.14 [6.83-24.10] | 5.05 [2.55-9.14] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=13722784 mesh=13722784 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5801328 tun_tx=5801328 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5004192 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+</details>
+
+<details>
+<summary>event-driven 3</summary>
+
+```text
+role=a waiting up to 900s for role=b
+=== mesh_paths: sandbox-to-sandbox shared-mesh paths (same-worker | cross-worker | native) ===
+mode=two-host rounds=5 rtt_iters=20000 rtt_warmup=2000 bulk_secs=3 switch_loop=event-driven (Switch::run)
+env: arch=x86_64 os=linux kernel=7.0.0-1017-aws cpus=96 profile=release/bench (optimized)
+payloads: rtt=64 B UDP (inner IPv6/UDP=112 B); bulk=1244 B UDP (inner IPv6/UDP=1292 B, tunnel UDP=1372 B [+48B RVTN +32B HMAC], on-wire=1400 B [IPv4=1400 B, IPv6=1420 B], native on-wire=1272 B)
+tunnel: intra-region HMAC-SHA256 enabled; switch1 UDP_SEGMENT=available, switch2 UDP_SEGMENT=available
+socket buffers rcv/snd bytes (kernel-reported): switch1 8388608/8388608, switch2 8388608/8388608
+mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unknown); tunnel bulk datagram=1400 B
+--- round 1/5 ---
+  rtt  64 B  same-worker   p50=   58.17 us  p90=   63.92 us  p99=  124.26 us  p99.9=  413.41 us  max= 2987.40 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    970354 pps    9656.96 Mbit/s  sent=2911552  received=2911341  loss=0.01%
+    route[same-worker bulk]: sw1(local=2911552 mesh=2911552 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  188.06 us  p90=  224.57 us  p99=  443.39 us  p99.9=  807.15 us  max= 4342.33 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    334516 pps    3329.10 Mbit/s  sent=1089920  received=1006942  loss=7.61%  k_rcvbuf_drops=74332
+    route[cross-worker bulk]: sw1(local=0 mesh=1089920 tun_tx=1089920 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1006942 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1006942)
+  rtt  64 B  native        p50=  112.45 us  p90=  130.46 us  p99=  371.50 us  p99.9=  571.10 us  max= 4361.88 us  timeouts=0
+  bulk 1244 B  native        recv=    480828 pps    4785.20 Mbit/s  sent=1462336  received=1445935  loss=1.12%  k_rcvbuf_drops=136
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 2/5 ---
+  rtt  64 B  same-worker   p50=   57.67 us  p90=   59.97 us  p99=   72.77 us  p99.9=  185.76 us  max=  507.54 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1100624 pps   10953.41 Mbit/s  sent=3302208  received=3302153  loss=0.00%
+    route[same-worker bulk]: sw1(local=3302208 mesh=3302208 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  188.49 us  p90=  246.93 us  p99=  656.81 us  p99.9= 3859.01 us  max=16395.00 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    312936 pps    3114.34 Mbit/s  sent=1106048  received=942410  loss=14.79%  k_rcvbuf_drops=162273
+    route[cross-worker bulk]: sw1(local=0 mesh=1106048 tun_tx=1106048 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=942410 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=942410)
+  rtt  64 B  native        p50=  103.84 us  p90=  118.60 us  p99=  144.97 us  p99.9=  458.78 us  max=13855.65 us  timeouts=0
+  bulk 1244 B  native        recv=    392910 pps    3910.24 Mbit/s  sent=1460928  received=1180392  loss=19.20%  k_rcvbuf_drops=273040
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 3/5 ---
+  rtt  64 B  same-worker   p50=   58.24 us  p90=   62.51 us  p99=   82.42 us  p99.9=  264.84 us  max=  605.17 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    820477 pps    8165.39 Mbit/s  sent=2461952  received=2461640  loss=0.01%
+    route[same-worker bulk]: sw1(local=2461952 mesh=2461952 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  186.43 us  p90=  211.85 us  p99=  393.85 us  p99.9= 1156.96 us  max=15336.23 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    313373 pps    3118.68 Mbit/s  sent=1124544  received=943887  loss=16.06%  k_rcvbuf_drops=164340
+    route[cross-worker bulk]: sw1(local=0 mesh=1124544 tun_tx=1124544 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=943887 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=943887)
+  rtt  64 B  native        p50=  102.85 us  p90=  129.76 us  p99=  268.84 us  p99.9= 2267.13 us  max= 6350.79 us  timeouts=0
+  bulk 1244 B  native        recv=    438397 pps    4362.93 Mbit/s  sent=1462272  received=1318505  loss=9.83%  k_rcvbuf_drops=88697
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 4/5 ---
+  rtt  64 B  same-worker   p50=   58.81 us  p90=   63.81 us  p99=   81.93 us  p99.9=  263.71 us  max=  557.79 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    870512 pps    8663.34 Mbit/s  sent=2611712  received=2611589  loss=0.00%
+    route[same-worker bulk]: sw1(local=2611712 mesh=2611712 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  196.47 us  p90=  269.28 us  p99=  537.27 us  p99.9= 2425.74 us  max= 8094.65 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    321220 pps    3196.78 Mbit/s  sent=1120000  received=966665  loss=13.69%  k_rcvbuf_drops=151098
+    route[cross-worker bulk]: sw1(local=0 mesh=1120000 tun_tx=1120000 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=966665 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=966665)
+  rtt  64 B  native        p50=  103.85 us  p90=  116.80 us  p99=  135.00 us  p99.9=  173.72 us  max=  674.47 us  timeouts=0
+  bulk 1244 B  native        recv=    453473 pps    4512.96 Mbit/s  sent=1461888  received=1363955  loss=6.70%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 5/5 ---
+  rtt  64 B  same-worker   p50=   58.80 us  p90=   62.83 us  p99=   81.67 us  p99.9=  319.46 us  max=  508.28 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    792577 pps    7887.72 Mbit/s  sent=2378048  received=2377903  loss=0.01%
+    route[same-worker bulk]: sw1(local=2378048 mesh=2378048 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  188.30 us  p90=  239.10 us  p99=  383.17 us  p99.9=  750.25 us  max= 4034.54 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    313146 pps    3116.43 Mbit/s  sent=1105280  received=942970  loss=14.68%  k_rcvbuf_drops=161801
+    route[cross-worker bulk]: sw1(local=0 mesh=1105280 tun_tx=1105280 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=942970 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=942970)
+  rtt  64 B  native        p50=  113.64 us  p90=  127.57 us  p99=  145.60 us  p99.9=  191.64 us  max=  606.23 us  timeouts=0
+  bulk 1244 B  native        recv=    464693 pps    4624.62 Mbit/s  sent=1461888  received=1397403  loss=4.41%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 58.24 [57.67-58.81] | 188.30 [186.43-196.47] | 103.85 [102.85-113.64] |
+| RTT p90 (us) | 62.83 [59.97-63.92] | 239.10 [211.85-269.28] | 127.57 [116.80-130.46] |
+| RTT p99 (us) | 81.93 [72.77-124.26] | 443.39 [383.17-656.81] | 145.60 [135.00-371.50] |
+| RTT p99.9 (us) | 264.84 [185.76-413.41] | 1156.96 [750.25-3859.01] | 458.78 [173.72-2267.13] |
+| RTT max (us) | 557.79 [507.54-2987.40] | 8094.65 [4034.54-16395.00] | 4361.88 [606.23-13855.65] |
+| Bulk recv (pps) | 870512 [792577-1100624] | 313373 [312936-334516] | 453473 [392910-480828] |
+| Bulk recv (Mbit/s) | 8663.34 [7887.72-10953.41] | 3118.68 [3114.34-3329.10] | 4512.96 [3910.24-4785.20] |
+| Bulk loss (%) | 0.01 [0.00-0.01] | 14.68 [7.61-16.06] | 6.70 [1.12-19.20] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=13885472 mesh=13885472 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5655792 tun_tx=5655792 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=4912874 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+</details>
+
+<details>
+<summary>busy-poll 1</summary>
+
+```text
+role=a waiting up to 900s for role=b
+=== mesh_paths: sandbox-to-sandbox shared-mesh paths (same-worker | cross-worker | native) ===
+mode=two-host rounds=5 rtt_iters=20000 rtt_warmup=2000 bulk_secs=3 switch_loop=busy-poll (Switch::poll_once)
+env: arch=x86_64 os=linux kernel=7.0.0-1017-aws cpus=96 profile=release/bench (optimized)
+payloads: rtt=64 B UDP (inner IPv6/UDP=112 B); bulk=1244 B UDP (inner IPv6/UDP=1292 B, tunnel UDP=1372 B [+48B RVTN +32B HMAC], on-wire=1400 B [IPv4=1400 B, IPv6=1420 B], native on-wire=1272 B)
+tunnel: intra-region HMAC-SHA256 enabled; switch1 UDP_SEGMENT=available, switch2 UDP_SEGMENT=available
+socket buffers rcv/snd bytes (kernel-reported): switch1 8388608/8388608, switch2 8388608/8388608
+mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unknown); tunnel bulk datagram=1400 B
+--- round 1/5 ---
+  rtt  64 B  same-worker   p50=    3.28 us  p90=    3.38 us  p99=   12.65 us  p99.9=   35.79 us  max=  399.85 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    982290 pps    9775.75 Mbit/s  sent=2948020  received=2947136  loss=0.03%
+    route[same-worker bulk]: sw1(local=2948020 mesh=2948020 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   97.47 us  p90=  109.30 us  p99=  137.72 us  p99.9=  425.26 us  max= 8682.92 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    395004 pps    3931.08 Mbit/s  sent=1185421  received=1185421  loss=0.00%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1185421 tun_tx=1185421 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1185421 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1185421)
+  rtt  64 B  native        p50=   91.09 us  p90=  101.72 us  p99=  120.36 us  p99.9=  329.00 us  max= 1936.54 us  timeouts=0
+  bulk 1244 B  native        recv=    458725 pps    4565.23 Mbit/s  sent=1391168  received=1376653  loss=1.04%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 2/5 ---
+  rtt  64 B  same-worker   p50=    2.03 us  p90=    2.11 us  p99=    2.53 us  p99.9=   12.17 us  max=   14.02 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1195330 pps   11895.92 Mbit/s  sent=3586381  received=3586381  loss=0.00%
+    route[same-worker bulk]: sw1(local=3586381 mesh=3586381 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   98.15 us  p90=  130.37 us  p99=  268.80 us  p99.9=  409.62 us  max= 2825.72 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    411114 pps    4091.41 Mbit/s  sent=1234573  received=1233788  loss=0.06%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1234573 tun_tx=1234573 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1233788 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1233788)
+  rtt  64 B  native        p50=   93.58 us  p90=  103.38 us  p99=  125.12 us  p99.9=  297.50 us  max= 1480.67 us  timeouts=0
+  bulk 1244 B  native        recv=    432350 pps    4302.74 Mbit/s  sent=1340288  received=1297465  loss=3.20%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 3/5 ---
+  rtt  64 B  same-worker   p50=    2.01 us  p90=    2.08 us  p99=    3.01 us  p99.9=   11.21 us  max=   67.93 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1045761 pps   10407.41 Mbit/s  sent=3138061  received=3137707  loss=0.01%
+    route[same-worker bulk]: sw1(local=3138061 mesh=3138061 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   97.91 us  p90=  129.58 us  p99=  270.95 us  p99.9=  879.71 us  max= 3309.28 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    415039 pps    4130.47 Mbit/s  sent=1245709  received=1245655  loss=0.00%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1245709 tun_tx=1245709 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1245655 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1245655)
+  rtt  64 B  native        p50=   93.30 us  p90=  103.16 us  p99=  130.52 us  p99.9=  365.19 us  max= 1437.96 us  timeouts=0
+  bulk 1244 B  native        recv=    447685 pps    4455.36 Mbit/s  sent=1353728  received=1343517  loss=0.75%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 4/5 ---
+  rtt  64 B  same-worker   p50=    1.99 us  p90=    2.06 us  p99=    2.74 us  p99.9=   11.50 us  max=   13.98 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1156131 pps   11505.81 Mbit/s  sent=3468755  received=3468755  loss=0.00%
+    route[same-worker bulk]: sw1(local=3468755 mesh=3468755 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   96.14 us  p90=  109.49 us  p99=  161.54 us  p99.9= 1129.39 us  max= 3320.80 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    379873 pps    3780.50 Mbit/s  sent=1191565  received=1140103  loss=4.32%  k_rcvbuf_drops=16904
+    route[cross-worker bulk]: sw1(local=0 mesh=1191565 tun_tx=1191565 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1141046 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1140103)
+  rtt  64 B  native        p50=   88.60 us  p90=   94.76 us  p99=  105.64 us  p99.9=  131.57 us  max= 2672.30 us  timeouts=0
+  bulk 1244 B  native        recv=    423415 pps    4213.82 Mbit/s  sent=1332992  received=1270142  loss=4.71%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 5/5 ---
+  rtt  64 B  same-worker   p50=    2.01 us  p90=    2.07 us  p99=    2.30 us  p99.9=   11.47 us  max=   13.18 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1164860 pps   11592.68 Mbit/s  sent=3494947  received=3494947  loss=0.00%
+    route[same-worker bulk]: sw1(local=3494947 mesh=3494947 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  100.68 us  p90=  199.19 us  p99=  410.16 us  p99.9= 2967.54 us  max= 6360.71 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    398730 pps    3968.16 Mbit/s  sent=1208333  received=1196694  loss=0.96%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1208333 tun_tx=1208333 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1197995 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1196694)
+  rtt  64 B  native        p50=   94.57 us  p90=  102.30 us  p99=  116.49 us  p99.9=  464.43 us  max= 3766.38 us  timeouts=0
+  bulk 1244 B  native        recv=    445995 pps    4438.55 Mbit/s  sent=1361024  received=1339122  loss=1.61%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 2.01 [1.99-3.28] | 97.91 [96.14-100.68] | 93.30 [88.60-94.57] |
+| RTT p90 (us) | 2.08 [2.06-3.38] | 129.58 [109.30-199.19] | 102.30 [94.76-103.38] |
+| RTT p99 (us) | 2.74 [2.30-12.65] | 268.80 [137.72-410.16] | 120.36 [105.64-130.52] |
+| RTT p99.9 (us) | 11.50 [11.21-35.79] | 879.71 [409.62-2967.54] | 329.00 [131.57-464.43] |
+| RTT max (us) | 14.02 [13.18-399.85] | 3320.80 [2825.72-8682.92] | 1936.54 [1437.96-3766.38] |
+| Bulk recv (pps) | 1156131 [982290-1195330] | 398730 [379873-415039] | 445995 [423415-458725] |
+| Bulk recv (Mbit/s) | 11505.81 [9775.75-11895.92] | 3968.16 [3780.50-4130.47] | 4438.55 [4213.82-4565.23] |
+| Bulk loss (%) | 0.00 [0.00-0.03] | 0.06 [0.00-4.32] | 1.61 [0.75-4.71] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=16856164 mesh=16856164 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=6175601 tun_tx=6175601 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=6113905 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+</details>
+
+<details>
+<summary>busy-poll 2</summary>
+
+```text
+role=a waiting up to 900s for role=b
+=== mesh_paths: sandbox-to-sandbox shared-mesh paths (same-worker | cross-worker | native) ===
+mode=two-host rounds=5 rtt_iters=20000 rtt_warmup=2000 bulk_secs=3 switch_loop=busy-poll (Switch::poll_once)
+env: arch=x86_64 os=linux kernel=7.0.0-1017-aws cpus=96 profile=release/bench (optimized)
+payloads: rtt=64 B UDP (inner IPv6/UDP=112 B); bulk=1244 B UDP (inner IPv6/UDP=1292 B, tunnel UDP=1372 B [+48B RVTN +32B HMAC], on-wire=1400 B [IPv4=1400 B, IPv6=1420 B], native on-wire=1272 B)
+tunnel: intra-region HMAC-SHA256 enabled; switch1 UDP_SEGMENT=available, switch2 UDP_SEGMENT=available
+socket buffers rcv/snd bytes (kernel-reported): switch1 8388608/8388608, switch2 8388608/8388608
+mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unknown); tunnel bulk datagram=1400 B
+--- round 1/5 ---
+  rtt  64 B  same-worker   p50=    2.20 us  p90=    2.42 us  p99=    3.43 us  p99.9=   10.94 us  max=   16.32 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=    984556 pps    9798.30 Mbit/s  sent=2954037  received=2954037  loss=0.00%
+    route[same-worker bulk]: sw1(local=2954037 mesh=2954037 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   94.74 us  p90=  102.60 us  p99=  118.18 us  p99.9=  407.04 us  max= 2642.45 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    374264 pps    3724.67 Mbit/s  sent=1125773  received=1123173  loss=0.23%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1125773 tun_tx=1125773 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1123173 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1123173)
+  rtt  64 B  native        p50=   86.88 us  p90=   98.59 us  p99=  129.65 us  p99.9=  470.26 us  max= 2877.12 us  timeouts=0
+  bulk 1244 B  native        recv=    398727 pps    3968.13 Mbit/s  sent=1222976  received=1196717  loss=2.15%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 2/5 ---
+  rtt  64 B  same-worker   p50=    2.49 us  p90=    2.59 us  p99=    3.36 us  p99.9=   12.78 us  max=   14.10 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1012189 pps   10073.31 Mbit/s  sent=3036941  received=3036941  loss=0.00%
+    route[same-worker bulk]: sw1(local=3036941 mesh=3036941 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   98.12 us  p90=  109.99 us  p99=  144.29 us  p99.9=  504.62 us  max= 5447.50 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    358656 pps    3569.34 Mbit/s  sent=1076621  received=1076436  loss=0.02%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1076621 tun_tx=1076621 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1076436 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1076436)
+  rtt  64 B  native        p50=   89.85 us  p90=  101.03 us  p99=  113.23 us  p99.9=  324.40 us  max= 4796.79 us  timeouts=0
+  bulk 1244 B  native        recv=    407240 pps    4052.86 Mbit/s  sent=1227008  received=1221475  loss=0.45%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 3/5 ---
+  rtt  64 B  same-worker   p50=    2.22 us  p90=    2.45 us  p99=    3.58 us  p99.9=   13.02 us  max=   45.52 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1017126 pps   10122.43 Mbit/s  sent=3051781  received=3051781  loss=0.00%
+    route[same-worker bulk]: sw1(local=3051781 mesh=3051781 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   98.13 us  p90=  107.69 us  p99=  120.51 us  p99.9=  182.69 us  max= 9959.71 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    357952 pps    3562.34 Mbit/s  sent=1076109  received=1074306  loss=0.17%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1076109 tun_tx=1076109 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1074306 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1074306)
+  rtt  64 B  native        p50=   87.27 us  p90=   96.47 us  p99=  127.56 us  p99.9=  259.22 us  max= 1097.69 us  timeouts=0
+  bulk 1244 B  native        recv=    403056 pps    4011.21 Mbit/s  sent=1210112  received=1209618  loss=0.04%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 4/5 ---
+  rtt  64 B  same-worker   p50=    2.05 us  p90=    2.23 us  p99=    2.76 us  p99.9=   12.72 us  max=   31.72 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1166763 pps   11611.63 Mbit/s  sent=3502797  received=3500657  loss=0.06%
+    route[same-worker bulk]: sw1(local=3502797 mesh=3502797 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   99.44 us  p90=  108.29 us  p99=  132.37 us  p99.9=  306.58 us  max= 3722.05 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    356510 pps    3547.99 Mbit/s  sent=1070157  received=1069987  loss=0.02%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1070157 tun_tx=1070157 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1069987 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1069987)
+  rtt  64 B  native        p50=   89.11 us  p90=   99.80 us  p99=  111.66 us  p99.9=  316.10 us  max= 2137.62 us  timeouts=0
+  bulk 1244 B  native        recv=    404123 pps    4021.83 Mbit/s  sent=1225920  received=1212439  loss=1.10%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 5/5 ---
+  rtt  64 B  same-worker   p50=    2.04 us  p90=    2.24 us  p99=    2.39 us  p99.9=   12.61 us  max=  108.75 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1172331 pps   11667.03 Mbit/s  sent=3517389  received=3517389  loss=0.00%
+    route[same-worker bulk]: sw1(local=3517389 mesh=3517389 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   96.95 us  p90=  105.49 us  p99=  121.82 us  p99.9=  418.81 us  max= 4040.14 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    353347 pps    3516.51 Mbit/s  sent=1062477  received=1060419  loss=0.19%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1062477 tun_tx=1062477 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1060419 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1060419)
+  rtt  64 B  native        p50=   84.31 us  p90=   96.57 us  p99=  167.85 us  p99.9=  844.47 us  max= 9564.66 us  timeouts=0
+  bulk 1244 B  native        recv=    375647 pps    3738.44 Mbit/s  sent=1224960  received=1127401  loss=7.96%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 2.20 [2.04-2.49] | 98.12 [94.74-99.44] | 87.27 [84.31-89.85] |
+| RTT p90 (us) | 2.42 [2.23-2.59] | 107.69 [102.60-109.99] | 98.59 [96.47-101.03] |
+| RTT p99 (us) | 3.36 [2.39-3.58] | 121.82 [118.18-144.29] | 127.56 [111.66-167.85] |
+| RTT p99.9 (us) | 12.72 [10.94-13.02] | 407.04 [182.69-504.62] | 324.40 [259.22-844.47] |
+| RTT max (us) | 31.72 [14.10-108.75] | 4040.14 [2642.45-9959.71] | 2877.12 [1097.69-9564.66] |
+| Bulk recv (pps) | 1017126 [984556-1172331] | 357952 [353347-374264] | 403056 [375647-407240] |
+| Bulk recv (Mbit/s) | 10122.43 [9798.30-11667.03] | 3562.34 [3516.51-3724.67] | 4011.21 [3738.44-4052.86] |
+| Bulk loss (%) | 0.00 [0.00-0.06] | 0.17 [0.02-0.23] | 1.10 [0.04-7.96] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=16282945 mesh=16282945 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5521137 tun_tx=5521137 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5514321 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  native:       plain UDP socket (no switch, no tunnel)
+```
+
+</details>
+
+<details>
+<summary>busy-poll 3</summary>
+
+```text
+role=a waiting up to 900s for role=b
+=== mesh_paths: sandbox-to-sandbox shared-mesh paths (same-worker | cross-worker | native) ===
+mode=two-host rounds=5 rtt_iters=20000 rtt_warmup=2000 bulk_secs=3 switch_loop=busy-poll (Switch::poll_once)
+env: arch=x86_64 os=linux kernel=7.0.0-1017-aws cpus=96 profile=release/bench (optimized)
+payloads: rtt=64 B UDP (inner IPv6/UDP=112 B); bulk=1244 B UDP (inner IPv6/UDP=1292 B, tunnel UDP=1372 B [+48B RVTN +32B HMAC], on-wire=1400 B [IPv4=1400 B, IPv6=1420 B], native on-wire=1272 B)
+tunnel: intra-region HMAC-SHA256 enabled; switch1 UDP_SEGMENT=available, switch2 UDP_SEGMENT=available
+socket buffers rcv/snd bytes (kernel-reported): switch1 8388608/8388608, switch2 8388608/8388608
+mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unknown); tunnel bulk datagram=1400 B
+--- round 1/5 ---
+  rtt  64 B  same-worker   p50=    2.00 us  p90=    2.06 us  p99=    2.43 us  p99.9=   11.82 us  max=   20.23 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1179464 pps   11738.03 Mbit/s  sent=3538765  received=3538765  loss=0.00%
+    route[same-worker bulk]: sw1(local=3538765 mesh=3538765 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   98.97 us  p90=  118.87 us  p99=  289.59 us  p99.9= 1606.52 us  max=15350.92 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    357331 pps    3556.16 Mbit/s  sent=1078925  received=1072435  loss=0.60%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1078925 tun_tx=1078925 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1072435 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1072435)
+  rtt  64 B  native        p50=   92.98 us  p90=  106.08 us  p99=  239.98 us  p99.9=  630.17 us  max= 5195.85 us  timeouts=0
+  bulk 1244 B  native        recv=    413327 pps    4113.43 Mbit/s  sent=1282112  received=1240952  loss=3.21%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 2/5 ---
+  rtt  64 B  same-worker   p50=    2.05 us  p90=    2.12 us  p99=    2.57 us  p99.9=   11.76 us  max=   13.46 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1186380 pps   11806.86 Mbit/s  sent=3559815  received=3559537  loss=0.01%
+    route[same-worker bulk]: sw1(local=3559815 mesh=3559815 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=   95.85 us  p90=  101.45 us  p99=  111.03 us  p99.9=  135.41 us  max= 1269.16 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    343615 pps    3419.66 Mbit/s  sent=1031769  received=1031291  loss=0.05%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1031769 tun_tx=1031769 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1031291 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1031291)
+  rtt  64 B  native        p50=   98.30 us  p90=  114.05 us  p99=  254.63 us  p99.9=  997.96 us  max= 7717.84 us  timeouts=0
+  bulk 1244 B  native        recv=    403602 pps    4016.65 Mbit/s  sent=1242432  received=1210631  loss=2.56%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 3/5 ---
+  rtt  64 B  same-worker   p50=    2.18 us  p90=    2.28 us  p99=    2.72 us  p99.9=   13.10 us  max=   16.34 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1025167 pps   10202.46 Mbit/s  sent=3075843  received=3075843  loss=0.00%
+    route[same-worker bulk]: sw1(local=3075843 mesh=3075843 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  103.22 us  p90=  145.17 us  p99=  483.07 us  p99.9= 3473.85 us  max=14259.06 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    358168 pps    3564.49 Mbit/s  sent=1079181  received=1074915  loss=0.40%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1079181 tun_tx=1079181 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1074915 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1074915)
+  rtt  64 B  native        p50=   90.45 us  p90=   97.39 us  p99=  185.07 us  p99.9=  319.39 us  max= 2830.50 us  timeouts=0
+  bulk 1244 B  native        recv=    403328 pps    4013.92 Mbit/s  sent=1219392  received=1210441  loss=0.73%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 4/5 ---
+  rtt  64 B  same-worker   p50=    2.02 us  p90=    2.08 us  p99=    2.84 us  p99.9=   11.75 us  max=   14.34 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1152705 pps   11471.72 Mbit/s  sent=3459290  received=3458479  loss=0.02%
+    route[same-worker bulk]: sw1(local=3459290 mesh=3459290 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  102.64 us  p90=  117.09 us  p99=  271.56 us  p99.9= 1315.05 us  max= 6360.10 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    357540 pps    3558.24 Mbit/s  sent=1075671  received=1073054  loss=0.24%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1075671 tun_tx=1075671 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1073054 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1073054)
+  rtt  64 B  native        p50=   95.65 us  p90=  114.21 us  p99=  309.87 us  p99.9= 3095.62 us  max=16426.22 us  timeouts=0
+  bulk 1244 B  native        recv=    405958 pps    4040.09 Mbit/s  sent=1227136  received=1217912  loss=0.75%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+--- round 5/5 ---
+  rtt  64 B  same-worker   p50=    2.02 us  p90=    2.08 us  p99=    2.71 us  p99.9=   10.26 us  max=   13.65 us  timeouts=0
+    route[same-worker rtt]:  sw1(local=44000 mesh=44000 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  same-worker   recv=   1200362 pps   11946.00 Mbit/s  sent=3601485  received=3601485  loss=0.00%
+    route[same-worker bulk]: sw1(local=3601485 mesh=3601485 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  rtt  64 B  cross-worker  p50=  102.43 us  p90=  110.56 us  p99=  147.02 us  p99.9=  650.01 us  max= 7787.35 us  timeouts=0
+    route[cross-worker rtt]:  sw1(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=22000 tun_tx=22000 tun_rx=22000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  bulk 1244 B  cross-worker  recv=    348854 pps    3471.79 Mbit/s  sent=1052518  received=1046972  loss=0.53%  k_rcvbuf_drops=0
+    route[cross-worker bulk]: sw1(local=0 mesh=1052518 tun_tx=1052518 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=0 tun_tx=0 tun_rx=1049379 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0), gro_deliv=1046972)
+  rtt  64 B  native        p50=   96.42 us  p90=  109.73 us  p99=  262.74 us  p99.9= 2081.25 us  max= 9924.31 us  timeouts=0
+  bulk 1244 B  native        recv=    402115 pps    4001.85 Mbit/s  sent=1215744  received=1206774  loss=0.74%  k_rcvbuf_drops=0
+    route[native]: plain UDP socket (no switch, no tunnel)
+
+=== summary over 5 rounds: median [min-max] ===
+| Metric | same-worker | cross-worker | native |
+|---|---:|---:|---:|
+| RTT p50 (us) | 2.02 [2.00-2.18] | 102.43 [95.85-103.22] | 95.65 [90.45-98.30] |
+| RTT p90 (us) | 2.08 [2.06-2.28] | 117.09 [101.45-145.17] | 109.73 [97.39-114.21] |
+| RTT p99 (us) | 2.71 [2.43-2.84] | 271.56 [111.03-483.07] | 254.63 [185.07-309.87] |
+| RTT p99.9 (us) | 11.76 [10.26-13.10] | 1315.05 [135.41-3473.85] | 997.96 [319.39-3095.62] |
+| RTT max (us) | 14.34 [13.46-20.23] | 7787.35 [1269.16-15350.92] | 7717.84 [2830.50-16426.22] |
+| Bulk recv (pps) | 1179464 [1025167-1200362] | 357331 [343615-358168] | 403602 [402115-413327] |
+| Bulk recv (Mbit/s) | 11738.03 [10202.46-11946.00] | 3556.16 [3419.66-3564.49] | 4016.65 [4001.85-4113.43] |
+| Bulk loss (%) | 0.00 [0.00-0.02] | 0.40 [0.05-0.60] | 0.75 [0.73-3.21] |
+
+=== cumulative route counters verified across 5 rounds ===
+  same-worker:  sw1(local=17455198 mesh=17455198 tun_tx=0 tun_rx=0 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
+  cross-worker: sw1(local=0 mesh=5428064 tun_tx=5428064 tun_rx=110000 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0)) | sw2(local=0 mesh=110000 tun_tx=110000 tun_rx=5411074 drops(tenant=0 auth=0 epoch=0 rate=0 lease=0 rx_err=0))
   native:       plain UDP socket (no switch, no tunnel)
 ```
 
