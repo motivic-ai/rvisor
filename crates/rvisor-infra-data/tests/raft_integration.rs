@@ -5569,3 +5569,109 @@ fn parked_write_read_index_can_split_a_two_record_proposal() {
     );
     assert_eq!(last, first + 1);
 }
+
+#[test]
+fn delete_by_follower_handle_after_a_timed_out_create_reports_absent_until_recovery() {
+    let (cl, leader, followers) = cluster_with_short_write_wait("delete-after-create-timeout");
+    let replica = &cl.replicas[&leader];
+    let mut publisher = replica.client();
+    let mut follower = cl.replicas[&followers[0]].client();
+    bound_client_waits(&publisher);
+    bound_client_waits(&follower);
+    publisher
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "late", "seed"))
+        .unwrap();
+    let req = CreateOrOpenReq::named(ObjectKind::Dict, "late", "dict");
+    let term = replica.raft.leader_term();
+    let before = replica.raft.commit_index();
+    set_partitioned(&cl, &followers, true);
+    let answer = publisher.create_or_open(&req);
+    reconnect_and_wait(&cl, &followers, before, 1);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+    let id = follower
+        .open_object_with_flags("late", "dict", Some(ObjectKind::Dict), FLAG_STALE_OK)
+        .unwrap()
+        .object_id;
+    let committed = replica.raft.commit_index();
+    let deleted = publisher.delete_object(id).unwrap();
+    let after_delete = replica.raft.commit_index();
+    replica
+        .server
+        .as_ref()
+        .unwrap()
+        .service()
+        .recover_leadership()
+        .unwrap();
+    let opened = publisher
+        .open_object("late", "dict", Some(ObjectKind::Dict))
+        .unwrap();
+    assert_eq!(replica.raft.leader_term(), term);
+    assert_eq!(
+        (deleted, committed, after_delete, opened.object_id),
+        (false, before + 1, committed, id)
+    );
+}
+
+#[test]
+fn replay_after_a_lost_create_installs_the_winning_counter_on_the_old_member() {
+    let (cl, leader, _) = cluster_with_short_write_wait("replay-lost-create");
+    let (_server, mut old) = service_without_snapshots_or_reaper(&cl, leader);
+    bound_client_waits(&old);
+    let seed = old
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "lost", "seed"))
+        .unwrap()
+        .object_id;
+    cl.wait_all_applied(
+        cl.replicas[&leader].raft.commit_index(),
+        Duration::from_secs(8),
+    );
+    let lost = CreateOrOpenReq::named(ObjectKind::Dict, "lost", "dict");
+    set_partitioned(&cl, &[leader], true);
+    let answer = old.create_or_open(&lost);
+    let next = cl
+        .wait_for_leader(Duration::from_secs(12), Some(leader))
+        .unwrap();
+    let mut client = cl.replicas[&next].client();
+    bound_client_waits(&client);
+    let winner = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "won",
+            "counter",
+        ))
+        .unwrap();
+    let id = winner.object_id;
+    let added = client.counter_add(id, 7, true).unwrap();
+    let retry = client.create_or_open(&lost).unwrap();
+    set_partitioned(&cl, &[leader], false);
+    cl.wait_all_applied(
+        cl.replicas[&next].raft.commit_index(),
+        Duration::from_secs(8),
+    );
+    let mut read = |stale| {
+        let flags = if stale { FLAG_STALE_OK } else { 0 };
+        (
+            old.open_object_with_flags("won", "counter", Some(ObjectKind::Counter), flags)
+                .map(|r| r.object_id)
+                .map_err(|e| e.status_code()),
+            old.counter_get(id, stale).map_err(|e| e.status_code()),
+        )
+    };
+    let follower_read = read(true);
+    cl.replicas[&next]
+        .raft_log
+        .transfer_leadership(Some(leader), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        cl.wait_for_leader(Duration::from_secs(8), Some(next)),
+        Some(leader)
+    );
+    let leader_read = read(false);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+    assert!(winner.created && retry.created);
+    assert_eq!((id, added, retry.object_id), (seed + 1, 7, id + 1));
+    assert_eq!(
+        (follower_read, leader_read),
+        ((Ok(id), Ok(7)), (Ok(id), Ok(7)))
+    );
+}

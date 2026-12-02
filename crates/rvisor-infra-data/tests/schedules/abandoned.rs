@@ -1168,3 +1168,99 @@ fn simultaneous_local_closes_count_each_object_once() {
         assert_eq!(delete_count(&log, id), 1);
     }
 }
+
+#[test]
+fn binding_after_seed_checkpoint_replay_deletes_the_ordinary_sessions_counter() {
+    let dir = super::tests::fresh_dir("seed-checkpoint");
+    let (checkpoint, id) = {
+        let (log, service) = group_commit_service(&dir.0);
+        let (server, mut client) = serve_without_reaper(service);
+        client
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Counter,
+                "recovery",
+                "seed",
+            ))
+            .unwrap();
+        assert_eq!(log.last_index(), 1);
+        let checkpoint = server
+            .service()
+            .encode_snapshot(1, log.leader_term())
+            .unwrap();
+        let (sid, _) = client.open_session(60_000, "ordinary").unwrap();
+        let id = attached_counter(server.service(), sid);
+        assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
+        assert_eq!(log.last_index(), 3);
+        (checkpoint, id)
+    };
+    let (log, boot) = group_commit_service(&dir.0);
+    assert_eq!(boot.restore_snapshot(&checkpoint).unwrap().0, 1);
+    assert_eq!(boot.sync_from_log().unwrap(), 3);
+    assert_eq!(log.last_index(), 3);
+    let (_server, mut client) = serve_without_reaper(boot);
+    let read = client
+        .counter_get(id, false)
+        .map_err(|err| err.status_code());
+    assert_eq!(
+        (read, log.last_index(), delete_count(&log, id)),
+        (Err(crate::error::StatusCode::NotFound), 4, 1)
+    );
+}
+
+#[test]
+fn a_timed_out_create_retires_the_gate_for_writers_holding_the_entry() {
+    let (nodes, leader, service) = publisher_cluster();
+    let (server, _) = serve_without_reaper(service);
+    let original = Arc::new(OnceLock::new());
+    let observed = original.clone();
+    let svc = server.service().clone();
+    let followers: Vec<_> = nodes
+        .iter()
+        .filter(|n| !Arc::ptr_eq(n, &leader))
+        .cloned()
+        .collect();
+    let answer = publish_after_insert(
+        &server,
+        "gate",
+        Box::new(move || {
+            observed.get_or_init(|| svc.lookup_object_unchecked(1).unwrap());
+            for node in followers {
+                node.set_partitioned(true);
+            }
+        }),
+    );
+    for node in &nodes {
+        node.set_partitioned(false);
+    }
+    let entry = original.get().unwrap();
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+    assert!(matches!(
+        server.service().durable_gate(entry),
+        Err(DataError::NotFound(_))
+    ));
+    assert!(matches!(
+        server.service().open_existing(entry),
+        Err(DataError::NotLeader { .. })
+    ));
+}
+
+#[test]
+fn publisher_keeps_a_logged_entry_when_its_gate_refuses_the_create() {
+    let (_nodes, _leader, service) = publisher_cluster();
+    let (server, mut helper) = serve_without_reaper(service);
+    let svc = server.service().clone();
+    let answer = publish_after_insert(
+        &server,
+        "logged",
+        Box::new(move || {
+            assert_eq!(helper.counter_add(1, 9, true).unwrap(), 9);
+            svc.signal_shutdown();
+        }),
+    );
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+    let entry = server.service().lookup_object_unchecked(1).unwrap();
+    let PrimitiveBody::Counter(counter) = &entry.body else {
+        unreachable!()
+    };
+    assert_eq!(counter.get(), 9);
+}

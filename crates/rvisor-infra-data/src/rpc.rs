@@ -571,6 +571,7 @@ pub struct DataRpcHandler {
 }
 
 impl DataRpcHandler {
+    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
     pub fn new(service: Arc<DataService>) -> Self {
         Self {
             service,
