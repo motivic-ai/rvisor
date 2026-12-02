@@ -9,7 +9,7 @@ use std::sync::Weak;
 const LIMIT: Duration = Duration::from_secs(5);
 
 fn fixture(
-    check_lock: bool,
+    before_send: impl Fn(&SchedulerShared) + Send + Sync + 'static,
 ) -> (
     Arc<SchedulerShared>,
     mpsc::Receiver<Option<String>>,
@@ -19,30 +19,30 @@ fn fixture(
     let (started, waits) = mpsc::channel();
     let shared = Arc::new_cyclic(|weak: &Weak<SchedulerShared>| {
         let mut shared = test_shared(
-            SchedulerState::new(0, LeaderTerm(1)),
+            SchedulerState::new(0, LeaderTerm(1), diagnostics),
             LogHandle::embedded_log(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
         );
-        shared.diagnostics = diagnostics;
         shared.stall_started = Some(started);
         let weak = weak.clone();
-        if check_lock {
-            shared.diagnostics.before_send = Some(Arc::new(move || {
-                assert!(
-                    weak.upgrade().unwrap().state.try_lock().is_ok(),
-                    "state held at diagnostic send"
-                );
-            }));
-        }
+        shared.diagnostics.before_send =
+            Some(Arc::new(move || before_send(&weak.upgrade().unwrap())));
         shared
     });
     (shared, lines, waits)
 }
 
-fn read(stream: &mut TcpStream) -> (u64, WorkerMessage) {
+fn assert_unlocked(shared: &SchedulerShared) {
+    assert!(
+        shared.state.try_lock().is_ok(),
+        "state held at diagnostic send"
+    );
+}
+
+fn try_read(stream: &mut TcpStream) -> io::Result<(u64, WorkerMessage)> {
     let mut magic = [0; 4];
-    stream.read_exact(&mut magic).expect("worker reply");
-    let (header, msg) = read_worker_frame_after_magic(stream, magic).unwrap();
-    (header.correlation_id, msg)
+    stream.read_exact(&mut magic)?;
+    let (header, msg) = read_worker_frame_after_magic(stream, magic)?;
+    Ok((header.correlation_id, msg))
 }
 
 fn renew(stream: &mut TcpStream, join: &JoinResponse) {
@@ -60,12 +60,15 @@ fn renew(stream: &mut TcpStream, join: &JoinResponse) {
 }
 
 fn accepted(stream: &mut TcpStream) {
-    let (corr, reply) = read(stream);
+    let (corr, reply) = try_read(stream).expect("worker reply");
     assert_eq!(corr, 9);
     assert!(matches!(reply, WorkerMessage::LeaseRenewResponse(r) if r.accepted));
 }
 
-fn with_worker(shared: &Arc<SchedulerShared>, test: impl FnOnce(&mut TcpStream, JoinResponse)) {
+fn with_worker<T>(
+    shared: &Arc<SchedulerShared>,
+    test: impl FnOnce(&mut TcpStream, JoinResponse) -> T,
+) -> T {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     peer.set_read_timeout(Some(LIMIT)).unwrap();
@@ -87,14 +90,15 @@ fn with_worker(shared: &Arc<SchedulerShared>, test: impl FnOnce(&mut TcpStream, 
             1,
         )
         .unwrap();
-        let (_, WorkerMessage::JoinResponse(join)) = read(&mut peer) else {
+        let (_, WorkerMessage::JoinResponse(join)) = try_read(&mut peer).unwrap() else {
             panic!("expected join reply")
         };
         renew(&mut peer, &join);
         accepted(&mut peer);
-        test(&mut peer, join);
+        let result = test(&mut peer, join);
         shared.stop.store(true, Ordering::Release);
-    });
+        result
+    })
 }
 
 // The producer timestamps its blocking operation before notifying us. Hold the
@@ -110,8 +114,17 @@ fn duration_field(text: &str) {
 }
 
 #[test]
-fn contended_renewal() {
-    let (shared, lines, starts) = fixture(true);
+fn contended_renewal_replies_before_reporting_its_wait() {
+    let (resume, paused) = mpsc::channel::<()>();
+    let paused = Mutex::new(paused);
+    let (shared, lines, starts) = fixture(move |shared| {
+        assert_unlocked(shared);
+        paused
+            .lock()
+            .unwrap()
+            .recv_timeout(3 * LIMIT)
+            .expect("reply read before diagnostic");
+    });
     with_worker(&shared, |peer, join| {
         starts.recv_timeout(LIMIT).unwrap(); // Initial renewal.
         let holder_line = line!() + 1;
@@ -120,6 +133,7 @@ fn contended_renewal() {
         hold_through_threshold(&starts);
         drop(state);
         accepted(peer);
+        resume.send(()).unwrap();
         let line = lines.recv_timeout(LIMIT).unwrap().unwrap();
         let fields = line
             .strip_prefix(&format!(
@@ -141,7 +155,7 @@ fn contended_renewal() {
 
 #[test]
 fn blocked_sink() {
-    let (shared, lines, starts) = fixture(true);
+    let (shared, lines, starts) = fixture(assert_unlocked);
     let (writing, entered) = mpsc::channel();
     let (resume, paused) = mpsc::channel::<()>();
     let drops = shared.diagnostics.dropped.clone();
@@ -171,16 +185,91 @@ fn blocked_sink() {
         drop(state);
         accepted(peer);
         assert!(Instant::now() < lease_deadline);
-        assert!(scheduler.state.try_lock().is_ok());
+        let deadline = Instant::now() + LIMIT;
+        while scheduler.diagnostics.dropped.load(Ordering::Relaxed) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "renewal diagnostic did not overflow"
+            );
+            thread::yield_now();
+        }
         assert_eq!(scheduler.diagnostics.dropped.load(Ordering::Relaxed), 1);
+        assert!(scheduler.state.try_lock().is_ok());
     });
     shared.diagnostics.stop();
     writer.join().unwrap();
 }
 
 #[test]
+fn poller_refusal_allows_renewal_while_stderr_is_blocked() {
+    let (shared, lines, _) = fixture(|_| {});
+    let (writing, entered) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let drops = shared.diagnostics.dropped.clone();
+    let writer = thread::spawn(move || {
+        let mut output = String::new();
+        write_lines(lines, &drops, |line| {
+            if output.is_empty() {
+                let _stderr = io::stderr().lock();
+                writing.send(()).unwrap();
+                paused.recv_timeout(3 * LIMIT).expect("sink released");
+            }
+            use std::fmt::Write as _;
+            output.write_fmt(line).unwrap();
+            Ok(())
+        });
+        output
+    });
+    let poller = thread::spawn({
+        let shared = shared.clone();
+        move || run_log_poller(shared)
+    });
+
+    let (reply, within_lease) = with_worker(&shared, |peer, join| {
+        let lease_deadline = shared.lock_state().workers[&join.worker_id].lease_expires_at;
+        shared.diagnostics.send("first".into());
+        entered.recv_timeout(LIMIT).expect("writer holds stderr");
+        shared
+            .log
+            .embedded()
+            .unwrap()
+            .append_create(
+                Some(LeaderTerm(1)),
+                sample_create_request(JobKind::Workflow),
+                100,
+            )
+            .unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while shared.unsupported_kind_refusals.load(Ordering::Relaxed) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "poller did not reach its refusal"
+            );
+            thread::yield_now();
+        }
+        renew(peer, &join);
+        let reply = try_read(peer);
+        let within_lease = Instant::now() < lease_deadline;
+        resume.send(()).unwrap();
+        (reply, within_lease)
+    });
+    stop_shared(&shared);
+    poller.join().unwrap();
+    shared.diagnostics.stop();
+    let output = writer.join().unwrap();
+    let (corr, msg) = reply.expect("worker reply while the sink held stderr");
+    assert_eq!(corr, 9);
+    assert!(matches!(msg, WorkerMessage::LeaseRenewResponse(r) if r.accepted));
+    assert!(within_lease);
+    assert!(
+        output.contains("unsupported job kind JobKind::Workflow"),
+        "{output}"
+    );
+}
+
+#[test]
 fn session_backlog() {
-    let (shared, lines, starts) = fixture(false);
+    let (shared, lines, starts) = fixture(|_| {});
     with_worker(&shared, |peer, join| {
         starts.recv_timeout(LIMIT).unwrap();
         let mut state = shared.lock_state();
@@ -236,17 +325,46 @@ fn session_backlog() {
 }
 
 #[test]
-fn placement_pass() {
-    let (shared, lines, _) = fixture(true);
+fn slow_empty_placement_pass_waits_and_records_the_return_before_reporting() {
+    let (reported, records) = mpsc::channel();
+    let (shared, lines, _) = fixture(move |shared| {
+        let state = shared
+            .state
+            .try_lock()
+            .expect("state held at placement diagnostic");
+        reported.send(state.taken).unwrap();
+    });
+    let (observe, events) = mpsc::channel();
     let (_resume, pause) = mpsc::channel();
-    shared.lock_state().pause_dispatches = Some(pause);
+    {
+        let mut state = shared.lock_state();
+        state.placement_events = Some(observe);
+        state.pause_dispatches = Some(pause);
+    }
+    let started = Instant::now();
     let placer = thread::spawn({
         let shared = shared.clone();
         move || run_placement_loop(shared)
     });
     let line = lines.recv_timeout(LIMIT);
+    let first = events.recv_timeout(LIMIT);
+    let second = events.recv_timeout(LIMIT);
+    let next = events.recv_timeout(LIMIT);
     stop_shared(&shared);
     placer.join().unwrap();
+    assert!(matches!(first.unwrap(), PlacementEvent::Pass));
+    let PlacementEvent::WaitReturned(acquired, timed_out) = second.unwrap() else {
+        panic!("another placement pass before the idle wait returned");
+    };
+    if timed_out {
+        assert!(acquired.0 - started >= SLOW_RENEWAL_PATH + Duration::from_millis(200));
+    }
+    assert!(matches!(next.unwrap(), PlacementEvent::Pass));
+    assert_eq!(
+        records.recv_timeout(LIMIT).unwrap(),
+        acquired,
+        "diagnostic did not observe the condition-variable return's acquisition"
+    );
     let line = line.unwrap().unwrap();
     let held = line
         .strip_prefix("rvisor-infra-scheduler: a placement pass held the scheduler's state for ")
