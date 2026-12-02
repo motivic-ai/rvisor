@@ -723,7 +723,7 @@ fn linux_restore_config(disk_file: File, vcpus: u8, cmdline: &str) -> MachineCon
 }
 
 /// KVM's system-time setter maps the page at once at Linux 6.1 and 7.0 and defers it to the
-/// vCPU's next run at 5.15; those are the tags read, so anything below 6.1 counts as deferring.
+/// vCPU's next run at 5.15. Below 6.1 the test checks a subset, whatever that kernel does.
 fn kvm_maps_system_time_at_restore() -> bool {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
     let mut numbers = release

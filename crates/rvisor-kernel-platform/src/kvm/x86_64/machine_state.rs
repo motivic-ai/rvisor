@@ -620,7 +620,7 @@ impl X86_64 {
     /// Guest physical byte ranges KVM may access while this saved ISA state is set, including
     /// addresses outside the machine's memory slots. The system-time setter read at Linux 6.1
     /// and 7.0 maps its page at once; the one at 5.15 only records the address until the vCPU
-    /// runs, so there that range is listed and not accessed.
+    /// runs, so there that setter does not access the range listed for it.
     pub fn restore_guest_ranges(
         config: &(X86_64VmConfig, Vec<X86_64VcpuConfig>),
         view: &[u8],
@@ -648,8 +648,8 @@ impl X86_64 {
                     // kvm_write_wall_clock reads the version and writes pvclock_wall_clock.
                     WALL_CLOCK_NEW if value != 0 => ranges.push((value, 12)),
                     SYSTEM_TIME_NEW if value & 1 != 0 => {
-                        // kvm_gpc_activate maps the page now, if the 32-byte
-                        // pvclock_vcpu_time_info fits on it.
+                        // kvm_gpc_activate (Linux 6.1, 7.0) maps the page now, if the
+                        // 32-byte pvclock_vcpu_time_info fits on it.
                         let addr = value & !1;
                         if addr % PAGE_SIZE <= PAGE_SIZE - 32 {
                             ranges.push((addr, 32));

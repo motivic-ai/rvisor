@@ -2057,7 +2057,7 @@ impl<A: private::VividArch> Machine<A> {
     /// [`Self::restore_partial`]'s `missing`. A caller that places these in `prepare` gets a
     /// restore that returns without calling its resolver. Needs neither KVM nor the RAM image.
     ///
-    /// On x86-64 these are the pages KVM accesses when the saved registers are set: each vCPU's
+    /// On x86-64 KVM may access these pages when the saved registers are set: each vCPU's
     /// paravirtual wall clock, its enabled system-time page, and the page-directory pointers of
     /// a vCPU in legacy PAE paging. A source that names no page in RAM adds nothing. Vivid's own
     /// device restore reads no guest RAM.
