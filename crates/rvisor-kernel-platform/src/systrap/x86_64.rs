@@ -8211,9 +8211,11 @@ impl SeccompTrapPlatform {
                 return Err(PlatformError::Backend(Errno::EBUSY.raw()));
             }
             let pulled = other_stub.rpc_get_fp(lease.thread)?;
-            other_stub.set_fp_owner(lease.thread, None);
-            drop(lease);
+            // Store before releasing: until then the thread holds the only current copy.
             self.store_pulled_fp(vcpu, other_space, slot, Some(pulled));
+            #[cfg(test)]
+            run_fp_handoff_hook();
+            other_stub.set_fp_owner(lease.thread, None);
         }
         Ok(())
     }
@@ -8351,6 +8353,8 @@ impl SeccompTrapPlatform {
             let saved = stub.rpc_get_fp(lease.thread)?;
             // Store before releasing: `other` waits for this thread only while it owns it.
             self.store_pulled_fp(other, space, lease.thread.slot, Some(saved));
+            #[cfg(test)]
+            run_fp_handoff_hook();
             stub.set_fp_owner(lease.thread, None);
         }
 
@@ -8382,8 +8386,100 @@ impl SeccompTrapPlatform {
 const _: [i32; 7] = [SIGSYS, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, KICK_SIG];
 
 #[cfg(test)]
+thread_local! {
+    /// Runs once on this thread where FP state taken off a stub thread has been stored and
+    /// the thread is not yet released.
+    static FP_HANDOFF_HOOK: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_fp_handoff_hook() {
+    if let Some(hook) = FP_HANDOFF_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Between the moment FP state is taken off a stub thread and the moment that thread is
+    /// released, `get_fp_state` of the vCPU it belonged to returns the taken state, at both
+    /// places that take it: the pull out of another space and the take-over of a thread.
+    #[test]
+    fn fp_taken_off_a_thread_is_stored_before_the_thread_is_released() {
+        const XMM0: core::ops::Range<usize> = 160..176;
+        const XSTATE_BV: usize = 512;
+        const STALE: u8 = 0x5e;
+
+        let plat = Arc::new(SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new"));
+        let space = plat.new_address_space().expect("new_address_space");
+        let elsewhere = plat.new_address_space().expect("second new_address_space");
+        let [a, b] = [1, 2].map(|id| {
+            plat.new_vcpu(&VcpuConfig {
+                id: VcpuId(id),
+                cpu_features: Default::default(),
+            })
+            .expect("new_vcpu")
+        });
+        let a_state = plat.get_vcpu(a).expect("vcpu a");
+        let b_state = plat.get_vcpu(b).expect("vcpu b");
+        let stub = plat.get_space(space).expect("get_space");
+
+        let size = host_xsave().size;
+        let mut init = vec![0u8; size];
+        plat.get_fp_state(a, &mut init).expect("initial FP state");
+        let image = |byte: u8| {
+            let mut img = init.clone();
+            img[XMM0].fill(byte);
+            img[XSTATE_BV] |= 0b11;
+            img
+        };
+        // The hook reads `a`'s FP state as another thread could at that moment.
+        let read_a_in_hook = || {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (plat, out) = (Arc::clone(&plat), Arc::clone(&seen));
+            FP_HANDOFF_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    let mut fp = vec![0u8; size];
+                    plat.get_fp_state(a, &mut fp).expect("get_fp_state in hook");
+                    *out.lock().expect("seen") = fp;
+                }));
+            });
+            seen
+        };
+        // `a`'s state goes onto a stub thread; its cached copy then goes stale, as it does
+        // once the guest has run.
+        let put_a_on_a_thread = |byte: u8| {
+            plat.set_fp_state(a, &image(byte)).expect("set_fp_state a");
+            let lease = stub
+                .lease_for_run(a, &a_state, space)
+                .expect("lease")
+                .expect("no kick pending");
+            plat.sync_fp_on_thread_slow(a, &a_state, space, &stub, &lease)
+                .expect("sync a");
+            a_state.lock_inner().fp[XMM0].fill(STALE);
+            lease
+        };
+
+        drop(put_a_on_a_thread(0xa1));
+        let seen = read_a_in_hook();
+        plat.pull_fp_from_other_space_slow(a, &a_state, elsewhere)
+            .expect("pull out of the space");
+        assert_eq!(seen.lock().expect("seen")[XMM0], [0xa1; 16], "pull");
+
+        let lease = put_a_on_a_thread(0xa2);
+        plat.set_fp_state(b, &image(0xb3)).expect("set_fp_state b");
+        let seen = read_a_in_hook();
+        plat.sync_fp_on_thread_slow(b, &b_state, space, &stub, &lease)
+            .expect("b takes the thread over");
+        assert_eq!(seen.lock().expect("seen")[XMM0], [0xa2; 16], "take-over");
+        drop(lease);
+
+        plat.destroy_vcpu(a).expect("destroy a");
+        plat.destroy_vcpu(b).expect("destroy b");
+    }
 
     /// Exact classic-BPF evaluator matching Linux `seccomp_run_filters` for `seccomp_data`.
     fn eval_bpf(prog: &[SockFilter], nr: u32, arch: u32, ip: u64) -> u32 {
