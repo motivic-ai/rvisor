@@ -756,7 +756,7 @@ class ContextUploadUnitTests(unittest.TestCase):
                     # The edit and the scan must share a second; under a stall they may not, so
                     # the pair is repeated until the cache says they did.
                     for _ in range(8):
-                        sec_s = _wait_next_second()
+                        _wait_next_second()
                         f_a.write_bytes(b"same-sec-edit")
                         r_scan = upload_digests(client, tree, stat_cache_path=cache_path)
                         self.assertGreaterEqual(r_scan.files_hashed, 1)
@@ -766,7 +766,7 @@ class ContextUploadUnitTests(unittest.TestCase):
                     else:
                         self.fail("no edit and scan within one second in eight attempts")
                     # Push cache file mtime into the future to verify min(scan_start_ns, cache_mtime_ns).
-                    future_ns = (sec_s + 5) * 1_000_000_000
+                    future_ns = scan_ns + 5_000_000_000
                     os.utime(cache_path, ns=(future_ns, future_ns))
 
                     _wait_next_second()
@@ -1230,6 +1230,7 @@ class ContextUploadUnitTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 text=True,
             )
+            receiver_pid: int | None = None
             try:
                 assert proc.stdout is not None
                 receiver_pid = int(proc.stdout.readline())
@@ -1255,6 +1256,11 @@ class ContextUploadUnitTests(unittest.TestCase):
                     proc.kill()
                     proc.wait()
                 proc.stdout.close()
+                if receiver_pid is not None:
+                    try:
+                        os.kill(receiver_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_receiver_that_never_listens_or_prints_something_else_fails_without_quoting_it(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-start-") as td:
@@ -1262,17 +1268,28 @@ class ContextUploadUnitTests(unittest.TestCase):
             silent = self._stand_in_receiver(base, "echo told-on-stderr-only >&2\nexec sleep 120\n")
             chatty = self._stand_in_receiver(base, "echo private-host-name\nexec sleep 120\n")
             no_dir = self._stand_in_receiver(base, "exec sleep 120\n")
+            path_for_address = self._stand_in_receiver(base, "echo listening=/private-host-name\nexec sleep 120\n")
+            bad_port = self._stand_in_receiver(base, "echo listening=private-host-name:badport\nexec sleep 120\n")
+            odd_pid = self._stand_in_receiver(base, "echo pid=\u00b2\nexec sleep 120\n")
+            gone = self._stand_in_receiver(base, "echo private-host-name >&2\nexit 7\n")
+            long_line = self._stand_in_receiver(base, "head -c 20000 /dev/zero | tr '\\0' x\nexec sleep 120\n")
             cases = (
-                ("silent local", silent, False, base / "unused"),
-                ("silent remote", silent, True, base / "scratch-silent"),
-                ("chatty local", chatty, False, base / "unused"),
-                ("chatty remote", chatty, True, base / "scratch-chatty"),
-                ("remote directory cannot be made", no_dir, True, silent / "under-a-file"),
+                ("silent local", silent, False, base / "unused", 1.0),
+                ("silent remote", silent, True, base / "scratch-silent", 1.0),
+                ("chatty local", chatty, False, base / "unused", 30.0),
+                ("chatty remote", chatty, True, base / "scratch-chatty", 30.0),
+                ("remote directory cannot be made", no_dir, True, silent / "under-a-file", 30.0),
+                ("a path for an address", path_for_address, True, base / "scratch-path", 30.0),
+                ("a port that is not a number", bad_port, False, base / "unused", 30.0),
+                ("a pid that is not ASCII digits", odd_pid, True, base / "scratch-pid", 30.0),
+                ("gone at once, local", gone, False, base / "unused", 30.0),
+                ("gone at once, remote", gone, True, base / "scratch-gone", 30.0),
+                ("a line with no end", long_line, True, base / "scratch-long", 30.0),
             )
-            for name, receiver, remote, remote_root in cases:
+            for name, receiver, remote, remote_root, start_timeout in cases:
                 with self.subTest(name):
-                    log = base / f"{name.replace(' ', '-')}.log"
-                    kw: dict[str, Any] = {"start_timeout": 1.0}
+                    log = base / f"{name.replace(' ', '-').replace(',', '')}.log"
+                    kw: dict[str, Any] = {"start_timeout": start_timeout}
                     if remote:
                         kw.update(remote_shell=["sh", "-c"], remote_listen="127.0.0.1:0", remote_dir=str(remote_root))
                     srv = ServerProcess(receiver, None if remote else base / "store", log, **kw)
@@ -1280,7 +1297,8 @@ class ContextUploadUnitTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError) as ctx:
                         with srv:
                             self.fail("the receiver must not count as started")
-                    self.assertLess(time.monotonic() - t0, 30.0)
+                    # Whatever the deadline, a receiver that is gone or wrong is not waited for.
+                    self.assertLess(time.monotonic() - t0, 15.0)
                     message = str(ctx.exception)
                     self.assertIn(log.name, message)
                     for private in ("private-host-name", "told-on-stderr-only", str(base)):

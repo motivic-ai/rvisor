@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+import select
 import shlex
 import shutil
 import signal
@@ -184,6 +186,8 @@ def _stop_process(
 
 
 RECEIVER_START_TIMEOUT_S = 60.0
+# `listening=` is followed by host:port and nothing else: an address, a name, or a bracketed IPv6.
+_LISTEN_ADDR_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}")
 
 
 class ServerProcess:
@@ -201,6 +205,7 @@ class ServerProcess:
         start_timeout: float = RECEIVER_START_TIMEOUT_S,
     ) -> None:
         self._start_timeout = start_timeout
+        self._started = False
         self._server_bin = str(server_bin)
         self._store_dir = store_dir
         self._log_path = log_path
@@ -268,29 +273,34 @@ class ServerProcess:
 
             # What the other side prints goes to the log, never into an error message.
             failed = RuntimeError(
-                f"receiver did not report listening= within {self._start_timeout:g} s; "
-                f"see {self._log_path.name}"
+                f"receiver did not report a usable address within {self._start_timeout:g} s "
+                f"(it may have exited or printed something else); its output is in "
+                f"{self._log_path.name} in the run directory (pass --run-dir to keep it)"
             )
-            watchdog = threading.Timer(self._start_timeout, self._stop, args=(self._proc,))
-            watchdog.daemon = True
-            watchdog.start()
-            try:
-                assert self._proc.stdout is not None
-                while not self.url or (remote and self.pid is None):
-                    line = self._proc.stdout.readline()
-                    if not line:
+            assert self._proc.stdout is not None
+            fd = self._proc.stdout.fileno()
+            deadline = time.monotonic() + self._start_timeout
+            pending = b""
+            while not self.url or (remote and self.pid is None):
+                while b"\n" not in pending:
+                    left = deadline - time.monotonic()
+                    if left <= 0 or len(pending) > 4096 or not select.select([fd], [], [], left)[0]:
                         raise failed
-                    self._log_fh.write(line)
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        raise failed
+                    self._log_fh.write(chunk)
                     self._log_fh.flush()
-                    key, _, value = line.decode("utf-8", errors="replace").strip().partition("=")
-                    if key == "listening" and value:
-                        self.url = f"http://{value}"
-                    elif remote and key == "pid" and value.isdigit():
-                        self.pid = int(value)
-                    else:
-                        raise failed
-            finally:
-                watchdog.cancel()
+                    pending += chunk
+                line, _, pending = pending.partition(b"\n")
+                key, _, value = line.decode("utf-8", errors="replace").strip().partition("=")
+                if key == "listening" and _LISTEN_ADDR_RE.fullmatch(value):
+                    self.url = f"http://{value}"
+                elif remote and key == "pid" and value.isascii() and value.isdigit():
+                    self.pid = int(value)
+                else:
+                    raise failed
+            self._started = True
 
             self._drain_thread = threading.Thread(
                 target=_drain_stream, args=(self._proc.stdout, self._log_fh), daemon=True
@@ -301,16 +311,15 @@ class ServerProcess:
             raise
         return self
 
-    def _stop(self, proc: subprocess.Popen[bytes]) -> None:
-        remote = self._remote_shell is not None
-        # A remote wrapper is given time to remove a store of some gigabytes.
-        _stop_process(proc, close_stdin=remote, graceful_timeout=120.0 if remote else 0.0)
-
     def __exit__(self, *exc: object) -> None:
         proc = self._proc
         self._proc = None
         if proc is not None:
-            self._stop(proc)
+            remote = self._remote_shell is not None
+            # A remote wrapper that served uploads is given time to remove a store of some
+            # gigabytes; one that never started has an empty store.
+            grace = (120.0 if self._started else 5.0) if remote else 0.0
+            _stop_process(proc, close_stdin=remote, graceful_timeout=grace)
         if self._drain_thread is not None:
             self._drain_thread.join(timeout=2.0)
             self._drain_thread = None
