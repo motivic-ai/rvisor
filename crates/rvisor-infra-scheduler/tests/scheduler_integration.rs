@@ -2198,6 +2198,105 @@ fn vivid_function_is_refused_without_blocking_sandboxes() {
 }
 
 #[test]
+fn vivid_cold_start_checks_the_session_when_membership_advertises_more() {
+    place_vivid_with_disagreeing_session(false);
+}
+
+#[test]
+fn vivid_restore_checks_the_session_when_membership_advertises_more() {
+    place_vivid_with_disagreeing_session(true);
+}
+
+fn place_vivid_with_disagreeing_session(restore: bool) {
+    use rvisor_infra_log::raft::{ClusterConfig, RaftConfig, WalDurability};
+    use rvisor_infra_membership::{MembershipConfig, MembershipNode};
+    use rvisor_infra_scheduler::MembershipBridgeConfig;
+
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).unwrap();
+    let probe = HostProbe {
+        has_kvm: true,
+        vivid: restore,
+        ..default_probe(HostArch::X86_64, false)
+    };
+    let (mut direct, joined) = join_worker(sched.local_addr(), "worker", probe.clone());
+    wait_for_worker_count(&sched, 1, Duration::from_secs(2));
+    let capable = HostProbe {
+        vivid: true,
+        vivid_partial_restore: true,
+        ..probe
+    };
+    let bound = MembershipNode::bind_ephemeral().unwrap();
+    let cfg = RaftConfig::new(
+        1,
+        ClusterConfig::voters_only(vec![(1, bound.addr)]),
+        WalDurability::InMemory,
+        None,
+    );
+    let node =
+        Arc::new(MembershipNode::spawn(MembershipConfig::default(), cfg, Some(bound)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !node.is_leader() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let rec = node
+        .join(JoinRequest {
+            identity: "worker".into(),
+            listen_addr: sched.local_addr().to_string(),
+            tunnel_addr: String::new(),
+            min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+            max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+            probe: capable.clone(),
+        })
+        .unwrap()
+        .record;
+    assert_eq!(
+        (rec.worker_id, rec.lease_term),
+        (joined.worker_id, joined.lease_term)
+    );
+    sched
+        .attach_membership_bridge(MembershipBridgeConfig::in_process(node))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sched.membership_bridge_stats().unwrap().snapshots_synced == 0
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sched.membership_bridge_stats().unwrap().snapshots_synced > 0);
+
+    let now = now_unix_ms();
+    let mut req = make_create([3; 16], JobTier::Spot, now + 60_000);
+    req.runtime = rvisor_protocol::JobRuntime::Vivid;
+    req.affinity_hint.worker_id = joined.worker_id;
+    if restore {
+        req.manifest_digest = [1; 32];
+    }
+    let log = sched.shared_log().unwrap();
+    let id = log.append_create(None, req, now).unwrap().job_id;
+    assert_eq!(
+        sched
+            .place_batch(&[BatchPlacementRequest::new(id, req)])
+            .decisions[0]
+            .worker_id,
+        Some(joined.worker_id)
+    );
+    assert_eq!(
+        try_read_frame(&mut direct, Duration::from_millis(200)),
+        None
+    );
+    assert!(log.placement(id).is_none());
+
+    let (mut other, other_join) = join_worker(sched.local_addr(), "capable", capable);
+    let WorkerMessage::SpawnBatch(batch) = read_frame(&mut other) else {
+        panic!("expected spawn on capable session")
+    };
+    let item = batch.items[0];
+    assert_eq!((item.job_id, item.runtime), (id, req.runtime));
+    assert_eq!(matches!(item.source, SpawnSource::Manifest { .. }), restore);
+    assert_eq!(log.placement(id).unwrap().worker_id, other_join.worker_id);
+}
+
+#[test]
 fn vivid_sandbox_waits_for_capable_worker_and_cannot_report_a_checkpointed_move() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).unwrap();
     let log = sched.shared_log().unwrap();
@@ -2222,6 +2321,7 @@ fn vivid_sandbox_waits_for_capable_worker_and_cannot_report_a_checkpointed_move(
         HostProbe {
             has_kvm: true,
             vivid: true,
+            vivid_partial_restore: true,
             ..probe
         },
     );
@@ -4064,6 +4164,64 @@ fn stale_sandbox_moved_exit_report_with_manifest_acks_without_recording_manifest
 
 #[test]
 fn untracked_image_build_exit_report_preserves_receipt_after_restart_list_placed_jobs_failure() {
+    restart_and_report_exit(
+        make_image_build_create([0xC7; 16], now_unix_ms() + 60_000),
+        ExitReason::Exited,
+        RestartFault::ListJobs,
+    );
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum RestartFault {
+    None,
+    ListJobs,
+    ListJobsAndQuery,
+}
+
+fn vivid_restart_request() -> JobCreateRequest {
+    JobCreateRequest {
+        runtime: rvisor_protocol::JobRuntime::Vivid,
+        ..make_create([48; 16], JobTier::Spot, now_unix_ms() + 60_000)
+    }
+}
+
+#[test]
+fn vivid_moved_after_restart_with_reloaded_placement() {
+    restart_and_report_exit(
+        vivid_restart_request(),
+        ExitReason::Moved,
+        RestartFault::None,
+    );
+}
+
+#[test]
+fn vivid_moved_after_restart_with_failed_listing() {
+    restart_and_report_exit(
+        vivid_restart_request(),
+        ExitReason::Moved,
+        RestartFault::ListJobs,
+    );
+}
+
+#[test]
+fn image_build_moved_after_restart_with_failed_listing() {
+    restart_and_report_exit(
+        make_image_build_create([0xC7; 16], now_unix_ms() + 60_000),
+        ExitReason::Moved,
+        RestartFault::ListJobs,
+    );
+}
+
+#[test]
+fn vivid_moved_retries_after_failed_lookup() {
+    restart_and_report_exit(
+        vivid_restart_request(),
+        ExitReason::Moved,
+        RestartFault::ListJobsAndQuery,
+    );
+}
+
+fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault: RestartFault) {
     use rvisor_infra_log::rpc::{
         ControlMessage, RpcError, read_control_frame, write_control_frame,
     };
@@ -4092,33 +4250,34 @@ fn untracked_image_build_exit_report_preserves_receipt_after_restart_list_placed
     let mut log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("bind log");
     let upstream = log_server.local_addr();
 
-    // 1. Place an ImageBuild job through an initial scheduler, then stop that scheduler.
+    let probe = HostProbe {
+        has_kvm: true,
+        vivid: true,
+        vivid_partial_restore: true,
+        ..default_probe(HostArch::Arm64, false)
+    };
     let sched1 =
         SchedulerServer::start(SchedulerConfig::remote("127.0.0.1:0", upstream.to_string()))
             .expect("start sched1");
-    let (mut w1, join1) = join_worker(
-        sched1.local_addr(),
-        "untracked-build-worker",
-        default_probe(HostArch::Arm64, false),
-    );
+    let (mut w1, join1) = join_worker(sched1.local_addr(), "restart-worker", probe.clone());
     wait_for_worker_count(&sched1, 1, Duration::from_secs(1));
     let now = now_unix_ms();
 
     let job_id = shared_log
-        .append_create(None, make_image_build_create([0xC7; 16], now + 60_000), now)
+        .append_create(None, request, now)
         .expect("create image build")
         .job_id;
     let item = match read_frame(&mut w1) {
         WorkerMessage::SpawnBatch(b) => b.items[0],
-        other => panic!("expected SpawnBatch for image build, got {other:?}"),
+        other => panic!("expected SpawnBatch, got {other:?}"),
     };
     assert_eq!(item.job_id, job_id);
 
     drop(w1);
     drop(sched1);
 
-    // 2. Restart a new scheduler through a proxy that drops `ListJobs` so `list_placed_jobs()`
-    // fails at startup and the scheduler does not track the running image-build job.
+    let fail_queries = Arc::new(AtomicBool::new(fault == RestartFault::ListJobsAndQuery));
+    let fail_queries_bg = Arc::clone(&fail_queries);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
     let proxy_addr = listener.local_addr().expect("proxy addr");
     listener.set_nonblocking(true).expect("nonblocking");
@@ -4136,6 +4295,7 @@ fn untracked_image_build_exit_report_preserves_receipt_after_restart_list_placed
                     let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
                     let stop_c = Arc::clone(&stop_bg);
                     let failed_c = Arc::clone(&failed_bg);
+                    let fail_queries_c = Arc::clone(&fail_queries_bg);
                     conns.push(thread::spawn(move || {
                         let Ok(mut backend) = TcpStream::connect(upstream) else {
                             return;
@@ -4155,7 +4315,11 @@ fn untracked_image_build_exit_report_preserves_receipt_after_restart_list_placed
                                 }
                                 Err(_) => break,
                             };
-                            if matches!(msg, ControlMessage::ListJobs) {
+                            if (fault != RestartFault::None
+                                && matches!(msg, ControlMessage::ListJobs))
+                                || (fail_queries_c.load(Ordering::Acquire)
+                                    && matches!(msg, ControlMessage::QueryJob { .. }))
+                            {
                                 failed_c.fetch_add(1, Ordering::AcqRel);
                                 break;
                             }
@@ -4196,56 +4360,62 @@ fn untracked_image_build_exit_report_preserves_receipt_after_restart_list_placed
         proxy.addr.to_string(),
     ))
     .expect("start sched2");
-    assert!(
-        proxy.failed.load(Ordering::Acquire) >= 1,
-        "startup list_placed_jobs() must have failed so job is untracked"
-    );
+    let list_failures = proxy.failed.load(Ordering::Acquire);
+    assert_eq!(list_failures > 0, fault != RestartFault::None);
 
-    // 3. Reconnect the worker (same identity -> same worker_id) and report Exited with receipt.
-    let (mut w2, join2) = join_worker(
-        sched2.local_addr(),
-        "untracked-build-worker",
-        default_probe(HostArch::Arm64, false),
-    );
+    let (mut w2, join2) = join_worker(sched2.local_addr(), "restart-worker", probe);
     assert_eq!(join2.worker_id, join1.worker_id);
 
-    send_frame(
-        &mut w2,
-        &WorkerMessage::ExitReport(ExitReport {
-            record: ExitRecord {
-                record_version: RECORD_VERSION,
-                job_id,
-                worker_id: join2.worker_id,
-                epoch: item.epoch,
-                attempt: item.attempt,
-                exit_code: 0,
-                reason: ExitReason::Exited,
-                exited_at_unix_ms: now + 200,
-                cpu_usec_total: 0,
-                mem_byte_ms_total: 0,
-            },
-            lease_term: join2.lease_term,
-            result: receipt,
-        }),
-        90,
-    );
+    let report = WorkerMessage::ExitReport(ExitReport {
+        record: ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: join2.worker_id,
+            epoch: item.epoch,
+            attempt: item.attempt,
+            exit_code: 0,
+            reason,
+            exited_at_unix_ms: now + 200,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        },
+        lease_term: join2.lease_term,
+        result: receipt,
+    });
+    if fault == RestartFault::ListJobsAndQuery {
+        send_frame(&mut w2, &report, 89);
+        assert_eq!(try_read_frame(&mut w2, Duration::from_millis(250)), None);
+        assert!(proxy.failed.load(Ordering::Acquire) > list_failures);
+        assert!(shared_log.query_job(job_id).exit.is_none());
+        fail_queries.store(false, Ordering::Release);
+    }
+    send_frame(&mut w2, &report, 90);
+    let (header, ack) = read_frame_with_hdr(&mut w2);
+    assert_eq!(header.correlation_id, 90);
     assert_eq!(
-        try_read_frame(&mut w2, Duration::from_secs(2)),
-        Some(WorkerMessage::ExitAck {
+        ack,
+        WorkerMessage::ExitAck {
             job_id,
             attempt: item.attempt,
-            epoch: item.epoch,
-        }),
-        "worker must be acknowledged for untracked image-build exit"
+            epoch: item.epoch
+        }
     );
 
     let q = shared_log.query_job(job_id);
     assert_eq!(q.state, JobState::Exited);
-    assert_eq!(
-        q.result,
-        Some(receipt),
-        "untracked image-build exit must preserve its receipt in the log"
-    );
+    if reason == ExitReason::Moved {
+        let exit = q.exit.unwrap();
+        assert_eq!((exit.reason, exit.exit_code), (ExitReason::Failed, -1));
+        assert_eq!(q.result, None);
+        assert_eq!(q.last_snapshot, None);
+        assert!(!shared_log.manifest_owned(request.tenant_id, &receipt.digest));
+    } else {
+        assert_eq!(
+            q.result,
+            Some(receipt),
+            "untracked image-build exit must preserve its receipt in the log"
+        );
+    }
 
     drop(w2);
     drop(sched2);

@@ -186,7 +186,7 @@ fn wait_for_workers(sched: &SchedulerServer, expected: usize) {
 }
 
 #[test]
-fn c3_all_six_builtin_stages_and_mixed_tier_isolation() {
+fn c3_all_builtin_stages_and_mixed_tier_isolation() {
     // Verify Repo Rule 6 generated stage table ordering & uniqueness.
     let names: Vec<&str> = BUILTIN_STAGES.iter().map(|s| s.name).collect();
     assert_eq!(

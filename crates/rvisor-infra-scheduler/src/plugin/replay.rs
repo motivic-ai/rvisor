@@ -642,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_decode_rejects_v1_format() {
+    fn replay_decode_rejects_v1_and_v2_formats() {
         let batch = RecordedBatch {
             batch_id: 1,
             shard_id: 0,
@@ -656,10 +656,12 @@ mod tests {
         };
         let mut bin = batch.encode();
         assert_eq!(bin[4..8], REPLAY_VERSION.to_le_bytes());
-        bin[4..8].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(
-            RecordedBatch::decode(&bin),
-            Err(ReplayDecodeError::UnsupportedVersion(1))
-        );
+        for version in [1u32, 2] {
+            bin[4..8].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(
+                RecordedBatch::decode(&bin),
+                Err(ReplayDecodeError::UnsupportedVersion(version))
+            );
+        }
     }
 }

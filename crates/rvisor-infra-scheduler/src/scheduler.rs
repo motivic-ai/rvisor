@@ -1337,9 +1337,24 @@ impl SchedulerState {
 
         for (cand, decision) in chunk.iter().zip(result.decisions) {
             let target = decision.worker_id.and_then(|worker_id| {
-                self.workers
-                    .get(&worker_id)
-                    .map(|w| (worker_id, w.lease_term, Arc::clone(&w.outbound)))
+                let worker = self.workers.get(&worker_id)?;
+                // Membership can advertise a replacement before its spawn session connects.
+                if crate::stages::check_runtime(
+                    cand.request.runtime,
+                    worker.probe.vivid,
+                    worker.probe.vivid_partial_restore,
+                )
+                .is_err()
+                {
+                    self.exclude_worker_for_job(
+                        cand.job_id,
+                        worker_id,
+                        ExclusionKind::Transient,
+                        now,
+                    );
+                    return None;
+                }
+                Some((worker_id, worker.lease_term, Arc::clone(&worker.outbound)))
             });
             let Some((worker_id, lease_term, outbound)) = target else {
                 // Keep in queue for future worker joins or capacity releases without
@@ -4063,10 +4078,30 @@ fn handle_exit_report(
     // An image build and a Vivid job are never moved; record a `Moved` report for one as
     // `Failed` with exit code `-1` and no result so it commits, releases capacity, and acks.
     if rec.reason == ExitReason::Moved {
-        let cannot_move = shared.lock_state().jobs.get(&rec.job_id).is_some_and(|j| {
-            j.request.kind == JobKind::ImageBuild || j.request.runtime == JobRuntime::Vivid
-        });
-        if cannot_move {
+        let tracked = shared
+            .lock_state()
+            .jobs
+            .get(&rec.job_id)
+            .map(|j| (j.request.kind, j.request.runtime));
+        let (kind, runtime) = match tracked {
+            Some(pair) => pair,
+            None => match shared.log.query_job(rec.job_id) {
+                Ok(status) => {
+                    let Some(request) = status.create_request else {
+                        return;
+                    };
+                    (request.kind, request.runtime)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "rvisor-infra-scheduler: failed to look up moved job {}: {err}",
+                        rec.job_id
+                    );
+                    return;
+                }
+            },
+        };
+        if kind == JobKind::ImageBuild || runtime == JobRuntime::Vivid {
             eprintln!(
                 "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for non-checkpointable job {} from worker {}",
                 rec.job_id, session_worker_id

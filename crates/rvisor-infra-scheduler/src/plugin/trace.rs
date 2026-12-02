@@ -125,7 +125,7 @@ pub struct StageRejectionCounts {
     pub job_tier: u32,
     pub capacity: u32,
     pub vivid: u32,
-    pub vivid_partial_restore: u32,
+    pub vivid_lazy_memory: u32,
     pub excluded: u32,
     pub region_pinned: u32,
     pub other_filter: u32,
@@ -148,8 +148,8 @@ impl StageRejectionCounts {
             }
             FilterReject::InsufficientCapacity => self.capacity = self.capacity.saturating_add(1),
             FilterReject::VividUnavailable => self.vivid = self.vivid.saturating_add(1),
-            FilterReject::VividPartialRestoreUnavailable => {
-                self.vivid_partial_restore = self.vivid_partial_restore.saturating_add(1)
+            FilterReject::VividLazyMemoryUnavailable => {
+                self.vivid_lazy_memory = self.vivid_lazy_memory.saturating_add(1)
             }
             FilterReject::ExcludedWorker => self.excluded = self.excluded.saturating_add(1),
             FilterReject::RegionPinnedMismatch => {
@@ -169,7 +169,7 @@ impl StageRejectionCounts {
             .saturating_add(self.job_tier)
             .saturating_add(self.capacity)
             .saturating_add(self.vivid)
-            .saturating_add(self.vivid_partial_restore)
+            .saturating_add(self.vivid_lazy_memory)
             .saturating_add(self.excluded)
             .saturating_add(self.region_pinned)
             .saturating_add(self.other_filter)
@@ -184,7 +184,7 @@ impl StageRejectionCounts {
             self.job_tier,
             self.capacity,
             self.vivid,
-            self.vivid_partial_restore,
+            self.vivid_lazy_memory,
             self.excluded,
             self.region_pinned,
             self.other_filter,
@@ -202,7 +202,7 @@ impl StageRejectionCounts {
             job_tier: cur.read_u32()?,
             capacity: cur.read_u32()?,
             vivid: cur.read_u32()?,
-            vivid_partial_restore: cur.read_u32()?,
+            vivid_lazy_memory: cur.read_u32()?,
             excluded: cur.read_u32()?,
             region_pinned: cur.read_u32()?,
             other_filter: cur.read_u32()?,
@@ -279,7 +279,7 @@ impl BatchDecisionTrace {
             };
             let sr = r.stage_rejections;
             s.push_str(&format!(
-                "{{\"request_index\":{},\"job_id\":\"{}\",\"candidates_evaluated\":{},\"stage_rejections\":{{\"page_size\":{},\"va_width\":{},\"draining\":{},\"shape_class\":{},\"job_tier\":{},\"capacity\":{},\"vivid\":{},\"vivid_partial_restore\":{},\"excluded\":{},\"region_pinned\":{},\"other_filter\":{}}},\"chosen_worker_id\":{},\"affinity_tier\":\"{}\",\"score\":{},\"fallback_reason\":\"{}\"}}",
+                "{{\"request_index\":{},\"job_id\":\"{}\",\"candidates_evaluated\":{},\"stage_rejections\":{{\"page_size\":{},\"va_width\":{},\"draining\":{},\"shape_class\":{},\"job_tier\":{},\"capacity\":{},\"vivid\":{},\"vivid_lazy_memory\":{},\"excluded\":{},\"region_pinned\":{},\"other_filter\":{}}},\"chosen_worker_id\":{},\"affinity_tier\":\"{}\",\"score\":{},\"fallback_reason\":\"{}\"}}",
                 r.request_index,
                 r.job_id,
                 r.candidates_evaluated,
@@ -290,7 +290,7 @@ impl BatchDecisionTrace {
                 sr.job_tier,
                 sr.capacity,
                 sr.vivid,
-                sr.vivid_partial_restore,
+                sr.vivid_lazy_memory,
                 sr.excluded,
                 sr.region_pinned,
                 sr.other_filter,
@@ -525,11 +525,12 @@ mod tests {
         rej.record(FilterReject::InsufficientCapacity);
         for reject in [
             FilterReject::VividUnavailable,
-            FilterReject::VividPartialRestoreUnavailable,
+            FilterReject::VividLazyMemoryUnavailable,
         ] {
             assert_eq!(FilterReject::from_code(reject.code()), Some(reject));
             rej.record(reject);
         }
+        rej.record(FilterReject::VividLazyMemoryUnavailable);
         let trace = BatchDecisionTrace {
             schema_version: DECISION_TRACE_SCHEMA_VERSION,
             batch_id: 99,
@@ -574,7 +575,7 @@ mod tests {
         assert!(json.contains("\"affinity_tier\":\"vpc\""));
         assert!(json.contains("\"job_tier\":1"));
         assert!(json.contains("\"vivid\":1"));
-        assert!(json.contains("\"vivid_partial_restore\":1"));
+        assert!(json.contains("\"vivid_lazy_memory\":2"));
         assert!(json.contains("\"chosen_worker_id\":\"worker-000000000001a\""));
 
         // Trailing bytes rejected.

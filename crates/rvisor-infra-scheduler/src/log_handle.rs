@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
 use rvisor_infra_log::{
-    ExitOutcome, JobState, LogClient, LogError, PendingCreatesBatch, PlacementOutcome, ReadyReport,
-    SharedShardLog, SlowWriteTimer,
+    ExitOutcome, JobQueryStatus, JobState, LogClient, LogError, PendingCreatesBatch,
+    PlacementOutcome, ReadyReport, SharedShardLog, SlowWriteTimer,
 };
 use rvisor_protocol::{
     BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
@@ -499,6 +499,17 @@ impl LogHandle {
         }
     }
 
+    pub(crate) fn query_job(&self, job_id: JobId) -> Result<JobQueryStatus, String> {
+        match &self.inner {
+            LogHandleInner::Embedded(log) => Ok(log.query_job(job_id)),
+            #[cfg(test)]
+            LogHandleInner::ShortPlacementBatch { inner, .. } => Ok(inner.query_job(job_id)),
+            LogHandleInner::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.query_job(job_id))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
     /// Snapshot all currently `Placed` or `Running` jobs in the backing log so a restarted
     /// scheduler reloads active placements instead of stranding them.
     pub fn list_placed_jobs(&self) -> Result<Vec<PlacedJobSnapshot>, String> {
@@ -515,16 +526,7 @@ impl LogHandle {
             if !matches!(summary.state, JobState::Placed | JobState::Running) {
                 continue;
             }
-            let status = match &self.inner {
-                LogHandleInner::Embedded(log) => log.query_job(summary.job_id),
-                #[cfg(test)]
-                LogHandleInner::ShortPlacementBatch { inner, .. } => {
-                    inner.query_job(summary.job_id)
-                }
-                LogHandleInner::Remote(remote) => remote
-                    .with_client(&remote.ops_client, |c| c.query_job(summary.job_id))
-                    .map_err(|e| e.to_string())?,
-            };
+            let status = self.query_job(summary.job_id)?;
             if status.found
                 && matches!(status.state, JobState::Placed | JobState::Running)
                 && let (Some(request), Some(placement)) = (status.create_request, status.placement)

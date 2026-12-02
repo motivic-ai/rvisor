@@ -650,13 +650,13 @@ mod tests {
             has_kvm: true,
             ..base_probe(HostArch::Arm64, false)
         };
-        let cold = HostProbe {
+        let vivid_only = HostProbe {
             vivid: true,
             ..plain.clone()
         };
-        let restore = HostProbe {
+        let capable = HostProbe {
             vivid_partial_restore: true,
-            ..cold.clone()
+            ..vivid_only.clone()
         };
         let candidate = |worker_id, probe| PlacementCandidate {
             worker_id,
@@ -670,8 +670,8 @@ mod tests {
         };
         let workers = [
             candidate(1, &plain),
-            candidate(2, &cold),
-            candidate(3, &restore),
+            candidate(2, &vivid_only),
+            candidate(3, &capable),
         ];
         let excluded = HashSet::new();
         let mut req = base_request(JobTier::OnDemand, 500, 256);
@@ -681,20 +681,18 @@ mod tests {
             filter_candidate(&workers[0], &req, &excluded, now),
             Err(FilterReject::VividUnavailable)
         );
-        assert_eq!(
-            select_worker(workers[..2].iter().cloned(), &req, &excluded, now),
-            Some(2)
-        );
-        req.manifest_digest = [1; 32];
         req.affinity_hint.worker_id = 2;
-        assert_eq!(
-            filter_candidate(&workers[1], &req, &excluded, now),
-            Err(FilterReject::VividPartialRestoreUnavailable)
-        );
-        assert_eq!(
-            select_worker(workers.iter().cloned(), &req, &excluded, now),
-            Some(3)
-        );
+        for digest in [[0; 32], [1; 32]] {
+            req.manifest_digest = digest;
+            assert_eq!(
+                filter_candidate(&workers[1], &req, &excluded, now),
+                Err(FilterReject::VividLazyMemoryUnavailable)
+            );
+            assert_eq!(
+                select_worker(workers.iter().cloned(), &req, &excluded, now),
+                Some(3)
+            );
+        }
         for kind in [JobKind::Function, JobKind::ImageBuild] {
             assert_eq!(
                 filter_candidate(

@@ -43,7 +43,6 @@ fn on_demand_job(
     JobPlacementConstraints {
         tier: JobTier::OnDemand,
         runtime: JobRuntime::Rvisor,
-        restoring: false,
         vcpus_requested_millis: cpu_req,
         vcpus_limit_millis: cpu_lim,
         ram_requested_mib: ram_req,
@@ -272,7 +271,7 @@ fn sensitive_numa_pool_enforces_strict_bidirectional_isolation() {
 }
 
 #[test]
-fn bursting_vivid_placement_requires_the_advertised_boot_or_restore_capability() {
+fn bursting_vivid_placement_requires_both_capabilities() {
     let estimator = EqPeakHoldEstimator::default();
     let mut worker = WorkerCapacityLedger::new(base_worker(1));
     let mut job = on_demand_job(1_000, 1_000, 1_024, 1_024);
@@ -289,10 +288,6 @@ fn bursting_vivid_placement_requires_the_advertised_boot_or_restore_capability()
     );
     assert_eq!(worker.job_count(), 0);
     worker.profile.vivid = true;
-    worker
-        .place_job(JobId::new(0, 9), job.clone(), &estimator, 0)
-        .unwrap();
-    job.restoring = true;
     assert_eq!(
         worker
             .place_job(JobId::new(0, 10), job.clone(), &estimator, 0)
@@ -303,7 +298,7 @@ fn bursting_vivid_placement_requires_the_advertised_boot_or_restore_capability()
     worker
         .place_job(JobId::new(0, 10), job, &estimator, 0)
         .unwrap();
-    assert_eq!(worker.job_count(), 2);
+    assert_eq!(worker.job_count(), 1);
 }
 
 #[test]
@@ -327,8 +322,6 @@ fn bursting_fallback_selects_the_vivid_worker_before_comparing_headroom() {
         rng_seed: 1,
     };
     let fallback = BuiltinPlacementFallback::default();
-    assert_eq!(fallback.evaluate(&ctx), Some(2));
-    ctx.constraints.restoring = true;
     assert_eq!(fallback.evaluate(&ctx), None);
     ctx.workers[1].profile.vivid_partial_restore = true;
     assert_eq!(fallback.evaluate(&ctx), Some(2));

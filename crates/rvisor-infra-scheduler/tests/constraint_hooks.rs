@@ -21,7 +21,6 @@ fn base_constraints() -> JobPlacementConstraints {
     JobPlacementConstraints {
         tier: JobTier::OnDemand,
         runtime: JobRuntime::Rvisor,
-        restoring: false,
         vcpus_requested_millis: 1_000,
         vcpus_limit_millis: 1_000,
         ram_requested_mib: 1_024,

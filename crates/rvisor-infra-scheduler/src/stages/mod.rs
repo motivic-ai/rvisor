@@ -5,8 +5,7 @@
 //! `STAGE_NAME` values at compile time, and emits the priority-ordered
 //! [`BUILTIN_STAGES`] dispatch table.
 //!
-//! Built-in stages ALWAYS run before any WebAssembly plugin and again during
-//! authoritative host post-validation; no plugin can bypass or swap them.
+//! Native selection and authoritative validation of WebAssembly choices run the same stages.
 
 use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobKind, JobRuntime, JobTier};
 
@@ -38,7 +37,7 @@ pub enum FilterReject {
     UnsupportedJobKind,
     UnsupportedRuntime,
     VividUnavailable,
-    VividPartialRestoreUnavailable,
+    VividLazyMemoryUnavailable,
 }
 
 impl FilterReject {
@@ -59,7 +58,7 @@ impl FilterReject {
             Self::UnsupportedJobKind => 12,
             Self::UnsupportedRuntime => 13,
             Self::VividUnavailable => 14,
-            Self::VividPartialRestoreUnavailable => 15,
+            Self::VividLazyMemoryUnavailable => 15,
         }
     }
 
@@ -80,7 +79,7 @@ impl FilterReject {
             12 => Some(Self::UnsupportedJobKind),
             13 => Some(Self::UnsupportedRuntime),
             14 => Some(Self::VividUnavailable),
-            15 => Some(Self::VividPartialRestoreUnavailable),
+            15 => Some(Self::VividLazyMemoryUnavailable),
             _ => None,
         }
     }
@@ -102,7 +101,7 @@ impl FilterReject {
             Self::UnsupportedJobKind => "unsupported_job_kind",
             Self::UnsupportedRuntime => "unsupported_runtime",
             Self::VividUnavailable => "vivid_unavailable",
-            Self::VividPartialRestoreUnavailable => "vivid_partial_restore_unavailable",
+            Self::VividLazyMemoryUnavailable => "vivid_lazy_memory_unavailable",
         }
     }
 }

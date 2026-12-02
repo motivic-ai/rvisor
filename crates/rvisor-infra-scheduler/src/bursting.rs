@@ -80,7 +80,6 @@ impl std::error::Error for ConstraintError {}
 pub struct JobPlacementConstraints {
     pub tier: JobTier,
     pub runtime: JobRuntime,
-    pub restoring: bool,
     /// Guaranteed/baseline CPU in milli-vCPUs (`>= 125`).
     pub vcpus_requested_millis: u32,
     /// Burst ceiling CPU in milli-vCPUs (`>= vcpus_requested_millis`).
@@ -114,7 +113,6 @@ impl Default for JobPlacementConstraints {
         Self {
             tier: JobTier::OnDemand,
             runtime: JobRuntime::Rvisor,
-            restoring: false,
             vcpus_requested_millis: MIN_VCPUS_MILLIS,
             vcpus_limit_millis: MIN_VCPUS_MILLIS,
             ram_requested_mib: MIN_RAM_MIB,
@@ -884,7 +882,6 @@ impl WorkerCapacityLedger {
 
         crate::stages::check_runtime(
             constraints.runtime,
-            constraints.restoring,
             self.profile.vivid,
             self.profile.vivid_partial_restore,
         )

@@ -2769,9 +2769,7 @@ mod tests {
         for (index, expected) in [
             (
                 0,
-                FallbackReason::HostValidationRejected(
-                    FilterReject::VividPartialRestoreUnavailable,
-                ),
+                FallbackReason::HostValidationRejected(FilterReject::VividLazyMemoryUnavailable),
             ),
             (1, FallbackReason::None),
         ] {
@@ -2799,9 +2797,7 @@ mod tests {
             );
             assert_eq!(result.decisions[0].worker_id, Some(2));
             assert_eq!(
-                result.trace.requests[0]
-                    .stage_rejections
-                    .vivid_partial_restore,
+                result.trace.requests[0].stage_rejections.vivid_lazy_memory,
                 1
             );
         }
@@ -2813,7 +2809,7 @@ mod tests {
             now,
             2,
         );
-        assert_eq!(counts.vivid_partial_restore, 1);
+        assert_eq!(counts.vivid_lazy_memory, 1);
         assert_eq!(counts.total_rejected(), 1);
         let recorded =
             RecordedBatch::capture(1, &table, &reservations, &requests, 1, 0, now, vec![]);
