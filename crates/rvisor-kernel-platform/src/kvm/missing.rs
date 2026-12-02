@@ -392,9 +392,11 @@ unsafe fn uffdio_copy_range(
             mode: 0,
             copy: 0,
         };
-        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner`, and the kernel places pages
-        // only inside ranges registered with it, into which only atomic references are formed.
-        // The caller upholds the condition on the source.
+        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner`. The kernel refuses a
+        // destination outside every userfaultfd-registered range of this process but does not
+        // check whose range it is: the callers, all in this module and `guest_ram`, pass only
+        // this watch's own mapping, into which only atomic references are formed. The caller
+        // upholds the condition on the source.
         let res = unsafe { crate::sys::ioctl(uffd, UFFDIO_COPY, (&raw mut cp) as usize) };
         match res {
             Ok(_) => {
@@ -603,6 +605,12 @@ where
     });
 
     mapping.install_watch(&inner, |base| {
+        if merged
+            .iter()
+            .any(|&(off, len)| mapping.holds_piece(off as usize, (off + len) as usize))
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
         for &(off, len) in &merged {
             uffdio_register(inner.uffd.as_raw_fd(), base + off as usize, len as usize)?;
         }

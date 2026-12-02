@@ -4146,13 +4146,15 @@ mod x86_64_machine_tests {
         let saw_smp = machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
         let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
         let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
-        if !saw_smp || !saw_ready || exit != Some(MachineExit::Reset) {
+        // Without it the guest has no kvm-clock and calibrates against the PIT.
+        let saw_kvm = machine.wait_serial(b"Hypervisor detected: KVM", Instant::now());
+        if !saw_smp || !saw_ready || !saw_kvm || exit != Some(MachineExit::Reset) {
             let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
             let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
             let _ = machine.stop();
             panic!(
                 "4-vCPU guest check failed (saw_smp={saw_smp}, saw_ready={saw_ready}, \
-                 exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                 saw_kvm={saw_kvm}, exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
             );
         }
         let counters = machine.exit_counters();

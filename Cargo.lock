@@ -1630,6 +1630,7 @@ name = "rvisor-worker-pager"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
