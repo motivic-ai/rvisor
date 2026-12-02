@@ -2239,6 +2239,18 @@ impl TaskTables {
         Some(tg_guard.read(&self.tg_sig_state).signal_handlers)
     }
 
+    /// The signal-handler table `task`'s thread group uses, read without a lock.
+    pub fn task_signal_handlers(
+        &self,
+        thread: &RegisteredThread,
+        task: Handle<Task>,
+    ) -> Option<Handle<SignalHandlers>> {
+        let tg = self.task_meta(thread, task)?.thread_group;
+        self.tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map(|a| a.signal_handlers_hint.load(Ordering::Acquire))
+    }
+
     /// Read the current reference count of a [`SignalHandlers`] row.
     pub fn signal_handlers_refcount(&self, sh: Handle<SignalHandlers>) -> Option<u32> {
         self.sh_refcount

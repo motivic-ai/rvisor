@@ -516,22 +516,29 @@ impl WaitTable {
             events,
             usize::MAX,
             false,
-            false,
+            None,
             thread,
             deferred,
             |_| {},
         )
     }
 
-    /// Wake every [`WakeKind::Task`] entry of `queue` and no entry of another kind.
-    pub fn notify_tasks(&self, queue: Handle<WaitQueue>, thread: &RegisteredThread) -> usize {
+    /// Wake the [`WakeKind::Task`] entries of `queue` that attached without an interest mask
+    /// and that `wake` accepts, and no entry of another kind. `wake` runs under the queue's
+    /// lock and must take none.
+    pub fn notify_tasks(
+        &self,
+        queue: Handle<WaitQueue>,
+        thread: &RegisteredThread,
+        wake: &dyn Fn(Handle<Task>) -> bool,
+    ) -> usize {
         let mut unused = DeferredList::new();
         self.notify_inner(
             queue,
             0,
             usize::MAX,
             false,
-            true,
+            Some(wake),
             thread,
             &mut unused,
             |_| {},
@@ -554,7 +561,7 @@ impl WaitTable {
             events,
             max_task_wakes,
             false,
-            false,
+            None,
             thread,
             deferred,
             |_| {},
@@ -576,7 +583,7 @@ impl WaitTable {
             events,
             usize::MAX,
             true,
-            false,
+            None,
             thread,
             deferred,
             |_| {},
@@ -620,7 +627,7 @@ impl WaitTable {
             events,
             usize::MAX,
             false,
-            false,
+            None,
             thread,
             deferred,
             on_inline_task_wake,
@@ -634,7 +641,7 @@ impl WaitTable {
         events: u32,
         max_task_wakes: usize,
         force_clone_reset: bool,
-        tasks_only: bool,
+        only_tasks: Option<&dyn Fn(Handle<Task>) -> bool>,
         thread: &RegisteredThread,
         deferred: &mut DeferredList,
         mut on_inline_task_wake: impl FnMut(Handle<Task>),
@@ -669,7 +676,9 @@ impl WaitTable {
                 let matched = force_clone_reset
                     || spec.interest_mask == 0
                     || (events & spec.interest_mask) != 0;
-                if matched && (!tasks_only || spec.kind == WAKE_KIND_TASK) {
+                if matched
+                    && only_tasks.is_none_or(|wake| spec.kind == WAKE_KIND_TASK && wake(spec.task))
+                {
                     let matched_events = if force_clone_reset || spec.interest_mask == 0 {
                         events
                     } else {

@@ -363,6 +363,10 @@ pub fn poll_fds(
         if ready_count > 0 {
             break PollOutcome::Ready(ready_count);
         }
+        // A wake-up that changed nothing must not carry the wait past its deadline.
+        if deadline.is_some_and(|dl| tasks.clock_rebase().is_expired(dl)) {
+            break PollOutcome::TimedOut;
+        }
 
         match tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, deadline) {
             WaitResult::Woken => continue,
