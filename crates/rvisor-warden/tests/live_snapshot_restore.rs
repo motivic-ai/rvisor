@@ -1837,10 +1837,10 @@ fn live_x86_64_restored_and_cloned_guests_read_effective_job_id() {
     // Resume preserves the captured job_id (7:42), and Clone exposes the new job_id (9:99).
     let clone_job = JobId::new(9, 99);
     for (options, expected_line) in [
-        (RestoreOptions::resume(1), "JOB=7:42\n"),
+        (RestoreOptions::resume(1), "JOB=job-003g00000000001a\n"),
         (
             RestoreOptions::clone_sandbox(1, clone_job, None),
-            "JOB=9:99\n",
+            "JOB=job-004g000000000033\n",
         ),
     ] {
         console.capture.clear();

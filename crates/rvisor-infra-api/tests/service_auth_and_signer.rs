@@ -428,7 +428,7 @@ fn standalone_binary_signs_out_of_the_box() {
         "POST",
         "/v1/ingress/routes",
         Some(ADMIN),
-        r#"{"hostname":"bin.apps.rvisor.local","tenant_id":5,"target":{"kind":"single_job","job_id":"0:1","network_id":5,"port":8443}}"#,
+        r#"{"hostname":"bin.apps.rvisor.local","tenant_id":5,"target":{"kind":"single_job","job_id":"job-0000000000000001","network_id":5,"port":8443}}"#,
     );
     assert_eq!(r.status, 201, "body={}", r.body);
 

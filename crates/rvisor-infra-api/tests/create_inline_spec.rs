@@ -155,8 +155,7 @@ fn spec_id(digest_hex: &str) -> BlobId {
 }
 
 fn parse_job_id(s: &str) -> JobId {
-    let (shard, seq) = s.split_once(':').expect("job id");
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+    s.parse::<JobId>().expect("job id text")
 }
 
 struct Stack {
@@ -377,7 +376,7 @@ fn refusals() {
             "invalid_request",
         ),
         (
-            r#"{"image":"ubuntu","env":{},"mode":"resume","job_id":"0:1"}"#.into(),
+            r#"{"image":"ubuntu","env":{},"mode":"resume","job_id":"job-0000000000000001"}"#.into(),
             "invalid_request",
         ),
         (r#"{"argv":["/bin/sh"]}"#.into(), "invalid_request"),

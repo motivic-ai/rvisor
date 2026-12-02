@@ -16,8 +16,8 @@ use rvisor_sdk::{
     SnapshotMode, SnapshotRequest, StartWorkflowRunRequest, StoreCertificateRequest,
     UpdateCronTriggerRequest, UpdateFunctionPoolRequest, UpsertIngressRouteRequest, WaitOptions,
     WorkerInfo, WorkflowDefinition, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
-    exit_reason_str, format_job_id, job_runtime_str, job_tier_str, parse_create_mode, parse_digest,
-    parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
+    exit_reason_str, job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
+    parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
     preemption_outcome_str,
 };
 
@@ -775,7 +775,7 @@ fn cmd_get(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor get <shard:sequence>"))?;
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor get <job_id>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     let info = client.get_sandbox(id).map_err(CliExit::from_sdk)?;
@@ -823,7 +823,7 @@ fn cmd_wait(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor wait <shard:sequence>"))?;
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor wait <job_id>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     let info = client.wait_for_exit(id, opts).map_err(CliExit::from_sdk)?;
@@ -874,9 +874,8 @@ fn cmd_terminate(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExi
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor terminate <shard:sequence> [--grace-ms MS]")
-    })?;
+    let id_str =
+        id_arg.ok_or_else(|| CliExit::usage("usage: rvisor terminate <job_id> [--grace-ms MS]"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     let resp = client
@@ -885,11 +884,7 @@ fn cmd_terminate(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExi
     if global.json {
         println!("{}", resp.to_json_value().to_json_string());
     } else {
-        println!(
-            "{}: {}",
-            rvisor_sdk::format_job_id(resp.job_id),
-            resp.status.as_str()
-        );
+        println!("{}: {}", resp.job_id, resp.status.as_str());
     }
     Ok(EXIT_OK)
 }
@@ -1133,7 +1128,7 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor attach <shard:sequence>"))?;
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor attach <job_id>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     if direct_ticket {
@@ -1183,8 +1178,8 @@ fn parse_attach_ticket_args(
         i += 1;
     }
 
-    let id_str = id_arg
-        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox attach-ticket <shard:sequence>"))?;
+    let id_str =
+        id_arg.ok_or_else(|| CliExit::usage("usage: rvisor sandbox attach-ticket <job_id>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     Ok(Some((
         id,
@@ -1198,7 +1193,7 @@ fn parse_attach_ticket_args(
 
 fn format_attach_ticket_json(id: JobId, resp: &AttachTicketResponse) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("job_id".into(), JsonValue::from(format_job_id(id)));
+    obj.insert("job_id".into(), JsonValue::from(id.to_string()));
     obj.insert(
         constraint_fields::ATTACH_TICKET.into(),
         JsonValue::from(resp.ticket.as_str()),
@@ -1229,7 +1224,7 @@ fn format_attach_ticket_json(id: JobId, resp: &AttachTicketResponse) -> JsonValu
 fn format_attach_ticket_human(id: JobId, resp: &AttachTicketResponse) -> String {
     format!(
         "job_id: {}\ntarget_addr: {}\ntarget_kind: {}\nsession_id: {}\nexpires_at_unix_ms: {}\nfallback_attach_url: {}\nticket: {}",
-        format_job_id(id),
+        id,
         resp.target_addr,
         resp.target_kind,
         resp.session_id,
@@ -1284,7 +1279,7 @@ fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor output <shard:sequence>"))?;
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor output <job_id>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     let out = retry_unavailable(|| client.sandbox_output(id, offset), || false)
@@ -1362,7 +1357,7 @@ fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     }
 
     let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor exec <shard:sequence> [options] -- <cmd> [args...]")
+        CliExit::usage("usage: rvisor exec <job_id> [options] -- <cmd> [args...]")
     })?;
     if req.cmd.is_empty() {
         return Err(CliExit::usage("exec requires a command to run"));
@@ -1423,7 +1418,7 @@ fn cmd_snapshot(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
     }
 
     let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass]")
+        CliExit::usage("usage: rvisor snapshot <job_id> [--mode stop|fork|template|pass]")
     })?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
@@ -1434,7 +1429,7 @@ fn cmd_snapshot(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
         println!("{}", resp.to_json_value().to_json_string());
     } else {
         if let Some(job_id) = resp.job_id {
-            println!("job_id: {}", format_job_id(job_id));
+            println!("job_id: {}", job_id);
         }
         if let Some(mode) = resp.mode {
             println!("mode: {}", mode.as_str());
@@ -1631,9 +1626,7 @@ fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     }
 
     let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage(
-            "usage: rvisor resume <shard:sequence> [--manifest-digest <64-HEX>] [OPTIONS]",
-        )
+        CliExit::usage("usage: rvisor resume <job_id> [--manifest-digest <64-HEX>] [OPTIONS]")
     })?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     req.mode = rvisor_sdk::CreateMode::Resume;
@@ -1685,7 +1678,7 @@ fn cmd_fork(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor fork <shard:sequence>"))?;
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor fork <job_id>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     let info = client.fork_sandbox(id, &req).map_err(CliExit::from_sdk)?;
@@ -1864,7 +1857,7 @@ fn cmd_frontend_sandbox(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
         i += 1;
     }
 
-    let raw_id = id_str.ok_or_else(|| CliExit::usage("`frontend sandbox` requires <shard:seq>"))?;
+    let raw_id = id_str.ok_or_else(|| CliExit::usage("`frontend sandbox` requires <job_id>"))?;
     let id = parse_job_id(&raw_id).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     let resp = client.frontend_sandbox(id).map_err(CliExit::from_sdk)?;
@@ -2038,10 +2031,7 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 for a in &resp.aliases {
                     println!(
                         "{:<24} {:<14} {:<10} {:<10}",
-                        a.alias,
-                        format_job_id(a.job_id),
-                        a.tenant_id,
-                        a.network_id
+                        a.alias, a.job_id, a.tenant_id, a.network_id
                     );
                 }
             }
@@ -2076,7 +2066,7 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 println!("{}", binding.to_json_value().to_json_string());
             } else {
                 println!("alias: {}", binding.alias);
-                println!("job_id: {}", format_job_id(binding.job_id));
+                println!("job_id: {}", binding.job_id);
                 println!("tenant_id: {}", binding.tenant_id);
                 println!("network_id: {}", binding.network_id);
             }
@@ -2124,10 +2114,7 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             } else {
                 println!(
                     "alias {} -> {} (tenant={}, network={})",
-                    binding.alias,
-                    format_job_id(binding.job_id),
-                    binding.tenant_id,
-                    binding.network_id
+                    binding.alias, binding.job_id, binding.tenant_id, binding.network_id
                 );
             }
             Ok(EXIT_OK)
@@ -2160,11 +2147,7 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             if global.json {
                 println!("{}", resp.to_json_value().to_json_string());
             } else {
-                println!(
-                    "deleted alias {} (job_id={})",
-                    resp.alias,
-                    format_job_id(resp.job_id)
-                );
+                println!("deleted alias {} (job_id={})", resp.alias, resp.job_id);
             }
             Ok(EXIT_OK)
         }
@@ -2517,7 +2500,8 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 println!(
                     "route {} -> {} (port={}, exposure={}, version={})",
                     rec.hostname,
-                    rec.job_id.map_or_else(|| "-".to_owned(), format_job_id),
+                    rec.job_id
+                        .map_or_else(|| "-".to_owned(), |id| id.to_string()),
                     rec.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
                     rec.exposure_mode,
                     rec.directory_version
@@ -2559,7 +2543,8 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                     resp.hostname,
                     resp.routable,
                     resp.exposure_mode.as_deref().unwrap_or("-"),
-                    resp.job_id.map_or_else(|| "-".to_owned(), format_job_id),
+                    resp.job_id
+                        .map_or_else(|| "-".to_owned(), |id| id.to_string()),
                     resp.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
                     resp.ownership_state.as_deref().unwrap_or("-"),
                     resp.directory_version
@@ -5413,16 +5398,16 @@ fn print_subcommand_help(cmd: &str) {
         ),
         "ls" | "list" => println!("Usage: rvisor ls [--url URL] [--api-key KEY] [--json]"),
         "get" | "inspect" => {
-            println!("Usage: rvisor get <shard:sequence> [--url URL] [--api-key KEY] [--json]")
+            println!("Usage: rvisor get <job_id> [--url URL] [--api-key KEY] [--json]")
         }
         "wait" => println!(
-            "Usage: rvisor wait <shard:sequence> [--timeout SECS | --timeout-ms MS] [--poll-ms MS] [--wait-through-blackout] [--json]"
+            "Usage: rvisor wait <job_id> [--timeout SECS | --timeout-ms MS] [--poll-ms MS] [--wait-through-blackout] [--json]"
         ),
-        "terminate" => println!(
-            "Usage: rvisor terminate <shard:sequence> [--grace-ms MS] [--url URL] [--json]"
-        ),
+        "terminate" => {
+            println!("Usage: rvisor terminate <job_id> [--grace-ms MS] [--url URL] [--json]")
+        }
         "exec" => println!(
-            "Usage: rvisor exec <shard:sequence> [-e KEY=VAL]... [--workdir DIR] [--timeout-ms MS] [--snapshot] [--json] -- <CMD> [ARGS...]"
+            "Usage: rvisor exec <job_id> [-e KEY=VAL]... [--workdir DIR] [--timeout-ms MS] [--snapshot] [--json] -- <CMD> [ARGS...]"
         ),
         "shell" => println!(
             "Usage: rvisor shell (--image <ALIAS|66-HEX> | --spec-digest <64-HEX>) [OPTIONS] [-- <CMD> [ARGS...]]\n\n\
@@ -5446,7 +5431,7 @@ fn print_subcommand_help(cmd: &str) {
              or left with `~.`."
         ),
         "attach" => println!(
-            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty] [--direct-ticket] [--heartbeat-timeout SECS]\n\n\
+            "Usage: rvisor attach <job_id> [--offset N] [--kill-on-close] [--no-tty] [--direct-ticket] [--heartbeat-timeout SECS]\n\n\
              Attaches this terminal to the console of a running sandbox and exits with the status\n\
              of its main process. The sandbox is left alone when the command ends first, unless\n\
              --kill-on-close is given. --offset replays output from that byte offset. --direct-ticket\n\
@@ -5454,19 +5439,19 @@ fn print_subcommand_help(cmd: &str) {
              In raw mode `~.` at the start of a line detaches (exit 255) and `~~` sends one `~`."
         ),
         "attach-ticket" => println!(
-            "Usage: rvisor sandbox attach-ticket <shard:sequence> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]\n\n\
+            "Usage: rvisor sandbox attach-ticket <job_id> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]\n\n\
              Mints a short-lived direct interactive attach ticket (POST /v1/sandboxes/<id>/attach-ticket).\n\
              Prints target_addr, target_kind, session_id, expires_at_unix_ms, fallback_attach_url, and ticket."
         ),
         "output" => println!(
-            "Usage: rvisor output <shard:sequence> [--offset N] [--json]\n\n\
+            "Usage: rvisor output <job_id> [--offset N] [--json]\n\n\
              Prints what the sandbox has written to its console from byte offset N (default 0),\n\
              while it runs and after it has exited. With --json the bytes are shown as UTF-8,\n\
              invalid sequences replaced; `offset` and `next` count the original bytes."
         ),
         "snapshot" | "snapshots" => println!(
             "Usage:\n\
-             \x20 rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]\n\
+             \x20 rvisor snapshot <job_id> [--mode stop|fork|template|pass] [--json]\n\
              \x20 rvisor snapshot delete <64-HEX> [--tenant-id N] [--json]"
         ),
         "snapshot-delete" => println!(
@@ -5478,16 +5463,16 @@ fn print_subcommand_help(cmd: &str) {
             "Usage: rvisor clone --manifest-digest <64-HEX> [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--cpu-millis N] [--memory-mib N] [--name NAME] [--wait-ready|--no-wait] [--json]"
         ),
         "resume" => println!(
-            "Usage: rvisor resume <shard:sequence> [--manifest-digest <64-HEX>] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--cpu-millis N] [--memory-mib N] [--name NAME] [--wait-ready|--no-wait] [--json]"
+            "Usage: rvisor resume <job_id> [--manifest-digest <64-HEX>] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--cpu-millis N] [--memory-mib N] [--name NAME] [--wait-ready|--no-wait] [--json]"
         ),
         "fork" => println!(
-            "Usage: rvisor fork <shard:sequence> [--request-id 32-HEX] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--wait|--no-wait] [--json]"
+            "Usage: rvisor fork <job_id> [--request-id 32-HEX] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--wait|--no-wait] [--json]"
         ),
         "workers" => println!("Usage: rvisor workers [--url URL] [--api-key KEY] [--json]"),
         "frontend" => println!(
             "Usage:\n\
              \x20 rvisor frontend sandboxes [--url URL] [--api-key KEY] [--json]\n\
-             \x20 rvisor frontend sandbox <shard:sequence> [--url URL] [--api-key KEY] [--json]\n\
+             \x20 rvisor frontend sandbox <job_id> [--url URL] [--api-key KEY] [--json]\n\
              \x20 rvisor frontend workers [--url URL] [--api-key KEY] [--json]\n\
              \x20 rvisor frontend quotas [--tenant-id ID] [--url URL] [--api-key KEY] [--json]"
         ),
@@ -6094,7 +6079,7 @@ mod tests {
     #[test]
     fn attach_ticket_parse_and_format() {
         let mut global = GlobalOpts::default();
-        let (id, req) = parse_attach_ticket_args(&mut global, &s(&["0:42"]))
+        let (id, req) = parse_attach_ticket_args(&mut global, &s(&["job-000000000000001a"]))
             .unwrap()
             .unwrap();
         assert_eq!(id, JobId::new(0, 42));
@@ -6106,7 +6091,7 @@ mod tests {
         let (id2, req2) = parse_attach_ticket_args(
             &mut global,
             &s(&[
-                "1:7",
+                "job-000g000000000007",
                 "--kind",
                 "exec",
                 "--offset",
@@ -6126,9 +6111,9 @@ mod tests {
         for bad in [
             &[][..],
             &["not-a-job-id"][..],
-            &["0:1", "--kind", "bogus"][..],
-            &["0:1", "--ttl-secs", "30"][..],
-            &["0:1", "extra"][..],
+            &["job-0000000000000001", "--kind", "bogus"][..],
+            &["job-0000000000000001", "--ttl-secs", "30"][..],
+            &["job-0000000000000001", "extra"][..],
         ] {
             let mut g = GlobalOpts::default();
             let err = parse_attach_ticket_args(&mut g, &s(bad))
@@ -6142,11 +6127,14 @@ mod tests {
             target_kind: rvisor_sdk::AttachTargetKind::Worker,
             session_id: "0123456789abcdef0123456789abcdef".into(),
             expires_at_unix_ms: 1_700_000_000_000,
-            fallback_attach_url: "/v1/sandboxes/0:42/attach".into(),
+            fallback_attach_url: "/v1/sandboxes/job-000000000000001a/attach".into(),
         };
         let json = format_attach_ticket_json(JobId::new(0, 42), &resp);
         let obj = json.as_object().unwrap();
-        assert_eq!(obj.get("job_id").and_then(JsonValue::as_str), Some("0:42"));
+        assert_eq!(
+            obj.get("job_id").and_then(JsonValue::as_str),
+            Some("job-000000000000001a")
+        );
         assert_eq!(
             obj.get("ticket").and_then(JsonValue::as_str),
             Some("tok-abc123")
@@ -6161,13 +6149,13 @@ mod tests {
         );
         assert_eq!(
             obj.get("fallback_attach_url").and_then(JsonValue::as_str),
-            Some("/v1/sandboxes/0:42/attach")
+            Some("/v1/sandboxes/job-000000000000001a/attach")
         );
 
         let human = format_attach_ticket_human(JobId::new(0, 42), &resp);
-        assert!(human.contains("job_id: 0:42"));
+        assert!(human.contains("job_id: job-000000000000001a"));
         assert!(human.contains("target_addr: 127.0.0.1:7443"));
-        assert!(human.contains("fallback_attach_url: /v1/sandboxes/0:42/attach"));
+        assert!(human.contains("fallback_attach_url: /v1/sandboxes/job-000000000000001a/attach"));
         assert!(human.contains("ticket: tok-abc123"));
     }
 

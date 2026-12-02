@@ -22,12 +22,6 @@ pub struct SandboxMeta {
     pub tier: JobTier,
 }
 
-/// Format a [`JobId`] as `<shard>:<sequence>` matching `rvisor_guest::meta::parse_job_id`.
-#[inline]
-pub fn format_job_id(job_id: JobId) -> String {
-    format!("{}:{}", job_id.shard, job_id.sequence)
-}
-
 /// Format a [`JobTier`] as `"on-demand"`, `"spot"` or `"batch"` matching `rvisor_guest::meta::parse_job_tier`.
 #[inline]
 pub const fn format_job_tier(tier: JobTier) -> &'static str {
@@ -108,7 +102,7 @@ impl AttrOps for MetaFieldAttr {
         let guard = self.state.inner.read().unwrap();
         match self.field {
             MetaField::JobId => {
-                let _ = writeln!(out, "{}:{}", guard.job_id.shard, guard.job_id.sequence);
+                let _ = writeln!(out, "{}", guard.job_id);
             }
             MetaField::Template => {
                 let _ = writeln!(out, "{}", guard.template);

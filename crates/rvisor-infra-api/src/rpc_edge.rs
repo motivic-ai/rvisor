@@ -48,8 +48,8 @@ use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TENANT_ID, NotResumable, SnapshotOpError, TerminateOpError, execute_snapshot,
-    execute_terminate, extract_placement_ids, format_job_id, generate_request_id, job_tier_str,
-    manifest_allowed, manifest_not_found, now_unix_ms, resume_target,
+    execute_terminate, extract_placement_ids, generate_request_id, job_tier_str, manifest_allowed,
+    manifest_not_found, now_unix_ms, resume_target,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -230,6 +230,9 @@ impl ApiRpcHandler {
             job_id: req.job_id,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         if req.mode == CreateMode::Resume {
             let target = resume_target(&self.state, auth, req.job_id)
@@ -237,7 +240,7 @@ impl ApiRpcHandler {
                 .ok_or_else(|| {
                     RpcError::new(
                         StatusCode::NotFound,
-                        format!("sandbox {} not found", format_job_id(req.job_id)),
+                        format!("sandbox {} not found", req.job_id),
                     )
                 })?;
             target.resumable().map_err(|refusal| match refusal {
@@ -388,15 +391,12 @@ impl ApiRpcHandler {
                 let msg = if ready_status.failed_message.is_empty() {
                     format!(
                         "sandbox {} failed to become ready (code={})",
-                        format_job_id(outcome.job_id),
-                        ready_status.failed_code
+                        outcome.job_id, ready_status.failed_code
                     )
                 } else {
                     format!(
                         "sandbox {} failed to become ready (code={}): {}",
-                        format_job_id(outcome.job_id),
-                        ready_status.failed_code,
-                        ready_status.failed_message
+                        outcome.job_id, ready_status.failed_code, ready_status.failed_message
                     )
                 };
                 return Err(RpcError::new(StatusCode::Internal, msg));
@@ -482,7 +482,7 @@ impl ApiRpcHandler {
         if !status.found {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             ));
         }
 
@@ -493,7 +493,7 @@ impl ApiRpcHandler {
         {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             ));
         }
 
@@ -608,7 +608,7 @@ impl ApiRpcHandler {
             .encode()),
             Err(TerminateOpError::NotFound) => Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             )),
             Err(TerminateOpError::DeadlineExceeded) => Err(RpcError::new(
                 StatusCode::DeadlineExceeded,
@@ -654,14 +654,14 @@ impl ApiRpcHandler {
         let not_found = || {
             RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(job_id)),
+                format!("sandbox {} not found", job_id),
             )
         };
         let ok = execute_snapshot(job_id, mode, auth, &self.state).map_err(|err| match err {
             SnapshotOpError::NotFound => not_found(),
             SnapshotOpError::NotRunning(st) => RpcError::new(
                 StatusCode::FailedPrecondition,
-                format!("sandbox {} is {st}", format_job_id(job_id)),
+                format!("sandbox {} is {st}", job_id),
             ),
             SnapshotOpError::Refused(status, msg) => {
                 let code = match status {
@@ -742,7 +742,7 @@ impl ApiRpcHandler {
         if !status.found {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(target_job)),
+                format!("sandbox {} not found", target_job),
             ));
         }
         if let AuthIdentity::Tenant(auth_tid) = auth
@@ -752,7 +752,7 @@ impl ApiRpcHandler {
         {
             return Err(RpcError::new(
                 StatusCode::NotFound,
-                format!("sandbox {} not found", format_job_id(target_job)),
+                format!("sandbox {} not found", target_job),
             ));
         }
 

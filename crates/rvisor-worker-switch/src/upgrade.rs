@@ -43,7 +43,7 @@ use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 7;
+pub const SWITCH_UPGRADE_VERSION: u16 = 8;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -57,7 +57,6 @@ const MAX_UPGRADE_LOCATIONS: usize = 262_144;
 const MAX_EGRESS_BLOCKS_PER_SANDBOX: usize = 1024;
 const MAX_DEDICATED_IPS_PER_SANDBOX: usize = 1024;
 const MAX_POLICY_RULES: usize = 4096;
-const MAX_ALLOWED_PEER_NETWORKS: usize = 4096;
 const MAX_DOMAIN_LEN: usize = 512;
 const MAX_STATE_TOKEN_LEN: usize = 4 * 1024 * 1024;
 
@@ -198,7 +197,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v7)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v8)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -369,11 +368,6 @@ fn write_egress_policy(out: &mut Vec<u8>, policy: &EgressPolicy) -> Result<(), S
             "egress policy rule count exceeds upgrade bound",
         ));
     }
-    if policy.allowed_peer_networks.len() > MAX_ALLOWED_PEER_NETWORKS {
-        return Err(SwitchUpgradeError::InvalidWire(
-            "allowed_peer_networks count exceeds upgrade bound",
-        ));
-    }
 
     out.push(encode_rule_action(policy.default_action));
     let mut flags = 0u8;
@@ -431,11 +425,6 @@ fn write_egress_policy(out: &mut Vec<u8>, policy: &EgressPolicy) -> Result<(), S
         out.push(encode_rule_action(rule.action));
         out.extend_from_slice(&(s.len() as u16).to_le_bytes());
         out.extend_from_slice(s.as_bytes());
-    }
-
-    out.extend_from_slice(&(policy.allowed_peer_networks.len() as u32).to_le_bytes());
-    for &net_id in &policy.allowed_peer_networks {
-        out.extend_from_slice(&net_id.to_le_bytes());
     }
 
     Ok(())
@@ -528,24 +517,12 @@ fn read_egress_policy(r: &mut WireReader<'_>) -> Result<EgressPolicy, SwitchUpgr
         domain_rules.push(DomainRule { pattern, action });
     }
 
-    let peer_net_count = r.read_u32()? as usize;
-    if peer_net_count > MAX_ALLOWED_PEER_NETWORKS {
-        return Err(SwitchUpgradeError::InvalidWire(
-            "allowed_peer_networks count exceeds upgrade bound",
-        ));
-    }
-    let mut allowed_peer_networks = Vec::with_capacity(peer_net_count);
-    for _ in 0..peer_net_count {
-        allowed_peer_networks.push(r.read_u64()?);
-    }
-
     Ok(EgressPolicy {
         default_action,
         cidr_rules,
         domain_rules,
         allow_http_host_on_port_80,
         block_metadata_and_local,
-        allowed_peer_networks,
     })
 }
 
