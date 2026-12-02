@@ -680,7 +680,7 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
                 && !id.is_zero()
             {
                 return Err(CreateParseError::InvalidRequest(
-                    "job_id must be omitted or 0:0 when mode is `create`".to_owned(),
+                    "job_id must be omitted when mode is `create`".to_owned(),
                 ));
             }
         }

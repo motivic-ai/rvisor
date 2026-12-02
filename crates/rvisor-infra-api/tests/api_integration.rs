@@ -479,6 +479,23 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     );
     assert_eq!(resume_missing.status, 404, "body={}", resume_missing.body);
 
+    // A create that names a job is told to leave the field out, not to send some other id.
+    let create_with_id = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        r#"{"job_id":"job-0000000000000003"}"#,
+    );
+    assert_eq!(create_with_id.status, 400, "body={}", create_with_id.body);
+    assert!(
+        create_with_id
+            .body
+            .contains("job_id must be omitted when mode is `create`"),
+        "body={}",
+        create_with_id.body
+    );
+
     let resume_old_form = http_send(
         addr,
         "POST",
