@@ -5,8 +5,7 @@
 //! `STAGE_NAME` values at compile time, and emits the priority-ordered
 //! [`BUILTIN_STAGES`] dispatch table.
 //!
-//! Built-in stages ALWAYS run before any WebAssembly plugin and again during
-//! authoritative host post-validation; no plugin can bypass or swap them.
+//! Native selection and authoritative validation of WebAssembly choices run the same stages.
 
 use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobKind, JobRuntime, JobTier};
 
@@ -37,6 +36,8 @@ pub enum FilterReject {
     InsufficientCapacity,
     UnsupportedJobKind,
     UnsupportedRuntime,
+    VividUnavailable,
+    VividLazyMemoryUnavailable,
 }
 
 impl FilterReject {
@@ -56,6 +57,8 @@ impl FilterReject {
             Self::InsufficientCapacity => 11,
             Self::UnsupportedJobKind => 12,
             Self::UnsupportedRuntime => 13,
+            Self::VividUnavailable => 14,
+            Self::VividLazyMemoryUnavailable => 15,
         }
     }
 
@@ -75,6 +78,8 @@ impl FilterReject {
             11 => Some(Self::InsufficientCapacity),
             12 => Some(Self::UnsupportedJobKind),
             13 => Some(Self::UnsupportedRuntime),
+            14 => Some(Self::VividUnavailable),
+            15 => Some(Self::VividLazyMemoryUnavailable),
             _ => None,
         }
     }
@@ -95,6 +100,8 @@ impl FilterReject {
             Self::InsufficientCapacity => "insufficient_capacity",
             Self::UnsupportedJobKind => "unsupported_job_kind",
             Self::UnsupportedRuntime => "unsupported_runtime",
+            Self::VividUnavailable => "vivid_unavailable",
+            Self::VividLazyMemoryUnavailable => "vivid_lazy_memory_unavailable",
         }
     }
 }
@@ -106,6 +113,8 @@ pub struct StageContext<'a> {
     pub arch: HostArch,
     pub page_size_bytes: u32,
     pub user_va_bits: u8,
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub connected: bool,
     pub lease_expired: bool,
     /// Effective free CPU after subtracting this shard's unreflected reservations.
@@ -150,6 +159,15 @@ pub fn check_host_guardrails(probe: &HostProbe) -> Result<(), FilterReject> {
 
 include!(concat!(env!("OUT_DIR"), "/stages_generated.rs"));
 
+pub(crate) use vivid::check_runtime;
+
+pub(crate) const fn supports_runtime(request: &JobCreateRequest) -> bool {
+    match request.runtime {
+        JobRuntime::Rvisor | JobRuntime::Bare => true,
+        JobRuntime::Vivid => matches!(request.kind, JobKind::Sandbox),
+    }
+}
+
 /// Why no worker may take `request`, whatever the worker's state: a kind or a runtime that
 /// nothing places. Exhaustive matches, so a new variant fails to compile until it is handled.
 pub const fn unplaceable(request: &JobCreateRequest) -> Option<FilterReject> {
@@ -157,9 +175,10 @@ pub const fn unplaceable(request: &JobCreateRequest) -> Option<FilterReject> {
         JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {}
         JobKind::Workflow => return Some(FilterReject::UnsupportedJobKind),
     }
-    match request.runtime {
-        JobRuntime::Rvisor | JobRuntime::Bare => None,
-        JobRuntime::Vivid => Some(FilterReject::UnsupportedRuntime),
+    if supports_runtime(request) {
+        None
+    } else {
+        Some(FilterReject::UnsupportedRuntime)
     }
 }
 
@@ -192,7 +211,7 @@ mod tests {
 
     #[test]
     fn generated_builtin_stages_are_strictly_ordered_and_complete() {
-        assert_eq!(BUILTIN_STAGES.len(), 6);
+        assert_eq!(BUILTIN_STAGES.len(), 7);
         let names: Vec<&str> = BUILTIN_STAGES.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
@@ -203,6 +222,7 @@ mod tests {
                 "shape_class",
                 "job_tier",
                 "capacity",
+                "vivid",
             ]
         );
         for pair in BUILTIN_STAGES.windows(2) {

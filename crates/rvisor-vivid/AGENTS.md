@@ -32,6 +32,10 @@ Vivid is a second job runtime beside the warden. The warden is a userspace Linux
   Queue notifications arrive by `ioeventfd` and interrupts leave by `irqfd`.
 - **Linux direct boot:** an uncompressed kernel image, the boot parameters and command line, and the processor table, written into guest RAM by the monitor.
 - **Save and restore:** the machine configuration, the ISA state blob from the platform crate, and this crate's own device state. Bytes on the host side of a device are not saved: console and serial output, `hvc0` input not yet delivered, and whatever is still in the agent channel's socket. `save_state` refuses while a device holds a chain in flight or bytes read from the socket and not yet given to the guest, so the agent quiesces its channel before a save; a restored machine hands out a fresh socket.
+  Before loading, mapping or preparing guest RAM, an x86-64 restore checks the guest CPUID, saved MSR list and extended-state size, validates the saved ISA state, and sets the saved TSC frequency on every vCPU.
+  The frequency must be between 1 and 2,147,483,647 kHz and KVM must accept it.
+  On hosts without `KVM_CAP_TSC_CONTROL`, KVM accepts a frequency within its tolerance without scaling and a faster one by catch-up, and Vivid takes KVM's answer.
+  `IA32_TSX_CTRL` is saved wherever the first vCPU keeps a value written to it, because KVM in Linux 6.1 lets a guest write it and leaves it out of its MSR index list; no host with that MSR was at hand, so the selection and the write test are tested on other registers.
 
 Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it on this transport), device passthrough, memory ballooning, and the `JobRuntime` byte, which is proposed only after the V0 proof is on `main`.
 
