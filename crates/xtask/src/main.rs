@@ -175,8 +175,37 @@ fn cmd_check(root: &Path) -> Result<(), String> {
         "cargo clippy",
     )?;
 
+    // Clippy has resolved the workspace by now, so a stale lock file has been rewritten.
+    if lockfile_behind_manifests(root) == Some(true) {
+        return Err(
+            "Cargo.lock is behind the manifests: cargo rewrote it, and no Cargo.toml differs \
+             from HEAD. Commit the Cargo.lock that is now in the tree."
+                .to_owned(),
+        );
+    }
+
     println!("==> All checks passed.");
     Ok(())
+}
+
+/// Whether the lock file differs from HEAD's while every manifest matches HEAD's. With uncommitted
+/// manifest changes a changed lock file is work in progress; `None` when git cannot say.
+fn lockfile_behind_manifests(root: &Path) -> Option<bool> {
+    let differs_from_head = |pathspec: &str| {
+        let status = Command::new("git")
+            .current_dir(root)
+            .args(["diff", "--quiet", "HEAD", "--", pathspec])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        match status.code() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        }
+    };
+    Some(differs_from_head("Cargo.lock")? && !differs_from_head(":(glob)**/Cargo.toml")?)
 }
 
 fn build_cargo_test_args(root: &Path, crate_name: &str, filters: &[String]) -> Vec<String> {
@@ -2467,6 +2496,61 @@ mod tests {
         assert!(!has_forbid_unsafe_attr(
             "fn main() {}\n#![forbid(unsafe_code)]\n"
         ));
+    }
+
+    #[test]
+    fn lockfile_is_behind_only_when_it_alone_differs_from_head() {
+        let dir = env::temp_dir().join(format!("xtask-lockfile-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("crates/a")).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&dir)
+                .args([
+                    "-c",
+                    "user.name=xtask",
+                    "-c",
+                    "user.email=xtask@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(dir.join("crates/a/Cargo.toml"), "[package]\n").unwrap();
+        git(&["init", "-q"]);
+        assert_eq!(lockfile_behind_manifests(&dir), None, "no HEAD yet");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        assert_eq!(lockfile_behind_manifests(&dir), Some(false));
+
+        fs::write(
+            dir.join("Cargo.lock"),
+            "version = 4\n# an edge cargo added\n",
+        )
+        .unwrap();
+        assert_eq!(lockfile_behind_manifests(&dir), Some(true));
+
+        fs::write(
+            dir.join("crates/a/Cargo.toml"),
+            "[package]\n[dependencies]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "work in progress"
+        );
+
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "dependency"]);
+        assert_eq!(lockfile_behind_manifests(&dir), Some(false));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
