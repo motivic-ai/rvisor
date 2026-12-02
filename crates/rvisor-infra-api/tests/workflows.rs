@@ -452,6 +452,75 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
 }
 
 #[test]
+fn runner_claims_takeover_and_step_job_ids_over_http() {
+    let srv = start_server();
+    let addr = srv.local_addr();
+    let post = |key: &str, path: &str, body: &str| http_req(addr, Some(key), "POST", path, body);
+
+    let (st, _) = post(
+        KEY_A,
+        "/v1/workflows",
+        r#"{"name":"two-step","steps":["a","b"]}"#,
+    );
+    assert_eq!(st, 201);
+    let (st, started) = post(KEY_A, "/v1/workflows/two-step/runs", "{}");
+    assert_eq!(st, 201, "{started}");
+    let run_id = json_str(&started, "run_id").expect("run_id");
+    assert!(!started.contains("runner_job_id"), "{started}");
+    let runner = format!("/v1/workflows/two-step/runs/{run_id}/runner");
+    let step_a = format!("/v1/workflows/two-step/runs/{run_id}/steps/a");
+    let run_path = format!("/v1/workflows/two-step/runs/{run_id}");
+
+    // The first runner claims the run and commits step `a`.
+    let (st, body) = post(KEY_A, &runner, r#"{"job_id":"0:7","attempt":1}"#);
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json_str(&body, "runner_job_id").as_deref(), Some("0:7"));
+    assert!(body.contains(r#""runner_attempt":1"#), "{body}");
+    let (st, body) = post(
+        KEY_A,
+        &step_a,
+        r#"{"status":"succeeded","attempt":1,"job_id":"0:7"}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json_str(&body, "job_id").as_deref(), Some("0:7"));
+
+    // A second job cannot hold the same attempt; it takes over with the next one.
+    let (st, body) = post(KEY_A, &runner, r#"{"job_id":"0:9","attempt":1}"#);
+    assert_eq!(st, 409, "{body}");
+    assert!(body.contains(r#""error":"runner_conflict""#), "{body}");
+    let (st, body) = post(KEY_A, &runner, r#"{"job_id":"0:9","attempt":2}"#);
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = post(KEY_A, &runner, r#"{"job_id":"0:7","attempt":1}"#);
+    assert_eq!(st, 409, "{body}");
+    assert!(body.contains(r#""error":"stale_runner_attempt""#), "{body}");
+
+    // The read shows who runs it now and who committed the step.
+    let (st, body) = http_req(addr, Some(KEY_A), "GET", &run_path, "");
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json_str(&body, "runner_job_id").as_deref(), Some("0:9"));
+    assert!(body.contains(r#""runner_attempt":2"#), "{body}");
+    assert_eq!(json_str(&body, "job_id").as_deref(), Some("0:7"));
+
+    // Malformed claims, another tenant, and the method.
+    for bad in [
+        r#"{"attempt":1}"#,
+        r#"{"job_id":7,"attempt":1}"#,
+        r#"{"job_id":"seven","attempt":1}"#,
+        r#"{"job_id":"0:7"}"#,
+        r#"{"job_id":"0:7","attempt":0}"#,
+    ] {
+        let (st, body) = post(KEY_A, &runner, bad);
+        assert_eq!(st, 400, "{bad}: {body}");
+    }
+    let (st, body) = post(KEY_A, &step_a, r#"{"status":"succeeded","job_id":7}"#);
+    assert_eq!(st, 400, "{body}");
+    let (st, _) = post(KEY_B, &runner, r#"{"job_id":"0:9","attempt":3}"#);
+    assert_eq!(st, 404);
+    let (st, _) = http_req(addr, Some(KEY_A), "GET", &runner, "");
+    assert_eq!(st, 405);
+}
+
+#[test]
 fn strict_tenant_isolation_and_fail_closed_auth() {
     // 1. Fail-closed even when NO auth (no admin key, no tenants) is configured!
     let open_srv = start_unconfigured_auth_server();
