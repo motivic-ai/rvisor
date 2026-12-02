@@ -3871,11 +3871,12 @@ plain HTTP/1.1 with a local-directory store. This is a transport-only record: no
   of every figure.
 
 The trees (`README.md` has the generator): `small` is 20,000 compressible text files of 1 to 8 KiB (78 MiB);
-`mixed` is 40 incompressible files of 4 to 64 MiB and 2,000 text files (1.0 GiB). Scenarios run in this order on
+`mixed` is 40 incompressible files of 4 to 64 MiB and 2,000 text files (1.08 GiB). Scenarios run in this order on
 one store: `cold` (empty store), `unchanged`, `small_edit` (one small file changed), `mtimes` (every modification
 time changed, no content: what a fresh checkout looks like), and on `mixed` also `middle_edit` (bytes changed in
-the middle of one large file) and `front_grow` (bytes added at the front of one). Before every upload the harness
-reads the whole tree once, so no figure includes a cold page cache.
+the middle of one large file) and `front_grow` (bytes added at the front of one). The harness reads the whole
+tree once after generating it, after every mutation and after every restore, so no figure includes a cold page
+cache.
 
 ### Wall, CPU and bytes per upload
 
@@ -3956,25 +3957,27 @@ two variants do not overlap.
   and 542 and 537 ms against 1,934 and 1,939 ms on `mixed` (0.28, separate). After an edit to one large file it
   took 548 and 559 ms against 1,937 and 1,936 ms. It sent 4.4 MiB where tar sent 92.9 MiB, and 463 KiB to
   13.9 MiB where tar sent 1.1 GiB.
-- **Supported: on `small` the gain is the stat cache, not the bytes.** Digests without the cache took as long as
+- **Supported on this link: on `small` the gain is the stat cache, not the bytes.** Digests without the cache took as long as
   plain tar on `small` for every repeat scenario (0.97 to 0.98, ranges overlap) while sending 21 times fewer
   bytes: on this link reading and hashing 20,000 files costs what sending them costs. On `mixed` it took 0.73 to
   0.76 of tar (separate).
-- **Supported: the first upload is cheaper as one tar stream, with the receiver as it is.** Cold, digests took
-  1.66 to 1.74 times plain tar on `small` and 2.1 to 2.2 times on `mixed` (separate), with about three and two
-  times the receiver CPU and twice the bytes written to the store (158.3 against 80.3 MiB, 2.1 against 1.1 GiB).
+- **Supported on this link and a local store: the first upload is cheaper as one tar stream, with the receiver
+  as it is.** Cold, digests took 1.66 to 1.74 times plain tar on `small` and 2.1 to 2.2 times on `mixed`
+  (separate), with about three and two times the receiver CPU and twice the bytes written to the store (158.3
+  against 80.3 MiB, 2.1 against 1.1 GiB).
   The doubled store and the re-read in `commit` are storage's to change (#1804), and this row is the baseline for
   that change.
 - **Supported: a repeat upload's floor is the receiver's `commit`, not the client.** With the cache and nothing
-  to send, the client used 19 ms of CPU on `mixed` and waited 524 ms (median) for the receiver, which used 521 ms
-  of CPU; on `small` 245 ms of 451 ms was that wait. Also #1804.
+  to send, the client used 19 ms of CPU on `mixed` and waited 524 ms (median, both requests together) for the
+  receiver, which used 521 ms of CPU; on `small` 245 ms of 451 ms was that wait. Also #1804.
 - **Supported: after a fresh checkout the stat cache gives nothing, and digests still send almost nothing.** With
   every modification time changed the cached variant took 947 ms against 882 ms without the cache on `small`
   (separate, the cache is slower) and 1,471 against 1,415 ms on `mixed` (overlap); both still sent 4.4 MiB and
   463 KiB.
 - **On this link only: compression costs time and buys nothing.** zstd level 1 added 8 to 11% to tar's wall on
-  `small` in every scenario (separate) while cutting the bytes from 92.9 to 7.4 MiB; level 3 cost more for
-  7.1 MiB. On `mixed` every tar upload took 1.93 to 1.97 s at the median whatever the compression: 1.1 GiB at the
+  `small` in every scenario (separate) while cutting the bytes from 92.9 to 7.4 MiB; level 3 added 11 to 14%
+  over plain tar (separate) for 7.1 MiB, and its range overlaps level 1's in three of the four scenarios. On
+  `mixed` every tar upload took 1.93 to 1.96 s at the median whatever the compression: 1.1 GiB at the
   rate one connection carries between these machines. Nothing here says what compression is worth on a slower
   link, which is where a developer's first upload happens.
 - **Not visible here: a warmed connection.** The three fresh and the three warmed uploads overlap in 48 of the 50
