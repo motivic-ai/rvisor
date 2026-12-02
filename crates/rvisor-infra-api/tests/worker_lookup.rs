@@ -1,5 +1,7 @@
 //! The worker a placement names is looked up among the registrations of the job's shard.
 
+#![forbid(unsafe_code)]
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
