@@ -102,7 +102,9 @@ fn place_and_stop(
         placed_at_unix_ms: 0,
     };
     log.append_placement(term, placement).unwrap();
-    log.record_manifest_owner(term, job_id, manifest).unwrap();
+    let incarnation = log.job(job_id).unwrap().incarnation;
+    log.record_manifest_owner(term, job_id, manifest, incarnation)
+        .unwrap();
     let stop_exit = ExitRecord {
         record_version: RECORD_VERSION,
         job_id,
@@ -343,7 +345,7 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
             .job_id;
         place(&mut log, term, job_id, 1);
         if version >= SHARD_SM_VERSION_V2 {
-            log.record_manifest_owner(term, job_id, m1).unwrap();
+            log.record_manifest_owner(term, job_id, m1, 1).unwrap();
         }
         log.append_exit(term, exit_record(job_id, 1, reason))
             .unwrap();
@@ -379,7 +381,8 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
 #[test]
 fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_terminal_exit() {
     let term = LeaderTerm(1);
-    let m1 = [0xC3; 32];
+    let mut m1 = [0; 32];
+    m1[31] = 0xC3;
     let mut log = ShardLog::in_memory(0, term);
     let job_id = log
         .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
@@ -388,6 +391,18 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
     place_and_stop(&mut log, term, job_id, 1, m1);
 
     let accepted = resume_req(job_id, [0x02; 16], m1, 0);
+    let index = log.log_index();
+    let stopped = log.job(job_id).unwrap().clone();
+    for incarnation in [0, 1] {
+        let missing = resume_req(job_id, accepted.request_id, [0; 32], incarnation);
+        let err = log.append_create(term, missing, 3_000).unwrap_err();
+        assert!(
+            matches!(err, LogError::ResumeMissingManifest(id) if id == job_id),
+            "{err}"
+        );
+        assert_eq!(log.log_index(), index);
+        assert_eq!(log.job(job_id), Some(&stopped));
+    }
     let ok = log.append_create(term, accepted, 3_000).unwrap();
     assert!(!ok.deduplicated);
     assert_eq!(log.job(job_id).unwrap().incarnation, 2);
@@ -396,15 +411,21 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
     log.append_exit(term, exit_record(job_id, 2, ExitReason::Killed))
         .unwrap();
 
-    let retry = log.append_create(term, accepted, 3_500).unwrap();
-    assert_eq!(
-        retry,
-        CreateOutcome {
-            job_id,
-            deduplicated: true,
-            log_index: log.log_index(),
-        }
-    );
+    let index = log.log_index();
+    for manifest_digest in [m1, [0; 32]] {
+        let retry = JobCreateRequest {
+            manifest_digest,
+            ..accepted
+        };
+        assert_eq!(
+            log.append_create(term, retry, 3_500).unwrap(),
+            CreateOutcome {
+                job_id,
+                deduplicated: true,
+                log_index: index
+            }
+        );
+    }
     assert_eq!(log.job(job_id).unwrap().state, JobState::Exited);
     assert_eq!(log.job(job_id).unwrap().incarnation, 2);
 
@@ -414,6 +435,55 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
         resume_req(job_id, [0x03; 16], m1, 0),
         ExitReason::Killed,
     );
+}
+
+#[test]
+fn group_commit_refuses_a_missing_resume_manifest_without_consuming_the_request_id() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+    let job_id = log
+        .append_create(term, create_req([1; 16], [0; 32]), 1_000)
+        .unwrap()
+        .job_id;
+    let manifest = [0xA1; 32];
+    place_and_stop(&mut log, term, job_id, 1, manifest);
+    let shared = SharedShardLog::new(log);
+    let index = shared.ping().2;
+    let stopped = shared.query_job(job_id);
+    let missing = resume_req(job_id, [2; 16], [0; 32], 1);
+    let append = |req| shared.append_create(Some(term), req, 3_000);
+    let err = append(missing).unwrap_err();
+    assert!(
+        matches!(err, LogError::ResumeMissingManifest(id) if id == job_id),
+        "{err}"
+    );
+    assert_eq!(shared.ping().2, index);
+    assert_eq!(shared.query_job(job_id), stopped);
+
+    let accepted = append(JobCreateRequest {
+        manifest_digest: manifest,
+        ..missing
+    })
+    .unwrap();
+    assert_eq!(
+        accepted,
+        CreateOutcome {
+            job_id,
+            deduplicated: false,
+            log_index: index + 1
+        }
+    );
+    assert_eq!(
+        append(missing).unwrap(),
+        CreateOutcome {
+            deduplicated: true,
+            ..accepted
+        }
+    );
+    assert_eq!(shared.ping().2, accepted.log_index);
+    let resumed = shared.query_job(job_id);
+    assert_eq!(resumed.incarnation, 2);
+    assert_eq!(resumed.create_request.unwrap().manifest_digest, manifest);
 }
 
 #[test]
@@ -453,7 +523,10 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
         )
         .unwrap()
         .unwrap();
-    client.record_manifest_owner(job_id, m1).unwrap().unwrap();
+    client
+        .record_manifest_owner(job_id, m1, 1)
+        .unwrap()
+        .unwrap();
     client
         .append_exit(
             term,

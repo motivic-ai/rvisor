@@ -51,6 +51,12 @@ and per job an empty ext4 with `/upper` and `/work` for overlayfs. `erofs_writer
 uncompressed EROFS with 4 KiB blocks and 64-byte inodes: all metadata first, then each regular
 file as one run of blocks (`FLAT_PLAIN`, which Linux 6.1 also maps under `dax=always`).
 
+The guest's init creates nothing in the image (#2149), so the two builders make what it mounts
+over: a lower's root has `dev`, `proc`, `run` and `sys` (the builder adds those the image lacks
+as empty `0755 root:root` directories and leaves one the image has, of any kind, alone), and the
+upper has real `upper` and `work`. A change to what a lower holds for the same image moves the
+version in `ROOT_LOWER_KEY_DOMAIN`.
+
 What the format asks that a listing does not show:
 
 - The last name of a directory block ends at a zero byte or at the block boundary. Linux reads

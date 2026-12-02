@@ -272,11 +272,12 @@ pub fn poll_fds(
                     initial_ready += 1;
                 }
             }
-            Err(_) => {
+            Err(Errno::EBADF) => {
                 slot_files.push(None);
                 entry.revents = PollEvents::NVAL.bits() as u16;
                 initial_ready += 1;
             }
+            Err(e) => return Err(e),
         }
     }
 

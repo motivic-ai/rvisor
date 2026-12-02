@@ -526,7 +526,8 @@ fn end_job(
 ) {
     let id = placement.job_id;
     if let Some(digest) = snapshot {
-        log.record_manifest_owner(id, digest).unwrap();
+        log.record_manifest_owner(id, digest, log.query_job(id).incarnation)
+            .unwrap();
     }
     log.append_exit(
         LeaderTerm(1),
@@ -2175,6 +2176,13 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     let job_a = JobId::new(resp_a.job_shard, resp_a.job_seq);
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_a);
 
+    assert_eq!(
+        server
+            .aliases()
+            .lookup_by_network(job_a.private_network_id().unwrap(), "web"),
+        Some(job_a)
+    );
+
     // 2. Rebind "web" to sandbox B.
     let req_b = base_create_req([0xB2; 16], "web");
     let resp_b = client.create_sandbox(&req_b, &opts).expect("create B");
@@ -2182,6 +2190,13 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     let job_b = JobId::new(resp_b.job_shard, resp_b.job_seq);
     assert_ne!(job_a, job_b);
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_b);
+
+    assert_eq!(
+        server
+            .aliases()
+            .lookup_by_network(job_a.private_network_id().unwrap(), "web"),
+        None
+    );
 
     // 3. Replay A's CreateSandbox request_id with name="web": must return deduplicated A
     //    WITHOUT rolling back "web" -> A!

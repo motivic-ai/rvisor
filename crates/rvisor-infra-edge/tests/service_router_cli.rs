@@ -284,7 +284,6 @@ struct DirSnapshot {
 struct MockDirectoryState {
     service_id: &'static str,
     tenant_id: u64,
-    network_id: u64,
     host: &'static str,
     snap: Mutex<DirSnapshot>,
     cv: Condvar,
@@ -303,14 +302,12 @@ impl MockDirectoryApi {
     fn start(
         service_id: &'static str,
         tenant_id: u64,
-        network_id: u64,
         host: &'static str,
         initial: DirSnapshot,
     ) -> Self {
         let state = Arc::new(MockDirectoryState {
             service_id,
             tenant_id,
-            network_id,
             host,
             snap: Mutex::new(initial),
             cv: Condvar::new(),
@@ -374,7 +371,6 @@ impl MockDirectoryApi {
                             "kind": "replica_pool",
                             "service_id": "{}",
                             "tenant_id": {},
-                            "network_id": {},
                             "balancing_policy": "round_robin",
                             "scale_from_zero": {},
                             "drain_timeout_ms": 5000{}
@@ -386,7 +382,6 @@ impl MockDirectoryApi {
                         st.tenant_id,
                         st.service_id,
                         st.tenant_id,
-                        st.network_id,
                         guard.scale_from_zero,
                         hold_field,
                         reps.join(",")
@@ -768,7 +763,6 @@ fn cli_router_api_host_check_warm_service_routes_first_request_without_wake() {
     let api = MockDirectoryApi::start(
         "svc-warm",
         7,
-        10,
         "warm.apps.rvisor.local",
         DirSnapshot {
             version: 1,
@@ -827,7 +821,6 @@ fn cli_router_api_host_check_warm_service_without_scale_from_zero_routes_first_r
     let api = MockDirectoryApi::start(
         "svc-warm",
         7,
-        10,
         "warm.apps.rvisor.local",
         DirSnapshot {
             version: 1,
@@ -883,7 +876,6 @@ fn cli_router_api_host_check_follows_directory_swap_and_removal() {
     let api = MockDirectoryApi::start(
         "svc-dir",
         7,
-        10,
         "dir.apps.rvisor.local",
         DirSnapshot {
             version: 1,
@@ -997,7 +989,6 @@ fn cli_router_api_host_check_scale_from_zero_wake_and_subsequent_removal() {
     let api = MockDirectoryApi::start(
         "svc-cold",
         7,
-        10,
         "cold.apps.rvisor.local",
         DirSnapshot {
             version: 1,
@@ -1119,7 +1110,6 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
     let api = MockDirectoryApi::start(
         "svc-health",
         7,
-        10,
         "health.apps.rvisor.local",
         DirSnapshot {
             version: 1,
