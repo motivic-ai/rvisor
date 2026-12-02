@@ -382,10 +382,22 @@ impl Kernel {
             .adopt(task, files);
     }
 
+    /// Every table a live task uses, each once.
+    pub fn fd_tables(&self) -> Vec<Arc<FdTable>> {
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::new();
+        files
+            .tables
+            .values()
+            .filter(|t| seen.insert(Arc::as_ptr(t)))
+            .cloned()
+            .collect()
+    }
+
     pub fn fd_table_users(&self, files: &Arc<FdTable>) -> usize {
         self.files
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .users
             .get(&(Arc::as_ptr(files) as usize))
             .copied()

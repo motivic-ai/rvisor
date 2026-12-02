@@ -2993,18 +2993,19 @@ impl FsSnapshotGuard {
         };
         if !allow_fs_capture {
             let thread = vfs.quiescence().register();
-            let Some(fds) = self.init_fds(&vfs, &thread) else {
-                return Some("the sandbox filesystem is gone");
+            // Restore gives every task the baseline table, so every table in use has to match it.
+            let tables = match self.kernel.upgrade() {
+                Some(kernel) => kernel.fd_tables(),
+                None => self
+                    .init_fds(&vfs, &thread)
+                    .into_iter()
+                    .chain(self.fds.upgrade())
+                    .collect(),
             };
-            // The boot table can still be another process's after init's `execve` copied it.
-            let boot = self.fds.upgrade().filter(|boot| {
-                !Arc::ptr_eq(boot, &fds)
-                    && self
-                        .kernel
-                        .upgrade()
-                        .is_none_or(|k| k.fd_table_users(boot) != 0)
-            });
-            for fds in boot.iter().chain([&fds]) {
+            if tables.is_empty() {
+                return Some("the sandbox filesystem is gone");
+            }
+            for fds in &tables {
                 let cur_fds = fd_state(fds);
                 if cur_fds != self.base_fds {
                     // Exempt open FDs mounted on `/run/rvisor`: they are captured into

@@ -1115,6 +1115,26 @@ fn fd_owner_failed_spawn_and_discard_before_run() {
 }
 
 #[test]
+fn fd_owner_parent_exits_before_shared_child_starts() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let mut parent = env.take_spawned();
+        let fd = env.open(&parent, b"/file", OpenFlags::CREAT) as u32;
+        let files = Arc::clone(parent.files.as_ref().unwrap());
+        ret(env.clone(&mut parent, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        env.exit(parent, TaskExit::Exited(0));
+
+        let child = env.take_spawned();
+        assert!(Arc::ptr_eq(&files, child.files.as_ref().unwrap()));
+        assert_eq!(files.get_fd_flags(fd), Ok(0), "at child entry");
+        env.exit(child, TaskExit::Exited(0));
+        assert_eq!(files.get_fd_flags(fd), Err(Errno::EBADF));
+        env.teardown(init);
+    }
+}
+
+#[test]
 fn fd_owner_peer_exit_closes_displaced_pipe_writer() {
     for arch in ARCHES {
         let (mut env, mut init) = Env::new(arch);

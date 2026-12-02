@@ -1266,11 +1266,12 @@ impl ProcContext {
                     continue;
                 }
                 let target = match &vfs_opt {
-                    Some(vfs) => describe_file_description(vfs, thread, file_h)
-                        .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
-                    None => format!("anon_inode:[fd-{fd}]"),
+                    Some(vfs) => describe_file_description(vfs, thread, file_h),
+                    None => Some(format!("anon_inode:[fd-{fd}]")),
                 };
-                map.insert(fd, target);
+                if let Some(target) = target {
+                    map.insert(fd, target);
+                }
             }
         }
         for (fd, target) in info.custom_fds {
@@ -1293,11 +1294,10 @@ impl ProcContext {
             for (open_fd, file_h) in fd_table.list_open_fds() {
                 if open_fd == fd {
                     let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
-                    return Some(match &vfs_opt {
-                        Some(vfs) => describe_file_description(vfs, thread, file_h)
-                            .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
-                        None => format!("anon_inode:[fd-{fd}]"),
-                    });
+                    return match &vfs_opt {
+                        Some(vfs) => describe_file_description(vfs, thread, file_h),
+                        None => Some(format!("anon_inode:[fd-{fd}]")),
+                    };
                 }
             }
         }
