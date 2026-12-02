@@ -181,7 +181,9 @@ fn directory_import_accepts_a_source_beside_the_stores_write_directories() {
     assert!(reader.resolve_path("/a").unwrap().is_some());
 }
 
-/// A source named by a relative path may be deeper than an absolute path can say.
+/// A source named by a relative path may be deeper than an absolute path can say. The depth
+/// is sized for Linux's 4,096-byte limit.
+#[cfg(target_os = "linux")]
 #[test]
 fn directory_import_reads_a_tree_too_deep_for_an_absolute_path() {
     let tmp = TempDir::new("deep");
