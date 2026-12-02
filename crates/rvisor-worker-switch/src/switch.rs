@@ -21,7 +21,9 @@ use crate::address::{
 };
 use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
 use crate::gso::{GroTable, segment_tcp_gso};
-use crate::location::{LocationCache, LocationEntry, LocationLookup, MESH_ID_BIT, MeshSet};
+use crate::location::{
+    LocationCache, LocationEntry, LocationLookup, MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet,
+};
 use crate::nic::{NicFrame, NicFrameFlags, NicPort, TxWake, VirtNicFrameHeader};
 use crate::policy::{
     DedicatedIngressIp, DeniedDestination, EgressBlock, EgressDecision, EgressPolicy,
@@ -453,6 +455,9 @@ pub struct SwitchStats {
     /// Frames the uplink returned for a sandbox that is not registered.
     pub egress_return_drops: u64,
     pub dns_queries_handled: u64,
+    /// Internal short-alias DNS queries (`<alias>.rvisor.internal`) answered `NXDOMAIN` because
+    /// they matched different reachable jobs across the asker's home network and meshes.
+    pub dns_ambiguous_alias: u64,
     pub control_endpoint_delivered: u64,
     pub control_prefix_drops: u64,
     pub unauthenticated_control_drops: u64,
@@ -499,6 +504,7 @@ struct LocalSandbox {
     environment_id: u32,
     network_id: u64,
     mesh_ids: MeshSet,
+    mesh_names: MeshNames,
     epoch: PlacementEpoch,
     ipv6: Ipv6Addr,
     lease_deadline_ms: u64,
@@ -535,6 +541,7 @@ struct PendingMoveIn {
     environment_id: u32,
     network_id: u64,
     mesh_ids: MeshSet,
+    mesh_names: MeshNames,
     authorized_source: Option<SocketAddr>,
     buffered: VecDeque<NicFrame>,
     cap: usize,
@@ -873,6 +880,7 @@ impl Switch {
             environment_id: 0,
             network_id: reg.network_id,
             mesh_ids: MeshSet::EMPTY,
+            mesh_names: MeshNames::EMPTY,
             epoch: reg.epoch,
             ipv6,
             lease_deadline_ms: reg.lease_deadline_ms,
@@ -903,7 +911,13 @@ impl Switch {
         Ok(ipv6)
     }
 
-    /// Atomically replace a registered sandbox's environment scope and private mesh memberships.
+    /// Atomically replace a registered sandbox's environment scope, private mesh memberships,
+    /// and optional DNS-label membership names.
+    ///
+    /// Accepts either a bare [`MeshSet`] (unnamed memberships) or a [`MeshMemberships`] carrying
+    /// ids and optional DNS labels. Label syntax, uniqueness, and length bounds are validated
+    /// before mutating any state; on error the sandbox's previous memberships and names are
+    /// untouched.
     ///
     /// Membership changes are enforced on the next frame this switch processes; frames already
     /// accepted are delivered. This switch's destination check and its own DNS answers change at
@@ -914,15 +928,19 @@ impl Switch {
         &self,
         job_id: JobId,
         environment_id: u32,
-        meshes: MeshSet,
+        meshes: impl Into<MeshMemberships>,
     ) -> Result<(), SwitchError> {
+        let meshes = meshes.into();
+        let validated_names = MeshNames::validate_for(meshes.ids, &meshes.names)
+            .map_err(SwitchError::InvalidConfig)?;
         let mut st = self.state.lock().unwrap();
         let sb = st
             .sandboxes
             .get_mut(&job_id)
             .ok_or(SwitchError::SandboxNotFound(job_id))?;
         sb.environment_id = environment_id;
-        sb.mesh_ids = meshes;
+        sb.mesh_ids = meshes.ids;
+        sb.mesh_names = validated_names;
         Ok(())
     }
 
@@ -944,6 +962,17 @@ impl Switch {
             .sandboxes
             .get(&job_id)
             .map(|sb| sb.mesh_ids)
+    }
+
+    /// Read a registered sandbox's current private mesh membership names, positionally aligned
+    /// with [`Self::mesh_memberships`].
+    pub fn mesh_membership_names(&self, job_id: JobId) -> Option<Vec<Option<String>>> {
+        self.state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .get(&job_id)
+            .map(|sb| sb.mesh_names.as_slice(sb.mesh_ids.len()).to_vec())
     }
 
     /// Insert `sb` and hand its TX wake fd to the event loop, which arms it on its next pass.
@@ -1283,15 +1312,21 @@ impl Switch {
 
     /// Target-side cutover preparation: starts buffering inbound frames for
     /// `(job_id, expected_epoch)` before the target warden attaches, preserving
-    /// the sandbox's `environment_id` and `mesh_ids` so inbound mesh frames are
-    /// validated and buffered and the environment travels across attach.
+    /// the sandbox's `environment_id`, `mesh_ids`, and optional DNS-label membership
+    /// names so inbound mesh frames are validated and buffered and the environment
+    /// and names travel across attach.
+    ///
+    /// Accepts either a bare [`MeshSet`] (unnamed memberships) or a [`MeshMemberships`]
+    /// carrying ids and optional DNS labels. Label syntax, uniqueness, and length bounds
+    /// are validated before mutating any state; on error no pending move-in entry is
+    /// inserted or modified.
     pub fn prepare_move_in(
         &self,
         job_id: JobId,
         expected_epoch: PlacementEpoch,
         network_id: u64,
         environment_id: u32,
-        mesh_ids: MeshSet,
+        meshes: impl Into<MeshMemberships>,
         authorized_source: Option<SocketAddr>,
     ) -> Result<(), SwitchError> {
         if (network_id & MESH_ID_BIT) != 0 {
@@ -1299,6 +1334,9 @@ impl Switch {
                 "home network_id must not have MESH_ID_BIT set",
             ));
         }
+        let meshes = meshes.into();
+        let validated_names = MeshNames::validate_for(meshes.ids, &meshes.names)
+            .map_err(SwitchError::InvalidConfig)?;
         let mut st = self.state.lock().unwrap();
         if st.sandboxes.contains_key(&job_id) {
             return Err(SwitchError::SandboxAlreadyRegistered(job_id));
@@ -1309,7 +1347,8 @@ impl Switch {
                 expected_epoch,
                 environment_id,
                 network_id,
-                mesh_ids,
+                mesh_ids: meshes.ids,
+                mesh_names: validated_names,
                 authorized_source,
                 buffered: VecDeque::new(),
                 cap: self.config.target_move_buffer_cap,
@@ -1406,6 +1445,7 @@ impl Switch {
             environment_id: pending.environment_id,
             network_id: reg.network_id,
             mesh_ids: pending.mesh_ids,
+            mesh_names: pending.mesh_names,
             epoch: reg.epoch,
             ipv6,
             lease_deadline_ms: reg.lease_deadline_ms,
@@ -1790,7 +1830,7 @@ impl Switch {
         query_wire: &[u8],
         now: u64,
     ) {
-        let (policy, environment_id, mesh_ids) = {
+        let (policy, environment_id, mesh_ids, mesh_names) = {
             let st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get(&src_id) else {
                 return;
@@ -1799,6 +1839,7 @@ impl Switch {
                 sb.policy_engine.policy.clone(),
                 sb.environment_id,
                 sb.mesh_ids,
+                sb.mesh_names.clone(),
             )
         };
 
@@ -1814,6 +1855,7 @@ impl Switch {
             environment_id,
             network_id,
             mesh_ids,
+            &mesh_names,
             &policy,
             now,
             |id| self.resolve_sandbox_network(id, now),
@@ -1828,6 +1870,9 @@ impl Switch {
 
         let mut st = self.state.lock().unwrap();
         st.stats.dns_queries_handled += 1;
+        if outcome.ambiguous_alias {
+            st.stats.dns_ambiguous_alias += 1;
+        }
         let Some(sb) = st.sandboxes.get_mut(&src_id) else {
             return;
         };
@@ -1856,7 +1901,7 @@ impl Switch {
         raw_pkt: &[u8],
         now: u64,
     ) {
-        let (policy, environment_id, mesh_ids) = {
+        let (policy, environment_id, mesh_ids, mesh_names) = {
             let st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get(&src_id) else {
                 return;
@@ -1865,6 +1910,7 @@ impl Switch {
                 sb.policy_engine.policy.clone(),
                 sb.environment_id,
                 sb.mesh_ids,
+                sb.mesh_names.clone(),
             )
         };
 
@@ -1883,7 +1929,7 @@ impl Switch {
             std::mem::take(&mut sb.tcp_dns)
         };
 
-        let (replies, learned) = tcp_dns.handle_tcp_packet(
+        let outcome = tcp_dns.handle_tcp_packet(
             parsed,
             raw_pkt,
             &proxy,
@@ -1891,20 +1937,22 @@ impl Switch {
             environment_id,
             network_id,
             mesh_ids,
+            &mesh_names,
             &policy,
             now,
             |id| self.resolve_sandbox_network(id, now),
         );
 
         let mut st = self.state.lock().unwrap();
-        if !replies.is_empty() {
+        if !outcome.replies.is_empty() {
             st.stats.dns_queries_handled += 1;
         }
+        st.stats.dns_ambiguous_alias += outcome.ambiguous_aliases;
         let Some(sb) = st.sandboxes.get_mut(&src_id) else {
             return;
         };
         sb.tcp_dns = tcp_dns;
-        for allowance in learned {
+        for allowance in outcome.learned_allowances {
             sb.policy_engine.record_learned_allowance(
                 allowance.dst_ip,
                 &allowance.domain,
@@ -1912,11 +1960,11 @@ impl Switch {
             );
         }
         if now < sb.lease_deadline_ms {
-            for pkt in replies {
+            for pkt in outcome.replies {
                 let _ = sb.nic.rx_enqueue(NicFrame::new_ip(pkt));
             }
-        } else if !replies.is_empty() {
-            st.stats.lease_fenced_drops += replies.len() as u64;
+        } else if !outcome.replies.is_empty() {
+            st.stats.lease_fenced_drops += outcome.replies.len() as u64;
         }
     }
 
@@ -2862,6 +2910,7 @@ impl Switch {
                     environment_id: sb.environment_id,
                     network_id: sb.network_id,
                     mesh_ids: sb.mesh_ids,
+                    mesh_names: sb.mesh_names.clone(),
                     epoch: sb.epoch,
                     remaining_lease_ms: sb.lease_deadline_ms.saturating_sub(now),
                     egress_blocks: sb.egress_blocks.clone(),
@@ -2915,6 +2964,7 @@ impl Switch {
                 job_id: sb.job_id,
                 environment_id: sb.environment_id,
                 mesh_ids: sb.mesh_ids,
+                mesh_names: sb.mesh_names,
                 remaining_lease_ms: sb.lease_deadline_ms.saturating_sub(now),
                 sealed_state_token,
                 shm_cursors,
@@ -2982,6 +3032,7 @@ pub(crate) struct UpgradeSandboxSnapshot {
     pub(crate) environment_id: u32,
     pub(crate) network_id: u64,
     pub(crate) mesh_ids: MeshSet,
+    pub(crate) mesh_names: MeshNames,
     pub(crate) epoch: PlacementEpoch,
     pub(crate) remaining_lease_ms: u64,
     pub(crate) egress_blocks: Vec<EgressBlock>,
@@ -3001,6 +3052,7 @@ pub(crate) struct UpgradeSandboxCommitDelta {
     pub(crate) job_id: JobId,
     pub(crate) environment_id: u32,
     pub(crate) mesh_ids: MeshSet,
+    pub(crate) mesh_names: MeshNames,
     pub(crate) remaining_lease_ms: u64,
     pub(crate) sealed_state_token: Vec<u8>,
     pub(crate) shm_cursors: Option<(u64, u64)>,
