@@ -20011,7 +20011,7 @@ The arm64 port of the fresh-stub pool (#1756, `SeccompTrapConfig::stub_pool_size
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`; `bench` profile (`optimized`) for `fork_cost`, `--release` for `rvisor-warden`.
 - **Load:** runs 1 and 2 back to back on the otherwise idle VM (1-minute load 4.28 at the start of run 1, from the build just before it, and 3.70 at the start of run 2). Run 3 beside a concurrent `cargo build --release --workspace`, which took 2 min 01 s and ended during the run, so only Part 1 of run 3 is certainly under it (load 10.42 at the start of its Part 2).
 - **A difference from a bare `cargo bench`:** process 1 of this one-off VM session was a bare shell that does not reap orphans, and one `fork_cost` run leaves about 21,000 orphaned children (21,480 were reaped per run). A first attempt without a reaper ran into the per-user process limit and is not recorded. Each run below was wrapped in a small subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`, then `wait` in a loop) in its own process, which does what an ordinary init does and touches nothing the benchmark times. The Arm CI jobs run under `tini -s` and are not affected.
-- **Not measured here:** `runsc` (not installed; the tool leaves its column out), bare metal, a host with more than 12 CPUs, more than one sandbox at a time.
+- **Not measured here:** `runsc` (not installed; the tool leaves its column out), the shell start-up and 300-subshell rows (`FORK_COST_SHELL` was not set, so sandbox start-up cost with a pool is unmeasured on arm64), bare metal, a host with more than 12 CPUs, more than one sandbox at a time.
 
 ### Command
 
@@ -20103,7 +20103,7 @@ The rule was written on #1757 before the run: the default becomes 1 if target 1 
 - **`2` and `4`.** Against `p=1` the larger targets are within the spread on the end-to-end rows: wall time between 13.4% lower and 10.2% higher, CPU between 1.1% lower and 10.8% higher.
 - **Part 1.** With the platform alone the pool does what it is for: in run 1 `new_address_space` p50 falls from 270.3 µs to 13.4 and 11.9 µs at targets 2 and 4. Target 1 is refilled in time when cycles are 5 ms apart (317.9 to 71.1 µs in run 1) and only sometimes when they are back to back (270.3 to 216.7 µs in run 1, 269.9 to 69.7 µs in run 2). Run 3's Part 1 ran beside the build and run 2's paused pattern was several times slower than run 1's for a reason not known; both are recorded and neither is used.
 - **Memory.** One idle pooled stub is 28 kB resident, 24 kB proportional, plus one thread in the warden.
-- **Against x86-64.** The same direction with a worse ratio: x86-64 measured 21 to 28% less wall time for 4 to 18% more CPU (the section above) and turned the pool on. Why the CPU cost is larger on arm64 was not investigated here.
+- **Against x86-64.** The same direction with a worse ratio: x86-64 measured 21 to 28% less wall time for 4 to 18% more CPU (the section above, on a 96-vCPU VM against this one's 12 CPUs) and turned the pool on. Why the CPU cost is larger on arm64 was not investigated here.
 - **What this does not show.** Bare metal, a host with more CPUs than this one's 12, `runsc`, more than one sandbox at a time, and a workload that forks rarely.
 
 ### Raw Output: arm64 `fork_cost` Run 1 of 3 (idle VM)
