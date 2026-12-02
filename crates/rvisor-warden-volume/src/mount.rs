@@ -1218,7 +1218,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             cache
                 .inodes
                 .iter()
-                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
+                .filter_map(|(&ino, entry)| entry.has_unpublished_state().then_some(ino))
                 .collect()
         };
         dirty_inodes.sort_unstable();
@@ -1235,7 +1235,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             cache
                 .inodes
                 .iter()
-                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
+                .filter_map(|(&ino, entry)| entry.has_unpublished_state().then_some(ino))
                 .collect()
         };
         if !still_dirty.is_empty() {
@@ -1260,7 +1260,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     if e.open_write_handles == 0
                         && e.writable_shared_mmaps == 0
                         && e.local_locks.is_empty()
-                        && !e.has_dirty_data()
+                        && !e.has_unpublished_state()
                     {
                         e.lease.map(|l| l.epoch)
                     } else {
