@@ -436,6 +436,9 @@ impl FunctionPoolEntry {
 }
 
 type FunctionOpLockMap = BTreeMap<(TenantId, String), Weak<Mutex<()>>>;
+type RevisionKey = (TenantId, String, u64);
+type RevisionSampleMap = BTreeMap<RevisionKey, RevisionQueueState>;
+type RevisionCounterMap = BTreeMap<RevisionKey, RevisionAdmissionCounters>;
 
 struct FunctionCache {
     entries: BTreeMap<(TenantId, String), FunctionPoolEntry>,
@@ -553,13 +556,27 @@ struct RevisionAdmissionCounters {
 
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
+///
+/// Lock order when multiple locks on this store are held together:
+/// `cache` -> `last_samples` -> `admission_counters`.
 pub struct FunctionPoolStore {
     backing: Arc<dyn FunctionStoreBacking>,
     cache: Arc<RwLock<FunctionCache>>,
-    last_samples: RwLock<BTreeMap<(TenantId, String, u64), RevisionQueueState>>,
+    /// Per-`(tenant, name, revision)` in-process queue depth state.
+    ///
+    /// Bounded by the live functions and retained revisions (`MAX_FUNCTION_REVISIONS` per
+    /// function) in `cache`: entries are removed on local delete, revision retirement, and
+    /// `create_entry`, and pruned to live cache keys after every full non-degraded sync from
+    /// the backing (`sync_cache_from_backing`).
+    last_samples: Arc<RwLock<RevisionSampleMap>>,
     /// Per-`(tenant, name, revision)` admission counters of this API process since it started;
     /// with several API processes each reports its own.
-    admission_counters: RwLock<BTreeMap<(TenantId, String, u64), RevisionAdmissionCounters>>,
+    ///
+    /// Bounded by the live functions and retained revisions (`MAX_FUNCTION_REVISIONS` per
+    /// function) in `cache`: entries are removed on local delete, revision retirement, and
+    /// `create_entry`, and pruned to live cache keys after every full non-degraded sync from
+    /// the backing (`sync_cache_from_backing`).
+    admission_counters: Arc<RwLock<RevisionCounterMap>>,
     op_locks: Mutex<FunctionOpLockMap>,
     #[cfg(test)]
     slot_seed: RequestId,
@@ -635,6 +652,8 @@ enum SyncMode {
 fn sync_cache_from_backing(
     backing: &dyn FunctionStoreBacking,
     cache: &RwLock<FunctionCache>,
+    last_samples: &RwLock<RevisionSampleMap>,
+    admission_counters: &RwLock<RevisionCounterMap>,
     mode: SyncMode,
 ) -> Result<Option<Vec<(TenantId, String)>>, String> {
     let start_epoch = cache.read().unwrap_or_else(|e| e.into_inner()).write_epoch;
@@ -702,11 +721,32 @@ fn sync_cache_from_backing(
                 .collect();
             guard.write_epoch = guard.write_epoch.saturating_add(1);
             let sync_epoch = guard.write_epoch;
-            guard.entries = loaded;
+            let prev_entries = std::mem::replace(&mut guard.entries, loaded);
             guard.last_full_sync_epoch = sync_epoch;
             guard.key_epochs.retain(|_, epoch| *epoch > start_epoch);
             guard.last_sync_ok = Instant::now();
             guard.degraded = false;
+
+            // Prune process-local maps to live (tenant, name, revision) keys in strict lock
+            // order: `cache` (already write-locked) -> `last_samples` -> `admission_counters`.
+            let is_live_rev = |tid: TenantId, name: &str, rev: u64| -> bool {
+                let key = (tid, name.to_owned());
+                let Some(entry) = guard.entries.get(&key) else {
+                    return false;
+                };
+                if !entry.revisions.contains_key(&rev) {
+                    return false;
+                }
+                prev_entries.get(&key).is_none_or(|prev| {
+                    prev.generation == entry.generation && prev.slot_seed == entry.slot_seed
+                })
+            };
+            let mut samples_guard = last_samples.write().unwrap_or_else(|e| e.into_inner());
+            samples_guard.retain(|(tid, name, rev), _| is_live_rev(*tid, name, *rev));
+            let mut counters_guard = admission_counters
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            counters_guard.retain(|(tid, name, rev), _| is_live_rev(*tid, name, *rev));
             Ok(Some(pending_keys))
         }
         Err(_) => {
@@ -928,13 +968,21 @@ impl FunctionPoolStore {
         poll_interval: Option<Duration>,
     ) -> Result<Self, String> {
         let cache = Arc::new(RwLock::new(FunctionCache::new()));
-        let _ = sync_cache_from_backing(backing.as_ref(), &cache, SyncMode::Initial)?;
+        let last_samples = Arc::new(RwLock::new(BTreeMap::new()));
+        let admission_counters = Arc::new(RwLock::new(BTreeMap::new()));
+        let _ = sync_cache_from_backing(
+            backing.as_ref(),
+            &cache,
+            &last_samples,
+            &admission_counters,
+            SyncMode::Initial,
+        )?;
 
         let store = Self {
             backing,
             cache,
-            last_samples: RwLock::new(BTreeMap::new()),
-            admission_counters: RwLock::new(BTreeMap::new()),
+            last_samples,
+            admission_counters,
             op_locks: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             slot_seed: generate_request_id(),
@@ -966,6 +1014,8 @@ impl FunctionPoolStore {
         }
         let backing = Arc::clone(&self.backing);
         let cache = Arc::clone(&self.cache);
+        let last_samples = Arc::clone(&self.last_samples);
+        let admission_counters = Arc::clone(&self.admission_counters);
         let stop = Arc::clone(&self.poll_stop);
         *slot = thread::Builder::new()
             .name("rvisor-fn-store-poll".to_owned())
@@ -981,9 +1031,13 @@ impl FunctionPoolStore {
                         break;
                     }
                     drop(stopped);
-                    if let Ok(Some(pending_keys)) =
-                        sync_cache_from_backing(backing.as_ref(), &cache, SyncMode::Refresh)
-                        && let Some(api_state) = state.as_ref().and_then(Weak::upgrade)
+                    if let Ok(Some(pending_keys)) = sync_cache_from_backing(
+                        backing.as_ref(),
+                        &cache,
+                        &last_samples,
+                        &admission_counters,
+                        SyncMode::Refresh,
+                    ) && let Some(api_state) = state.as_ref().and_then(Weak::upgrade)
                     {
                         for (tenant_id, name) in pending_keys {
                             if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -1027,7 +1081,13 @@ impl FunctionPoolStore {
     #[cfg(test)]
     pub(crate) fn poll_now(&self) -> bool {
         matches!(
-            sync_cache_from_backing(self.backing.as_ref(), &self.cache, SyncMode::Refresh),
+            sync_cache_from_backing(
+                self.backing.as_ref(),
+                &self.cache,
+                &self.last_samples,
+                &self.admission_counters,
+                SyncMode::Refresh,
+            ),
             Ok(Some(_))
         )
     }
@@ -1056,6 +1116,14 @@ impl FunctionPoolStore {
             .unwrap_or_else(|e| e.into_inner())
             .keys()
             .any(|(tid, n, _)| *tid == tenant_id && n == name)
+    }
+
+    #[cfg(test)]
+    fn has_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) -> bool {
+        self.last_samples
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(tenant_id, name.to_owned(), revision))
     }
 
     #[cfg(test)]
@@ -1520,7 +1588,10 @@ impl FunctionPoolStore {
 
         for _ in 0..MAX_FUNCTION_CAS_RETRIES {
             match self.cas_entry(tenant_id, &name, None, Some(&entry)) {
-                Ok(_) => return Ok(entry),
+                Ok(_) => {
+                    self.remove_all_last_samples(tenant_id, &name);
+                    return Ok(entry);
+                }
                 Err(CasEntryError::CasMismatch { current: Some(_) }) => {
                     return Err(FunctionPoolError::AlreadyExists { tenant_id, name });
                 }
@@ -8130,5 +8201,425 @@ mod tests {
                 "admission must fall through and start a replacement replica"
             );
         }
+    }
+
+    #[test]
+    fn in_memory_maps_prune_on_sync_after_remote_delete_and_retire() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ToggleLoadBacking {
+            inner: Arc<MemoryFunctionBacking>,
+            fail_load_all: Arc<AtomicBool>,
+        }
+
+        impl FunctionStoreBacking for ToggleLoadBacking {
+            fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
+                if self.fail_load_all.load(Ordering::Acquire) {
+                    return Err(FunctionBackingError::Unavailable("injected outage".into()));
+                }
+                self.inner.load_all()
+            }
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+                self.inner.get(key)
+            }
+            fn cas(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new_value: Option<&[u8]>,
+            ) -> Result<(), FunctionBackingError> {
+                self.inner.cas(key, expected, new_value)
+            }
+        }
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), false);
+        let shared = Arc::new(MemoryFunctionBacking::new());
+        let fail_load_a = Arc::new(AtomicBool::new(false));
+        let backing_a = Arc::new(ToggleLoadBacking {
+            inner: Arc::clone(&shared),
+            fail_load_all: Arc::clone(&fail_load_a),
+        });
+        let front_a = make_test_api_state(log.clone(), backing_a);
+        let front_b = make_test_api_state(log.clone(), shared);
+
+        // Create two functions on front A, scale + admit both so front A populates
+        // `last_samples` and `admission_counters`.
+        for (name, queue_id) in [("gone-fn", 981u64), ("keep-fn", 982u64)] {
+            let create = format!(
+                r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4}}"#
+            );
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req("POST", "/v1/functions", None, &create),
+                    AuthIdentity::Tenant(1),
+                    &front_a,
+                )
+                .status,
+                201
+            );
+            let before_jobs: BTreeSet<JobId> = live_fn_jobs(&log).into_iter().collect();
+            let scale = format!(
+                r#"{{"tenant_id":1,"name":"{name}","revision":1,"desired_replicas":1,"sample":{{"queued":2,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1000}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale),
+                    &front_a,
+                )
+                .status,
+                200
+            );
+            let job = live_fn_jobs(&log)
+                .into_iter()
+                .find(|id| !before_jobs.contains(id))
+                .expect("spawned replica");
+            InProcessWorker::place_now(&log, job);
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        &format!("/v1/functions/{name}/admissions"),
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    &front_a,
+                )
+                .status,
+                200
+            );
+            assert!(front_a.functions.has_admission_counter(1, name, 1));
+            assert!(front_a.functions.has_last_sample(1, name, 1));
+        }
+
+        // Delete `gone-fn` on front B, then sync front A: front A drops `gone-fn` from both maps
+        // while keeping `keep-fn`.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/gone-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        assert!(front_a.functions.poll_now());
+        assert!(
+            !front_a.functions.has_any_admission_counter(1, "gone-fn"),
+            "sync after remote delete must prune admission_counters"
+        );
+        assert!(
+            !front_a.functions.has_any_last_sample(1, "gone-fn"),
+            "sync after remote delete must prune last_samples"
+        );
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 1));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 1));
+
+        // Deploy rev 2 on front B, record sample + admission on rev 2 on front A, then retire
+        // rev 1 on front B and sync front A: rev 1 is pruned while rev 2 stays.
+        let patch_v2 = format!(
+            r#"{{"spec_digest":"{}","queue_object_id":983}}"#,
+            "ee".repeat(32)
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("PATCH", "/v1/functions/keep-fn", None, &patch_v2),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        let scale_v2 = r#"{"tenant_id":1,"name":"keep-fn","revision":2,"desired_replicas":0,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":5,"sampled_at_unix_ms":2000}}"#;
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, scale_v2),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/keep-fn/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 2));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 2));
+
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/keep-fn/revisions/1", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        assert!(front_a.functions.poll_now());
+        assert!(
+            !front_a.functions.has_admission_counter(1, "keep-fn", 1),
+            "sync after remote retire must prune retired revision's admission_counters"
+        );
+        assert!(
+            !front_a.functions.has_last_sample(1, "keep-fn", 1),
+            "sync after remote retire must prune retired revision's last_samples"
+        );
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 2));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 2));
+
+        // A degraded sync (backing unreachable) must NOT prune live entries.
+        fail_load_a.store(true, Ordering::Release);
+        assert!(!front_a.functions.poll_now());
+        assert!(front_a.functions.has_admission_counter(1, "keep-fn", 2));
+        assert!(front_a.functions.has_last_sample(1, "keep-fn", 2));
+    }
+
+    #[test]
+    fn recreating_deleted_function_starts_with_zero_counters_and_no_sample() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), false);
+        let shared = Arc::new(MemoryFunctionBacking::new());
+        let base_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(base_ms));
+
+        let make_front = || {
+            let clock_fn = Arc::clone(&clock);
+            let mut st = Arc::try_unwrap(make_test_api_state(log.clone(), shared.clone()))
+                .ok()
+                .expect("unique test ApiState");
+            st.clock = Some(Arc::new(move || clock_fn.load(Ordering::Acquire)));
+            Arc::new(st)
+        };
+        let front_a = make_front();
+        let front_b = make_front();
+
+        let seed_counters_and_sample = |front: &ApiState, queue_id: u64| {
+            let create = format!(
+                r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+            );
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req("POST", "/v1/functions", None, &create),
+                    AuthIdentity::Tenant(1),
+                    front,
+                )
+                .status,
+                201
+            );
+            let scale_full = format!(
+                r#"{{"tenant_id":1,"name":"reborn-fn","revision":1,"desired_replicas":0,"sample":{{"queued":5,"in_flight":1,"oldest_queued_age_ms":50,"sampled_at_unix_ms":{base_ms}}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_full),
+                    front,
+                )
+                .status,
+                200
+            );
+            // Trigger 1 rejection (429), then lower sample and trigger 1 acceptance (200).
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        "/v1/functions/reborn-fn/admissions",
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    front,
+                )
+                .status,
+                429
+            );
+            let scale_room = format!(
+                r#"{{"tenant_id":1,"name":"reborn-fn","revision":1,"desired_replicas":0,"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":{base_ms}}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_room),
+                    front,
+                )
+                .status,
+                200
+            );
+            let before_jobs: BTreeSet<JobId> = live_fn_jobs(&log).into_iter().collect();
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        "/v1/functions/reborn-fn/admissions",
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    front,
+                )
+                .status,
+                200
+            );
+            let job = live_fn_jobs(&log)
+                .into_iter()
+                .find(|id| !before_jobs.contains(id))
+                .expect("spawned replica");
+            InProcessWorker::place_now(&log, job);
+            assert_eq!(
+                front.functions.get_admission_counters(1, "reborn-fn", 1),
+                (1, 1)
+            );
+            assert!(front.functions.has_last_sample(1, "reborn-fn", 1));
+        };
+
+        let assert_status_clean = |front: &ApiState, label: &str| {
+            let st_resp = dispatch_functions(
+                &test_http_req("GET", "/v1/functions/reborn-fn/status", None, ""),
+                AuthIdentity::Tenant(1),
+                front,
+            );
+            assert_eq!(st_resp.status, 200, "{label}: status must succeed");
+            let json =
+                crate::json::parse_json(std::str::from_utf8(&st_resp.body).unwrap()).unwrap();
+            let rev1 = json
+                .as_object()
+                .unwrap()
+                .get("revisions")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                rev1.get("accepted").and_then(JsonValue::as_u64),
+                Some(0),
+                "{label}: recreated function must start with accepted=0"
+            );
+            assert_eq!(
+                rev1.get("rejected").and_then(JsonValue::as_u64),
+                Some(0),
+                "{label}: recreated function must start with rejected=0"
+            );
+            assert_eq!(
+                rev1.get("queued"),
+                Some(&JsonValue::Null),
+                "{label}: recreated function must start with no sample"
+            );
+            assert_eq!(rev1.get("sampled_at_unix_ms"), Some(&JsonValue::Null));
+            assert!(!front.functions.has_any_admission_counter(1, "reborn-fn"));
+            assert!(!front.functions.has_any_last_sample(1, "reborn-fn"));
+        };
+
+        // Case 1: Deleted on front B, recreated with same name on front A without syncing A first.
+        seed_counters_and_sample(&front_a, 984);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        // Front A has not synced yet, so stale entries are still in memory until `create_entry`.
+        assert!(front_a.functions.has_any_admission_counter(1, "reborn-fn"));
+        assert!(front_a.functions.has_any_last_sample(1, "reborn-fn"));
+        let recreate_a = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":985,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_a),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            201
+        );
+        assert_status_clean(&front_a, "remote delete + local recreate");
+
+        // Case 2: Deleted on front A and recreated on front A.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        seed_counters_and_sample(&front_a, 986);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        let recreate_local = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":987,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_local),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            201
+        );
+        assert_status_clean(&front_a, "local delete + local recreate");
+
+        // Case 3: Deleted and recreated on front B between two syncs of front A.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        seed_counters_and_sample(&front_a, 988);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        let recreate_b = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":989,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_b),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            201
+        );
+        assert!(front_a.functions.poll_now());
+        assert_status_clean(&front_a, "remote delete + remote recreate + sync");
     }
 }
