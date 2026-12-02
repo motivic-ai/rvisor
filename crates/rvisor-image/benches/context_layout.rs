@@ -8,16 +8,24 @@ use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
-use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore, hash_data};
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LeafManifest, LocalDirStore, hash_data,
+};
 use rvisor_image::ImageReader;
 use rvisor_image::context_upload::layout::{ContextLayout, LayoutReceiver};
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadOptions, missing, put_files,
+};
+
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_worker_pager::{
+    PagerBlobStore, PagerClient, PagerClientBlobStore, PagerConfig, PagerDaemon,
+    SandboxRegistration,
 };
 
 const LAYOUTS: [(ContextLayout, &str); 5] = [
@@ -52,6 +60,9 @@ impl Drop for Temp {
 
 #[derive(Clone, Copy, Default)]
 struct Counts {
+    sidecar: u64,
+    sidecar_hits: u64,
+    sidecar_bytes: u64,
     head: u64,
     get: u64,
     range: u64,
@@ -109,6 +120,19 @@ impl BlobStore for Store {
     }
     fn list(&self, _: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         unreachable!("no store listing in workload")
+    }
+}
+
+impl PagerBlobStore for Store {
+    fn get_leaf_manifest_sidecar(&self, id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        self.record(|c| c.sidecar += 1);
+        let manifest = self.inner.get_leaf_manifest_sidecar(id)?;
+        if let Some(m) = &manifest {
+            let mut counts = self.counts.lock().unwrap();
+            counts.sidecar_hits += 1;
+            counts.sidecar_bytes += m.encode().len() as u64;
+        }
+        Ok(manifest)
     }
 }
 
@@ -401,6 +425,7 @@ fn upload(
         get_bytes: before.get_bytes + c.get_bytes,
         range_bytes: before.range_bytes + c.range_bytes,
         put_bytes: before.put_bytes + c.put_bytes,
+        ..Default::default()
     };
     (
         context_id,
@@ -466,11 +491,133 @@ fn read(tree: &Tree, op: &str, store: &Store, id: BlobId) -> Measurement {
     }
 }
 
+// Construct the access orders once per tree. Keep the oracle in memory so checking every
+// returned byte needs no source I/O during a timed read.
+struct PagerWorkload<'a> {
+    tree: &'a Tree,
+    expected: Vec<Vec<u8>>,
+    operations: Vec<(&'static str, Vec<usize>)>,
+}
+
+impl<'a> PagerWorkload<'a> {
+    fn new(tree: &'a Tree) -> Self {
+        let files = &tree.files;
+        let mut sorted: Vec<_> = (0..files.len()).collect();
+        sorted.sort_unstable_by_key(|&i| &files[i].path);
+        let mut shuffled = sorted.clone();
+        let mut state = 1u64;
+        for i in (1..shuffled.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            shuffled.swap(i, (state % (i as u64 + 1)) as usize);
+        }
+        let small = sorted.iter().copied().find(|&i| !files[i].large).unwrap();
+        let parent = |i: usize| files[i].path.rsplit_once('/').unwrap().0;
+        let directory = sorted
+            .iter()
+            .copied()
+            .filter(|&i| parent(i) == parent(small))
+            .collect();
+        let large = sorted.iter().copied().find(|&i| files[i].large);
+        let mut operations = vec![
+            ("whole_path", sorted),
+            ("whole_shuffled", shuffled),
+            ("directory", directory),
+            ("one_small", vec![small]),
+        ];
+        if let Some(i) = large {
+            operations.push(("one_large", vec![i]));
+        }
+        Self {
+            tree,
+            expected: files.iter().map(|f| fs::read(&f.base).unwrap()).collect(),
+            operations,
+        }
+    }
+
+    fn measure(
+        &self,
+        store: &Arc<Store>,
+        id: BlobId,
+        key: (&'static str, &'static str, u64),
+        rep: usize,
+        results: &mut Results,
+    ) {
+        let (layout, tree, ms) = key;
+        for (op, files) in &self.operations {
+            let dir = Temp::new(store.inner.root().parent().unwrap());
+            let mut config = PagerConfig::new(dir.0.join("cache"));
+            // Covers even 20,000 separate tiny files at the default rounded per-job charge.
+            config.max_cache_bytes = 8 << 30;
+            let daemon = PagerDaemon::new(config, store.clone()).unwrap();
+            let job = JobId::new(1, 1);
+            daemon
+                .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+                .unwrap();
+            let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+            let pager = PagerClientBlobStore::new(PagerClient::connect_unix(job, socket).unwrap());
+            for pass in ["cold", "warm"] {
+                store.reset();
+                let before = pager.stats();
+                let cache_before = daemon.cache_stats();
+                let start = Instant::now();
+                let cpu = cpu_us();
+                let reader = ImageReader::load(&pager, &id).unwrap();
+                let mut requested = 0;
+                for &i in files {
+                    let path = &self.tree.files[i].path;
+                    let ino = reader.resolve_path(path).unwrap().unwrap();
+                    let bytes = reader.read_file(&pager, ino).unwrap();
+                    assert!(bytes == self.expected[i], "pager bytes differ for {path}");
+                    requested += self.expected[i].len() as u64;
+                }
+                let cpu = cpu_us() - cpu;
+                let wall = start.elapsed().as_micros() as u64;
+                let c = store.reset();
+                let after = pager.stats();
+                let cache = daemon.cache_stats();
+                assert_eq!(cache.evictions, 0);
+                let fields = [
+                    wall,
+                    cpu,
+                    c.sidecar,
+                    c.sidecar_hits,
+                    c.head,
+                    c.get,
+                    c.range,
+                    c.sidecar_bytes,
+                    c.get_bytes,
+                    c.range_bytes,
+                    cache.upstream_fetches - cache_before.upstream_fetches,
+                    cache.upstream_bytes_fetched - cache_before.upstream_bytes_fetched,
+                    after.pager_resolves - before.pager_resolves,
+                    after.local_span_hits - before.local_span_hits,
+                    after.bytes_read - before.bytes_read,
+                    cache.cached_blobs as u64,
+                    cache.accounted_bytes,
+                    requested,
+                ];
+                println!(
+                    "pager_raw,{layout},{tree},{op},{ms},{rep},{pass},{}",
+                    fields.map(|v| v.to_string()).join(",")
+                );
+                results
+                    .pager_rows
+                    .entry(((layout, tree, op, ms), pass))
+                    .or_default()
+                    .push(fields);
+            }
+        }
+    }
+}
+
 type Key = (&'static str, &'static str, &'static str, u64);
 
 #[derive(Default)]
 struct Results {
     rows: BTreeMap<Key, Vec<[u64; 18]>>,
+    pager_rows: BTreeMap<(Key, &'static str), Vec<[u64; 18]>>,
     ids: HashMap<(&'static str, &'static str, &'static str), BlobId>,
 }
 
@@ -486,19 +633,29 @@ impl Results {
     }
     fn summarize(self) {
         for ((layout, tree, op, ms), rows) in self.rows {
-            assert_eq!(rows.len(), 3);
-            let fields: [String; 18] = std::array::from_fn(|i| {
-                let mut v = [rows[0][i], rows[1][i], rows[2][i]];
-                v.sort_unstable();
-                if v[0] == v[2] {
-                    v[1].to_string()
-                } else {
-                    format!("{}[{}..{}]", v[1], v[0], v[2])
-                }
-            });
-            println!("median,{layout},{tree},{op},{ms},3,{}", fields.join(","));
+            println!("median,{layout},{tree},{op},{ms},3,{}", summary(&rows));
+        }
+        for (((layout, tree, op, ms), pass), rows) in self.pager_rows {
+            println!(
+                "pager_median,{layout},{tree},{op},{ms},3,{pass},{}",
+                summary(&rows)
+            );
         }
     }
+}
+
+fn summary<const N: usize>(rows: &[[u64; N]]) -> String {
+    assert_eq!(rows.len(), 3);
+    let fields: [String; N] = std::array::from_fn(|i| {
+        let mut v = [rows[0][i], rows[1][i], rows[2][i]];
+        v.sort_unstable();
+        if v[0] == v[2] {
+            v[1].to_string()
+        } else {
+            format!("{}[{}..{}]", v[1], v[0], v[2])
+        }
+    });
+    fields.join(",")
 }
 
 fn main() {
@@ -534,6 +691,9 @@ fn main() {
     println!(
         "record,layout,tree,op,latency_ms,rep,wall_us,cpu_us,commit_wall_us,commit_cpu_us,head,get,range,put,get_B,range_B,put_B,commit_head,commit_get,commit_range,commit_put,commit_get_B,commit_range_B,commit_put_B"
     );
+    println!(
+        "pager_record,layout,tree,op,latency_ms,rep,pass,wall_us,cpu_us,sidecar,sidecar_hits,head,get,range,sidecar_B,get_B,range_B,fill,fill_B,resolves,local_span_hits,pager_read_B,cache_blob_files,cache_accounted_B,file_requested_B"
+    );
     let opts = ContextUploadOptions::default();
     let mut cases = vec![
         ("small", false, scale, &[0, 1, 20][..]),
@@ -547,17 +707,18 @@ fn main() {
     }
     for (name, mixed, tree_scale, latencies) in cases {
         let tree = generate(&work.0.join(name), mixed, tree_scale);
+        let pager_workload = PagerWorkload::new(&tree);
         for rep in 0..3 {
             for &latency in latencies {
                 for offset in 0..LAYOUTS.len() {
                     let (layout, label) = LAYOUTS[(offset + rep) % LAYOUTS.len()];
                     let dir = Temp::new(&work.0);
-                    let store = Store {
+                    let store = Arc::new(Store {
                         inner: LocalDirStore::open(&dir.0).unwrap(),
                         latency: Duration::from_millis(latency),
                         counts: Mutex::default(),
-                    };
-                    let mut receiver = LayoutReceiver::new(&store, &opts, layout);
+                    });
+                    let mut receiver = LayoutReceiver::new(store.as_ref(), &opts, layout);
                     for op in ["cold", "unchanged", "small_edit", "mtimes", "middle_edit"] {
                         if !mixed && op == "middle_edit" {
                             continue;
@@ -586,6 +747,13 @@ fn main() {
                                     read(&tree, read_op, &store, id),
                                 );
                             }
+                            pager_workload.measure(
+                                &store,
+                                id,
+                                (label, name, latency),
+                                rep + 1,
+                                &mut results,
+                            );
                         }
                         verify(&tree, op, &store.inner, id);
                     }
