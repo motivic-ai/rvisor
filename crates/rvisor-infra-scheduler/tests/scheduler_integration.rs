@@ -4232,6 +4232,7 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
         failed: Arc<AtomicUsize>,
+        failed_queries: Arc<AtomicUsize>,
         accept: Option<thread::JoinHandle<()>>,
     }
     impl Drop for FailListJobsProxy {
@@ -4285,6 +4286,8 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
     let failed = Arc::new(AtomicUsize::new(0));
     let stop_bg = Arc::clone(&stop);
     let failed_bg = Arc::clone(&failed);
+    let failed_queries = Arc::new(AtomicUsize::new(0));
+    let failed_queries_bg = Arc::clone(&failed_queries);
     let accept = thread::spawn(move || {
         let mut conns = Vec::new();
         while !stop_bg.load(Ordering::Acquire) {
@@ -4296,6 +4299,7 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
                     let stop_c = Arc::clone(&stop_bg);
                     let failed_c = Arc::clone(&failed_bg);
                     let fail_queries_c = Arc::clone(&fail_queries_bg);
+                    let failed_queries_c = Arc::clone(&failed_queries_bg);
                     conns.push(thread::spawn(move || {
                         let Ok(mut backend) = TcpStream::connect(upstream) else {
                             return;
@@ -4315,12 +4319,16 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
                                 }
                                 Err(_) => break,
                             };
-                            if (fault != RestartFault::None
-                                && matches!(msg, ControlMessage::ListJobs))
-                                || (fail_queries_c.load(Ordering::Acquire)
-                                    && matches!(msg, ControlMessage::QueryJob { .. }))
+                            if fault != RestartFault::None
+                                && matches!(msg, ControlMessage::ListJobs)
                             {
                                 failed_c.fetch_add(1, Ordering::AcqRel);
+                                break;
+                            }
+                            if fail_queries_c.load(Ordering::Acquire)
+                                && matches!(msg, ControlMessage::QueryJob { .. })
+                            {
+                                failed_queries_c.fetch_add(1, Ordering::AcqRel);
                                 break;
                             }
                             if write_control_frame(&mut backend, hdr.correlation_id, &msg).is_err()
@@ -4352,6 +4360,7 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
         addr: proxy_addr,
         stop,
         failed: Arc::clone(&failed),
+        failed_queries,
         accept: Some(accept),
     };
 
@@ -4383,9 +4392,19 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
         result: receipt,
     });
     if fault == RestartFault::ListJobsAndQuery {
+        // The scheduler's log client tries a call again once after an I/O error, so the
+        // lookup for this report has failed only when the proxy has dropped two of them.
+        let before = proxy.failed_queries.load(Ordering::Acquire);
         send_frame(&mut w2, &report, 89);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while proxy.failed_queries.load(Ordering::Acquire) < before + 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for both lookups of the job to fail"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(try_read_frame(&mut w2, Duration::from_millis(250)), None);
-        assert!(proxy.failed.load(Ordering::Acquire) > list_failures);
         assert!(shared_log.query_job(job_id).exit.is_none());
         fail_queries.store(false, Ordering::Release);
     }
