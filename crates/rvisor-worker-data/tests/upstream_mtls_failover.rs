@@ -45,10 +45,10 @@ use rvisor_protocol::JobId;
 use rvisor_worker_data::{
     CliParseOutcome, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME,
     DEFAULT_SVID_RELOAD_INTERVAL_MS, RVDT_FLAG_RESPONSE, RVDT_HEADER_LEN, RVDT_MAGIC,
-    RVDT_STATUS_NOT_LEADER, RVDT_VERSION, SocketDataUpstreamRelay, StatusCode, UpstreamDataRelay,
-    UpstreamEndpoint, WorkerDataConfig, WorkerDataDaemon, WorkerDataError,
-    build_data_upstream_client_tls, parse_cli_args, parse_endpoint_list, parse_server_name,
-    run_data_relay_main,
+    RVDT_STATUS_DRAINING, RVDT_STATUS_NOT_LEADER, RVDT_VERSION, SocketDataUpstreamRelay,
+    StatusCode, UpstreamDataRelay, UpstreamEndpoint, WorkerDataConfig, WorkerDataDaemon,
+    WorkerDataError, build_data_upstream_client_tls, parse_cli_args, parse_endpoint_list,
+    parse_server_name, run_data_relay_main,
 };
 
 use warden_data::WardenDataClient;
@@ -899,6 +899,21 @@ fn encode_mock_not_leader_reply(stream_id: u64, opcode: u16, leader_hint: &str) 
     frame
 }
 
+fn encode_mock_draining_reply(stream_id: u64, opcode: u16) -> Vec<u8> {
+    let msg = b"draining";
+    let mut frame = Vec::with_capacity(RVDT_HEADER_LEN + 4 + msg.len());
+    frame.extend_from_slice(&RVDT_MAGIC);
+    frame.extend_from_slice(&RVDT_VERSION.to_le_bytes());
+    frame.extend_from_slice(&(RVDT_FLAG_RESPONSE | FLAG_STREAM_END).to_le_bytes());
+    frame.extend_from_slice(&opcode.to_le_bytes());
+    frame.extend_from_slice(&RVDT_STATUS_DRAINING.to_le_bytes());
+    frame.extend_from_slice(&stream_id.to_le_bytes());
+    frame.extend_from_slice(&(4 + msg.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+    frame.extend_from_slice(msg);
+    frame
+}
+
 fn encode_mock_ok_reply(stream_id: u64, opcode: u16, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(RVDT_HEADER_LEN + payload.len());
     frame.extend_from_slice(&RVDT_MAGIC);
@@ -1302,6 +1317,132 @@ fn a_write_whose_answer_is_lost_is_outcome_unknown_and_one_never_sent_is_not() {
         "{err:?}"
     );
     upstream.join().unwrap();
+}
+
+/// A second endpoint that waits up to a second for a request, answers it with `answer`, and
+/// reports whether one came.
+fn spawn_backup_upstream(answer: Vec<u8>) -> (SocketAddr, thread::JoinHandle<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind backup");
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backup = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let came = read_one_rvdt_request(&mut stream).is_ok();
+                    let _ = stream.write_all(&answer);
+                    return came;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("backup accept: {err}"),
+            }
+        }
+        false
+    });
+    (addr, backup)
+}
+
+fn relay_to_pair(first: SocketAddr, second: SocketAddr) -> SocketDataUpstreamRelay {
+    SocketDataUpstreamRelay::new_cluster(vec![
+        UpstreamEndpoint::Tcp(first.to_string()),
+        UpstreamEndpoint::Tcp(second.to_string()),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn an_unrelated_not_leader_does_not_resend_a_mutation() {
+    let job = JobId::new(0, 1);
+    let add = build_counter_add_frame(1, 7, 1);
+    let opcode = u16::from_le_bytes([add[8], add[9]]);
+    let ok = encode_mock_ok_reply(1, opcode, &1i64.to_le_bytes());
+
+    for (what, stream_id, reply_opcode) in [
+        ("another stream", 99, opcode),
+        ("another opcode", 1, Opcode::Ping as u16),
+    ] {
+        let (backup_addr, backup) = spawn_backup_upstream(ok.clone());
+        let refusal =
+            encode_mock_not_leader_reply(stream_id, reply_opcode, &backup_addr.to_string());
+        let (addr, requests, upstream) = spawn_upstream_answering(refusal);
+
+        let result = relay_to_pair(addr, backup_addr).forward(job, 7, &add);
+        upstream.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{what}");
+        assert!(
+            !backup.join().unwrap(),
+            "{what}: the second endpoint received a copy of the mutation; result={result:?}"
+        );
+        assert!(
+            matches!(result, Err(WorkerDataError::UpstreamOutcomeUnknown(_))),
+            "{what}: {result:?}"
+        );
+    }
+
+    // A read answered for another stream is not handed to the caller as its answer.
+    let (backup_addr, backup) = spawn_backup_upstream(ok);
+    let get = build_dict_get_frame(2, 7, b"k");
+    let get_opcode = u16::from_le_bytes([get[8], get[9]]);
+    let refusal = encode_mock_not_leader_reply(99, get_opcode, &backup_addr.to_string());
+    let (addr, _requests, upstream) = spawn_upstream_answering(refusal);
+    let result = relay_to_pair(addr, backup_addr).forward(job, 7, &get);
+    upstream.join().unwrap();
+    backup.join().unwrap();
+    assert!(
+        matches!(result, Err(WorkerDataError::Protocol(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_drain_notice_resends_a_mutation_and_a_draining_frame_for_another_stream_does_not() {
+    let job = JobId::new(0, 1);
+    let add = build_counter_add_frame(1, 7, 1);
+    let opcode = u16::from_le_bytes([add[8], add[9]]);
+    let ok = encode_mock_ok_reply(1, opcode, &1i64.to_le_bytes());
+
+    // The notice says every request the connection executed was answered: this one did not run.
+    let (backup_addr, backup) = spawn_backup_upstream(ok.clone());
+    let (addr, requests, upstream) =
+        spawn_upstream_answering(encode_mock_draining_reply(0, Opcode::Ping as u16));
+    let reply = relay_to_pair(addr, backup_addr)
+        .forward(job, 7, &add)
+        .expect("resent after the drain notice");
+    upstream.join().unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(
+        backup.join().unwrap(),
+        "the mutation went to the second endpoint"
+    );
+    assert_eq!(reply, ok);
+
+    for (what, stream_id, reply_opcode) in [
+        ("another stream", 99, opcode),
+        ("Ping on another stream", 99, Opcode::Ping as u16),
+        ("stream 0 and not Ping", 0, opcode),
+    ] {
+        let (backup_addr, backup) = spawn_backup_upstream(ok.clone());
+        let (addr, requests, upstream) =
+            spawn_upstream_answering(encode_mock_draining_reply(stream_id, reply_opcode));
+        let result = relay_to_pair(addr, backup_addr).forward(job, 7, &add);
+        upstream.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{what}");
+        assert!(
+            !backup.join().unwrap(),
+            "{what}: the second endpoint received a copy of the mutation; result={result:?}"
+        );
+        assert!(
+            matches!(result, Err(WorkerDataError::UpstreamOutcomeUnknown(_))),
+            "{what}: {result:?}"
+        );
+    }
 }
 
 fn spawn_recording_mtls_data_server(

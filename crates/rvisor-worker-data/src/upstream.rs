@@ -53,6 +53,9 @@ pub const RVDT_STATUS_NOT_LEADER: u16 = 18;
 /// `RVDT` status code `Draining` (payload: `msg: str`; request not applied).
 pub const RVDT_STATUS_DRAINING: u16 = 20;
 
+/// `RVDT` opcode `Ping`, which the unsolicited drain notice carries with stream id `0`.
+const RVDT_OPCODE_PING: u16 = 0x0002;
+
 /// Default per-request socket read/write timeout.
 pub const DEFAULT_UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -573,7 +576,9 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                 conn.write_all_and_flush(payload)
                     .map_err(FrameExchangeError::Io)?;
                 sent = true;
-                read_rvdt_response_frame(&mut conn)
+                let reply = read_rvdt_response_frame(&mut conn)?;
+                check_reply_answers(payload, &reply)?;
+                Ok(reply)
             })();
 
             match io_res {
@@ -642,7 +647,7 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                     drop(conn);
                     if !is_idempotent {
                         return Err(WorkerDataError::UpstreamOutcomeUnknown(format!(
-                            "upstream {} answered opcode 0x{opcode:04x} with a frame that cannot be read: {msg}",
+                            "upstream {} answered opcode 0x{opcode:04x} with a frame that cannot be used: {msg}",
                             self.endpoints[current_idx]
                         )));
                     }
@@ -781,6 +786,25 @@ fn read_rvdt_response_frame(conn: &mut UpstreamConn) -> Result<Vec<u8>, FrameExc
             .map_err(FrameExchangeError::Io)?;
     }
     Ok(frame)
+}
+
+/// A reply answers a request when it carries the request's opcode and stream id. The one frame a
+/// server sends unasked is the drain notice (`Draining`, opcode `Ping`, stream id `0`): every
+/// request it executed on the connection was answered before it, so the outstanding one did not
+/// run. Any other frame says nothing about the request, a refusal included.
+fn check_reply_answers(request: &[u8], reply: &[u8]) -> Result<(), FrameExchangeError> {
+    if reply[8..10] == request[8..10] && reply[12..20] == request[12..20] {
+        return Ok(());
+    }
+    let opcode = u16::from_le_bytes([reply[8], reply[9]]);
+    let status = u16::from_le_bytes([reply[10], reply[11]]);
+    let stream_id = u64::from_le_bytes(reply[12..20].try_into().expect("8 bytes"));
+    if status == RVDT_STATUS_DRAINING && opcode == RVDT_OPCODE_PING && stream_id == 0 {
+        return Ok(());
+    }
+    Err(FrameExchangeError::Protocol(format!(
+        "RVDT response for opcode 0x{opcode:04x} stream {stream_id} (status {status}) does not answer the request"
+    )))
 }
 
 /// Decodes `leader_addr: str` (`len: u32` LE + UTF-8 bytes) from a `NotLeader` response payload.
