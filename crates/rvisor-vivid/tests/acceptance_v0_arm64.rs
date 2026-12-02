@@ -5850,6 +5850,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
 #[test]
 fn restore_checks_machine_view_before_ram() {
     use rvisor_kernel_platform::kvm::machine::MachineMismatch;
+    use sha2::Digest;
 
     if !kvm_available() {
         return;
@@ -5876,6 +5877,8 @@ fn restore_checks_machine_view_before_ram() {
     let host = u64::from_le_bytes(view[first + 8..first + 16].try_into().unwrap());
     let mut changed = state.clone();
     changed[start + first + 8] ^= 1;
+    let digest = sha2::Sha256::digest([&state[..8], &changed[start..end]].concat());
+    changed[12..44].copy_from_slice(&digest);
     let expected = Error::SnapshotMachineMismatch(MachineMismatch::Register {
         id,
         saved: host ^ 1,
