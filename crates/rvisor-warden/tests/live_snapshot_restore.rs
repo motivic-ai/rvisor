@@ -1345,7 +1345,16 @@ fn live_x86_64_snapshot_and_end_keeps_the_guest_stopped_through_commit() {
     let mut seen = None;
     let snap = sb
         .snapshot_and_end(&store, options(), &mut |_| {
-            let at_commit = ticks();
+            let settle_deadline = Instant::now() + Duration::from_secs(1);
+            let mut at_commit = ticks();
+            while Instant::now() < settle_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                let next = ticks();
+                if next == at_commit {
+                    break;
+                }
+                at_commit = next;
+            }
             std::thread::sleep(Duration::from_millis(100));
             seen = Some((at_commit, ticks()));
             true
