@@ -1,7 +1,7 @@
 # Multi-host request: `rvisor-infra-data` Raft vs NATS JetStream R3
 
 Everything below the line is the request for the orchestrator, ready to paste into an issue under
-the poster's own first line. The harness is [`tests/multihost.rs`](tests/multihost.rs). The same
+the poster's own first line. The harness is [`benches/multihost.rs`](benches/multihost.rs). The same
 driver run on one WSL2 host over loopback is in [`BENCHMARKS.md`](BENCHMARKS.md) ("Multi-Host
 Harness: Loopback Baseline").
 
@@ -137,7 +137,7 @@ cd rvisor || { echo "step=cd exit=1"; exit 1; }
 C=$(git rev-parse HEAD); [ "$C" = "$REF" ]; rc=$?; echo "step=commit exit=$rc commit=$C"; [ $rc = 0 ] || exit 1
 export RVISOR_BENCH_COMMIT=$C
 step toolchain timeout 600 rustup toolchain install || exit 1
-step build timeout 2400 cargo test --release -p rvisor-infra-data --test multihost --no-run || exit 1
+step build timeout 2400 cargo bench -p rvisor-infra-data --bench multihost --no-run || exit 1
 
 if [ "$ROLE" = node ] && [ "$NATS" != 2.10.7 ]; then
   U=https://github.com/nats-io/nats-server/releases/download/v$NATS
@@ -149,7 +149,7 @@ uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2; rustc --ver
 "${RVISOR_NATS_SERVER:-nats-server}" --version
 [ "$ROLE" = node ] && { lsblk -d -o NAME,MODEL,SIZE,ROTA; findmnt -T "$DIR"; }
 
-T=(cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture)
+T=(cargo bench -p rvisor-infra-data --bench multihost --)
 fail=0
 if [ "$ROLE" = node ]; then
   rm -rf "$DIR/rvisor-bench"

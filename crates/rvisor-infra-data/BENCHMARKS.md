@@ -1,5 +1,31 @@
 # `rvisor-infra-data` Benchmarks
 
+> **Benchmark commands changed after `f725b5fc` (#1451).** Historical records below keep the exact
+> `cargo test --release ... -- --ignored` commands they were run with. Every benchmark in this crate
+> is now a `[[bench]]` (`harness = false`) target under `benches/`, invoked with
+> `cargo bench -p rvisor-infra-data --bench <target> [-- <case>]` (omitting `<case>` runs the cases
+> that need nothing outside the local machine and prints any skipped cases and why).
+>
+> `cargo bench` builds with the `bench` profile. Neither the workspace root `Cargo.toml` nor
+> `.cargo/config.toml` overrides `[profile.release]` or `[profile.bench]`, so both use Cargo's
+> built-in defaults (`opt-level = 3`, `debug = false`, `debug-assertions = false`,
+> `overflow-checks = false`, `lto = false`, `codegen-units = 16`, `panic = "unwind"`). The only
+> build difference is that `cargo bench` compiles `[[bench]]` targets without `#[cfg(test)]` and
+> runs the binary directly (`harness = false`) instead of through `libtest`.
+>
+> | Old command (through `f725b5fc`) | New command |
+> |---|---|
+> | `cargo test --release -p rvisor-infra-data --test bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench loopback [-- <case>]` (`bench_tcp_loopback_scoreboard`, `bench_queue_max_wait`) |
+> | `cargo test --release -p rvisor-infra-data --test comparator_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench comparator [-- <case>]` (`bench_1_dict_vs_valkey`, `bench_2_counter_vs_valkey`, `bench_3_lock_vs_valkey`, `bench_4_ring_and_queue_vs_nats`, `bench_5_durable_writes`, `bench_5_commit_counters`) |
+> | `cargo test --release -p rvisor-infra-data --test mtls_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench mtls [-- <case>]` (`mtls_vs_plaintext_workloads`, `mtls_vs_plaintext_connection_scaling`) |
+> | `cargo test --release -p rvisor-infra-data --test multiraft_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench multiraft [-- bench_multiraft_1_vs_16_shards_durable]` |
+> | `cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench raft_rss [-- bench_3node_raft_ring_append_rss_and_compaction]` |
+> | `cargo test --release -p rvisor-infra-data --test replication_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench replication [-- <case>]` (`bench_3node_raft`, `bench_3node_raft_leader_reads_lease_vs_read_index`) |
+> | `cargo test --release -p rvisor-infra-data --test rvrp_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench rvrp [-- <case>]` (`rvdt_vs_rvrp_same_run`, `rvdt_vs_rvrp_fanout_scaling`, `rvdt_vs_rvrp_longpoll_stages`) |
+> | `cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture <role>` | `cargo bench -p rvisor-infra-data --bench multihost -- <role>` (`multihost_local`, `multihost_node`, `multihost_driver`) |
+> | `cargo test --release -p rvisor-infra-data --test raft_peer_mtls bench_raft_3node_plaintext_vs_full_mtls -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench raft_peer_mtls [-- bench_raft_3node_plaintext_vs_full_mtls]` |
+> | `cargo test --release -p rvisor-infra-data --test shutdown bench_leader_sigterm_vs_sigkill_gap -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench shutdown [-- bench_leader_sigterm_vs_sigkill_gap]` |
+
 ## `RVDT` v1 server vs `RVRP` v2 (`rvisor_rpc::RvrpServer`) — roadmap decision 4
 
 **Decision: stay on `RVDT` v1.** `RvrpServer` with the PR #231 hooks was not shown level with the

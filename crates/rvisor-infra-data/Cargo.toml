@@ -30,3 +30,43 @@ workspace = true
 [[bench]]
 name = "dict_scan"
 harness = false
+
+[[bench]]
+name = "loopback"
+harness = false
+
+[[bench]]
+name = "comparator"
+harness = false
+
+[[bench]]
+name = "mtls"
+harness = false
+
+[[bench]]
+name = "multihost"
+harness = false
+
+[[bench]]
+name = "multiraft"
+harness = false
+
+[[bench]]
+name = "raft_peer_mtls"
+harness = false
+
+[[bench]]
+name = "raft_rss"
+harness = false
+
+[[bench]]
+name = "replication"
+harness = false
+
+[[bench]]
+name = "rvrp"
+harness = false
+
+[[bench]]
+name = "shutdown"
+harness = false

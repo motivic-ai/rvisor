@@ -2,9 +2,9 @@
 
 //! Plaintext TCP vs mTLS 1.3 (`rvisor-infra-svid`) benchmark for `rvisor-infra-data`.
 //!
-//! Run explicitly in release mode:
+//! Run explicitly in optimised (`bench`) mode:
 //! ```sh
-//! cargo test --release -p rvisor-infra-data --test mtls_bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-infra-data --bench mtls
 //! ```
 
 use std::net::SocketAddr;
@@ -474,8 +474,6 @@ fn run_ring_append_case(mode: TransportMode, fixture: &MtlsFixture) -> WorkloadS
     }
 }
 
-#[test]
-#[ignore = "benchmark: run explicitly with --release -- --ignored --nocapture --test-threads=1"]
 fn mtls_vs_plaintext_workloads() {
     let trials = trials_from_env();
     let fixture = MtlsFixture::new();
@@ -706,8 +704,6 @@ fn run_scaling_tier(
     }
 }
 
-#[test]
-#[ignore = "benchmark: run explicitly with --release -- --ignored --nocapture --test-threads=1"]
 fn mtls_vs_plaintext_connection_scaling() {
     let trials = trials_from_env();
     let fixture = MtlsFixture::new();
@@ -802,5 +798,29 @@ fn mtls_vs_plaintext_connection_scaling() {
             "  summary {tier}c mTLS : {:.0}-{:.0} ops/s  hs_p50={:.1}-{:.1}us  rss_delta={:+.1}..{:+.1}MiB  ratio {:.2}-{:.2} (med {:.2})",
             mmin, mmax, mhs_min, mhs_max, mrss_min, mrss_max, rmin, rmax, rmed
         );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    match args.as_slice() {
+        [] => {
+            mtls_vs_plaintext_workloads();
+            mtls_vs_plaintext_connection_scaling();
+        }
+        [case] if case == "mtls_vs_plaintext_workloads" => mtls_vs_plaintext_workloads(),
+        [case] if case == "mtls_vs_plaintext_connection_scaling" => {
+            mtls_vs_plaintext_connection_scaling();
+        }
+        _ => {
+            eprintln!(
+                "unknown mtls bench argument: {}\nvalid cases: mtls_vs_plaintext_workloads, mtls_vs_plaintext_connection_scaling",
+                args.join(" ")
+            );
+            std::process::exit(1);
+        }
     }
 }
