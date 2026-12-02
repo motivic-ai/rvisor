@@ -603,6 +603,12 @@ where
     });
 
     mapping.install_watch(&inner, |base| {
+        if merged
+            .iter()
+            .any(|&(off, len)| mapping.holds_piece(off as usize, (off + len) as usize))
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
         for &(off, len) in &merged {
             uffdio_register(inner.uffd.as_raw_fd(), base + off as usize, len as usize)?;
         }
