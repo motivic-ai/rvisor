@@ -158,6 +158,10 @@ struct AttachedSandbox {
     pump: WardenShmNicPump,
 }
 
+/// Every sandbox of these tests is in one mesh: a job's home network is its own, so two of
+/// them reach each other only through a mesh both are in.
+const TEST_MESH: u64 = rvisor_protocol::MESH_ID_BIT | 1;
+
 fn attach_live_sandbox(
     net: &WorkerNet,
     tmp: &Path,
@@ -178,6 +182,8 @@ fn attach_live_sandbox(
     net.attach(
         job_id,
         None,
+        0,
+        [TEST_MESH, 0, 0, 0],
         epoch,
         lease_deadline,
         &sock_path,
