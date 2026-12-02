@@ -152,7 +152,7 @@ impl VividArch for X86_64 {
     const MAX_VCPUS: u8 = MAX_VCPUS;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
     const DEVICE_MEMORY_END: u64 = u64::MAX;
-    const SNAPSHOT_MAGIC: &'static [u8; 8] = b"RVVMDX64";
+    const SNAPSHOT_MAGIC: &'static [u8; 8] = crate::snapshot::X86_64_MAGIC;
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         ram_regions(ram_bytes)

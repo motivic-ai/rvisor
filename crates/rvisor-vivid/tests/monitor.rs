@@ -135,17 +135,29 @@ mod x86_64_linux {
     }
 
     /// Checks a probe's exit status, its line and its reasons, and returns the reason for `kvm`
-    /// and for `userfaultfd`: `None` where the line says 1. Lines on standard error that are not
-    /// the monitor's (a loader's warning) are passed over.
-    fn probe_report(context: &str, run: (ExitStatus, String, String)) -> [Option<String>; 2] {
+    /// and for `userfaultfd` (`None` where the line says 1) and the line's `view`, which is
+    /// there exactly when the line says `kvm=1`. Lines on standard error that are not the
+    /// monitor's (a loader's warning) are passed over.
+    fn probe_report(
+        context: &str,
+        run: (ExitStatus, String, String),
+    ) -> ([Option<String>; 2], Option<String>) {
         let (status, stdout, stderr) = run;
         assert_eq!(status.code(), Some(0), "{context}: {stderr}");
-        let bits = stdout
+        let fields = stdout
             .strip_prefix("kvm=")
-            .and_then(|rest| rest.strip_suffix(" arch=x86_64\n"))
-            .and_then(|rest| rest.split_once(" userfaultfd="));
-        let Some((kvm, userfaultfd)) = bits else {
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .and_then(|rest| rest.split_once(" userfaultfd="))
+            .and_then(|(kvm, rest)| Some((kvm, rest.split_once(" arch=x86_64")?)));
+        let Some((kvm, (userfaultfd, rest))) = fields else {
             panic!("{context}: {stdout:?}")
+        };
+        let hex =
+            |view: &str| view.len() == 64 && view.bytes().all(|b| b"0123456789abcdef".contains(&b));
+        let view = match (kvm, rest.strip_prefix(" view=")) {
+            ("1", Some(view)) if hex(view) => Some(view.to_owned()),
+            ("0", None) if rest.is_empty() => None,
+            _ => panic!("{context}: {stdout:?}"),
         };
         let mut reasons = stderr
             .lines()
@@ -159,21 +171,27 @@ mod x86_64_linux {
             _ => panic!("{context}: {stdout:?}"),
         });
         assert_eq!(reasons.next(), None, "{context}: {stderr}");
-        report
+        (report, view)
     }
 
-    /// The binary's line says what the two library probes say in this process.
+    /// The binary's line says what the two library probes say in this process, the view's
+    /// digest included.
     #[test]
     fn probe_reports_host_capabilities() {
-        let expected = [probe_kvm().is_ok(), probe_userfaultfd().is_ok()];
+        let kvm = probe_kvm();
+        let expected = [kvm.is_ok(), probe_userfaultfd().is_ok()];
         let run =
             ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-        let report = probe_report("host", run);
+        let (report, view) = probe_report("host", run);
         assert_eq!(
             report.each_ref().map(Option::is_none),
             expected,
             "{report:?}"
         );
+        let digest = kvm
+            .ok()
+            .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        assert_eq!(view, digest);
     }
 
     /// A probe that runs out of descriptors says `kvm=0` and gives errno 24 as the reason,
@@ -185,7 +203,8 @@ mod x86_64_linux {
     fn probe_says_kvm_0_when_it_runs_out_of_descriptors() {
         let run =
             ChildGuard::spawn(&["--probe"]).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-        if let [Some(reason), _] = probe_report("no limit", run) {
+        let (report, view) = probe_report("no limit", run);
+        if let [Some(reason), _] = report {
             eprintln!("skipping the descriptor limits: this host builds no machine ({reason})");
             return;
         }
@@ -204,8 +223,12 @@ mod x86_64_linux {
                 .expect("spawn sh");
             let run = ChildGuard { child: Some(child) }
                 .wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-            match &probe_report(&format!("limit {limit}"), run)[0] {
-                None => assert!(limit > 5, "a machine built with {} descriptors", limit - 3),
+            let (report, limited_view) = probe_report(&format!("limit {limit}"), run);
+            match &report[0] {
+                None => {
+                    assert!(limit > 5, "a machine built with {} descriptors", limit - 3);
+                    assert_eq!(limited_view, view, "limit {limit}");
+                }
                 Some(reason) => assert!(reason.contains("errno 24"), "limit {limit}: {reason}"),
             }
         }
