@@ -3,11 +3,12 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+use rustix::fs::{FileType, Mode, OFlags, fstat, makedev, open};
 use rustix::io::Errno;
 use rustix::mount::{MountFlags, mount, mount_move};
 use rustix::process::{WaitOptions, chroot, wait};
@@ -28,16 +29,30 @@ struct Boot<'a> {
 fn words(cmdline: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut quoted = false;
     cmdline
+        .strip_suffix('\n')
+        .unwrap_or(cmdline)
         .split(move |c: char| {
             quoted ^= c == '"';
-            !quoted && c.is_ascii_whitespace()
+            !quoted && (c.is_ascii_whitespace() || c == '\x0b')
         })
         .filter(|word| !word.is_empty())
         .map(|word| {
+            let quoted_word = word.starts_with('"');
             let word = word.strip_prefix('"').unwrap_or(word);
-            let (key, value) = word.split_once('=').unwrap_or((word, ""));
-            let value = value.strip_prefix('"').unwrap_or(value);
-            (key, value.strip_suffix('"').unwrap_or(value))
+            let equals = word.match_indices('=').find(|&(i, _)| i != 0);
+            let word = if quoted_word || equals.is_some_and(|(i, _)| word[i + 1..].starts_with('"'))
+            {
+                word.strip_suffix('"').unwrap_or(word)
+            } else {
+                word
+            };
+            match equals {
+                Some((i, _)) => {
+                    let value = &word[i + 1..];
+                    (&word[..i], value.strip_prefix('"').unwrap_or(value))
+                }
+                None => (word, ""),
+            }
         })
 }
 
@@ -79,23 +94,22 @@ fn step<T, E: std::fmt::Display>(
     result.map_err(|err| format!("{name}: {path}: {err}"))
 }
 
-// These are direct children of a known root. Never follow an image symlink
-// when moving a mount into the image.
-fn directory(path: &str) -> Result<(), String> {
+fn require_directory(path: &str) -> Result<(), String> {
+    if step("mountpoint", path, fs::symlink_metadata(path))?.is_dir() {
+        Ok(())
+    } else {
+        Err(format!("mountpoint: {path}: expected a directory"))
+    }
+}
+
+fn create_directory(path: &str) -> Result<(), String> {
     match fs::create_dir(path) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if step("stat", path, fs::symlink_metadata(path))?.is_dir() {
-                Ok(())
-            } else {
-                Err(format!("mkdir: {path}: expected a directory"))
-            }
-        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => require_directory(path),
         result => step("mkdir", path, result),
     }
 }
 
 fn mount_if_missing(path: &str, kind: &str) -> Result<(), String> {
-    directory(path)?;
     let mounted = if path == "/proc" {
         step("statfs", path, rustix::fs::statfs(path))?.f_type == rustix::fs::PROC_SUPER_MAGIC
     } else {
@@ -116,7 +130,7 @@ fn mount_if_missing(path: &str, kind: &str) -> Result<(), String> {
 
 fn mount_disks(lower: &str, upper: &str, lower_opts: &str) -> Result<(), String> {
     for path in ["/lower", "/upper", "/newroot"] {
-        directory(path)?;
+        create_directory(path)?;
     }
     let opts = step("lower options", lower, CString::new(lower_opts))?;
     step(
@@ -138,6 +152,8 @@ fn mount_disks(lower: &str, upper: &str, lower_opts: &str) -> Result<(), String>
 }
 
 fn mount_overlay(extra: &str) -> Result<(), String> {
+    require_directory("/upper/upper")?;
+    require_directory("/upper/work")?;
     let mut options = String::from("lowerdir=/lower,upperdir=/upper/upper,workdir=/upper/work");
     if !extra.is_empty() {
         options.push(',');
@@ -166,7 +182,7 @@ fn switch_root() -> Result<(), String> {
         && step("readlink", "/proc/self/exe", std::env::current_exe())? == Path::new("/init");
     for path in ["/dev", "/proc", "/sys"] {
         let dest = format!("/newroot{path}");
-        directory(&dest)?;
+        require_directory(&dest)?;
         step("move mount", &dest, mount_move(path, dest.as_str()))?;
     }
     if unpacked {
@@ -185,6 +201,7 @@ fn switch_root() -> Result<(), String> {
 
 fn start(config: AgentConfig) -> Result<(), String> {
     for (path, kind) in [("/proc", "proc"), ("/sys", "sysfs"), ("/dev", "devtmpfs")] {
+        create_directory(path)?;
         mount_if_missing(path, kind)?;
     }
     let path = "/proc/cmdline";
@@ -194,6 +211,9 @@ fn start(config: AgentConfig) -> Result<(), String> {
         mount_disks(lower, upper, boot.lower_opts)?;
         mount_overlay(boot.overlay_opts)?;
         switch_root()?;
+        require_directory("/run")?;
+    } else {
+        create_directory("/run")?;
     }
     mount_if_missing("/run", "tmpfs")?;
     let device = boot.agent.to_owned();
@@ -218,19 +238,31 @@ fn start(config: AgentConfig) -> Result<(), String> {
     }
 }
 
+fn is_console(fd: impl AsFd) -> bool {
+    fstat(fd).is_ok_and(|s| {
+        FileType::from_raw_mode(s.st_mode) == FileType::CharacterDevice
+            && s.st_rdev == makedev(5, 1)
+    })
+}
+
+fn open_console(path: &Path) -> Option<File> {
+    let fd = open(
+        path,
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    is_console(&fd).then(|| File::from(fd))
+}
+
 fn power_off(error: Option<&str>) -> ! {
     if let Some(error) = error {
         let line = format!("rvisor-init: {error}");
         let logged = writeln!(io::stderr(), "{line}").is_ok();
-        if let Ok(mut console) = File::options().write(true).open("/dev/console") {
-            let same = console
-                .metadata()
-                .ok()
-                .zip(rustix::fs::fstat(io::stderr()).ok())
-                .is_some_and(|(c, s)| c.rdev() != 0 && c.rdev() == s.st_rdev);
-            if !logged || !same {
-                let _ = writeln!(console, "{line}");
-            }
+        if !(logged && is_console(io::stderr()))
+            && let Some(mut console) = open_console(Path::new("/dev/console"))
+        {
+            let _ = writeln!(console, "{line}");
         }
     }
     rustix::fs::sync();
@@ -249,6 +281,23 @@ pub fn run(config: AgentConfig) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("rvisor-init-{label}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn cmdline_disks_options_and_override() {
@@ -295,6 +344,39 @@ mod tests {
     }
 
     #[test]
+    fn cmdline_keeps_quotes_embedded_in_a_value() {
+        for value in [r#"/dev/a"b""#, r#"/dev/a"b c""#] {
+            let cmdline = format!("rvisor.agent={value} quiet");
+            assert_eq!(parse(&cmdline).unwrap().agent, value);
+        }
+        assert_eq!(parse(r#""rvisor.agent="ab"""#).unwrap().agent, "ab\"");
+    }
+
+    #[test]
+    fn cmdline_whole_quoted_key_needs_a_device() {
+        assert_eq!(
+            parse(r#""rvisor.agent""#).unwrap_err(),
+            "rvisor.agent needs a device"
+        );
+    }
+
+    #[test]
+    fn cmdline_equals_at_the_start_is_part_of_the_key() {
+        assert_eq!(
+            words("=a=b\x0b=x").collect::<Vec<_>>(),
+            [("=a", "b"), ("=x", "")]
+        );
+    }
+
+    #[test]
+    fn cmdline_unclosed_quote_excludes_the_record_newline() {
+        assert_eq!(
+            parse("rvisor.agent=\"/dev/a b \n").unwrap().agent,
+            "/dev/a b "
+        );
+    }
+
+    #[test]
     fn cmdline_rejects_partial_disks_and_empty_devices() {
         for words in [
             "rvisor.lower=/dev/a",
@@ -305,5 +387,45 @@ mod tests {
         ] {
             assert!(parse(words).is_err(), "{words}");
         }
+    }
+
+    #[test]
+    fn mountpoint_requires_an_existing_directory() {
+        let tmp = TempDir::new("mountpoint");
+        let path = tmp.0.join("upper");
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            require_directory(path),
+            Err(format!("mountpoint: {path}: {}", Errno::NOENT))
+        );
+        fs::write(path, "").unwrap();
+        let expected = Err(format!("mountpoint: {path}: expected a directory"));
+        assert_eq!(require_directory(path), expected);
+        fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(&tmp.0, path).unwrap();
+        assert_eq!(require_directory(path), expected);
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+        assert_eq!(require_directory(path), Ok(()));
+    }
+
+    #[test]
+    fn console_skips_a_file_and_a_fifo_without_a_reader() {
+        let tmp = TempDir::new("console");
+        let path = tmp.0.join("console");
+        fs::write(&path, "").unwrap();
+        assert!(open_console(&path).is_none());
+        assert!(open_console(Path::new("/dev/null")).is_none());
+        fs::remove_file(&path).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| tx.send(open_console(&path).is_none()).unwrap());
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            // Release a blocking open before joining the thread on a regression.
+            let _reader = open(&path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap();
+            writer.join().unwrap();
+            assert_eq!(result, Ok(true));
+        });
     }
 }

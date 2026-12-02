@@ -297,6 +297,21 @@ fn pid_one_mounts_its_root_and_reaps_orphans() {
 }
 
 #[test]
+fn pid_one_serves_with_kernel_supplied_arguments() {
+    let Some((_tmp, mut machine, socket)) =
+        boot("init=/sbin/rvisor-vivid-agent rvisor.agent=/dev/hvc1 -- maintenance")
+    else {
+        return;
+    };
+    let mut client = hello(&machine, socket);
+    assert_eq!(
+        client.exec(command(&["/bin/true"])).unwrap(),
+        exited(0, b"", b"")
+    );
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+}
+
+#[test]
 fn pid_one_reports_the_failed_mount_and_halts() {
     let Some((_tmp, mut machine, _socket)) = boot(
         "console=ttyS0 console=hvc0 init=/sbin/rvisor-vivid-agent rvisor.lower=/dev/does-not-exist rvisor.upper=/dev/vda",
@@ -304,17 +319,19 @@ fn pid_one_reports_the_failed_mount_and_halts() {
         return;
     };
     assert!(
-        machine.wait_console(
-            b"rvisor-init: mount lower: /dev/does-not-exist:",
-            Instant::now() + WAIT
-        ),
-        "{}",
-        String::from_utf8_lossy(&machine.console_output().snapshot())
-    );
-    assert!(
         machine.wait_serial(b"System halted", Instant::now() + WAIT),
         "{}",
         String::from_utf8_lossy(&machine.serial_output().snapshot())
+    );
+    let output = machine.console_output().snapshot();
+    let console = String::from_utf8_lossy(&output);
+    assert_eq!(
+        console
+            .lines()
+            .filter(|line| line.starts_with("rvisor-init:"))
+            .collect::<Vec<_>>(),
+        ["rvisor-init: mount lower: /dev/does-not-exist: No such file or directory (os error 2)"],
+        "{console}"
     );
     // Without ACPI this kernel halts in the guest. Only the embedder ends the machine.
     assert_eq!(

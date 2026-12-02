@@ -15,13 +15,15 @@ fn main() {
     const USAGE: &str =
         "Usage: rvisor-vivid-agent [--stdio | --channel <path> | -V | --version | -h | --help]";
 
-    let args: Vec<_> = env::args_os().skip(1).collect();
     let config = AgentConfig {
         events_path: Some(Path::new(DEFAULT_GUEST_DIR).join("events")),
         ..AgentConfig::default()
     };
+    if process::id() == 1 {
+        rvisor_guest::vivid_init::run(config);
+    }
+    let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] if process::id() == 1 => rvisor_guest::vivid_init::run(config),
         [flag] if flag == "--stdio" => {
             if let Err(err) = serve(io::stdin(), io::stdout(), config) {
                 eprintln!("error: {err}");
