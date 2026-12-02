@@ -28,6 +28,10 @@ name = "job_disk"
 harness = false
 
 [[bench]]
+name = "fill_unit"
+harness = false
+
+[[bench]]
 name = "lazy_disk"
 harness = false
 
