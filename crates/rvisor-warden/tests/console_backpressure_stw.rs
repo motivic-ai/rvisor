@@ -64,8 +64,12 @@ use std::time::{Duration, Instant};
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 0o4000;
+const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 const POLLOUT: i16 = 0x0004;
+const EPOLL_CTL_ADD: c_int = 1;
+const EPOLLOUT: u32 = 0x0004;
+const EPOLLET: u32 = 1 << 31;
 const SIGKILL: c_int = 9;
 const WNOHANG: c_int = 1;
 
@@ -76,14 +80,68 @@ struct PollFd {
     revents: i16,
 }
 
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
 unsafe extern "C" {
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    fn epoll_create1(flags: c_int) -> c_int;
+    fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
+    fn epoll_wait(epfd: c_int, events: *mut EpollEvent, maxevents: c_int, timeout: c_int) -> c_int;
     fn fork() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
+}
+
+fn with_parked_signal<T>(f: impl FnOnce() -> T) -> T {
+    let waiter_ready = Arc::new(AtomicBool::new(false));
+    let parking = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let wr = Arc::clone(&waiter_ready);
+    let pk = Arc::clone(&parking);
+    let dn = Arc::clone(&done);
+    let waiter = thread::spawn(move || {
+        wr.store(true, Ordering::Release);
+        while !pk.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(50));
+        let dn2 = Arc::clone(&dn);
+        let marker = thread::spawn(move || {
+            while !dn2.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let _ = marker.join();
+    });
+    while !waiter_ready.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    parking.store(true, Ordering::Release);
+    let out = f();
+    done.store(true, Ordering::Release);
+    let _ = waiter.join();
+    out
+}
+
+fn write_once_blocking(fd: c_int, buf: &[u8]) -> isize {
+    loop {
+        let n = unsafe { write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if e == EINTR {
+                continue;
+            }
+        }
+        return n;
+    }
 }
 
 fn write_all_fd(fd: c_int, mut buf: &[u8]) {
@@ -258,27 +316,150 @@ fn main() {
             }
         }
         "pollout" => {
-            let (written, err) = fill_nonblock_fd1();
+            set_nonblock(1, true);
+            let chunk = [b'N'; 4096];
+            let mut written = 0usize;
+            let mut err = 0i32;
             let mut pfd = PollFd {
                 fd: 1,
                 events: POLLOUT,
                 revents: 0,
             };
-            let t0 = Instant::now();
-            let first_ret = unsafe { poll(&mut pfd, 1, 150) };
-            let first_ms = t0.elapsed().as_millis();
-            let first_revents = pfd.revents;
+            let mut first_ret = -1;
+            let mut first_ms = 0u128;
+            let mut first_revents = 0i16;
+            for _ in 0..64 {
+                for _ in 0..1024 {
+                    let n = unsafe { write(1, chunk.as_ptr().cast(), chunk.len()) };
+                    if n > 0 {
+                        written += n as usize;
+                    } else {
+                        err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        break;
+                    }
+                }
+                pfd.revents = 0;
+                let t0 = Instant::now();
+                first_ret = unsafe { poll(&mut pfd, 1, 150) };
+                first_ms = t0.elapsed().as_millis();
+                first_revents = pfd.revents;
+                if first_ret == 0 {
+                    break;
+                }
+            }
 
-            pfd.revents = 0;
-            let second_ret = unsafe { poll(&mut pfd, 1, 5000) };
-            let second_revents = pfd.revents;
+            let (second_ret, second_revents, second_ms) = with_parked_signal(|| {
+                pfd.revents = 0;
+                let t1 = Instant::now();
+                let r = unsafe { poll(&mut pfd, 1, 5000) };
+                (r, pfd.revents, t1.elapsed().as_millis())
+            });
 
             let probe = b"\nPOLLOUT_OK\n";
             let write_after = unsafe { write(1, probe.as_ptr().cast(), probe.len()) };
 
             set_nonblock(1, false);
             let summary = format!(
-                "POLLOUT written={written} err={err} first_ret={first_ret} first_ms={first_ms} first_revents={first_revents} second_ret={second_ret} second_revents={second_revents} write_after={write_after}\n"
+                "POLLOUT written={written} err={err} first_ret={first_ret} first_ms={first_ms} first_revents={first_revents} second_ret={second_ret} second_ms={second_ms} second_revents={second_revents} write_after={write_after}\n"
+            );
+            write_all_fd1(summary.as_bytes());
+        }
+        "epollet" => {
+            set_nonblock(1, true);
+            let epfd = unsafe { epoll_create1(0) };
+            assert!(epfd >= 0, "epoll_create1 failed");
+            let mut reg = EpollEvent {
+                events: EPOLLOUT | EPOLLET,
+                data: 1,
+            };
+            let rc = unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, 1, &mut reg) };
+            assert_eq!(rc, 0, "epoll_ctl ADD failed");
+
+            let mut ev = EpollEvent { events: 0, data: 0 };
+            let init_ret = unsafe { epoll_wait(epfd, &mut ev, 1, 1000) };
+
+            let big = vec![b'E'; 131_072];
+            let mut written = 0usize;
+            let mut short_writes = 0usize;
+            let mut saw_eagain = false;
+            let mut first_ret = -1;
+            let mut first_ms = 0u128;
+            for _ in 0..64 {
+                let n = unsafe { write(1, big.as_ptr().cast(), big.len()) };
+                if n > 0 {
+                    written += n as usize;
+                    if (n as usize) < big.len() {
+                        short_writes += 1;
+                    }
+                } else {
+                    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if e == EAGAIN {
+                        saw_eagain = true;
+                    }
+                }
+                ev = EpollEvent { events: 0, data: 0 };
+                let t0 = Instant::now();
+                first_ret = unsafe { epoll_wait(epfd, &mut ev, 1, 150) };
+                first_ms = t0.elapsed().as_millis();
+                if first_ret == 0 {
+                    break;
+                }
+            }
+
+            let (second_ret, second_events, second_ms) = with_parked_signal(|| {
+                let mut ev2 = EpollEvent { events: 0, data: 0 };
+                let t1 = Instant::now();
+                let r = unsafe { epoll_wait(epfd, &mut ev2, 1, 5000) };
+                let events = ev2.events;
+                (r, events, t1.elapsed().as_millis())
+            });
+
+            let probe = b"\nEPOLLET_OK\n";
+            let write_after = unsafe { write(1, probe.as_ptr().cast(), probe.len()) };
+
+            set_nonblock(1, false);
+            let summary = format!(
+                "EPOLLET init_ret={init_ret} written={written} short_writes={short_writes} saw_eagain={saw_eagain} first_ret={first_ret} first_ms={first_ms} second_ret={second_ret} second_ms={second_ms} second_events={second_events} write_after={write_after}\n"
+            );
+            write_all_fd1(summary.as_bytes());
+        }
+        "stop_flush" => {
+            let mut payload = Vec::with_capacity(224 * 1024 + 64);
+            for i in 0..3584usize {
+                let line = format!("STP {i:04} {:054}\n", i);
+                payload.extend_from_slice(line.as_bytes());
+            }
+            let total = payload.len() + "STOP_FLUSH_DONE total=00000000\n".len();
+            let footer = format!("STOP_FLUSH_DONE total={total:08}\n");
+            payload.extend_from_slice(footer.as_bytes());
+            assert_eq!(payload.len(), total);
+            write_all_fd1(&payload);
+
+            let _marker = thread::spawn(|| loop {
+                thread::sleep(Duration::from_secs(60));
+            });
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+        "blocking_large" => {
+            let prime = [b'P'; 4096];
+            for _ in 0..48 {
+                write_all_fd1(&prime);
+            }
+            let pad16k = [b'p'; 16_384];
+            let buf60k = vec![b'B'; 60_000];
+            let buf200k = vec![b'L'; 200_000];
+            let mut r60 = [0isize; 3];
+            for slot in &mut r60 {
+                write_all_fd1(&pad16k);
+                *slot = write_once_blocking(1, &buf60k);
+            }
+            write_all_fd1(&pad16k);
+            let r200 = write_once_blocking(1, &buf200k);
+            let summary = format!(
+                "\nBLOCKING_LARGE r0={} r1={} r2={} r200={}\n",
+                r60[0], r60[1], r60[2], r200
             );
             write_all_fd1(summary.as_bytes());
         }
@@ -357,6 +538,32 @@ fn wait_for_pipe_write(pid: u32, timeout: Duration) -> bool {
         thread::sleep(Duration::from_millis(10));
     }
     dump_warden_threads(pid).contains("pipe_write")
+}
+
+fn count_warden_tasks(pid: u32) -> usize {
+    let task_dir = format!("/proc/{pid}/task");
+    let Ok(entries) = fs::read_dir(&task_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            fs::read_to_string(e.path().join("comm"))
+                .map(|s| s.trim() == "warden-task")
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+fn wait_for_warden_tasks(pid: u32, min_count: usize, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if count_warden_tasks(pid) >= min_count {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    count_warden_tasks(pid) >= min_count
 }
 
 struct PipedWarden {
@@ -598,12 +805,191 @@ fn console_backpressure_stop_snapshot_does_not_stall() {
         &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
         12,
     );
-    let exit_msg = w.recv_timeout(Duration::from_secs(2));
+    let exit_msg = w.recv_timeout(Duration::from_secs(5));
     assert!(
-        matches!(exit_msg, Some((_, WardenControlMessage::Exited(_)))),
-        "Stop snapshot did not exit on Terminate(0): {exit_msg:?}"
+        matches!(
+            exit_msg,
+            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+        ),
+        "Stop snapshot did not exit as Moved on Terminate(0): {exit_msg:?}"
     );
     assert!(w.wait_child_exit(Duration::from_secs(2)).is_some());
+}
+
+#[test]
+fn console_backpressure_stop_snapshot_with_long_grace_terminate_ends_as_moved() {
+    let mut w = PipedWarden::spawn_and_start("flood", 16699);
+    let pid = w.pid();
+    assert!(
+        wait_for_pipe_write(pid, Duration::from_secs(5)),
+        "stdout pump never blocked in pipe_write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+
+    w.send(
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        13,
+    );
+    let msg = w.recv_timeout(Duration::from_secs(3));
+    assert!(
+        matches!(msg, Some((13, WardenControlMessage::SnapshotCommitted(_)))),
+        "Stop snapshot failed/stalled under console backpressure: {msg:?}\nthreads:\n{}",
+        dump_warden_threads(pid)
+    );
+
+    let t0 = Instant::now();
+    w.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 10_000 }),
+        14,
+    );
+    let exit_msg = w.recv_timeout(Duration::from_secs(5));
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(
+            exit_msg,
+            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+        ),
+        "Stop snapshot with Terminate(10_000) did not exit as Moved within 5s (elapsed={elapsed:?}): {exit_msg:?}\nthreads:\n{}",
+        dump_warden_threads(pid)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Stop snapshot with Terminate(10_000) took too long: {elapsed:?}"
+    );
+    assert!(w.wait_child_exit(Duration::from_secs(2)).is_some());
+}
+
+#[test]
+fn console_backpressure_stop_snapshot_slow_reader_loses_no_bytes() {
+    let mut w = PipedWarden::spawn_and_start("stop_flush", 16700);
+    let pid = w.pid();
+    assert!(
+        wait_for_pipe_write(pid, Duration::from_secs(5)),
+        "stdout pump never blocked in pipe_write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+
+    let mut out = w.stdout.take().expect("stdout pipe");
+    let reader = thread::spawn(move || {
+        let mut all = Vec::with_capacity(256 * 1024);
+        let mut chunk = [0u8; 4096];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    all.extend_from_slice(&chunk[..n]);
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => panic!("read stdout: {e}"),
+            }
+        }
+        all
+    });
+
+    assert!(
+        wait_for_warden_tasks(pid, 1, Duration::from_secs(5)),
+        "stop_flush guest never completed its last write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+
+    w.send(
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        15,
+    );
+    let msg = w.recv_timeout(Duration::from_secs(5));
+    assert!(
+        matches!(msg, Some((15, WardenControlMessage::SnapshotCommitted(_)))),
+        "Stop snapshot failed: {msg:?}"
+    );
+
+    w.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        16,
+    );
+    let exit_msg = w.recv_timeout(Duration::from_secs(5));
+    assert!(
+        matches!(
+            exit_msg,
+            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+        ),
+        "Stop snapshot did not exit as Moved: {exit_msg:?}"
+    );
+    assert!(w.wait_child_exit(Duration::from_secs(2)).is_some());
+
+    let raw = reader.join().expect("reader join");
+    let text = std::str::from_utf8(&raw).expect("valid utf8");
+    let footer = text
+        .lines()
+        .find(|l| l.starts_with("STOP_FLUSH_DONE "))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing STOP_FLUSH_DONE footer (got {} bytes); tail={:?}",
+                raw.len(),
+                &text[text.len().saturating_sub(200)..]
+            )
+        });
+    let expected_total: usize = footer
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("total="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        raw.len(),
+        expected_total,
+        "Stop snapshot with slow reader lost buffered bytes"
+    );
+}
+
+#[test]
+fn console_backpressure_stop_snapshot_without_terminate_ends_as_moved() {
+    let test_start = Instant::now();
+    let mut w = PipedWarden::spawn_and_start("flood", 16701);
+    let pid = w.pid();
+    assert!(
+        wait_for_pipe_write(pid, Duration::from_secs(5)),
+        "stdout pump never blocked in pipe_write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+
+    w.send(
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Move,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        17,
+    );
+    let msg = w.recv_timeout(Duration::from_secs(3));
+    assert!(
+        matches!(msg, Some((17, WardenControlMessage::SnapshotCommitted(_)))),
+        "Move snapshot failed/stalled under console backpressure: {msg:?}"
+    );
+
+    let exit_msg = w.recv_timeout(Duration::from_secs(9));
+    assert!(
+        matches!(
+            exit_msg,
+            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+        ),
+        "Move snapshot without Terminate did not exit as Moved after hold + drain limit: {exit_msg:?}\nthreads:\n{}",
+        dump_warden_threads(pid)
+    );
+    assert!(w.wait_child_exit(Duration::from_secs(2)).is_some());
+    assert!(
+        test_start.elapsed() < Duration::from_secs(10),
+        "no-Terminate stop test exceeded 10s budget: {:?}",
+        test_start.elapsed()
+    );
 }
 
 #[test]
@@ -688,6 +1074,14 @@ fn console_backpressure_second_thread_and_second_writer() {
 #[test]
 fn console_output_order_and_completeness_across_buffer_boundary() {
     let mut w = PipedWarden::spawn_and_start("interleave", 16695);
+    let pid = w.pid();
+    assert!(
+        wait_for_pipe_write(pid, Duration::from_secs(5)),
+        "stdout pump never blocked in pipe_write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+    // Let the guest writers finish filling the pump buffer and park before draining.
+    thread::sleep(Duration::from_millis(50));
     let mut out = w.stdout.take().expect("stdout pipe");
     let reader = thread::spawn(move || {
         let mut all = Vec::with_capacity(3 * 1024 * 1024);
@@ -886,10 +1280,11 @@ fn console_poll_out_blocks_while_full_and_wakes_on_drain() {
         "stdout pump never blocked in pipe_write; threads:\n{}",
         dump_warden_threads(pid)
     );
-
-    // Wait long enough for the guest's 150ms poll(POLLOUT) to time out with 0
-    // and for the guest to enter the second 5000ms poll(POLLOUT).
-    thread::sleep(Duration::from_millis(350));
+    assert!(
+        wait_for_warden_tasks(pid, 2, Duration::from_secs(5)),
+        "pollout guest never signalled parked in second poll; threads:\n{}",
+        dump_warden_threads(pid)
+    );
 
     let mut out = w.stdout.take().expect("stdout pipe");
     let reader = thread::spawn(move || {
@@ -944,6 +1339,10 @@ fn console_poll_out_blocks_while_full_and_wakes_on_drain() {
         "second poll(POLLOUT) did not wake when reader drained: {summary}"
     );
     assert!(
+        field("second_ms=") < 2000,
+        "second poll(POLLOUT) waited for timeout instead of waking on drain: {summary}"
+    );
+    assert!(
         (field("second_revents=") & 0x0004) != 0,
         "second poll did not report POLLOUT: {summary}"
     );
@@ -952,4 +1351,181 @@ fn console_poll_out_blocks_while_full_and_wakes_on_drain() {
         b"\nPOLLOUT_OK\n".len() as i64,
         "write after POLLOUT wake failed: {summary}"
     );
+}
+
+#[test]
+fn console_epoll_et_out_wakes_after_short_write_without_eagain() {
+    let mut w = PipedWarden::spawn_and_start("epollet", 16702);
+    let pid = w.pid();
+    assert!(
+        wait_for_warden_tasks(pid, 2, Duration::from_secs(5)),
+        "epollet guest never signalled parked in second epoll_wait; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+    let saw_pipe_write = dump_warden_threads(pid).contains("pipe_write");
+
+    let mut out = w.stdout.take().expect("stdout pipe");
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+
+    let exit_msg = w.recv_timeout(Duration::from_secs(10));
+    assert!(
+        matches!(
+            exit_msg,
+            Some((_, WardenControlMessage::Exited(rec)))
+                if rec.reason == ExitReason::Exited && rec.exit_code == 0
+        ),
+        "epollet guest failed: {exit_msg:?}"
+    );
+    assert!(w.wait_child_exit(Duration::from_secs(5)).is_some());
+
+    let raw = reader.join().expect("reader join");
+    let text = String::from_utf8_lossy(&raw);
+    let summary = text
+        .lines()
+        .find(|l| l.starts_with("EPOLLET "))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing EPOLLET line; tail={:?}",
+                &text[text.len().saturating_sub(200)..]
+            )
+        });
+    let field = |name: &str| -> i64 {
+        summary
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(name))
+            .unwrap_or_else(|| panic!("missing {name} in {summary}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        field("init_ret="),
+        1,
+        "initial EPOLLET wait failed: {summary}"
+    );
+    assert!(
+        summary.contains("saw_eagain=false"),
+        "expected short writes without EAGAIN: {summary}"
+    );
+    assert!(
+        field("short_writes=") >= 1,
+        "expected at least one short write: {summary}"
+    );
+    assert_eq!(
+        field("first_ret="),
+        0,
+        "epoll_wait(EPOLLOUT|EPOLLET) should time out while buffer is full: {summary}"
+    );
+    assert!(
+        field("first_ms=") >= 100,
+        "first epoll_wait returned too early: {summary}"
+    );
+    assert_eq!(
+        field("second_ret="),
+        1,
+        "second epoll_wait(EPOLLOUT|EPOLLET) did not wake when reader drained: {summary}"
+    );
+    assert!(
+        field("second_ms=") < 2000,
+        "second epoll_wait waited for timeout instead of waking on drain: {summary}"
+    );
+    assert!(
+        (field("second_events=") & 0x0004) != 0,
+        "second epoll_wait did not report EPOLLOUT: {summary}"
+    );
+    assert_eq!(
+        field("write_after="),
+        b"\nEPOLLET_OK\n".len() as i64,
+        "write after EPOLLET wake failed: {summary}"
+    );
+    assert!(
+        saw_pipe_write,
+        "expected stdout pump blocked in pipe_write when epoll_wait timed out: {summary}"
+    );
+}
+
+#[test]
+fn console_blocking_large_write_waits_for_full_count() {
+    let mut w = PipedWarden::spawn_and_start("blocking_large", 16703);
+    let pid = w.pid();
+    assert!(
+        wait_for_pipe_write(pid, Duration::from_secs(5)),
+        "stdout pump never blocked in pipe_write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+
+    let mut out = w.stdout.take().expect("stdout pipe");
+    let reader = thread::spawn(move || {
+        let mut all = Vec::with_capacity(512 * 1024);
+        let mut chunk = [0u8; 4096];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    all.extend_from_slice(&chunk[..n]);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => panic!("read stdout: {e}"),
+            }
+        }
+        all
+    });
+
+    let exit_msg = w.recv_timeout(Duration::from_secs(15));
+    assert!(
+        matches!(
+            exit_msg,
+            Some((_, WardenControlMessage::Exited(rec)))
+                if rec.reason == ExitReason::Exited && rec.exit_code == 0
+        ),
+        "blocking_large guest failed: {exit_msg:?}"
+    );
+    assert!(w.wait_child_exit(Duration::from_secs(5)).is_some());
+
+    let raw = reader.join().expect("reader join");
+    let text = String::from_utf8_lossy(&raw);
+    let summary = text
+        .lines()
+        .find(|l| l.starts_with("BLOCKING_LARGE "))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing BLOCKING_LARGE line; tail={:?}",
+                &text[text.len().saturating_sub(200)..]
+            )
+        });
+    let field = |name: &str| -> i64 {
+        summary
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(name))
+            .unwrap_or_else(|| panic!("missing {name} in {summary}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        field("r0="),
+        60_000,
+        "blocking 60000B write #0 short: {summary}"
+    );
+    assert_eq!(
+        field("r1="),
+        60_000,
+        "blocking 60000B write #1 short: {summary}"
+    );
+    assert_eq!(
+        field("r2="),
+        60_000,
+        "blocking 60000B write #2 short: {summary}"
+    );
+    assert_eq!(
+        field("r200="),
+        65_536,
+        "blocking 200000B write should accept buffer cap (65536): {summary}"
+    );
+    let expected_len =
+        48 * 4096 + 3 * (16_384 + 60_000) + 16_384 + 65_536 + format!("\n{summary}\n").len();
+    assert_eq!(raw.len(), expected_len, "unexpected byte count: {summary}");
 }

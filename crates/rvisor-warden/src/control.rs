@@ -33,7 +33,7 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
-use crate::fs_mount::SandboxFsConfig;
+use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
     LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
@@ -64,6 +64,9 @@ const MAX_WIRE_ERROR_BYTES: usize = 4_096;
 /// How long a `Stop`/`Move` snapshot keeps the stopped guest after replying, waiting
 /// for the worker's `Terminate`, before the warden ends the sandbox on its own.
 const STOP_HOLD: Duration = Duration::from_secs(5);
+
+/// Upper bound on draining buffered console output when a `Stop`/`Move` snapshot ends the sandbox.
+const STOP_DRAIN_LIMIT: Duration = Duration::from_secs(2);
 
 /// Warden build number written into captured manifests and checked on restore.
 const SNAPSHOT_BUILD: u32 = WARDEN_BINARY_VERSION as u32;
@@ -325,6 +328,7 @@ where
         gpus: args.gpus.is_some(),
         installed_gpus: sandbox.installed_gpus_weak(),
         ending: Arc::clone(&term_state.ending),
+        console_output: sandbox.console_output(),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
@@ -705,6 +709,7 @@ struct SnapshotRunner {
     gpus: bool,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     ending: Arc<SandboxEnding>,
+    console_output: Arc<ConsoleOutputPump>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -747,6 +752,7 @@ impl SnapshotRunner {
         let has_gpus = self.gpus;
         let busy = Arc::clone(&self.busy);
         let ending = Arc::clone(&self.ending);
+        let console_output = Arc::clone(&self.console_output);
         let job_id = self.identity.job_id;
         let holds = matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move);
         let spawned = thread::Builder::new()
@@ -759,6 +765,7 @@ impl SnapshotRunner {
                     job_id,
                     request,
                     &ending,
+                    &console_output,
                     &mut |result| {
                         if !holds {
                             busy.store(false, Ordering::Release);
@@ -796,6 +803,7 @@ type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
 /// replies with the world still stopped, then holds it until the sandbox is told to
 /// end (the worker's `Terminate`) or [`STOP_HOLD`] passes, and kills the guest before
 /// it can run past the captured point; its exit is then recorded as `Moved`.
+#[allow(clippy::too_many_arguments)]
 fn take_snapshot(
     blob_dir: &Path,
     snapshotter: &LiveSnapshotter,
@@ -803,6 +811,7 @@ fn take_snapshot(
     job_id: JobId,
     request: WardenSnapshot,
     ending: &SandboxEnding,
+    console_output: &ConsoleOutputPump,
     reply: &mut dyn FnMut(SnapshotReply),
 ) {
     if has_gpus {
@@ -829,6 +838,9 @@ fn take_snapshot(
             replied = true;
             if moved {
                 ending.wait_requested(STOP_HOLD);
+            }
+            if end {
+                console_output.drain_within(STOP_DRAIN_LIMIT);
             }
             end
         });
@@ -939,7 +951,10 @@ impl TerminationState {
         if grace_ms == 0 {
             self.forced_kill = true;
             self.kill_deadline_ns = None;
-            sandbox.discard_console_output();
+            // On a committed `Stop`/`Move` snapshot, let `take_snapshot`'s bounded drain flush buffered output.
+            if !self.ending.moved() {
+                sandbox.discard_console_output();
+            }
             let _ = sandbox.send_sigkill();
             return;
         }

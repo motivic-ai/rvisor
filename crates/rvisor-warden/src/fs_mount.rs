@@ -2961,7 +2961,9 @@ impl FileOps for ConsoleOps {
                 let _ = err.flush();
                 Ok(data.len())
             }
-            STDOUT | STDERR => self.output.write(data),
+            STDOUT | STDERR => self
+                .output
+                .write(data, ctx.flags.contains(OpenFlags::NONBLOCK)),
             _ => Err(Errno::EBADF),
         }
     }
@@ -3036,7 +3038,6 @@ pub(crate) struct ConsoleOutputPump {
 
 struct ConsoleOutputState {
     buf: Vec<u8>,
-    started: bool,
     closing: bool,
     discard: bool,
     exited: bool,
@@ -3049,7 +3050,6 @@ impl ConsoleOutputPump {
         Arc::new(Self {
             state: Mutex::new(ConsoleOutputState {
                 buf: Vec::new(),
-                started: false,
                 closing: false,
                 discard: false,
                 exited: false,
@@ -3066,7 +3066,7 @@ impl ConsoleOutputPump {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(self: &Arc<Self>, data: &[u8]) -> Result<usize, Errno> {
+    fn write(self: &Arc<Self>, data: &[u8], nonblock: bool) -> Result<usize, Errno> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -3075,25 +3075,26 @@ impl ConsoleOutputPump {
             return Ok(data.len());
         }
         let avail = CONSOLE_OUTPUT_BUFFER_CAP.saturating_sub(st.buf.len());
-        // Keep short writes atomic (like PIPE_BUF) so interleaved lines from concurrent writers are not torn.
+        // Keep short writes atomic (like PIPE_BUF) and avoid short blocking writes up to cap.
         let need = if data.len() <= CONSOLE_ATOMIC_WRITE_MAX {
             data.len()
-        } else {
+        } else if nonblock {
             1
+        } else {
+            data.len().min(CONSOLE_OUTPUT_BUFFER_CAP)
         };
         if avail < need {
             st.notify_space = true;
             return Err(Errno::EAGAIN);
         }
-        if !st.started {
-            st.buf.reserve(CONSOLE_OUTPUT_BUFFER_CAP);
+        if st.thread.is_none() {
             let pump = Arc::clone(self);
             match thread::Builder::new()
                 .name("warden-stdout".into())
                 .spawn(move || pump.run())
             {
                 Ok(handle) => {
-                    st.started = true;
+                    st.buf.reserve(CONSOLE_OUTPUT_BUFFER_CAP);
                     st.thread = Some(handle);
                 }
                 Err(_) => {
@@ -3106,6 +3107,9 @@ impl ConsoleOutputPump {
         let n = data.len().min(avail);
         let was_empty = st.buf.is_empty();
         st.buf.extend_from_slice(&data[..n]);
+        if CONSOLE_OUTPUT_BUFFER_CAP.saturating_sub(st.buf.len()) < CONSOLE_ATOMIC_WRITE_MAX {
+            st.notify_space = true;
+        }
         drop(st);
         if was_empty {
             self.data_cv.notify_one();
@@ -3140,11 +3144,48 @@ impl ConsoleOutputPump {
         }
     }
 
+    pub(crate) fn drain_within(&self, limit: Duration) {
+        let mut timed_out = false;
+        let handle = {
+            let mut st = self.lock();
+            st.closing = true;
+            if st.thread.is_none() {
+                return;
+            }
+            if st.discard {
+                st.buf.clear();
+                let _ = st.thread.take();
+                return;
+            }
+            self.data_cv.notify_all();
+            let (mut st, _) = self
+                .drained_cv
+                .wait_timeout_while(st, limit, |st| !st.discard && !st.exited)
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.discard {
+                st.buf.clear();
+                let _ = st.thread.take();
+                None
+            } else if st.exited {
+                st.thread.take()
+            } else {
+                timed_out = true;
+                let _ = st.thread.take();
+                None
+            }
+        };
+        if timed_out {
+            self.discard();
+        } else if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
     pub(crate) fn drain_and_stop(&self) {
         let handle = {
             let mut st = self.lock();
             st.closing = true;
-            if !st.started {
+            if st.thread.is_none() {
                 return;
             }
             if st.discard {

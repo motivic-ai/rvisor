@@ -2065,6 +2065,10 @@ impl RunningSandbox {
         self.console_output.discard();
     }
 
+    pub(crate) fn console_output(&self) -> Arc<ConsoleOutputPump> {
+        Arc::clone(&self.console_output)
+    }
+
     /// Return a cloneable [`TaskControl`] handle to this running sandbox.
     pub fn task_control(&self) -> TaskControl {
         self.control.clone()
