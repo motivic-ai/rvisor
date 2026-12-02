@@ -839,18 +839,25 @@ class _MockControlPlane:
                         return
 
                     if action == "fork":
+                        req_id = payload.get("request_id") or self.headers.get("Idempotency-Key") or ""
                         with parent._lock:
-                            seq = parent._next_seq
-                            parent._next_seq += 1
-                            new_id = format_job_id(0, seq)
-                            child = dict(sb)
-                            child["job_id"] = new_id
-                            child["state"] = "running"
-                            child.pop("exit", None)
-                            if payload.get("tier"):
-                                child["tier"] = payload["tier"]
-                            parent.sandboxes[new_id] = child
-                        self._send_json(201, dict(child))
+                            if req_id and req_id in parent.idempotency:
+                                child, status = parent.sandboxes[parent.idempotency[req_id]], 200
+                            else:
+                                seq = parent._next_seq
+                                parent._next_seq += 1
+                                new_id = format_job_id(0, seq)
+                                child = dict(sb)
+                                child["job_id"] = new_id
+                                child["state"] = "running"
+                                child.pop("exit", None)
+                                if payload.get("tier"):
+                                    child["tier"] = payload["tier"]
+                                parent.sandboxes[new_id] = child
+                                if req_id:
+                                    parent.idempotency[req_id] = new_id
+                                status = 201
+                        self._send_json(status, dict(child))
                         return
 
                 if path == "/v1/tenants":

@@ -52,6 +52,7 @@ pub enum SandboxState {
     Pending = 0,
     Running = 1,
     Exited = 2,
+    Stopped = 3,
 }
 
 impl SandboxState {
@@ -60,6 +61,7 @@ impl SandboxState {
             0 => Ok(Self::Pending),
             1 => Ok(Self::Running),
             2 => Ok(Self::Exited),
+            3 => Ok(Self::Stopped),
             other => Err(RpcError::protocol(format!(
                 "invalid SandboxState discriminant {other}"
             ))),
@@ -293,6 +295,7 @@ pub struct SandboxRecord {
     pub exit_code: i32,
     pub exit_count: u64,
     pub name: String,
+    pub last_snapshot: [u8; 32],
 }
 
 impl SandboxRecord {
@@ -315,6 +318,7 @@ impl SandboxRecord {
         let b = self.name.as_bytes();
         out.extend_from_slice(&(b.len() as u32).to_le_bytes());
         out.extend_from_slice(b);
+        out.extend_from_slice(&self.last_snapshot);
         let body_len = (out.len() - body_start) as u32;
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
     }
@@ -342,6 +346,7 @@ impl SandboxRecord {
         let exit_code = sub.read_i32()?;
         let exit_count = sub.read_u64()?;
         let name = sub.read_string()?;
+        let last_snapshot = sub.read_array::<32>()?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
             job_shard,
@@ -357,6 +362,7 @@ impl SandboxRecord {
             exit_code,
             exit_count,
             name,
+            last_snapshot,
         })
     }
 
