@@ -153,6 +153,7 @@ impl JobPlacementConstraints {
         match self.runtime {
             JobRuntime::Rvisor => 0,
             JobRuntime::Bare => 1,
+            JobRuntime::Vivid => 2,
         }
     }
 
@@ -198,7 +199,7 @@ impl JobPlacementConstraints {
         }
         // Exhaustive validation touchpoint for runtime and tier enums.
         let _runtime_ok = match self.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare => true,
+            JobRuntime::Rvisor | JobRuntime::Bare | JobRuntime::Vivid => true,
         };
         let _tier_ok = match self.tier {
             JobTier::OnDemand | JobTier::Spot | JobTier::Batch => true,
@@ -624,6 +625,8 @@ pub enum FeasibilityReject {
         required_mib: u64,
         free_mib: u64,
     },
+    /// The job's runtime is one no worker runs yet.
+    UnsupportedRuntime(JobRuntime),
 }
 
 /// Two-ledger capacity tracker for a single worker.
@@ -875,9 +878,9 @@ impl WorkerCapacityLedger {
             }
         }
 
-        // Exhaustive match touchpoint on runtime.
         match constraints.runtime {
             JobRuntime::Rvisor | JobRuntime::Bare => Ok(snap),
+            JobRuntime::Vivid => Err(FeasibilityReject::UnsupportedRuntime(constraints.runtime)),
         }
     }
 
@@ -1035,6 +1038,7 @@ impl WorkerOomCore {
         let _runtime_tag = match c.runtime {
             JobRuntime::Rvisor => 0u8,
             JobRuntime::Bare => 1u8,
+            JobRuntime::Vivid => 2u8,
         };
         match c.tier {
             JobTier::OnDemand => excess.saturating_mul(self.config.on_demand_excess_weight),

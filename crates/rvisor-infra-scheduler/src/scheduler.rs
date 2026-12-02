@@ -389,6 +389,8 @@ pub enum SpawnBuildError {
     ImageBuildNonFreshMode(CreateMode),
     /// `JobKind::ImageBuild` create record carried a non-zero `manifest_digest`.
     ImageBuildManifestNotAllowed,
+    /// Job carried a [`JobRuntime`] that no worker runs yet.
+    UnsupportedRuntime(JobRuntime),
 }
 
 impl fmt::Display for SpawnBuildError {
@@ -408,6 +410,11 @@ impl fmt::Display for SpawnBuildError {
                     "JobKind::ImageBuild cannot carry a manifest_digest (builds are never resumed or moved)"
                 )
             }
+            Self::UnsupportedRuntime(runtime) => write!(
+                f,
+                "unsupported runtime `{}`: reserved, and no worker runs it yet",
+                runtime.as_str()
+            ),
         }
     }
 }
@@ -456,6 +463,10 @@ pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJ
 /// Validate that `req` can be scheduled and converted into a worker [`SpawnItem`].
 fn validate_create_request_for_placement(req: &JobCreateRequest) -> Result<(), SpawnBuildError> {
     validate_schedulable_kind(req.kind).map_err(SpawnBuildError::UnsupportedJobKind)?;
+    match req.runtime {
+        JobRuntime::Rvisor | JobRuntime::Bare => {}
+        JobRuntime::Vivid => return Err(SpawnBuildError::UnsupportedRuntime(req.runtime)),
+    }
     if req.kind == JobKind::ImageBuild {
         if req.spec_digest == [0u8; 32] {
             return Err(SpawnBuildError::ImageBuildMissingSpec);
@@ -4746,6 +4757,7 @@ pub fn build_spawn_item(
                     spec: spec_blob,
                 },
                 JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
+                JobRuntime::Vivid => return Err(SpawnBuildError::UnsupportedRuntime(req.runtime)),
             };
             let mode = match req.flags.mode() {
                 CreateMode::Create => SpawnMode::Clone,
@@ -4948,6 +4960,19 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, SpawnBuildError::ImageBuildManifestNotAllowed);
         assert!(err.to_string().contains("manifest_digest"));
+
+        let vivid_req = JobCreateRequest {
+            runtime: JobRuntime::Vivid,
+            ..sample_create_request(JobKind::Sandbox)
+        };
+        let err = build_spawn_item(JobId::new(0, 8), &vivid_req, Attempt(1), PlacementEpoch(1))
+            .unwrap_err();
+        assert_eq!(err, SpawnBuildError::UnsupportedRuntime(JobRuntime::Vivid));
+        assert!(err.to_string().contains("`vivid`"));
+        assert_eq!(
+            RefusalKind::from_spawn_error(err),
+            RefusalKind::InvalidJobRequest(err)
+        );
 
         let wf_err = validate_schedulable_kind(JobKind::Workflow).unwrap_err();
         assert_eq!(wf_err.kind_name(), "JobKind::Workflow");

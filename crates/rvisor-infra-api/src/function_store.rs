@@ -234,6 +234,7 @@ fn runtime_to_byte(runtime: JobRuntime) -> u8 {
     match runtime {
         JobRuntime::Rvisor => 0,
         JobRuntime::Bare => 1,
+        JobRuntime::Vivid => 2,
     }
 }
 
@@ -1214,6 +1215,12 @@ mod tests {
     use crate::functions::{
         FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate,
     };
+
+    #[test]
+    fn stored_runtime_byte_of_the_reserved_vivid_runtime_is_refused() {
+        assert_eq!(runtime_from_byte(1).ok(), Some(JobRuntime::Bare));
+        assert!(runtime_from_byte(runtime_to_byte(JobRuntime::Vivid)).is_err());
+    }
 
     struct ToggleBacking {
         inner: MemoryFunctionBacking,

@@ -178,9 +178,12 @@ fn rustvm_runtime_returns_501_and_unknown_runtime_returns_400() {
     let api = start_server(&log);
     let addr = api.local_addr();
 
-    let (status, body) = post_json(addr, r#"{"runtime":"rustvm"}"#);
-    assert_eq!(status, 501, "body={body}");
-    assert!(body.contains("unsupported_runtime"), "body={body}");
+    for runtime in ["rustvm", "vivid"] {
+        let (status, body) = post_json(addr, &format!(r#"{{"runtime":"{runtime}"}}"#));
+        assert_eq!(status, 501, "body={body}");
+        assert!(body.contains("unsupported_runtime"), "body={body}");
+        assert!(body.contains(runtime), "body={body}");
+    }
 
     let (status, body) = post_json(addr, r#"{"runtime":"unknown-rt"}"#);
     assert_eq!(status, 400, "body={body}");
