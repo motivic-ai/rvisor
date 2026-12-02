@@ -10,7 +10,7 @@ use std::time::Instant;
 use rvisor_kernel_core::{Host, PlatformError};
 use rvisor_kernel_platform::{
     BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch, VcpuFd,
-    VmExit,
+    VmExit, dirty_page_bytes,
 };
 
 use crate::block::{Block, BlockBackend, VIRTIO_BLK_F_RO};
@@ -761,6 +761,7 @@ pub(crate) fn build_unbooted<A: private::VividArch>(
     console_handle: ConsoleHandle,
     regions: &[(GuestAddress, u64)],
     machine: KvmMachine<A>,
+    mapped_pieces: Option<&[crate::ram_image::RegionPiece<'_>]>,
 ) -> Result<UnbootedMachine<A>, Error> {
     #[cfg(target_arch = "x86_64")]
     let built_config = BuiltConfig {
@@ -783,13 +784,31 @@ pub(crate) fn build_unbooted<A: private::VividArch>(
         let slot = u32::try_from(slot_idx).map_err(|_| Error::RamSizeOverflow {
             bytes: config.ram_bytes,
         })?;
-        let len_usize = usize::try_from(len).map_err(|_| Error::RamSizeOverflow {
-            bytes: config.ram_bytes,
-        })?;
-        let region = host.alloc_backing(len_usize).map_err(Error::Host)?;
-        let ram_res = GuestRam::map(&registry, region.id);
-        let _ = host.release_region(region.id);
-        let ram = Arc::new(ram_res.map_err(Error::Platform)?);
+        let ram = match mapped_pieces {
+            None => {
+                let len_usize = usize::try_from(len).map_err(|_| Error::RamSizeOverflow {
+                    bytes: config.ram_bytes,
+                })?;
+                let region = host.alloc_backing(len_usize).map_err(Error::Host)?;
+                let ram_res = GuestRam::map(&registry, region.id);
+                let _ = host.release_region(region.id);
+                ram_res.map_err(Error::Platform)?
+            }
+            Some(pieces) => {
+                let ram = GuestRam::reserve(len).map_err(Error::Platform)?;
+                for piece in pieces.iter().filter(|p| p.region_index == slot_idx) {
+                    ram.map_piece(
+                        piece.region_offset,
+                        piece.file,
+                        piece.file_offset,
+                        piece.len,
+                    )
+                    .map_err(Error::Platform)?;
+                }
+                ram
+            }
+        };
+        let ram = Arc::new(ram);
         machine
             .vm
             .set_ram(slot, base.raw(), &ram, false)
@@ -927,6 +946,14 @@ impl<A: private::VividArch> PreparedMachine<A> {
         Self { shared }
     }
 
+    /// Populates host page-table entries for `[image_offset, image_offset + len)`
+    /// in raw guest RAM image order for read access ahead of starting the machine.
+    pub fn populate_ram(&self, image_offset: u64, len: u64) -> Result<(), Error> {
+        self.shared
+            .mem
+            .populate_image_range(image_offset, len, dirty_page_bytes())
+    }
+
     /// Spawns one host thread per device and one per vCPU, and starts executing the guest.
     pub fn start(self) -> Result<Machine<A>, Error> {
         let dev_count = self.shared.devices.len();
@@ -998,7 +1025,8 @@ impl<A: private::VividArch> Machine<A> {
 
         let kvm = Kvm::open().map_err(Error::Platform)?;
         let machine = A::build_kvm(&kvm, vcpus).map_err(Error::Platform)?;
-        let unbooted = build_unbooted(config, console_dev, console_handle, &regions, machine)?;
+        let unbooted =
+            build_unbooted(config, console_dev, console_handle, &regions, machine, None)?;
 
         let kernel = A::load_kernel(&unbooted.mem, kernel_image)?;
         let cmdline = A::boot(
