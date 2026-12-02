@@ -1152,6 +1152,27 @@ fn a_resumed_sandbox_shows_no_last_snapshot_in_the_answer_its_retry_or_a_read() 
 }
 
 #[test]
+fn a_live_snapshot_is_recorded_under_the_incarnation_not_the_placement_epoch() {
+    let stack = Stack::start();
+    let (status, body) = stack.post(
+        "/v1/sandboxes",
+        r#"{"request_id":"00000000000000000000000000000071"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let job = job_id_of(&body);
+    stack.run(job, 7);
+    let (status, body) = stack.post(
+        &format!("/v1/sandboxes/{job}/snapshot"),
+        r#"{"mode":"fork"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+    let query = stack.log.query_job(job);
+    assert_eq!(query.incarnation, 1);
+    assert_eq!(query.current_snapshot(), Some(MANIFEST));
+}
+
+#[test]
 fn stop_owner_delayed_across_a_resume_keeps_the_capture_incarnation() {
     let stack = Stack::start_with(true);
     let (status, body) = stack.post_as(

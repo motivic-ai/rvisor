@@ -3952,6 +3952,102 @@ fn append_exit_with_result_rpc_round_trip_encoding_bounds_and_query_job_over_tcp
     server.shutdown();
 }
 
+fn place_and_stop(log: &mut ShardLog, job_id: JobId, manifest: Option<BlobId>) {
+    let term = log.leader_term();
+    let placement =
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
+    log.append_placement(term, placement).unwrap();
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: placement.worker_id,
+        epoch: placement.epoch,
+        attempt: placement.attempt,
+        reason: ExitReason::Moved,
+        exit_code: 0,
+        exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, exit, manifest).unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+}
+
+#[test]
+fn a_late_owner_record_that_changes_nothing_is_not_written() {
+    let tmp = TempDir::new("rvisor-log-repeat-delayed-owner");
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::open(&tmp.0, 3, term).unwrap();
+    let create = make_create([1; 16], 50_000);
+    let tenant = create.tenant_id;
+    let stop = BlobId::new(create.blob_tag, [0xA1; 32]);
+    let job = log.append_create(term, create, 1_000).unwrap().job_id;
+    place_and_stop(&mut log, job, Some(stop));
+    let mut resume = make_resume([2; 16], job, 50_000);
+    resume.manifest_digest = stop.digest;
+    log.append_create(term, resume, 2_500).unwrap();
+
+    let wal_len = || fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+    let pointer = |log: &ShardLog| {
+        let entry = log.job(job).unwrap();
+        (
+            entry.incarnation,
+            entry.last_snapshot,
+            entry.last_snapshot_incarnation,
+        )
+    };
+    let index = log.log_index();
+    let length = wal_len();
+    for _ in 0..2 {
+        assert!(
+            !log.record_manifest_owner(term, job, stop.digest, 1)
+                .unwrap()
+        );
+        assert_eq!(log.log_index(), index);
+        assert_eq!(wal_len(), length);
+        assert!(log.manifest_owned(tenant, &stop.digest));
+        assert_eq!(pointer(&log), (2, Some(stop.digest), 1));
+    }
+
+    let late = [0xA2; 32];
+    assert!(log.record_manifest_owner(term, job, late, 1).unwrap());
+    assert!(log.manifest_owned(tenant, &late));
+    assert_eq!(pointer(&log), (2, Some(stop.digest), 1));
+    assert_eq!(log.log_index(), index + 1);
+    let length = wal_len();
+    assert!(!log.record_manifest_owner(term, job, late, 1).unwrap());
+    assert_eq!(log.log_index(), index + 1);
+    assert_eq!(wal_len(), length);
+}
+
+#[test]
+fn a_zero_or_future_capture_incarnation_never_moves_the_pointer() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(3, term);
+    let create = make_create([1; 16], 50_000);
+    let tenant = create.tenant_id;
+    let job = log.append_create(term, create, 1_000).unwrap().job_id;
+    for (capture, digest) in [(0, [0xA0; 32]), (2, [0xA2; 32])] {
+        assert!(
+            log.record_manifest_owner(term, job, digest, capture)
+                .unwrap()
+        );
+        assert!(log.manifest_owned(tenant, &digest));
+        let entry = log.job(job).unwrap();
+        assert_eq!(entry.last_snapshot, None, "capture incarnation {capture}");
+        assert_eq!(entry.last_snapshot_incarnation, 0);
+    }
+    place_and_stop(&mut log, job, None);
+    log.append_create(term, make_resume([2; 16], job, 50_000), 2_500)
+        .unwrap();
+    let entry = log.job(job).unwrap();
+    assert_eq!(entry.incarnation, 2);
+    assert_eq!(entry.last_snapshot, None);
+    assert_eq!(entry.last_snapshot_incarnation, 0);
+}
+
 #[test]
 fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malformed() {
     let tmp = TempDir::new("rvisor-log-last-snap-incarnation");

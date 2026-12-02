@@ -799,6 +799,7 @@ impl ShardLog {
         let tenant_id = entry.create_request.tenant_id;
         let already_owned = self.manifest_owners.contains(&(tenant_id, manifest));
         let updates_last_snapshot = entry.state != JobState::Exited
+            && entry.incarnation == capture_incarnation
             && !(entry.last_snapshot == Some(manifest)
                 && entry.last_snapshot_incarnation == entry.incarnation);
         if already_owned && !updates_last_snapshot {
@@ -838,10 +839,8 @@ impl ShardLog {
         }
     }
 
-    /// Record the tenant's ownership of a snapshot captured in `capture_incarnation`.
-    /// Update the job's pointer if that incarnation is still current and has not exited.
-    /// Returns `false` if ownership and the current snapshot are already recorded, or if
-    /// the job has exited and the tenant already owns the manifest.
+    /// Append only to establish tenant ownership or update the snapshot of the still-live
+    /// `capture_incarnation`, returning `false` when neither changes.
     pub fn record_manifest_owner(
         &mut self,
         leader_term: LeaderTerm,
