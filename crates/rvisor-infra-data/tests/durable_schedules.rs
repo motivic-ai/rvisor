@@ -37,6 +37,7 @@ enum Action {
     HoldCommit,
     RefuseAndHoldReceipt,
     HoldAfterCommit,
+    TimeoutAfterAppend,
     HoldIndexUpdate,
     HoldBeforeAppend,
     PanicBeforeAppend,
@@ -44,6 +45,7 @@ enum Action {
 
 #[derive(Default)]
 struct ScheduledLog {
+    stop_barrier: AtomicBool,
     hold_receipt_unresolved: AtomicBool,
     refuse_on_barrier: AtomicBool,
     ack_refused: AtomicBool,
@@ -196,6 +198,10 @@ impl DataLog for ScheduledLog {
         if mode == Action::HoldReceipt || mode == Action::RefuseAndHoldReceipt {
             self.hold_token.store(token, Ordering::Release);
         }
+        if mode == Action::TimeoutAfterAppend {
+            self.stop_barrier.store(true, Ordering::Release);
+            return Err(DataError::Timeout("enqueue lost its receipt".into()));
+        }
         if mode == Action::HoldSecondReceipt {
             self.second_hold_token.store(token, Ordering::Release);
         }
@@ -318,7 +324,9 @@ impl DataLog for ScheduledLog {
         self.snapshot.load(Ordering::Acquire)
     }
     fn linearize_barrier(&self) -> Result<u64, DataError> {
-        if thread::current().name() == Some("discard-during-submit") {
+        if self.stop_barrier.load(Ordering::Acquire)
+            || thread::current().name() == Some("discard-during-submit")
+        {
             return Err(DataError::Draining("Raft stopped after commit".into()));
         }
         if self.refuse_on_barrier.swap(false, Ordering::AcqRel) {
@@ -1063,6 +1071,59 @@ fn a_read_whose_barrier_lands_in_a_later_term_is_refused() {
     server.shutdown();
 }
 
+/// The same read of an object the term-1 catalog does not have: "not found" would be an answer
+/// from the old catalog just as a value is.
+#[test]
+fn a_read_whose_barrier_lands_in_a_later_term_does_not_report_an_object_missing() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let read = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame(
+                Opcode::CounterGet,
+                0,
+                1,
+                (oid + 1).to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(read), Err(DataError::NotLeader { .. })));
+    server.shutdown();
+}
+
+/// A linearizable read that found this member a follower is refused, though an election has
+/// made it the leader by the time it looks again.
+#[test]
+fn a_read_that_found_a_follower_is_refused_though_the_member_leads_by_then() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let read = thread::Builder::new()
+        .name("delayed-follower".into())
+        .spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame(
+                Opcode::CounterGet,
+                0,
+                1,
+                oid.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.follower_path);
+    log.resume_follower.store(true, Ordering::Release);
+    assert!(matches!(join(read), Err(DataError::NotLeader { .. })));
+    server.shutdown();
+}
+
 #[test]
 fn an_explicit_sync_does_not_report_a_write_that_arrived_during_its_walk() {
     let (log, server, mut first, a) = setup(ObjectKind::Counter);
@@ -1255,5 +1316,16 @@ fn a_commit_discarded_during_submission_keeps_its_unknown_status() {
     server.shutdown();
     log.release.store(true, Ordering::Release);
     let err = join(write).unwrap_err();
+    assert_eq!(err.status_code(), rvisor_infra_data::StatusCode::Timeout);
+}
+
+#[test]
+fn tokenless_enqueue_timeout_preserves_the_unknown_outcome() {
+    let (log, server, mut client, id) = setup_server(ObjectKind::Counter, true, false);
+    *log.next_action.lock().unwrap() = Action::TimeoutAfterAppend;
+    let err = client.counter_add(id, 1, true).unwrap_err();
+    log.stop_barrier.store(false, Ordering::Release);
+    recover(&server);
+    assert_eq!(client.counter_get(id, false).unwrap(), 1);
     assert_eq!(err.status_code(), rvisor_infra_data::StatusCode::Timeout);
 }

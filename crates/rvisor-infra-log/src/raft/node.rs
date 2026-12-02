@@ -2425,7 +2425,8 @@ mod tests {
         let b1 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
         let b2 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
         let cluster = ClusterConfig::voters_only(vec![(1, b1.addr), (2, b2.addr)]);
-        let config = RaftConfig::new(1, cluster.clone(), WalDurability::InMemory, None);
+        let mut config = RaftConfig::new(1, cluster.clone(), WalDurability::InMemory, None);
+        config.default_timeout = Duration::from_millis(5);
         let (node, mut actor) = RaftNode::build(config, NoopStateMachine, Some(b1)).unwrap();
 
         let mut effects = Vec::new();
@@ -2488,22 +2489,14 @@ mod tests {
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
 
-        // 5. Waiting with a short timeout before commit returns Timeout.
-        let p_timeout = node
+        // The receive deadline returns the same pending proposal. Step 7 resolves it.
+        let pending = node
             .submit_batch(vec![b"timeout".to_vec()], elect_term)
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
-        assert!(matches!(
-            p_timeout.wait_timeout(Duration::from_millis(5)),
-            Err(RaftError::Timeout)
-        ));
-
-        // 5b. A handle whose wait ran out is still attached: nothing to report while the entry
-        //     is uncommitted, and the loss of leadership in step 7 reaches it.
-        let mut kept = node
-            .submit_batch(vec![b"kept".to_vec()], elect_term)
-            .unwrap();
-        drain_queued_proposes(&mut actor, now_ms, &mut effects);
+        let mut kept = pending
+            .wait_or_keep()
+            .expect_err("still waiting for the second voter");
         assert!(kept.poll().is_none());
 
         // 6. Leadership transfer in progress rejects new submissions pre-append with NotLeader.

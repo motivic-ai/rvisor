@@ -2,7 +2,7 @@
 use super::*;
 use rvisor_infra_log::raft::{ClusterConfig, RaftConfig, WalDurability};
 
-fn raft_service(snapshot: bool) -> (Arc<RaftNode<DataRaftStateMachine>>, DataService) {
+fn raft_service() -> (Arc<RaftNode<DataRaftStateMachine>>, DataService) {
     let voters = ClusterConfig::voters_only(vec![(1, "127.0.0.1:0".parse().unwrap())]);
     let node = Arc::new(
         RaftNode::spawn(
@@ -17,12 +17,7 @@ fn raft_service(snapshot: bool) -> (Arc<RaftNode<DataRaftStateMachine>>, DataSer
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(5));
     }
-    let open = if snapshot {
-        DataService::from_raft_node
-    } else {
-        DataService::from_replicated_log
-    };
-    let service = open(
+    let service = DataService::from_raft_node(
         DataServiceConfig::default(),
         node.clone(),
         HashMap::new(),
@@ -35,7 +30,7 @@ fn raft_service(snapshot: bool) -> (Arc<RaftNode<DataRaftStateMachine>>, DataSer
 
 #[test]
 fn parked_write_submitted_before_unwind_remains_writable() {
-    let (node, service) = raft_service(true);
+    let (node, service) = raft_service();
     let id = service
         .create_or_open_internal(CreateOrOpenReq::named(
             ObjectKind::Counter,
@@ -244,14 +239,7 @@ fn local_close_with_a_delayed_receipt(expiry: bool) {
     let sid = if expiry {
         open_fenced_session(&service)
     } else {
-        let mut req = BinWriter::new();
-        req.write_u64(60_000);
-        req.write_str("close");
-        let mut out = BinWriter::new();
-        service
-            .handle_open_session(req.as_slice(), &mut out)
-            .unwrap();
-        BinReader::new(out.as_slice()).read_u64().unwrap()
+        ordinary_session(&service)
     };
     let mut object = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "close", sid);
     object.durable_default = true;
@@ -303,123 +291,138 @@ fn local_session_expiry_retries_after_a_gate_timeout() {
     local_close_with_a_delayed_receipt(true);
 }
 
+#[cfg(unix)]
 #[test]
-fn an_apply_panic_fences_the_entry_and_wakes_its_reader() {
-    for snapshot in [false, true] {
-        let (node, service) = raft_service(snapshot);
-        let id = service
-            .create_or_open_internal(CreateOrOpenReq::named(
-                ObjectKind::Counter,
-                "apply",
-                "damaged",
-            ))
-            .unwrap()
-            .object_id;
-        let entry = service.lookup_object_unchecked(id).unwrap();
-        let mut record = BinWriter::new();
-        record.write_u8(WAL_CMD_COUNTER_ADD);
-        record.write_u64(id);
-        record.write_i64(1);
-        let before = node.applied_index();
-        let pending = service
-            .enqueue_pipelined_under_gate(
-                &entry,
-                service.durable_gate(&entry).unwrap(),
-                PipelinedWalPayload {
-                    prefix: &[],
-                    payload: record.as_slice(),
-                },
-                || panic!("injected apply fault"),
-            )
-            .unwrap();
-        drop(enqueue_add(&service, &entry));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while node.applied_index() < before + 2 {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-        assert_eq!(service.apply_queues.queues().len(), 1);
-        let (send, recv) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                send.send(
-                    entry
-                        .pending_applies
-                        .wait_in_flight(Some(service.log.as_ref())),
-                )
-                .unwrap()
-            });
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while entry.pending_applies.inner.lock().unwrap().waiters == 0 {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
+fn durable_apply_panic_aborts_and_reopens_from_the_wal() {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Command, Stdio};
+
+    const WAL_DIR: &str = "RVISOR_TEST_DURABLE_APPLY_PANIC_DIR";
+    const REPLAY: &str = "RVISOR_TEST_DURABLE_APPLY_PANIC_REPLAY";
+    if let Some(dir) = std::env::var_os(WAL_DIR) {
+        if std::env::var_os(REPLAY).is_some() {
+            struct PanicClock;
+            impl Clock for PanicClock {
+                fn now_ms(&self) -> u64 {
+                    panic!("injected clock fault during queue replay")
+                }
             }
-            let write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                service.finish_pipelined_commit(&entry, pending)
-            }));
-            let read = recv.recv_timeout(Duration::from_secs(1));
-            // Release even a reader that missed the wake under test.
-            if read.is_err() {
-                entry.pending_applies.stop_waits();
-            }
-            assert!(matches!(write, Ok(Err(DataError::Timeout(_)))));
-            assert!(matches!(read, Ok(Err(DataError::Timeout(_)))));
-        });
-        entry.pending_applies.settle(&service).unwrap();
-        assert_eq!(entry.pending_applies.pending_count(), 0);
-        assert!(service.apply_queues.queues().is_empty());
-        let read = || {
-            let mut out = BinWriter::new();
-            service
-                .dispatch_frame(
-                    Opcode::CounterGet,
-                    0,
-                    1,
-                    id.to_le_bytes().to_vec(),
-                    &mut out,
-                )
-                .0?;
-            BinReader::new(out.as_slice()).read_i64()
-        };
-        let write = || {
-            service
-                .dispatch_frame(
-                    Opcode::CounterAdd,
-                    FLAG_DURABLE,
-                    1,
-                    record.as_slice()[1..].to_vec(),
-                    &mut BinWriter::new(),
-                )
-                .0
-        };
-        assert!(matches!(read(), Err(DataError::Timeout(_))));
-        assert!(matches!(write(), Err(DataError::Timeout(_))));
-        service.recover_leadership().unwrap();
-        if snapshot {
-            assert_eq!(read().unwrap(), 2);
-            write().unwrap();
-            assert_eq!(read().unwrap(), 3);
+            let log = LocalWalDataLog::open(&dir, crate::DurabilityMode::WalFdatasyncGroupCommit)
+                .unwrap();
+            let _ = DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(log),
+                Arc::new(MemoryStore::new()),
+                Arc::new(PanicClock),
+            );
         } else {
-            assert!(matches!(read(), Err(DataError::Timeout(_))));
-            assert!(matches!(write(), Err(DataError::Timeout(_))));
+            let (_, service) = group_commit_service(dir.as_ref());
+            let id = service
+                .create_or_open_internal(CreateOrOpenReq::named(
+                    ObjectKind::Counter,
+                    "apply",
+                    "counter",
+                ))
+                .unwrap()
+                .object_id;
+            let entry = service.lookup_object_unchecked(id).unwrap();
+            let mut record = BinWriter::new();
+            record.write_u8(WAL_CMD_COUNTER_ADD);
+            record.write_u64(id);
+            record.write_i64(1);
+            let target = entry.clone();
+            let _ = service.commit_ordered_durable(&entry, record.as_slice(), move || {
+                let PrimitiveBody::Counter(counter) = &target.body else {
+                    unreachable!()
+                };
+                counter.add(37).unwrap();
+                panic!("injected fault after mutating the counter");
+            });
         }
-        let other = service
-            .create_or_open_internal(CreateOrOpenReq::named(
-                ObjectKind::Counter,
-                "apply",
-                "healthy",
-            ))
-            .unwrap()
-            .object_id;
-        let healthy = service.lookup_object_unchecked(other).unwrap();
-        assert_eq!(
-            service
-                .finish_pipelined_commit(&healthy, enqueue_add(&service, &healthy))
-                .unwrap(),
-            1
-        );
-        node.shutdown();
+        panic!("durable apply returned to caller");
     }
+
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = super::tests::fresh_dir("apply-panic");
+    let check_abort = |replay: bool, id: u64| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "service::abandoned::durable_apply_panic_aborts_and_reopens_from_the_wal",
+            "--nocapture",
+        ])
+        .current_dir(&dir.0)
+        .env(WAL_DIR, &dir.0)
+        .env_remove(REPLAY)
+        .env("RUST_BACKTRACE", "0")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null());
+        if replay {
+            cmd.env(REPLAY, "1");
+        }
+        let mut child = Reap(cmd.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "durable apply child did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.signal(), Some(6), "{status}: {stderr}"); // SIGABRT
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.starts_with(&format!("durable apply panicked for object {id}"))),
+            "{stderr}"
+        );
+    };
+    check_abort(false, 1);
+    let (log, recovered) = group_commit_service(&dir.0);
+    let mut out = BinWriter::new();
+    recovered
+        .dispatch_frame(
+            Opcode::CounterGet,
+            0,
+            1,
+            1u64.to_le_bytes().to_vec(),
+            &mut out,
+        )
+        .0
+        .unwrap();
+    assert_eq!(BinReader::new(out.as_slice()).read_i64().unwrap(), 1);
+
+    let queue = recovered
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "apply", "queue"))
+        .unwrap()
+        .object_id;
+    let mut put = BinWriter::new();
+    put.write_u8(WAL_CMD_QUEUE_PUT_V2);
+    put.write_u64(queue);
+    put.write_u64(0);
+    put.write_u64(0);
+    put.write_u32(0);
+    log.append(put.as_slice()).unwrap();
+    drop((recovered, log));
+    check_abort(true, queue);
 }
 
 #[test]
@@ -528,4 +531,181 @@ fn partial_local_session_close_can_finish_after_wal_repair_and_restart() {
     assert!(service.lookup_object_unchecked(ids[0]).is_err());
     assert!(service.lookup_object_unchecked(ids[1]).is_ok());
     assert_eq!(service.close_session(id).unwrap(), 1);
+}
+
+fn group_commit_service(path: &std::path::Path) -> (Arc<LocalWalDataLog>, DataService) {
+    let log = Arc::new(
+        LocalWalDataLog::open(path, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let service = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    (log, service)
+}
+
+fn ordinary_session(service: &DataService) -> u64 {
+    let mut req = BinWriter::new();
+    req.write_u64(60_000);
+    req.write_str("close");
+    let mut out = BinWriter::new();
+    service
+        .handle_open_session(req.as_slice(), &mut out)
+        .unwrap();
+    BinReader::new(out.as_slice()).read_u64().unwrap()
+}
+
+fn attached_counter(service: &DataService, sid: u64) -> u64 {
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "close", sid);
+    req.durable_default = true;
+    service.create_or_open_internal(req).unwrap().object_id
+}
+
+fn delete_count(log: &LocalWalDataLog, id: u64) -> usize {
+    let mut delete = BinWriter::new();
+    delete.write_u8(WAL_CMD_DELETE_OBJECT);
+    delete.write_u64(id);
+    log.replay_from(1)
+        .unwrap()
+        .iter()
+        .filter(|e| e.payload == delete.as_slice())
+        .count()
+}
+
+fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
+    use crate::{DataClient, DataServer, ListenEndpoint};
+    let dir = super::tests::fresh_dir("restart-before-retry");
+    let (log, service) = group_commit_service(&dir.0);
+    let sid = if fenced {
+        open_fenced_session(&service)
+    } else {
+        ordinary_session(&service)
+    };
+    let id = attached_counter(&service, sid);
+    let unbound = attached_counter(&service, 0);
+    let entry = service.lookup_object_unchecked(id).unwrap();
+    let add = enqueue_add(&service, &entry);
+    if fail_sync {
+        assert_eq!(service.finish_pipelined_commit(&entry, add).unwrap(), 1);
+        log.fail_next_syncs(1);
+        assert!(matches!(service.close_session(sid), Err(DataError::Io(_))));
+    } else {
+        assert!(matches!(
+            service.close_session(sid),
+            Err(DataError::Timeout(_))
+        ));
+        assert_eq!(service.finish_pipelined_commit(&entry, add).unwrap(), 1);
+    }
+    drop((entry, service, log));
+    if !fenced && fail_sync {
+        let log = Arc::new(
+            LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        log.fail_next_syncs(1);
+        let opening = DataService::open(
+            DataServiceConfig::default(),
+            log,
+            Arc::new(MemoryStore::new()),
+            Arc::new(crate::ManualClock::new(1000)),
+        );
+        assert!(
+            matches!(opening, Err(DataError::Io(_))),
+            "served before the recovery DELETE synced"
+        );
+    }
+    for restart in 1..=2 {
+        let (log, service) = group_commit_service(&dir.0);
+        let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(service))
+            .unwrap()
+            .with_reaper(false)
+            .spawn();
+        let mut client = DataClient::connect_str(&server.bound_addr().to_string()).unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        client.set_timeouts(timeout, timeout).unwrap();
+        let read = client.counter_get(id, false);
+        if fenced && restart == 1 {
+            assert_eq!(read.unwrap(), 1);
+            assert_eq!(delete_count(&log, id), 0);
+            assert_eq!(server.service().close_session(sid).unwrap(), 1);
+        } else {
+            assert!(
+                matches!(read, Err(DataError::NotFound(_))),
+                "recovered read: {read:?}"
+            );
+            assert_eq!(server.service().close_session(sid).unwrap(), 0);
+        }
+        assert_eq!(delete_count(&log, id), 1);
+        assert_eq!(client.counter_get(unbound, false).unwrap(), 0);
+        assert_eq!(delete_count(&log, unbound), 0);
+        drop(client);
+        server.shutdown();
+    }
+}
+
+#[test]
+fn ordinary_session_ends_on_restart_after_gate_timeout() {
+    restart_before_close_retry(false, false);
+}
+#[test]
+fn ordinary_session_ends_on_restart_after_delete_sync_failure() {
+    restart_before_close_retry(false, true);
+}
+#[test]
+fn fenced_session_survives_restart_after_gate_timeout() {
+    restart_before_close_retry(true, false);
+}
+#[test]
+fn fenced_session_survives_restart_after_delete_sync_failure() {
+    restart_before_close_retry(true, true);
+}
+
+#[test]
+fn simultaneous_local_closes_count_each_object_once() {
+    let dir = super::tests::fresh_dir("two-closes");
+    let (log, service) = group_commit_service(&dir.0);
+    let service = Arc::new(service);
+    let sid = ordinary_session(&service);
+    let a = attached_counter(&service, sid);
+    let entry = service.lookup_object_unchecked(a).unwrap();
+    let gate = service.durable_gate(&entry).unwrap();
+    let initial = Arc::strong_count(&entry);
+    let wait_for_closers = |n| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&entry) < initial + n && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        Arc::strong_count(&entry) >= initial + n
+    };
+    let start_close = || {
+        let service = service.clone();
+        std::thread::spawn(move || service.close_session(sid))
+    };
+    let first = start_close();
+    assert!(wait_for_closers(1));
+    let b = attached_counter(&service, sid);
+    let second = start_close();
+    assert!(wait_for_closers(2));
+    drop(gate);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !first.is_finished() || !second.is_finished() {
+        assert!(Instant::now() < deadline, "close did not finish");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        first.join().unwrap().unwrap() + second.join().unwrap().unwrap(),
+        2
+    );
+    drop((entry, service, log));
+    let (log, service) = group_commit_service(&dir.0);
+    assert!(!service.sessions.lock().unwrap().contains(sid));
+    for id in [a, b] {
+        assert!(matches!(
+            service.lookup_object_unchecked(id),
+            Err(DataError::NotFound(_))
+        ));
+        assert_eq!(delete_count(&log, id), 1);
+    }
 }

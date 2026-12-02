@@ -153,6 +153,10 @@ pub trait DataLog: Send + Sync {
     /// yields the committed index through [`Self::wait_synced_index`]. A replicated log that
     /// commits inside the enqueue returns the index here with token 0.
     ///
+    /// On error, only `DataError::Timeout` may have appended. Every other error
+    /// guarantees this command was refused. A timeout without a token leaves
+    /// resolution to authoritative recovery, as with synchronous append.
+    ///
     /// Allows callers to coalesce concurrent durable writers onto a single group-commit `fdatasync`
     /// while preserving strict WAL ordering.
     fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
