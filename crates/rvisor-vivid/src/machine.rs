@@ -1612,6 +1612,15 @@ struct ValidatedRestore<'a, A: private::VividArch> {
     vcpu_cfgs: Vec<A::VcpuConfig>,
 }
 
+impl<A: private::VividArch> ValidatedRestore<'_, A> {
+    fn build_machine(&self) -> Result<KvmMachine<A>, Error> {
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let machine = A::build(&kvm, &self.vm_cfg, &self.vcpu_cfgs).map_err(Error::Platform)?;
+        A::prepare_restore(&machine, self.decoded.machine_view, self.decoded.isa_state)?;
+        Ok(machine)
+    }
+}
+
 fn validate_restore_inputs<'a, A: private::VividArch>(
     config: &MachineConfig,
     state: &'a [u8],
@@ -1750,7 +1759,7 @@ fn restore_into_shared<A: private::VividArch>(
     if let Some(ram) = ram {
         shared.mem.fill_all_from(ram, true)?;
     }
-    A::restore(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
+    A::restore_state(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
     lock_unpoison(&shared.serial).restore(decoded.devices.serial)?;
 
     for (dev, state) in shared.devices.iter().zip(&decoded.devices.transports) {
@@ -1932,7 +1941,9 @@ impl<A: private::VividArch> Machine<A> {
     ///
     /// Refuses any configuration mismatch (reporting the differing field) before opening KVM,
     /// allocating RAM, or reading from `ram`. `extra_cmdline` and `output_capacity` need not match
-    /// the saved machine.
+    /// the saved machine. On x86-64 a state from another machine view, an ISA state of the wrong
+    /// structure and a TSC frequency KVM will not set are refused on the fresh KVM machine, before
+    /// RAM is allocated or `ram` is read; a register value KVM rejects is found after.
     pub fn restore(
         config: MachineConfig,
         state: &[u8],
@@ -1940,9 +1951,7 @@ impl<A: private::VividArch> Machine<A> {
     ) -> Result<PreparedMachine<A>, Error> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -1960,7 +1969,9 @@ impl<A: private::VividArch> Machine<A> {
     /// Rebuilds an unbooted Vivid machine from `config`, validates `state` and `pieces` before
     /// opening KVM or reserving memory, maps each piece privately (`MAP_PRIVATE`) into a reserved
     /// guest RAM region without copying bytes, restores ISA and device state, and returns a
-    /// [`PreparedMachine`] ready to resume execution from the saved point.
+    /// [`PreparedMachine`] ready to resume execution from the saved point. On x86-64 the machine
+    /// view, the ISA state's structure and the TSC frequency are checked on the fresh KVM machine
+    /// before a piece is mapped.
     ///
     /// Image ranges not covered by any piece read as zero. Guest and monitor writes go to private
     /// pages and never modify any backing file or sibling machine restored from the same files.
@@ -1972,9 +1983,7 @@ impl<A: private::VividArch> Machine<A> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
         let planned = plan_ram_pieces(&validated.regions, pieces, dirty_page_bytes())?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -1997,7 +2006,10 @@ impl<A: private::VividArch> Machine<A> {
     /// to missing-only mode and watches `missing` via `userfaultfd` before restoring ISA and
     /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
     /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
-    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
+    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before the remaining ISA and device
+    /// state is applied. On x86-64 the machine view, the ISA state's structure and the TSC
+    /// frequency are checked on the fresh KVM machine, and the frequency set there, before
+    /// `prepare` is called.
     ///
     /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
     /// or panics they are closed for good. Otherwise they are closed while the watches are set
@@ -2028,9 +2040,7 @@ impl<A: private::VividArch> Machine<A> {
         let page_size = dirty_page_bytes();
         let planned_missing = plan_missing_ranges(&validated.regions, missing, page_size)?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -2245,6 +2255,7 @@ impl<A: private::VividArch> Machine<A> {
             &platform_config,
             &isa_state,
             &devices,
+            A::machine_view(&self.shared.machine),
         )
     }
 
