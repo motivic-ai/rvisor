@@ -621,6 +621,18 @@ mod tests {
             select_worker(vec![candidate], &wf_req, &HashSet::new(), now),
             None
         );
+
+        let mut vivid_req = base_request(JobTier::OnDemand, 500, 256);
+        vivid_req.runtime = rvisor_protocol::JobRuntime::Vivid;
+        let candidate = make_candidate();
+        assert_eq!(
+            filter_candidate(&candidate, &vivid_req, &HashSet::new(), now),
+            Err(FilterReject::UnsupportedRuntime)
+        );
+        assert_eq!(
+            select_worker(vec![candidate], &vivid_req, &HashSet::new(), now),
+            None
+        );
     }
 
     #[test]

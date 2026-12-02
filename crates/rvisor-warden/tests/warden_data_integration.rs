@@ -846,7 +846,7 @@ fn m3_clone_detaches_parent_connections_and_strips_leases_and_claims() {
 
     // Capture parent's DataSessionSnapshot (Ring cursor + held Lock + in-flight Queue claim).
     let snap = DataSessionSnapshot::capture(
-        1001,
+        JobId::new(3, 1),
         vec![SnapshotRingCursor {
             ring_name: "events".into(),
             reader_id: 7,
@@ -864,8 +864,12 @@ fn m3_clone_detaches_parent_connections_and_strips_leases_and_claims() {
 
     // Apply M3 clone hygiene.
     let clone_guardian = LeaseGuardian::new();
-    let hygiene =
-        restore_data_session_for_clone(parent.fs.data_file(), &decoded, 2002, &clone_guardian);
+    let hygiene = restore_data_session_for_clone(
+        parent.fs.data_file(),
+        &decoded,
+        JobId::new(3, 2),
+        &clone_guardian,
+    );
 
     assert_eq!(hygiene.detached_parent_connections, 1);
     assert_eq!(parent_data.open_count(), 0);
@@ -899,7 +903,7 @@ fn m3_clone_detaches_parent_connections_and_strips_leases_and_claims() {
         LocalLeaseStatus::NotHeld
     );
     assert_eq!(hygiene.restored_session.mode, RestoreMode::Clone);
-    assert_eq!(hygiene.restored_session.sandbox_id, 2002);
+    assert_eq!(hygiene.restored_session.job_id, JobId::new(3, 2));
     assert!(
         hygiene
             .restored_session
@@ -919,7 +923,7 @@ fn m3_clone_detaches_parent_connections_and_strips_leases_and_claims() {
     // Clone gets a fresh WardenDataFile with zero inherited object grants, still pinned to "clone-ns".
     let clone_harness = TestSandboxHarness::build(SandboxFsConfig::for_job(JobId::new(3, 2)));
     let clone_data = parent_data
-        .clone_for_new_sandbox(clone_harness.fs.vfs(), 2002, None, None)
+        .clone_for_new_sandbox(clone_harness.fs.vfs(), JobId::new(3, 2), None, None)
         .expect("clone_for_new_sandbox");
     assert_eq!(clone_data.open_count(), 0);
     assert_eq!(clone_data.as_direct().unwrap().scope_grant_counts(), (0, 0));
@@ -1066,7 +1070,7 @@ fn m8_blue_green_handover_preserves_viable_leases_and_fails_closed_on_expired() 
             .expect("register blue lease");
 
         let snap = DataSessionSnapshot::capture(
-            8001,
+            JobId::new(8, 1),
             vec![SnapshotRingCursor {
                 ring_name: "stream-a".into(),
                 reader_id: 2,
@@ -1154,7 +1158,7 @@ fn m8_blue_green_handover_preserves_viable_leases_and_fails_closed_on_expired() 
             ))
             .expect("register expiring lease");
 
-        let snap = DataSessionSnapshot::capture(8002, vec![], &blue_guardian, vec![]);
+        let snap = DataSessionSnapshot::capture(JobId::new(8, 2), vec![], &blue_guardian, vec![]);
 
         let (mut blue_tx, mut green_tx) = UnixSocketHandoverTransport::pair().expect("pair");
         let green_guardian = Arc::new(LeaseGuardian::new());

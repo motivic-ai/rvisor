@@ -7,6 +7,8 @@
 //! and replays unacknowledged calls with their original `seq` for exactly-once application.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,6 +23,11 @@ use crate::transport::VolumeTransport;
 
 /// Default number of automatic session-reopen retries on transient disconnect / stale session.
 pub const DEFAULT_MAX_RECONNECT_RETRIES: usize = 2;
+
+/// Choose a non-zero random 64-bit client instance identifier for a new [`VolumeSession`].
+fn generate_client_instance() -> u64 {
+    RandomState::new().build_hasher().finish().max(1)
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum LeaseKey {
@@ -43,6 +50,7 @@ pub struct SessionInfo {
     pub volume_id: VolumeId,
     pub job_id: JobId,
     pub placement_epoch: PlacementEpoch,
+    pub client_instance: u64,
     pub session_id: SessionId,
     pub next_seq: u64,
     pub leader_term: LeaderTerm,
@@ -78,13 +86,19 @@ struct SessionState {
 
 /// Stateful, idempotent client session over a [`VolumeTransport`].
 ///
-/// Never holds any internal lock across [`VolumeTransport::send_request`] calls.
+/// `state` is never held across [`VolumeTransport::send_request`] calls. `reopen_lock` is held
+/// across at most one `OpenSession` RPC in `reopen_if_unchanged` and the open-and-store phase of
+/// `reconnect_with_acquire_outcomes` so concurrent callers cannot race `OpenSession` and store a
+/// superseded session id; no other mount or session lock is ever held across `reopen_lock`, and
+/// nothing holding `state` ever acquires `reopen_lock`.
 pub struct VolumeSession<T: VolumeTransport> {
     volume_id: VolumeId,
     job_id: JobId,
+    client_instance: u64,
     transport: T,
     next_seq: AtomicU64,
     max_reconnect_retries: usize,
+    reopen_lock: Mutex<()>,
     state: Mutex<SessionState>,
 }
 
@@ -108,7 +122,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
         )
     }
 
-    /// Open a session with an explicit automatic-reconnect retry budget and starting `next_seq`.
+    /// Open a session with an explicit automatic-reconnect retry budget and starting `next_seq` of `1`.
     pub fn open_with_retries(
         volume_id: VolumeId,
         job_id: JobId,
@@ -129,7 +143,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
     }
 
     /// Open a session with explicit retry budget and starting monotonic sequence counter
-    /// (used by `restore_resume` so resumed RPCs never collide with previously applied sequences).
+    /// (used by `restore_resume` so resumed RPCs continue from the snapshot's `next_seq`).
     pub fn open_with_options(
         volume_id: VolumeId,
         job_id: JobId,
@@ -139,6 +153,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
         max_reconnect_retries: usize,
         initial_next_seq: u64,
     ) -> Result<(Self, Vec<HeldLease>), VolumeClientError> {
+        let client_instance = generate_client_instance();
         let resp = transport.send_request(VolumeRequestEnvelope {
             session_id: 0,
             seq: 0,
@@ -147,6 +162,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
                 tenant_id: 0,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases: initial_leases.clone(),
             },
         })?;
@@ -171,9 +187,11 @@ impl<T: VolumeTransport> VolumeSession<T> {
         let session = Self {
             volume_id,
             job_id,
+            client_instance,
             transport,
             next_seq: AtomicU64::new(initial_next_seq.max(1)),
             max_reconnect_retries,
+            reopen_lock: Mutex::new(()),
             state: Mutex::new(SessionState {
                 placement_epoch,
                 session_id,
@@ -193,10 +211,16 @@ impl<T: VolumeTransport> VolumeSession<T> {
             volume_id: self.volume_id,
             job_id: self.job_id,
             placement_epoch: st.placement_epoch,
+            client_instance: self.client_instance,
             session_id: st.session_id,
             next_seq: self.next_seq.load(Ordering::Acquire),
             leader_term: st.leader_term,
         }
+    }
+
+    /// Client instance identifier bound to this session.
+    pub const fn client_instance(&self) -> u64 {
+        self.client_instance
     }
 
     /// Volume identifier bound to this session.
@@ -366,15 +390,19 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
     /// Issue a request using an explicit sequence number (internal helper for idempotent retry).
     ///
+    /// When `seq > 0`, records `(seq, request)` in `pending_unacked` across transient disconnects
+    /// for replay on `reconnect`. When `seq == 0`, sends untracked (still retrying transient
+    /// disconnects within the current epoch, never kept in `pending_unacked` for replay).
+    ///
     /// Returns `(result, dropped_after_disconnect)` where `dropped_after_disconnect` is `true`
-    /// iff `seq` was removed from `pending_unacked` after at least one prior attempt failed with
-    /// a transient disconnect.
+    /// iff `seq` was removed from `pending_unacked` (or an untracked call finished) after at
+    /// least one prior attempt failed with a transient disconnect.
     fn call_with_seq(
         &self,
         seq: u64,
         request: VolumeRequest,
     ) -> (Result<VolumeResponse, VolumeClientError>, bool) {
-        {
+        if seq > 0 {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pending_unacked.insert(seq, request.clone());
         }
@@ -394,14 +422,16 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
             match res {
                 Ok(resp) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending_unacked.remove(&seq);
+                    if seq > 0 {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                    }
                     return (Ok(resp), attempt > 0);
                 }
                 Err(err) if err.is_transient_disconnect() => {
                     if attempt >= self.max_reconnect_retries {
-                        // Leave `(seq, request)` in `pending_unacked` so a subsequent explicit
-                        // `reconnect(new_epoch)` can replay it with the same `seq`.
+                        // When `seq > 0`, leave `(seq, request)` in `pending_unacked` so a
+                        // subsequent explicit `reconnect(new_epoch)` can replay it with the same `seq`.
                         return (Err(err), false);
                     }
                     attempt += 1;
@@ -414,8 +444,10 @@ impl<T: VolumeTransport> VolumeSession<T> {
                     }
                 }
                 Err(err) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending_unacked.remove(&seq);
+                    if seq > 0 {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                    }
                     return (Err(err), attempt > 0);
                 }
             }
@@ -425,6 +457,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
     /// Re-open a session at the current placement epoch if another thread has not already
     /// moved past `failed_session_id`.
     fn reopen_if_unchanged(&self, failed_session_id: SessionId) -> Result<(), VolumeClientError> {
+        let _reopen_guard = self.reopen_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (placement_epoch, held_leases) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.session_id != failed_session_id {
@@ -444,6 +477,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
                 tenant_id: 0,
                 job_id: self.job_id,
                 placement_epoch,
+                client_instance: self.client_instance,
                 held_leases,
             },
         })?;
@@ -458,10 +492,8 @@ impl<T: VolumeTransport> VolumeSession<T> {
         };
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.session_id == failed_session_id || st.placement_epoch == placement_epoch {
-            st.session_id = new_session_id;
-            st.leader_term = new_leader_term;
-        }
+        st.session_id = new_session_id;
+        st.leader_term = new_leader_term;
         for revoked in revoked_leases {
             let key = LeaseKey::from_held(revoked);
             if st.held_leases.get(&key) == Some(&revoked) {
@@ -491,53 +523,63 @@ impl<T: VolumeTransport> VolumeSession<T> {
         new_epoch: PlacementEpoch,
         mut on_possible_orphan: impl FnMut(ReplayedAcquireTarget),
     ) -> Result<(ReconnectOutcome, Vec<ReplayedAcquireTarget>), VolumeClientError> {
-        let held_leases = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if new_epoch < st.placement_epoch {
-                return Err(VolumeClientError::StalePlacementEpoch {
-                    current: st.placement_epoch,
-                    offered: new_epoch,
-                });
-            }
-            st.held_leases.values().copied().collect::<Vec<_>>()
-        };
-
-        let resp = self.transport.send_request(VolumeRequestEnvelope {
-            session_id: 0,
-            seq: 0,
-            request: VolumeRequest::OpenSession {
-                volume_id: self.volume_id,
-                tenant_id: 0,
-                job_id: self.job_id,
-                placement_epoch: new_epoch,
-                held_leases,
-            },
-        })?;
-
-        let (new_session_id, new_leader_term, revoked_leases) = match resp {
-            VolumeResponse::SessionOpened {
-                session_id,
-                leader_term,
-                revoked_leases,
-            } => (session_id, leader_term, revoked_leases),
-            _ => return Err(VolumeClientError::UnexpectedResponse("SessionOpened")),
-        };
-
-        let pending_to_replay: Vec<(u64, VolumeRequest)> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.placement_epoch = new_epoch;
-            st.session_id = new_session_id;
-            st.leader_term = new_leader_term;
-            for revoked in &revoked_leases {
-                let key = LeaseKey::from_held(*revoked);
-                if st.held_leases.get(&key) == Some(revoked) {
-                    st.held_leases.remove(&key);
+        let (new_session_id, new_leader_term, revoked_leases, pending_to_replay) = {
+            let _reopen_guard = self.reopen_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let held_leases = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if new_epoch < st.placement_epoch {
+                    return Err(VolumeClientError::StalePlacementEpoch {
+                        current: st.placement_epoch,
+                        offered: new_epoch,
+                    });
                 }
-            }
-            st.pending_unacked
-                .iter()
-                .map(|(&seq, req)| (seq, req.clone()))
-                .collect()
+                st.held_leases.values().copied().collect::<Vec<_>>()
+            };
+
+            let resp = self.transport.send_request(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 0,
+                request: VolumeRequest::OpenSession {
+                    volume_id: self.volume_id,
+                    tenant_id: 0,
+                    job_id: self.job_id,
+                    placement_epoch: new_epoch,
+                    client_instance: self.client_instance,
+                    held_leases,
+                },
+            })?;
+
+            let (new_session_id, new_leader_term, revoked_leases) = match resp {
+                VolumeResponse::SessionOpened {
+                    session_id,
+                    leader_term,
+                    revoked_leases,
+                } => (session_id, leader_term, revoked_leases),
+                _ => return Err(VolumeClientError::UnexpectedResponse("SessionOpened")),
+            };
+
+            let pending_to_replay: Vec<(u64, VolumeRequest)> = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.placement_epoch = new_epoch;
+                st.session_id = new_session_id;
+                st.leader_term = new_leader_term;
+                for revoked in &revoked_leases {
+                    let key = LeaseKey::from_held(*revoked);
+                    if st.held_leases.get(&key) == Some(revoked) {
+                        st.held_leases.remove(&key);
+                    }
+                }
+                st.pending_unacked
+                    .iter()
+                    .map(|(&seq, req)| (seq, req.clone()))
+                    .collect()
+            };
+            (
+                new_session_id,
+                new_leader_term,
+                revoked_leases,
+                pending_to_replay,
+            )
         };
 
         // Replay unacknowledged calls in ascending sequence order with their exact original `seq`.
@@ -648,11 +690,19 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
     /// Announce a planned pause (e.g. snapshot or live migration freeze) so the volume
     /// service excuses silence until `until_unix_ms`.
+    ///
+    /// Sent untracked (`seq = 0`, active `session_id`) so it is never kept in `pending_unacked`
+    /// for replay after a newer-epoch `reconnect` ends the pause.
     pub fn announce_pause(&self, until_unix_ms: u64) -> Result<(), VolumeClientError> {
-        let resp = self.call(VolumeRequest::AnnouncePause {
-            job_id: self.job_id,
-            until_unix_ms,
-        })?;
+        let resp = self
+            .call_with_seq(
+                0,
+                VolumeRequest::AnnouncePause {
+                    job_id: self.job_id,
+                    until_unix_ms,
+                },
+            )
+            .0?;
         match resp {
             VolumeResponse::Unit => Ok(()),
             _ => Err(VolumeClientError::UnexpectedResponse("Unit")),

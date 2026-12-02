@@ -20,9 +20,9 @@ use rvisor_infra_log::raft::{
     Role, Snapshot as RaftSnapshot, StateMachine, WalDurability,
 };
 use rvisor_infra_volume::{
-    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, ListenEndpoint,
+    EXTENT_ALIGN, ExtentBacking, ExtentDelta, HeldLease, InodeId, LeaseMode, ListenEndpoint,
     LocalWalVolumeLog, LockKind, LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog,
-    SessionId, SystemClock, TREE_SHARD_FANOUT, VOLUME_RAFT_SNAPSHOT_MAGIC,
+    SessionId, SystemClock, TREE_SHARD_FANOUT, VOLUME_PROTO_VERSION, VOLUME_RAFT_SNAPSHOT_MAGIC,
     VOLUME_RAFT_SNAPSHOT_VERSION, VolumeClient, VolumeConfig, VolumeError, VolumeId, VolumeLog,
     VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeServer,
     VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, shard_for_inode,
@@ -1335,10 +1335,14 @@ fn resign_rvvr_snapshot(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-fn build_empty_v1_rvvr_snapshot(applied_index: u64, applied_term: u64) -> Vec<u8> {
+fn build_empty_legacy_rvvr_snapshot(
+    version: u16,
+    applied_index: u64,
+    applied_term: u64,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&VOLUME_RAFT_SNAPSHOT_MAGIC);
-    out.extend_from_slice(&1u16.to_le_bytes()); // legacy v1
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&applied_index.to_le_bytes());
     out.extend_from_slice(&applied_term.to_le_bytes());
     out.extend_from_slice(&1u64.to_le_bytes()); // next_session_id
@@ -1384,12 +1388,14 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
     // 2. A decodable command that returns a deterministic error (wrong-tenant OpenSession)
     //    must still advance last_applied_index and NOT poison the state machine.
     let mut bad_tenant_open = Vec::new();
-    bad_tenant_open.extend_from_slice(&2u16.to_le_bytes()); // LOG_CMD_VERSION = 2
+    bad_tenant_open.extend_from_slice(&3u16.to_le_bytes()); // LOG_CMD_VERSION = 3
     bad_tenant_open.push(2u8); // LogCommand::OpenSession tag
     bad_tenant_open.extend_from_slice(&700u64.to_le_bytes()); // volume_id
     bad_tenant_open.extend_from_slice(&8u64.to_le_bytes()); // wrong tenant_id
     bad_tenant_open.extend_from_slice(&job(88).to_le_bytes());
     bad_tenant_open.extend_from_slice(&1u64.to_le_bytes()); // placement_epoch
+    bad_tenant_open.extend_from_slice(&0u64.to_le_bytes()); // client_instance
+    bad_tenant_open.extend_from_slice(&0u64.to_le_bytes()); // now_unix_ms
     bad_tenant_open.extend_from_slice(&0u32.to_le_bytes()); // held_leases len = 0
     let det_receipt = node.propose(bad_tenant_open).unwrap();
     assert_eq!(det_receipt.response.first().copied(), Some(1));
@@ -1489,12 +1495,14 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
         "server fatal error must name index {bad_index} and version 1, got: {srv_err_msg}"
     );
 
-    // 4. Truncated record, v1 record, and unknown command tag are fatal on VolumeRaftStateMachine::apply,
-    //    do not advance last_applied_index, ignore subsequent entries, and refuse snapshots.
+    // 4. Truncated record, legacy v1/v2 records, and unknown command tag are fatal on
+    //    VolumeRaftStateMachine::apply, do not advance last_applied_index, ignore subsequent
+    //    entries, and refuse snapshots.
     for (label, bad_bytes, expected_substr) in [
         ("v1", vec![1u8, 0u8, 1u8], "version 1"),
-        ("truncated", vec![2u8], "truncated"),
-        ("unknown tag", vec![2u8, 0u8, 255u8], "version 2"),
+        ("v2", vec![2u8, 0u8, 1u8], "version 2"),
+        ("truncated", vec![3u8], "truncated"),
+        ("unknown tag", vec![3u8, 0u8, 255u8], "version 3"),
     ] {
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut sm = VolumeRaftStateMachine::new().with_stop_signal(Arc::clone(&stop_flag));
@@ -1559,69 +1567,72 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
 }
 
 #[test]
-fn snapshot_v1_refused_and_v2_validates_session_volume_and_tenant() {
+fn snapshot_legacy_versions_refused_and_v3_validates_session_volume_and_tenant() {
     assert_eq!(
-        VOLUME_RAFT_SNAPSHOT_VERSION, 2,
-        "RVVR snapshot version must be 2"
+        VOLUME_RAFT_SNAPSHOT_VERSION, 3,
+        "RVVR snapshot version must be 3"
     );
 
-    // 1. Valid CRC32C v1 RVVR snapshot must be refused cleanly on restore_from_bytes,
+    // 1. Valid CRC32C v1 and v2 RVVR snapshots must be refused cleanly on restore_from_bytes,
     //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
-    let v1_snap = build_empty_v1_rvvr_snapshot(5, 1);
-    let mut sm = VolumeRaftStateMachine::new();
-    let err = sm
-        .restore_from_bytes(&v1_snap)
-        .expect_err("v1 RVVR snapshot must be refused");
-    assert!(
-        matches!(err, VolumeError::Wire(WireError::UnsupportedVersion(1))),
-        "expected UnsupportedVersion(1) for v1 RVVR snapshot, got: {err:?}"
-    );
-    let sm_err = StateMachine::restore_snapshot(&mut sm, &v1_snap)
-        .expect_err("InstallSnapshot restore_snapshot must refuse v1 RVVR snapshot");
-    assert!(
-        sm_err.contains('1'),
-        "InstallSnapshot error should mention version 1, got: {sm_err}"
-    );
+    for legacy_ver in [1u16, 2u16] {
+        let legacy_snap = build_empty_legacy_rvvr_snapshot(legacy_ver, 5, 1);
+        let mut sm = VolumeRaftStateMachine::new();
+        let err = sm
+            .restore_from_bytes(&legacy_snap)
+            .expect_err("legacy RVVR snapshot must be refused");
+        assert!(
+            matches!(err, VolumeError::Wire(WireError::UnsupportedVersion(v)) if v == legacy_ver),
+            "expected UnsupportedVersion({legacy_ver}) for legacy RVVR snapshot, got: {err:?}"
+        );
+        let sm_err = StateMachine::restore_snapshot(&mut sm, &legacy_snap)
+            .expect_err("InstallSnapshot restore_snapshot must refuse legacy RVVR snapshot");
+        assert!(
+            sm_err.contains(&legacy_ver.to_string()),
+            "InstallSnapshot error should mention version {legacy_ver}, got: {sm_err}"
+        );
 
-    // Persist the v1 RVVR snapshot into a Raft state dir and confirm RaftNode::spawn refuses it.
-    let dir = TempDirGuard::new("v1-snap-spawn");
-    let raft_dir = dir.path().join("raft");
-    let bound = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
-    let cluster_cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
-    {
-        let (mut wal, _) = RaftWal::open_and_recover(&raft_dir, WalDurability::WriteOnly).unwrap();
-        let req = PersistRequest {
-            persist_id: 1,
-            hard_state: Some(HardState {
-                term: LeaderTerm(1),
-                voted_for: Some(1),
-            }),
-            truncate_after: None,
-            entries: Vec::new(),
-            snapshot: Some(RaftSnapshot {
-                last_included_index: 5,
-                last_included_term: LeaderTerm(1),
-                config: cluster_cfg.clone(),
-                data: v1_snap.clone().into(),
-            }),
-            snapshot_suffix: Vec::new(),
-        };
-        wal.apply_persist_group(&[req]).unwrap();
+        // Persist the legacy RVVR snapshot into a Raft state dir and confirm RaftNode::spawn refuses it.
+        let dir = TempDirGuard::new(&format!("v{legacy_ver}-snap-spawn"));
+        let raft_dir = dir.path().join("raft");
+        let bound = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
+        let cluster_cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+        {
+            let (mut wal, _) =
+                RaftWal::open_and_recover(&raft_dir, WalDurability::WriteOnly).unwrap();
+            let req = PersistRequest {
+                persist_id: 1,
+                hard_state: Some(HardState {
+                    term: LeaderTerm(1),
+                    voted_for: Some(1),
+                }),
+                truncate_after: None,
+                entries: Vec::new(),
+                snapshot: Some(RaftSnapshot {
+                    last_included_index: 5,
+                    last_included_term: LeaderTerm(1),
+                    config: cluster_cfg.clone(),
+                    data: legacy_snap.clone().into(),
+                }),
+                snapshot_suffix: Vec::new(),
+            };
+            wal.apply_persist_group(&[req]).unwrap();
+        }
+        let spawn_err = RaftNode::spawn(
+            RaftConfig::new(1, cluster_cfg, WalDurability::WriteOnly, Some(raft_dir)),
+            VolumeRaftStateMachine::new(),
+            Some(bound),
+        )
+        .err()
+        .expect("RaftNode::spawn must refuse state dir containing legacy RVVR snapshot");
+        assert!(
+            spawn_err.to_string().contains(&legacy_ver.to_string()),
+            "spawn error should mention unsupported version {legacy_ver}, got: {spawn_err}"
+        );
     }
-    let spawn_err = RaftNode::spawn(
-        RaftConfig::new(1, cluster_cfg, WalDurability::WriteOnly, Some(raft_dir)),
-        VolumeRaftStateMachine::new(),
-        Some(bound),
-    )
-    .err()
-    .expect("RaftNode::spawn must refuse state dir containing v1 RVVR snapshot");
-    assert!(
-        spawn_err.to_string().contains('1'),
-        "spawn error should mention unsupported version 1, got: {spawn_err}"
-    );
 
-    // 2. Produce a genuine v2 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
-    let cluster = StatefulVolumeCluster::start("v2-snap-tenant", 1, WalDurability::InMemory);
+    // 2. Produce a genuine v3 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
+    let cluster = StatefulVolumeCluster::start("v3-snap-tenant", 1, WalDurability::InMemory);
     let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
     let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
     let svc = VolumeService::open(
@@ -1641,63 +1652,75 @@ fn snapshot_v1_refused_and_v2_validates_session_volume_and_tenant() {
     )
     .unwrap();
     let (sid, _, _) = svc
-        .open_session(700, 7, JobId::new(1, 77), PlacementEpoch(1), vec![])
+        .open_session_with_instance(
+            700,
+            7,
+            JobId::new(1, 77),
+            PlacementEpoch(1),
+            0xCAFE_BABE,
+            vec![],
+        )
         .unwrap();
     assert!(sid > 0);
 
-    let snap_v2 = node
+    let snap_v3 = node
         .query_state(|sm| sm.encode_snapshot().unwrap())
         .unwrap();
-    assert_eq!(u16::from_le_bytes([snap_v2[4], snap_v2[5]]), 2);
+    assert_eq!(u16::from_le_bytes([snap_v3[4], snap_v3[5]]), 3);
 
-    // Clean round-trip succeeds.
+    // Clean round-trip succeeds and preserves client_instance.
     let mut restored = VolumeRaftStateMachine::new();
-    restored.restore_from_bytes(&snap_v2).unwrap();
-    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v2);
+    restored.restore_from_bytes(&snap_v3).unwrap();
+    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v3);
+    assert_eq!(
+        restored.session_client_instance(700, JobId::new(1, 77)),
+        Some(0xCAFE_BABE)
+    );
 
-    // Refusing a v1 snapshot on a POPULATED state machine must leave its volumes and sessions intact.
-    let populated_v1_err = StateMachine::restore_snapshot(&mut restored, &v1_snap)
-        .expect_err("populated state machine must refuse v1 RVVR snapshot");
+    // Refusing a legacy v2 snapshot on a POPULATED state machine must leave its volumes and sessions intact.
+    let v2_snap = build_empty_legacy_rvvr_snapshot(2, 5, 1);
+    let populated_v2_err = StateMachine::restore_snapshot(&mut restored, &v2_snap)
+        .expect_err("populated state machine must refuse v2 RVVR snapshot");
     assert!(
-        populated_v1_err.contains('1'),
-        "populated restore_snapshot error should mention version 1, got: {populated_v1_err}"
+        populated_v2_err.contains('2'),
+        "populated restore_snapshot error should mention version 2, got: {populated_v2_err}"
     );
     assert_eq!(restored.volume_count(), 1);
     assert!(restored.fatal_error().is_none());
     assert_eq!(
         restored.encode_to_bytes().unwrap(),
-        snap_v2,
-        "failed v1 restore_snapshot must leave populated volumes and sessions intact"
+        snap_v3,
+        "failed v2 restore_snapshot must leave populated volumes and sessions intact"
     );
 
     // Locate the single active session record near the tail:
     // vol_id(8) + job_id(10) + session_id(8) + tenant_id(8) + placement_epoch(8)
-    // + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + recalls_len(4) + crc(4) = 62 bytes.
-    let len = snap_v2.len();
-    let vol_off = len - 62;
-    let tenant_off = len - 36;
-    assert_eq!(&snap_v2[vol_off..vol_off + 8], &700u64.to_le_bytes());
-    assert_eq!(&snap_v2[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
+    // + client_instance(8) + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + recalls_len(4) + crc(4) = 70 bytes.
+    let len = snap_v3.len();
+    let vol_off = len - 70;
+    let tenant_off = len - 44;
+    assert_eq!(&snap_v3[vol_off..vol_off + 8], &700u64.to_le_bytes());
+    assert_eq!(&snap_v3[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
 
     // Mutate session tenant_id from 7 to 8 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut wrong_tenant_snap = snap_v2.clone();
+    let mut wrong_tenant_snap = snap_v3.clone();
     wrong_tenant_snap[tenant_off..tenant_off + 8].copy_from_slice(&8u64.to_le_bytes());
     let wrong_tenant_snap = resign_rvvr_snapshot(wrong_tenant_snap);
     let err_tenant = VolumeRaftStateMachine::new()
         .restore_from_bytes(&wrong_tenant_snap)
-        .expect_err("v2 snapshot with mismatched session tenant must be refused");
+        .expect_err("v3 snapshot with mismatched session tenant must be refused");
     assert!(
         matches!(err_tenant, VolumeError::CorruptLog(_)),
         "expected CorruptLog for mismatched session tenant, got: {err_tenant:?}"
     );
 
     // Mutate session vol_id from 700 to missing volume 9999 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut missing_vol_snap = snap_v2;
+    let mut missing_vol_snap = snap_v3;
     missing_vol_snap[vol_off..vol_off + 8].copy_from_slice(&9999u64.to_le_bytes());
     let missing_vol_snap = resign_rvvr_snapshot(missing_vol_snap);
     let err_missing = VolumeRaftStateMachine::new()
         .restore_from_bytes(&missing_vol_snap)
-        .expect_err("v2 snapshot with session referencing missing volume must be refused");
+        .expect_err("v3 snapshot with session referencing missing volume must be refused");
     assert!(
         matches!(err_missing, VolumeError::CorruptLog(_)),
         "expected CorruptLog for missing-volume session, got: {err_missing:?}"
@@ -1720,10 +1743,11 @@ where
 
 fn encode_v2_announce_pause(job_id: JobId, until_unix_ms: u64) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&2u16.to_le_bytes()); // LOG_CMD_VERSION = 2
+    out.extend_from_slice(&3u16.to_le_bytes()); // LOG_CMD_VERSION = 3
     out.push(4u8); // LogCommand::AnnouncePause tag
     out.extend_from_slice(&job_id.to_le_bytes());
     out.extend_from_slice(&until_unix_ms.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // announced_epoch = PlacementEpoch(0)
     out
 }
 
@@ -1935,10 +1959,10 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             "follower node 3 did not apply valid v2 entry"
         );
 
-        // Commit an undecodable v3 entry followed by another v2 entry so leader_commit >= bad_idx
+        // Commit an undecodable v4 entry followed by another valid entry so leader_commit >= bad_idx
         // is guaranteed to reach follower Node 3.
-        let bad_v3 = vec![3u8, 0u8, 1u8];
-        let bad_receipt = leader.propose(bad_v3).unwrap();
+        let bad_v4 = vec![4u8, 0u8, 1u8];
+        let bad_receipt = leader.propose(bad_v4).unwrap();
         let _ = leader
             .propose(encode_v2_announce_pause(job(11), 6_000))
             .unwrap();
@@ -1959,8 +1983,8 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             .fatal_error()
             .expect("poisoned follower must retain fatal_error after stopping");
         assert!(
-            n3_fatal.contains(&bad_receipt.index.to_string()) && n3_fatal.contains('3'),
-            "follower fatal_error must name index {} and version 3, got: {n3_fatal}",
+            n3_fatal.contains(&bad_receipt.index.to_string()) && n3_fatal.contains('4'),
+            "follower fatal_error must name index {} and version 4, got: {n3_fatal}",
             bad_receipt.index
         );
 
@@ -2038,12 +2062,12 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
         }
         n1.shutdown();
 
-        // Restart validation on Node 3's state dir must refuse the v3 record at startup.
+        // Restart validation on Node 3's state dir must refuse the v4 record at startup.
         let restart_err = validate_raft_state_dir(&dir3, WalDurability::Fdatasync)
             .expect_err("restarting poisoned follower node 3 must refuse at startup");
         assert!(
-            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("version 3")),
-            "expected CorruptLog naming version 3, got: {restart_err:?}"
+            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("version 4")),
+            "expected CorruptLog naming version 4, got: {restart_err:?}"
         );
     }
 }
@@ -2145,7 +2169,7 @@ fn raft_inflight_write_behind_undecodable_record_returns_corrupt_log_without_app
     client
         .set_timeouts(Some(Duration::from_secs(10)), Some(Duration::from_secs(10)))
         .unwrap();
-    assert_eq!(client.handshake().unwrap(), 2);
+    assert_eq!(client.handshake().unwrap(), VOLUME_PROTO_VERSION);
     // Confirm the client path and leader lease are warm.
     assert!(matches!(
         client
@@ -2391,4 +2415,643 @@ fn validate_raft_state_dir_handles_empty_snapshot_plus_tail_and_torn_tail() {
     fs::write(&wal_path, &raw[..raw.len() - 5]).unwrap();
     validate_raft_state_dir(&torn_dir, WalDurability::Fdatasync)
         .expect("partially written last WAL record must be tolerated like RaftWal recovery");
+}
+
+#[test]
+fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapshot() {
+    let mut cluster = StatefulVolumeCluster::start("dedup-3node", 3, WalDurability::WriteOnly);
+    let leader1 = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let leader1_id = leader1.node_id();
+    let followers = cluster.followers_of(leader1_id);
+    assert_eq!(followers.len(), 2);
+    let follower_b_id = followers[0].node_id();
+    let follower_c_id = followers[1].node_id();
+
+    let leader1_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&leader1)));
+    let svc1 = Arc::new(
+        VolumeService::open(
+            cluster.blob_store.clone(),
+            leader1_log.clone(),
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    let vol_id = 601u64;
+    svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
+
+    // Bind a real TCP VolumeServer on leader 1.
+    let server = VolumeServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc1))
+        .unwrap()
+        .spawn();
+    let rvisor_infra_volume::BoundAddress::Tcp(srv_addr) = *server.bound_addr() else {
+        panic!("expected TCP address");
+    };
+
+    let j = job(601);
+    let client_inst = 0xDEAD_BEEF_1234_5678u64;
+
+    // Open session over real TCP with non-zero client_instance.
+    let mut c1 = VolumeClient::connect_tcp(srv_addr).unwrap();
+    assert_eq!(c1.handshake().unwrap(), VOLUME_PROTO_VERSION);
+    let sid1 = match c1
+        .call(
+            0,
+            0,
+            VolumeRequest::OpenSession {
+                volume_id: vol_id,
+                tenant_id: 0,
+                job_id: j,
+                placement_epoch: PlacementEpoch(1),
+                client_instance: client_inst,
+                held_leases: vec![],
+            },
+        )
+        .unwrap()
+    {
+        VolumeResponse::SessionOpened { session_id, .. } => session_id,
+        other => panic!("expected SessionOpened, got {other:?}"),
+    };
+
+    // Commit Create (seq 1), Rename (seq 2), Unlink (seq 3) and simulate client losing
+    // each reply by closing TCP connection, reconnecting, reopening with same client_instance
+    // & epoch, and replaying the exact same seq against the same leader.
+    let created = match c1
+        .call(
+            sid1,
+            1,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "raft_once.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    drop(c1);
+
+    let mut c2 = VolumeClient::connect_tcp(srv_addr).unwrap();
+    assert_eq!(c2.handshake().unwrap(), VOLUME_PROTO_VERSION);
+    let sid2 = match c2
+        .call(
+            0,
+            0,
+            VolumeRequest::OpenSession {
+                volume_id: vol_id,
+                tenant_id: 0,
+                job_id: j,
+                placement_epoch: PlacementEpoch(1),
+                client_instance: client_inst,
+                held_leases: vec![],
+            },
+        )
+        .unwrap()
+    {
+        VolumeResponse::SessionOpened { session_id, .. } => session_id,
+        other => panic!("expected SessionOpened, got {other:?}"),
+    };
+    assert_ne!(sid2, sid1);
+    let replayed_create = c2
+        .call(
+            sid2,
+            1,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "raft_once.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .expect("replayed Create after reopen on 3-node leader must succeed from dedup table");
+    assert_eq!(
+        replayed_create,
+        VolumeResponse::Attr {
+            attr: created.clone()
+        }
+    );
+
+    let renamed = match c2
+        .call(
+            sid2,
+            2,
+            VolumeRequest::Rename {
+                old_parent: ROOT_INODE,
+                old_name: "raft_once.txt".into(),
+                new_parent: ROOT_INODE,
+                new_name: "raft_renamed.txt".into(),
+            },
+        )
+        .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    assert_eq!(renamed.inode, created.inode);
+    drop(c2);
+
+    let mut c3 = VolumeClient::connect_tcp(srv_addr).unwrap();
+    assert_eq!(c3.handshake().unwrap(), VOLUME_PROTO_VERSION);
+    let sid3 = match c3
+        .call(
+            0,
+            0,
+            VolumeRequest::OpenSession {
+                volume_id: vol_id,
+                tenant_id: 0,
+                job_id: j,
+                placement_epoch: PlacementEpoch(1),
+                client_instance: client_inst,
+                held_leases: vec![],
+            },
+        )
+        .unwrap()
+    {
+        VolumeResponse::SessionOpened { session_id, .. } => session_id,
+        other => panic!("expected SessionOpened, got {other:?}"),
+    };
+    assert_eq!(
+        c3.call(
+            sid3,
+            2,
+            VolumeRequest::Rename {
+                old_parent: ROOT_INODE,
+                old_name: "raft_once.txt".into(),
+                new_parent: ROOT_INODE,
+                new_name: "raft_renamed.txt".into(),
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Attr {
+            attr: renamed.clone()
+        }
+    );
+
+    assert!(matches!(
+        c3.call(
+            sid3,
+            3,
+            VolumeRequest::Unlink {
+                parent: ROOT_INODE,
+                name: "raft_renamed.txt".into(),
+                is_dir: false,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    ));
+    drop(c3);
+
+    // Wait for both followers to apply all entries and verify identical client_instance and
+    // applied_seqs count on leader and followers.
+    let target_idx = leader1_log.last_index();
+    for f in &followers {
+        wait_applied(f, target_idx, CATCHUP_TIMEOUT);
+    }
+    let leader_inst = leader1
+        .query_state(move |sm| sm.session_client_instance(vol_id, j))
+        .unwrap();
+    let leader_dedup_cnt = leader1
+        .query_state(move |sm| sm.session_applied_seq_count(vol_id, j))
+        .unwrap();
+    assert_eq!(leader_inst, Some(client_inst));
+    assert_eq!(leader_dedup_cnt, Some(3));
+    for f in &followers {
+        assert_eq!(
+            f.query_state(move |sm| sm.session_client_instance(vol_id, j))
+                .unwrap(),
+            Some(client_inst),
+            "follower {} must replicate client_instance identically",
+            f.node_id()
+        );
+        assert_eq!(
+            f.query_state(move |sm| sm.session_applied_seq_count(vol_id, j))
+                .unwrap(),
+            Some(3),
+            "follower {} must replicate applied_seqs identically",
+            f.node_id()
+        );
+    }
+
+    // Kill follower C, compact leader 1 into an RVVR v3 snapshot, restart follower C so it
+    // catches up via InstallSnapshot, then transfer leadership to follower C and verify
+    // reopening with the SAME client_instance & epoch still answers seq 1, 2, 3 from dedup!
+    drop(followers);
+    server.shutdown();
+    cluster.kill_node(follower_c_id);
+
+    // Append one more entry while C is down, then compact strictly past `target_idx`.
+    let _ = svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sid3,
+            seq: 4,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "after_c_down.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        })
+        .unwrap();
+    let compact_idx = leader1_log.last_index();
+    leader1_log.compact_up_to(compact_idx).unwrap();
+    wait_snapshot_index(&leader1, compact_idx, CATCHUP_TIMEOUT);
+
+    let follower_c = cluster.restart_node(follower_c_id);
+    wait_applied(&follower_c, compact_idx, CATCHUP_TIMEOUT);
+    wait_snapshot_index(&follower_c, compact_idx, CATCHUP_TIMEOUT);
+
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.session_client_instance(vol_id, j))
+            .unwrap(),
+        Some(client_inst)
+    );
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.session_applied_seq_count(vol_id, j))
+            .unwrap(),
+        Some(4)
+    );
+
+    let new_leader = leader1_log
+        .transfer_leadership(Some(follower_c_id), ELECTION_TIMEOUT)
+        .unwrap();
+    assert_eq!(new_leader, follower_c_id);
+    wait_read_index(&follower_c, ELECTION_TIMEOUT);
+
+    let svc_c = VolumeService::open(
+        cluster.blob_store.clone(),
+        Arc::new(RaftVolumeLog::from_node(Arc::clone(&follower_c))),
+        Arc::new(SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    let (sid4, _, _) = svc_c
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), client_inst, vec![])
+        .unwrap();
+    assert_eq!(
+        svc_c
+            .execute(VolumeRequestEnvelope {
+                session_id: sid4,
+                seq: 3,
+                request: VolumeRequest::Unlink {
+                    parent: ROOT_INODE,
+                    name: "raft_renamed.txt".into(),
+                    is_dir: false,
+                },
+            })
+            .unwrap(),
+        VolumeResponse::Unit,
+        "replayed Unlink after snapshot + InstallSnapshot + reopen must succeed from preserved applied_seqs"
+    );
+    let _ = follower_b_id;
+}
+
+#[test]
+fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snapshot() {
+    use rvisor_infra_volume::Clock;
+
+    let mut cluster = StatefulVolumeCluster::start("pause-3node", 3, WalDurability::WriteOnly);
+    let leader1 = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let leader1_id = leader1.node_id();
+    let followers = cluster.followers_of(leader1_id);
+    assert_eq!(followers.len(), 2);
+    let follower_c_id = followers[1].node_id();
+
+    let t0 = 100_000u64;
+    let clock = Arc::new(ManualClock::new(t0));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let leader1_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&leader1)));
+    let svc1 = VolumeService::open(
+        cluster.blob_store.clone(),
+        leader1_log.clone(),
+        clock.clone(),
+        None,
+        cfg,
+    )
+    .unwrap();
+
+    let vol_id = 602u64;
+    svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let job_a = job(701);
+    let job_b = job(702);
+
+    let (sess_a, _, _) = svc1
+        .open_session(vol_id, 0, job_a, PlacementEpoch(5), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc1
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Job A creates a file and acquires an Exclusive lease at t0; Job B contends to trigger a
+    // recall with initial silence_deadline = t0 + S.
+    let f1 = match svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sess_a,
+            seq: 1,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "raft_pause_recall.bin".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let e1 = match svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sess_a,
+            seq: 2,
+            request: VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected LeaseGranted, got {other:?}"),
+    };
+    assert!(matches!(
+        svc1.execute(VolumeRequestEnvelope {
+            session_id: sess_b,
+            seq: 1,
+            request: VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
+    // Announce pause for job_a at epoch 5 (until 160_000) and job_b at epoch 1 (until 105_000).
+    let pause_until_a = t0 + 60_000;
+    let pause_until_b = t0 + 5_000;
+    svc1.execute(VolumeRequestEnvelope {
+        session_id: sess_a,
+        seq: 3,
+        request: VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: pause_until_a,
+        },
+    })
+    .unwrap();
+    svc1.execute(VolumeRequestEnvelope {
+        session_id: sess_b,
+        seq: 2,
+        request: VolumeRequest::AnnouncePause {
+            job_id: job_b,
+            until_unix_ms: pause_until_b,
+        },
+    })
+    .unwrap();
+
+    // Same-epoch OpenSession for job_a MUST keep its pause and original recall silence deadline.
+    let _ = svc1
+        .open_session(vol_id, 0, job_a, PlacementEpoch(5), vec![])
+        .unwrap();
+
+    let idx1 = leader1_log.last_index();
+    for f in &followers {
+        wait_applied(f, idx1, CATCHUP_TIMEOUT);
+    }
+
+    assert_eq!(
+        svc1.pause_entry(job_a),
+        Some((pause_until_a, PlacementEpoch(5)))
+    );
+    assert_eq!(
+        svc1.pause_entry(job_b),
+        Some((pause_until_b, PlacementEpoch(1)))
+    );
+    assert_eq!(
+        svc1.file_recall_silence_deadline(vol_id, f1, job_a),
+        Some(t0 + silence_ms)
+    );
+    for f in &followers {
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
+            Some((pause_until_a, PlacementEpoch(5))),
+            "follower {} must preserve job_a pause across same-epoch OpenSession",
+            f.node_id()
+        );
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_b)).unwrap(),
+            Some((pause_until_b, PlacementEpoch(1))),
+            "follower {} must replicate job_b pause",
+            f.node_id()
+        );
+        assert_eq!(
+            f.query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+                .unwrap(),
+            Some(t0 + silence_ms),
+            "follower {} must keep original silence deadline across same-epoch OpenSession",
+            f.node_id()
+        );
+    }
+
+    // Verify pause map survives RVVR snapshot encode/restore AND InstallSnapshot to lagging follower C.
+    let snap_bytes = leader1
+        .query_state(|sm| sm.encode_snapshot().unwrap())
+        .unwrap();
+    let mut fresh_sm = VolumeRaftStateMachine::new();
+    fresh_sm.restore_from_bytes(&snap_bytes).unwrap();
+    assert_eq!(
+        fresh_sm.pause_entry(job_a),
+        Some((pause_until_a, PlacementEpoch(5)))
+    );
+    assert_eq!(
+        fresh_sm.pause_entry(job_b),
+        Some((pause_until_b, PlacementEpoch(1)))
+    );
+    assert_eq!(fresh_sm.pause_count(), 2);
+
+    drop(followers);
+    cluster.kill_node(follower_c_id);
+    // Advance one entry while C is down, then compact strictly past idx1 so C catches up via snapshot.
+    let _ = svc1
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+    let compact_idx = leader1_log.last_index();
+    leader1_log.compact_up_to(compact_idx).unwrap();
+    wait_snapshot_index(&leader1, compact_idx, CATCHUP_TIMEOUT);
+
+    let follower_c = cluster.restart_node(follower_c_id);
+    wait_applied(&follower_c, compact_idx, CATCHUP_TIMEOUT);
+    wait_snapshot_index(&follower_c, compact_idx, CATCHUP_TIMEOUT);
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.pause_entry(job_a))
+            .unwrap(),
+        Some((pause_until_a, PlacementEpoch(5)))
+    );
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.pause_entry(job_b))
+            .unwrap(),
+        Some((pause_until_b, PlacementEpoch(1)))
+    );
+
+    // Advance clock to 105_000 (job_b's pause expired, job_a's still active) and tick on leader.
+    clock.advance_ms(5_000);
+    assert_eq!(svc1.tick_timeouts().unwrap(), 0);
+    let prune_idx = leader1_log.last_index();
+    assert!(
+        prune_idx > compact_idx,
+        "tick_timeouts must append a replicated PruneExpiredPauses entry"
+    );
+    let all_followers = cluster.followers_of(leader1_id);
+    for f in &all_followers {
+        wait_applied(f, prune_idx, CATCHUP_TIMEOUT);
+    }
+    assert_eq!(svc1.pause_entry(job_b), None);
+    assert_eq!(
+        svc1.pause_entry(job_a),
+        Some((pause_until_a, PlacementEpoch(5)))
+    );
+    for f in &all_followers {
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_b)).unwrap(),
+            None,
+            "follower {} must prune expired job_b pause on replicated tick",
+            f.node_id()
+        );
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
+            Some((pause_until_a, PlacementEpoch(5))),
+            "follower {} must retain unexpired job_a pause",
+            f.node_id()
+        );
+    }
+
+    // Advance past t0 + S to t1 = 110_000 (still well before pause_until_a = 160_000).
+    // Newer-epoch OpenSession for job_a (epoch 6 > 5) re-presenting f1 clears job_a's pause
+    // and resets the pending recall deadline to t1 + S identically on leader & followers.
+    clock.advance_ms(5_000);
+    let t1 = clock.now_unix_ms();
+    assert!(t1 > t0 + silence_ms);
+    let expected_resumed_deadline = t1 + silence_ms;
+    assert!(expected_resumed_deadline < pause_until_a);
+
+    let (_sess_a2, _, revoked) = svc1
+        .open_session(
+            vol_id,
+            0,
+            job_a,
+            PlacementEpoch(6),
+            vec![HeldLease::File {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+                epoch: e1,
+            }],
+        )
+        .unwrap();
+    assert!(revoked.is_empty());
+    let clear_idx = leader1_log.last_index();
+    for f in &all_followers {
+        wait_applied(f, clear_idx, CATCHUP_TIMEOUT);
+    }
+    assert_eq!(svc1.pause_entry(job_a), None);
+    assert_eq!(svc1.pause_count(), 0);
+    assert_eq!(
+        svc1.file_recall_silence_deadline(vol_id, f1, job_a),
+        Some(expected_resumed_deadline)
+    );
+    for f in &all_followers {
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
+            None
+        );
+        assert_eq!(f.query_state(|sm| sm.pause_count()).unwrap(), 0);
+        assert_eq!(
+            f.query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+                .unwrap(),
+            Some(expected_resumed_deadline),
+            "follower {} must agree on resumed recall deadline t1 + S",
+            f.node_id()
+        );
+    }
+
+    // Verify the resumed recall deadline survives RVVR snapshot encode/restore AND
+    // InstallSnapshot to lagging follower C.
+    let snap2_bytes = leader1
+        .query_state(|sm| sm.encode_snapshot().unwrap())
+        .unwrap();
+    let mut fresh_sm2 = VolumeRaftStateMachine::new();
+    fresh_sm2.restore_from_bytes(&snap2_bytes).unwrap();
+    assert_eq!(
+        fresh_sm2.file_recall_silence_deadline(vol_id, f1, job_a),
+        Some(expected_resumed_deadline)
+    );
+
+    drop(all_followers);
+    cluster.kill_node(follower_c_id);
+    let (sess_b2, _, _) = svc1
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+    let compact2_idx = leader1_log.last_index();
+    leader1_log.compact_up_to(compact2_idx).unwrap();
+    wait_snapshot_index(&leader1, compact2_idx, CATCHUP_TIMEOUT);
+
+    let follower_c = cluster.restart_node(follower_c_id);
+    wait_applied(&follower_c, compact2_idx, CATCHUP_TIMEOUT);
+    wait_snapshot_index(&follower_c, compact2_idx, CATCHUP_TIMEOUT);
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+            .unwrap(),
+        Some(expected_resumed_deadline),
+        "resumed recall deadline must survive InstallSnapshot to lagging follower"
+    );
+
+    // Tick at t1 and t1 + S - 1 keeps the lease; tick at t1 + S revokes it (not pause_until_a).
+    assert_eq!(svc1.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc1.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(clock.now_unix_ms(), expected_resumed_deadline);
+    assert_eq!(svc1.tick_timeouts().unwrap(), 1);
+
+    let revoke_idx = leader1_log.last_index();
+    let all_followers = cluster.followers_of(leader1_id);
+    for f in &all_followers {
+        wait_applied(f, revoke_idx, CATCHUP_TIMEOUT);
+        assert_eq!(
+            f.query_state(move |sm| sm.file_recall_silence_deadline(vol_id, f1, job_a))
+                .unwrap(),
+            None
+        );
+    }
+    assert!(matches!(
+        svc1.execute(VolumeRequestEnvelope {
+            session_id: sess_b2,
+            seq: 1,
+            request: VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
 }

@@ -117,6 +117,13 @@ pub enum WardenControlMessage {
         rows: u16,
         cols: u16,
     },
+    /// Unsolicited server-to-client notification sent once when the guest first declares
+    /// application readiness via `/run/rvisor/ready`.
+    ///
+    /// Sent with `correlation_id = 0` to every connected client and
+    /// replayed once to clients that connect later (after `HelloAck` or `Status(Running)`).
+    /// Always ordered after `Ready` and never sent after `Exited`.
+    GuestReady,
 }
 
 impl WardenControlMessage {
@@ -137,6 +144,7 @@ impl WardenControlMessage {
     const MSG_SNAPSHOT: u16 = 112;
     const MSG_SNAPSHOT_COMMITTED: u16 = 113;
     const MSG_CONSOLE_RESIZE: u16 = 114;
+    const MSG_GUEST_READY: u16 = 117;
 
     /// Encode this message at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -241,6 +249,7 @@ impl WardenControlMessage {
                 put_u16(&mut payload, *cols);
                 Self::MSG_CONSOLE_RESIZE
             }
+            Self::GuestReady => Self::MSG_GUEST_READY,
         };
 
         let payload_len =
@@ -377,6 +386,7 @@ impl WardenControlMessage {
                 rows: cur.get_u16()?,
                 cols: cur.get_u16()?,
             },
+            Self::MSG_GUEST_READY => Self::GuestReady,
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "warden_control.msg_type",

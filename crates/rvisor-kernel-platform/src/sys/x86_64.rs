@@ -29,6 +29,7 @@ pub const SYS_FTRUNCATE: usize = 77;
 pub const SYS_PTRACE: usize = 101;
 pub const SYS_GETPPID: usize = 110;
 pub const SYS_SETSID: usize = 112;
+pub const SYS_FSTATFS: usize = 138;
 pub const SYS_PRCTL: usize = 157;
 pub const SYS_GETTID: usize = 186;
 pub const SYS_TKILL: usize = 200;
@@ -37,9 +38,11 @@ pub const SYS_CLOCK_GETTIME: usize = 228;
 pub const SYS_EXIT_GROUP: usize = 231;
 pub const SYS_TGKILL: usize = 234;
 pub const SYS_OPENAT: usize = 257;
+pub const SYS_PPOLL: usize = 271;
 pub const SYS_FALLOCATE: usize = 285;
 pub const SYS_GETRANDOM: usize = 318;
 pub const SYS_MEMFD_CREATE: usize = 319;
+pub const SYS_USERFAULTFD: usize = 323;
 pub const SYS_CACHESTAT: usize = 451;
 
 /// Raw 0-argument Linux syscall on `x86_64`.

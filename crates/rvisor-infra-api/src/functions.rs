@@ -1438,6 +1438,7 @@ fn parse_job_runtime(raw: &str) -> Result<JobRuntime, String> {
     match raw.trim() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Err("runtime `vivid` is reserved and not yet implemented".to_owned()),
         other => Err(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         )),
@@ -1448,6 +1449,7 @@ const fn job_runtime_as_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
@@ -2577,7 +2579,7 @@ fn build_function_replica_create(
 ) -> JobCreateRequest {
     let preemption_outcome = match pool.runtime {
         JobRuntime::Bare => PreemptionOutcome::Terminate,
-        JobRuntime::Rvisor => PreemptionOutcome::Move,
+        JobRuntime::Rvisor | JobRuntime::Vivid => PreemptionOutcome::Move,
     };
     let batch_start_deadline_unix_ms = if pool.tier == JobTier::Batch {
         now_ms
@@ -3614,6 +3616,14 @@ fn not_found(msg: &str) -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_vivid_runtime_is_refused_by_name() {
+        assert_eq!(parse_job_runtime("bare"), Ok(JobRuntime::Bare));
+        let reserved = parse_job_runtime("vivid").unwrap_err();
+        assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
+        assert_eq!(job_runtime_as_str(JobRuntime::Vivid), "vivid");
+    }
 
     #[test]
     fn name_validation_enforces_dns_label_rules() {

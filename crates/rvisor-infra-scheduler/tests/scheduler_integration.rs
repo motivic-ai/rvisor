@@ -2143,6 +2143,58 @@ fn refuses_workflow_job_kind_by_name_without_spawning_or_blocking_sandboxes() {
 }
 
 #[test]
+fn refuses_reserved_vivid_runtime_by_name_without_spawning_or_blocking_sandboxes() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+    let (mut w_stream, _w_join) = join_worker(
+        sched.local_addr(),
+        "runtime-guard-worker-1",
+        default_probe(HostArch::X86_64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+    let now = now_unix_ms();
+
+    let mut vivid_req = make_create([0xD1; 16], JobTier::OnDemand, now + 60_000);
+    vivid_req.runtime = rvisor_protocol::JobRuntime::Vivid;
+    let vivid_job = shared_log
+        .append_create(None, vivid_req, now)
+        .expect("append vivid create")
+        .job_id;
+    let sandbox_job = shared_log
+        .append_create(
+            None,
+            make_create([0xD9; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("append Sandbox create")
+        .job_id;
+
+    match read_frame(&mut w_stream) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.items.len(), 1);
+            assert_eq!(batch.items[0].job_id, sandbox_job);
+        }
+        other => panic!("expected SpawnBatch for sandbox_job, got {other:?}"),
+    }
+    assert!(try_read_frame(&mut w_stream, Duration::from_millis(120)).is_none());
+    assert_eq!(sched.unsupported_kind_refusals(), 0);
+    assert!(shared_log.placement(vivid_job).is_none());
+    let expected = SpawnBuildError::UnsupportedRuntime(rvisor_protocol::JobRuntime::Vivid);
+    let refusal = sched
+        .refused_job_reason(vivid_job)
+        .expect("refused by name");
+    assert_eq!(refusal, RefusalKind::InvalidJobRequest(expected));
+    assert!(refusal.to_string().contains("`vivid`"), "{refusal}");
+    let batch_res = sched.place_batch(&[BatchPlacementRequest::new(vivid_job, vivid_req)]);
+    assert_eq!(batch_res.decisions[0].worker_id, None);
+    assert_eq!(
+        build_spawn_item(vivid_job, &vivid_req, Attempt(1), PlacementEpoch(1)),
+        Err(expected)
+    );
+}
+
+#[test]
 fn places_function_job_as_cold_boot_with_spec_and_tenant() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
         .expect("start scheduler");
