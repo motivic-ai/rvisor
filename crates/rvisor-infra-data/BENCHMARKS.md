@@ -1,6 +1,6 @@
 # `rvisor-infra-data` Benchmarks
 
-> **Benchmark commands changed after `f725b5fc` (#1451).** Historical records below keep the exact
+> **Benchmark commands changed in #1836 (#1451).** Records made before it keep the exact
 > `cargo test --release ... -- --ignored` commands they were run with. Every benchmark in this crate
 > is now a `[[bench]]` (`harness = false`) target under `benches/`, invoked with
 > `cargo bench -p rvisor-infra-data --bench <target> [-- <case>]` (omitting `<case>` runs the cases
@@ -13,7 +13,7 @@
 > build difference is that `cargo bench` compiles `[[bench]]` targets without `#[cfg(test)]` and
 > runs the binary directly (`harness = false`) instead of through `libtest`.
 >
-> | Old command (through `f725b5fc`) | New command |
+> | Old command (before #1836) | New command |
 > |---|---|
 > | `cargo test --release -p rvisor-infra-data --test bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench loopback [-- <case>]` (`bench_tcp_loopback_scoreboard`, `bench_queue_max_wait`) |
 > | `cargo test --release -p rvisor-infra-data --test comparator_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench comparator [-- <case>]` (`bench_1_dict_vs_valkey`, `bench_2_counter_vs_valkey`, `bench_3_lock_vs_valkey`, `bench_4_ring_and_queue_vs_nats`, `bench_5_durable_writes`, `bench_5_commit_counters`) |
