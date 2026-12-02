@@ -171,6 +171,16 @@ struct WriteCoord {
 #[cfg(test)]
 type BatchExecHook = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ApplyHookPoint {
+    BeforeApply,
+    AfterRecord,
+}
+
+#[cfg(test)]
+type BatchApplyHook = Arc<dyn Fn(ApplyHookPoint) + Send + Sync>;
+
 struct SharedInner {
     state: Mutex<LogState>,
     wal: Mutex<Option<WalStorage>>,
@@ -181,6 +191,17 @@ struct SharedInner {
     ready_cv: Condvar,
     #[cfg(test)]
     batch_exec_hook: Mutex<Option<BatchExecHook>>,
+    #[cfg(test)]
+    batch_apply_hook: Mutex<Option<BatchApplyHook>>,
+}
+
+impl SharedInner {
+    fn poison_wal(&self) {
+        let mut wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(w) = wal.as_mut() {
+            w.poison();
+        }
+    }
 }
 
 fn clone_wal_io_error(err: &LogError) -> LogError {
@@ -201,6 +222,7 @@ enum PendingOpKind {
 struct BatchLeaderGuard<'a> {
     inner: &'a SharedInner,
     pending_ids: Vec<(u64, PendingOpKind)>,
+    wal_touched: bool,
     disarmed: bool,
 }
 
@@ -222,8 +244,13 @@ impl<'a> BatchLeaderGuard<'a> {
         Self {
             inner,
             pending_ids,
+            wal_touched: false,
             disarmed: false,
         }
+    }
+
+    fn set_wal_touched(&mut self, touched: bool) {
+        self.wal_touched = touched;
     }
 
     fn disarm(&mut self) {
@@ -235,6 +262,9 @@ impl Drop for BatchLeaderGuard<'_> {
     fn drop(&mut self) {
         if self.disarmed {
             return;
+        }
+        if self.wal_touched {
+            self.inner.poison_wal();
         }
         let mut coord = self
             .inner
@@ -260,10 +290,20 @@ impl Drop for BatchLeaderGuard<'_> {
 
 struct SoloLeaderGuard<'a> {
     inner: &'a SharedInner,
+    wal_touched: bool,
+}
+
+impl SoloLeaderGuard<'_> {
+    fn set_wal_touched(&mut self, touched: bool) {
+        self.wal_touched = touched;
+    }
 }
 
 impl Drop for SoloLeaderGuard<'_> {
     fn drop(&mut self) {
+        if self.wal_touched {
+            self.inner.poison_wal();
+        }
         let mut coord = self
             .inner
             .write_coord
@@ -314,6 +354,8 @@ impl SharedShardLog {
                 ready_cv: Condvar::new(),
                 #[cfg(test)]
                 batch_exec_hook: Mutex::new(None),
+                #[cfg(test)]
+                batch_apply_hook: Mutex::new(None),
             }),
         }
     }
@@ -341,6 +383,16 @@ impl SharedShardLog {
         *self
             .inner
             .batch_exec_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn set_batch_apply_hook(&self, hook: Option<BatchApplyHook>) {
+        let _solo = self.acquire_solo_write();
+        *self
+            .inner
+            .batch_apply_hook
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = hook;
     }
@@ -417,7 +469,10 @@ impl SharedShardLog {
         }
         coord.leader_active = true;
         drop(coord);
-        SoloLeaderGuard { inner: &self.inner }
+        SoloLeaderGuard {
+            inner: &self.inner,
+            wal_touched: false,
+        }
     }
 
     fn submit_group_write(&self, op: WriteOp) -> WriteOutput {
@@ -442,7 +497,7 @@ impl SharedShardLog {
                 drop(coord);
 
                 let mut guard = BatchLeaderGuard::new(&self.inner, my_id, &batch);
-                let results = self.execute_write_batch(batch);
+                let results = self.execute_write_batch(batch, &mut guard);
 
                 let mut coord = self
                     .inner
@@ -470,7 +525,11 @@ impl SharedShardLog {
         }
     }
 
-    fn execute_write_batch(&self, batch: Vec<(u64, WriteOp)>) -> Vec<(u64, WriteOutput)> {
+    fn execute_write_batch(
+        &self,
+        batch: Vec<(u64, WriteOp)>,
+        leader_guard: &mut BatchLeaderGuard<'_>,
+    ) -> Vec<(u64, WriteOutput)> {
         let mut wal_guard = self.lock_wal();
         #[cfg(test)]
         {
@@ -483,6 +542,31 @@ impl SharedShardLog {
             if let Some(hook) = hook {
                 hook();
             }
+        }
+
+        if let Some(wal) = wal_guard.as_ref()
+            && let Err(io_err) = wal.check_poisoned()
+        {
+            return batch
+                .into_iter()
+                .map(|(id, op)| {
+                    let out = match op {
+                        WriteOp::Create { .. } => {
+                            WriteOutput::Create(Err(clone_wal_io_error(&io_err)))
+                        }
+                        WriteOp::Placement { .. } => {
+                            WriteOutput::Placement(Err(clone_wal_io_error(&io_err)))
+                        }
+                        WriteOp::PlacementBatch { items } => WriteOutput::PlacementBatch(
+                            (0..items.len())
+                                .map(|_| Err(clone_wal_io_error(&io_err)))
+                                .collect(),
+                        ),
+                        WriteOp::Exit { .. } => WriteOutput::Exit(Err(clone_wal_io_error(&io_err))),
+                    };
+                    (id, out)
+                })
+                .collect();
         }
 
         // Phase 1: Stage and validate all queued writes under a short `state` lock without
@@ -541,29 +625,46 @@ impl SharedShardLog {
         // WITHOUT holding `state`, so concurrent readers never stall on disk I/O.
         if !records.is_empty()
             && let Some(wal) = wal_guard.as_mut()
-            && let Err(io_err) = wal.append_batch(&records)
         {
-            for (_, out) in &mut staged_results {
-                match out {
-                    WriteOutput::Create(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
-                    WriteOutput::Placement(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
-                    WriteOutput::PlacementBatch(items) => {
-                        for item in items {
-                            if item.is_ok() {
-                                *item = Err(clone_wal_io_error(&io_err));
+            leader_guard.set_wal_touched(true);
+            if let Err(io_err) = wal.append_batch(&records) {
+                leader_guard.set_wal_touched(false);
+                for (_, out) in &mut staged_results {
+                    match out {
+                        WriteOutput::Create(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
+                        WriteOutput::Placement(res @ Ok(_)) => {
+                            *res = Err(clone_wal_io_error(&io_err))
+                        }
+                        WriteOutput::PlacementBatch(items) => {
+                            for item in items {
+                                if item.is_ok() {
+                                    *item = Err(clone_wal_io_error(&io_err));
+                                }
                             }
                         }
+                        WriteOutput::Exit(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
+                        _ => {}
                     }
-                    WriteOutput::Exit(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
-                    _ => {}
                 }
+                return staged_results;
             }
-            return staged_results;
         }
 
         // Phase 3: Apply the durable records to in-memory `ShardLog` under a short `state`
         // lock and wake long-poll waiters.
         if !records.is_empty() {
+            #[cfg(test)]
+            let apply_hook = self
+                .inner
+                .batch_apply_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            #[cfg(test)]
+            if let Some(hook) = apply_hook.as_ref() {
+                hook(ApplyHookPoint::BeforeApply);
+            }
+
             let mut guard = self.lock_state();
             let mut notify_pending = false;
             let mut notify_ready = false;
@@ -593,7 +694,12 @@ impl SharedShardLog {
                     }
                     _ => {}
                 }
+                #[cfg(test)]
+                if let Some(hook) = apply_hook.as_ref() {
+                    hook(ApplyHookPoint::AfterRecord);
+                }
             }
+            leader_guard.set_wal_touched(false);
             if notify_pending {
                 self.inner.pending_cv.notify_all();
             }
@@ -625,53 +731,76 @@ impl SharedShardLog {
         &self,
         new_term: LeaderTerm,
     ) -> Result<Vec<PlacementRecord>, LogError> {
-        let _solo = self.acquire_solo_write();
+        let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
         let rec = self.lock_state().log.prepare_term_advance(new_term)?;
         if let Some(wal) = wal_guard.as_mut() {
-            wal.append(&rec)?;
+            solo.set_wal_touched(true);
+            if let Err(err) = wal.append(&rec) {
+                solo.set_wal_touched(false);
+                return Err(err);
+            }
         }
         let aborted = self
             .lock_state()
             .log
             .apply_term_advance_committed(rec.log_index, new_term);
+        solo.set_wal_touched(false);
         Ok(aborted)
     }
 
     /// Flush buffered WAL writes to the OS page cache.
     pub fn flush(&self) -> Result<(), LogError> {
-        let _solo = self.acquire_solo_write();
+        let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
         if let Some(wal) = wal_guard.as_mut() {
-            wal.flush()?;
+            solo.set_wal_touched(true);
+            let res = wal.flush();
+            solo.set_wal_touched(false);
+            res?;
         }
         Ok(())
     }
 
     /// Flush and `fdatasync` buffered WAL writes.
     pub fn sync(&self) -> Result<(), LogError> {
-        let _solo = self.acquire_solo_write();
+        let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
         if let Some(wal) = wal_guard.as_mut() {
-            wal.sync()?;
+            solo.set_wal_touched(true);
+            let res = wal.sync();
+            solo.set_wal_touched(false);
+            res?;
         }
         Ok(())
     }
 
     /// Compact the shard log at `now_unix_ms`.
     pub fn compact(&self, now_unix_ms: u64) -> Result<CompactionStats, LogError> {
-        let _solo = self.acquire_solo_write();
+        let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
         if wal_guard.is_some() {
             let (snapshot_bytes, term) = self
                 .lock_state()
                 .log
                 .prepare_compact_snapshot(now_unix_ms)?;
             if let Some(wal) = wal_guard.as_mut() {
-                wal.write_snapshot_and_rotate(&snapshot_bytes, term)?;
+                solo.set_wal_touched(true);
+                if let Err(err) = wal.write_snapshot_and_rotate(&snapshot_bytes, term) {
+                    solo.set_wal_touched(false);
+                    return Err(err);
+                }
             }
         }
-        Ok(self.lock_state().log.finish_compact(now_unix_ms))
+        let stats = self.lock_state().log.finish_compact(now_unix_ms);
+        solo.set_wal_touched(false);
+        Ok(stats)
     }
 
     /// Append a create or resume request.
@@ -963,8 +1092,11 @@ impl SharedShardLog {
 
     /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant (idempotent).
     pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), LogError> {
-        let _solo = self.acquire_solo_write();
+        let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
         let rec = {
             let guard = self.lock_state();
             let term = guard.log.leader_term();
@@ -976,9 +1108,14 @@ impl SharedShardLog {
             return Ok(());
         };
         if let Some(wal) = wal_guard.as_mut() {
-            wal.append(&rec)?;
+            solo.set_wal_touched(true);
+            if let Err(err) = wal.append(&rec) {
+                solo.set_wal_touched(false);
+                return Err(err);
+            }
         }
         self.lock_state().log.apply_wal_record_committed(&rec);
+        solo.set_wal_touched(false);
         Ok(())
     }
 
@@ -990,8 +1127,11 @@ impl SharedShardLog {
         tenant_id: TenantId,
         manifest: Digest,
     ) -> Result<bool, LogError> {
-        let _solo = self.acquire_solo_write();
+        let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
         let rec = {
             let guard = self.lock_state();
             let term = guard.log.leader_term();
@@ -1003,9 +1143,14 @@ impl SharedShardLog {
             return Ok(false);
         };
         if let Some(wal) = wal_guard.as_mut() {
-            wal.append(&rec)?;
+            solo.set_wal_touched(true);
+            if let Err(err) = wal.append(&rec) {
+                solo.set_wal_touched(false);
+                return Err(err);
+            }
         }
         self.lock_state().log.apply_wal_record_committed(&rec);
+        solo.set_wal_touched(false);
         Ok(true)
     }
 
@@ -2934,5 +3079,255 @@ mod group_commit_tests {
         drop(batched);
         let reopened = SharedShardLog::new(open_durable_shard_log(&dir_batched));
         assert_eq!(reopened.query_job(job_id), separate.query_job(job_id));
+    }
+
+    fn assert_poisoned_io<T: std::fmt::Debug>(res: &Result<T, LogError>, label: &str) {
+        match res {
+            Err(LogError::Io(err)) => {
+                assert!(
+                    err.to_string().contains("poisoned"),
+                    "{label}: expected poisoned Io error, got: {err}"
+                );
+            }
+            other => panic!("{label}: expected poisoned Io error, got: {other:?}"),
+        }
+    }
+
+    fn run_post_wal_panic_case(
+        label: &str,
+        panic_between_write_and_sync: bool,
+        apply_hook: Option<BatchApplyHook>,
+        expect_first_applied_in_mem: bool,
+    ) {
+        let dir = TempWalDir::new(label);
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let seed_job = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed job")
+            .job_id;
+        assert_eq!(seed_job, JobId::new(0, 1));
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            match sync_calls_hook.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    enter_hook.wait();
+                    release_hook.wait();
+                    Ok(())
+                }
+                1 if panic_between_write_and_sync => {
+                    panic!("injected panic between WAL write and sync");
+                }
+                _ => Ok(()),
+            }
+        })));
+        shared.set_batch_apply_hook(apply_hook);
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        // Queue two creates in deterministic order so batch #2 always has two records:
+        // record 0 -> JobId(0, 3) (request_id [20; 16]), record 1 -> JobId(0, 4) ([21; 16]).
+        let log_a = shared.clone();
+        let handle_a = std::thread::spawn(move || {
+            log_a.append_create(Some(LeaderTerm(1)), make_create(20), 201)
+        });
+        shared.wait_for_queued_writes(1);
+
+        let log_b = shared.clone();
+        let handle_b = std::thread::spawn(move || {
+            log_b.append_create(Some(LeaderTerm(1)), make_create(21), 202)
+        });
+        shared.wait_for_queued_writes(2);
+
+        release.wait();
+
+        let leader_job = leader.join().expect("leader join").job_id;
+        assert_eq!(leader_job, JobId::new(0, 2));
+
+        let res_a = handle_a.join();
+        let res_b = handle_b.join();
+        let follower_res = match (res_a, res_b) {
+            (Err(_), Ok(follower)) | (Ok(follower), Err(_)) => follower,
+            (Ok(a), Ok(b)) => panic!("expected batch #2 leader to panic, got {a:?} and {b:?}"),
+            (Err(_), Err(_)) => panic!("expected follower not to panic"),
+        };
+        assert!(
+            matches!(follower_res, Err(LogError::Io(_))),
+            "follower of panicked batch must get Io error, got {follower_res:?}"
+        );
+        assert_eq!(
+            shared.completed_len(),
+            0,
+            "panicking leader must not leave an unreachable completed entry for its own id"
+        );
+
+        let job_3 = JobId::new(0, 3);
+        let job_4 = JobId::new(0, 4);
+
+        // Reads keep working after the panic (including when `state` was held during apply).
+        assert!(shared.query_job(seed_job).found);
+        assert!(shared.query_job(leader_job).found);
+        assert_eq!(shared.query_job(job_3).found, expect_first_applied_in_mem);
+        if expect_first_applied_in_mem {
+            assert_eq!(
+                shared
+                    .query_job(job_3)
+                    .create_request
+                    .expect("job_3 request")
+                    .request_id,
+                [20; 16]
+            );
+        }
+        assert!(!shared.query_job(job_4).found);
+
+        // Subsequent writes must be refused with the poisoned Io error.
+        let next_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 300);
+        let next_place = shared.append_placements(vec![(
+            LeaderTerm(1),
+            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+        )]);
+        let seed_after = shared.query_job(seed_job);
+
+        drop(shared);
+        let reopen_res = ShardLog::open(&dir.0, 0, LeaderTerm(1));
+
+        assert_poisoned_io(
+            &next_create,
+            &format!(
+                "append_create after panic (reopen err={:?})",
+                reopen_res.as_ref().err()
+            ),
+        );
+        assert_eq!(next_place.len(), 1);
+        assert_poisoned_io(&next_place[0], "append_placements after panic");
+        assert!(seed_after.found);
+        assert!(seed_after.placement.is_none());
+
+        // Reopen succeeds cleanly and replays the committed prefix plus both complete
+        // CRC-valid records from batch #2, with neither refused post-panic write present.
+        let reopened = SharedShardLog::new(
+            reopen_res.expect("reopen after poisoned WAL must succeed without corruption"),
+        );
+        assert_eq!(reopened.ping(), (0, LeaderTerm(1), 4));
+        assert_eq!(reopened.list_jobs().len(), 4);
+        assert!(reopened.query_job(seed_job).placement.is_none());
+        assert_eq!(
+            reopened
+                .query_job(job_3)
+                .create_request
+                .expect("job_3 replayed")
+                .request_id,
+            [20; 16]
+        );
+        assert_eq!(
+            reopened
+                .query_job(job_4)
+                .create_request
+                .expect("job_4 replayed")
+                .request_id,
+            [21; 16]
+        );
+        assert!(!reopened.query_job(JobId::new(0, 5)).found);
+    }
+
+    #[test]
+    fn leader_panic_between_write_and_sync_poisons_wal_until_reopen() {
+        run_post_wal_panic_case("panic-write-sync", true, None, false);
+    }
+
+    #[test]
+    fn leader_panic_between_sync_and_apply_poisons_wal_until_reopen() {
+        let before_apply_calls = Arc::new(AtomicUsize::new(0));
+        let hook: BatchApplyHook = Arc::new(move |point| {
+            if point == ApplyHookPoint::BeforeApply
+                && before_apply_calls.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                panic!("injected panic between WAL sync and Phase 3 apply");
+            }
+        });
+        run_post_wal_panic_case("panic-sync-apply", false, Some(hook), false);
+    }
+
+    #[test]
+    fn leader_panic_during_apply_poisons_wal_until_reopen() {
+        let batches_started = Arc::new(AtomicUsize::new(0));
+        let records_applied = Arc::new(AtomicUsize::new(0));
+        let hook: BatchApplyHook = Arc::new(move |point| match point {
+            ApplyHookPoint::BeforeApply => {
+                batches_started.fetch_add(1, Ordering::SeqCst);
+                records_applied.store(0, Ordering::SeqCst);
+            }
+            ApplyHookPoint::AfterRecord
+                if batches_started.load(Ordering::SeqCst) == 2
+                    && records_applied.fetch_add(1, Ordering::SeqCst) == 0 =>
+            {
+                panic!("injected panic during Phase 3 apply after first record");
+            }
+            ApplyHookPoint::AfterRecord => {}
+        });
+        run_post_wal_panic_case("panic-during-apply", false, Some(hook), true);
+    }
+
+    #[test]
+    fn solo_leader_panic_between_write_and_sync_poisons_wal_until_reopen() {
+        let dir = TempWalDir::new("solo-panic-write-sync");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let seed_job = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed job")
+            .job_id;
+
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("injected solo panic between WAL write and sync");
+            }
+            Ok(())
+        })));
+
+        let solo_log = shared.clone();
+        let solo_handle = std::thread::spawn(move || solo_log.advance_leader_term(LeaderTerm(2)));
+        assert!(solo_handle.join().is_err(), "solo leader must panic");
+
+        // Reads still answer with the pre-panic in-memory state.
+        assert_eq!(shared.ping(), (0, LeaderTerm(1), 1));
+        assert!(shared.query_job(seed_job).found);
+
+        // Subsequent writes (both group-commit and solo) are refused with poisoned Io error.
+        let next_create = shared.append_create(Some(LeaderTerm(1)), make_create(2), 200);
+        let next_term = shared.advance_leader_term(LeaderTerm(3));
+
+        drop(shared);
+        let reopen_res = ShardLog::open(&dir.0, 0, LeaderTerm(1));
+
+        assert_poisoned_io(
+            &next_create,
+            &format!(
+                "append_create after solo panic (reopen err={:?})",
+                reopen_res.as_ref().err()
+            ),
+        );
+        assert_poisoned_io(&next_term, "advance_leader_term after solo panic");
+
+        // Reopen succeeds and replays seed_job (log_index 1) plus the complete CRC-valid
+        // TermAdvance(2) frame (log_index 2).
+        let reopened =
+            SharedShardLog::new(reopen_res.expect("reopen after poisoned solo panic must succeed"));
+        assert_eq!(reopened.ping(), (0, LeaderTerm(2), 2));
+        assert_eq!(reopened.list_jobs().len(), 1);
     }
 }

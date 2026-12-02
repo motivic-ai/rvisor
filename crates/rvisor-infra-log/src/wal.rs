@@ -141,6 +141,12 @@ pub(crate) struct WalStorage<F: WalSink = File> {
     buf: Vec<u8>,
     file: F,
     committed_file_len: u64,
+    /// Set after a rollback failure or a leader panic while a write may have
+    /// reached the WAL; cleared only on reopen. A complete, checksum-valid
+    /// frame whose sync failed and whose truncate failed is replayed at reopen,
+    /// which is indistinguishable from a crash just after a successful sync;
+    /// callers tolerate it because creates deduplicate by request id and
+    /// placements and exits are fenced by epoch.
     poisoned: bool,
     sync_count: Arc<AtomicU64>,
     #[cfg(test)]
@@ -269,10 +275,14 @@ impl<F: WalSink> WalStorage<F> {
         Ok(())
     }
 
-    fn check_poisoned(&self) -> Result<(), LogError> {
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
+    pub(crate) fn check_poisoned(&self) -> Result<(), LogError> {
         if self.poisoned {
             return Err(LogError::Io(std::io::Error::other(
-                "WAL is poisoned after rollback failure; reopen required",
+                "WAL is poisoned; reopen required",
             )));
         }
         Ok(())
