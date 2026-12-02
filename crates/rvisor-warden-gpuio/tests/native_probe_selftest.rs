@@ -601,7 +601,7 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     }
 
     let (_, out) = tools.scrub(CARD, &[("FAKE_PROBE_RC", "1")]);
-    assert!(out.contains(SCRUB_LINE), "{out}");
+    assert!(out.contains(report.trim_end()), "{out}");
 
     // Why a caller reads the verdict line and not the exit status alone.
     let (code, out) = tools.scrub(CARD, &[("SHELLOPTS", "noexec")]);
