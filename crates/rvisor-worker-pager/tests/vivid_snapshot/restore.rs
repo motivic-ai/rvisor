@@ -194,8 +194,13 @@ fn cold_restore_without_sidecars_keeps_a_page_that_is_a_framed_blob() {
     let tmp = TempDir::new("cold-frame");
     let (store, _daemon, sock, job) = setup_daemon(&tmp, DEFAULT_FETCH_UNIT);
     let store = store.as_ref();
-    let (_, _, frame) =
-        encode_framed(BlobClass::Data, &[0x2a; 4096], DEFAULT_LEAF_SIZE, Codec::Lz4).unwrap();
+    let (_, _, frame) = encode_framed(
+        BlobClass::Data,
+        &[0x2a; 4096],
+        DEFAULT_LEAF_SIZE,
+        Codec::Lz4,
+    )
+    .unwrap();
     let mut bytes = vec![0; 4 * 4096];
     bytes[..frame.len()].copy_from_slice(&frame);
     bytes[2 * 4096..].copy_from_slice(&non_zero_pattern(2 * 4096, 31));
