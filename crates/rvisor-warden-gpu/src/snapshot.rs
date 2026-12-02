@@ -1128,6 +1128,10 @@ impl GpuSnapshotOrchestrator {
             cleanup_restore_failure(process_ctrl, remaining_guest_ram);
             return Err(SnapshotError::MissingCustomStorageSink);
         }
+        if proxy.passthrough().in_flight_tracker().is_fenced() {
+            cleanup_restore_failure(process_ctrl, remaining_guest_ram);
+            return Err(SnapshotError::Fenced);
+        }
 
         let inherited_headroom = process_ctrl.memory_headroom_bytes();
         let mut restore_tids: BTreeMap<u32, Option<u32>> = BTreeMap::new();
@@ -1184,6 +1188,11 @@ impl GpuSnapshotOrchestrator {
                 remaining_guest_ram = remaining_guest_ram.saturating_sub(to_free);
             }
             restored_tgids.push(proc_rec.tgid);
+        }
+
+        if proxy.passthrough().in_flight_tracker().is_fenced() {
+            cleanup_restore_failure(process_ctrl, remaining_guest_ram);
+            return Err(SnapshotError::Fenced);
         }
 
         // Drop headroom back to 0 at unlock, unpark faulted tasks, resume all, then open gate.
