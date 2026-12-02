@@ -415,6 +415,8 @@ fn family_hook_warden_helper() {
                     attempt: start.attempt,
                     exit_code,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
                 let _ = server.notify_exited(rec);
@@ -563,6 +565,8 @@ fn make_spawn_item(req_byte: u8, shard: u16, seq: u64) -> SpawnItem {
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 

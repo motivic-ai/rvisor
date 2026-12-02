@@ -1371,6 +1371,9 @@ fn handle_create_sandbox(
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
         batch_start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     if let Some(ref constraints) = parsed.scheduling_constraints
         && let Err(msg) = apply_constraints_selective(
@@ -2287,6 +2290,8 @@ pub(crate) fn execute_snapshot(
             attempt: placement.attempt,
             exit_code: 0,
             exited_at_unix_ms: now_unix_ms(),
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         });
         let confirmed = match stop {
             Ok(Ok(ExitOutcome::Recorded { .. })) => true,

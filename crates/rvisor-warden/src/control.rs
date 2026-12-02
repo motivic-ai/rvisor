@@ -1036,6 +1036,8 @@ fn build_exit_record(
         attempt: start.attempt,
         exit_code,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 

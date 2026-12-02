@@ -1789,6 +1789,8 @@ fn synthesized_exit(
         attempt: active.attempt,
         exit_code,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -1853,6 +1855,8 @@ mod tests {
             attempt: active.attempt,
             exit_code: 37,
             exited_at_unix_ms: 1_700_000_123_456,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         let server = thread::spawn(move || {
@@ -1993,6 +1997,8 @@ mod tests {
             attempt: Attempt(1),
             exit_code: 9,
             exited_at_unix_ms: 0,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
     }
 

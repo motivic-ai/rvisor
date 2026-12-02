@@ -1707,6 +1707,8 @@ impl WorkerShared {
                 attempt,
                 exit_code: code,
                 exited_at_unix_ms: now_ms,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             state.exit_outbox.insert(
                 (job_id, attempt, epoch),
@@ -5760,6 +5762,8 @@ mod tests {
                 attempt: Attempt(1),
                 exit_code: 9,
                 exited_at_unix_ms: 0,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             supervisor_control.finalize_exit(&mut rec);
             supervisor_control.mark_exited(rec.reason);
@@ -5935,6 +5939,8 @@ mod tests {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let mut guard = shared.state.lock().unwrap();
         let resolved = check_locked_fence_or_existing(
@@ -6387,6 +6393,8 @@ mod tests {
                     attempt: s.attempt,
                     exit_code: 0,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }),
                 2,
             )
@@ -6416,6 +6424,8 @@ mod tests {
                 },
                 deadline_unix_ms: now_unix_ms() + 60_000,
                 tenant_id: 77,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             },
             worker_id: 1,
             warden_protocol_version: PROTOCOL_VERSION,
@@ -6645,6 +6655,8 @@ mod tests {
             reason: ExitReason::Exited,
             exit_code: 0,
             exited_at_unix_ms: 100,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         // Successful image build with no result file downgrades to Failed + ZERO.
@@ -7013,6 +7025,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 24_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             &sock_path,
             &exit_journal_path,
@@ -7028,6 +7042,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 24_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             &sampled_sock,
             &sampled_exit,
@@ -7349,6 +7365,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 15_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             })
             .unwrap();
         }
@@ -7493,6 +7511,8 @@ mod tests {
                         attempt: start.attempt,
                         exit_code: 0,
                         exited_at_unix_ms: now_unix_ms(),
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     };
                     let _ = write_warden_frame(&mut stream, &WardenControlMessage::Exited(rec), 0);
                     break;
@@ -7838,6 +7858,8 @@ mod tests {
                 spec: BlobId::new(BlobTag(1), [0xAB; 32]),
             },
             deadline_unix_ms: now_unix_ms() + 30_000,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let spec = FreshLaunchSpec {
             item,

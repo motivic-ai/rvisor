@@ -1004,6 +1004,9 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     BatchPlacementRequest::new(JobId::new(0, seq), req)
 }
@@ -1043,6 +1046,9 @@ fn find_request_id_for_shard(
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         if route_shard(&probe_req, 2) == target_shard {
             let hex: String = rid.iter().map(|b| format!("{b:02x}")).collect();

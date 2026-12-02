@@ -381,7 +381,7 @@ impl Stack {
         self.log
             .append_placement(
                 LEADER,
-                PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0),
+                PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0, 1_000),
             )
             .unwrap();
         job_id
@@ -545,7 +545,7 @@ fn create_upgrades_in_place_and_returns_a_plain_id_when_the_upgrade_is_stripped(
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(id, 42, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(id, 42, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
     stack.log.report_ready(ReadyReport {
@@ -785,7 +785,15 @@ fn kill_on_close_does_not_terminate_a_job_that_moved() {
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(job_id, 43, Attempt(1), PlacementEpoch(EPOCH.0 + 1), 0, 0),
+            PlacementRecord::assigned(
+                job_id,
+                43,
+                Attempt(1),
+                PlacementEpoch(EPOCH.0 + 1),
+                0,
+                0,
+                1_000,
+            ),
         )
         .unwrap();
 
@@ -862,6 +870,8 @@ fn output_and_attach_work_after_job_exits() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -904,7 +914,7 @@ fn output_returns_retained_bytes_when_job_exits_during_placement_wait() {
         thread::sleep(Duration::from_millis(50));
         log.append_placement(
             LEADER,
-            PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
         log.append_exit(
@@ -918,6 +928,8 @@ fn output_returns_retained_bytes_when_job_exits_during_placement_wait() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -942,7 +954,7 @@ fn pre_placement_exit_returns_job_not_placed() {
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(job_id, 0, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(job_id, 0, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
     stack
@@ -958,6 +970,8 @@ fn pre_placement_exit_returns_job_not_placed() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();

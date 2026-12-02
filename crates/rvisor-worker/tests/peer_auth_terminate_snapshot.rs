@@ -243,6 +243,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                         attempt: start.attempt,
                         exit_code: 0,
                         exited_at_unix_ms: 1_700_000_000_000,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     };
                     let _ = fs::write(&journal_exit, rec.encode().unwrap());
                     std::process::exit(0);
@@ -325,6 +327,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                     attempt: start.attempt,
                     exit_code: -9,
                     exited_at_unix_ms: 1_700_000_000_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 let _ = fs::write(journal, rec.encode().unwrap());
                 let exited = WardenControlMessage::Exited(rec);
@@ -477,6 +481,8 @@ impl Worker {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 1,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         send_msg(
             &mut self.cp,
@@ -1357,7 +1363,7 @@ fn api_with_peer_key_terminates_keyed_worker_and_wrong_key_cannot() {
     let job = JobId::new(0, 1);
     log.append_placement(
         LEADER,
-        PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0),
+        PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0, 1_000),
     )
     .unwrap();
     w.spawn(job);

@@ -221,6 +221,8 @@ fn make_spawn_item_with_epoch(
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -415,6 +417,8 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                     attempt: s.attempt,
                     exit_code: 42,
                     exited_at_unix_ms: now_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(exit_journal, &rec);
                 let _ = fs::write(blob_dir.join("exit-journal-written"), "ok");
@@ -482,6 +486,8 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                                     attempt: info.attempt,
                                     exit_code: 42,
                                     exited_at_unix_ms: now_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 };
                                 write_warden_msg(
                                     &mut s,
@@ -528,6 +534,8 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                                 attempt: info.attempt,
                                 exit_code: 0,
                                 exited_at_unix_ms: now_ms(),
+                                cpu_usec_total: 0,
+                                mem_byte_ms_total: 0,
                             };
                             write_exit_journal_atomic(exit_journal, &rec);
                             write_warden_msg(

@@ -680,6 +680,8 @@ impl ControlPlane {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),

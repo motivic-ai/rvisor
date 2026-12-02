@@ -233,6 +233,8 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let tmp = journal.with_extension("tmp");
         fs::write(&tmp, rec.encode().unwrap()).unwrap();
@@ -464,6 +466,8 @@ impl Worker {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 1,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         send_msg(
             &mut self.cp,
@@ -1197,7 +1201,7 @@ fn api_create(stack: &ApiStack, w: &mut Worker, key: &str) -> JobId {
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
     job
@@ -1630,6 +1634,8 @@ fn bare_job_has_no_console_on_attach_or_output() {
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 1,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     };
     send_msg(
         &mut w.cp,

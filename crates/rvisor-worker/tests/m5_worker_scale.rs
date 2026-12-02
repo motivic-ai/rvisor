@@ -225,6 +225,8 @@ fn m5_warden_helper_mode() {
                     attempt: start.attempt,
                     exit_code,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
                 let _ = server.notify_exited(rec);
@@ -358,6 +360,8 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
                                     attempt: s.attempt,
                                     exit_code: 0,
                                     exited_at_unix_ms: now_unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 };
                                 write_exit_journal_atomic(exit_journal, &rec);
                                 let frame = WardenControlMessage::Exited(rec)
@@ -491,6 +495,8 @@ fn make_item(req_byte: u8, shard: u16, seq: u64, cpu_millis: u32, memory_mib: u3
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 

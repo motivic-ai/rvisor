@@ -97,6 +97,9 @@ fn create(tag: u64) -> JobCreateRequest {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -196,6 +199,8 @@ fn run(arm: Arm, trial: usize) -> (Vec<Duration>, Duration) {
                                     attempt: item.attempt,
                                     exit_code: 0,
                                     exited_at_unix_ms: now_unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 };
                                 let report = ExitReport {
                                     lease_term: joined.lease_term,

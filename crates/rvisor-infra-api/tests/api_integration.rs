@@ -378,8 +378,15 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if bg_log.query_job(target).found {
-                let placement =
-                    PlacementRecord::assigned(target, 7, Attempt(1), PlacementEpoch(1), 0, 0);
+                let placement = PlacementRecord::assigned(
+                    target,
+                    7,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    0,
+                    0,
+                    1_000,
+                );
                 bg_log
                     .append_placement(LeaderTerm(3), placement)
                     .expect("append placement");
@@ -426,8 +433,15 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if bg_fail_log.query_job(target).found {
-                let placement =
-                    PlacementRecord::assigned(target, 7, Attempt(1), PlacementEpoch(1), 0, 0);
+                let placement = PlacementRecord::assigned(
+                    target,
+                    7,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    0,
+                    0,
+                    1_000,
+                );
                 bg_fail_log
                     .append_placement(LeaderTerm(3), placement)
                     .expect("append placement");
@@ -491,6 +505,8 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("append exit");
@@ -565,7 +581,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     shared_log
         .append_placement(
             LeaderTerm(5),
-            PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(2), 0, 0),
+            PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(2), 0, 0, 1_000),
         )
         .expect("append placement");
     shared_log.report_ready(ReadyReport {
@@ -638,6 +654,8 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_123_456,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("append exit");
@@ -777,7 +795,7 @@ fn terminate_waits_for_pending_placement_and_handles_unplaced_timeout() {
         bg_log
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(id, 9, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(id, 9, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             )
             .expect("append placement");
         bg_log.report_ready(ReadyReport {
@@ -1196,7 +1214,7 @@ fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_re
     shared_log
         .append_placement(
             LeaderTerm(2),
-            PlacementRecord::assigned(id, 55, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(id, 55, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
         )
         .unwrap();
     shared_log.report_ready(ReadyReport {

@@ -78,6 +78,8 @@ fn sample_exit(exit_code: i32, reason: ExitReason) -> ExitRecord {
         attempt: Attempt(1),
         exit_code,
         exited_at_unix_ms: 1_800_000_000_123,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 

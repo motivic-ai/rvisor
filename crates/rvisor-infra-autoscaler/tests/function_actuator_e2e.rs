@@ -470,7 +470,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     for &job_id in &created_ids {
         log.append_placement(
             LeaderTerm(1),
-            PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
         )
         .expect("append placement");
         log.report_ready(ReadyReport {
@@ -576,6 +576,8 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: base_unix_ms + 8_500,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("append exit");

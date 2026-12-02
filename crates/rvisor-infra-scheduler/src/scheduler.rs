@@ -1212,6 +1212,8 @@ impl SchedulerState {
                                     attempt,
                                     exit_code: -1,
                                     exited_at_unix_ms: unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 },
                                 format!(
                                     "all live workers remained excluded for {}ms",
@@ -1404,8 +1406,15 @@ impl SchedulerState {
                 control_endpoint: None,
             });
 
-            let placement_record =
-                PlacementRecord::assigned(cand.job_id, worker_id, attempt, epoch, 0, 0);
+            let placement_record = PlacementRecord::assigned(
+                cand.job_id,
+                worker_id,
+                attempt,
+                epoch,
+                0,
+                0,
+                unix_now_ms(),
+            );
 
             dispatches.push(DispatchItem {
                 job_id: cand.job_id,
@@ -4313,6 +4322,8 @@ fn placement_exit(job_id: JobId, a: &ActivePlacement, reason: ExitReason) -> Exi
         attempt: a.attempt,
         exit_code: -1,
         exited_at_unix_ms: unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -4736,6 +4747,8 @@ pub fn build_spawn_item(
         },
         deadline_unix_ms: req.deadline_unix_ms,
         tenant_id: req.tenant_id,
+        environment_id: req.environment_id,
+        mesh_ids: req.mesh_ids,
     })
 }
 
@@ -4800,6 +4813,9 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         }
     }
 
@@ -4820,7 +4836,9 @@ mod tests {
         assert_eq!(validate_schedulable_kind(JobKind::Function), Ok(()));
         assert_eq!(validate_schedulable_kind(JobKind::ImageBuild), Ok(()));
 
-        let sandbox_req = sample_create_request(JobKind::Sandbox);
+        let mut sandbox_req = sample_create_request(JobKind::Sandbox);
+        sandbox_req.environment_id = 42;
+        sandbox_req.mesh_ids = [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0];
         let item = build_spawn_item(
             JobId::new(0, 1),
             &sandbox_req,
@@ -4829,6 +4847,8 @@ mod tests {
         )
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
+        assert_eq!(item.environment_id, 42);
+        assert_eq!(item.mesh_ids, [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0]);
 
         let fn_req = JobCreateRequest {
             tenant_id: 99,

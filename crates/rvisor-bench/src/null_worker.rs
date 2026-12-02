@@ -1036,6 +1036,8 @@ impl NullWorkerState {
                     attempt: sb.attempt,
                     exit_code,
                     exited_at_unix_ms: now_ms,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 result: BlobId::ZERO,
             };
@@ -1611,6 +1613,8 @@ mod tests {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }
     }
 

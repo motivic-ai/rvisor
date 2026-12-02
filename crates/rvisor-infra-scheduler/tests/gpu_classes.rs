@@ -114,6 +114,9 @@ fn sample_job_request() -> JobCreateRequest {
         spec_digest: [0u8; 32],
         expected_incarnation: 0,
         affinity_hint: AffinityHint::default(),
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 

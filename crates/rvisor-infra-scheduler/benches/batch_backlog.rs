@@ -169,6 +169,9 @@ fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -> Job
             JobTier::OnDemand | JobTier::Spot => 0,
         },
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 

@@ -195,6 +195,9 @@ fn make_create(req_id: RequestId, tier: JobTier, deadline_unix_ms: u64) -> JobCr
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -306,6 +309,8 @@ fn standalone_remote_log_mode_end_to_end() {
                 attempt: item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 50,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -750,6 +755,8 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
             attempt: Attempt(99),
             exit_code: 137,
             exited_at_unix_ms: now + 10,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
         result: BlobId::ZERO,
     });
@@ -887,6 +894,8 @@ fn manifest_resume_drain_and_terminate_forwarding() {
                 attempt: first.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 20,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -959,6 +968,9 @@ fn manifest_resume_drain_and_terminate_forwarding() {
         job_id,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     shared_log
         .append_create(None, resume_req, now)
@@ -1160,6 +1172,8 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 attempt: item.attempt,
                 exit_code: 137,
                 exited_at_unix_ms: now + 50,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -1190,6 +1204,8 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 attempt: item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -1374,6 +1390,8 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                     attempt: current_item.attempt,
                     exit_code: 0,
                     exited_at_unix_ms: now + u64::from(round) * 10,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 result: BlobId::ZERO,
             }),
@@ -1414,6 +1432,9 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
             job_id,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         shared_log
             .append_create(None, resume, now)
@@ -1445,6 +1466,8 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                 attempt: current_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 999,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -1789,6 +1812,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
                 attempt: build_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: receipt_id,
         }),
@@ -1884,6 +1909,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
                 attempt: moved_build_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 150,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: receipt_id,
         }),
@@ -1947,6 +1974,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
                 attempt: waiting_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 200,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -2710,6 +2739,8 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join.lease_term,
             result: result_blob,
@@ -2769,6 +2800,8 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 200,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join.lease_term,
             result: BlobId::ZERO,
@@ -2831,6 +2864,8 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
                     exit_code: 0,
                     reason: ExitReason::Exited,
                     exited_at_unix_ms: now + 100,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 lease_term: join.lease_term,
                 result: result_blob,
@@ -2925,6 +2960,8 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 300,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join_old_rejoin.lease_term,
             result: r_stale,
@@ -2956,6 +2993,8 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 400,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join_cur.lease_term,
             result: r_current,
@@ -3121,6 +3160,8 @@ fn exit_report_with_failing_append_exit_neither_records_result_nor_acks_until_re
             exit_code: 0,
             reason: ExitReason::Exited,
             exited_at_unix_ms: now + 100,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
         lease_term: join.lease_term,
         result: result_blob,
@@ -3161,4 +3202,64 @@ fn exit_report_with_failing_append_exit_neither_records_result_nor_acks_until_re
     drop(sched);
     drop(proxy);
     log_server.shutdown();
+}
+
+#[test]
+fn scheduler_sets_placed_at_unix_ms_and_forwards_environment_and_mesh_ids() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let log = sched.shared_log().expect("embedded log").clone();
+
+    let (mut w, join) = join_worker(
+        sched.local_addr(),
+        "env-mesh-worker",
+        default_probe(HostArch::Arm64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+
+    let mesh_ids = rvisor_protocol::canonical_mesh_ids(&[
+        rvisor_protocol::MESH_ID_BIT | 99,
+        rvisor_protocol::MESH_ID_BIT | 7,
+        rvisor_protocol::MESH_ID_BIT | 42,
+    ])
+    .expect("canonical mesh ids");
+    let before = now_unix_ms();
+    let mut req = make_create([0xE9; 16], JobTier::OnDemand, before + 60_000);
+    req.environment_id = 77;
+    req.mesh_ids = mesh_ids;
+    req.attribution_id = [0x5A; 16];
+
+    let job_id = log
+        .append_create(None, req, before)
+        .expect("append create")
+        .job_id;
+
+    let item = match read_frame(&mut w) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.items.len(), 1);
+            batch.items[0]
+        }
+        other => panic!("expected SpawnBatch, got {other:?}"),
+    };
+    let after = now_unix_ms();
+
+    assert_eq!(item.job_id, job_id);
+    assert_eq!(item.environment_id, 77);
+    assert_eq!(item.mesh_ids, mesh_ids);
+
+    let queried = log.query_job(job_id);
+    let placement = queried.placement.expect("placement recorded in log");
+    assert_eq!(placement.worker_id, join.worker_id);
+    assert!(
+        placement.placed_at_unix_ms > 0,
+        "placed_at_unix_ms must be non-zero"
+    );
+    assert!(
+        placement.placed_at_unix_ms >= before && placement.placed_at_unix_ms <= after,
+        "placed_at_unix_ms={} must lie in [{before}, {after}]",
+        placement.placed_at_unix_ms
+    );
+
+    drop(w);
+    drop(sched);
 }

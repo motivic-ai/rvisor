@@ -299,7 +299,15 @@ impl Stack {
         self.log
             .append_placement(
                 TERM,
-                PlacementRecord::assigned(job_id, WORKER, Attempt(1), PlacementEpoch(epoch), 0, 0),
+                PlacementRecord::assigned(
+                    job_id,
+                    WORKER,
+                    Attempt(1),
+                    PlacementEpoch(epoch),
+                    0,
+                    0,
+                    1_000,
+                ),
             )
             .expect("placement");
         self.log.report_ready(ReadyReport {
@@ -432,6 +440,8 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -781,6 +791,8 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -984,7 +996,15 @@ fn stop_the_log_does_not_record_is_an_error_that_names_the_manifest() {
             TERM,
             PlacementRecord {
                 kind: PlacementKind::MoveIntent,
-                ..PlacementRecord::assigned(job, WORKER + 1, Attempt(1), PlacementEpoch(2), 0, 0)
+                ..PlacementRecord::assigned(
+                    job,
+                    WORKER + 1,
+                    Attempt(1),
+                    PlacementEpoch(2),
+                    0,
+                    0,
+                    1_000,
+                )
             },
         )
         .expect("open move intent");
@@ -1021,6 +1041,8 @@ fn terminate_that_meets_a_racing_stop_cancels_it() {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 1,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .expect("stop recorded");
@@ -1274,7 +1296,7 @@ impl InterceptingStack {
         self.log
             .append_placement(
                 TERM,
-                PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             )
             .expect("placement");
         self.log.report_ready(ReadyReport {
@@ -1383,6 +1405,8 @@ fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_co
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("record worker exit");
@@ -1559,7 +1583,7 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
         .log
         .append_placement(
             TERM,
-            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0),
+            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0, 1_000),
         )
         .expect("placement epoch 2");
     stack.log.report_ready(ReadyReport {
@@ -1600,6 +1624,8 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("record incarnation 2 Moved exit");
@@ -1647,6 +1673,8 @@ fn stop_snapshot_whose_exit_lands_before_the_recheck_answers_like_a_stopped_job(
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 1,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     // Lands the worker's own exit once the worker has answered the stop, before the API reads
     // the job again.
@@ -1728,7 +1756,7 @@ fn stop_snapshot_repeat_after_resume_is_refused_not_503() {
         .log
         .append_placement(
             TERM,
-            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0),
+            PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(2), 0, 0, 1_000),
         )
         .expect("placement epoch 2");
     stack.log.report_ready(ReadyReport {
@@ -1761,7 +1789,15 @@ fn stop_snapshot_repeat_after_resume_is_refused_not_503() {
             if n == 1 && !moved_c.swap(true, Ordering::AcqRel) {
                 log.append_placement(
                     TERM,
-                    PlacementRecord::assigned(job, WORKER, Attempt(2), PlacementEpoch(3), 0, 0),
+                    PlacementRecord::assigned(
+                        job,
+                        WORKER,
+                        Attempt(2),
+                        PlacementEpoch(3),
+                        0,
+                        0,
+                        1_000,
+                    ),
                 )
                 .expect("advance placement to epoch 3");
             }

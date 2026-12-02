@@ -275,6 +275,7 @@ fn place_job(log: &SharedShardLog, job_id: JobId, epoch: u64) {
             PlacementEpoch(epoch),
             0,
             0,
+            1_000,
         ),
     )
     .expect("append placement");
@@ -621,6 +622,8 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
             attempt: Attempt(3),
             exit_code: 0,
             exited_at_unix_ms: now_unix_ms(),
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
     )
     .expect("append exit");
