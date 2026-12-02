@@ -4,6 +4,7 @@
 //! egress source validation & policy, DNS proxy, token-bucket rate limiting,
 //! inline monotonic lease fencing, and L4 live-migration cutover.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::BorrowedFd;
@@ -21,8 +22,10 @@ use crate::address::{
 };
 use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
 use crate::gso::{GroTable, segment_tcp_gso};
+use crate::hold::{HeldItem, HeldPayload, HoldLimits, HoldQueue};
 use crate::location::{
-    LocationCache, LocationEntry, LocationLookup, MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet,
+    LocationAnswer, LocationCache, LocationEntry, LocationLookup, MESH_ID_BIT, MeshMemberships,
+    MeshNames, MeshSet,
 };
 use crate::nic::{NicFrame, NicFrameFlags, NicPort, TxWake, VirtNicFrameHeader};
 use crate::policy::{
@@ -195,6 +198,17 @@ pub enum ReturnError {
 // Switch Configuration, Registration & Errors
 // ============================================================================
 
+/// Default maximum time a frame is held while waiting for a pending location fetch (ms).
+pub const DEFAULT_LOCATION_HOLD_MS: u64 = 1_000;
+/// Default per-source-sandbox cap on held frames waiting for pending location fetches.
+pub const DEFAULT_LOCATION_HOLD_FRAMES_PER_SANDBOX: usize = 64;
+/// Default per-source-sandbox cap on held frame payload bytes (256 KiB).
+pub const DEFAULT_LOCATION_HOLD_BYTES_PER_SANDBOX: usize = 256 * 1024;
+/// Default switch-wide cap on held frames waiting for pending location fetches.
+pub const DEFAULT_LOCATION_HOLD_FRAMES_TOTAL: usize = 4_096;
+/// Default switch-wide cap on held frame payload bytes (16 MiB).
+pub const DEFAULT_LOCATION_HOLD_BYTES_TOTAL: usize = 16 * 1024 * 1024;
+
 /// Configuration for a [`Switch`] instance.
 #[derive(Clone)]
 pub struct SwitchConfig {
@@ -206,6 +220,17 @@ pub struct SwitchConfig {
     pub policy_token_key: [u8; 32],
     /// Backstop TTL for cached location entries (ms).
     pub location_cache_ttl_ms: u64,
+    /// How long a frame (or UDP DNS query) is held while a destination's location fetch is
+    /// pending (ms). `0` disables holding, treating `Pending` as `Absent`.
+    pub location_hold_ms: u64,
+    /// Maximum held frames charged to any single source sandbox.
+    pub location_hold_frames_per_sandbox: usize,
+    /// Maximum held frame payload bytes charged to any single source sandbox.
+    pub location_hold_bytes_per_sandbox: usize,
+    /// Maximum held frames across the entire switch.
+    pub location_hold_frames_total: usize,
+    /// Maximum held frame payload bytes across the entire switch.
+    pub location_hold_bytes_total: usize,
     /// Grace period during which the source switch forwards stragglers after `begin_move_out` (ms).
     pub straggler_grace_ms: u64,
     /// Maximum buffered frames per moving-in sandbox before target attach.
@@ -304,6 +329,11 @@ impl SwitchConfig {
             },
             policy_token_key,
             location_cache_ttl_ms: 30_000,
+            location_hold_ms: DEFAULT_LOCATION_HOLD_MS,
+            location_hold_frames_per_sandbox: DEFAULT_LOCATION_HOLD_FRAMES_PER_SANDBOX,
+            location_hold_bytes_per_sandbox: DEFAULT_LOCATION_HOLD_BYTES_PER_SANDBOX,
+            location_hold_frames_total: DEFAULT_LOCATION_HOLD_FRAMES_TOTAL,
+            location_hold_bytes_total: DEFAULT_LOCATION_HOLD_BYTES_TOTAL,
             straggler_grace_ms: 10_000,
             target_move_buffer_cap: 4096,
             tx_batch_size: 64,
@@ -458,6 +488,9 @@ pub struct SwitchStats {
     /// Internal short-alias DNS queries (`<alias>.rvisor.internal`) answered `NXDOMAIN` because
     /// they matched different reachable jobs across the asker's home network and meshes.
     pub dns_ambiguous_alias: u64,
+    /// TCP/53 internal DNS queries answered `SERVFAIL` because a job location they needed was
+    /// pending.
+    pub dns_pending_servfail: u64,
     pub control_endpoint_delivered: u64,
     pub control_prefix_drops: u64,
     pub unauthenticated_control_drops: u64,
@@ -479,8 +512,23 @@ pub struct SwitchStats {
     /// the policy.
     pub egress_protected_range_drops: u64,
     /// Sandbox-to-sandbox frames dropped because the destination job was not local, not cached,
-    /// and [`LocationLookup::lookup`] returned `None`.
+    /// and [`LocationLookup::lookup_or_pending`] returned [`LocationAnswer::Absent`] (or
+    /// [`LocationAnswer::Pending`] with holding disabled).
     pub location_miss_drops: u64,
+    /// Frames (sandbox-to-sandbox data or UDP DNS queries) admitted to the location hold queue
+    /// while a destination fetch was pending.
+    pub location_held_frames: u64,
+    /// Held frames released and forwarded (or UDP DNS queries answered) once their pending
+    /// location settled before the hold deadline.
+    pub location_hold_released: u64,
+    /// Held frames whose hold deadline passed before settlement (data frames dropped; UDP DNS
+    /// queries re-processed once with `Pending` treated as `Absent`).
+    pub location_hold_expired_drops: u64,
+    /// Frames dropped on arrival because a per-sandbox or switch-wide hold budget was full.
+    pub location_hold_overflow_drops: u64,
+    /// Held frames dropped because their source sandbox left this switch (`unregister_sandbox`,
+    /// `close_and_unregister_sandbox`, `begin_move_out`, or live-upgrade handover).
+    pub location_hold_unregister_drops: u64,
     pub stale_epoch_drops: u64,
     pub lease_fenced_drops: u64,
     pub rate_limited_drops: u64,
@@ -503,6 +551,9 @@ pub struct SwitchStats {
 
 struct LocalSandbox {
     job_id: JobId,
+    /// Monotonic per-switch registration generation, assigned on every `insert_sandbox` so
+    /// held frames from an earlier registration are never delivered to a re-registered job.
+    registration_gen: u64,
     tenant_id: TenantId,
     environment_id: u32,
     network_id: u64,
@@ -588,11 +639,26 @@ impl EdgeIngressPeers {
     }
 }
 
+enum HeldUdpDns {
+    /// Settled before deadline; slot `idx` remains pinned in `hold_queue`'s FIFO until finalized
+    /// or re-held.
+    Settled {
+        idx: usize,
+        waiting_on: JobId,
+        deadline_ms: u64,
+    },
+    /// Popped from `hold_queue` at its deadline; re-processed once with `Pending` treated as
+    /// `Absent` to emit the late negative answer.
+    Expired,
+}
+
 struct SwitchState {
     sandboxes: HashMap<JobId, LocalSandbox>,
+    next_registration_gen: u64,
     moving_out: HashMap<JobId, MovingOutEntry>,
     pending_move_in: HashMap<JobId, PendingMoveIn>,
     location_cache: LocationCache,
+    hold_queue: HoldQueue,
     edge_ingress_peers: EdgeIngressPeers,
     stats: SwitchStats,
     tokens: HashMap<Token, JobId>,
@@ -657,6 +723,14 @@ pub struct Switch {
     egress_uplink: OnceLock<Arc<dyn EgressUplink>>,
     nonce_gen: NonceGenerator,
     state: Mutex<SwitchState>,
+    /// Job IDs whose background location fetch settled since the dataplane last drained them.
+    /// Guarded by its own leaf mutex so [`Switch::on_location_settled`] never blocks on the
+    /// dataplane's `state` lock.
+    settled_locations: Mutex<HashSet<JobId>>,
+    /// Earliest hold deadline currently in `state.hold_queue` (`u64::MAX` when empty), kept in
+    /// sync under `state` so [`Switch::run`] and [`Switch::process_location_holds`] see an empty
+    /// hold queue with one atomic load and zero lock acquisitions.
+    earliest_hold_deadline_ms: AtomicU64,
     poll: Mutex<Poll>,
     registry: Registry,
     waker: Waker,
@@ -685,6 +759,13 @@ impl Switch {
             .validate()
             .map_err(SwitchError::InvalidConfig)?;
         let ttl = config.location_cache_ttl_ms;
+        let hold_limits = HoldLimits {
+            hold_ms: config.location_hold_ms,
+            max_frames_per_sandbox: config.location_hold_frames_per_sandbox,
+            max_bytes_per_sandbox: config.location_hold_bytes_per_sandbox,
+            max_frames_total: config.location_hold_frames_total,
+            max_bytes_total: config.location_hold_bytes_total,
+        };
         let nonce_gen = NonceGenerator::new();
         let poll = Poll::new().map_err(SwitchError::Io)?;
         let registry = poll.registry().try_clone().map_err(SwitchError::Io)?;
@@ -707,15 +788,19 @@ impl Switch {
             nonce_gen,
             state: Mutex::new(SwitchState {
                 sandboxes: HashMap::new(),
+                next_registration_gen: 0,
                 moving_out: HashMap::new(),
                 pending_move_in: HashMap::new(),
                 location_cache: LocationCache::new(ttl),
+                hold_queue: HoldQueue::new(hold_limits),
                 edge_ingress_peers: EdgeIngressPeers::default(),
                 stats: SwitchStats::default(),
                 tokens: HashMap::new(),
                 kicked: HashSet::new(),
                 polled: HashSet::new(),
             }),
+            settled_locations: Mutex::new(HashSet::new()),
+            earliest_hold_deadline_ms: AtomicU64::new(u64::MAX),
             poll: Mutex::new(poll),
             registry,
             waker,
@@ -804,6 +889,37 @@ impl Switch {
         self.state.lock().unwrap().edge_ingress_peers.len()
     }
 
+    /// Number of frames currently held in the location hold queue awaiting a pending fetch.
+    pub fn held_location_frame_count(&self) -> usize {
+        self.state.lock().unwrap().hold_queue.len()
+    }
+
+    /// Notify the switch that a background location fetch for `job_id` has settled (present,
+    /// absent, failed, or invalidated).
+    ///
+    /// Callable from any thread and never acquires the switch's dataplane state lock: records
+    /// `job_id` under a dedicated leaf mutex and wakes [`Switch::run`] via the existing [`Waker`].
+    pub fn on_location_settled(&self, job_id: JobId) {
+        let newly_inserted = {
+            let mut settled = self
+                .settled_locations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            settled.insert(job_id)
+        };
+        if newly_inserted {
+            let _ = self.waker.wake();
+        }
+    }
+
+    #[inline]
+    fn sync_earliest_hold_deadline(&self, st: &SwitchState) {
+        self.earliest_hold_deadline_ms.store(
+            st.hold_queue.earliest_deadline_ms().unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
     /// Return `(job_id, egress_blocks)` for every currently registered local sandbox,
     /// sorted deterministically by `job_id`.
     ///
@@ -879,6 +995,7 @@ impl Switch {
 
         let sb = LocalSandbox {
             job_id: reg.job_id,
+            registration_gen: 0,
             tenant_id: reg.tenant_id,
             environment_id: 0,
             network_id: reg.network_id,
@@ -999,6 +1116,11 @@ impl Switch {
         } else {
             st.polled.insert(id);
         }
+        st.next_registration_gen = st.next_registration_gen.wrapping_add(1);
+        if st.next_registration_gen == 0 {
+            st.next_registration_gen = 1;
+        }
+        sb.registration_gen = st.next_registration_gen;
         st.sandboxes.insert(id, sb);
         let _ = self.waker.wake();
         Ok(())
@@ -1006,6 +1128,11 @@ impl Switch {
 
     fn remove_sandbox(&self, st: &mut SwitchState, id: JobId) -> Option<LocalSandbox> {
         let sb = st.sandboxes.remove(&id)?;
+        let dropped_holds = st.hold_queue.remove_all_for_source(id);
+        if dropped_holds > 0 {
+            st.stats.location_hold_unregister_drops += dropped_holds as u64;
+            self.sync_earliest_hold_deadline(st);
+        }
         self.uplink_sandbox_removed(id);
         if let Some(token) = sb.token {
             st.tokens.remove(&token);
@@ -1444,6 +1571,7 @@ impl Switch {
 
         let sb = LocalSandbox {
             job_id,
+            registration_gen: 0,
             tenant_id: reg.tenant_id,
             environment_id: pending.environment_id,
             network_id: reg.network_id,
@@ -1476,22 +1604,170 @@ impl Switch {
     // Dataplane Poll & Forwarding Loops
     // ------------------------------------------------------------------------
 
-    /// Poll all registered sandboxes' TX rings AND the inbound UDP tunnel once.
+    /// Poll settled/expired location holds, all registered sandboxes' TX rings, AND the inbound
+    /// UDP tunnel once.
     ///
     /// Returns the total number of frames and datagrams processed.
     pub fn poll_once(&self) -> usize {
+        let held = self.process_location_holds();
         let tx = self.poll_sandbox_tx();
         let rx = self.poll_tunnel_rx();
-        tx + rx
+        held + tx + rx
+    }
+
+    #[inline]
+    fn next_hold_wait(&self) -> Option<Duration> {
+        let deadline = self.earliest_hold_deadline_ms.load(Ordering::Acquire);
+        if deadline == u64::MAX {
+            None
+        } else {
+            Some(Duration::from_millis(
+                deadline.saturating_sub(self.clock.now_ms()),
+            ))
+        }
+    }
+
+    /// Expire overdue held frames and re-process held frames whose destination location settled.
+    fn process_location_holds(&self) -> usize {
+        let now = self.clock.now_ms();
+        let mut processed = 0usize;
+
+        // 1. Expire overdue items from the front of the arrival-ordered FIFO (O(1) per expired
+        // item; skipped with one atomic load when empty or front is not yet due).
+        let earliest = self.earliest_hold_deadline_ms.load(Ordering::Acquire);
+        if earliest != u64::MAX && earliest <= now {
+            let mut expired_dns: Vec<HeldItem> = Vec::new();
+            {
+                let mut st = self.state.lock().unwrap();
+                let mut any = false;
+                while let Some(item) = st.hold_queue.pop_expired(now) {
+                    any = true;
+                    match item.payload {
+                        HeldPayload::Data { .. } => {
+                            st.stats.location_hold_expired_drops += 1;
+                            processed += 1;
+                        }
+                        HeldPayload::UdpDns { .. } => {
+                            expired_dns.push(item);
+                        }
+                    }
+                }
+                if any {
+                    self.sync_earliest_hold_deadline(&st);
+                }
+            }
+            for item in expired_dns {
+                processed += 1;
+                let HeldPayload::UdpDns {
+                    dns_server_ip,
+                    client_ip,
+                    client_port,
+                    query_offset,
+                    query_len,
+                } = item.payload
+                else {
+                    unreachable!();
+                };
+                self.handle_udp_dns_query(
+                    item.src_id,
+                    item.src_gen,
+                    dns_server_ip,
+                    client_ip,
+                    client_port,
+                    query_offset,
+                    query_len,
+                    item.frame,
+                    now,
+                    Some(HeldUdpDns::Expired),
+                );
+            }
+        }
+
+        // 2. Drain settled destination IDs and re-process their held items in arrival order.
+        let settled_ids: Vec<JobId> = {
+            let mut settled = self
+                .settled_locations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if settled.is_empty() {
+                Vec::new()
+            } else {
+                settled.drain().collect()
+            }
+        };
+
+        if !settled_ids.is_empty()
+            && self.earliest_hold_deadline_ms.load(Ordering::Acquire) != u64::MAX
+        {
+            for wait_id in settled_ids {
+                loop {
+                    let checked_out = {
+                        let mut st = self.state.lock().unwrap();
+                        if st.hold_queue.is_empty() {
+                            break;
+                        }
+                        st.hold_queue.checkout_next_for_dst(wait_id)
+                    };
+                    let Some((idx, item)) = checked_out else {
+                        break;
+                    };
+                    processed += 1;
+                    let reheld_same_dst = match item.payload {
+                        HeldPayload::Data { dst_id } => self.forward_sandbox_to_sandbox(
+                            item.src_id,
+                            item.src_gen,
+                            dst_id,
+                            item.frame,
+                            now,
+                            Some((idx, item.deadline_ms)),
+                        ),
+                        HeldPayload::UdpDns {
+                            dns_server_ip,
+                            client_ip,
+                            client_port,
+                            query_offset,
+                            query_len,
+                        } => self.handle_udp_dns_query(
+                            item.src_id,
+                            item.src_gen,
+                            dns_server_ip,
+                            client_ip,
+                            client_port,
+                            query_offset,
+                            query_len,
+                            item.frame,
+                            now,
+                            Some(HeldUdpDns::Settled {
+                                idx,
+                                waiting_on: wait_id,
+                                deadline_ms: item.deadline_ms,
+                            }),
+                        ),
+                    };
+                    if reheld_same_dst {
+                        // `wait_id` is still pending and the head item was restored to the front
+                        // of `by_dst[wait_id]`; stop draining this ID so later frames never
+                        // leapfrog ahead of it if the fetch completes mid-pass.
+                        break;
+                    }
+                }
+            }
+        }
+
+        if processed > 0 {
+            self.flush_tunnel_tx();
+        }
+        processed
     }
 
     /// Run the dataplane until [`Self::stop`], blocking in `epoll` while there is no work.
     ///
     /// One epoll set holds every sandbox's TX ring wake fd, the tunnel socket, and a waker for
-    /// registration changes and stop. Ports or transports without a wake fd are polled every
-    /// [`POLLED_PORT_INTERVAL`] while idle, and [`SwitchConfig::idle_spin`] keeps it polling for
-    /// a while after the last frame. The switch has no timers of its own: lease fences, TTLs and
-    /// straggler grace are checked against the clock on the packet path.
+    /// registration changes, settled locations, and stop. Ports or transports without a wake fd
+    /// are polled every [`POLLED_PORT_INTERVAL`] while idle, and [`SwitchConfig::idle_spin`] keeps
+    /// it polling for a while after the last frame. The switch has no timers of its own: lease
+    /// fences, TTLs, hold deadlines, and straggler grace are checked against the clock on the
+    /// dataplane pass, with `epoll` waking no later than the earliest lease or hold deadline.
     /// Concurrent callers serialize; after [`Self::stop`] it returns immediately.
     pub fn run(&self) {
         let mut poll = self.poll.lock().unwrap_or_else(|e| e.into_inner());
@@ -1504,6 +1780,7 @@ impl Switch {
         let mut polled_full = false;
         let mut spin_until: Option<Instant> = None;
         let mut next_lease_wait: Option<Duration> = None;
+        let mut next_hold_wait: Option<Duration> = self.next_hold_wait();
 
         while !self.stop.load(Ordering::Acquire) {
             let idle = ready.is_empty()
@@ -1514,10 +1791,10 @@ impl Switch {
                 Some(Duration::ZERO)
             } else {
                 let base = has_polled.then_some(POLLED_PORT_INTERVAL);
-                match (base, next_lease_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
+                [base, next_lease_wait, next_hold_wait]
+                    .into_iter()
+                    .flatten()
+                    .min()
             };
             if let Err(e) = poll.poll(&mut events, timeout)
                 && e.kind() != std::io::ErrorKind::Interrupted
@@ -1550,13 +1827,16 @@ impl Switch {
                 has_polled = self.tunnel_polled || !st.polled.is_empty();
                 next_lease_wait = self.notify_expired_leases(st, self.clock.now_ms());
             }
-            let (mut work, full) = self.service_tx(&mut ready);
+            let mut work = self.process_location_holds();
+            let (tx_work, full) = self.service_tx(&mut ready);
+            work += tx_work;
             polled_full = full;
             if tunnel_ready || self.tunnel_polled {
                 let (rx, drained) = self.drain_tunnel_rx();
                 tunnel_ready = !drained;
                 work += rx;
             }
+            next_hold_wait = self.next_hold_wait();
             if work > 0 && !idle_spin.is_zero() {
                 spin_until = Some(Instant::now() + idle_spin);
             }
@@ -1655,7 +1935,7 @@ impl Switch {
         }
 
         // Check TX rate limit and grab sender metadata under lock.
-        let (src_tenant, src_network, src_ipv6) = {
+        let (src_gen, src_tenant, src_network, src_ipv6) = {
             let mut st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get_mut(&src_id) else {
                 return;
@@ -1668,7 +1948,7 @@ impl Switch {
                 st.stats.rate_limited_drops += 1;
                 return;
             }
-            (sb.tenant_id, sb.network_id, sb.ipv6)
+            (sb.registration_gen, sb.tenant_id, sb.network_id, sb.ipv6)
         };
 
         // 2. DNS proxy interception (UDP/53 & TCP/53 to configured switch DNS IP).
@@ -1682,13 +1962,15 @@ impl Switch {
                 } => {
                     self.handle_udp_dns_query(
                         src_id,
-                        src_tenant,
-                        src_network,
+                        src_gen,
                         parsed.dst_ip,
                         parsed.src_ip,
                         src_port,
-                        &frame.payload[payload_offset..payload_offset + payload_len],
+                        payload_offset,
+                        payload_len,
+                        frame,
                         now,
+                        None,
                     );
                     return;
                 }
@@ -1716,7 +1998,7 @@ impl Switch {
                 self.state.lock().unwrap().stats.spoofed_egress_drops += 1;
                 return;
             }
-            self.forward_sandbox_to_sandbox(src_id, src_network, dst_id, frame, now);
+            self.forward_sandbox_to_sandbox(src_id, src_gen, dst_id, frame, now, None);
             return;
         }
 
@@ -1825,20 +2107,49 @@ impl Switch {
     fn handle_udp_dns_query(
         &self,
         src_id: JobId,
-        tenant_id: TenantId,
-        network_id: u64,
+        src_gen: u64,
         dns_server_ip: IpAddr,
         client_ip: IpAddr,
         client_port: u16,
-        query_wire: &[u8],
+        query_offset: usize,
+        query_len: usize,
+        frame: NicFrame,
         now: u64,
-    ) {
-        let (policy, environment_id, mesh_ids, mesh_names) = {
-            let st = self.state.lock().unwrap();
-            let Some(sb) = st.sandboxes.get(&src_id) else {
-                return;
+        held: Option<HeldUdpDns>,
+    ) -> bool {
+        let allow_pending = match held {
+            None => self.config.location_hold_ms > 0,
+            Some(HeldUdpDns::Settled { deadline_ms, .. }) => now < deadline_ms,
+            Some(HeldUdpDns::Expired) => false,
+        };
+
+        let (tenant_id, network_id, policy, environment_id, mesh_ids, mesh_names) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(sb) = st
+                .sandboxes
+                .get(&src_id)
+                .filter(|sb| sb.registration_gen == src_gen)
+            else {
+                if let Some(h) = held {
+                    if let HeldUdpDns::Settled { idx, .. } = h {
+                        st.hold_queue.finish_checked_out(idx);
+                        self.sync_earliest_hold_deadline(&st);
+                    }
+                    st.stats.location_hold_unregister_drops += 1;
+                }
+                return false;
             };
+            if now >= sb.lease_deadline_ms {
+                if let Some(HeldUdpDns::Settled { idx, .. }) = held {
+                    st.hold_queue.finish_checked_out(idx);
+                    self.sync_earliest_hold_deadline(&st);
+                }
+                st.stats.lease_fenced_drops += 1;
+                return false;
+            }
             (
+                sb.tenant_id,
+                sb.network_id,
                 sb.policy_engine.policy.clone(),
                 sb.environment_id,
                 sb.mesh_ids,
@@ -1852,6 +2163,8 @@ impl Switch {
             upstream: self.upstream_dns.as_ref(),
         };
 
+        let first_pending: Cell<Option<JobId>> = Cell::new(None);
+        let query_wire = &frame.payload[query_offset..query_offset + query_len];
         let outcome = proxy.handle_query(
             query_wire,
             tenant_id,
@@ -1861,8 +2174,93 @@ impl Switch {
             &mesh_names,
             &policy,
             now,
-            |id| self.resolve_sandbox_network(id, now),
+            |id| {
+                if allow_pending {
+                    self.resolve_sandbox_network_or_pending(id, now, &first_pending)
+                } else {
+                    self.resolve_sandbox_network(id, now)
+                }
+            },
         );
+
+        if allow_pending && let Some(wait_id) = first_pending.get() {
+            // Discard this pass's outcome (internal-name queries have no side effects in DnsProxy)
+            // and hold (or re-hold) the query waiting on the first pending candidate ID.
+            let mut st = self.state.lock().unwrap();
+            let same_sb = st
+                .sandboxes
+                .get(&src_id)
+                .is_some_and(|sb| sb.registration_gen == src_gen);
+            if !same_sb {
+                if let Some(HeldUdpDns::Settled { idx, .. }) = held {
+                    st.hold_queue.finish_checked_out(idx);
+                    self.sync_earliest_hold_deadline(&st);
+                    st.stats.location_hold_unregister_drops += 1;
+                }
+                return false;
+            }
+            if now >= st.sandboxes[&src_id].lease_deadline_ms {
+                if let Some(HeldUdpDns::Settled { idx, .. }) = held {
+                    st.hold_queue.finish_checked_out(idx);
+                    self.sync_earliest_hold_deadline(&st);
+                }
+                st.stats.lease_fenced_drops += 1;
+                return false;
+            }
+            return match held {
+                Some(HeldUdpDns::Settled {
+                    idx,
+                    waiting_on: prev_wait_id,
+                    deadline_ms,
+                }) => {
+                    let same_dst = wait_id == prev_wait_id;
+                    st.hold_queue.rehold_checked_out(
+                        idx,
+                        HeldItem {
+                            src_id,
+                            src_gen,
+                            waiting_on: wait_id,
+                            deadline_ms,
+                            frame,
+                            payload: HeldPayload::UdpDns {
+                                dns_server_ip,
+                                client_ip,
+                                client_port,
+                                query_offset,
+                                query_len,
+                            },
+                        },
+                        same_dst,
+                    );
+                    self.sync_earliest_hold_deadline(&st);
+                    same_dst
+                }
+                None => {
+                    let deadline_ms = now.saturating_add(self.config.location_hold_ms);
+                    if st.hold_queue.push_new(HeldItem {
+                        src_id,
+                        src_gen,
+                        waiting_on: wait_id,
+                        deadline_ms,
+                        frame,
+                        payload: HeldPayload::UdpDns {
+                            dns_server_ip,
+                            client_ip,
+                            client_port,
+                            query_offset,
+                            query_len,
+                        },
+                    }) {
+                        st.stats.location_held_frames += 1;
+                        self.sync_earliest_hold_deadline(&st);
+                    } else {
+                        st.stats.location_hold_overflow_drops += 1;
+                    }
+                    false
+                }
+                Some(HeldUdpDns::Expired) => unreachable!("allow_pending is false for Expired"),
+            };
+        }
 
         let reply_pkt = build_udp_dns_reply(
             dns_server_ip,
@@ -1872,13 +2270,38 @@ impl Switch {
         );
 
         let mut st = self.state.lock().unwrap();
+        if let Some(HeldUdpDns::Settled { idx, .. }) = held {
+            st.hold_queue.finish_checked_out(idx);
+            self.sync_earliest_hold_deadline(&st);
+        }
+        let same_sb = st
+            .sandboxes
+            .get(&src_id)
+            .is_some_and(|sb| sb.registration_gen == src_gen);
+        if !same_sb {
+            if held.is_some() {
+                st.stats.location_hold_unregister_drops += 1;
+            }
+            return false;
+        }
+        if now >= st.sandboxes[&src_id].lease_deadline_ms {
+            st.stats.lease_fenced_drops += 1;
+            return false;
+        }
         st.stats.dns_queries_handled += 1;
         if outcome.ambiguous_alias {
             st.stats.dns_ambiguous_alias += 1;
         }
-        let Some(sb) = st.sandboxes.get_mut(&src_id) else {
-            return;
-        };
+        match held {
+            Some(HeldUdpDns::Settled { .. }) => {
+                st.stats.location_hold_released += 1;
+            }
+            Some(HeldUdpDns::Expired) => {
+                st.stats.location_hold_expired_drops += 1;
+            }
+            None => {}
+        }
+        let sb = st.sandboxes.get_mut(&src_id).unwrap();
         for allowance in outcome.learned_allowances {
             sb.policy_engine.record_learned_allowance(
                 allowance.dst_ip,
@@ -1887,12 +2310,9 @@ impl Switch {
             );
         }
         if let Some(pkt) = reply_pkt {
-            if now < sb.lease_deadline_ms {
-                let _ = sb.nic.rx_enqueue(NicFrame::new_ip(pkt));
-            } else {
-                st.stats.lease_fenced_drops += 1;
-            }
+            let _ = sb.nic.rx_enqueue(NicFrame::new_ip(pkt));
         }
+        false
     }
 
     fn handle_tcp_dns_packet(
@@ -1932,7 +2352,8 @@ impl Switch {
             std::mem::take(&mut sb.tcp_dns)
         };
 
-        let outcome = tcp_dns.handle_tcp_packet(
+        let pending_id: Cell<Option<JobId>> = Cell::new(None);
+        let outcome = tcp_dns.handle_tcp_packet_with_pending(
             parsed,
             raw_pkt,
             &proxy,
@@ -1943,7 +2364,8 @@ impl Switch {
             &mesh_names,
             &policy,
             now,
-            |id| self.resolve_sandbox_network(id, now),
+            |id| self.resolve_sandbox_network_or_pending(id, now, &pending_id),
+            || pending_id.take().is_some(),
         );
 
         let mut st = self.state.lock().unwrap();
@@ -1951,6 +2373,7 @@ impl Switch {
             st.stats.dns_queries_handled += 1;
         }
         st.stats.dns_ambiguous_alias += outcome.ambiguous_aliases;
+        st.stats.dns_pending_servfail += outcome.pending_servfails;
         let Some(sb) = st.sandboxes.get_mut(&src_id) else {
             return;
         };
@@ -1976,6 +2399,16 @@ impl Switch {
         id: JobId,
         now: u64,
     ) -> Option<(TenantId, u32, u64, MeshSet)> {
+        let ignored = Cell::new(None);
+        self.resolve_sandbox_network_or_pending(id, now, &ignored)
+    }
+
+    fn resolve_sandbox_network_or_pending(
+        &self,
+        id: JobId,
+        now: u64,
+        first_pending: &Cell<Option<JobId>>,
+    ) -> Option<(TenantId, u32, u64, MeshSet)> {
         {
             let st = self.state.lock().unwrap();
             if let Some(sb) = st.sandboxes.get(&id) {
@@ -1995,26 +2428,35 @@ impl Switch {
                 ));
             }
         }
-        if let Some(loc) = self.locations.lookup(id) {
-            self.state.lock().unwrap().location_cache.upsert(loc, now);
-            return Some((
-                loc.tenant_id,
-                loc.environment_id,
-                loc.network_id,
-                loc.mesh_ids,
-            ));
+        match self.locations.lookup_or_pending(id) {
+            LocationAnswer::Found(loc) => {
+                self.state.lock().unwrap().location_cache.upsert(loc, now);
+                Some((
+                    loc.tenant_id,
+                    loc.environment_id,
+                    loc.network_id,
+                    loc.mesh_ids,
+                ))
+            }
+            LocationAnswer::Pending => {
+                if first_pending.get().is_none() {
+                    first_pending.set(Some(id));
+                }
+                None
+            }
+            LocationAnswer::Absent => None,
         }
-        None
     }
 
     fn forward_sandbox_to_sandbox(
         &self,
         src_id: JobId,
-        src_network: u64,
+        src_gen: u64,
         dst_id: JobId,
         frame: NicFrame,
         now: u64,
-    ) {
+        held: Option<(usize, u64)>,
+    ) -> bool {
         enum PeerAccess {
             Denied,
             Direct,
@@ -2032,8 +2474,33 @@ impl Switch {
             DropSilent,
         }
 
+        let finish_held = |st: &mut SwitchState, held: Option<(usize, u64)>| {
+            if let Some((idx, _)) = held {
+                st.hold_queue.finish_checked_out(idx);
+                self.sync_earliest_hold_deadline(st);
+            }
+        };
+
         let decision = {
             let mut st = self.state.lock().unwrap();
+            let Some(src_sb) = st
+                .sandboxes
+                .get(&src_id)
+                .filter(|sb| sb.registration_gen == src_gen)
+            else {
+                if held.is_some() {
+                    finish_held(&mut st, held);
+                    st.stats.location_hold_unregister_drops += 1;
+                }
+                return false;
+            };
+            if now >= src_sb.lease_deadline_ms {
+                finish_held(&mut st, held);
+                st.stats.lease_fenced_drops += 1;
+                return false;
+            }
+            let src_network = src_sb.network_id;
+
             let check_peer = |peer_tenant: TenantId,
                               peer_env: u32,
                               peer_net: u64,
@@ -2073,21 +2540,28 @@ impl Switch {
                     )
                 };
                 if matches!(access, PeerAccess::Denied) {
+                    finish_held(&mut st, held);
                     st.stats.cross_tenant_drops += 1;
                     RouteDecision::DropSilent
                 } else if now >= dst_deadline {
+                    finish_held(&mut st, held);
                     st.stats.lease_fenced_drops += 1;
                     RouteDecision::DropSilent
                 } else {
                     let dst = st.sandboxes.get_mut(&dst_id).unwrap();
                     if !dst.rx_limiter.allow(frame.payload.len() as u64, 1, now) {
+                        finish_held(&mut st, held);
                         st.stats.rate_limited_drops += 1;
                         RouteDecision::DropSilent
                     } else {
                         let dst_nic = Arc::clone(&dst.nic);
+                        finish_held(&mut st, held);
                         st.stats.local_forwarded_frames += 1;
                         if matches!(access, PeerAccess::Mesh(_)) {
                             st.stats.mesh_forwarded_frames += 1;
+                        }
+                        if held.is_some() {
+                            st.stats.location_hold_released += 1;
                         }
                         RouteDecision::LocalDeliver(dst_nic)
                     }
@@ -2111,6 +2585,7 @@ impl Switch {
                         &st,
                     )
                 };
+                finish_held(&mut st, held);
                 match access {
                     PeerAccess::Denied => {
                         st.stats.cross_tenant_drops += 1;
@@ -2118,6 +2593,9 @@ impl Switch {
                     }
                     PeerAccess::Direct => {
                         st.stats.move_out_stragglers_forwarded += 1;
+                        if held.is_some() {
+                            st.stats.location_hold_released += 1;
+                        }
                         RouteDecision::TunnelTo {
                             worker_addr: addr,
                             region_id: reg,
@@ -2128,6 +2606,9 @@ impl Switch {
                     PeerAccess::Mesh(mesh_id) => {
                         st.stats.move_out_stragglers_forwarded += 1;
                         st.stats.mesh_forwarded_frames += 1;
+                        if held.is_some() {
+                            st.stats.location_hold_released += 1;
+                        }
                         RouteDecision::TunnelTo {
                             worker_addr: addr,
                             region_id: reg,
@@ -2149,19 +2630,28 @@ impl Switch {
                         &st,
                     )
                 };
+                finish_held(&mut st, held);
                 match access {
                     PeerAccess::Denied => {
                         st.stats.cross_tenant_drops += 1;
                         RouteDecision::DropSilent
                     }
-                    PeerAccess::Direct => RouteDecision::TunnelTo {
-                        worker_addr: addr,
-                        region_id: reg,
-                        epoch: ep,
-                        tunnel_network_id: src_network,
-                    },
+                    PeerAccess::Direct => {
+                        if held.is_some() {
+                            st.stats.location_hold_released += 1;
+                        }
+                        RouteDecision::TunnelTo {
+                            worker_addr: addr,
+                            region_id: reg,
+                            epoch: ep,
+                            tunnel_network_id: src_network,
+                        }
+                    }
                     PeerAccess::Mesh(mesh_id) => {
                         st.stats.mesh_forwarded_frames += 1;
+                        if held.is_some() {
+                            st.stats.location_hold_released += 1;
+                        }
                         RouteDecision::TunnelTo {
                             worker_addr: addr,
                             region_id: reg,
@@ -2173,42 +2663,137 @@ impl Switch {
             } else {
                 // Drop lock to query LocationLookup
                 drop(st);
-                let Some(loc) = self.locations.lookup(dst_id) else {
-                    self.state.lock().unwrap().stats.location_miss_drops += 1;
-                    return;
-                };
+                let answer = self.locations.lookup_or_pending(dst_id);
                 let mut st = self.state.lock().unwrap();
-                st.location_cache.upsert(loc, now);
-                let access = if src_network == loc.network_id {
-                    PeerAccess::Direct
-                } else {
-                    check_peer(
-                        loc.tenant_id,
-                        loc.environment_id,
-                        loc.network_id,
-                        &loc.mesh_ids,
-                        &st,
-                    )
-                };
-                match access {
-                    PeerAccess::Denied => {
-                        st.stats.cross_tenant_drops += 1;
-                        RouteDecision::DropSilent
-                    }
-                    PeerAccess::Direct => RouteDecision::TunnelTo {
-                        worker_addr: loc.worker_addr,
-                        region_id: loc.region_id,
-                        epoch: loc.epoch,
-                        tunnel_network_id: src_network,
-                    },
-                    PeerAccess::Mesh(mesh_id) => {
-                        st.stats.mesh_forwarded_frames += 1;
-                        RouteDecision::TunnelTo {
-                            worker_addr: loc.worker_addr,
-                            region_id: loc.region_id,
-                            epoch: loc.epoch,
-                            tunnel_network_id: mesh_id,
+                match answer {
+                    LocationAnswer::Found(loc) => {
+                        st.location_cache.upsert(loc, now);
+                        let Some(src_sb) = st
+                            .sandboxes
+                            .get(&src_id)
+                            .filter(|sb| sb.registration_gen == src_gen)
+                        else {
+                            if held.is_some() {
+                                finish_held(&mut st, held);
+                                st.stats.location_hold_unregister_drops += 1;
+                            }
+                            return false;
+                        };
+                        if now >= src_sb.lease_deadline_ms {
+                            finish_held(&mut st, held);
+                            st.stats.lease_fenced_drops += 1;
+                            return false;
                         }
+                        let access = if src_network == loc.network_id {
+                            PeerAccess::Direct
+                        } else {
+                            check_peer(
+                                loc.tenant_id,
+                                loc.environment_id,
+                                loc.network_id,
+                                &loc.mesh_ids,
+                                &st,
+                            )
+                        };
+                        finish_held(&mut st, held);
+                        match access {
+                            PeerAccess::Denied => {
+                                st.stats.cross_tenant_drops += 1;
+                                RouteDecision::DropSilent
+                            }
+                            PeerAccess::Direct => {
+                                if held.is_some() {
+                                    st.stats.location_hold_released += 1;
+                                }
+                                RouteDecision::TunnelTo {
+                                    worker_addr: loc.worker_addr,
+                                    region_id: loc.region_id,
+                                    epoch: loc.epoch,
+                                    tunnel_network_id: src_network,
+                                }
+                            }
+                            PeerAccess::Mesh(mesh_id) => {
+                                st.stats.mesh_forwarded_frames += 1;
+                                if held.is_some() {
+                                    st.stats.location_hold_released += 1;
+                                }
+                                RouteDecision::TunnelTo {
+                                    worker_addr: loc.worker_addr,
+                                    region_id: loc.region_id,
+                                    epoch: loc.epoch,
+                                    tunnel_network_id: mesh_id,
+                                }
+                            }
+                        }
+                    }
+                    LocationAnswer::Absent => {
+                        finish_held(&mut st, held);
+                        st.stats.location_miss_drops += 1;
+                        return false;
+                    }
+                    LocationAnswer::Pending => {
+                        if self.config.location_hold_ms == 0 {
+                            finish_held(&mut st, held);
+                            st.stats.location_miss_drops += 1;
+                            return false;
+                        }
+                        let Some(src_sb) = st
+                            .sandboxes
+                            .get(&src_id)
+                            .filter(|sb| sb.registration_gen == src_gen)
+                        else {
+                            if held.is_some() {
+                                finish_held(&mut st, held);
+                                st.stats.location_hold_unregister_drops += 1;
+                            }
+                            return false;
+                        };
+                        if now >= src_sb.lease_deadline_ms {
+                            finish_held(&mut st, held);
+                            st.stats.lease_fenced_drops += 1;
+                            return false;
+                        }
+                        return match held {
+                            Some((idx, deadline_ms)) => {
+                                if now >= deadline_ms {
+                                    finish_held(&mut st, held);
+                                    st.stats.location_hold_expired_drops += 1;
+                                    false
+                                } else {
+                                    st.hold_queue.rehold_checked_out(
+                                        idx,
+                                        HeldItem {
+                                            src_id,
+                                            src_gen,
+                                            waiting_on: dst_id,
+                                            deadline_ms,
+                                            frame,
+                                            payload: HeldPayload::Data { dst_id },
+                                        },
+                                        true,
+                                    );
+                                    self.sync_earliest_hold_deadline(&st);
+                                    true
+                                }
+                            }
+                            None => {
+                                let deadline_ms = now.saturating_add(self.config.location_hold_ms);
+                                if st.hold_queue.push_new(HeldItem {
+                                    src_id,
+                                    src_gen,
+                                    waiting_on: dst_id,
+                                    deadline_ms,
+                                    frame,
+                                    payload: HeldPayload::Data { dst_id },
+                                }) {
+                                    st.stats.location_held_frames += 1;
+                                    self.sync_earliest_hold_deadline(&st);
+                                } else {
+                                    st.stats.location_hold_overflow_drops += 1;
+                                }
+                                false
+                            }
+                        };
                     }
                 }
             }
@@ -2250,6 +2835,7 @@ impl Switch {
             }
             RouteDecision::DropSilent => {}
         }
+        false
     }
 
     fn handle_external_egress(
