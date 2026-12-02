@@ -8,10 +8,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1383,4 +1385,163 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     }
 
     srv.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: The outcome a forwarding region reports when the home region's answer is lost
+// ---------------------------------------------------------------------------
+
+/// Carries bytes between a region and its peer's socket. While `drop_answers` is set, it closes a
+/// connection when the peer's answer arrives instead of passing it back.
+struct AnswerDroppingRelay {
+    sock_path: PathBuf,
+    drop_answers: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    streams: Arc<Mutex<Vec<UnixStream>>>,
+    accept: Option<thread::JoinHandle<()>>,
+}
+
+impl AnswerDroppingRelay {
+    fn spawn(sock_path: &Path, upstream: &Path) -> Self {
+        let listener = UnixListener::bind(sock_path).expect("bind relay socket");
+        let drop_answers = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        let accept = {
+            let drop_answers = Arc::clone(&drop_answers);
+            let stop = Arc::clone(&stop);
+            let streams = Arc::clone(&streams);
+            let upstream = upstream.to_path_buf();
+            thread::spawn(move || {
+                for down in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(down) = down else { break };
+                    let Ok(up) = UnixStream::connect(&upstream) else {
+                        continue;
+                    };
+                    let mut down_read = down.try_clone().expect("clone relay stream");
+                    let mut up_write = up.try_clone().expect("clone relay stream");
+                    streams.lock().unwrap().extend([
+                        down.try_clone().expect("clone relay stream"),
+                        up.try_clone().expect("clone relay stream"),
+                    ]);
+                    thread::spawn(move || {
+                        let _ = std::io::copy(&mut down_read, &mut up_write);
+                        let _ = up_write.shutdown(Shutdown::Write);
+                    });
+                    let drop_answers = Arc::clone(&drop_answers);
+                    thread::spawn(move || {
+                        let (mut up, mut down) = (up, down);
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            match up.read(&mut buf) {
+                                Ok(n) if n > 0 && !drop_answers.load(Ordering::SeqCst) => {
+                                    if down.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        let _ = down.shutdown(Shutdown::Both);
+                        let _ = up.shutdown(Shutdown::Both);
+                    });
+                }
+            })
+        };
+        Self {
+            sock_path: sock_path.to_path_buf(),
+            drop_answers,
+            stop,
+            streams,
+            accept: Some(accept),
+        }
+    }
+}
+
+impl Drop for AnswerDroppingRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for stream in self.streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let _ = UnixStream::connect(&self.sock_path);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+#[test]
+fn forwarded_write_whose_answer_is_lost_is_timeout_and_one_never_sent_is_not() {
+    let dir = TempDirGuard::new("forward-outcome");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let relay_sock = dir.path().join("relay.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+    let relay_uri = format!("unix://{}", relay_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let relay = AnswerDroppingRelay::spawn(&relay_sock, &east_sock);
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), relay_uri)]),
+        3,
+    );
+
+    let mut west_cli = connect_client(&west_uri);
+    let mut ctr_req = CreateOrOpenReq::named(ObjectKind::Counter, "global-ns", "quota");
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.durable_default = true;
+    ctr_req.home_region = "us-east".into();
+    let west_ctr = west_cli.create_or_open(&ctr_req).unwrap();
+    assert_eq!(
+        west_cli.counter_add(west_ctr.object_id, 100, true).unwrap(),
+        100
+    );
+
+    // The home region applies the add and answers; the answer never reaches the forwarding region.
+    relay.drop_answers.store(true, Ordering::SeqCst);
+    let lost = west_cli
+        .counter_add(west_ctr.object_id, 1, true)
+        .unwrap_err();
+    assert!(
+        matches!(lost, DataError::Timeout(_)) && lost.outcome_unknown(),
+        "an add whose answer was lost may have been applied, got {lost:?}"
+    );
+
+    // The home region cannot be reached at all: nothing is sent.
+    drop(relay);
+    let unsent = west_cli
+        .counter_add(west_ctr.object_id, 10, true)
+        .unwrap_err();
+    assert!(
+        matches!(unsent, DataError::InternalError(_)) && !unsent.outcome_unknown(),
+        "an add that was never sent was not applied, got {unsent:?}"
+    );
+
+    let mut east_cli = connect_client(&east_uri);
+    let east_ctr = east_cli.create_or_open(&ctr_req).unwrap();
+    assert_eq!(
+        east_cli.counter_get(east_ctr.object_id, false).unwrap(),
+        101,
+        "the home region applied the add whose answer was lost and not the one never sent"
+    );
+
+    west_srv.shutdown();
+    east_srv.shutdown();
 }

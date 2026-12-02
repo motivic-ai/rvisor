@@ -313,9 +313,7 @@ impl PersistentRpcConn {
             let req_hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
 
             let io = self.io.as_mut().unwrap();
-            let mut bytes_written = false;
             let io_res = (|| -> Result<(FrameHeader, Vec<u8>), DataError> {
-                bytes_written = true;
                 write_frame(io, &req_hdr, payload)?;
                 io.flush()?;
                 let Some(raw) = read_raw_frame(io, &mut self.read_buf)? else {
@@ -330,9 +328,16 @@ impl PersistentRpcConn {
 
             match io_res {
                 Ok(res) => return Ok(res),
-                Err(DataError::Io(msg)) if attempt == 0 && (!bytes_written || retryable) => {
+                Err(DataError::Io(msg)) if attempt == 0 && retryable => {
                     last_err = Some(DataError::Io(msg));
                     self.disconnect();
+                }
+                Err(DataError::Io(msg)) if !retryable => {
+                    self.disconnect();
+                    return Err(DataError::Timeout(format!(
+                        "peer {} failed after the request was sent: {msg}",
+                        self.addr
+                    )));
                 }
                 Err(err) => {
                     if matches!(
