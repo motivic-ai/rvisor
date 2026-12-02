@@ -501,6 +501,8 @@ mod private {
     {
         const MAX_VCPUS: u8;
         const VIRTIO_MMIO_SIZE: u64;
+        /// Exclusive end of the guest physical addresses device memory may take.
+        const DEVICE_MEMORY_END: u64;
         const SNAPSHOT_MAGIC: &'static [u8; 8];
 
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
@@ -1343,7 +1345,14 @@ fn place_mapped<A: private::VividArch>(
         let start = next.ok_or(Error::Device(
             "no guest address available for a mapped file",
         ))?;
-        next = start.checked_add(len);
+        let end = start
+            .raw()
+            .checked_add(len)
+            .filter(|&end| end <= A::DEVICE_MEMORY_END)
+            .ok_or(Error::Device(
+                "a mapped file does not fit in the guest's address space",
+            ))?;
+        next = Some(GuestAddress(end));
         placed.push((start, len));
     }
     Ok(placed)
