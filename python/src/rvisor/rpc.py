@@ -262,15 +262,8 @@ class RpcTransport:
             name=name or "",
         )
         raw = self._call(edge.METHOD_RESTORE_SANDBOX, req.encode(), "RestoreSandbox")
-        resp = edge.CreateSandboxResponse.decode(raw)
-        return SandboxInfo(
-            job_id=format_job_id(resp.job_shard, resp.job_seq),
-            state=_STATE[resp.state],
-            tier=tier,
-            preemption_outcome=preemption_outcome,
-            manifest_digest=manifest_digest,
-            **_placement(resp.worker_id, resp.attempt, resp.epoch),
-        )
+        resp = edge.RestoreSandboxResponse.decode(raw)
+        return _info_from_record(resp.sandbox)
 
     def snapshot_sandbox(self, job_id: str, *, mode: SnapshotMode) -> Snapshot:
         shard, seq = parse_job_id(job_id)

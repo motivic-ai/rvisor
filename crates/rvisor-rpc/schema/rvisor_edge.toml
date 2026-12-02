@@ -171,6 +171,13 @@ fields = [
   { name = "name", ty = "string" },
 ]
 
+[[message]]
+name = "RestoreSandboxResponse"
+fields = [
+  { name = "deduplicated", ty = "bool" },
+  { name = "sandbox", ty = "SandboxRecord" },
+]
+
 # `Fork` keeps the sandbox running; `Stop` stops it once the snapshot commits.
 [[message]]
 name = "SnapshotSandboxRequest"
@@ -246,7 +253,7 @@ kind = "bidi_stream"
 id = 6
 name = "RestoreSandbox"
 request = "RestoreSandboxRequest"
-response = "CreateSandboxResponse"
+response = "RestoreSandboxResponse"
 kind = "unary"
 
 [[method]]

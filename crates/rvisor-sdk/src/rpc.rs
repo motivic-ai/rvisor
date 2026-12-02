@@ -515,6 +515,8 @@ mod tests {
             assert_eq!(info_from_record(&r).exit.unwrap().reason, expected);
         }
         r.exit_reason = edge::SandboxExitReason::None;
+        r.state = SandboxState::Running;
+        assert!(info_from_record(&r).exit.is_none());
         r.state = SandboxState::Stopped;
         r.last_snapshot = [0xab; 32];
         let info = info_from_record(&r);

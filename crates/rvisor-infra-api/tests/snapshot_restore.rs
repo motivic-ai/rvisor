@@ -976,7 +976,7 @@ fn rvrp_snapshot_resume_and_clone() {
         )
         .expect("resume");
     assert_eq!(
-        (resumed.job_shard, resumed.job_seq),
+        (resumed.sandbox.job_shard, resumed.sandbox.job_seq),
         (job.shard, job.sequence)
     );
     let again = client
@@ -990,12 +990,12 @@ fn rvrp_snapshot_resume_and_clone() {
     let cloned = client
         .restore_sandbox(&restore(RestoreMode::Clone, 0xe3, 0, 0), &opts)
         .expect("clone");
-    assert_ne!(cloned.job_seq, job.sequence);
+    assert_ne!(cloned.sandbox.job_seq, job.sequence);
     let retry = client
         .restore_sandbox(&restore(RestoreMode::Clone, 0xe3, 0, 0), &opts)
         .expect("clone retry");
     assert!(retry.deduplicated);
-    assert_eq!(retry.job_seq, cloned.job_seq);
+    assert_eq!(retry.sandbox.job_seq, cloned.sandbox.job_seq);
 
     let missing = client
         .snapshot_sandbox(
@@ -1411,7 +1411,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
         .expect("owner clones");
     let cloned = stack
         .log
-        .query_job(JobId::new(cloned.job_shard, cloned.job_seq))
+        .query_job(JobId::new(cloned.sandbox.job_shard, cloned.sandbox.job_seq))
         .create_request
         .unwrap();
     assert_eq!((cloned.tenant_id, cloned.manifest_digest), (TENANT_A, m_a));
@@ -1422,7 +1422,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
         )
         .expect("owner resumes");
     assert_eq!(
-        (resumed.job_shard, resumed.job_seq),
+        (resumed.sandbox.job_shard, resumed.sandbox.job_seq),
         (job_b.shard, job_b.sequence)
     );
 }

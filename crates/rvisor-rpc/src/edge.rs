@@ -660,6 +660,48 @@ impl RestoreSandboxRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoreSandboxResponse {
+    pub deduplicated: bool,
+    pub sandbox: SandboxRecord,
+}
+
+impl RestoreSandboxResponse {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+        out.push(u8::from(self.deduplicated));
+        self.sandbox.encode_into(out);
+        let body_len = (out.len() - body_start) as u32;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn decode_from(cur: &mut WireCursor<'_>) -> Result<Self, RpcError> {
+        let body_len = cur.read_u32()? as usize;
+        let body = cur.read_slice(body_len)?;
+        let mut sub = WireCursor::new(body);
+        let deduplicated = sub.read_bool()?;
+        let sandbox = SandboxRecord::decode_from(&mut sub)?;
+        // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
+        Ok(Self {
+            deduplicated,
+            sandbox,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
+        let mut cur = WireCursor::new(bytes);
+        Self::decode_from(&mut cur)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotSandboxRequest {
     pub job_shard: u16,
     pub job_seq: u64,
@@ -920,11 +962,11 @@ impl EdgeServiceClient {
         &self,
         req: &RestoreSandboxRequest,
         opts: &CallOptions,
-    ) -> Result<CreateSandboxResponse, RpcError> {
+    ) -> Result<RestoreSandboxResponse, RpcError> {
         let raw = self
             .conn
             .call_unary(METHOD_RESTORE_SANDBOX, &req.encode(), opts)?;
-        CreateSandboxResponse::decode(&raw)
+        RestoreSandboxResponse::decode(&raw)
     }
     pub fn snapshot_sandbox(
         &self,

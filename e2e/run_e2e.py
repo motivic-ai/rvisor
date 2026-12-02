@@ -1379,7 +1379,7 @@ def run_m3_tier(
 
     def case_stop_snapshot_and_resume() -> str:
         sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
-        resumed: rvisor.Sandbox | None = None
+        terminated = False
         try:
             snap = sb.pause()
             if not snap.snapshot_id or not snap.manifest_digest:
@@ -1397,7 +1397,8 @@ def run_m3_tier(
                 raise AssertionError(f"handle failed to resume in place: {sb!r}")
             sb.pause()
             with rvisor.Client(os.environ.get("RVISOR_RPC_URL") or None) as client:
-                with rvisor.Sandbox.resume(sb.id, client=client, wait_ready=True) as resumed:
+                resumed = rvisor.Sandbox.resume(sb.id, client=client, wait_ready=True)
+                try:
                     if resumed.id != sb.id:
                         raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
                     if resumed.state != "running":
@@ -1406,12 +1407,12 @@ def run_m3_tier(
                         f"stopped={sb.id} (last_snapshot={snap.manifest_digest[:12]}...) "
                         f"-> resumed={resumed.id} (state={resumed.state})"
                     )
+                finally:
+                    resumed.terminate()
+                    terminated = True
         finally:
-            if resumed is None:
-                try:
-                    sb.terminate()
-                except Exception:
-                    pass
+            if not terminated:
+                sb.terminate()
 
     def case_terminate_is_final() -> str:
         """A terminated job is not started again under its id, by id or by handle (#2122),

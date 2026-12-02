@@ -49,7 +49,7 @@ use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TENANT_ID, NotResumable, SnapshotOpError, TerminateOpError, execute_snapshot,
     execute_terminate, extract_placement_ids, generate_request_id, job_tier_str, manifest_allowed,
-    manifest_not_found, now_unix_ms, resume_target,
+    manifest_not_found, now_unix_ms, resume_target, served_job_policy,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -261,16 +261,8 @@ impl ApiRpcHandler {
         }
         let effective_tenant_id = job_req.tenant_id;
         let memory_mib = job_req.memory_mib;
-        let (
-            Ok(tier @ (rvisor_protocol::JobTier::OnDemand | rvisor_protocol::JobTier::Spot)),
-            Ok(_),
-        ) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
-        else {
-            return Err(RpcError::new(
-                StatusCode::Unimplemented,
-                "the resumed job's tier or preemption outcome is not served by this API",
-            ));
-        };
+        let (tier, _) = served_job_policy(&self.state, job_req.flags)
+            .map_err(|msg| RpcError::new(StatusCode::Unimplemented, msg))?;
 
         let quota_mode = self.state.tenants.quota_mode_for(effective_tenant_id);
         // Route deterministically on `raw_request_id` BEFORE domain-separating `job_req.request_id`
@@ -359,7 +351,7 @@ impl ApiRpcHandler {
                 .map_err(map_directory_error_rpc)?;
         }
 
-        if req.wait_ready {
+        let ready = if req.wait_ready {
             let remaining = ctx.deadline_at.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(RpcError::new(
@@ -413,6 +405,25 @@ impl ApiRpcHandler {
                 ));
             }
 
+            Some(ready_status)
+        } else {
+            None
+        };
+
+        if ctx.method_id == METHOD_RESTORE_SANDBOX {
+            let sandbox = self.get_record(
+                auth,
+                outcome.job_id,
+                verified_dedup_status.filter(|_| ready.is_none()),
+            )?;
+            return Ok(edge::RestoreSandboxResponse {
+                deduplicated: outcome.deduplicated,
+                sandbox,
+            }
+            .encode());
+        }
+
+        if let Some(ready_status) = ready {
             let (worker_id, attempt, epoch) =
                 extract_placement_ids(ready_status.placement, ready_status.exit);
             return Ok(CreateSandboxResponse {
@@ -473,11 +484,23 @@ impl ApiRpcHandler {
         let req = GetSandboxRequest::decode(req_body)?;
         let job_id = JobId::new(req.job_shard, req.job_seq);
 
-        let status = self
-            .state
-            .backend
-            .query_job(job_id)
-            .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?;
+        Ok(self.get_record(auth, job_id, None)?.encode())
+    }
+
+    fn get_record(
+        &self,
+        auth: AuthIdentity,
+        job_id: JobId,
+        queried: Option<JobQueryStatus>,
+    ) -> Result<SandboxRecord, RpcError> {
+        let status = match queried {
+            Some(q) => q,
+            None => self
+                .state
+                .backend
+                .query_job(job_id)
+                .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?,
+        };
 
         if !status.found {
             return Err(RpcError::new(
@@ -506,7 +529,7 @@ impl ApiRpcHandler {
             .alias_for_job(owner_tid, job_id)
             .unwrap_or_default();
 
-        Ok(sandbox_record_from_query(&status, name).encode())
+        Ok(sandbox_record_from_query(&status, name))
     }
 
     fn handle_list_sandboxes(

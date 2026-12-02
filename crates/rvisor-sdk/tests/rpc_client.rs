@@ -137,14 +137,29 @@ fn resume_without_digest_sends_zero_over_rvrp() {
             assert_eq!(req.mode, edge::RestoreMode::Resume);
             assert_eq!((req.job_shard, req.job_seq), (1, 7));
             assert_eq!(req.manifest_digest, [0; 32]);
-            Ok(edge::CreateSandboxResponse {
-                job_shard: req.job_shard,
-                job_seq: req.job_seq,
-                state: edge::SandboxState::Pending,
-                deduplicated: false,
-                worker_id: 0,
-                attempt: 0,
-                epoch: 0,
+            assert_eq!(
+                (req.tier, req.preemption),
+                (edge::JobTier::OnDemand, edge::PreemptionOutcome::Move)
+            );
+            Ok(edge::RestoreSandboxResponse {
+                deduplicated: true,
+                sandbox: edge::SandboxRecord {
+                    job_shard: req.job_shard,
+                    job_seq: req.job_seq,
+                    state: edge::SandboxState::Exited,
+                    tier: edge::JobTier::Spot,
+                    preemption: edge::PreemptionOutcome::Stop,
+                    worker_id: 7,
+                    attempt: 1,
+                    epoch: 2,
+                    cpu_millis: 1000,
+                    memory_mib: 512,
+                    exit_code: 137,
+                    exit_count: 1,
+                    name: String::new(),
+                    last_snapshot: [0; 32],
+                    exit_reason: edge::SandboxExitReason::Killed,
+                },
             }
             .encode())
         }
@@ -153,7 +168,11 @@ fn resume_without_digest_sends_zero_over_rvrp() {
     let server = RvrpServer::start(Default::default(), std::sync::Arc::new(Restore)).unwrap();
     let client = Client::new(ClientConfig::new(format!("rvrp://{}", server.addr()))).unwrap();
     let id = JobId::new(1, 7);
-    assert_eq!(client.resume_sandbox(id, None).unwrap().job_id, id);
+    let info = client.resume_sandbox(id, None).unwrap();
+    assert_eq!(info.job_id, id);
+    assert_eq!(info.tier, Some(JobTier::Spot));
+    assert_eq!(info.preemption_outcome, Some(PreemptionOutcome::Stop));
+    assert_eq!(info.exit.unwrap().reason, rvisor_sdk::ExitReason::Killed);
 }
 
 #[test]

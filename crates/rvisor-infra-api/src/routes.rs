@@ -1080,6 +1080,18 @@ impl RoutedCreateError {
     }
 }
 
+pub(crate) fn served_job_policy(
+    state: &ApiState,
+    flags: CreateFlags,
+) -> Result<(JobTier, PreemptionOutcome), &'static str> {
+    match (flags.tier(), flags.preemption_outcome()) {
+        (Ok(tier), Ok(outcome)) if tier != JobTier::Batch || state.enable_batch_tier => {
+            Ok((tier, outcome))
+        }
+        _ => Err("the resumed job's tier or preemption outcome is not served by this API"),
+    }
+}
+
 fn ensure_batch_tier_enabled(
     state: &ApiState,
     tier: JobTier,
@@ -1521,29 +1533,18 @@ fn create_sandbox(
         Err(err) => return backend_unavailable_response(&err, wants_json),
     }
     let effective_tenant_id = job_req.tenant_id;
-    let (Ok(tier), Ok(preemption)) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
-    else {
-        return HttpResponse::error(
-            wants_json,
-            501,
-            "Not Implemented",
-            "unsupported_tier",
-            "the resumed job's tier or preemption outcome is not served by this API",
-        );
-    };
-    match tier {
-        JobTier::OnDemand | JobTier::Spot => {}
-        JobTier::Batch if state.enable_batch_tier => {}
-        JobTier::Batch => {
+    let (tier, preemption) = match served_job_policy(state, job_req.flags) {
+        Ok(policy) => policy,
+        Err(msg) => {
             return HttpResponse::error(
                 wants_json,
                 501,
                 "Not Implemented",
                 "unsupported_tier",
-                "the resumed job's tier or preemption outcome is not served by this API",
+                msg,
             );
         }
-    }
+    };
 
     let mut fork_request_id = None;
     let submitted = match submit_routed_create(

@@ -271,6 +271,10 @@ fn is_enum(schema: &Schema, ty: &str) -> bool {
     schema.enums.iter().any(|e| e.name == ty)
 }
 
+fn is_message(schema: &Schema, ty: &str) -> bool {
+    schema.messages.iter().any(|m| m.name == ty)
+}
+
 fn rust_type(ty: &str) -> String {
     match ty {
         "bool" => "bool".to_owned(),
@@ -392,7 +396,7 @@ pub fn emit_rust_with_wire_path(schema: &Schema, wire_path: &str) -> String {
             .map(|f| f.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        if msg.fields.len() <= 2 && inline_fields.len() + 20 <= 100 {
+        if msg.fields.len() <= 2 && inline_fields.len() <= 18 {
             let _ = writeln!(out, "        Ok(Self {{ {inline_fields} }})\n    }}\n");
         } else {
             out.push_str("        Ok(Self {\n");
@@ -489,6 +493,9 @@ fn emit_rust_encode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
         other if is_enum(schema, other) => {
             let _ = writeln!(out, "        out.push(self.{n} as u8);");
         }
+        other if is_message(schema, other) => {
+            let _ = writeln!(out, "        self.{n}.encode_into(out);");
+        }
         other => {
             if other.starts_with("list<") {
                 let _ = writeln!(
@@ -544,6 +551,9 @@ fn emit_rust_decode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
         }
         other if is_enum(schema, other) => {
             let _ = writeln!(out, "        let {n} = {other}::from_u8(sub.read_u8()?)?;");
+        }
+        other if is_message(schema, other) => {
+            let _ = writeln!(out, "        let {n} = {other}::decode_from(&mut sub)?;");
         }
         other => {
             if let Some(inner) = other
@@ -767,6 +777,9 @@ fn emit_py_encode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
                 "        parts.append(struct.pack('<B', int(self.{n})))"
             );
         }
+        other if is_message(schema, other) => {
+            let _ = writeln!(out, "        parts.append(self.{n}.encode())");
+        }
         other => {
             if other.starts_with("list<") {
                 let _ = writeln!(
@@ -920,6 +933,9 @@ fn emit_py_decode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
                 "        if cur + 1 > sub_len: raise ValueError('truncated enum field {n}')"
             );
             let _ = writeln!(out, "        {n} = {other}(sub[cur]); cur += 1");
+        }
+        other if is_message(schema, other) => {
+            let _ = writeln!(out, "        {n}, cur = {other}.decode_from(sub, cur)");
         }
         other => {
             if let Some(inner) = other

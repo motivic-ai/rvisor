@@ -114,7 +114,10 @@ fn reserved_bit_3_is_readable_and_cleared_on_new_resumes() {
         wire[112] |= 8;
         let decoded = JobCreateRequest::decode(&wire).unwrap();
         assert_eq!(decoded.validate(), Ok(()));
-        assert_eq!(decoded.flags.for_resume().raw(), req.flags.raw() | 1);
+        for bit4 in [0, 16] {
+            let flags = decoded.flags.with_claims_manifest(bit4 != 0);
+            assert_eq!(flags.for_resume().raw(), req.flags.raw() | 1 | bit4);
+        }
     }
 }
 

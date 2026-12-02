@@ -491,8 +491,8 @@ impl Client {
                 }
                 .encode();
                 let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
-                let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
+                let resp = edge::RestoreSandboxResponse::decode(&raw).map_err(proto_error)?;
+                return Ok(info_from_record(&resp.sandbox));
             }
         }
         let idempotency_key = encode_hex(&request_id);
