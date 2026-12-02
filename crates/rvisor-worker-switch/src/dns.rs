@@ -51,7 +51,13 @@ pub const RCODE_NOERROR: u16 = 0;
 pub const RCODE_FORMERR: u16 = 1;
 pub const RCODE_SERVFAIL: u16 = 2;
 pub const RCODE_NXDOMAIN: u16 = 3;
+pub const RCODE_NOTIMP: u16 = 4;
 pub const RCODE_REFUSED: u16 = 5;
+
+/// RFC 1035 §2.3.4 maximum total wire length of a domain name (including length octets and root).
+const MAX_DNS_WIRE_NAME_LEN: usize = 255;
+/// Maximum length of a decoded dotted domain name (corresponding to 255 wire octets).
+const MAX_DNS_DOTTED_NAME_LEN: usize = 253;
 
 const MIN_LEARNED_TTL_SECS: u64 = 30;
 const MAX_LEARNED_TTL_SECS: u64 = 3600;
@@ -616,6 +622,7 @@ fn decode_dns_name(buf: &[u8], cur: &mut usize) -> Result<String, DnsError> {
     let mut pos = *cur;
     let mut jumped = false;
     let mut jumps = 0usize;
+    let mut wire_len = 0usize;
 
     loop {
         if pos >= buf.len() {
@@ -625,6 +632,12 @@ fn decode_dns_name(buf: &[u8], cur: &mut usize) -> Result<String, DnsError> {
         }
         let len = buf[pos];
         if len == 0 {
+            wire_len += 1;
+            if wire_len > MAX_DNS_WIRE_NAME_LEN {
+                return Err(DnsError::MalformedMessage(
+                    "DNS name exceeds 255 wire octets",
+                ));
+            }
             if !jumped {
                 *cur = pos + 1;
             }
@@ -650,6 +663,13 @@ fn decode_dns_name(buf: &[u8], cur: &mut usize) -> Result<String, DnsError> {
             return Err(DnsError::MalformedMessage("unsupported DNS label type"));
         }
         let l = len as usize;
+        wire_len += 1 + l;
+        // Reserve 1 octet for the terminating root label (0x00) per RFC 1035 §2.3.4.
+        if wire_len + 1 > MAX_DNS_WIRE_NAME_LEN {
+            return Err(DnsError::MalformedMessage(
+                "DNS name exceeds 255 wire octets",
+            ));
+        }
         pos += 1;
         if pos + l > buf.len() {
             return Err(DnsError::MalformedMessage(
@@ -997,7 +1017,25 @@ impl<'a> DnsProxy<'a> {
             };
         };
 
-        // Require exactly one question before any internal or external lookup.
+        // Refusals before any lookup. A message with QR == 1 (a response) is malformed here.
+        if (req.flags & 0x8000) != 0 {
+            return DnsProxyOutcome {
+                response_wire: build_error_response(req.id, None, RCODE_FORMERR),
+                learned_allowances: Vec::new(),
+                ambiguous_alias: false,
+            };
+        }
+
+        // Only opcode QUERY (bits 14..11 zero).
+        if (req.flags & 0x7800) != 0 {
+            return DnsProxyOutcome {
+                response_wire: build_error_response(req.id, None, RCODE_NOTIMP),
+                learned_allowances: Vec::new(),
+                ambiguous_alias: false,
+            };
+        }
+
+        // Exactly one question.
         if req.questions.len() != 1 {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, None, RCODE_FORMERR),
@@ -1007,10 +1045,21 @@ impl<'a> DnsProxy<'a> {
         }
 
         let question = req.questions[0].clone();
+
+        // The name: printable ASCII, labels of 1..=63 bytes, at most 253 bytes.
         let qname = normalize_domain(&question.name);
         if !is_valid_query_name(&question.name, &qname) {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, None, RCODE_FORMERR),
+                learned_allowances: Vec::new(),
+                ambiguous_alias: false,
+            };
+        }
+
+        // Only class IN. Checked after the name, so the echoed question is a valid one.
+        if question.qclass != DNS_CLASS_IN {
+            return DnsProxyOutcome {
+                response_wire: build_error_response(req.id, Some(question), RCODE_REFUSED),
                 learned_allowances: Vec::new(),
                 ambiguous_alias: false,
             };
@@ -1132,15 +1181,18 @@ impl<'a> DnsProxy<'a> {
             };
         };
 
-        // Refuse upstream answers whose question section does not echo the one question asked
-        // (name case-insensitively, type, and class) so nothing is returned or learned from them.
-        let echoed_matches = matches!(
-            resp.questions.as_slice(),
-            [echoed]
-                if echoed.name.eq_ignore_ascii_case(&qname)
-                    && echoed.qtype == question.qtype
-                    && echoed.qclass == question.qclass
-        );
+        // Refuse upstream answers whose id, QR bit, or question section do not match the one
+        // query asked (id equal, QR == 1, name case-insensitively, type, and class) so nothing is
+        // returned or learned from them.
+        let echoed_matches = resp.id == req.id
+            && (resp.flags & 0x8000) != 0
+            && matches!(
+                resp.questions.as_slice(),
+                [echoed]
+                    if echoed.name.eq_ignore_ascii_case(&qname)
+                        && echoed.qtype == question.qtype
+                        && echoed.qclass == question.qclass
+            );
         if !echoed_matches {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, Some(question), RCODE_SERVFAIL),
@@ -1173,23 +1225,21 @@ impl<'a> DnsProxy<'a> {
 }
 
 /// Return `true` iff `decoded` (from [`decode_dns_name`]) equals `normalized`
-/// (from [`normalize_domain`]) and every label is non-empty, at most 63 bytes, and contains no
-/// whitespace or control characters.
+/// (from [`normalize_domain`]), is at most 253 bytes (255 wire octets), and every label is
+/// non-empty, at most 63 bytes, and consists solely of printable ASCII bytes (`0x21..=0x7e`).
 ///
 /// Enforced in [`DnsProxy::handle_query`] (not [`decode_dns_name`]) so upstream responses such as
 /// DNS-SD records with spaces in owner names continue to parse while every forwarded sandbox query
 /// re-encodes to the exact wire labels that policy evaluated.
 fn is_valid_query_name(decoded: &str, normalized: &str) -> bool {
-    if decoded != normalized {
+    if decoded != normalized || decoded.len() > MAX_DNS_DOTTED_NAME_LEN {
         return false;
     }
     if decoded.is_empty() {
         return true;
     }
     decoded.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.chars().any(|c| c.is_whitespace() || c.is_control())
+        !label.is_empty() && label.len() <= 63 && label.bytes().all(|b| (0x21..=0x7e).contains(&b))
     })
 }
 
@@ -1214,21 +1264,25 @@ fn extract_learned_allowances(
     answers: &[DnsRecord],
     now_ms: u64,
 ) -> Vec<LearnedAllowance> {
-    // Follow CNAME chain starting from qname.
+    // Follow CNAME chain starting from qname. Answer owner names and CNAME targets are compared as
+    // decoded by `decode_dns_name` (already ASCII-lowercased with the root label stripped), never
+    // via `normalize_domain`, and only class IN records participate.
     let mut valid_owners: HashSet<String> = HashSet::new();
-    valid_owners.insert(normalize_domain(qname));
+    valid_owners.insert(qname.to_owned());
 
     let mut changed = true;
     while changed {
         changed = false;
         for rr in answers {
-            if rr.rtype == DNS_TYPE_CNAME && valid_owners.contains(&normalize_domain(&rr.name)) {
+            if rr.rclass == DNS_CLASS_IN
+                && rr.rtype == DNS_TYPE_CNAME
+                && valid_owners.contains(&rr.name)
+            {
                 let mut cur = 0usize;
-                if let Ok(target) = decode_dns_name(&rr.rdata, &mut cur) {
-                    let norm_t = normalize_domain(&target);
-                    if valid_owners.insert(norm_t) {
-                        changed = true;
-                    }
+                if let Ok(target) = decode_dns_name(&rr.rdata, &mut cur)
+                    && valid_owners.insert(target)
+                {
+                    changed = true;
                 }
             }
         }
@@ -1236,7 +1290,7 @@ fn extract_learned_allowances(
 
     let mut learned = Vec::new();
     for rr in answers {
-        if !valid_owners.contains(&normalize_domain(&rr.name)) {
+        if rr.rclass != DNS_CLASS_IN || !valid_owners.contains(&rr.name) {
             continue;
         }
         let ip = match rr.rtype {
@@ -1255,7 +1309,7 @@ fn extract_learned_allowances(
         let ttl_secs = (rr.ttl as u64).clamp(MIN_LEARNED_TTL_SECS, MAX_LEARNED_TTL_SECS);
         learned.push(LearnedAllowance {
             dst_ip: ip,
-            domain: normalize_domain(qname),
+            domain: qname.to_owned(),
             expires_at_ms: now_ms.saturating_add(ttl_secs * 1000),
         });
     }
@@ -3394,10 +3448,11 @@ options timeout:2 attempts:2
             rdata: b"\x00\x0a\x00\x04test".to_vec(),
         };
 
-        // Case 1: RD=1 plus garbage flags, answer, authority, non-OPT additional, and bloated OPT.
+        // Case 1: RD=1 plus garbage non-QR/non-Opcode flags, answer, authority, non-OPT
+        // additional, and bloated OPT. (QR == 1 and non-QUERY opcodes are refused before rebuild.)
         let bloated_with_opt = DnsMessage {
             id: 0x4242,
-            flags: 0xFFFF, // QR=1, Opcode=15, AA=1, TC=1, RD=1, RA=1, Z=1, AD=1, CD=1, RCODE=15
+            flags: 0x07FF, // QR=0, Opcode=0, AA=1, TC=1, RD=1, RA=1, Z=1, AD=1, CD=1, RCODE=15
             questions: vec![DnsQuestion {
                 name: "good.example.com".into(),
                 qtype: DNS_TYPE_A,
@@ -3422,10 +3477,11 @@ options timeout:2 attempts:2
         assert_eq!(resp1.rcode(), RCODE_NOERROR);
         assert_eq!(resp1.answers[0].rdata, good_ip.octets());
 
-        // Case 2: RD=0 plus garbage flags, answer, authority, non-OPT additional, and NO OPT.
+        // Case 2: RD=0 plus garbage non-QR/non-Opcode flags, answer, authority, non-OPT
+        // additional, and NO OPT.
         let bloated_without_opt = DnsMessage {
             id: 0x4243,
-            flags: 0xFEFF, // RD=0, all other bits 1
+            flags: 0x06FF, // QR=0, Opcode=0, RD=0, all other bits 1
             questions: vec![DnsQuestion {
                 name: "good.example.com".into(),
                 qtype: DNS_TYPE_A,
@@ -3752,6 +3808,8 @@ options timeout:2 attempts:2
         let mut rng = Rng(0x5EED_CAFE_BABE_1234);
         let mut refused_count = 0usize;
         let mut forwarded_count = 0usize;
+        let mut non_ascii_refused_count = 0usize;
+        let mut non_empty_forwarded_count = 0usize;
 
         for iter in 0..4000usize {
             upstream.seen.write().unwrap().clear();
@@ -3763,12 +3821,13 @@ options timeout:2 attempts:2
                 let tok_count = 1 + rng.gen_range(6);
                 let mut buf = Vec::new();
                 for _ in 0..tok_count {
-                    // Bias slightly toward valid hostname tokens on half the iterations so both
-                    // refused and forwarded branches get thousands of samples.
+                    // Bias slightly toward valid hostname tokens + non-ASCII on half the
+                    // iterations so refused (including non-ASCII) and forwarded branches all get
+                    // large sample counts.
                     let idx = if iter % 2 == 0 {
                         rng.gen_range(alphabet.len())
                     } else {
-                        // Valid letters, digits, `-`, `_`, and two-byte non-ASCII (`é`, `Ä`)
+                        // Letters, digits, `-`, `_`, and two-byte non-ASCII (`é`, `Ä`)
                         const VALID_IDXS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 12, 13];
                         VALID_IDXS[rng.gen_range(VALID_IDXS.len())]
                     };
@@ -3779,6 +3838,12 @@ options timeout:2 attempts:2
                 }
                 owned_labels.push(buf);
             }
+            let has_non_ascii = owned_labels
+                .iter()
+                .any(|l| l.iter().any(|&b| !b.is_ascii()));
+            let has_non_printable_ascii = owned_labels
+                .iter()
+                .any(|l| l.iter().any(|&b| !(0x21..=0x7e).contains(&b)));
             let raw_refs: Vec<&[u8]> = owned_labels.iter().map(|v| v.as_slice()).collect();
             let q = build_raw_dns_query_labels(iter as u16, &raw_refs, DNS_TYPE_A);
             let out = proxy.handle_query(
@@ -3801,7 +3866,18 @@ options timeout:2 attempts:2
                     "iter {iter}: refused query must not reach upstream"
                 );
                 refused_count += 1;
+                if has_non_ascii {
+                    non_ascii_refused_count += 1;
+                }
             } else {
+                assert!(
+                    !has_non_ascii,
+                    "iter {iter}: non-ASCII query must be refused, not forwarded"
+                );
+                assert!(
+                    !has_non_printable_ascii,
+                    "iter {iter}: non-printable-ASCII query must be refused, not forwarded"
+                );
                 assert_eq!(
                     seen.len(),
                     1,
@@ -3814,18 +3890,29 @@ options timeout:2 attempts:2
                 assert_eq!(u16::from_be_bytes([wire[8], wire[9]]), 0); // NSCOUNT=0
                 assert_eq!(u16::from_be_bytes([wire[10], wire[11]]), 1); // ARCOUNT=1 (OPT)
 
-                let (wire_labels, _) = read_raw_wire_labels(wire, 12);
+                let (wire_labels, after_name) = read_raw_wire_labels(wire, 12);
+                let wire_name_len = after_name - 12;
+                assert!(
+                    wire_name_len <= MAX_DNS_WIRE_NAME_LEN,
+                    "iter {iter}: forwarded wire name exceeds 255 octets ({wire_name_len})"
+                );
                 let upstream_joined = wire_labels
                     .iter()
                     .map(|l| {
-                        let s = core::str::from_utf8(l).expect("upstream wire label UTF-8");
-                        assert!(!s.is_empty());
-                        assert!(!s.contains('.'));
-                        assert!(!s.chars().any(|c| c.is_whitespace() || c.is_control()));
-                        s
+                        assert!(!l.is_empty() && l.len() <= 63);
+                        assert!(
+                            l.iter().all(|&b| (0x21..=0x7e).contains(&b)),
+                            "iter {iter}: forwarded label has non-printable-ASCII byte: {l:?}"
+                        );
+                        assert!(!l.contains(&b'.'));
+                        core::str::from_utf8(l).expect("upstream wire label UTF-8")
                     })
                     .collect::<Vec<_>>()
                     .join(".");
+                assert!(
+                    upstream_joined.len() <= MAX_DNS_DOTTED_NAME_LEN,
+                    "iter {iter}: forwarded dotted name exceeds 253 bytes"
+                );
 
                 // The name the policy checked (lower-cased) MUST equal the labels sent upstream
                 // joined by `.`, AND must equal the original wire labels ASCII-lowercased.
@@ -3849,6 +3936,9 @@ options timeout:2 attempts:2
                     "iter {iter}: upstream labels differ from original sandbox wire labels"
                 );
                 forwarded_count += 1;
+                if !wire_labels.is_empty() {
+                    non_empty_forwarded_count += 1;
+                }
             }
         }
 
@@ -3859,6 +3949,14 @@ options timeout:2 attempts:2
         assert!(
             forwarded_count > 500,
             "expected > 500 forwarded queries, got {forwarded_count}"
+        );
+        assert!(
+            non_ascii_refused_count > 0,
+            "expected non-zero refused non-ASCII queries, got {non_ascii_refused_count}"
+        );
+        assert!(
+            non_empty_forwarded_count > 0,
+            "expected non-zero non-empty forwarded queries, got {non_empty_forwarded_count}"
         );
     }
 
@@ -4227,6 +4325,916 @@ options timeout:2 attempts:2
                 .unwrap()
                 .rcode(),
             RCODE_NXDOMAIN
+        );
+    }
+
+    #[test]
+    fn qr_and_non_query_opcodes_are_refused() {
+        let addr_cfg = AddressConfig::default();
+        let inner_aliases = InMemoryAliasDirectory::new();
+        let aliases = CountingAliasDirectory::new(&inner_aliases);
+        let upstream = MockUpstreamResolver::new();
+        upstream.add_a("good.example.com", Ipv4Addr::new(198, 51, 100, 10), 60);
+        let sb_api = JobId::new(1, 90);
+        inner_aliases.set_alias(1, 0, 10, "api", sb_api);
+
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::allow_domains(["*.example.com"]);
+        let resolve = |id| (id == sb_api).then_some((1, 0, 10, MeshSet::EMPTY));
+
+        // QR == 1 (external, internal, and QR == 1 combined with non-zero opcode) -> FORMERR,
+        // echoing id and no question.
+        for (label, txid, flags, name, qtype) in [
+            (
+                "qr1_external",
+                700u16,
+                0x8100u16,
+                "good.example.com",
+                DNS_TYPE_A,
+            ),
+            (
+                "qr1_internal",
+                701,
+                0x8100,
+                "api.rvisor.internal",
+                DNS_TYPE_AAAA,
+            ),
+            (
+                "qr1_with_notify_opcode",
+                702,
+                0x8000 | (4 << 11),
+                "good.example.com",
+                DNS_TYPE_A,
+            ),
+        ] {
+            let wire = DnsMessage {
+                id: txid,
+                flags,
+                questions: vec![DnsQuestion {
+                    name: name.into(),
+                    qtype,
+                    qclass: DNS_CLASS_IN,
+                }],
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                additional: Vec::new(),
+            }
+            .encode();
+            let out = proxy.handle_query(
+                &wire,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                resolve,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, txid, "{label}: id mismatch");
+            assert_eq!(resp.rcode(), RCODE_FORMERR, "{label}: expected FORMERR");
+            assert!(
+                resp.questions.is_empty(),
+                "{label}: expected no echoed question"
+            );
+            assert!(resp.answers.is_empty(), "{label}: expected no answers");
+            assert!(
+                out.learned_allowances.is_empty(),
+                "{label}: must learn nothing"
+            );
+            assert!(!out.ambiguous_alias);
+        }
+
+        // Opcodes 1 (IQUERY), 2 (STATUS), 4 (NOTIFY), 5 (UPDATE) with QR == 0 -> NOTIMP,
+        // echoing id and no question, for both allowed external and internal names.
+        for (idx, opcode) in [1u16, 2, 4, 5].into_iter().enumerate() {
+            for (kind, name, qtype, id_off) in [
+                ("external", "good.example.com", DNS_TYPE_A, 0u16),
+                ("internal", "api.rvisor.internal", DNS_TYPE_AAAA, 100),
+            ] {
+                let txid = 710 + id_off + idx as u16;
+                let wire = DnsMessage {
+                    id: txid,
+                    flags: (opcode << 11) | 0x0100,
+                    questions: vec![DnsQuestion {
+                        name: name.into(),
+                        qtype,
+                        qclass: DNS_CLASS_IN,
+                    }],
+                    answers: Vec::new(),
+                    authorities: Vec::new(),
+                    additional: Vec::new(),
+                }
+                .encode();
+                let out = proxy.handle_query(
+                    &wire,
+                    1,
+                    0,
+                    10,
+                    MeshSet::EMPTY,
+                    &MeshNames::EMPTY,
+                    &policy,
+                    1000,
+                    resolve,
+                );
+                let resp = DnsMessage::parse(&out.response_wire).unwrap();
+                assert_eq!(resp.id, txid, "opcode {opcode} {kind}: id mismatch");
+                assert_eq!(
+                    resp.rcode(),
+                    RCODE_NOTIMP,
+                    "opcode {opcode} {kind}: expected NOTIMP"
+                );
+                assert!(
+                    resp.questions.is_empty(),
+                    "opcode {opcode} {kind}: expected no echoed question"
+                );
+                assert!(
+                    resp.answers.is_empty(),
+                    "opcode {opcode} {kind}: expected no answers"
+                );
+                assert!(
+                    out.learned_allowances.is_empty(),
+                    "opcode {opcode} {kind}: must learn nothing"
+                );
+                assert!(!out.ambiguous_alias);
+            }
+        }
+
+        assert_eq!(aliases.calls(), 0);
+        assert!(upstream.observed_queries().is_empty());
+        assert!(upstream.observed_query_wires().is_empty());
+    }
+
+    #[test]
+    fn non_in_query_classes_are_refused() {
+        const DNS_CLASS_CH: u16 = 3;
+        const DNS_CLASS_HS: u16 = 4;
+        const DNS_CLASS_NONE: u16 = 254;
+        const DNS_CLASS_ANY: u16 = 255;
+        const DNS_TYPE_TXT: u16 = 16;
+
+        let addr_cfg = AddressConfig::default();
+        let inner_aliases = InMemoryAliasDirectory::new();
+        let aliases = CountingAliasDirectory::new(&inner_aliases);
+        let upstream = MockUpstreamResolver::new();
+        upstream.add_a("good.example.com", Ipv4Addr::new(198, 51, 100, 10), 60);
+        upstream.add_record(
+            "version.bind",
+            DNS_TYPE_TXT,
+            DnsRecord {
+                name: "version.bind".into(),
+                rtype: DNS_TYPE_TXT,
+                rclass: DNS_CLASS_CH,
+                ttl: 60,
+                rdata: b"\x059.9.9".to_vec(),
+            },
+        );
+        let sb_api = JobId::new(1, 91);
+        inner_aliases.set_alias(1, 0, 10, "api", sb_api);
+
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let allow_all = EgressPolicy {
+            default_action: crate::policy::RuleAction::Allow,
+            ..EgressPolicy::deny_all()
+        };
+        let resolve = |id| (id == sb_api).then_some((1, 0, 10, MeshSet::EMPTY));
+
+        let cases = [
+            (
+                "version_bind_ch_txt",
+                800u16,
+                "version.bind",
+                DNS_TYPE_TXT,
+                DNS_CLASS_CH,
+            ),
+            (
+                "external_hs",
+                801,
+                "good.example.com",
+                DNS_TYPE_A,
+                DNS_CLASS_HS,
+            ),
+            (
+                "external_any",
+                802,
+                "good.example.com",
+                DNS_TYPE_A,
+                DNS_CLASS_ANY,
+            ),
+            (
+                "external_none",
+                803,
+                "good.example.com",
+                DNS_TYPE_A,
+                DNS_CLASS_NONE,
+            ),
+            (
+                "internal_ch",
+                804,
+                "api.rvisor.internal",
+                DNS_TYPE_AAAA,
+                DNS_CLASS_CH,
+            ),
+            (
+                "internal_hs",
+                805,
+                "api.rvisor.internal",
+                DNS_TYPE_AAAA,
+                DNS_CLASS_HS,
+            ),
+            (
+                "internal_any",
+                806,
+                "api.rvisor.internal",
+                DNS_TYPE_AAAA,
+                DNS_CLASS_ANY,
+            ),
+            (
+                "internal_none",
+                807,
+                "api.rvisor.internal",
+                DNS_TYPE_AAAA,
+                DNS_CLASS_NONE,
+            ),
+        ];
+
+        for (label, txid, name, qtype, qclass) in cases {
+            let expected_q = DnsQuestion {
+                name: name.into(),
+                qtype,
+                qclass,
+            };
+            let wire = DnsMessage {
+                id: txid,
+                flags: 0x0100,
+                questions: vec![expected_q.clone()],
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                additional: Vec::new(),
+            }
+            .encode();
+            let out = proxy.handle_query(
+                &wire,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &allow_all,
+                1000,
+                resolve,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, txid, "{label}: id mismatch");
+            assert_eq!(resp.rcode(), RCODE_REFUSED, "{label}: expected REFUSED");
+            assert_eq!(
+                resp.questions,
+                vec![expected_q],
+                "{label}: question must be echoed"
+            );
+            assert!(resp.answers.is_empty(), "{label}: expected no answers");
+            assert!(
+                out.learned_allowances.is_empty(),
+                "{label}: must learn nothing"
+            );
+            assert!(!out.ambiguous_alias);
+        }
+
+        // A name that is refused is refused first: nothing invalid is echoed back.
+        let wire = DnsMessage {
+            id: 808,
+            flags: 0x0100,
+            questions: vec![DnsQuestion {
+                name: "caf\u{e9}.example.com".into(),
+                qtype: DNS_TYPE_A,
+                qclass: DNS_CLASS_CH,
+            }],
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additional: Vec::new(),
+        }
+        .encode();
+        let out = proxy.handle_query(
+            &wire,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &allow_all,
+            1000,
+            resolve,
+        );
+        let resp = DnsMessage::parse(&out.response_wire).unwrap();
+        assert_eq!(resp.rcode(), RCODE_FORMERR);
+        assert!(resp.questions.is_empty());
+
+        assert_eq!(aliases.calls(), 0);
+        assert!(upstream.observed_queries().is_empty());
+        assert!(upstream.observed_query_wires().is_empty());
+    }
+
+    #[test]
+    fn non_ascii_labels_refused_while_punycode_service_and_wildcard_forwarded() {
+        let addr_cfg = AddressConfig::default();
+        let inner_aliases = InMemoryAliasDirectory::new();
+        let aliases = CountingAliasDirectory::new(&inner_aliases);
+        let upstream = MockUpstreamResolver::new();
+        let ip_puny = Ipv4Addr::new(198, 51, 100, 31);
+        let ip_dmarc = Ipv4Addr::new(198, 51, 100, 32);
+        let ip_wild = Ipv4Addr::new(198, 51, 100, 33);
+        upstream.add_a("xn--caf-dma.example.com", ip_puny, 60);
+        upstream.add_a("_dmarc.example.com", ip_dmarc, 60);
+        upstream.add_a("*.example.com", ip_wild, 60);
+        upstream.add_a("café.example.com", Ipv4Addr::new(198, 51, 100, 34), 60);
+        let sb_utf8 = JobId::new(1, 92);
+        inner_aliases.set_alias(1, 0, 10, "café", sb_utf8);
+
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::allow_domains(["*.example.com"]);
+        let resolve = |id| (id == sb_utf8).then_some((1, 0, 10, MeshSet::EMPTY));
+
+        // Valid UTF-8 non-ASCII / invisible / DEL labels -> refused by is_valid_query_name (FORMERR, echoing id).
+        let valid_utf8_refused: &[(&str, u16, &[&[u8]])] = &[
+            (
+                "raw_utf8_cafe",
+                850,
+                &["café".as_bytes(), b"example", b"com"],
+            ),
+            (
+                "zwsp_u200b",
+                851,
+                &["evil\u{200b}".as_bytes(), b"example", b"com"],
+            ),
+            ("ascii_del_0x7f", 852, &[b"evil\x7f", b"example", b"com"]),
+            (
+                "internal_raw_utf8",
+                853,
+                &["café".as_bytes(), b"rvisor", b"internal"],
+            ),
+        ];
+        for &(label, txid, raw_labels) in valid_utf8_refused {
+            let q = build_raw_dns_query_labels(txid, raw_labels, DNS_TYPE_A);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                resolve,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, txid, "{label}: id mismatch");
+            assert_eq!(resp.rcode(), RCODE_FORMERR, "{label}: expected FORMERR");
+            assert!(
+                resp.questions.is_empty(),
+                "{label}: expected no echoed question"
+            );
+            assert!(resp.answers.is_empty());
+            assert!(out.learned_allowances.is_empty());
+        }
+
+        // Byte 0x80 is invalid UTF-8 -> refused at DnsMessage::parse / decode_dns_name (FORMERR, id=0).
+        let q_invalid_utf8 =
+            build_raw_dns_query_labels(854, &[b"evil\x80", b"example", b"com"], DNS_TYPE_A);
+        assert!(matches!(
+            DnsMessage::parse(&q_invalid_utf8),
+            Err(DnsError::MalformedMessage(_))
+        ));
+        let out_invalid_utf8 = proxy.handle_query(
+            &q_invalid_utf8,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            resolve,
+        );
+        let resp_invalid_utf8 = DnsMessage::parse(&out_invalid_utf8.response_wire).unwrap();
+        assert_eq!(resp_invalid_utf8.id, 0);
+        assert_eq!(resp_invalid_utf8.rcode(), RCODE_FORMERR);
+        assert!(resp_invalid_utf8.questions.is_empty());
+        assert!(out_invalid_utf8.learned_allowances.is_empty());
+
+        assert_eq!(aliases.calls(), 0);
+        assert!(upstream.observed_queries().is_empty());
+        assert!(upstream.observed_query_wires().is_empty());
+
+        // Printable ASCII labels (punycode, underscore service, wildcard) stay forwarded lower-cased.
+        struct AllowedCase<'a> {
+            label: &'a str,
+            txid: u16,
+            raw_labels: &'a [&'a [u8]],
+            expected_labels: &'a [&'a [u8]],
+            expected_ip: Ipv4Addr,
+        }
+        let allowed_cases = [
+            AllowedCase {
+                label: "punycode",
+                txid: 860,
+                raw_labels: &[b"XN--CAF-DMA", b"Example", b"Com"],
+                expected_labels: &[b"xn--caf-dma", b"example", b"com"],
+                expected_ip: ip_puny,
+            },
+            AllowedCase {
+                label: "service_underscore",
+                txid: 861,
+                raw_labels: &[b"_DMARC", b"Example", b"Com"],
+                expected_labels: &[b"_dmarc", b"example", b"com"],
+                expected_ip: ip_dmarc,
+            },
+            AllowedCase {
+                label: "wildcard_label",
+                txid: 862,
+                raw_labels: &[b"*", b"Example", b"Com"],
+                expected_labels: &[b"*", b"example", b"com"],
+                expected_ip: ip_wild,
+            },
+        ];
+        for (idx, case) in allowed_cases.iter().enumerate() {
+            let q = build_raw_dns_query_labels(case.txid, case.raw_labels, DNS_TYPE_A);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                resolve,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, case.txid, "{}: id mismatch", case.label);
+            assert_eq!(
+                resp.rcode(),
+                RCODE_NOERROR,
+                "{}: expected NOERROR",
+                case.label
+            );
+            assert_eq!(resp.answers[0].rdata, case.expected_ip.octets());
+            assert_eq!(out.learned_allowances.len(), 1);
+            let wires = upstream.observed_query_wires();
+            assert_eq!(wires.len(), idx + 1);
+            let (wire_labels, _) = read_raw_wire_labels(&wires[idx], 12);
+            let expected_vecs: Vec<Vec<u8>> =
+                case.expected_labels.iter().map(|s| s.to_vec()).collect();
+            assert_eq!(
+                wire_labels, expected_vecs,
+                "{}: forwarded wire labels mismatch",
+                case.label
+            );
+        }
+    }
+
+    #[test]
+    fn wire_name_length_cap_enforced_for_queries_and_upstream_answers() {
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let upstream = MockUpstreamResolver::new();
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let allow_all = EgressPolicy {
+            default_action: crate::policy::RuleAction::Allow,
+            ..EgressPolicy::deny_all()
+        };
+
+        let l63_a = [b'a'; 63];
+        let l63_b = [b'b'; 63];
+        let l63_c = [b'c'; 63];
+        let l61_d = [b'd'; 61];
+        let l62_d = [b'd'; 62];
+        let l63_d = [b'd'; 63];
+        let l63_e = [b'e'; 63];
+
+        // 1. Exactly 255 wire octets (64 + 64 + 64 + 62 + 1 = 255; decoded dotted = 253 bytes):
+        //    forwarded with identical labels.
+        let labels_255: &[&[u8]] = &[&l63_a, &l63_b, &l63_c, &l61_d];
+        let q_255 = build_raw_dns_query_labels(900, labels_255, DNS_TYPE_A);
+        let out_255 = proxy.handle_query(
+            &q_255,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &allow_all,
+            1000,
+            |_| None,
+        );
+        let resp_255 = DnsMessage::parse(&out_255.response_wire).unwrap();
+        assert_eq!(resp_255.id, 900);
+        assert_eq!(resp_255.rcode(), RCODE_NXDOMAIN);
+        let wires = upstream.observed_query_wires();
+        assert_eq!(wires.len(), 1);
+        let (wire_labels, after_name) = read_raw_wire_labels(&wires[0], 12);
+        assert_eq!(after_name - 12, 255);
+        assert_eq!(
+            wire_labels,
+            vec![
+                l63_a.to_vec(),
+                l63_b.to_vec(),
+                l63_c.to_vec(),
+                l61_d.to_vec()
+            ]
+        );
+
+        // 2. 256 wire octets (64 + 64 + 64 + 63 + 1 = 256; decoded dotted = 254 bytes) and
+        //    five-label 321-octet name (5 * 64 + 1 = 321): refused with FORMERR, nothing forwarded.
+        let dotted_254 = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        );
+        assert_eq!(dotted_254.len(), 254);
+        assert!(!is_valid_query_name(&dotted_254, &dotted_254));
+
+        for (label, txid, raw_labels) in [
+            (
+                "256_wire_octets",
+                901u16,
+                &[&l63_a[..], &l63_b, &l63_c, &l62_d][..],
+            ),
+            (
+                "321_wire_octets_five_labels",
+                902,
+                &[&l63_a[..], &l63_b, &l63_c, &l63_d, &l63_e][..],
+            ),
+        ] {
+            let q = build_raw_dns_query_labels(txid, raw_labels, DNS_TYPE_A);
+            assert!(
+                matches!(DnsMessage::parse(&q), Err(DnsError::MalformedMessage(_))),
+                "{label}: decode_dns_name must reject > 255 wire octets"
+            );
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &allow_all,
+                1000,
+                |_| None,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.rcode(), RCODE_FORMERR, "{label}: expected FORMERR");
+            assert!(resp.answers.is_empty());
+            assert!(out.learned_allowances.is_empty());
+        }
+        assert_eq!(upstream.observed_query_wires().len(), 1);
+
+        // 3. Upstream answer whose owner name exceeds 255 wire octets via compression pointers:
+        //    fails DnsMessage::parse -> existing malformed-answer handling (SERVFAIL, nothing learned, no panic).
+        let mut overlong_resp = Vec::with_capacity(512);
+        overlong_resp.extend_from_slice(&903u16.to_be_bytes());
+        overlong_resp.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+        overlong_resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        overlong_resp.extend_from_slice(&3u16.to_be_bytes()); // ANCOUNT=3
+        overlong_resp.extend_from_slice(&0u16.to_be_bytes());
+        overlong_resp.extend_from_slice(&0u16.to_be_bytes());
+        // Question: good.example.com IN A
+        encode_raw_labels(&mut overlong_resp, &[b"good", b"example", b"com"]);
+        overlong_resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        overlong_resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Answer 1: valid A record for good.example.com (must NOT be learned once Answer 3 fails parse)
+        encode_raw_labels(&mut overlong_resp, &[b"good", b"example", b"com"]);
+        overlong_resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        overlong_resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        overlong_resp.extend_from_slice(&60u32.to_be_bytes());
+        overlong_resp.extend_from_slice(&4u16.to_be_bytes());
+        overlong_resp.extend_from_slice(&[198, 51, 100, 10]);
+        // Answer 2: valid 193-wire-octet owner name (`[63]a[63]b[63]c[0]`) at `anchor_off`
+        let anchor_off = overlong_resp.len();
+        encode_raw_labels(&mut overlong_resp, &[&l63_a, &l63_b, &l63_c]);
+        overlong_resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        overlong_resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        overlong_resp.extend_from_slice(&60u32.to_be_bytes());
+        overlong_resp.extend_from_slice(&4u16.to_be_bytes());
+        overlong_resp.extend_from_slice(&[198, 51, 100, 11]);
+        // Answer 3: `[63]d` + compression pointer to `anchor_off` -> expands to 257 wire octets (> 255)
+        overlong_resp.push(63);
+        overlong_resp.extend_from_slice(&l63_d);
+        let ptr = 0xc000u16 | (anchor_off as u16);
+        overlong_resp.extend_from_slice(&ptr.to_be_bytes());
+        overlong_resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        overlong_resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        overlong_resp.extend_from_slice(&60u32.to_be_bytes());
+        overlong_resp.extend_from_slice(&4u16.to_be_bytes());
+        overlong_resp.extend_from_slice(&[198, 51, 100, 12]);
+
+        assert!(matches!(
+            DnsMessage::parse(&overlong_resp),
+            Err(DnsError::MalformedMessage(_))
+        ));
+
+        let bad_upstream = RawResponseUpstream {
+            response: overlong_resp,
+        };
+        let proxy_bad = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &bad_upstream,
+        };
+        let q_good = build_dns_query(903, "good.example.com", DNS_TYPE_A);
+        let out_overlong = proxy_bad.handle_query(
+            &q_good,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &allow_all,
+            1000,
+            |_| None,
+        );
+        let resp_overlong = DnsMessage::parse(&out_overlong.response_wire).unwrap();
+        assert_eq!(resp_overlong.id, 903);
+        assert_eq!(resp_overlong.rcode(), RCODE_SERVFAIL);
+        assert_eq!(
+            resp_overlong.questions,
+            vec![DnsQuestion {
+                name: "good.example.com".into(),
+                qtype: DNS_TYPE_A,
+                qclass: DNS_CLASS_IN,
+            }]
+        );
+        assert!(resp_overlong.answers.is_empty());
+        assert!(out_overlong.learned_allowances.is_empty());
+        assert!(!out_overlong.ambiguous_alias);
+    }
+
+    #[test]
+    fn upstream_answer_id_or_qr_mismatch_returns_servfail_and_learns_nothing() {
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let policy = EgressPolicy::allow_domains(["*.example.com"]);
+        let ip = Ipv4Addr::new(198, 51, 100, 44);
+        let q = build_dns_query(950, "good.example.com", DNS_TYPE_A);
+
+        let good_q = DnsQuestion {
+            name: "good.example.com".into(),
+            qtype: DNS_TYPE_A,
+            qclass: DNS_CLASS_IN,
+        };
+        let good_answer = DnsRecord {
+            name: "good.example.com".into(),
+            rtype: DNS_TYPE_A,
+            rclass: DNS_CLASS_IN,
+            ttl: 60,
+            rdata: ip.octets().to_vec(),
+        };
+
+        for (label, resp_id, resp_flags) in [
+            ("wrong_id", 951u16, 0x8180 | RCODE_NOERROR),
+            ("qr_zero_reflected_query", 950, 0x0100),
+        ] {
+            let upstream = RawResponseUpstream {
+                response: DnsMessage {
+                    id: resp_id,
+                    flags: resp_flags,
+                    questions: vec![good_q.clone()],
+                    answers: vec![good_answer.clone()],
+                    authorities: Vec::new(),
+                    additional: Vec::new(),
+                }
+                .encode(),
+            };
+            let proxy = DnsProxy {
+                address_config: &addr_cfg,
+                aliases: &aliases,
+                upstream: &upstream,
+            };
+            let out = proxy.handle_query(
+                &q,
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, 950, "{label}: response must echo query id");
+            assert_eq!(resp.rcode(), RCODE_SERVFAIL, "{label}: expected SERVFAIL");
+            assert!(resp.answers.is_empty(), "{label}: expected no answers");
+            assert!(
+                out.learned_allowances.is_empty(),
+                "{label}: must learn nothing"
+            );
+        }
+
+        // Verify MockUpstreamResolver echoes the wire id it was given for each query.
+        let mock = MockUpstreamResolver::new();
+        mock.add_a("good.example.com", ip, 60);
+        let proxy_mock = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &mock,
+        };
+        for txid in [0x1111u16, 0x2222u16] {
+            let out = proxy_mock.handle_query(
+                &build_dns_query(txid, "good.example.com", DNS_TYPE_A),
+                1,
+                0,
+                10,
+                MeshSet::EMPTY,
+                &MeshNames::EMPTY,
+                &policy,
+                1000,
+                |_| None,
+            );
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.id, txid);
+            assert_eq!(resp.rcode(), RCODE_NOERROR);
+            assert_eq!(out.learned_allowances.len(), 1);
+        }
+    }
+
+    #[test]
+    fn allowance_learning_rejects_whitespace_owners_and_non_in_records() {
+        const DNS_CLASS_CH: u16 = 3;
+
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let policy = EgressPolicy::allow_domains(["*.example.com"]);
+        let q = build_dns_query(960, "good.example.com", DNS_TYPE_A);
+
+        // 1. Answer with IN A records owned by `[" good"][example][com]` and
+        //    `[good][example][com][" "]` and none owned by `good.example.com`: nothing learned.
+        let mut ws_resp = Vec::with_capacity(160);
+        ws_resp.extend_from_slice(&960u16.to_be_bytes());
+        ws_resp.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+        ws_resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        ws_resp.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
+        ws_resp.extend_from_slice(&0u16.to_be_bytes());
+        ws_resp.extend_from_slice(&0u16.to_be_bytes());
+        encode_raw_labels(&mut ws_resp, &[b"good", b"example", b"com"]);
+        ws_resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        ws_resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Owner `[" good"][example][com]`
+        encode_raw_labels(&mut ws_resp, &[b" good", b"example", b"com"]);
+        ws_resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        ws_resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        ws_resp.extend_from_slice(&60u32.to_be_bytes());
+        ws_resp.extend_from_slice(&4u16.to_be_bytes());
+        ws_resp.extend_from_slice(&[198, 51, 100, 21]);
+        // Owner `[good][example][com][" "]`
+        encode_raw_labels(&mut ws_resp, &[b"good", b"example", b"com", b" "]);
+        ws_resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        ws_resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        ws_resp.extend_from_slice(&60u32.to_be_bytes());
+        ws_resp.extend_from_slice(&4u16.to_be_bytes());
+        ws_resp.extend_from_slice(&[198, 51, 100, 22]);
+
+        let ws_upstream = RawResponseUpstream { response: ws_resp };
+        let proxy_ws = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &ws_upstream,
+        };
+        let out_ws = proxy_ws.handle_query(
+            &q,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
+        let resp_ws = DnsMessage::parse(&out_ws.response_wire).unwrap();
+        assert_eq!(resp_ws.rcode(), RCODE_NOERROR);
+        assert!(
+            out_ws.learned_allowances.is_empty(),
+            "whitespace-padded answer owners must not learn allowances"
+        );
+
+        // 2. Answer with a class CH A record for the asked name: nothing learned.
+        let ch_a_upstream = RawResponseUpstream {
+            response: DnsMessage {
+                id: 960,
+                flags: 0x8180 | RCODE_NOERROR,
+                questions: vec![DnsQuestion {
+                    name: "good.example.com".into(),
+                    qtype: DNS_TYPE_A,
+                    qclass: DNS_CLASS_IN,
+                }],
+                answers: vec![DnsRecord {
+                    name: "good.example.com".into(),
+                    rtype: DNS_TYPE_A,
+                    rclass: DNS_CLASS_CH,
+                    ttl: 60,
+                    rdata: Ipv4Addr::new(198, 51, 100, 23).octets().to_vec(),
+                }],
+                authorities: Vec::new(),
+                additional: Vec::new(),
+            }
+            .encode(),
+        };
+        let proxy_ch_a = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &ch_a_upstream,
+        };
+        let out_ch_a = proxy_ch_a.handle_query(
+            &q,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
+        let resp_ch_a = DnsMessage::parse(&out_ch_a.response_wire).unwrap();
+        assert_eq!(resp_ch_a.rcode(), RCODE_NOERROR);
+        assert!(
+            out_ch_a.learned_allowances.is_empty(),
+            "non-IN A record must not learn allowances"
+        );
+
+        // 3. Answer with a class CH CNAME for the asked name pointing to an IN A record: nothing learned.
+        let mut cname_rdata = Vec::new();
+        encode_dns_name(&mut cname_rdata, "target.cdn.net");
+        let ch_cname_upstream = RawResponseUpstream {
+            response: DnsMessage {
+                id: 960,
+                flags: 0x8180 | RCODE_NOERROR,
+                questions: vec![DnsQuestion {
+                    name: "good.example.com".into(),
+                    qtype: DNS_TYPE_A,
+                    qclass: DNS_CLASS_IN,
+                }],
+                answers: vec![
+                    DnsRecord {
+                        name: "good.example.com".into(),
+                        rtype: DNS_TYPE_CNAME,
+                        rclass: DNS_CLASS_CH,
+                        ttl: 60,
+                        rdata: cname_rdata,
+                    },
+                    DnsRecord {
+                        name: "target.cdn.net".into(),
+                        rtype: DNS_TYPE_A,
+                        rclass: DNS_CLASS_IN,
+                        ttl: 60,
+                        rdata: Ipv4Addr::new(198, 51, 100, 24).octets().to_vec(),
+                    },
+                ],
+                authorities: Vec::new(),
+                additional: Vec::new(),
+            }
+            .encode(),
+        };
+        let proxy_ch_cname = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &ch_cname_upstream,
+        };
+        let out_ch_cname = proxy_ch_cname.handle_query(
+            &q,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
+        let resp_ch_cname = DnsMessage::parse(&out_ch_cname.response_wire).unwrap();
+        assert_eq!(resp_ch_cname.rcode(), RCODE_NOERROR);
+        assert!(
+            out_ch_cname.learned_allowances.is_empty(),
+            "non-IN CNAME must not extend valid_owners"
         );
     }
 }
