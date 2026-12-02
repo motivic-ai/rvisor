@@ -1288,15 +1288,22 @@ impl FsBacking for VolumeFsBacking {
             mtime_ns: Some(mtime_ns),
             ctime_ns: Some(mtime_ns),
         };
+        // A record that changed while the request was out was written by something newer than
+        // this answer (the mount's own `chmod`), and the kernel already has those values.
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(meta) = guard.entry_meta.get_mut(&ino)
-            && meta.vol_ino == cached.vol_ino
-            && meta.parent_vol_ino == cached.parent_vol_ino
-            && meta.name == cached.name
-        {
-            meta.attr = fresh;
+        match guard.entry_meta.get_mut(&ino) {
+            Some(meta)
+                if meta.vol_ino == cached.vol_ino
+                    && meta.parent_vol_ino == cached.parent_vol_ino
+                    && meta.name == cached.name
+                    && meta.attr == cached.attr =>
+            {
+                meta.attr = fresh;
+                Revalidated::Fresh(attrs)
+            }
+            Some(_) => Revalidated::Valid,
+            None => Revalidated::Stale,
         }
-        Revalidated::Fresh(attrs)
     }
 
     fn lookup_with_thread(
@@ -2749,6 +2756,7 @@ mod tests {
 
     struct UnitMockTransport {
         state: Mutex<UnitMockServerState>,
+        after_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl UnitMockTransport {
@@ -2782,6 +2790,7 @@ mod tests {
                     fail_lookup_once: HashSet::new(),
                     inodes,
                 }),
+                after_lookup: Mutex::new(None),
             })
         }
 
@@ -2799,6 +2808,11 @@ mod tests {
         /// be reached: the only way a directory that is still the same one goes stale.
         fn fail_next_lookup_of(&self, ino: InodeId) {
             self.state.lock().unwrap().fail_lookup_once.insert(ino);
+        }
+
+        /// Runs `f` once, after the next lookup has its answer and before the caller sees it.
+        fn after_next_lookup(&self, f: impl FnOnce() + Send + 'static) {
+            *self.after_lookup.lock().unwrap() = Some(Box::new(f));
         }
     }
 
@@ -3030,6 +3044,10 @@ mod tests {
                         .ok_or(VolumeClientError::NotFound(name))?
                         .attr
                         .clone();
+                    drop(st);
+                    if let Some(f) = self.after_lookup.lock().unwrap().take() {
+                        f();
+                    }
                     Ok(VolumeResponse::Attr { attr })
                 }
                 VolumeRequest::Rename {
@@ -3915,6 +3933,54 @@ mod tests {
             1,
         );
         assert_no_bookkeeping_for(&state, entry.ino, entry.ino, looked.backend_id);
+    }
+
+    #[test]
+    fn revalidate_does_not_answer_fresh_over_a_record_changed_while_its_lookup_was_out() {
+        let UnitBackingFixture {
+            transport,
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let entry = create_live_dir(
+            &backing,
+            &thread,
+            b"d",
+            Handle::<Inode>::from_raw_parts(100, 1),
+        );
+        let ino = entry.ino;
+        let record = |state: &VolumeFsState| {
+            let guard = state.table.read().unwrap();
+            guard.entry_meta.get(&ino).unwrap().attr.clone()
+        };
+
+        // Another mount changed the directory, so the lookup's answer differs from the record;
+        // while that answer is on its way, this mount's own `chmod 700` completes.
+        transport.mutate_attr(ino, |a| a.mtime_unix_ms += 10);
+        let (server, mount_state) = (Arc::clone(&transport), Arc::clone(&state));
+        transport.after_next_lookup(move || {
+            let mut chmodded = None;
+            server.mutate_attr(ino, |a| {
+                a.mode = 0o700;
+                a.mtime_unix_ms += 1;
+                chmodded = Some(a.clone());
+            });
+            mount_state.update_cached_attr_for_vol_ino(ino, &chmodded.unwrap());
+        });
+        assert_eq!(backing.revalidate(&thread, ino), Revalidated::Valid);
+        assert_eq!(record(&state).mode, 0o700);
+        assert_eq!(backing.revalidate(&thread, ino), Revalidated::Valid);
+
+        // Removed while the lookup was out: there is nothing left to keep.
+        transport.mutate_attr(ino, |a| a.mtime_unix_ms += 10);
+        let mount_state = Arc::clone(&state);
+        transport.after_next_lookup(move || {
+            mount_state.table.write().unwrap().entry_meta.remove(&ino);
+        });
+        assert_eq!(backing.revalidate(&thread, ino), Revalidated::Stale);
     }
 
     #[test]

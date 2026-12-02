@@ -2426,6 +2426,11 @@ impl Filesystem {
                         .map_or(Revalidated::Stale, |m| backing.revalidate(thread, m.ino)),
                     None => Revalidated::Valid,
                 };
+                // A link count of zero means unlinked here; no live entry may take one.
+                let answer = match answer {
+                    Revalidated::Fresh(attrs) if attrs.nlink == 0 => Revalidated::Stale,
+                    other => other,
+                };
                 if let Revalidated::Fresh(attrs) = answer {
                     let _ = self.update_inode_meta(child_inode, |m| attrs.apply_to(m));
                 }

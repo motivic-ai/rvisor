@@ -1211,6 +1211,27 @@ fn fresh_revalidation_leaves_the_size_of_a_regular_file() {
 }
 
 #[test]
+fn fresh_revalidation_with_a_link_count_of_zero_is_stale() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let before = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/sub").unwrap();
+    env.backing.state.lock().unwrap().fresh_attrs.insert(
+        before.ino,
+        BackingAttrs {
+            nlink: 0,
+            ..fresh_attrs()
+        },
+    );
+
+    let after = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/sub").unwrap();
+    assert!(env.backing.state.lock().unwrap().fresh_attrs.is_empty());
+    assert_eq!((after.nlink, after.mode), (before.nlink, before.mode));
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
 fn fresh_revalidation_of_a_directory_removed_meanwhile_does_no_harm() {
     let env = TestEnv::new(true);
     env.vfs
