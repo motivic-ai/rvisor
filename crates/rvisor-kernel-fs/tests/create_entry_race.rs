@@ -5,16 +5,16 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{FsContext, Inode};
+use rvisor_kernel_core::kind::{Dentry, FsContext, Inode};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, FdTable, FileKind, FileOpContext, FileOps,
-    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, S_IFDIR, S_IFLNK, S_IFMT,
-    S_IFREG, Stat, TmpFs, TmpFsConfig, Vfs,
+    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, RENAME_NOREPLACE, S_IFDIR,
+    S_IFMT, S_IFREG, Stat, TmpFs, TmpFsConfig, Vfs,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -29,16 +29,6 @@ struct RaceTestHost {
     start: Instant,
 }
 
-impl RaceTestHost {
-    fn new() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            regions: Mutex::new(HashMap::new()),
-            start: Instant::now(),
-        }
-    }
-}
-
 impl Host for RaceTestHost {
     fn page_size(&self) -> usize {
         4096
@@ -49,7 +39,6 @@ impl Host for RaceTestHost {
             return Err(HostError::InvalidArgument);
         }
         let pages = len.div_ceil(4096);
-        let actual_len = pages * 4096;
         let backing = vec![AlignedPage([0u8; 4096]); pages].into_boxed_slice();
         let base = backing.as_ptr() as usize;
         let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -57,7 +46,7 @@ impl Host for RaceTestHost {
         Ok(HostRegion {
             id,
             base,
-            len: actual_len,
+            len: pages * 4096,
         })
     }
 
@@ -65,12 +54,7 @@ impl Host for RaceTestHost {
         self.alloc_region(len)
     }
 
-    fn map_readonly_private(
-        &self,
-        _source_id: u64,
-        _offset: u64,
-        _len: usize,
-    ) -> Result<HostRegion, HostError> {
+    fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
         Err(HostError::Unsupported)
     }
 
@@ -83,21 +67,16 @@ impl Host for RaceTestHost {
         Ok(())
     }
 
-    fn discard_pages(
-        &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
-    ) -> Result<(), HostError> {
+    fn discard_pages(&self, _: RegionId, _: usize, _: usize) -> Result<(), HostError> {
         Ok(())
     }
 
     fn dirty_pages(
         &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
-        _bitmap_out: &mut [u64],
+        _: RegionId,
+        _: usize,
+        _: usize,
+        _: &mut [u64],
     ) -> Result<usize, HostError> {
         Err(HostError::Unsupported)
     }
@@ -121,13 +100,16 @@ impl Host for RaceTestHost {
         1_760_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
     }
 
-    fn write_console(&self, _bytes: &[u8]) {}
+    fn write_console(&self, _: &[u8]) {}
 }
 
 fn ensure_host() {
     static HOST: OnceLock<RaceTestHost> = OnceLock::new();
-    let h = HOST.get_or_init(RaceTestHost::new);
-    let _ = init_host(h);
+    let _ = init_host(HOST.get_or_init(|| RaceTestHost {
+        next_id: AtomicU64::new(1),
+        regions: Mutex::new(HashMap::new()),
+        start: Instant::now(),
+    }));
 }
 
 const TEST_VOL_KIND: FileKind = FileKind::from_raw(FileKind::CUSTOM_BASE + 29);
@@ -135,48 +117,38 @@ const TEST_VOL_KIND: FileKind = FileKind::from_raw(FileKind::CUSTOM_BASE + 29);
 struct SimpleVolFileOps;
 
 impl FileOps for SimpleVolFileOps {
-    fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&self, _: &FileOpContext<'_>, _: &mut [u8]) -> Result<usize, Errno> {
         Ok(0)
     }
-
-    fn write(&self, _ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+    fn write(&self, _: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
         Ok(data.len())
     }
-
     fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
-        let fs = ctx.fs.ok_or(Errno::EBADF)?;
-        fs.stat_inode(ctx.inode)
+        ctx.fs.ok_or(Errno::EBADF)?.stat_inode(ctx.inode)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EntryCreatedCall {
-    parent_ino: u64,
-    name: Vec<u8>,
-    child_ino: u64,
-    child_inode: Handle<Inode>,
-}
-
-type AfterCreateHook = Box<dyn FnOnce(u64) + Send>;
-type AfterRemoveHook = Box<dyn FnOnce() + Send>;
+type VoidHook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct BackingState {
     entries: HashMap<(u64, Vec<u8>), BackingEntry>,
     entry_meta: HashMap<u64, Option<Handle<Inode>>>,
     known_inos: HashMap<u64, u64>,
-    created_calls: Vec<EntryCreatedCall>,
+    created_calls: Vec<(u64, Vec<u8>, u64)>,
     materialized_calls: Vec<(u64, Handle<Inode>)>,
-    lookup_calls: Vec<(u64, Vec<u8>)>,
     recorded_errors: Vec<String>,
+    fail_next_create: Option<Errno>,
 }
 
 struct RaceBacking {
     next_ino: AtomicU64,
     revalidate_enabled: bool,
     state: Mutex<BackingState>,
-    after_create_hook: Mutex<Option<AfterCreateHook>>,
-    after_remove_hook: Mutex<Option<AfterRemoveHook>>,
+    after_create_hook: Mutex<Option<VoidHook>>,
+    on_create_eexist_hook: Mutex<Option<VoidHook>>,
+    after_remove_hook: Mutex<Option<VoidHook>>,
+    before_lookup_hook: Mutex<Option<VoidHook>>,
 }
 
 impl RaceBacking {
@@ -186,48 +158,59 @@ impl RaceBacking {
             revalidate_enabled,
             state: Mutex::new(BackingState::default()),
             after_create_hook: Mutex::new(None),
+            on_create_eexist_hook: Mutex::new(None),
             after_remove_hook: Mutex::new(None),
+            before_lookup_hook: Mutex::new(None),
         })
     }
 
-    fn set_after_create_hook(&self, hook: impl FnOnce(u64) + Send + 'static) {
-        *self.after_create_hook.lock().unwrap() = Some(Box::new(hook));
+    fn set_hook(slot: &Mutex<Option<VoidHook>>, hook: impl FnOnce() + Send + 'static) {
+        *slot.lock().unwrap() = Some(Box::new(hook));
     }
 
-    fn set_after_remove_hook(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.after_remove_hook.lock().unwrap() = Some(Box::new(hook));
+    fn fire_hook(slot: &Mutex<Option<VoidHook>>) {
+        let hook = slot.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    fn seed_regular(&self, parent_ino: u64, name: &[u8]) -> u64 {
+        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+        let entry = BackingEntry {
+            ino,
+            mode: S_IFREG | 0o644,
+            uid: 1000,
+            gid: 1000,
+            nlink: 1,
+            size: 0,
+            rdev: 0,
+            file_kind: TEST_VOL_KIND,
+            backend_id: ino,
+            symlink_target: None,
+        };
+        let mut st = self.state.lock().unwrap();
+        st.entries.insert((parent_ino, name.to_vec()), entry);
+        st.known_inos.insert(ino, ino);
+        st.entry_meta.insert(ino, None);
+        ino
     }
 
     fn backing_names(&self, parent_ino: u64) -> BTreeMap<Vec<u8>, u64> {
-        let st = self.state.lock().unwrap();
-        st.entries
+        self.state
+            .lock()
+            .unwrap()
+            .entries
             .iter()
             .filter(|((p, _), _)| *p == parent_ino)
             .map(|((_, name), entry)| (name.clone(), entry.ino))
             .collect()
     }
 
-    fn created_calls(&self) -> Vec<EntryCreatedCall> {
-        self.state.lock().unwrap().created_calls.clone()
-    }
-
-    fn materialized_calls(&self) -> Vec<(u64, Handle<Inode>)> {
-        self.state.lock().unwrap().materialized_calls.clone()
-    }
-
-    fn lookup_calls(&self) -> Vec<(u64, Vec<u8>)> {
-        self.state.lock().unwrap().lookup_calls.clone()
-    }
-
-    fn recorded_errors(&self) -> Vec<String> {
-        self.state.lock().unwrap().recorded_errors.clone()
-    }
-
     fn clear_logs(&self) {
         let mut st = self.state.lock().unwrap();
         st.created_calls.clear();
         st.materialized_calls.clear();
-        st.lookup_calls.clear();
     }
 }
 
@@ -235,42 +218,41 @@ impl FsBacking for RaceBacking {
     fn supports_lookup_miss(&self) -> bool {
         true
     }
-
     fn has_backing_mutations(&self) -> bool {
         true
     }
-
     fn allows_hard_links(&self) -> bool {
         false
     }
-
     fn needs_revalidate(&self) -> bool {
         self.revalidate_enabled
     }
 
-    fn revalidate(&self, _thread: &RegisteredThread, ino: u64) -> bool {
-        if ino == 1 {
-            return true;
-        }
-        let st = self.state.lock().unwrap();
-        st.entries.values().any(|e| e.ino == ino)
+    fn revalidate(&self, _: &RegisteredThread, ino: u64) -> bool {
+        ino == 1
+            || self
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .values()
+                .any(|e| e.ino == ino)
     }
 
     fn lookup_with_thread(
         &self,
-        _thread: &RegisteredThread,
+        _: &RegisteredThread,
         parent_ino: u64,
         name: &[u8],
     ) -> Result<Option<(BackingEntry, BackingMetaExtra)>, Errno> {
         assert_eq!(held_lock_count(), 0);
+        Self::fire_hook(&self.before_lookup_hook);
         let mut st = self.state.lock().unwrap();
-        st.lookup_calls.push((parent_ino, name.to_vec()));
         let Some(entry) = st.entries.get(&(parent_ino, name.to_vec())).cloned() else {
             return Ok(None);
         };
-        let ino = entry.ino;
-        st.known_inos.insert(ino, ino);
-        st.entry_meta.entry(ino).or_insert(None);
+        st.known_inos.insert(entry.ino, entry.ino);
+        st.entry_meta.entry(entry.ino).or_insert(None);
         let extra = BackingMetaExtra {
             evictable: Some(true),
             ..BackingMetaExtra::default()
@@ -286,7 +268,7 @@ impl FsBacking for RaceBacking {
 
     fn create_entry_in_backing(
         &self,
-        _thread: &RegisteredThread,
+        _: &RegisteredThread,
         parent_ino: u64,
         name: &[u8],
         spec: &CreateInodeSpec,
@@ -294,18 +276,18 @@ impl FsBacking for RaceBacking {
         assert_eq!(held_lock_count(), 0);
         let entry = {
             let mut st = self.state.lock().unwrap();
+            if let Some(err) = st.fail_next_create.take() {
+                return Err(err);
+            }
             let key = (parent_ino, name.to_vec());
             if st.entries.contains_key(&key) {
+                drop(st);
+                Self::fire_hook(&self.on_create_eexist_hook);
                 return Err(Errno::EEXIST);
             }
             let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
             let is_reg = (spec.mode & S_IFMT) == S_IFREG;
             let is_dir = (spec.mode & S_IFMT) == S_IFDIR;
-            let file_kind = if is_reg {
-                TEST_VOL_KIND
-            } else {
-                spec.file_kind
-            };
             let entry = BackingEntry {
                 ino,
                 mode: spec.mode,
@@ -314,7 +296,11 @@ impl FsBacking for RaceBacking {
                 nlink: if is_dir { 2 } else { 1 },
                 size: spec.size,
                 rdev: spec.rdev,
-                file_kind,
+                file_kind: if is_reg {
+                    TEST_VOL_KIND
+                } else {
+                    spec.file_kind
+                },
                 backend_id: ino,
                 symlink_target: spec.symlink_target.clone(),
             };
@@ -323,52 +309,60 @@ impl FsBacking for RaceBacking {
             st.entry_meta.insert(ino, None);
             entry
         };
-
-        let hook = self.after_create_hook.lock().unwrap().take();
-        if let Some(f) = hook {
-            f(entry.ino);
-        }
+        Self::fire_hook(&self.after_create_hook);
         Ok(Some(entry))
     }
 
     fn remove_entry_in_backing(
         &self,
-        _thread: &RegisteredThread,
+        _: &RegisteredThread,
         parent_ino: u64,
         name: &[u8],
-        _is_dir: bool,
+        _: bool,
     ) -> Result<(), Errno> {
         assert_eq!(held_lock_count(), 0);
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .remove(&(parent_ino, name.to_vec()))
+            .is_none()
         {
-            let mut st = self.state.lock().unwrap();
-            if st.entries.remove(&(parent_ino, name.to_vec())).is_none() {
-                return Err(Errno::ENOENT);
-            }
+            return Err(Errno::ENOENT);
         }
-        let hook = self.after_remove_hook.lock().unwrap().take();
-        if let Some(f) = hook {
-            f();
-        }
+        Self::fire_hook(&self.after_remove_hook);
         Ok(())
     }
 
     fn rename_entry_in_backing(
         &self,
-        _thread: &RegisteredThread,
+        _: &RegisteredThread,
         old_parent_ino: u64,
         old_name: &[u8],
         new_parent_ino: u64,
         new_name: &[u8],
-        _flags: u32,
+        flags: u32,
     ) -> Result<(), Errno> {
         assert_eq!(held_lock_count(), 0);
         let mut st = self.state.lock().unwrap();
+        let dst_key = (new_parent_ino, new_name.to_vec());
+        if let Some(existing) = st.entries.get(&dst_key) {
+            if (flags & RENAME_NOREPLACE) != 0 {
+                return Err(Errno::EEXIST);
+            }
+            if st.entry_meta.get(&existing.ino) == Some(&None) {
+                let ino = existing.ino;
+                st.recorded_errors.push(format!(
+                    "rename clobbered un-materialized backing ino {ino}"
+                ));
+            }
+        }
         let entry = st
             .entries
             .remove(&(old_parent_ino, old_name.to_vec()))
             .ok_or(Errno::ENOENT)?;
-        st.entries
-            .insert((new_parent_ino, new_name.to_vec()), entry);
+        st.entries.insert(dst_key, entry);
         Ok(())
     }
 
@@ -378,56 +372,63 @@ impl FsBacking for RaceBacking {
         name: &[u8],
         child_ino: u64,
         child_inode: Handle<Inode>,
-        _mode: u32,
-        _backend_id: u64,
+        _: u32,
+        _: u64,
     ) {
         let mut st = self.state.lock().unwrap();
-        st.created_calls.push(EntryCreatedCall {
-            parent_ino,
-            name: name.to_vec(),
-            child_ino,
-            child_inode,
-        });
-        // Mirror VolumeFs::on_entry_created consistency invariants.
+        st.created_calls
+            .push((parent_ino, name.to_vec(), child_ino));
         if let Some(slot) = st.entry_meta.get_mut(&child_ino) {
             if slot.is_some() {
-                st.recorded_errors.push(format!(
-                    "on_entry_created called for already-materialized ino {child_ino}"
-                ));
+                st.recorded_errors
+                    .push(format!("on_entry_created on live ino {child_ino}"));
                 return;
             }
             *slot = Some(child_inode);
         } else if st.known_inos.contains_key(&child_ino) {
-            st.recorded_errors.push(format!(
-                "on_entry_created called for previously-removed ino {child_ino}"
-            ));
+            st.recorded_errors
+                .push(format!("on_entry_created on removed ino {child_ino}"));
             return;
         }
-        let matches_backing = st
+        if !st
             .entries
             .get(&(parent_ino, name.to_vec()))
-            .is_some_and(|e| e.ino == child_ino);
-        if !matches_backing {
+            .is_some_and(|e| e.ino == child_ino)
+        {
             st.recorded_errors.push(format!(
-                "on_entry_created called for ({parent_ino}, {:?}) -> {child_ino} absent in backing",
+                "on_entry_created for ({parent_ino}, {:?}) -> {child_ino} absent in backing",
                 String::from_utf8_lossy(name)
             ));
         }
     }
 
-    fn on_entry_removed(&self, _parent_ino: u64, _name: &[u8], child_ino: u64, _is_dir: bool) {
-        let mut st = self.state.lock().unwrap();
-        st.entry_meta.remove(&child_ino);
+    fn on_entry_removed(&self, _: u64, _: &[u8], child_ino: u64, _: bool) {
+        self.state.lock().unwrap().entry_meta.remove(&child_ino);
+    }
+
+    fn on_entry_renamed(
+        &self,
+        _: u64,
+        _: &[u8],
+        _: u64,
+        _: &[u8],
+        _: u64,
+        replaced_ino: Option<u64>,
+        _: bool,
+    ) {
+        if let Some(r_ino) = replaced_ino {
+            self.state.lock().unwrap().entry_meta.remove(&r_ino);
+        }
     }
 
     fn on_inode_free_with_thread(
         &self,
-        _thread: &RegisteredThread,
+        _: &RegisteredThread,
         ino: u64,
         inode: Handle<Inode>,
-        _file_kind: FileKind,
-        _backend_id: u64,
-        _nlink: u32,
+        _: FileKind,
+        _: u64,
+        _: u32,
     ) {
         let mut st = self.state.lock().unwrap();
         if st.entry_meta.get(&ino) == Some(&Some(inode)) {
@@ -499,10 +500,39 @@ impl TestEnv {
         }
     }
 
-    fn local_names(
+    fn open_excl(&self, path: &[u8]) -> Result<u32, Errno> {
+        open_excl_on(&self.vfs, &self.thread, self.fs_ctx, &self.fd_table, path)
+    }
+
+    fn stat_ino(&self, path: &[u8]) -> Result<u64, Errno> {
+        self.vfs
+            .stat(&self.thread, self.fs_ctx, path)
+            .map(|s| s.ino)
+    }
+
+    fn fstat_ino(&self, fd: u32) -> u64 {
+        self.vfs
+            .fstat(&self.thread, &self.fd_table, fd)
+            .unwrap()
+            .ino
+    }
+
+    fn close(&self, fd: u32) {
+        self.vfs.close(&self.thread, &self.fd_table, fd).unwrap();
+    }
+
+    fn on_after_create(
         &self,
-        dir_dentry: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::Dentry>,
-    ) -> BTreeMap<Vec<u8>, u64> {
+        f: impl FnOnce(&Vfs, &RegisteredThread, Handle<FsContext>) + Send + 'static,
+    ) {
+        let vfs = Arc::clone(&self.vfs);
+        let fs_ctx = self.fs_ctx;
+        RaceBacking::set_hook(&self.backing.after_create_hook, move || {
+            run_on_other_thread(&vfs, |t2| f(&vfs, t2, fs_ctx));
+        });
+    }
+
+    fn local_names(&self, dir_dentry: Handle<Dentry>) -> BTreeMap<Vec<u8>, u64> {
         self.vol_fs
             .readdir(&self.thread, dir_dentry)
             .unwrap()
@@ -511,607 +541,322 @@ impl TestEnv {
             .map(|e| (e.name, e.ino))
             .collect()
     }
+
+    fn assert_root_synced(&self, expected: &[(&[u8], u64)], expected_inodes: usize) {
+        let want: BTreeMap<Vec<u8>, u64> =
+            expected.iter().map(|(n, ino)| (n.to_vec(), *ino)).collect();
+        assert_eq!(self.local_names(self.vol_fs.root_dentry()), want);
+        assert_eq!(self.backing.backing_names(1), want);
+        assert_eq!(self.vol_fs.memory_stats().inode_live_rows, expected_inodes);
+        assert!(
+            self.backing
+                .state
+                .lock()
+                .unwrap()
+                .recorded_errors
+                .is_empty()
+        );
+        assert_eq!(held_lock_count(), 0);
+    }
+
+    fn created_count(&self) -> usize {
+        self.backing.state.lock().unwrap().created_calls.len()
+    }
+
+    fn materialized_count(&self) -> usize {
+        self.backing.state.lock().unwrap().materialized_calls.len()
+    }
+}
+
+fn open_excl_on(
+    vfs: &Vfs,
+    t: &RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    fds: &FdTable,
+    path: &[u8],
+) -> Result<u32, Errno> {
+    vfs.open(
+        t,
+        fs_ctx,
+        fds,
+        path,
+        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+        0o644,
+    )
 }
 
 fn run_on_other_thread<F: FnOnce(&RegisteredThread) + Send>(vfs: &Arc<Vfs>, f: F) {
     let q = Arc::clone(vfs.quiescence());
     std::thread::scope(|s| {
-        s.spawn(move || {
-            let t = q.register();
-            f(&t);
-        })
-        .join()
-        .unwrap();
+        s.spawn(move || f(&q.register())).join().unwrap();
     });
 }
 
 #[test]
-fn create_entry_race_case1_concurrent_lookup() {
+fn create_entry_race_lookup_during_window() {
     let env = TestEnv::new(false);
-    let vfs = Arc::clone(&env.vfs);
-    let fs_ctx = env.fs_ctx;
 
-    // 1a. open(O_CREAT | O_EXCL) raced by concurrent stat() of the same name.
-    env.backing.set_after_create_hook(move |created_ino| {
-        run_on_other_thread(&vfs, |t2| {
-            let st = vfs.stat(t2, fs_ctx, b"/vol/foo").unwrap();
-            assert_eq!(st.ino, created_ino);
-        });
+    // 1a. O_CREAT|O_EXCL, mkdir, and mknod: stat during window gets ENOENT; creator succeeds.
+    env.on_after_create(|vfs, t2, ctx| {
+        assert_eq!(vfs.stat(t2, ctx, b"/vol/foo").unwrap_err(), Errno::ENOENT);
     });
+    let fd = env.open_excl(b"/vol/foo").unwrap();
+    assert_eq!(env.fstat_ino(fd), 5000);
+    assert_eq!(env.stat_ino(b"/vol/foo"), Ok(5000));
+    assert_eq!(env.created_count(), 1);
+    assert_eq!(env.materialized_count(), 0);
+    env.assert_root_synced(&[(b"foo", 5000)], 2);
+    env.close(fd);
 
-    let fd = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/foo",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        )
-        .expect("O_CREAT|O_EXCL must succeed when concurrent lookup materialized our entry");
-
-    let fstat = env.vfs.fstat(&env.thread, &env.fd_table, fd).unwrap();
-    let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/foo").unwrap();
-    assert_eq!(fstat.ino, 5000);
-    assert_eq!(st.ino, 5000);
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        BTreeMap::from([(b"foo".to_vec(), 5000)])
-    );
-    // Root inode + 1 file inode: no duplicate local inode allocated.
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 2);
-    assert!(env.backing.created_calls().is_empty());
-    assert_eq!(env.backing.materialized_calls().len(), 1);
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vfs.close(&env.thread, &env.fd_table, fd).unwrap();
-
-    // 1b. mkdir, mknod, and symlink also succeed without duplicate inodes or on_entry_created.
     env.backing.clear_logs();
-    let vfs2 = Arc::clone(&env.vfs);
-    env.backing.set_after_create_hook(move |created_ino| {
-        run_on_other_thread(&vfs2, |t2| {
-            let st = vfs2.stat(t2, fs_ctx, b"/vol/sub").unwrap();
-            assert_eq!(st.ino, created_ino);
-        });
+    env.on_after_create(|vfs, t2, ctx| {
+        assert_eq!(vfs.stat(t2, ctx, b"/vol/sub").unwrap_err(), Errno::ENOENT);
     });
     env.vfs
         .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
-        .expect("mkdir must succeed on concurrent lookup");
-    assert_eq!(
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, b"/vol/sub")
-            .unwrap()
-            .ino,
-        5001
-    );
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 3);
-    assert!(env.backing.created_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
+        .unwrap();
+    assert_eq!(env.stat_ino(b"/vol/sub"), Ok(5001));
+    assert_eq!(env.created_count(), 1);
+    assert_eq!(env.materialized_count(), 0);
 
-    let vfs3 = Arc::clone(&env.vfs);
-    env.backing.set_after_create_hook(move |created_ino| {
-        run_on_other_thread(&vfs3, |t2| {
-            let st = vfs3.lstat(t2, fs_ctx, b"/vol/sym").unwrap();
-            assert_eq!(st.ino, created_ino);
-        });
-    });
-    env.vfs
-        .symlink(&env.thread, env.fs_ctx, b"foo", b"/vol/sym")
-        .expect("symlink must succeed on concurrent lookup");
-    let sym_st = env.vfs.lstat(&env.thread, env.fs_ctx, b"/vol/sym").unwrap();
-    assert_eq!(sym_st.ino, 5002);
-    assert_eq!(sym_st.mode & S_IFMT, S_IFLNK);
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 4);
-    assert!(env.backing.created_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
-
-    let vfs4 = Arc::clone(&env.vfs);
-    env.backing.set_after_create_hook(move |created_ino| {
-        run_on_other_thread(&vfs4, |t2| {
-            let st = vfs4.stat(t2, fs_ctx, b"/vol/node").unwrap();
-            assert_eq!(st.ino, created_ino);
-        });
+    env.backing.clear_logs();
+    env.on_after_create(|vfs, t2, ctx| {
+        assert_eq!(vfs.stat(t2, ctx, b"/vol/node").unwrap_err(), Errno::ENOENT);
     });
     env.vfs
         .mknod(&env.thread, env.fs_ctx, b"/vol/node", S_IFREG | 0o644, 0)
-        .expect("mknod must succeed on concurrent lookup");
-    assert_eq!(
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, b"/vol/node")
-            .unwrap()
-            .ino,
-        5003
+        .unwrap();
+    assert_eq!(env.stat_ino(b"/vol/node"), Ok(5002));
+    assert_eq!(env.created_count(), 1);
+    assert_eq!(env.materialized_count(), 0);
+    env.assert_root_synced(&[(b"foo", 5000), (b"sub", 5001), (b"node", 5002)], 4);
+
+    // 1b. Lookup that missed cache *before* create_entry started (paused inside
+    // lookup_with_thread) must still get ENOENT under parent_guard without materializing.
+    env.backing.clear_logs();
+    let (b_in_lookup_tx, b_in_lookup_rx) = mpsc::channel();
+    let (a_created_tx, a_created_rx) = mpsc::channel();
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    RaceBacking::set_hook(&env.backing.before_lookup_hook, move || {
+        b_in_lookup_tx.send(()).unwrap();
+        a_created_rx.recv().unwrap();
+    });
+    let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
+    let fs_ctx = env.fs_ctx;
+    std::thread::scope(|s| {
+        let b = s.spawn(move || {
+            let err = vfs.stat(&q.register(), fs_ctx, b"/vol/late").unwrap_err();
+            b_done_tx.send(()).unwrap();
+            err
+        });
+        b_in_lookup_rx.recv().unwrap();
+        RaceBacking::set_hook(&env.backing.after_create_hook, move || {
+            a_created_tx.send(()).unwrap();
+            b_done_rx.recv().unwrap();
+        });
+        let fd_late = env.open_excl(b"/vol/late").unwrap();
+        assert_eq!(b.join().unwrap(), Errno::ENOENT);
+        assert_eq!(env.fstat_ino(fd_late), 5003);
+        env.close(fd_late);
+    });
+    assert_eq!(env.created_count(), 1);
+    assert_eq!(env.materialized_count(), 0);
+    env.assert_root_synced(
+        &[
+            (b"foo", 5000),
+            (b"sub", 5001),
+            (b"node", 5002),
+            (b"late", 5003),
+        ],
+        5,
     );
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 5);
-    assert!(env.backing.created_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert_eq!(held_lock_count(), 0);
 }
 
 #[test]
-fn create_entry_race_case2_concurrent_rename() {
+fn create_entry_race_rename_during_window() {
     let env = TestEnv::new(false);
-    let vfs = Arc::clone(&env.vfs);
-    let fs_ctx = env.fs_ctx;
-
-    // 2a. Same-directory rename /vol/foo -> /vol/bar during create_entry window.
-    env.backing.set_after_create_hook(move |_created_ino| {
-        run_on_other_thread(&vfs, |t2| {
-            vfs.rename(t2, fs_ctx, b"/vol/foo", b"/vol/bar", 0)
-                .expect("concurrent rename must succeed");
-        });
-    });
-
-    let fd = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/foo",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        )
-        .expect("open(O_CREAT|O_EXCL) must return descriptor for renamed file");
-
-    let fstat = env.vfs.fstat(&env.thread, &env.fd_table, fd).unwrap();
-    let bar_st = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/bar").unwrap();
-    assert_eq!(fstat.ino, 5000);
-    assert_eq!(bar_st.ino, 5000);
-    assert_eq!(
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, b"/vol/foo")
-            .unwrap_err(),
-        Errno::ENOENT
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        BTreeMap::from([(b"bar".to_vec(), 5000)])
-    );
-    // Root + single inode 5000 (no second local inode ever created).
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 2);
-    assert!(env.backing.created_calls().is_empty());
-    assert_eq!(env.backing.materialized_calls().len(), 1);
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vfs.close(&env.thread, &env.fd_table, fd).unwrap();
-
-    // 2b. Cross-directory rename /vol/x -> /vol/sub/y during create_entry window.
-    env.vfs
-        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
-        .unwrap();
-    let sub_ino = env
-        .vfs
-        .stat(&env.thread, env.fs_ctx, b"/vol/sub")
-        .unwrap()
-        .ino;
-    env.backing.clear_logs();
-
-    let vfs2 = Arc::clone(&env.vfs);
-    env.backing.set_after_create_hook(move |_created_ino| {
-        run_on_other_thread(&vfs2, |t2| {
-            vfs2.rename(t2, fs_ctx, b"/vol/x", b"/vol/sub/y", 0)
-                .expect("cross-dir concurrent rename must succeed");
-        });
-    });
-
-    let fd2 = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/x",
-            OpenFlags::RDWR | OpenFlags::CREAT,
-            0o644,
-        )
-        .expect("open(O_CREAT) must follow cross-dir renamed entry");
-    let fstat2 = env.vfs.fstat(&env.thread, &env.fd_table, fd2).unwrap();
-    let y_st = env
-        .vfs
-        .stat(&env.thread, env.fs_ctx, b"/vol/sub/y")
-        .unwrap();
-    assert_eq!(fstat2.ino, y_st.ino);
-    assert_eq!(
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, b"/vol/x")
-            .unwrap_err(),
-        Errno::ENOENT
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert_eq!(
-        env.backing.backing_names(sub_ino),
-        BTreeMap::from([(b"y".to_vec(), y_st.ino)])
-    );
-    // Root + bar + sub + y = 4 inodes total.
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 4);
-    assert!(env.backing.created_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vfs.close(&env.thread, &env.fd_table, fd2).unwrap();
-
-    // 2c. Rename /vol/z -> /vol/z_moved AND another creator creates a new /vol/z in the window.
-    env.backing.clear_logs();
-    let vfs3 = Arc::clone(&env.vfs);
-    env.backing.set_after_create_hook(move |created_ino| {
-        run_on_other_thread(&vfs3, |t2| {
-            vfs3.rename(t2, fs_ctx, b"/vol/z", b"/vol/z_moved", 0)
-                .unwrap();
-            let fds = FdTable::new(64);
-            let new_fd = vfs3
-                .open(
-                    t2,
-                    fs_ctx,
-                    &fds,
-                    b"/vol/z",
-                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-                    0o644,
-                )
-                .unwrap();
-            assert_ne!(vfs3.fstat(t2, &fds, new_fd).unwrap().ino, created_ino);
-            vfs3.close(t2, &fds, new_fd).unwrap();
-        });
-    });
-    let fd3 = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/z",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        )
-        .expect(
-            "open(O_CREAT|O_EXCL) must return our renamed file even if the old name was reused",
+    env.on_after_create(|vfs, t2, ctx| {
+        assert_eq!(
+            vfs.rename(t2, ctx, b"/vol/foo", b"/vol/bar", 0)
+                .unwrap_err(),
+            Errno::ENOENT
         );
-    let z_moved_st = env
-        .vfs
-        .stat(&env.thread, env.fs_ctx, b"/vol/z_moved")
-        .unwrap();
-    let z_new_st = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/z").unwrap();
-    assert_eq!(
-        env.vfs.fstat(&env.thread, &env.fd_table, fd3).unwrap().ino,
-        z_moved_st.ino
-    );
-    assert_ne!(z_moved_st.ino, z_new_st.ino);
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    // Root + bar + sub + y + z_moved + z = 6 inodes total.
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 6);
-    assert_eq!(env.backing.created_calls().len(), 1);
-    assert_eq!(env.backing.created_calls()[0].child_ino, z_new_st.ino);
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vfs.close(&env.thread, &env.fd_table, fd3).unwrap();
-    assert_eq!(held_lock_count(), 0);
+    });
+    let fd = env.open_excl(b"/vol/foo").unwrap();
+    assert_eq!(env.fstat_ino(fd), 5000);
+    assert_eq!(env.stat_ino(b"/vol/foo"), Ok(5000));
+    assert_eq!(env.stat_ino(b"/vol/bar"), Err(Errno::ENOENT));
+    assert_eq!(env.created_count(), 1);
+    env.assert_root_synced(&[(b"foo", 5000)], 2);
+    env.close(fd);
 }
 
 #[test]
-fn create_entry_race_case3_concurrent_unlink() {
+fn create_entry_race_rename_onto_pending_dest() {
     let mut env = TestEnv::new(false);
+    let fd_ex = env.open_excl(b"/vol/existing").unwrap();
+    env.close(fd_ex);
+
+    let (a_created_tx, a_created_rx) = mpsc::channel();
     let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
     let fs_ctx = env.fs_ctx;
-
-    // 3a. open(O_CREAT | O_EXCL) raced by concurrent unlink().
-    env.backing.set_after_create_hook(move |_created_ino| {
-        run_on_other_thread(&vfs, |t2| {
-            vfs.unlink(t2, fs_ctx, b"/vol/foo")
-                .expect("concurrent unlink must succeed");
+    std::thread::scope(|s| {
+        let b = s.spawn(move || {
+            let t2 = q.register();
+            a_created_rx.recv().unwrap();
+            vfs.rename(&t2, fs_ctx, b"/vol/existing", b"/vol/foo", 0)
         });
-    });
-
-    let err = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/foo",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        )
-        .unwrap_err();
-    assert_eq!(err, Errno::ENOENT);
-    assert_eq!(
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, b"/vol/foo")
-            .unwrap_err(),
-        Errno::ENOENT
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert!(env.local_names(env.vol_fs.root_dentry()).is_empty());
-    assert!(env.backing.created_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vol_fs.reclaim_memory(&mut env.thread);
-    // Root inode only: unlinked entry left zero live local inodes.
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 1);
-
-    // 3b. open(O_CREAT) without O_EXCL also returns ENOENT without looping or ghosting.
-    env.backing.clear_logs();
-    let vfs2 = Arc::clone(&env.vfs);
-    env.backing.set_after_create_hook(move |_created_ino| {
-        run_on_other_thread(&vfs2, |t2| {
-            vfs2.unlink(t2, fs_ctx, b"/vol/bar")
-                .expect("concurrent unlink must succeed");
+        RaceBacking::set_hook(&env.backing.after_create_hook, move || {
+            a_created_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
         });
+        let fd_foo = env.open_excl(b"/vol/foo").unwrap();
+        b.join().unwrap().unwrap();
+        env.close(fd_foo);
     });
-    let err2 = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/bar",
-            OpenFlags::RDWR | OpenFlags::CREAT,
-            0o644,
-        )
-        .unwrap_err();
-    assert_eq!(err2, Errno::ENOENT);
-    assert!(env.local_names(env.vol_fs.root_dentry()).is_empty());
-    assert!(env.backing.backing_names(1).is_empty());
-    assert!(env.backing.created_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
     env.vol_fs.reclaim_memory(&mut env.thread);
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 1);
-
-    // 3c. mkdir raced by concurrent rmdir.
-    env.backing.clear_logs();
-    let vfs3 = Arc::clone(&env.vfs);
-    env.backing.set_after_create_hook(move |_created_ino| {
-        run_on_other_thread(&vfs3, |t2| {
-            vfs3.rmdir(t2, fs_ctx, b"/vol/dir")
-                .expect("concurrent rmdir must succeed");
-        });
-    });
-    let err3 = env
-        .vfs
-        .mkdir(&env.thread, env.fs_ctx, b"/vol/dir", 0o755)
-        .unwrap_err();
-    assert_eq!(err3, Errno::ENOENT);
-    assert!(env.local_names(env.vol_fs.root_dentry()).is_empty());
-    assert!(env.backing.backing_names(1).is_empty());
-    assert!(env.backing.created_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vol_fs.reclaim_memory(&mut env.thread);
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 1);
-    assert_eq!(held_lock_count(), 0);
+    env.assert_root_synced(&[(b"foo", 5000)], 2);
 }
 
 #[test]
-fn create_entry_race_unrelated_concurrent_create_unaffected() {
+fn create_entry_race_unlink_during_window() {
     let env = TestEnv::new(false);
-    let vfs = Arc::clone(&env.vfs);
-    let fs_ctx = env.fs_ctx;
-
-    env.backing.set_after_create_hook(move |_created_ino| {
-        run_on_other_thread(&vfs, |t2| {
-            let fds = FdTable::new(64);
-            let other_fd = vfs
-                .open(
-                    t2,
-                    fs_ctx,
-                    &fds,
-                    b"/vol/other",
-                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-                    0o644,
-                )
-                .expect("unrelated create must succeed");
-            vfs.close(t2, &fds, other_fd).unwrap();
-        });
+    env.on_after_create(|vfs, t2, ctx| {
+        assert_eq!(vfs.unlink(t2, ctx, b"/vol/foo").unwrap_err(), Errno::ENOENT);
     });
-
-    let fd = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/foo",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        )
-        .expect("primary create must succeed cleanly");
-    let foo_ino = env.vfs.fstat(&env.thread, &env.fd_table, fd).unwrap().ino;
-    let other_ino = env
-        .vfs
-        .stat(&env.thread, env.fs_ctx, b"/vol/other")
-        .unwrap()
-        .ino;
-    assert_ne!(foo_ino, other_ino);
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        BTreeMap::from([(b"foo".to_vec(), foo_ino), (b"other".to_vec(), other_ino)])
-    );
-    // Root + foo + other = 3 inodes total.
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 3);
-    // Both creates hit the normal fast path and called on_entry_created once each, with zero lookups.
-    assert_eq!(env.backing.created_calls().len(), 2);
-    assert!(env.backing.lookup_calls().is_empty());
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vfs.close(&env.thread, &env.fd_table, fd).unwrap();
-    assert_eq!(held_lock_count(), 0);
+    let fd = env.open_excl(b"/vol/foo").unwrap();
+    assert_eq!(env.fstat_ino(fd), 5000);
+    assert_eq!(env.stat_ino(b"/vol/foo"), Ok(5000));
+    assert_eq!(env.created_count(), 1);
+    env.assert_root_synced(&[(b"foo", 5000)], 2);
+    env.close(fd);
 }
 
 #[test]
-fn create_entry_race_genuine_eexist_preserved() {
-    let mut env = TestEnv::new(false);
-    let vfs = Arc::clone(&env.vfs);
-    let fs_ctx = env.fs_ctx;
+fn create_entry_race_two_creators_both_orders() {
+    let env = TestEnv::new(false);
 
-    // 1. Thread A creates foo (5000), Thread B unlinks foo (5000) and creates a NEW foo (5001).
-    // Thread A sees a different inode at foo and must return genuine EEXIST.
-    env.backing.set_after_create_hook(move |created_ino| {
-        assert_eq!(created_ino, 5000);
-        run_on_other_thread(&vfs, |t2| {
-            vfs.unlink(t2, fs_ctx, b"/vol/foo").unwrap();
-            let fds = FdTable::new(64);
-            let fd_new = vfs
-                .open(
-                    t2,
-                    fs_ctx,
-                    &fds,
-                    b"/vol/foo",
-                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-                    0o644,
-                )
-                .unwrap();
-            assert_eq!(vfs.fstat(t2, &fds, fd_new).unwrap().ino, 5001);
-            vfs.close(t2, &fds, fd_new).unwrap();
+    // Order 1: loser gets backing EEXIST and returns while winner is still in the window.
+    // Loser's cleanup must NOT clear winner's pending record (a subsequent stat still gets ENOENT).
+    env.on_after_create(|vfs, t2, ctx| {
+        let fds = FdTable::new(16);
+        assert_eq!(
+            open_excl_on(vfs, t2, ctx, &fds, b"/vol/foo"),
+            Err(Errno::EEXIST)
+        );
+        assert_eq!(vfs.stat(t2, ctx, b"/vol/foo").unwrap_err(), Errno::ENOENT);
+    });
+    let fd1 = env.open_excl(b"/vol/foo").unwrap();
+    assert_eq!(env.fstat_ino(fd1), 5000);
+    assert_eq!(env.created_count(), 1);
+    env.assert_root_synced(&[(b"foo", 5000)], 2);
+    env.close(fd1);
+
+    // Order 2: winner finishes locally *before* loser returns from backing EEXIST.
+    env.backing.clear_logs();
+    let (a_created_tx, a_created_rx) = mpsc::channel();
+    let (b_eexist_tx, b_eexist_rx) = mpsc::channel();
+    let (a_done_tx, a_done_rx) = mpsc::channel();
+    RaceBacking::set_hook(&env.backing.on_create_eexist_hook, move || {
+        b_eexist_tx.send(()).unwrap();
+        a_done_rx.recv().unwrap();
+    });
+    let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
+    let fs_ctx = env.fs_ctx;
+    std::thread::scope(|s| {
+        let loser = s.spawn(move || {
+            let t2 = q.register();
+            a_created_rx.recv().unwrap();
+            open_excl_on(&vfs, &t2, fs_ctx, &FdTable::new(16), b"/vol/bar").unwrap_err()
         });
+        RaceBacking::set_hook(&env.backing.after_create_hook, move || {
+            a_created_tx.send(()).unwrap();
+            b_eexist_rx.recv().unwrap();
+        });
+        let fd2 = env.open_excl(b"/vol/bar").unwrap();
+        a_done_tx.send(()).unwrap();
+        assert_eq!(loser.join().unwrap(), Errno::EEXIST);
+        assert_eq!(env.fstat_ino(fd2), 5001);
+        env.close(fd2);
+    });
+    assert_eq!(env.created_count(), 1);
+    env.assert_root_synced(&[(b"foo", 5000), (b"bar", 5001)], 3);
+}
+
+#[test]
+fn create_entry_race_failed_backing_create_does_not_hide_name() {
+    let env = TestEnv::new(false);
+    env.backing.state.lock().unwrap().fail_next_create = Some(Errno::EIO);
+    assert_eq!(env.open_excl(b"/vol/ghost"), Err(Errno::EIO));
+
+    let seeded_ino = env.backing.seed_regular(1, b"ghost");
+    assert_eq!(env.stat_ino(b"/vol/ghost"), Ok(seeded_ino));
+    env.assert_root_synced(&[(b"ghost", seeded_ino)], 2);
+}
+
+#[test]
+fn create_entry_race_unrelated_name_unaffected() {
+    let env = TestEnv::new(false);
+    let existing_ino = env.backing.seed_regular(1, b"existing");
+
+    env.on_after_create(move |vfs, t2, ctx| {
+        assert_eq!(
+            vfs.stat(t2, ctx, b"/vol/existing").unwrap().ino,
+            existing_ino
+        );
+        let fds = FdTable::new(16);
+        let other_fd = open_excl_on(vfs, t2, ctx, &fds, b"/vol/other").unwrap();
+        vfs.close(t2, &fds, other_fd).unwrap();
     });
 
-    let err = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/foo",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        )
-        .unwrap_err();
-    assert_eq!(err, Errno::EEXIST);
-    assert_eq!(
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, b"/vol/foo")
-            .unwrap()
-            .ino,
-        5001
+    let fd = env.open_excl(b"/vol/foo").unwrap();
+    let foo_ino = env.fstat_ino(fd);
+    let other_ino = env.stat_ino(b"/vol/other").unwrap();
+    assert_eq!(env.created_count(), 2);
+    assert_eq!(env.materialized_count(), 1);
+    env.assert_root_synced(
+        &[
+            (b"existing", existing_ino),
+            (b"foo", foo_ino),
+            (b"other", other_ino),
+        ],
+        4,
     );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        BTreeMap::from([(b"foo".to_vec(), 5001)])
-    );
-    // on_entry_created was called only for 5001 (never for A's unlinked 5000).
-    let created = env.backing.created_calls();
-    assert_eq!(created.len(), 1);
-    assert_eq!(created[0].child_ino, 5001);
-    assert!(env.backing.recorded_errors().is_empty());
-    env.vol_fs.reclaim_memory(&mut env.thread);
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 2);
-
-    // 2. Plain EEXIST when an existing entry is already present locally or in backing.
-    assert_eq!(
-        env.vfs.open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/foo",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        ),
-        Err(Errno::EEXIST)
-    );
-    assert_eq!(
-        env.vfs.mkdir(&env.thread, env.fs_ctx, b"/vol/foo", 0o755),
-        Err(Errno::EEXIST)
-    );
-    assert_eq!(held_lock_count(), 0);
+    env.close(fd);
 }
 
 #[test]
 fn remove_entry_race_concurrent_revalidate_and_recreate() {
     let mut env = TestEnv::new(true);
-    let fd = env
-        .vfs
-        .open(
-            &env.thread,
-            env.fs_ctx,
-            &env.fd_table,
-            b"/vol/foo",
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-            0o644,
-        )
-        .unwrap();
-    assert_eq!(
-        env.vfs.fstat(&env.thread, &env.fd_table, fd).unwrap().ino,
-        5000
-    );
-    env.vfs.close(&env.thread, &env.fd_table, fd).unwrap();
+    let fd = env.open_excl(b"/vol/foo").unwrap();
+    assert_eq!(env.fstat_ino(fd), 5000);
+    env.close(fd);
 
-    // During unlink(/vol/foo)'s unlocked window after remove_entry_in_backing:
-    // Thread B stats /vol/foo (revalidate purges stale dentry 5000) and creates a new /vol/foo (5001).
+    // During unlink's unlocked window, revalidate purges stale dentry 5000 and creates 5001.
     let vfs = Arc::clone(&env.vfs);
     let fs_ctx = env.fs_ctx;
-    env.backing.set_after_remove_hook(move || {
+    RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
         run_on_other_thread(&vfs, |t2| {
             assert_eq!(
                 vfs.stat(t2, fs_ctx, b"/vol/foo").unwrap_err(),
                 Errno::ENOENT
             );
-            let fds = FdTable::new(64);
-            let fd_new = vfs
-                .open(
-                    t2,
-                    fs_ctx,
-                    &fds,
-                    b"/vol/foo",
-                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
-                    0o644,
-                )
-                .unwrap();
+            let fds = FdTable::new(16);
+            let fd_new = open_excl_on(&vfs, t2, fs_ctx, &fds, b"/vol/foo").unwrap();
             assert_eq!(vfs.fstat(t2, &fds, fd_new).unwrap().ino, 5001);
             vfs.close(t2, &fds, fd_new).unwrap();
         });
     });
-
-    env.vfs
-        .unlink(&env.thread, env.fs_ctx, b"/vol/foo")
-        .expect("unlink must succeed without deleting the recreated entry");
-    // Check local_names BEFORE calling stat so we prove the recreated dentry (5001) was
-    // not wrongly unlinked locally and merely re-materialized on lookup.
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        BTreeMap::from([(b"foo".to_vec(), 5001)])
-    );
-    assert_eq!(
-        env.local_names(env.vol_fs.root_dentry()),
-        env.backing.backing_names(1)
-    );
-    assert_eq!(
-        env.vfs
-            .stat(&env.thread, env.fs_ctx, b"/vol/foo")
-            .unwrap()
-            .ino,
-        5001
-    );
-    assert!(env.backing.recorded_errors().is_empty());
+    env.vfs.unlink(&env.thread, fs_ctx, b"/vol/foo").unwrap();
     env.vol_fs.reclaim_memory(&mut env.thread);
-    assert_eq!(env.vol_fs.memory_stats().inode_live_rows, 2);
+    env.assert_root_synced(&[(b"foo", 5001)], 2);
 
-    // Also verify revalidate-only (no recreate): Thread B stats /vol/foo after
-    // remove_entry_in_backing, purging the stale dentry locally; Thread A must still
-    // return Ok(()) rather than bogus ENOENT.
+    // Revalidate-only (no recreate): unlink still returns Ok(()) rather than bogus ENOENT.
     let vfs2 = Arc::clone(&env.vfs);
-    env.backing.set_after_remove_hook(move || {
+    RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
         run_on_other_thread(&vfs2, |t2| {
             assert_eq!(
                 vfs2.stat(t2, fs_ctx, b"/vol/foo").unwrap_err(),
@@ -1119,10 +864,7 @@ fn remove_entry_race_concurrent_revalidate_and_recreate() {
             );
         });
     });
-    env.vfs
-        .unlink(&env.thread, env.fs_ctx, b"/vol/foo")
-        .expect("unlink must still return Ok when revalidate already purged stale dentry");
-    assert!(env.local_names(env.vol_fs.root_dentry()).is_empty());
-    assert!(env.backing.backing_names(1).is_empty());
-    assert_eq!(held_lock_count(), 0);
+    env.vfs.unlink(&env.thread, fs_ctx, b"/vol/foo").unwrap();
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    env.assert_root_synced(&[], 1);
 }

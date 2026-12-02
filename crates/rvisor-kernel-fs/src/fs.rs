@@ -21,8 +21,7 @@
 //!   evictable leaf dentries with zero hot-path LRU lock.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FileContent, FileDescription, FrozenStr, Inode, Mount};
@@ -68,6 +67,9 @@ pub const DENTRY_FLAG_PARENT_PINNED: u32 = 1 << 31;
 /// or replaced by `rename`, preventing a racing `create` from inserting children into a
 /// dead directory (Hazard O:D2.4).
 pub const DIR_STATE_DEAD: u32 = 1 << 0;
+// Upper 24 bits of `DentryDirState::flags` count in-flight backing creates in that directory.
+const DIR_STATE_PENDING_UNIT: u32 = 1 << 8;
+const DIR_STATE_PENDING_MASK: u32 = !0xFF;
 
 // ---------------------------------------------------------------------------
 // Packed InodePin bit layout
@@ -902,43 +904,101 @@ enum RenamePrecheck {
     Proceed(u64, u64),
     /// POSIX self-rename or same-inode no-op: return `Ok(())` without mutating backing or cache.
     Noop,
+    /// Destination `(new_dir, new_name)` has a backing create in flight; wait outside locks and retry.
+    WaitPending,
 }
+
+type PendingCreateEntry = (Handle<Dentry>, Box<[u8]>);
 
 #[derive(Default)]
-struct BackingInodeIndex {
-    live_by_ino: HashMap<u64, Vec<Handle<Dentry>>>,
-    in_flight_creates: usize,
-    event_seq: u64,
-    touched_while_creating: HashMap<u64, u64>,
+struct PendingCreates {
+    // Leaf lock (never acquires LockLevel::*); multiset for concurrent creates of one name.
+    entries: Mutex<Vec<PendingCreateEntry>>,
+    cv: Condvar,
 }
 
-enum BackingCreateLookup {
-    Live(Handle<Dentry>, Handle<Inode>),
-    TouchedDuringWindow,
-    Absent,
-}
+impl PendingCreates {
+    fn has(entries: &[PendingCreateEntry], parent: Handle<Dentry>, name: &[u8]) -> bool {
+        entries.iter().any(|(p, n)| *p == parent && &**n == name)
+    }
 
-struct InFlightCreateGuard<'a> {
-    index: &'a Mutex<BackingInodeIndex>,
-    start_seq: u64,
-}
+    fn contains(&self, parent: Handle<Dentry>, name: &[u8]) -> bool {
+        Self::has(
+            &self.entries.lock().unwrap_or_else(|e| e.into_inner()),
+            parent,
+            name,
+        )
+    }
 
-impl<'a> InFlightCreateGuard<'a> {
-    fn enter(index: &'a Mutex<BackingInodeIndex>) -> Self {
-        let mut guard = index.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight_creates += 1;
-        let start_seq = guard.event_seq;
-        Self { index, start_seq }
+    fn remove(&self, parent: Handle<Dentry>, name: &[u8]) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = entries
+            .iter()
+            .position(|(p, n)| *p == parent && &**n == name)
+        {
+            entries.swap_remove(pos);
+        }
+        drop(entries);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, parent: Handle<Dentry>, name: &[u8]) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        while Self::has(&entries, parent, name) {
+            entries = self.cv.wait(entries).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
-impl Drop for InFlightCreateGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight_creates = guard.in_flight_creates.saturating_sub(1);
-        if guard.in_flight_creates == 0 {
-            guard.touched_while_creating.clear();
+struct PendingCreateGuard<'a> {
+    fs: &'a Filesystem,
+    parent: Handle<Dentry>,
+    name: &'a [u8],
+    active: bool,
+}
+
+impl<'a> PendingCreateGuard<'a> {
+    fn enter(
+        fs: &'a Filesystem,
+        parent_guard: &mut RowWriteGuard<'_, Dentry>,
+        name: &'a [u8],
+    ) -> Self {
+        let parent = parent_guard.handle();
+        parent_guard.write(&fs.dir_state).flags += DIR_STATE_PENDING_UNIT;
+        fs.pending_creates
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((parent, name.into()));
+        Self {
+            fs,
+            parent,
+            name,
+            active: true,
         }
+    }
+
+    fn release(&mut self, locked: Option<&mut RowWriteGuard<'_, Dentry>>) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(g) = locked {
+            g.write(&self.fs.dir_state).flags -= DIR_STATE_PENDING_UNIT;
+        } else if let Some(mut g) = self.fs.dentry_lock.write(&self.fs.dentries, self.parent) {
+            g.write(&self.fs.dir_state).flags -= DIR_STATE_PENDING_UNIT;
+        }
+        self.fs.pending_creates.remove(self.parent, self.name);
+    }
+
+    fn finish(mut self, parent_guard: &mut RowWriteGuard<'_, Dentry>) {
+        self.release(Some(parent_guard));
+    }
+}
+
+impl Drop for PendingCreateGuard<'_> {
+    fn drop(&mut self) {
+        self.release(None);
     }
 }
 
@@ -958,8 +1018,7 @@ pub struct Filesystem {
     needs_revalidate: bool,
     has_dynamic_symlinks: bool,
     has_backing_mutations: bool,
-    // Leaf lock (never acquires LockLevel::*); None when !has_backing_mutations.
-    backing_index: Option<Mutex<BackingInodeIndex>>,
+    pending_creates: PendingCreates,
 
     // --- Table<Dentry> and its columns ---
     pub(crate) dentries: Table<Dentry>,
@@ -1115,7 +1174,6 @@ impl Filesystem {
         let needs_revalidate = backing.as_ref().is_some_and(|b| b.needs_revalidate());
         let has_dynamic_symlinks = backing.as_ref().is_some_and(|b| b.has_dynamic_symlinks());
         let has_backing_mutations = backing.as_ref().is_some_and(|b| b.has_backing_mutations());
-        let backing_index = has_backing_mutations.then(|| Mutex::new(BackingInodeIndex::default()));
 
         Ok(Arc::new(Self {
             id: FsId::next(),
@@ -1131,7 +1189,7 @@ impl Filesystem {
             needs_revalidate,
             has_dynamic_symlinks,
             has_backing_mutations,
-            backing_index,
+            pending_creates: PendingCreates::default(),
             dentries,
             dentry_cold,
             dentry_pin,
@@ -2109,7 +2167,8 @@ impl Filesystem {
                 .dentry_lock
                 .read(&self.dentries, parent)
                 .ok_or(Errno::ENOENT)?;
-            if (guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
+            let dir_flags = guard.read(&self.dir_state).flags;
+            if (dir_flags & DIR_STATE_DEAD) != 0 {
                 return Err(Errno::ENOENT);
             }
             let pin = thread.pin();
@@ -2136,6 +2195,11 @@ impl Filesystem {
                     .map_or(Handle::INVALID, |c| c.inode.load(Ordering::Acquire));
                 Some((child, child_inode))
             } else {
+                if (dir_flags & DIR_STATE_PENDING_MASK) != 0
+                    && self.pending_creates.contains(parent, name)
+                {
+                    return Err(Errno::ENOENT);
+                }
                 None
             }
         };
@@ -2209,7 +2273,8 @@ impl Filesystem {
             .dentry_lock
             .write(&self.dentries, parent)
             .ok_or(Errno::ENOENT)?;
-        if (parent_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
+        let dir_flags = parent_guard.read(&self.dir_state).flags;
+        if (dir_flags & DIR_STATE_DEAD) != 0 {
             return Err(Errno::ENOENT);
         }
 
@@ -2226,6 +2291,10 @@ impl Filesystem {
         // Re-check backing whiteouts atomically under `parent_guard` so a concurrent
         // `unlink`/`rename` cannot have its whiteout resurrected by a racing cold lookup.
         if backing.is_hidden_in_backing(parent_ino, name) {
+            return Err(Errno::ENOENT);
+        }
+        if (dir_flags & DIR_STATE_PENDING_MASK) != 0 && self.pending_creates.contains(parent, name)
+        {
             return Err(Errno::ENOENT);
         }
 
@@ -2303,7 +2372,6 @@ impl Filesystem {
                 return Err(e);
             }
         };
-        self.record_backing_dentry_inserted(entry.ino, child);
         drop(parent_guard);
 
         if let Some(cand) = discarded_candidate {
@@ -2410,11 +2478,6 @@ impl Filesystem {
             let inode_h = c_cold.inode.load(Ordering::Acquire);
             let key_hash = hash_parent_name(parent, name_hash);
 
-            if self.backing_index.is_some()
-                && let Ok(meta) = self.read_inode_meta(inode_h)
-            {
-                self.record_backing_dentry_removed(meta.ino, child);
-            }
             let p_seq = self
                 .dentry_seq
                 .get_guarded(&self.dentries, parent)
@@ -2493,130 +2556,6 @@ impl Filesystem {
     }
 
     // -----------------------------------------------------------------------
-    // Backing-mutation inode index helpers (leaf lock; no-op when !has_backing_mutations)
-    // -----------------------------------------------------------------------
-
-    #[inline]
-    fn record_backing_dentry_inserted(&self, ino: u64, dentry: Handle<Dentry>) {
-        let Some(index) = &self.backing_index else {
-            return;
-        };
-        let mut guard = index.lock().unwrap_or_else(|e| e.into_inner());
-        let entries = guard.live_by_ino.entry(ino).or_default();
-        if !entries.contains(&dentry) {
-            entries.push(dentry);
-        }
-        if guard.in_flight_creates > 0 {
-            guard.event_seq = guard.event_seq.wrapping_add(1);
-            let seq = guard.event_seq;
-            guard.touched_while_creating.insert(ino, seq);
-        }
-    }
-
-    #[inline]
-    fn record_backing_dentry_removed(&self, ino: u64, dentry: Handle<Dentry>) {
-        let Some(index) = &self.backing_index else {
-            return;
-        };
-        let mut guard = index.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entries) = guard.live_by_ino.get_mut(&ino) {
-            entries.retain(|&h| h != dentry);
-            if entries.is_empty() {
-                guard.live_by_ino.remove(&ino);
-            }
-        }
-        if guard.in_flight_creates > 0 {
-            guard.event_seq = guard.event_seq.wrapping_add(1);
-            let seq = guard.event_seq;
-            guard.touched_while_creating.insert(ino, seq);
-        }
-    }
-
-    fn lookup_backing_ino_state(
-        &self,
-        pin: &OnlinePin<'_>,
-        ino: u64,
-        start_seq: u64,
-        pin_result: bool,
-    ) -> BackingCreateLookup {
-        let Some(index) = &self.backing_index else {
-            return BackingCreateLookup::Absent;
-        };
-        let guard = index.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dentries) = guard.live_by_ino.get(&ino) {
-            for &dentry_h in dentries {
-                let Some(pw) = self.dentry_pin_word(pin, dentry_h) else {
-                    continue;
-                };
-                if (pw & (DENTRY_FLAG_DEAD | DENTRY_FLAG_UNLINKED)) != 0 {
-                    continue;
-                }
-                let Some(cold) = self.dentry_cold.get(pin, &self.dentries, dentry_h) else {
-                    continue;
-                };
-                let inode_h = cold.inode.load(Ordering::Acquire);
-                if !inode_h.is_valid() {
-                    continue;
-                }
-                if pin_result && !self.try_pin_dentry(pin, dentry_h) {
-                    continue;
-                }
-                return BackingCreateLookup::Live(dentry_h, inode_h);
-            }
-        }
-        if guard
-            .touched_while_creating
-            .get(&ino)
-            .is_some_and(|&seq| seq > start_seq)
-        {
-            return BackingCreateLookup::TouchedDuringWindow;
-        }
-        BackingCreateLookup::Absent
-    }
-
-    fn resolve_touched_backing_create(
-        &self,
-        thread: &RegisteredThread,
-        parent: Handle<Dentry>,
-        name: &[u8],
-        created_ino: u64,
-        pin_result: bool,
-    ) -> Result<(Handle<Dentry>, Handle<Inode>), Errno> {
-        if !self.supports_lookup_miss {
-            return Err(Errno::ENOENT);
-        }
-        let child_dentry = self.lookup_child_pinned(thread, parent, name)?;
-        let child_inode = {
-            let pin = thread.pin();
-            self.dentry_cold
-                .get(&pin, &self.dentries, child_dentry)
-                .map_or(Handle::INVALID, |c| c.inode.load(Ordering::Acquire))
-        };
-        let child_ino = self.read_inode_meta(child_inode).map_or(0, |m| m.ino);
-        if child_ino != created_ino {
-            self.unpin_dentry(thread, child_dentry);
-            return Err(Errno::EEXIST);
-        }
-        if !pin_result {
-            self.unpin_dentry(thread, child_dentry);
-        }
-        Ok((child_dentry, child_inode))
-    }
-
-    fn bump_parent_after_create(&self, parent_inode: Handle<Inode>, child_is_dir: bool) -> u64 {
-        let now = host().realtime_nanos();
-        self.update_inode_meta(parent_inode, |m| {
-            m.mtime_ns = now;
-            m.ctime_ns = now;
-            if child_is_dir {
-                m.nlink = m.nlink.saturating_add(1);
-            }
-            m.ino
-        })
-        .unwrap_or(0)
-    }
-
-    // -----------------------------------------------------------------------
     // Directory mutation primitives: create, mkdir, symlink, link, unlink, rmdir
     // -----------------------------------------------------------------------
 
@@ -2666,13 +2605,13 @@ impl Filesystem {
         // all VFS/inode/dentry locks and with no epoch pin held before mutating local tables.
         let mut effective_spec = None;
         let mut backing_nlink = None;
-        let mut backing_created_ino = None;
-        let mut in_flight = None;
+        // Declared before the second `parent_guard` so early returns drop `parent_guard` first.
+        let mut pending_create = None;
         if self.has_backing_mutations
             && let Some(backing) = &self.backing
         {
             let parent_ino = {
-                let parent_guard = self
+                let mut parent_guard = self
                     .dentry_lock
                     .write(&self.dentries, parent)
                     .ok_or(Errno::ENOENT)?;
@@ -2701,13 +2640,11 @@ impl Filesystem {
                     }
                     p_ino_h
                 };
+                pending_create = Some(PendingCreateGuard::enter(self, &mut parent_guard, name));
                 drop(parent_guard);
                 self.read_inode_meta(parent_inode)?.ino
             };
-            let guard = self.backing_index.as_ref().map(InFlightCreateGuard::enter);
             if let Some(entry) = backing.create_entry_in_backing(thread, parent_ino, name, spec)? {
-                backing_created_ino = Some(entry.ino);
-                in_flight = guard;
                 if entry.nlink != 0 {
                     backing_nlink = Some(entry.nlink);
                 }
@@ -2733,19 +2670,10 @@ impl Filesystem {
             .write(&self.dentries, parent)
             .ok_or(Errno::ENOENT)?;
         if (parent_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
-            if let Some(created_ino) = backing_created_ino {
-                let start_seq = in_flight.as_ref().map_or(0, |g| g.start_seq);
-                let pin = thread.pin();
-                if let BackingCreateLookup::Live(live_dentry, live_inode) =
-                    self.lookup_backing_ino_state(&pin, created_ino, start_seq, pin_result)
-                {
-                    return Ok((live_dentry, live_inode));
-                }
-            }
             return Err(Errno::ENOENT);
         }
 
-        let (parent_inode, existing_child) = {
+        let parent_inode = {
             let pin = thread.pin();
             let p_ino_h = self
                 .dentry_cold
@@ -2759,69 +2687,14 @@ impl Filesystem {
             if !is_dir(pmode) {
                 return Err(Errno::ENOTDIR);
             }
-            let existing =
-                self.find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash);
-            (p_ino_h, existing)
-        };
-
-        let child_is_dir = is_dir(spec.mode);
-        if let Some(created_ino) = backing_created_ino {
-            let start_seq = in_flight.as_ref().map_or(0, |g| g.start_seq);
-            if let Some(existing_dentry) = existing_child {
-                let existing_inode = {
-                    let pin = thread.pin();
-                    self.dentry_cold
-                        .get(&pin, &self.dentries, existing_dentry)
-                        .ok_or(Errno::ENOENT)?
-                        .inode
-                        .load(Ordering::Acquire)
-                };
-                if self.read_inode_meta(existing_inode)?.ino == created_ino {
-                    if pin_result {
-                        let pin = thread.pin();
-                        if !self.try_pin_dentry(&pin, existing_dentry) {
-                            return Err(Errno::ENOENT);
-                        }
-                    }
-                    self.bump_parent_after_create(parent_inode, child_is_dir);
-                    return Ok((existing_dentry, existing_inode));
-                }
-                let moved = {
-                    let pin = thread.pin();
-                    self.lookup_backing_ino_state(&pin, created_ino, start_seq, pin_result)
-                };
-                if let BackingCreateLookup::Live(moved_dentry, moved_inode) = moved {
-                    self.bump_parent_after_create(parent_inode, child_is_dir);
-                    return Ok((moved_dentry, moved_inode));
-                }
+            if self
+                .find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash)
+                .is_some()
+            {
                 return Err(Errno::EEXIST);
             }
-
-            let state = {
-                let pin = thread.pin();
-                self.lookup_backing_ino_state(&pin, created_ino, start_seq, pin_result)
-            };
-            match state {
-                BackingCreateLookup::Live(moved_dentry, moved_inode) => {
-                    self.bump_parent_after_create(parent_inode, child_is_dir);
-                    return Ok((moved_dentry, moved_inode));
-                }
-                BackingCreateLookup::TouchedDuringWindow => {
-                    drop(parent_guard);
-                    drop(in_flight);
-                    return self.resolve_touched_backing_create(
-                        thread,
-                        parent,
-                        name,
-                        created_ino,
-                        pin_result,
-                    );
-                }
-                BackingCreateLookup::Absent => {}
-            }
-        } else if existing_child.is_some() {
-            return Err(Errno::EEXIST);
-        }
+            p_ino_h
+        };
 
         let inode_h = self.alloc_inode(thread, spec)?;
         if let Some(nlink) = backing_nlink {
@@ -2845,10 +2718,21 @@ impl Filesystem {
             }
         };
 
-        let parent_ino = self.bump_parent_after_create(parent_inode, child_is_dir);
+        // Update parent directory timestamps (and nlink if child is a subdirectory).
+        let now = host().realtime_nanos();
+        let child_is_dir = is_dir(spec.mode);
+        let parent_ino = self
+            .update_inode_meta(parent_inode, |m| {
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+                if child_is_dir {
+                    m.nlink = m.nlink.saturating_add(1);
+                }
+                m.ino
+            })
+            .unwrap_or(0);
         if let Some(backing) = &self.backing {
             let child_ino = self.read_inode_meta(inode_h).map_or(0, |m| m.ino);
-            self.record_backing_dentry_inserted(child_ino, child_h);
             backing.on_entry_created(
                 parent_ino,
                 name,
@@ -2857,6 +2741,9 @@ impl Filesystem {
                 spec.mode,
                 spec.backend_id,
             );
+        }
+        if let Some(guard) = pending_create.take() {
+            guard.finish(&mut parent_guard);
         }
 
         Ok((child_h, inode_h))
@@ -2976,7 +2863,6 @@ impl Filesystem {
             })
             .unwrap_or(0);
         if let (Some(backing), Ok(tm)) = (&self.backing, target_meta) {
-            self.record_backing_dentry_inserted(tm.ino, child_h);
             backing.on_entry_created(
                 parent_ino,
                 name,
@@ -3310,11 +3196,6 @@ impl Filesystem {
                 return Err(Errno::EISDIR);
             }
 
-            if self.backing_index.is_some()
-                && let Ok(meta) = self.read_inode_meta(child_inode)
-            {
-                self.record_backing_dentry_removed(meta.ino, child_h);
-            }
             // Bracket structural removal with parent + child SeqLocks.
             let p_seq = self
                 .dentry_seq
@@ -3459,11 +3340,16 @@ impl Filesystem {
             thread: &'a RegisteredThread,
             dentry: Option<Handle<Dentry>>,
         }
-        impl Drop for DentryPinGuard<'_> {
-            fn drop(&mut self) {
+        impl DentryPinGuard<'_> {
+            fn clear(&mut self) {
                 if let Some(d) = self.dentry.take() {
                     self.fs.unpin_dentry(self.thread, d);
                 }
+            }
+        }
+        impl Drop for DentryPinGuard<'_> {
+            fn drop(&mut self) {
+                self.clear();
             }
         }
         let mut _pinned_src = DentryPinGuard {
@@ -3477,78 +3363,89 @@ impl Filesystem {
             dentry: None,
         };
 
-        // For read-through / overlay filesystems, materialize uncached source and
-        // destination entries (and prepare base-dir emptiness check for dest if dir)
-        // strictly outside `FsRename` and `DentryRow` locks.
-        if self.supports_lookup_miss {
-            if let Ok(src_ch) = self.lookup_child_pinned(thread, old_dir, old_name) {
-                _pinned_src.dentry = Some(src_ch);
-            }
-            if let Ok(dst_ch) = self.lookup_child_pinned(thread, new_dir, new_name) {
-                _pinned_dst.dentry = Some(dst_ch);
-                if let Some(backing) = &self.backing {
-                    let dst_ino_h = {
-                        let pin = thread.pin();
-                        self.dentry_cold
-                            .get(&pin, &self.dentries, dst_ch)
-                            .map(|c| c.inode.load(Ordering::Acquire))
-                    };
-                    if let Some(ih) = dst_ino_h
-                        && let Ok(meta) = self.read_inode_meta(ih)
-                        && is_dir(meta.mode)
-                    {
-                        backing.prepare_dir_emptiness(meta.ino)?;
-                    }
-                }
-            }
-        }
-
         // Pre-allocate the replacement FrozenStr before calling backing or taking locks
         // so OOM never leaves partial mutations in the backing store or local cache.
         let new_frozen_name = self.strings.alloc(thread, new_name)?;
 
-        // For RPC-backed filesystems, validate all local preconditions under a brief locked
-        // pre-check, release all locks and epoch pins, and invoke `rename_entry_in_backing`
-        // before mutating the local dentry cache.
-        if self.has_backing_mutations
-            && let Some(backing) = &self.backing
-        {
-            match self.precheck_rename_for_backing(
-                thread,
-                old_dir,
-                old_name,
-                old_name_hash,
-                old_key_hash,
-                new_dir,
-                new_name,
-                new_name_hash,
-                new_key_hash,
-                flags,
-                old_trailing_slash,
-                new_trailing_slash,
-            ) {
-                Ok(RenamePrecheck::Noop) => {
-                    self.strings.free(thread, new_frozen_name);
-                    return Ok(());
+        loop {
+            // For read-through / overlay filesystems, materialize uncached source and
+            // destination entries (and prepare base-dir emptiness check for dest if dir)
+            // strictly outside `FsRename` and `DentryRow` locks.
+            if self.supports_lookup_miss {
+                if let Ok(src_ch) = self.lookup_child_pinned(thread, old_dir, old_name) {
+                    _pinned_src.dentry = Some(src_ch);
                 }
-                Ok(RenamePrecheck::Proceed(old_parent_ino, new_parent_ino)) => {
-                    if let Err(e) = backing.rename_entry_in_backing(
-                        thread,
-                        old_parent_ino,
-                        old_name,
-                        new_parent_ino,
-                        new_name,
-                        flags,
-                    ) {
+                if let Ok(dst_ch) = self.lookup_child_pinned(thread, new_dir, new_name) {
+                    _pinned_dst.dentry = Some(dst_ch);
+                    if let Some(backing) = &self.backing {
+                        let dst_ino_h = {
+                            let pin = thread.pin();
+                            self.dentry_cold
+                                .get(&pin, &self.dentries, dst_ch)
+                                .map(|c| c.inode.load(Ordering::Acquire))
+                        };
+                        if let Some(ih) = dst_ino_h
+                            && let Ok(meta) = self.read_inode_meta(ih)
+                            && is_dir(meta.mode)
+                            && let Err(e) = backing.prepare_dir_emptiness(meta.ino)
+                        {
+                            self.strings.free(thread, new_frozen_name);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+
+            // For RPC-backed filesystems, validate all local preconditions under a brief locked
+            // pre-check, release all locks and epoch pins, and invoke `rename_entry_in_backing`
+            // before mutating the local dentry cache.
+            if self.has_backing_mutations
+                && let Some(backing) = &self.backing
+            {
+                match self.precheck_rename_for_backing(
+                    thread,
+                    old_dir,
+                    old_name,
+                    old_name_hash,
+                    old_key_hash,
+                    new_dir,
+                    new_name,
+                    new_name_hash,
+                    new_key_hash,
+                    flags,
+                    old_trailing_slash,
+                    new_trailing_slash,
+                ) {
+                    Ok(RenamePrecheck::Noop) => {
+                        self.strings.free(thread, new_frozen_name);
+                        return Ok(());
+                    }
+                    Ok(RenamePrecheck::WaitPending) => {
+                        _pinned_src.clear();
+                        _pinned_dst.clear();
+                        self.pending_creates.wait(new_dir, new_name);
+                        continue;
+                    }
+                    Ok(RenamePrecheck::Proceed(old_parent_ino, new_parent_ino)) => {
+                        if let Err(e) = backing.rename_entry_in_backing(
+                            thread,
+                            old_parent_ino,
+                            old_name,
+                            new_parent_ino,
+                            new_name,
+                            flags,
+                        ) {
+                            self.strings.free(thread, new_frozen_name);
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => {
                         self.strings.free(thread, new_frozen_name);
                         return Err(e);
                     }
                 }
-                Err(e) => {
-                    self.strings.free(thread, new_frozen_name);
-                    return Err(e);
-                }
             }
+            break;
         }
 
         let result = self.rename_inner(
@@ -3614,7 +3511,8 @@ impl Filesystem {
                 .dentry_lock
                 .write(&self.dentries, old_dir)
                 .ok_or(Errno::ENOENT)?;
-            if (dir_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
+            let dir_flags = dir_guard.read(&self.dir_state).flags;
+            if (dir_flags & DIR_STATE_DEAD) != 0 {
                 return Err(Errno::ENOENT);
             }
             let (dir_inode, src_h, dst_opt) = {
@@ -3647,6 +3545,13 @@ impl Filesystem {
                 );
                 (d_ino, src, dst)
             };
+
+            if dst_opt.is_none()
+                && (dir_flags & DIR_STATE_PENDING_MASK) != 0
+                && self.pending_creates.contains(new_dir, new_name)
+            {
+                return Ok(RenamePrecheck::WaitPending);
+            }
 
             if dst_opt.is_some() && (flags & RENAME_NOREPLACE) != 0 {
                 return Err(Errno::EEXIST);
@@ -3768,8 +3673,9 @@ impl Filesystem {
             }
         };
 
+        let new_flags = new_guard.read(&self.dir_state).flags;
         if (old_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0
-            || (new_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0
+            || (new_flags & DIR_STATE_DEAD) != 0
         {
             return Err(Errno::ENOENT);
         }
@@ -3805,6 +3711,13 @@ impl Filesystem {
             );
             (o_ino, n_ino, src, dst)
         };
+
+        if dst_opt.is_none()
+            && (new_flags & DIR_STATE_PENDING_MASK) != 0
+            && self.pending_creates.contains(new_dir, new_name)
+        {
+            return Ok(RenamePrecheck::WaitPending);
+        }
 
         if dst_opt.is_some() && (flags & RENAME_NOREPLACE) != 0 {
             return Err(Errno::EEXIST);
@@ -4388,13 +4301,6 @@ impl Filesystem {
                 .get_guarded(&self.dentries, dst_h)
                 .expect("locked dst must exist")
         });
-
-        if self.backing_index.is_some()
-            && let Some((dst_h, dst_inode, _, _)) = dst_info
-            && let Ok(meta) = self.read_inode_meta(dst_inode)
-        {
-            self.record_backing_dentry_removed(meta.ino, dst_h);
-        }
 
         let mut replaced_dead = None;
         {
@@ -5051,7 +4957,7 @@ impl Filesystem {
                     report.skipped_non_leaf += 1;
                     continue;
                 }
-                if (child_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
+                if child_guard.read(&self.dir_state).flags != 0 {
                     continue;
                 }
 
@@ -5065,11 +4971,6 @@ impl Filesystem {
                 let name_hash = c_cold.name_hash.load(Ordering::Acquire);
                 let inode_h = c_cold.inode.load(Ordering::Acquire);
                 let key_hash = hash_parent_name(parent, name_hash);
-                if self.backing_index.is_some()
-                    && let Ok(meta) = self.read_inode_meta(inode_h)
-                {
-                    self.record_backing_dentry_removed(meta.ino, child);
-                }
 
                 let p_seq = self
                     .dentry_seq
