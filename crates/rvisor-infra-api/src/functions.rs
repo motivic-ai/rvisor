@@ -565,17 +565,19 @@ pub struct FunctionPoolStore {
     /// Per-`(tenant, name, revision)` in-process queue depth state.
     ///
     /// Bounded by the live functions and retained revisions (`MAX_FUNCTION_REVISIONS` per
-    /// function) in `cache`: entries are removed on local delete, revision retirement, and
-    /// `create_entry`, and pruned to live cache keys after every full non-degraded sync from
-    /// the backing (`sync_cache_from_backing`).
+    /// function) in `cache`: entries are removed on local delete, revision retirement,
+    /// `create_entry`, and whenever a single-key read or write installs another incarnation
+    /// (`cache_apply_if_unmodified`), and pruned to live cache keys after every full
+    /// non-degraded sync from the backing (`sync_cache_from_backing`).
     last_samples: Arc<RwLock<RevisionSampleMap>>,
     /// Per-`(tenant, name, revision)` admission counters of this API process since it started;
     /// with several API processes each reports its own.
     ///
     /// Bounded by the live functions and retained revisions (`MAX_FUNCTION_REVISIONS` per
-    /// function) in `cache`: entries are removed on local delete, revision retirement, and
-    /// `create_entry`, and pruned to live cache keys after every full non-degraded sync from
-    /// the backing (`sync_cache_from_backing`).
+    /// function) in `cache`: entries are removed on local delete, revision retirement,
+    /// `create_entry`, and whenever a single-key read or write installs another incarnation
+    /// (`cache_apply_if_unmodified`), and pruned to live cache keys after every full
+    /// non-degraded sync from the backing (`sync_cache_from_backing`).
     admission_counters: Arc<RwLock<RevisionCounterMap>>,
     op_locks: Mutex<FunctionOpLockMap>,
     #[cfg(test)]
@@ -1152,6 +1154,10 @@ impl FunctionPoolStore {
 
     /// Apply a backing read or write result to the cache only if no write or full sync has
     /// updated `(tenant_id, name)` since `read_epoch` was captured before the backing call.
+    ///
+    /// When the applied entry is a different incarnation of the function (another generation or
+    /// slot seed, or the function appearing or disappearing), its samples and counters are
+    /// dropped under the same cache write lock.
     fn cache_apply_if_unmodified(
         &self,
         tenant_id: TenantId,
@@ -1182,7 +1188,28 @@ impl FunctionPoolStore {
         {
             return;
         }
+        let same_incarnation = match (guard.entries.get(&key), entry) {
+            (Some(prev), Some(next)) => {
+                prev.generation == next.generation && prev.slot_seed == next.slot_seed
+            }
+            (None, None) => true,
+            _ => false,
+        };
         guard.apply_locked(key, entry);
+        if same_incarnation {
+            return;
+        }
+        // Samples and counters belong to the incarnation that just left the cache. Same lock
+        // order as the full sync: `cache` (write-locked) -> `last_samples` -> `admission_counters`.
+        let other_function = |(tid, n, _): &RevisionKey| !(*tid == tenant_id && n == name);
+        self.last_samples
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| other_function(k));
+        self.admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| other_function(k));
     }
 
     fn mark_degraded(&self) {
@@ -8631,5 +8658,70 @@ mod tests {
         );
         assert!(front_a.functions.poll_now());
         assert_status_clean(&front_a, "remote delete + remote recreate + sync");
+
+        // Case 4: Deleted and recreated on front B; front A's first sight of the new function is
+        // an admission's single-key read, before any full sync. The old queue's sample (depth 2
+        // against `max_queued` 5) must not be held against the new, empty queue.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_a,
+            )
+            .status,
+            200
+        );
+        seed_counters_and_sample(&front_a, 990);
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("DELETE", "/v1/functions/reborn-fn", None, ""),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            200
+        );
+        let recreate_b = format!(
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":991,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &recreate_b),
+                AuthIdentity::Tenant(1),
+                &front_b,
+            )
+            .status,
+            201
+        );
+        let admit = |front: &ApiState| {
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/reborn-fn/admissions",
+                    None,
+                    r#"{"count":5}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                front,
+            )
+        };
+        let resp = admit(&front_a);
+        assert_eq!(
+            resp.status,
+            200,
+            "first admission on the recreated function: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(
+            front_a.functions.get_admission_counters(1, "reborn-fn", 1),
+            (5, 0)
+        );
+        assert!(!front_a.functions.has_any_last_sample(1, "reborn-fn"));
+        // The full sync sees the same incarnation on both sides and keeps its counters.
+        assert!(front_a.functions.poll_now());
+        assert_eq!(
+            front_a.functions.get_admission_counters(1, "reborn-fn", 1),
+            (5, 0)
+        );
     }
 }
