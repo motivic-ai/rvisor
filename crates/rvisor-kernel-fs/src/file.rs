@@ -4,18 +4,30 @@
 //! Hazard O:D11.4).
 //!
 //! # Pin Word Packing (`AtomicU64`)
-//! Both `external_pins` and `inflight_count` (plus `FILE_DESC_DEAD`) live in a
+//! `external_pins`, `inflight_count` and `poll_pins` (plus `FILE_DESC_DEAD`) live in a
 //! **single** `AtomicU64` (`pin_word`) inside `CachePadded<FileDescHot>`:
 //! - Bits `0..31`: `external_pins` (FD table entries + active syscall/blocker pins,
 //!   including tasks blocked in `recvmsg` — Hazard O:D11.4).
-//! - Bit `31`: `FILE_DESC_DEAD` (set atomically when total pins reach 0 or when
-//!   the `SCM_RIGHTS` collector confirms an unreachable cycle with `external_pins == 0`).
-//! - Bits `32..63`: `inflight_count` (references queued inside `AF_UNIX` `SCM_RIGHTS`
+//! - Bit `31`: `FILE_DESC_DEAD` (set atomically by the drop that leaves no external pin and
+//!   nothing in flight, with or without poll pins held, or when the `SCM_RIGHTS` collector
+//!   confirms an unreachable cycle with `external_pins == 0`). With a poll pin held the
+//!   last poll unpin releases; no poll pin is taken once the bit is set.
+//! - Bits `32..52`: `inflight_count` (references queued inside `AF_UNIX` `SCM_RIGHTS`
 //!   receive queues or accept queues).
+//! - Bits `52..64`: `poll_pins` (momentary pins of an `epoll` readiness check, taken through
+//!   a registration that holds a bare handle and no pin).
 //!
-//! Packing both counts in one `AtomicU64` eliminates refcount-teardown races between
-//! concurrent `unpin_external` and `remove_inflight` and provides exact simultaneous
-//! snapshots to the `SCM_RIGHTS` cycle collector.
+//! Packing the counts in one `AtomicU64` eliminates refcount-teardown races between
+//! concurrent drops and provides exact simultaneous snapshots to the `SCM_RIGHTS` cycle
+//! collector.
+//!
+//! A poll pin keeps the description's row and backend alive for the duration of one
+//! readiness check and nothing else. It is not an external pin: a descriptor lookup
+//! ([`FileDescriptionTable::try_pin_external_nonzero`]) and the collector's reachability
+//! read do not see it, dropping it never makes a description a collection candidate, and
+//! it is the only pin that is taken from zero external pins while tasks run. So a lookup
+//! that read a slot before a concurrent `close` cleared it can never pin a description
+//! whose queues a collection has emptied.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -37,12 +49,27 @@ const EXT_PIN_MASK: u64 = 0x7FFF_FFFF;
 const FILE_DESC_DEAD_BIT: u64 = 1u64 << 31;
 const INFLIGHT_SHIFT: u32 = 32;
 const INFLIGHT_ONE: u64 = 1u64 << INFLIGHT_SHIFT;
+const INFLIGHT_BITS: u32 = 20;
+const INFLIGHT_MAX: u64 = (1u64 << INFLIGHT_BITS) - 1;
+const POLL_SHIFT: u32 = INFLIGHT_SHIFT + INFLIGHT_BITS;
+const POLL_ONE: u64 = 1u64 << POLL_SHIFT;
+const POLL_MAX: u64 = (1u64 << (64 - POLL_SHIFT)) - 1;
+
+#[inline]
+const fn inflight_of(word: u64) -> u64 {
+    (word >> INFLIGHT_SHIFT) & INFLIGHT_MAX
+}
+
+#[inline]
+const fn poll_of(word: u64) -> u64 {
+    word >> POLL_SHIFT
+}
 
 define_atomic_row! {
     /// Hot per-open-file-description atomic row (wrapped in `CachePadded` per Spike 1).
     #[derive(Debug)]
     pub struct FileDescHot {
-        /// Packed `(external_pins: u31, dead: bool, inflight_count: u32)`.
+        /// Packed `(external_pins: u31, dead: bool, inflight_count: u20, poll_pins: u12)`.
         pub pin_word: AtomicU64,
         /// Current seek offset (bytes) or directory cursor.
         pub offset: AtomicU64,
@@ -79,23 +106,25 @@ const _: () = {
     assert!(core::mem::size_of::<FileDescMeta>() == 48);
 };
 
-/// Simultaneous atomic snapshot of a `FileDescription`'s external and in-flight pin counts
-/// (Issue #13 `SCM_RIGHTS` cycle-collector seam).
+/// Simultaneous atomic snapshot of a `FileDescription`'s external, in-flight and poll pin
+/// counts (Issue #13 `SCM_RIGHTS` cycle-collector seam).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileDescPins {
     /// Active FD-table references + syscall/blocker pins (e.g. task blocked in `recvmsg`).
     pub external_pins: u32,
     /// References currently queued in-flight inside `AF_UNIX` `SCM_RIGHTS` queues.
     pub inflight_count: u32,
+    /// Momentary pins held by `epoll` readiness checks. Not a root for the collector.
+    pub poll_pins: u32,
     /// Whether this `FileDescription` has been marked dead for teardown.
     pub dead: bool,
 }
 
 impl FileDescPins {
-    /// Total references (`external_pins + inflight_count`).
+    /// Total references (`external_pins + inflight_count + poll_pins`).
     #[inline]
     pub const fn total(self) -> u64 {
-        self.external_pins as u64 + self.inflight_count as u64
+        self.external_pins as u64 + self.inflight_count as u64 + self.poll_pins as u64
     }
 
     /// Returns `true` if held by any FD table entry or active/blocked syscall
@@ -120,9 +149,34 @@ pub enum FileDescDropAction {
     Alive,
     /// `external_pins` just dropped to `0` while `inflight_count > 0`: now a GC candidate!
     BecameGcCandidate,
-    /// Both `external_pins` and `inflight_count` reached `0` and `FILE_DESC_DEAD` was set:
+    /// The last reference was dropped with no poll pin held, or the last poll pin of a dead
+    /// description was, and `FILE_DESC_DEAD` is set:
     /// caller MUST invoke [`FileDescriptionTable::finish_release`] outside all locks!
     ReleaseNow,
+}
+
+/// Outcome of [`FileDescriptionTable::try_pin_poll`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PollPin {
+    /// One poll pin is held; drop it with [`FileDescriptionTable::unpin_poll_and_release`].
+    Pinned,
+    /// The poll pin field is full. Poll pins are momentary: try again.
+    Full,
+    /// The description is dead or the handle is stale.
+    Gone,
+}
+
+/// Outcome of [`FileDescriptionTable::try_gc_kill`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GcKill {
+    /// An external pin exists, or the description is already dead or stale. Nothing changed.
+    Refused,
+    /// Killed with no poll pin held: the caller MUST invoke
+    /// [`FileDescriptionTable::finish_release`] outside all locks.
+    ReleaseNow,
+    /// Killed while an `epoll` readiness check holds a poll pin: the last
+    /// [`FileDescriptionTable::unpin_poll_and_release`] releases it. The caller must not.
+    ReleaseAtLastPollUnpin,
 }
 
 /// Pinned open file description handle (`+1` external pin).
@@ -159,12 +213,20 @@ pub trait FileReleaseHook: Send + Sync {
     fn on_file_release(&self, thread: &RegisteredThread, file: Handle<FileDescription>);
 }
 
+/// Hook invoked by [`FileDescriptionTable::unpin_and_release`] strictly outside
+/// all locks when an open [`FileDescription`]'s `external_pins` reaches `0` while
+/// `inflight_count > 0` ([`FileDescDropAction::BecameGcCandidate`]).
+pub trait GcCandidateHook: Send + Sync {
+    fn on_gc_candidate(&self, thread: &RegisteredThread, file: Handle<FileDescription>);
+}
+
 /// Core table of open file descriptions (`Table<FileDescription>`).
 pub struct FileDescriptionTable {
     table: Table<FileDescription>,
     hot: AtomicColumn<FileDescription, CachePadded<FileDescHot>>,
     meta: FrozenColumn<FileDescription, FileDescMeta>,
     release_hooks: RwLock<Vec<Arc<dyn FileReleaseHook>>>,
+    gc_candidate_hooks: RwLock<Vec<Arc<dyn GcCandidateHook>>>,
 }
 
 impl FileDescriptionTable {
@@ -178,12 +240,19 @@ impl FileDescriptionTable {
             hot,
             meta,
             release_hooks: RwLock::new(Vec::new()),
+            gc_candidate_hooks: RwLock::new(Vec::new()),
         })
     }
 
     /// Register a release hook invoked when any [`FileDescription`] undergoes final teardown.
     pub fn register_release_hook(&self, hook: Arc<dyn FileReleaseHook>) {
         self.release_hooks.write().unwrap().push(hook);
+    }
+
+    /// Register a hook invoked outside all locks when any [`FileDescription`] transitions to
+    /// [`FileDescDropAction::BecameGcCandidate`] (`external_pins == 0 && inflight_count > 0`).
+    pub fn register_gc_candidate_hook(&self, hook: Arc<dyn GcCandidateHook>) {
+        self.gc_candidate_hooks.write().unwrap().push(hook);
     }
 
     /// Allocate and publish a new [`FileDescription`] with `external_pins = 1, inflight_count = 0`.
@@ -293,7 +362,10 @@ impl FileDescriptionTable {
     // -----------------------------------------------------------------------
 
     /// Atomically take an external pin (FD table entry, `dup`, `fork`, or syscall/blocker
-    /// pin such as a task blocked in `recvmsg`). Fails (`false`) if dead or stale.
+    /// pin such as a task blocked in `recvmsg`). Succeeds even if `external_pins == 0`,
+    /// for callers that hold a counted reference of another kind or run with the world
+    /// stopped (`MSG_PEEK` of a queued right under the collector's lock, restore). An `epoll`
+    /// readiness check uses [`Self::try_pin_poll`] instead. Fails (`false`) if dead or stale.
     #[inline]
     pub fn try_pin_external(&self, pin: &OnlinePin<'_>, file: Handle<FileDescription>) -> bool {
         let Some(hot) = self.hot.get(pin, &self.table, file) else {
@@ -318,9 +390,44 @@ impl FileDescriptionTable {
         }
     }
 
-    /// Decrement `external_pins` atomically. Returns [`FileDescDropAction::ReleaseNow`]
-    /// **at most once** — only when this call transitions `FILE_DESC_DEAD` from `0 -> 1`
-    /// because both `external_pins` and `inflight_count` hit zero — or
+    /// Atomically take an external pin **only** when `external_pins > 0` and the
+    /// description is not dead (Linux `atomic_long_inc_not_zero` / `fget` semantics).
+    ///
+    /// Used by `FdTable` lookups (`get_and_pin`, `dup`, `fork`) so a lock-free slot
+    /// read can never resurrect a closed description that is only alive in flight
+    /// (`external_pins == 0`).
+    #[inline]
+    pub fn try_pin_external_nonzero(
+        &self,
+        pin: &OnlinePin<'_>,
+        file: Handle<FileDescription>,
+    ) -> bool {
+        let Some(hot) = self.hot.get(pin, &self.table, file) else {
+            return false;
+        };
+        let mut cur = hot.pin_word.load(Ordering::Acquire);
+        loop {
+            let ext = cur & EXT_PIN_MASK;
+            if (cur & FILE_DESC_DEAD_BIT) != 0 || ext == 0 {
+                return false;
+            }
+            assert!(ext < EXT_PIN_MASK, "FileDescription external_pins overflow");
+            match hot.pin_word.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Decrement `external_pins` atomically. When both `external_pins` and `inflight_count`
+    /// hit zero this call transitions `FILE_DESC_DEAD` from `0 -> 1`, so no poll pin lands
+    /// afterwards, and returns [`FileDescDropAction::ReleaseNow`] **at most once**, unless a
+    /// poll pin is held: then the last poll unpin releases. Returns
     /// [`FileDescDropAction::BecameGcCandidate`] if `!dead && external_pins == 0 && inflight_count > 0`.
     pub fn unpin_external(
         &self,
@@ -339,9 +446,10 @@ impl FileDescriptionTable {
             }
             let was_dead = (cur & FILE_DESC_DEAD_BIT) != 0;
             let new_ext = ext - 1;
-            let inflight = cur >> INFLIGHT_SHIFT;
-            let claim_release = !was_dead && new_ext == 0 && inflight == 0;
-            let next = if claim_release {
+            let inflight = inflight_of(cur);
+            let last = !was_dead && new_ext == 0 && inflight == 0;
+            let claim_release = last && poll_of(cur) == 0;
+            let next = if last {
                 (cur - 1) | FILE_DESC_DEAD_BIT
             } else {
                 cur - 1
@@ -365,7 +473,8 @@ impl FileDescriptionTable {
     }
 
     /// Increment `inflight_count` when placing `file` into an `AF_UNIX` `SCM_RIGHTS`
-    /// receive queue or accept queue (Issue #13).
+    /// receive queue or accept queue (Issue #13). Fails (`false`) if dead or stale, or if
+    /// the count is at its maximum (2^20 - 1 references of one description in flight).
     pub fn add_inflight(&self, pin: &OnlinePin<'_>, file: Handle<FileDescription>) -> bool {
         let Some(hot) = self.hot.get(pin, &self.table, file) else {
             return false;
@@ -375,11 +484,9 @@ impl FileDescriptionTable {
             if (cur & FILE_DESC_DEAD_BIT) != 0 {
                 return false;
             }
-            let inflight = cur >> INFLIGHT_SHIFT;
-            assert!(
-                inflight < u32::MAX as u64,
-                "FileDescription inflight_count overflow"
-            );
+            if inflight_of(cur) >= INFLIGHT_MAX {
+                return false;
+            }
             let next = cur + INFLIGHT_ONE;
             match hot
                 .pin_word
@@ -392,9 +499,9 @@ impl FileDescriptionTable {
     }
 
     /// Decrement `inflight_count` (e.g., when dropping a queued `SCM_RIGHTS` message).
-    /// Returns [`FileDescDropAction::ReleaseNow`] **at most once** — only when
-    /// `FILE_DESC_DEAD` was not already set (e.g. by [`Self::try_gc_kill`]) and
-    /// total references hit zero.
+    /// When `FILE_DESC_DEAD` was not already set (e.g. by [`Self::try_gc_kill`]) and both
+    /// counts hit zero, sets it and returns [`FileDescDropAction::ReleaseNow`] **at most
+    /// once**, unless a poll pin is held: then the last poll unpin releases.
     pub fn remove_inflight(
         &self,
         pin: &OnlinePin<'_>,
@@ -405,7 +512,7 @@ impl FileDescriptionTable {
         };
         let mut cur = hot.pin_word.load(Ordering::Acquire);
         loop {
-            let inflight = cur >> INFLIGHT_SHIFT;
+            let inflight = inflight_of(cur);
             debug_assert!(inflight > 0, "remove_inflight underflow on {file:?}");
             if inflight == 0 {
                 return FileDescDropAction::Alive;
@@ -413,8 +520,9 @@ impl FileDescriptionTable {
             let was_dead = (cur & FILE_DESC_DEAD_BIT) != 0;
             let new_inflight = inflight - 1;
             let ext = cur & EXT_PIN_MASK;
-            let claim_release = !was_dead && ext == 0 && new_inflight == 0;
-            let next = if claim_release {
+            let last = !was_dead && ext == 0 && new_inflight == 0;
+            let claim_release = last && poll_of(cur) == 0;
+            let next = if last {
                 (cur - INFLIGHT_ONE) | FILE_DESC_DEAD_BIT
             } else {
                 cur - INFLIGHT_ONE
@@ -449,7 +557,7 @@ impl FileDescriptionTable {
             if (cur & FILE_DESC_DEAD_BIT) != 0 {
                 return false;
             }
-            let inflight = cur >> INFLIGHT_SHIFT;
+            let inflight = inflight_of(cur);
             let ext = cur & EXT_PIN_MASK;
             if inflight == 0 || ext >= EXT_PIN_MASK {
                 return false;
@@ -465,7 +573,7 @@ impl FileDescriptionTable {
         }
     }
 
-    /// Atomically snapshot `(external_pins, inflight_count, dead)` for `file`
+    /// Atomically snapshot `(external_pins, inflight_count, poll_pins, dead)` for `file`
     /// (used by `rvisor-kernel-net`'s `SCM_RIGHTS` cycle collector — Issue #13).
     #[inline]
     pub fn pin_counts(
@@ -480,28 +588,105 @@ impl FileDescriptionTable {
             .load(Ordering::Acquire);
         Some(FileDescPins {
             external_pins: (w & EXT_PIN_MASK) as u32,
-            inflight_count: (w >> INFLIGHT_SHIFT) as u32,
+            inflight_count: inflight_of(w) as u32,
+            poll_pins: poll_of(w) as u32,
             dead: (w & FILE_DESC_DEAD_BIT) != 0,
         })
     }
 
+    /// Take a poll pin for one `epoll` readiness check. Succeeds from zero external pins
+    /// (a registered description that is only in flight still reports events, as on Linux)
+    /// and fails only on a dead or stale description, or momentarily when the field is full.
+    #[inline]
+    pub fn try_pin_poll(&self, pin: &OnlinePin<'_>, file: Handle<FileDescription>) -> PollPin {
+        let Some(hot) = self.hot.get(pin, &self.table, file) else {
+            return PollPin::Gone;
+        };
+        let mut cur = hot.pin_word.load(Ordering::Acquire);
+        loop {
+            if (cur & FILE_DESC_DEAD_BIT) != 0 {
+                return PollPin::Gone;
+            }
+            if poll_of(cur) >= POLL_MAX {
+                return PollPin::Full;
+            }
+            match hot.pin_word.compare_exchange_weak(
+                cur,
+                cur + POLL_ONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return PollPin::Pinned,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Drop a poll pin. Returns [`FileDescDropAction::ReleaseNow`] **at most once**: when
+    /// it is the last poll pin of a dead description, one whose last reference was dropped
+    /// or which the collector killed while it was being polled. Never
+    /// [`FileDescDropAction::BecameGcCandidate`]: a poll pin was never a root.
+    pub fn unpin_poll(
+        &self,
+        pin: &OnlinePin<'_>,
+        file: Handle<FileDescription>,
+    ) -> FileDescDropAction {
+        let Some(hot) = self.hot.get(pin, &self.table, file) else {
+            return FileDescDropAction::Alive;
+        };
+        let mut cur = hot.pin_word.load(Ordering::Acquire);
+        loop {
+            let poll = poll_of(cur);
+            debug_assert!(poll > 0, "unpin_poll underflow on {file:?}");
+            if poll == 0 {
+                return FileDescDropAction::Alive;
+            }
+            // A dead description with a poll pin was left for its pollers to release, by
+            // the drop of its last reference or by `try_gc_kill`. No poll pin is taken once
+            // the bit is set, so the count only falls from here.
+            let claim_release = poll == 1 && (cur & FILE_DESC_DEAD_BIT) != 0;
+            match hot.pin_word.compare_exchange_weak(
+                cur,
+                cur - POLL_ONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if claim_release {
+                        return FileDescDropAction::ReleaseNow;
+                    }
+                    return FileDescDropAction::Alive;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Mark an unreachable GC-cycle candidate `FILE_DESC_DEAD` atomically, refusing if
     /// ANY external pin (including a task blocked in `recvmsg` — Hazard O:D11.4!) exists.
-    pub fn try_gc_kill(&self, pin: &OnlinePin<'_>, file: Handle<FileDescription>) -> bool {
+    /// Poll pins do not refuse the kill; they decide who releases (see [`GcKill`]), so
+    /// `finish_release` never runs under a readiness check.
+    pub fn try_gc_kill(&self, pin: &OnlinePin<'_>, file: Handle<FileDescription>) -> GcKill {
         let Some(hot) = self.hot.get(pin, &self.table, file) else {
-            return false;
+            return GcKill::Refused;
         };
         let mut cur = hot.pin_word.load(Ordering::Acquire);
         loop {
             if (cur & FILE_DESC_DEAD_BIT) != 0 || (cur & EXT_PIN_MASK) != 0 {
-                return false;
+                return GcKill::Refused;
             }
             let next = cur | FILE_DESC_DEAD_BIT;
             match hot
                 .pin_word
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return true,
+                Ok(_) => {
+                    return if poll_of(cur) == 0 {
+                        GcKill::ReleaseNow
+                    } else {
+                        GcKill::ReleaseAtLastPollUnpin
+                    };
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -581,6 +766,8 @@ impl FileDescriptionTable {
     }
 
     /// Unpin one external reference on `file` and perform teardown if total pins reach zero.
+    /// Invokes registered [`GcCandidateHook`]s outside all locks if `file` transitions to
+    /// [`FileDescDropAction::BecameGcCandidate`].
     /// Returns the resulting [`FileDescDropAction`].
     pub fn unpin_and_release(
         &self,
@@ -593,10 +780,38 @@ impl FileDescriptionTable {
             let pin = thread.pin();
             self.unpin_external(&pin, file)
         };
+        match action {
+            FileDescDropAction::ReleaseNow => {
+                self.finish_release(thread, mounts, ops_registry, file);
+            }
+            FileDescDropAction::BecameGcCandidate => {
+                let hooks: Vec<Arc<dyn GcCandidateHook>> =
+                    self.gc_candidate_hooks.read().unwrap().clone();
+                for hook in hooks {
+                    hook.on_gc_candidate(thread, file);
+                }
+            }
+            FileDescDropAction::Alive => {}
+        }
+        action
+    }
+
+    /// Drop one poll pin on `file` and perform teardown if it was the last reference.
+    /// Fires no [`GcCandidateHook`].
+    pub fn unpin_poll_and_release(
+        &self,
+        thread: &RegisteredThread,
+        mounts: &MountTable,
+        ops_registry: &FileOpsRegistry,
+        file: Handle<FileDescription>,
+    ) {
+        let action = {
+            let pin = thread.pin();
+            self.unpin_poll(&pin, file)
+        };
         if action == FileDescDropAction::ReleaseNow {
             self.finish_release(thread, mounts, ops_registry, file);
         }
-        action
     }
 
     /// Invoke `FileOps::flush` on `file` (called on `close(2)` outside all locks;
