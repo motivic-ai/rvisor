@@ -680,20 +680,34 @@ fn agent_channel_backpressure_both_directions() {
 
     // Direction 1: Guest -> Host backpressure (> host Unix socket buffer).
     let tx_cmd = format!(
-        "(echo \"BP_TX\"\"_START\"; i=0; while [ $i -lt {copies} ]; do cat /tmp/tx64k; i=$((i+1)); done >&3 && echo \"BP_TX\"\"_DONE\") &\n"
+        "(echo \"BP_TX\"\"_START\"; i=0; while [ $i -lt {copies} ]; do cat /tmp/tx64k >&3; i=$((i+1)); echo \"BP_TX\"\"_I\"; done; echo \"BP_TX\"\"_DONE\") &\n"
     );
     write_all_console_input(machine.as_mut(), tx_cmd.as_bytes(), deadline, "bp tx start");
     wait_console_needle(machine.as_mut(), b"BP_TX_START", deadline, "bp tx start");
 
-    // Wait while NOT reading from `sock`; the guest must remain blocked rather than drop bytes
-    // and reach BP_TX_DONE.
+    // Wait while NOT reading from `sock`. The guest reports each copy it has written: it must
+    // stop short of the last one and then make no further progress, rather than drop bytes and
+    // reach BP_TX_DONE.
+    let copies_written = |machine: &MachineGuard| {
+        let snap = machine.as_ref().console_output().snapshot();
+        assert!(
+            !snap
+                .windows(b"BP_TX_DONE".len())
+                .any(|w| w == b"BP_TX_DONE"),
+            "guest write must block under backpressure before embedder reads"
+        );
+        snap.windows(b"BP_TX_I".len())
+            .filter(|w| *w == b"BP_TX_I")
+            .count()
+    };
     thread::sleep(Duration::from_millis(400));
-    let snap_before_drain = machine.as_ref().console_output().snapshot();
-    assert!(
-        !snap_before_drain
-            .windows(b"BP_TX_DONE".len())
-            .any(|w| w == b"BP_TX_DONE"),
-        "guest write must block under backpressure before embedder reads"
+    let written_then = copies_written(&machine);
+    thread::sleep(Duration::from_millis(300));
+    let written_later = copies_written(&machine);
+    assert!(written_then < copies, "guest wrote every copy unread");
+    assert_eq!(
+        written_later, written_then,
+        "guest kept writing while the embedder was not reading"
     );
 
     let mut received = vec![0u8; expected_tx.len()];
@@ -861,7 +875,8 @@ fn agent_channel_ends_cleanly_on_peer_close_and_machine_stop() {
         });
         thread::sleep(Duration::from_millis(150));
 
-        assert_eq!(machine.stop(), MachineExit::Stopped);
+        // Stop without dropping the machine, so that the end of file below comes from the stop.
+        assert_eq!(machine.as_mut().stop(), MachineExit::Stopped);
         let res = reader.join().expect("reader thread joined");
         assert_eq!(
             res.expect("read must return Ok(0) on stop"),
