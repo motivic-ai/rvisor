@@ -38,6 +38,11 @@ Vivid is a second job runtime beside the warden. The warden is a userspace Linux
   The frequency must be between 1 and 2,147,483,647 kHz and KVM must accept it.
   On hosts without `KVM_CAP_TSC_CONTROL`, KVM accepts a frequency within its tolerance without scaling and a faster one by catch-up, and Vivid takes KVM's answer.
   `IA32_TSX_CTRL` is saved wherever the first vCPU keeps a value written to it, because KVM in Linux 6.1 lets a guest write it and leaves it out of its MSR index list; no host with that MSR was at hand, so the selection and the write test are tested on other registers.
+  On arm64, the machine view records vCPU 0's init target, feature words, register list, CPU identification, cache and firmware registers, plus the host counter frequency (`CNTFRQ_EL0`) and cache zeroing register (`DCZID_EL0`).
+  It also records the GICv3 distributor's `GICD_TYPER`, `GICD_IIDR` and `GICD_TYPER2` and the fixed fields of `ICC_CTLR_EL1`, in the layout defined by `crates/rvisor-kernel-platform/src/kvm/arm64/machine_view.rs`.
+  That file's header says what the view cannot cover: a host whose cores are of more than one kind (two such hosts can have equal views, and one can give two views that differ), the few things a guest can read that KVM does not report to userspace, and `SMIDR_EL1` on a host with SME whose KVM does not trap it.
+  The supported arm64 memory restore is therefore between hosts whose cores are all of one kind and whose machine views match. For a pool with mixed or unidentified cores, an operator or placement code must not take equal view digests alone as showing that a memory restore or a migration is safe, and that includes moving a vCPU between unlike cores of one host; cold starts are not affected (#2341).
+  Restore compares this view and validates the ISA state before loading, mapping or preparing guest RAM.
 
 Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it on this transport), device passthrough, memory ballooning, and the `JobRuntime` byte, which is proposed only after the V0 proof is on `main`.
 
