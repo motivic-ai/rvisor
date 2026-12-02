@@ -254,6 +254,7 @@ fn disks_of_one_root_and_different_lengths_restore_through_one_base_cache() {
 
     let mut client = PagerClient::connect_unix(job, &sock).unwrap();
     let cache = BaseDiskCache::new(path.join("bases"));
+    assert_eq!(loaded.disks.len(), lengths.len());
     for (disk, len) in loaded.disks.iter().zip(lengths) {
         let base = cache.ensure(disk.root_blob(), disk, &mut client).unwrap();
         assert_eq!(base.metadata().unwrap().len(), len as u64);
