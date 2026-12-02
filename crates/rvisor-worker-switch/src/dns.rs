@@ -19,7 +19,7 @@ use crate::address::{
     build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, parse_job_id_label,
     tcp_flags,
 };
-use crate::location::MeshSet;
+use crate::location::{MeshNames, MeshSet};
 use crate::policy::{EgressPolicy, LearnedAllowance, normalize_domain};
 
 /// DNS RR type A (IPv4 address).
@@ -303,6 +303,7 @@ impl UpstreamResolver for SystemUpstreamResolver {
 pub struct MockUpstreamResolver {
     records: RwLock<HashMap<(String, u16), Vec<DnsRecord>>>,
     observed_edns_sizes: RwLock<Vec<u16>>,
+    observed_queries: RwLock<Vec<(String, u16)>>,
 }
 
 impl MockUpstreamResolver {
@@ -361,10 +362,19 @@ impl MockUpstreamResolver {
     pub fn observed_edns_sizes(&self) -> Vec<u16> {
         self.observed_edns_sizes.read().unwrap().clone()
     }
+
+    /// Return all `(qname, qtype)` queries received so far.
+    pub fn observed_queries(&self) -> Vec<(String, u16)> {
+        self.observed_queries.read().unwrap().clone()
+    }
 }
 
 impl UpstreamResolver for MockUpstreamResolver {
     fn resolve(&self, query_wire: &[u8], qname: &str, qtype: u16) -> Result<Vec<u8>, DnsError> {
+        self.observed_queries
+            .write()
+            .unwrap()
+            .push((qname.to_owned(), qtype));
         let req = DnsMessage::parse(query_wire)?;
         if let Some(opt) = req.additional.iter().find(|r| r.rtype == DNS_TYPE_OPT) {
             self.observed_edns_sizes.write().unwrap().push(opt.rclass);
@@ -620,7 +630,11 @@ fn decode_dns_name(buf: &[u8], cur: &mut usize) -> Result<String, DnsError> {
                 "label extends past end of packet",
             ));
         }
-        let label = core::str::from_utf8(&buf[pos..pos + l])
+        let raw_label = &buf[pos..pos + l];
+        if raw_label.contains(&b'.') {
+            return Err(DnsError::MalformedMessage("DNS label contains '.'"));
+        }
+        let label = core::str::from_utf8(raw_label)
             .map_err(|_| DnsError::MalformedMessage("non-UTF8 DNS label"))?;
         labels.push(label.to_ascii_lowercase());
         pos += l;
@@ -776,6 +790,16 @@ pub struct DnsProxyOutcome {
     pub response_wire: Vec<u8>,
     /// Newly learned `(dst_ip, domain, expires_at_ms)` allowances to install in the sandbox.
     pub learned_allowances: Vec<LearnedAllowance>,
+    /// `true` when an internal short alias (`<alias>.rvisor.internal`) matched different
+    /// reachable jobs across the asker's home network and meshes and was therefore answered
+    /// with `NXDOMAIN`.
+    pub ambiguous_alias: bool,
+}
+
+enum InternalLookup {
+    Resolved(JobId),
+    NotFound,
+    AmbiguousAlias,
 }
 
 /// Switch-side DNS proxy handling internal `.rvisor.internal` resolution,
@@ -787,12 +811,142 @@ pub struct DnsProxy<'a> {
 }
 
 impl<'a> DnsProxy<'a> {
+    /// Resolve an internal `.rvisor.internal` name (given the prefix before `.rvisor.internal`,
+    /// already normalized to lowercase).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_internal<F>(
+        &self,
+        rest: &str,
+        tenant_id: TenantId,
+        environment_id: u32,
+        network_id: u64,
+        mesh_ids: MeshSet,
+        mesh_names: &MeshNames,
+        policy: &EgressPolicy,
+        resolve_sandbox_network: &F,
+    ) -> InternalLookup
+    where
+        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+    {
+        if rest.is_empty() {
+            return InternalLookup::NotFound;
+        }
+
+        // 1a. Qualified mesh name: `<alias>.<mesh>.mesh.rvisor.internal`.
+        // Exactly two non-empty labels before `.mesh`, `<alias>` must not parse as a job-id
+        // label or be the reserved label `mesh`, and `<mesh>` is looked up among the asker's
+        // own membership names only.
+        if let Some(prefix) = rest.strip_suffix(".mesh") {
+            let mut parts = prefix.split('.');
+            let (Some(alias), Some(mesh_name), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                return InternalLookup::NotFound;
+            };
+            if alias.is_empty()
+                || mesh_name.is_empty()
+                || alias == "mesh"
+                || parse_job_id_label(alias).is_some()
+            {
+                return InternalLookup::NotFound;
+            }
+            let Some(mesh_id) = mesh_names.find_mesh_id(mesh_ids, mesh_name) else {
+                return InternalLookup::NotFound;
+            };
+            let target = self
+                .aliases
+                .resolve_alias(tenant_id, environment_id, mesh_id, alias)
+                .filter(|&id| {
+                    matches!(
+                        resolve_sandbox_network(id),
+                        Some((dst_tenant, dst_env, _, dst_meshes))
+                            if dst_tenant == tenant_id
+                                && dst_env == environment_id
+                                && dst_meshes.contains(mesh_id)
+                    )
+                });
+            return match target {
+                Some(id) => InternalLookup::Resolved(id),
+                None => InternalLookup::NotFound,
+            };
+        }
+
+        // Reject multi-label internal names that are not `<alias>.<mesh>.mesh.rvisor.internal`.
+        if rest.contains('.') {
+            return InternalLookup::NotFound;
+        }
+
+        // 1b. Job-id label: `<shard>-<seq>.rvisor.internal`.
+        if let Some(id) = parse_job_id_label(rest) {
+            return match resolve_sandbox_network(id) {
+                Some((dst_tenant, dst_env, dst_net, dst_meshes))
+                    if dst_net == network_id
+                        || policy.allows_cross_network(dst_net)
+                        || (dst_tenant == tenant_id
+                            && dst_env == environment_id
+                            && mesh_ids.first_shared(&dst_meshes).is_some()) =>
+                {
+                    InternalLookup::Resolved(id)
+                }
+                _ => InternalLookup::NotFound,
+            };
+        }
+
+        // 1c. Short alias: `<alias>.rvisor.internal`.
+        // `mesh` is a reserved label and may not be used as an alias.
+        if rest == "mesh" {
+            return InternalLookup::NotFound;
+        }
+        // Collect candidates across the home network and every mesh the asker holds, each
+        // filtered by its existing reachability rule. Answer only if all hits name one job;
+        // if they name different jobs, answer NXDOMAIN and report ambiguity.
+        let mut candidate: Option<JobId> = self
+            .aliases
+            .resolve_alias(tenant_id, environment_id, network_id, rest)
+            .filter(|&id| {
+                matches!(
+                    resolve_sandbox_network(id),
+                    Some((dst_tenant, dst_env, dst_net, _))
+                        if dst_tenant == tenant_id
+                            && dst_env == environment_id
+                            && dst_net == network_id
+                )
+            });
+
+        for mesh_id in mesh_ids.iter() {
+            let hit = self
+                .aliases
+                .resolve_alias(tenant_id, environment_id, mesh_id, rest)
+                .filter(|&id| {
+                    matches!(
+                        resolve_sandbox_network(id),
+                        Some((dst_tenant, dst_env, _, dst_meshes))
+                            if dst_tenant == tenant_id
+                                && dst_env == environment_id
+                                && dst_meshes.contains(mesh_id)
+                    )
+                });
+            if let Some(id) = hit {
+                match candidate {
+                    None => candidate = Some(id),
+                    Some(prev) if prev == id => {}
+                    Some(_) => return InternalLookup::AmbiguousAlias,
+                }
+            }
+        }
+
+        match candidate {
+            Some(id) => InternalLookup::Resolved(id),
+            None => InternalLookup::NotFound,
+        }
+    }
+
     /// Process a raw DNS query wire message on behalf of a sandbox.
     ///
     /// `resolve_sandbox_network` maps an internal `JobId` to its
     /// `(tenant_id, environment_id, network_id, mesh_ids)` so neither
-    /// `<shard>-<seq>.rvisor.internal` nor `<alias>.rvisor.internal` resolves
-    /// to a target the asker could not reach by the rule that granted the name.
+    /// `<shard>-<seq>.rvisor.internal`, `<alias>.<mesh>.mesh.rvisor.internal`, nor
+    /// `<alias>.rvisor.internal` resolves to a target the asker could not reach by the rule
+    /// that granted the name.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_query<F>(
         &self,
@@ -801,6 +955,7 @@ impl<'a> DnsProxy<'a> {
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
+        mesh_names: &MeshNames,
         policy: &EgressPolicy,
         now_ms: u64,
         resolve_sandbox_network: F,
@@ -812,6 +967,7 @@ impl<'a> DnsProxy<'a> {
             return DnsProxyOutcome {
                 response_wire: build_error_response(0, None, RCODE_FORMERR),
                 learned_allowances: Vec::new(),
+                ambiguous_alias: false,
             };
         };
 
@@ -819,6 +975,7 @@ impl<'a> DnsProxy<'a> {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, None, RCODE_FORMERR),
                 learned_allowances: Vec::new(),
+                ambiguous_alias: false,
             };
         };
 
@@ -826,51 +983,20 @@ impl<'a> DnsProxy<'a> {
 
         // 1. Internal `.rvisor.internal` resolution.
         let suffix_dot = format!(".{INTERNAL_DNS_SUFFIX}");
-        if let Some(label) = qname.strip_suffix(&suffix_dot) {
-            let target_id = if let Some(id) = parse_job_id_label(label) {
-                match resolve_sandbox_network(id) {
-                    Some((dst_tenant, dst_env, dst_net, dst_meshes))
-                        if dst_net == network_id
-                            || policy.allows_cross_network(dst_net)
-                            || (dst_tenant == tenant_id
-                                && dst_env == environment_id
-                                && mesh_ids.first_shared(&dst_meshes).is_some()) =>
-                    {
-                        Some(id)
-                    }
-                    _ => None,
-                }
-            } else {
-                self.aliases
-                    .resolve_alias(tenant_id, environment_id, network_id, label)
-                    .filter(|&id| {
-                        matches!(
-                            resolve_sandbox_network(id),
-                            Some((dst_tenant, dst_env, dst_net, _))
-                                if dst_tenant == tenant_id
-                                    && dst_env == environment_id
-                                    && dst_net == network_id
-                        )
-                    })
-                    .or_else(|| {
-                        mesh_ids.iter().find_map(|mesh_id| {
-                            self.aliases
-                                .resolve_alias(tenant_id, environment_id, mesh_id, label)
-                                .filter(|&id| {
-                                    matches!(
-                                        resolve_sandbox_network(id),
-                                        Some((dst_tenant, dst_env, _, dst_meshes))
-                                            if dst_tenant == tenant_id
-                                                && dst_env == environment_id
-                                                && dst_meshes.contains(mesh_id)
-                                    )
-                                })
-                        })
-                    })
-            };
+        if let Some(rest) = qname.strip_suffix(&suffix_dot) {
+            let lookup = self.resolve_internal(
+                rest,
+                tenant_id,
+                environment_id,
+                network_id,
+                mesh_ids,
+                mesh_names,
+                policy,
+                &resolve_sandbox_network,
+            );
 
-            return match target_id {
-                Some(id) => {
+            return match lookup {
+                InternalLookup::Resolved(id) => {
                     let ip6 = self.address_config.sandbox_ipv6(id);
                     let mut answers = Vec::new();
                     if question.qtype == DNS_TYPE_AAAA || question.qtype == DNS_TYPE_ANY {
@@ -893,11 +1019,13 @@ impl<'a> DnsProxy<'a> {
                     DnsProxyOutcome {
                         response_wire: resp.encode(),
                         learned_allowances: Vec::new(),
+                        ambiguous_alias: false,
                     }
                 }
-                None => DnsProxyOutcome {
+                InternalLookup::NotFound | InternalLookup::AmbiguousAlias => DnsProxyOutcome {
                     response_wire: build_error_response(req.id, Some(question), RCODE_NXDOMAIN),
                     learned_allowances: Vec::new(),
+                    ambiguous_alias: matches!(lookup, InternalLookup::AmbiguousAlias),
                 },
             };
         }
@@ -908,6 +1036,7 @@ impl<'a> DnsProxy<'a> {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, Some(question), RCODE_REFUSED),
                 learned_allowances: Vec::new(),
+                ambiguous_alias: false,
             };
         }
         if !has_domain_rules
@@ -917,6 +1046,7 @@ impl<'a> DnsProxy<'a> {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, Some(question), RCODE_REFUSED),
                 learned_allowances: Vec::new(),
+                ambiguous_alias: false,
             };
         }
 
@@ -941,6 +1071,7 @@ impl<'a> DnsProxy<'a> {
                 return DnsProxyOutcome {
                     response_wire: build_error_response(req.id, Some(question), RCODE_SERVFAIL),
                     learned_allowances: Vec::new(),
+                    ambiguous_alias: false,
                 };
             }
         };
@@ -949,6 +1080,7 @@ impl<'a> DnsProxy<'a> {
             return DnsProxyOutcome {
                 response_wire: build_error_response(req.id, Some(question), RCODE_SERVFAIL),
                 learned_allowances: Vec::new(),
+                ambiguous_alias: false,
             };
         };
 
@@ -970,6 +1102,7 @@ impl<'a> DnsProxy<'a> {
         DnsProxyOutcome {
             response_wire: resp.encode(),
             learned_allowances,
+            ambiguous_alias: false,
         }
     }
 }
@@ -1072,6 +1205,17 @@ struct TcpDnsSession {
     rx_buf: Vec<u8>,
 }
 
+/// Result of processing one inbound TCP/53 packet through [`TcpDnsTable`].
+#[derive(Clone, Debug, Default)]
+pub struct TcpDnsOutcome {
+    /// Response IP packets to enqueue back to the sandbox.
+    pub replies: Vec<Vec<u8>>,
+    /// Newly learned `(dst_ip, domain, expires_at_ms)` allowances.
+    pub learned_allowances: Vec<LearnedAllowance>,
+    /// Number of queries in this packet that hit an ambiguous internal short alias.
+    pub ambiguous_aliases: u64,
+}
+
 /// Lightweight per-sandbox TCP/53 responder so guests using TCP DNS (RFC 1035 §4.2.2
 /// 2-byte length-prefixed queries) talk directly to the switch's [`DnsProxy`].
 #[derive(Default)]
@@ -1088,8 +1232,8 @@ impl TcpDnsTable {
         }
     }
 
-    /// Handle one inbound TCP/53 IP packet from a sandbox and return response IP packet(s)
-    /// plus any newly learned allowances.
+    /// Handle one inbound TCP/53 IP packet from a sandbox and return response IP packet(s),
+    /// newly learned allowances, and ambiguous-alias query count.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_tcp_packet<F>(
         &mut self,
@@ -1100,10 +1244,11 @@ impl TcpDnsTable {
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
+        mesh_names: &MeshNames,
         policy: &EgressPolicy,
         now_ms: u64,
         resolve_sandbox_network: F,
-    ) -> (Vec<Vec<u8>>, Vec<LearnedAllowance>)
+    ) -> TcpDnsOutcome
     where
         F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
     {
@@ -1117,7 +1262,7 @@ impl TcpDnsTable {
             ..
         } = parsed.transport
         else {
-            return (Vec::new(), Vec::new());
+            return TcpDnsOutcome::default();
         };
 
         let key = TcpDnsKey {
@@ -1128,7 +1273,7 @@ impl TcpDnsTable {
 
         if (flags & tcp_flags::RST) != 0 {
             self.sessions.remove(&key);
-            return (Vec::new(), Vec::new());
+            return TcpDnsOutcome::default();
         }
 
         if (flags & tcp_flags::SYN) != 0 {
@@ -1153,15 +1298,20 @@ impl TcpDnsTable {
                 tcp_flags::SYN | tcp_flags::ACK,
                 &[],
             );
-            return (vec![syn_ack], Vec::new());
+            return TcpDnsOutcome {
+                replies: vec![syn_ack],
+                learned_allowances: Vec::new(),
+                ambiguous_aliases: 0,
+            };
         }
 
         let Some(sess) = self.sessions.get_mut(&key) else {
-            return (Vec::new(), Vec::new());
+            return TcpDnsOutcome::default();
         };
 
         let mut replies = Vec::new();
         let mut all_learned = Vec::new();
+        let mut ambiguous_aliases = 0u64;
 
         if payload_len > 0 {
             let data = &raw_pkt[payload_offset..payload_offset + payload_len];
@@ -1186,11 +1336,13 @@ impl TcpDnsTable {
                     environment_id,
                     network_id,
                     mesh_ids,
+                    mesh_names,
                     policy,
                     now_ms,
                     &resolve_sandbox_network,
                 );
                 all_learned.extend(outcome.learned_allowances);
+                ambiguous_aliases += u64::from(outcome.ambiguous_alias);
 
                 let mut tcp_payload = Vec::with_capacity(2 + outcome.response_wire.len());
                 tcp_payload.extend_from_slice(&(outcome.response_wire.len() as u16).to_be_bytes());
@@ -1227,7 +1379,11 @@ impl TcpDnsTable {
             self.sessions.remove(&key);
         }
 
-        (replies, all_learned)
+        TcpDnsOutcome {
+            replies,
+            learned_allowances: all_learned,
+            ambiguous_aliases,
+        }
     }
 }
 
@@ -1342,18 +1498,39 @@ mod tests {
 
         // Tenant 1 resolves its own alias "api.rvisor.internal" -> sb_a's IPv6!
         let q = build_dns_query(1, "api.rvisor.internal", DNS_TYPE_AAAA);
-        let out = proxy.handle_query(&q, 1, 0, 10, MeshSet::EMPTY, &policy, 1000, resolve);
+        let out = proxy.handle_query(
+            &q,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            resolve,
+        );
         let resp = DnsMessage::parse(&out.response_wire).unwrap();
         assert_eq!(resp.rcode(), RCODE_NOERROR);
+        assert!(!out.ambiguous_alias);
         assert_eq!(resp.answers.len(), 1);
         assert_eq!(resp.answers[0].rdata, addr_cfg.sandbox_ipv6(sb_a).octets());
 
         // Tenant 1 resolves sb_b by ID -> different network -> NXDOMAIN (no oracle)!
         let q_cross = build_dns_query(2, "2-99.rvisor.internal", DNS_TYPE_AAAA);
-        let out_cross =
-            proxy.handle_query(&q_cross, 1, 0, 10, MeshSet::EMPTY, &policy, 1000, resolve);
+        let out_cross = proxy.handle_query(
+            &q_cross,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            resolve,
+        );
         let resp_cross = DnsMessage::parse(&out_cross.response_wire).unwrap();
         assert_eq!(resp_cross.rcode(), RCODE_NXDOMAIN);
+        assert!(!out_cross.ambiguous_alias);
         assert!(resp_cross.answers.is_empty());
     }
 
@@ -1382,7 +1559,13 @@ mod tests {
         };
         let policy = EgressPolicy::deny_all();
         let meshes_ab = MeshSet::new(&[mesh_a, mesh_b]).unwrap();
+        let names_ab =
+            MeshNames::validate_for(meshes_ab, &[Some("alpha".into()), Some("beta".into())])
+                .unwrap();
         let meshes_ba = MeshSet::new(&[mesh_b, mesh_a]).unwrap();
+        let names_ba =
+            MeshNames::validate_for(meshes_ba, &[Some("beta".into()), Some("alpha".into())])
+                .unwrap();
         let resolve = |id| {
             if id == sb_home {
                 Some((1, 0, 10, MeshSet::EMPTY))
@@ -1395,45 +1578,137 @@ mod tests {
             }
         };
 
-        // Home network alias wins over mesh alias.
-        let q = build_dns_query(1, "svc.rvisor.internal", DNS_TYPE_AAAA);
-        let out = proxy.handle_query(&q, 1, 0, 10, meshes_ab, &policy, 1000, resolve);
-        let resp = DnsMessage::parse(&out.response_wire).unwrap();
-        assert_eq!(resp.rcode(), RCODE_NOERROR);
-        assert_eq!(
-            resp.answers[0].rdata,
-            addr_cfg.sandbox_ipv6(sb_home).octets()
+        let unknown_name = "unknown.rvisor.internal";
+        let q_unknown = build_dns_query(4, unknown_name, DNS_TYPE_AAAA);
+        let out_unknown = proxy.handle_query(
+            &q_unknown, 1, 0, 10, meshes_ab, &names_ab, &policy, 1000, resolve,
         );
+        let resp_unknown = DnsMessage::parse(&out_unknown.response_wire).unwrap();
+        assert_eq!(resp_unknown.rcode(), RCODE_NXDOMAIN);
+        assert!(resp_unknown.answers.is_empty());
+        assert!(!out_unknown.ambiguous_alias);
 
-        // Mesh alias follows asker's mesh order (first hit wins).
-        let q_m = build_dns_query(2, "mesh-svc.rvisor.internal", DNS_TYPE_AAAA);
-        let out_ab = proxy.handle_query(&q_m, 1, 0, 10, meshes_ab, &policy, 1000, resolve);
-        let resp_ab = DnsMessage::parse(&out_ab.response_wire).unwrap();
-        assert_eq!(resp_ab.rcode(), RCODE_NOERROR);
+        // Home network alias and mesh alias naming different jobs -> ambiguous NXDOMAIN
+        // (byte-identical to unknown name), while qualified mesh name answers the mesh target.
+        let q = build_dns_query(1, "svc.rvisor.internal", DNS_TYPE_AAAA);
+        let out = proxy.handle_query(&q, 1, 0, 10, meshes_ab, &names_ab, &policy, 1000, resolve);
+        assert!(out.ambiguous_alias);
+        assert_same_negative_dns_reply(
+            "svc.rvisor.internal",
+            &out.response_wire,
+            unknown_name,
+            &out_unknown.response_wire,
+        );
+        let q_svc_alpha = build_dns_query(11, "svc.alpha.mesh.rvisor.internal", DNS_TYPE_AAAA);
+        let out_svc_alpha = proxy.handle_query(
+            &q_svc_alpha,
+            1,
+            0,
+            10,
+            meshes_ab,
+            &names_ab,
+            &policy,
+            1000,
+            resolve,
+        );
+        assert!(!out_svc_alpha.ambiguous_alias);
+        let resp_svc_alpha = DnsMessage::parse(&out_svc_alpha.response_wire).unwrap();
+        assert_eq!(resp_svc_alpha.rcode(), RCODE_NOERROR);
         assert_eq!(
-            resp_ab.answers[0].rdata,
+            resp_svc_alpha.answers[0].rdata,
             addr_cfg.sandbox_ipv6(sb_ma).octets()
         );
 
-        let out_ba = proxy.handle_query(&q_m, 1, 0, 10, meshes_ba, &policy, 1000, resolve);
-        let resp_ba = DnsMessage::parse(&out_ba.response_wire).unwrap();
-        assert_eq!(resp_ba.rcode(), RCODE_NOERROR);
+        // Same alias in two meshes naming different jobs -> ambiguous NXDOMAIN regardless of
+        // mesh declaration order; qualified names disambiguate each target.
+        let q_m = build_dns_query(2, "mesh-svc.rvisor.internal", DNS_TYPE_AAAA);
+        let out_ab =
+            proxy.handle_query(&q_m, 1, 0, 10, meshes_ab, &names_ab, &policy, 1000, resolve);
+        assert!(out_ab.ambiguous_alias);
+        assert_same_negative_dns_reply(
+            "mesh-svc.rvisor.internal",
+            &out_ab.response_wire,
+            unknown_name,
+            &out_unknown.response_wire,
+        );
+
+        let out_ba =
+            proxy.handle_query(&q_m, 1, 0, 10, meshes_ba, &names_ba, &policy, 1000, resolve);
+        assert!(out_ba.ambiguous_alias);
+        assert_same_negative_dns_reply(
+            "mesh-svc.rvisor.internal",
+            &out_ba.response_wire,
+            unknown_name,
+            &out_unknown.response_wire,
+        );
+
+        let q_m_alpha = build_dns_query(12, "mesh-svc.alpha.mesh.rvisor.internal", DNS_TYPE_AAAA);
+        let out_m_alpha = proxy.handle_query(
+            &q_m_alpha, 1, 0, 10, meshes_ba, &names_ba, &policy, 1000, resolve,
+        );
+        assert!(!out_m_alpha.ambiguous_alias);
+        let resp_m_alpha = DnsMessage::parse(&out_m_alpha.response_wire).unwrap();
+        assert_eq!(resp_m_alpha.rcode(), RCODE_NOERROR);
         assert_eq!(
-            resp_ba.answers[0].rdata,
+            resp_m_alpha.answers[0].rdata,
+            addr_cfg.sandbox_ipv6(sb_ma).octets()
+        );
+
+        let q_m_beta = build_dns_query(13, "mesh-svc.beta.mesh.rvisor.internal", DNS_TYPE_AAAA);
+        let out_m_beta = proxy.handle_query(
+            &q_m_beta, 1, 0, 10, meshes_ab, &names_ab, &policy, 1000, resolve,
+        );
+        assert!(!out_m_beta.ambiguous_alias);
+        let resp_m_beta = DnsMessage::parse(&out_m_beta.response_wire).unwrap();
+        assert_eq!(resp_m_beta.rcode(), RCODE_NOERROR);
+        assert_eq!(
+            resp_m_beta.answers[0].rdata,
             addr_cfg.sandbox_ipv6(sb_mb).octets()
         );
 
-        // Non-member gets NXDOMAIN for mesh alias.
-        let out_none = proxy.handle_query(&q_m, 1, 0, 10, MeshSet::EMPTY, &policy, 1000, resolve);
+        // Non-member gets NXDOMAIN (not ambiguous) for both short and qualified mesh aliases.
+        let out_none = proxy.handle_query(
+            &q_m,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            resolve,
+        );
+        assert!(!out_none.ambiguous_alias);
         assert_eq!(
             DnsMessage::parse(&out_none.response_wire).unwrap().rcode(),
             RCODE_NXDOMAIN
+        );
+        let out_none_qual = proxy.handle_query(
+            &q_m_alpha,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            resolve,
+        );
+        assert!(!out_none_qual.ambiguous_alias);
+        assert_same_negative_dns_reply(
+            "mesh-svc.alpha.mesh.rvisor.internal",
+            &out_none_qual.response_wire,
+            unknown_name,
+            &out_unknown.response_wire,
         );
 
         // Job-id resolves across different home networks when a mesh is shared in the same tenant
         // and environment.
         let q_id = build_dns_query(3, "1-30.rvisor.internal", DNS_TYPE_AAAA);
-        let out_id = proxy.handle_query(&q_id, 1, 0, 10, meshes_ab, &policy, 1000, resolve);
+        let out_id = proxy.handle_query(
+            &q_id, 1, 0, 10, meshes_ab, &names_ab, &policy, 1000, resolve,
+        );
+        assert!(!out_id.ambiguous_alias);
         let resp_id = DnsMessage::parse(&out_id.response_wire).unwrap();
         assert_eq!(resp_id.rcode(), RCODE_NOERROR);
         assert_eq!(
@@ -1442,33 +1717,29 @@ mod tests {
         );
 
         // Same mesh id in another tenant gets the same negative answer as an unknown name.
-        let q_unknown = build_dns_query(4, "unknown.rvisor.internal", DNS_TYPE_AAAA);
-        let out_unknown =
-            proxy.handle_query(&q_unknown, 1, 0, 10, meshes_ab, &policy, 1000, resolve);
-        let resp_unknown = DnsMessage::parse(&out_unknown.response_wire).unwrap();
-        assert_eq!(resp_unknown.rcode(), RCODE_NXDOMAIN);
-        assert!(resp_unknown.answers.is_empty());
-
         let out_other_tenant =
-            proxy.handle_query(&q_id, 1, 0, 10, meshes_ab, &policy, 1000, |id| {
+            proxy.handle_query(&q_id, 1, 0, 10, meshes_ab, &names_ab, &policy, 1000, |id| {
                 if id == sb_mb {
                     Some((2, 0, 99, MeshSet::new(&[mesh_b]).unwrap()))
                 } else {
                     None
                 }
             });
+        assert!(!out_other_tenant.ambiguous_alias);
         let resp_other_tenant = DnsMessage::parse(&out_other_tenant.response_wire).unwrap();
         assert_eq!(resp_other_tenant.rcode(), resp_unknown.rcode());
         assert_eq!(resp_other_tenant.answers.len(), resp_unknown.answers.len());
 
         // Same tenant and mesh id in another environment also gets NXDOMAIN.
-        let out_other_env = proxy.handle_query(&q_id, 1, 1, 10, meshes_ab, &policy, 1000, |id| {
-            if id == sb_mb {
-                Some((1, 2, 99, MeshSet::new(&[mesh_b]).unwrap()))
-            } else {
-                None
-            }
-        });
+        let out_other_env =
+            proxy.handle_query(&q_id, 1, 1, 10, meshes_ab, &names_ab, &policy, 1000, |id| {
+                if id == sb_mb {
+                    Some((1, 2, 99, MeshSet::new(&[mesh_b]).unwrap()))
+                } else {
+                    None
+                }
+            });
+        assert!(!out_other_env.ambiguous_alias);
         let resp_other_env = DnsMessage::parse(&out_other_env.response_wire).unwrap();
         assert_eq!(resp_other_env.rcode(), resp_unknown.rcode());
         assert_eq!(resp_other_env.answers.len(), resp_unknown.answers.len());
@@ -1476,14 +1747,24 @@ mod tests {
         // Mesh alias registered under another tenant is not resolved by tenant 1.
         aliases.set_alias(2, 0, mesh_b, "other-tenant-svc", sb_mb);
         let q_other_alias = build_dns_query(5, "other-tenant-svc.rvisor.internal", DNS_TYPE_AAAA);
-        let out_other_alias =
-            proxy.handle_query(&q_other_alias, 1, 0, 10, meshes_ab, &policy, 1000, |id| {
+        let out_other_alias = proxy.handle_query(
+            &q_other_alias,
+            1,
+            0,
+            10,
+            meshes_ab,
+            &names_ab,
+            &policy,
+            1000,
+            |id| {
                 if id == sb_mb {
                     Some((2, 0, 99, MeshSet::new(&[mesh_b]).unwrap()))
                 } else {
                     None
                 }
-            });
+            },
+        );
+        assert!(!out_other_alias.ambiguous_alias);
         let resp_other_alias = DnsMessage::parse(&out_other_alias.response_wire).unwrap();
         assert_eq!(resp_other_alias.rcode(), resp_unknown.rcode());
         assert_eq!(resp_other_alias.answers.len(), resp_unknown.answers.len());
@@ -1497,6 +1778,7 @@ mod tests {
             1,
             10,
             meshes_ab,
+            &names_ab,
             &policy,
             1000,
             |id| {
@@ -1507,6 +1789,7 @@ mod tests {
                 }
             },
         );
+        assert!(!out_other_env_alias.ambiguous_alias);
         let resp_other_env_alias = DnsMessage::parse(&out_other_env_alias.response_wire).unwrap();
         assert_eq!(resp_other_env_alias.rcode(), resp_unknown.rcode());
         assert_eq!(
@@ -1575,6 +1858,7 @@ mod tests {
             7,
             10,
             meshes_12,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1588,6 +1872,7 @@ mod tests {
             7,
             10,
             meshes_12,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1607,6 +1892,7 @@ mod tests {
             7,
             10,
             meshes_12,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1626,6 +1912,7 @@ mod tests {
             7,
             10,
             meshes_12,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1645,6 +1932,7 @@ mod tests {
             7,
             10,
             meshes_12,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1664,6 +1952,7 @@ mod tests {
             7,
             10,
             meshes_12,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1682,10 +1971,12 @@ mod tests {
             7,
             10,
             meshes_12,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
         );
+        assert!(!fallback_out.ambiguous_alias);
         let fallback_resp = DnsMessage::parse(&fallback_out.response_wire).unwrap();
         assert_eq!(fallback_resp.rcode(), RCODE_NOERROR);
         assert_eq!(fallback_resp.answers.len(), 1);
@@ -1751,6 +2042,7 @@ mod tests {
             5,
             10,
             set_m1,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1763,6 +2055,7 @@ mod tests {
             5,
             10,
             set_m1,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
@@ -1788,6 +2081,7 @@ mod tests {
                 5,
                 10,
                 set_m1,
+                &MeshNames::EMPTY,
                 &policy,
                 1000,
                 resolve,
@@ -1807,10 +2101,12 @@ mod tests {
             5,
             10,
             set_m1,
+            &MeshNames::EMPTY,
             &policy,
             1000,
             resolve,
         );
+        assert!(!fallthrough_out.ambiguous_alias);
         let fallthrough_resp = DnsMessage::parse(&fallthrough_out.response_wire).unwrap();
         assert_eq!(fallthrough_resp.rcode(), RCODE_NOERROR);
         assert_eq!(fallthrough_resp.answers.len(), 1);
@@ -1860,15 +2156,34 @@ mod tests {
 
         // Query HTTPS record -> ECH param (key=5) must be stripped while ALPN/IPv4Hint survive!
         let q_https = build_dns_query(10, "api.example.com", DNS_TYPE_HTTPS);
-        let out_https =
-            proxy.handle_query(&q_https, 1, 0, 10, MeshSet::EMPTY, &policy, 1000, |_| None);
+        let out_https = proxy.handle_query(
+            &q_https,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
         let resp_https = DnsMessage::parse(&out_https.response_wire).unwrap();
         assert_eq!(resp_https.answers.len(), 1);
         assert!(!svcb_rdata_has_ech(&resp_https.answers[0].rdata));
 
         // Query A record -> learns (93.184.216.34, "api.example.com", expiry) and advertises EDNS0 1232!
         let q_a = build_dns_query(11, "api.example.com", DNS_TYPE_A);
-        let out_a = proxy.handle_query(&q_a, 1, 0, 10, MeshSet::EMPTY, &policy, 1000, |_| None);
+        let out_a = proxy.handle_query(
+            &q_a,
+            1,
+            0,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
         assert_eq!(out_a.learned_allowances.len(), 1);
         assert_eq!(out_a.learned_allowances[0].dst_ip, IpAddr::V4(ip));
         assert_eq!(out_a.learned_allowances[0].domain, "api.example.com");
@@ -1879,6 +2194,705 @@ mod tests {
                 .iter()
                 .all(|&sz| sz == EDNS0_UDP_PAYLOAD_SIZE)
         );
+    }
+
+    fn build_raw_dns_query_labels(id: u16, raw_labels: &[&[u8]], qtype: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+        out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        for label in raw_labels {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label);
+        }
+        out.push(0);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn qualified_mesh_dns_resolution_and_refusals() {
+        use crate::location::MESH_ID_BIT;
+
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let upstream = MockUpstreamResolver::new();
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::deny_all();
+
+        let mesh_a = MESH_ID_BIT | 0x101;
+        let mesh_b = MESH_ID_BIT | 0x102;
+        let mesh_unnamed = MESH_ID_BIT | 0x103;
+        let asker_meshes = MeshSet::new(&[mesh_a, mesh_b, mesh_unnamed]).unwrap();
+        let asker_names = MeshNames::validate_for(
+            asker_meshes,
+            &[Some("Backend".into()), Some("cache".into()), None],
+        )
+        .unwrap();
+
+        let sb_a = JobId::new(1, 30);
+        let sb_b = JobId::new(1, 31);
+        let sb_unnamed = JobId::new(1, 32);
+        let sb_wrong_tenant = JobId::new(1, 33);
+        let sb_wrong_env = JobId::new(1, 34);
+        let sb_not_member = JobId::new(1, 35);
+
+        aliases.set_alias(1, 4, mesh_a, "db", sb_a);
+        aliases.set_alias(1, 4, mesh_b, "only-cache", sb_b);
+        aliases.set_alias(1, 4, mesh_unnamed, "bare", sb_unnamed);
+        // Even if a job-id-like string were stored in the directory, qualified lookup refuses it.
+        aliases.set_alias(1, 4, mesh_a, "1-30", sb_a);
+        aliases.set_alias(1, 4, mesh_a, "wrong-tenant", sb_wrong_tenant);
+        aliases.set_alias(1, 4, mesh_a, "wrong-env", sb_wrong_env);
+        aliases.set_alias(1, 4, mesh_a, "left-mesh", sb_not_member);
+
+        let resolve = |id| {
+            if id == sb_a {
+                Some((1, 4, 20, MeshSet::new(&[mesh_a]).unwrap()))
+            } else if id == sb_b {
+                Some((1, 4, 21, MeshSet::new(&[mesh_b]).unwrap()))
+            } else if id == sb_unnamed {
+                Some((1, 4, 22, MeshSet::new(&[mesh_unnamed]).unwrap()))
+            } else if id == sb_wrong_tenant {
+                Some((2, 4, 23, MeshSet::new(&[mesh_a]).unwrap()))
+            } else if id == sb_wrong_env {
+                Some((1, 9, 24, MeshSet::new(&[mesh_a]).unwrap()))
+            } else if id == sb_not_member {
+                Some((1, 4, 25, MeshSet::new(&[mesh_b]).unwrap()))
+            } else {
+                None
+            }
+        };
+
+        // Valid qualified name resolves, including raw uppercase/mixed-case wire labels.
+        for (txid, raw_labels) in [
+            (
+                1u16,
+                &[
+                    b"db".as_slice(),
+                    b"backend",
+                    b"mesh",
+                    b"rvisor",
+                    b"internal",
+                ][..],
+            ),
+            (
+                2,
+                &[
+                    b"DB".as_slice(),
+                    b"BACKEND",
+                    b"MESH",
+                    b"RVISOR",
+                    b"INTERNAL",
+                ][..],
+            ),
+            (
+                3,
+                &[
+                    b"Db".as_slice(),
+                    b"BaCkEnD",
+                    b"MeSh",
+                    b"RvIsOr",
+                    b"InTeRnAl",
+                ][..],
+            ),
+        ] {
+            let q = build_raw_dns_query_labels(txid, raw_labels, DNS_TYPE_AAAA);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                4,
+                10,
+                asker_meshes,
+                &asker_names,
+                &policy,
+                1000,
+                resolve,
+            );
+            assert!(!out.ambiguous_alias);
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.rcode(), RCODE_NOERROR);
+            assert_eq!(resp.answers.len(), 1);
+            assert_eq!(resp.answers[0].rdata, addr_cfg.sandbox_ipv6(sb_a).octets());
+        }
+
+        // Unnamed membership resolves by short alias, has no qualified form.
+        let q_bare = build_dns_query(4, "bare.rvisor.internal", DNS_TYPE_AAAA);
+        let out_bare = proxy.handle_query(
+            &q_bare,
+            1,
+            4,
+            10,
+            asker_meshes,
+            &asker_names,
+            &policy,
+            1000,
+            resolve,
+        );
+        assert_eq!(
+            DnsMessage::parse(&out_bare.response_wire).unwrap().answers[0].rdata,
+            addr_cfg.sandbox_ipv6(sb_unnamed).octets()
+        );
+
+        let unknown_name = "no-such-name.rvisor.internal";
+        let unknown_out = proxy.handle_query(
+            &build_dns_query(10, unknown_name, DNS_TYPE_AAAA),
+            1,
+            4,
+            10,
+            asker_meshes,
+            &asker_names,
+            &policy,
+            1000,
+            resolve,
+        );
+        assert!(!unknown_out.ambiguous_alias);
+
+        // Every malformed / unauthorized qualified name produces the exact same NXDOMAIN bytes.
+        let refused_names = [
+            "db.other-mesh.mesh.rvisor.internal",
+            "only-cache.backend.mesh.rvisor.internal",
+            "unknown.backend.mesh.rvisor.internal",
+            "wrong-tenant.backend.mesh.rvisor.internal",
+            "wrong-env.backend.mesh.rvisor.internal",
+            "left-mesh.backend.mesh.rvisor.internal",
+            "1-30.backend.mesh.rvisor.internal",
+            "backend.mesh.rvisor.internal",
+            "a.db.backend.mesh.rvisor.internal",
+            "db.backend.rvisor.internal",
+        ];
+        for (idx, name) in refused_names.iter().enumerate() {
+            let q = build_dns_query(20 + idx as u16, name, DNS_TYPE_AAAA);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                4,
+                10,
+                asker_meshes,
+                &asker_names,
+                &policy,
+                1000,
+                resolve,
+            );
+            assert!(
+                !out.ambiguous_alias,
+                "qualified refusal must not set ambiguous_alias: {name}"
+            );
+            assert_same_negative_dns_reply(
+                name,
+                &out.response_wire,
+                unknown_name,
+                &unknown_out.response_wire,
+            );
+        }
+
+        // Raw wire labels containing literal `.` bytes fail `decode_dns_name` with FORMERR.
+        for (txid, raw_labels) in [
+            (
+                40u16,
+                &[b".backend".as_slice(), b"mesh", b"rvisor", b"internal"][..],
+            ),
+            (
+                41,
+                &[b"db.".as_slice(), b"mesh", b"rvisor", b"internal"][..],
+            ),
+            (42, &[b".".as_slice(), b"mesh", b"rvisor", b"internal"][..]),
+        ] {
+            let q = build_raw_dns_query_labels(txid, raw_labels, DNS_TYPE_AAAA);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                4,
+                10,
+                asker_meshes,
+                &asker_names,
+                &policy,
+                1000,
+                resolve,
+            );
+            assert!(!out.ambiguous_alias);
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.rcode(), RCODE_FORMERR);
+            assert!(resp.answers.is_empty());
+        }
+    }
+
+    struct CountingAliasDirectory<'a> {
+        inner: &'a InMemoryAliasDirectory,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl<'a> CountingAliasDirectory<'a> {
+        fn new(inner: &'a InMemoryAliasDirectory) -> Self {
+            Self {
+                inner,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn reset(&self) {
+            self.calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl AliasDirectory for CountingAliasDirectory<'_> {
+        fn resolve_alias(
+            &self,
+            tenant_id: TenantId,
+            environment_id: u32,
+            network_id: u64,
+            alias: &str,
+        ) -> Option<JobId> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner
+                .resolve_alias(tenant_id, environment_id, network_id, alias)
+        }
+    }
+
+    #[test]
+    fn reserved_mesh_alias_is_refused_in_short_and_qualified_forms() {
+        use crate::location::MESH_ID_BIT;
+
+        let addr_cfg = AddressConfig::default();
+        let inner_aliases = InMemoryAliasDirectory::new();
+        let aliases = CountingAliasDirectory::new(&inner_aliases);
+        let upstream = MockUpstreamResolver::new();
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::deny_all();
+
+        let mesh_backend = MESH_ID_BIT | 0x301;
+        let mesh_named_mesh = MESH_ID_BIT | 0x302;
+        let asker_meshes = MeshSet::new(&[mesh_backend, mesh_named_mesh]).unwrap();
+        let asker_names =
+            MeshNames::validate_for(asker_meshes, &[Some("backend".into()), Some("mesh".into())])
+                .unwrap();
+
+        let sb_home = JobId::new(1, 50);
+        let sb_backend = JobId::new(1, 51);
+        let sb_mesh = JobId::new(1, 52);
+
+        // Register literal alias "mesh" in home network and both meshes, plus normal aliases.
+        inner_aliases.set_alias(1, 4, 10, "mesh", sb_home);
+        inner_aliases.set_alias(1, 4, mesh_backend, "mesh", sb_backend);
+        inner_aliases.set_alias(1, 4, mesh_named_mesh, "mesh", sb_mesh);
+        inner_aliases.set_alias(1, 4, 10, "home-svc", sb_home);
+        inner_aliases.set_alias(1, 4, mesh_backend, "db", sb_backend);
+        inner_aliases.set_alias(1, 4, mesh_named_mesh, "other", sb_mesh);
+
+        let resolve = |id| {
+            if id == sb_home {
+                Some((1, 4, 10, MeshSet::EMPTY))
+            } else if id == sb_backend {
+                Some((1, 4, 20, MeshSet::new(&[mesh_backend]).unwrap()))
+            } else if id == sb_mesh {
+                Some((1, 4, 21, MeshSet::new(&[mesh_named_mesh]).unwrap()))
+            } else {
+                None
+            }
+        };
+
+        let unknown_name = "no-such-name.rvisor.internal";
+        let unknown_out = proxy.handle_query(
+            &build_dns_query(1, unknown_name, DNS_TYPE_AAAA),
+            1,
+            4,
+            10,
+            asker_meshes,
+            &asker_names,
+            &policy,
+            1000,
+            resolve,
+        );
+        assert!(!unknown_out.ambiguous_alias);
+
+        // Reserved label `mesh` is refused before consulting the alias directory,
+        // returning byte-identical NXDOMAIN with ambiguous_alias == false.
+        aliases.reset();
+        for (idx, name) in [
+            "mesh.rvisor.internal",
+            "mesh.backend.mesh.rvisor.internal",
+            "mesh.mesh.mesh.rvisor.internal",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let q = build_dns_query(10 + idx as u16, name, DNS_TYPE_AAAA);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                4,
+                10,
+                asker_meshes,
+                &asker_names,
+                &policy,
+                1000,
+                resolve,
+            );
+            assert!(
+                !out.ambiguous_alias,
+                "reserved mesh alias must not be marked ambiguous: {name}"
+            );
+            assert_same_negative_dns_reply(
+                name,
+                &out.response_wire,
+                unknown_name,
+                &unknown_out.response_wire,
+            );
+        }
+        assert_eq!(
+            aliases.calls(),
+            0,
+            "reserved `mesh` alias must be refused before consulting the alias directory"
+        );
+
+        // Other entries in the alias directory still resolve normally.
+        for (idx, (name, expected)) in [
+            ("home-svc.rvisor.internal", sb_home),
+            ("db.rvisor.internal", sb_backend),
+            ("db.backend.mesh.rvisor.internal", sb_backend),
+            ("other.mesh.mesh.rvisor.internal", sb_mesh),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let q = build_dns_query(20 + idx as u16, name, DNS_TYPE_AAAA);
+            let out = proxy.handle_query(
+                &q,
+                1,
+                4,
+                10,
+                asker_meshes,
+                &asker_names,
+                &policy,
+                1000,
+                resolve,
+            );
+            assert!(!out.ambiguous_alias);
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.rcode(), RCODE_NOERROR);
+            assert_eq!(resp.answers.len(), 1);
+            assert_eq!(
+                resp.answers[0].rdata,
+                addr_cfg.sandbox_ipv6(*expected).octets()
+            );
+        }
+    }
+
+    fn encode_raw_labels(out: &mut Vec<u8>, raw_labels: &[&[u8]]) {
+        for label in raw_labels {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label);
+        }
+        out.push(0);
+    }
+
+    fn build_raw_dns_response_single_answer(
+        id: u16,
+        q_labels: &[&[u8]],
+        qtype: u16,
+        ans_owner_labels: &[&[u8]],
+        ans_rtype: u16,
+        ans_rdata: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&(0x8180u16 | RCODE_NOERROR).to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        out.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        encode_raw_labels(&mut out, q_labels);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        encode_raw_labels(&mut out, ans_owner_labels);
+        out.extend_from_slice(&ans_rtype.to_be_bytes());
+        out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        out.extend_from_slice(&(ans_rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(ans_rdata);
+        out
+    }
+
+    struct RawResponseUpstream {
+        response: Vec<u8>,
+    }
+
+    impl UpstreamResolver for RawResponseUpstream {
+        fn resolve(
+            &self,
+            _query_wire: &[u8],
+            _qname: &str,
+            _qtype: u16,
+        ) -> Result<Vec<u8>, DnsError> {
+            Ok(self.response.clone())
+        }
+    }
+
+    #[test]
+    fn dotted_wire_label_refused_in_queries_and_upstream_responses() {
+        use crate::location::MESH_ID_BIT;
+
+        let addr_cfg = AddressConfig::default();
+        let inner_aliases = InMemoryAliasDirectory::new();
+        let aliases = CountingAliasDirectory::new(&inner_aliases);
+        let upstream = MockUpstreamResolver::new();
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::allow_domains(["*.example.com"]);
+
+        let mesh_backend = MESH_ID_BIT | 0x401;
+        let asker_meshes = MeshSet::new(&[mesh_backend]).unwrap();
+        let asker_names = MeshNames::validate_for(asker_meshes, &[Some("backend".into())]).unwrap();
+        let sb_db = JobId::new(1, 60);
+        inner_aliases.set_alias(1, 4, mesh_backend, "db", sb_db);
+        upstream.add_a("api.example.com", Ipv4Addr::new(93, 184, 216, 34), 120);
+
+        let resolve =
+            |id| (id == sb_db).then_some((1, 4, 20, MeshSet::new(&[mesh_backend]).unwrap()));
+
+        // 1. Four-label wire name `[db.backend][mesh][rvisor][internal]` gets FORMERR and
+        // reaches neither the alias directory nor the upstream resolver.
+        let q_internal_dot = build_raw_dns_query_labels(
+            100,
+            &[b"db.backend".as_slice(), b"mesh", b"rvisor", b"internal"],
+            DNS_TYPE_AAAA,
+        );
+        assert!(matches!(
+            DnsMessage::parse(&q_internal_dot),
+            Err(DnsError::MalformedMessage(_))
+        ));
+        let out_internal = proxy.handle_query(
+            &q_internal_dot,
+            1,
+            4,
+            10,
+            asker_meshes,
+            &asker_names,
+            &policy,
+            1000,
+            resolve,
+        );
+        let resp_internal = DnsMessage::parse(&out_internal.response_wire).unwrap();
+        assert_eq!(resp_internal.rcode(), RCODE_FORMERR);
+        assert!(!out_internal.ambiguous_alias);
+        assert!(out_internal.learned_allowances.is_empty());
+        assert_eq!(aliases.calls(), 0);
+        assert!(upstream.observed_queries().is_empty());
+        assert!(upstream.observed_edns_sizes().is_empty());
+
+        // 2. External wire name with an embedded `.` in a label likewise gets FORMERR and
+        // reaches neither the alias directory nor the upstream resolver.
+        let q_ext_dot =
+            build_raw_dns_query_labels(101, &[b"api.example".as_slice(), b"com"], DNS_TYPE_A);
+        assert!(matches!(
+            DnsMessage::parse(&q_ext_dot),
+            Err(DnsError::MalformedMessage(_))
+        ));
+        let out_ext = proxy.handle_query(
+            &q_ext_dot,
+            1,
+            4,
+            10,
+            asker_meshes,
+            &asker_names,
+            &policy,
+            1000,
+            resolve,
+        );
+        let resp_ext = DnsMessage::parse(&out_ext.response_wire).unwrap();
+        assert_eq!(resp_ext.rcode(), RCODE_FORMERR);
+        assert!(!out_ext.ambiguous_alias);
+        assert!(out_ext.learned_allowances.is_empty());
+        assert_eq!(aliases.calls(), 0);
+        assert!(upstream.observed_queries().is_empty());
+        assert!(upstream.observed_edns_sizes().is_empty());
+
+        // 3. Upstream response whose answer owner name contains a dotted wire label must not
+        // panic and takes the existing malformed-upstream-response path (SERVFAIL, no allowances).
+        let bad_owner_wire = build_raw_dns_response_single_answer(
+            102,
+            &[b"api", b"example", b"com"],
+            DNS_TYPE_A,
+            &[b"api.example", b"com"],
+            DNS_TYPE_A,
+            &Ipv4Addr::new(93, 184, 216, 34).octets(),
+        );
+        assert!(matches!(
+            DnsMessage::parse(&bad_owner_wire),
+            Err(DnsError::MalformedMessage(_))
+        ));
+        let bad_owner_upstream = RawResponseUpstream {
+            response: bad_owner_wire,
+        };
+        let proxy_bad_owner = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &bad_owner_upstream,
+        };
+        let q_valid = build_dns_query(102, "api.example.com", DNS_TYPE_A);
+        let out_bad_owner = proxy_bad_owner.handle_query(
+            &q_valid,
+            1,
+            4,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
+        let resp_bad_owner = DnsMessage::parse(&out_bad_owner.response_wire).unwrap();
+        assert_eq!(resp_bad_owner.id, 102);
+        assert_eq!(resp_bad_owner.rcode(), RCODE_SERVFAIL);
+        assert!(resp_bad_owner.answers.is_empty());
+        assert!(out_bad_owner.learned_allowances.is_empty());
+        assert!(!out_bad_owner.ambiguous_alias);
+
+        // 4. Upstream response whose CNAME target contains a dotted wire label likewise takes
+        // the malformed-upstream-response path (SERVFAIL, no panic, no allowances).
+        let mut bad_cname_rdata = Vec::new();
+        encode_raw_labels(&mut bad_cname_rdata, &[b"cdn.example", b"com"]);
+        let bad_cname_wire = build_raw_dns_response_single_answer(
+            103,
+            &[b"api", b"example", b"com"],
+            DNS_TYPE_A,
+            &[b"api", b"example", b"com"],
+            DNS_TYPE_CNAME,
+            &bad_cname_rdata,
+        );
+        assert!(matches!(
+            DnsMessage::parse(&bad_cname_wire),
+            Err(DnsError::MalformedMessage(_))
+        ));
+        let bad_cname_upstream = RawResponseUpstream {
+            response: bad_cname_wire,
+        };
+        let proxy_bad_cname = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &bad_cname_upstream,
+        };
+        let q_valid_cname = build_dns_query(103, "api.example.com", DNS_TYPE_A);
+        let out_bad_cname = proxy_bad_cname.handle_query(
+            &q_valid_cname,
+            1,
+            4,
+            10,
+            MeshSet::EMPTY,
+            &MeshNames::EMPTY,
+            &policy,
+            1000,
+            |_| None,
+        );
+        let resp_bad_cname = DnsMessage::parse(&out_bad_cname.response_wire).unwrap();
+        assert_eq!(resp_bad_cname.id, 103);
+        assert_eq!(resp_bad_cname.rcode(), RCODE_SERVFAIL);
+        assert!(resp_bad_cname.answers.is_empty());
+        assert!(out_bad_cname.learned_allowances.is_empty());
+        assert!(!out_bad_cname.ambiguous_alias);
+    }
+
+    #[test]
+    fn short_alias_same_job_answers_and_reachability_clears_ambiguity() {
+        use crate::location::MESH_ID_BIT;
+
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let upstream = MockUpstreamResolver::new();
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::deny_all();
+
+        let mesh_a = MESH_ID_BIT | 0x201;
+        let mesh_b = MESH_ID_BIT | 0x202;
+        let asker_meshes = MeshSet::new(&[mesh_a, mesh_b]).unwrap();
+        let asker_names =
+            MeshNames::validate_for(asker_meshes, &[Some("a".into()), Some("b".into())]).unwrap();
+
+        let sb_shared = JobId::new(2, 1);
+        let sb_other_env = JobId::new(2, 2);
+        let sb_left_mesh = JobId::new(2, 3);
+        let sb_live_b = JobId::new(2, 4);
+
+        // Same job in both meshes.
+        aliases.set_alias(1, 3, mesh_a, "same-two-meshes", sb_shared);
+        aliases.set_alias(1, 3, mesh_b, "same-two-meshes", sb_shared);
+
+        // Same job in home network (10) and mesh_a.
+        aliases.set_alias(1, 3, 10, "same-home-and-mesh", sb_shared);
+        aliases.set_alias(1, 3, mesh_a, "same-home-and-mesh", sb_shared);
+
+        // Different jobs, but mesh_a target is in another environment -> mesh_b target wins.
+        aliases.set_alias(1, 3, mesh_a, "env-filtered", sb_other_env);
+        aliases.set_alias(1, 3, mesh_b, "env-filtered", sb_live_b);
+
+        // Different jobs, but mesh_a target left mesh_a -> mesh_b target wins.
+        aliases.set_alias(1, 3, mesh_a, "left-filtered", sb_left_mesh);
+        aliases.set_alias(1, 3, mesh_b, "left-filtered", sb_live_b);
+
+        let resolve = |id| {
+            if id == sb_shared {
+                Some((1, 3, 10, asker_meshes))
+            } else if id == sb_other_env {
+                Some((1, 99, 20, MeshSet::new(&[mesh_a]).unwrap()))
+            } else if id == sb_left_mesh {
+                Some((1, 3, 21, MeshSet::EMPTY))
+            } else if id == sb_live_b {
+                Some((1, 3, 22, MeshSet::new(&[mesh_b]).unwrap()))
+            } else {
+                None
+            }
+        };
+
+        for (txid, name, expected) in [
+            (1u16, "same-two-meshes.rvisor.internal", sb_shared),
+            (2, "same-home-and-mesh.rvisor.internal", sb_shared),
+            (3, "env-filtered.rvisor.internal", sb_live_b),
+            (4, "left-filtered.rvisor.internal", sb_live_b),
+        ] {
+            let out = proxy.handle_query(
+                &build_dns_query(txid, name, DNS_TYPE_AAAA),
+                1,
+                3,
+                10,
+                asker_meshes,
+                &asker_names,
+                &policy,
+                1000,
+                resolve,
+            );
+            assert!(!out.ambiguous_alias, "{name} should not be ambiguous");
+            let resp = DnsMessage::parse(&out.response_wire).unwrap();
+            assert_eq!(resp.rcode(), RCODE_NOERROR);
+            assert_eq!(resp.answers.len(), 1);
+            assert_eq!(
+                resp.answers[0].rdata,
+                addr_cfg.sandbox_ipv6(expected).octets()
+            );
+        }
     }
 
     #[test]
