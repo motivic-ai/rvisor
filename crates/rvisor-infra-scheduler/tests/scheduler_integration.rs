@@ -3797,7 +3797,7 @@ fn sandbox_exit_after_api_stop_and_manifest_delete_acks_without_resurrecting_man
 
         // API records M2 ownership and Moved exit (without result), then tenant deletes M2.
         shared_log
-            .record_manifest_owner(job_id, m2.digest)
+            .record_manifest_owner(job_id, m2.digest, 1)
             .expect("record M2 owner");
         let term = shared_log.ping().1;
         shared_log

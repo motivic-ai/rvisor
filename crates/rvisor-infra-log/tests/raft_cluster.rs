@@ -1538,7 +1538,7 @@ fn a_fresh_group_of_current_voters_refuses_a_learner_that_supports_less() {
         ref other => panic!("expected Created, got {other:?}"),
     };
     leader
-        .record_manifest_owner(job_id, [0xCD; 32])
+        .record_manifest_owner(job_id, [0xCD; 32], 1)
         .expect("an owner record on the group of four");
     let target = leader.commit_index();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1627,7 +1627,7 @@ fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
         ))
         .expect("place job");
     leader
-        .record_manifest_owner(job_id, [0xAB; 32])
+        .record_manifest_owner(job_id, [0xAB; 32], 1)
         .expect("owner record");
     let stop = ExitRecord {
         record_version: RECORD_VERSION,
@@ -1842,7 +1842,7 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
         .expect("place job 1");
     let before_owner = leader1.commit_index();
     leader1
-        .record_manifest_owner(job1, [0xAA; 32])
+        .record_manifest_owner(job1, [0xAA; 32], 1)
         .expect("record_manifest_owner on leader1");
     assert_eq!(
         leader1.commit_index(),
@@ -1929,7 +1929,7 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
         ))
         .expect("place job 2");
     leader2
-        .record_manifest_owner(job2, [0xBB; 32])
+        .record_manifest_owner(job2, [0xBB; 32], 1)
         .expect("record_manifest_owner on leader2 after failover");
     let stop2 = ExitRecord {
         record_version: RECORD_VERSION,
@@ -2159,7 +2159,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
 
     // Earlier live snapshot M1 recorded by API.
     leader
-        .record_manifest_owner(job_id, m1)
+        .record_manifest_owner(job_id, m1, 1)
         .expect("record live snapshot m1");
 
     // Stale epoch-1 Moved exit carrying a manifest is refused and does not record m_stale.
@@ -2225,7 +2225,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
 
     // A late live-snapshot owner record after exit records ownership without moving last_snapshot.
     leader
-        .record_manifest_owner(job_id, m_late)
+        .record_manifest_owner(job_id, m_late, 1)
         .expect("late record_manifest_owner after exit");
 
     let target_idx = leader.commit_index();
@@ -2362,7 +2362,9 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             1_000,
         ))
         .expect("place inc 1");
-    leader.record_manifest_owner(job_id, m1).expect("record m1");
+    leader
+        .record_manifest_owner(job_id, m1, 1)
+        .expect("record m1");
     leader
         .append_exit(ExitRecord {
             record_version: RECORD_VERSION,
@@ -2442,7 +2444,9 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             1_000,
         ))
         .expect("place inc 2");
-    leader.record_manifest_owner(job_id, m2).expect("record m2");
+    leader
+        .record_manifest_owner(job_id, m2, 2)
+        .expect("record m2");
     leader.compact(now_ms + 30).expect("compact");
 
     let idx_snap2 = leader.commit_index();

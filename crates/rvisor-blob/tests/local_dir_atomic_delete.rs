@@ -355,3 +355,25 @@ fn lock_files_and_leftover_temps_are_not_blobs() {
     reopened.put(&gone, b"gone").unwrap();
     assert_eq!(reopened.get(&gone).unwrap(), b"gone");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_stripe_lock_is_refused_and_its_target_is_not_created() {
+    let dir = TempDir::new("lock-link");
+    let id = LocalDirStore::open(dir.path().join("other"))
+        .unwrap()
+        .put_data(b"data")
+        .unwrap()
+        .0;
+    let store = LocalDirStore::open(dir.path().join("store")).unwrap();
+    let outside = dir.path().join("outside");
+    std::os::unix::fs::symlink(&outside, lock_path(store.root(), &id)).unwrap();
+
+    let err = store.put_data(b"data").unwrap_err();
+    assert!(
+        matches!(err, BlobError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "{err:?}"
+    );
+    assert!(!outside.exists());
+    assert!(store.head(&id).unwrap().is_none());
+}

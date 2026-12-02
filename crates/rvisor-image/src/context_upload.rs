@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
 use std::rc::Rc;
+#[cfg(test)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -96,9 +97,7 @@ pub const fn index_blob_id(digest: Digest) -> BlobId {
 /// Limits and ingest options governing context upload operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextUploadOptions {
-    /// Underlying image ingest options (`blob_cap`, `pack_small_files`, `small_file_threshold`,
-    /// `max_layer_uncompressed_bytes`, `max_layer_entries`, `max_total_uncompressed_bytes`,
-    /// `max_total_inodes`).
+    /// Image packing, spooling and input limits used when constructing the context image.
     pub ingest: IngestOptions,
     /// Maximum number of digests accepted by [`missing`].
     pub max_missing_digests: usize,
@@ -549,7 +548,13 @@ pub fn commit<S: BlobStore + ?Sized>(
     }
 
     let counting = CountingStore::new(store);
-    let res = build_and_finalize_context(&counting, prepared, implicit_dirs, &opts.ingest)?;
+    let res = build_and_finalize_context(
+        &counting,
+        TreeState::new(opts.ingest.max_total_inodes),
+        prepared,
+        implicit_dirs,
+        &opts.ingest,
+    )?;
     Ok(CommitResult::Committed {
         context_id: res.image_id,
         stats: res.stats,
@@ -588,10 +593,7 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
     };
 
     let counting = CountingStore::new(store);
-    let effective_pack_limit = opts
-        .ingest
-        .small_file_threshold
-        .min(opts.ingest.blob_cap.saturating_sub(1));
+    let mut tree = TreeState::new(opts.ingest.max_total_inodes);
 
     let mut prepared: BTreeMap<String, PreparedEntry> = BTreeMap::new();
     let mut entry_count = 0u64;
@@ -674,9 +676,8 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
                     &counting,
                     &mut entry,
                     declared_size,
-                    opts.ingest.pack_small_files,
-                    effective_pack_limit,
-                    opts.ingest.blob_cap,
+                    &mut tree,
+                    &opts.ingest,
                 )
                 .map_err(|e| match e {
                     ContextUploadError::Io(io_err) => map_tar_io(io_err),
@@ -787,7 +788,7 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
     io::copy(&mut remainder, &mut io::sink()).map_err(&map_tar_io)?;
 
     let implicit_dirs = collect_and_validate_parents(&prepared, opts.ingest.max_total_inodes)?;
-    let res = build_and_finalize_context(&counting, prepared, implicit_dirs, &opts.ingest)?;
+    let res = build_and_finalize_context(&counting, tree, prepared, implicit_dirs, &opts.ingest)?;
     Ok(TarContextResult {
         context_id: res.image_id,
         stats: res.stats,
@@ -989,6 +990,7 @@ fn collect_and_validate_parents(
 /// [`ingest_tar`].
 fn build_and_finalize_context<S: BlobStore + ?Sized>(
     store: &S,
+    mut tree: TreeState,
     mut prepared: BTreeMap<String, PreparedEntry>,
     implicit_dirs: BTreeSet<String>,
     opts: &IngestOptions,
@@ -997,7 +999,6 @@ fn build_and_finalize_context<S: BlobStore + ?Sized>(
         prepared.insert(dir, PreparedEntry::default_dir());
     }
 
-    let mut tree = TreeState::new(opts.max_total_inodes);
     let mut dir_nodes: HashMap<String, usize> = HashMap::new();
     dir_nodes.insert(String::new(), ROOT_NODE_IDX);
 
@@ -1233,14 +1234,11 @@ fn read_context_tar_file<S: BlobStore + ?Sized, R: Read>(
     store: &S,
     entry: &mut tar::Entry<'_, R>,
     declared_size: u64,
-    pack_small_files: bool,
-    effective_pack_limit: usize,
-    blob_cap: usize,
+    tree: &mut TreeState,
+    opts: &IngestOptions,
 ) -> Result<FileContent, ContextUploadError> {
-    if declared_size == 0 {
-        return Ok(FileContent::InMemory(Arc::new(Vec::new())));
-    }
-    if pack_small_files && declared_size <= effective_pack_limit as u64 {
+    let blob_cap = opts.blob_cap;
+    if declared_size <= opts.pack_limit() as u64 {
         let mut bytes = Vec::with_capacity((declared_size as usize).min(64 * 1024));
         entry
             .read_to_end(&mut bytes)
@@ -1251,7 +1249,7 @@ fn read_context_tar_file<S: BlobStore + ?Sized, R: Read>(
                 bytes.len()
             )));
         }
-        return Ok(FileContent::InMemory(Arc::new(bytes)));
+        return Ok(tree.keep_small(bytes.into(), opts)?);
     }
 
     let mut slices = Vec::new();
