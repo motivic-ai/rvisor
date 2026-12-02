@@ -242,7 +242,6 @@ fn runtime_from_byte(b: u8) -> Result<JobRuntime, EntryCodecError> {
     match b {
         0 => Ok(JobRuntime::Rvisor),
         1 => Ok(JobRuntime::Bare),
-        2 => Ok(JobRuntime::Vivid),
         other => Err(EntryCodecError(format!("unknown job runtime byte {other}"))),
     }
 }
@@ -1216,6 +1215,12 @@ mod tests {
     use crate::functions::{
         FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate,
     };
+
+    #[test]
+    fn stored_runtime_byte_of_the_reserved_vivid_runtime_is_refused() {
+        assert_eq!(runtime_from_byte(1).ok(), Some(JobRuntime::Bare));
+        assert!(runtime_from_byte(runtime_to_byte(JobRuntime::Vivid)).is_err());
+    }
 
     struct ToggleBacking {
         inner: MemoryFunctionBacking,

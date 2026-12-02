@@ -3297,8 +3297,9 @@ impl ResumeTarget {
     /// Only a job that ran under a warden has a snapshot to come back from.
     pub(crate) const fn resumable(&self) -> Result<(), &'static str> {
         match self.prev.runtime {
-            JobRuntime::Rvisor | JobRuntime::Vivid => Ok(()),
+            JobRuntime::Rvisor => Ok(()),
             JobRuntime::Bare => Err("a `bare` job has no snapshot: it cannot be resumed"),
+            JobRuntime::Vivid => Err("runtime `vivid` is reserved and not yet implemented"),
         }
     }
 

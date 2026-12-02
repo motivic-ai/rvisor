@@ -625,6 +625,8 @@ pub enum FeasibilityReject {
         required_mib: u64,
         free_mib: u64,
     },
+    /// The job's runtime is one no worker runs yet.
+    UnsupportedRuntime(JobRuntime),
 }
 
 /// Two-ledger capacity tracker for a single worker.
@@ -876,9 +878,9 @@ impl WorkerCapacityLedger {
             }
         }
 
-        // Exhaustive match touchpoint on runtime.
         match constraints.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare | JobRuntime::Vivid => Ok(snap),
+            JobRuntime::Rvisor | JobRuntime::Bare => Ok(snap),
+            JobRuntime::Vivid => Err(FeasibilityReject::UnsupportedRuntime(constraints.runtime)),
         }
     }
 

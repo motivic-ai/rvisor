@@ -3615,6 +3615,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reserved_vivid_runtime_is_refused_by_name() {
+        assert_eq!(parse_job_runtime("bare"), Ok(JobRuntime::Bare));
+        let reserved = parse_job_runtime("vivid").unwrap_err();
+        assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
+        assert_eq!(job_runtime_as_str(JobRuntime::Vivid), "vivid");
+    }
+
+    #[test]
     fn name_validation_enforces_dns_label_rules() {
         for good in ["a", "0", "infer", "my-func-1", &"a".repeat(63)] {
             assert!(validate_function_name(good).is_ok(), "expected ok: {good}");

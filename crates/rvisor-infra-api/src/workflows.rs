@@ -2068,6 +2068,8 @@ mod tests {
             assert_eq!(parse_workflow_runtime(s).unwrap(), rt);
         }
         assert!(parse_workflow_runtime("vm").is_err());
+        let reserved = parse_workflow_runtime("vivid").unwrap_err();
+        assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
     }
 
     #[test]

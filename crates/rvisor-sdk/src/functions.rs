@@ -33,7 +33,7 @@ pub fn validate_function_name(name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-/// Format a [`JobRuntime`] as its canonical API string (`"rvisor"` or `"bare"`).
+/// Format a [`JobRuntime`] as its canonical API string (`"rvisor"`, `"bare"` or `"vivid"`).
 pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
@@ -42,14 +42,17 @@ pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     }
 }
 
-/// Parse a [`JobRuntime`] from its canonical API string (`"rvisor"` or `"bare"`).
+/// Parse a [`JobRuntime`] from its canonical API string (`"rvisor"` or `"bare"`; `"vivid"` is
+/// reserved and refused by name).
 pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
     match raw.trim() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
-        "vivid" => Ok(JobRuntime::Vivid),
+        "vivid" => Err(Error::InvalidInput(
+            "runtime `vivid` is reserved and not yet implemented".to_owned(),
+        )),
         other => Err(Error::InvalidInput(format!(
-            "invalid `runtime` `{other}`: expected `rvisor`, `bare` or `vivid`"
+            "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         ))),
     }
 }
