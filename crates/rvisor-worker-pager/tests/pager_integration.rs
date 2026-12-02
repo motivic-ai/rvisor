@@ -2436,6 +2436,18 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     let raw_rvfb_id = hash_data(&raw_rvfb);
     store.put(&raw_rvfb_id, &raw_rvfb).unwrap();
 
+    // 1b. Raw blob whose content is a whole, valid frame of other bytes (no sidecar): a file a
+    //     guest wrote. Its id is the digest of these bytes, not of what the frame decodes to.
+    let (_, _, nested) = encode_framed(
+        BlobClass::Data,
+        &deterministic_bytes(64 * 1024, 0x55),
+        DEFAULT_LEAF_SIZE,
+        Codec::Lz4,
+    )
+    .unwrap();
+    let nested_id = hash_data(&nested);
+    store.put(&nested_id, &nested).unwrap();
+
     // 2. Genuine RVFB framed blob for truncated-range testing.
     let framed_plain = deterministic_bytes(256 * 1024, 0x44);
     let (framed_id, _, framed_bytes) = encode_framed(
@@ -2464,6 +2476,9 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     let res = client.resolve_blob(raw_rvfb_id, 0, 1024).unwrap();
     assert_eq!(res.total_len, raw_rvfb.len() as u64);
     assert_eq!(read_at_exact(&res.file, 0, raw_rvfb.len()), raw_rvfb);
+    let res = client.resolve_blob(nested_id, 0, 1024).unwrap();
+    assert_eq!(res.total_len, nested.len() as u64);
+    assert_eq!(read_at_exact(&res.file, 0, nested.len()), nested);
 
     // Truncated upstream framed range returns VerificationFailed (never panics).
     store.truncate_after_header.store(true, Ordering::Relaxed);
@@ -2506,6 +2521,9 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     let res2 = client2.resolve_blob(raw_rvfb_id, 0, 1024).unwrap();
     assert_eq!(res2.total_len, raw_rvfb.len() as u64);
     assert_eq!(read_at_exact(&res2.file, 0, raw_rvfb.len()), raw_rvfb);
+    let res2 = client2.resolve_blob(nested_id, 0, 1024).unwrap();
+    assert_eq!(res2.total_len, nested.len() as u64);
+    assert_eq!(read_at_exact(&res2.file, 0, nested.len()), nested);
 }
 
 #[test]

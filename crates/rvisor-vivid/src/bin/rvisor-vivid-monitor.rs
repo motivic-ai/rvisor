@@ -7,19 +7,29 @@
 
 use std::process::ExitCode;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() -> ExitCode {
-    x86_64_linux::main_impl()
+    linux::main_impl()
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() -> ExitCode {
-    eprintln!("rvisor-vivid-monitor: unsupported target (requires x86_64 Linux)");
+    eprintln!("rvisor-vivid-monitor: unsupported target (requires x86_64 or aarch64 Linux)");
     ExitCode::from(1)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod x86_64_linux {
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux {
+    use std::env::consts::ARCH;
     use std::ffi::OsString;
     use std::fmt::Write;
     use std::path::PathBuf;
@@ -30,9 +40,16 @@ mod x86_64_linux {
     use rvisor_vivid::monitor::{
         DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, probe_kvm, run_monitor,
     };
-    use rvisor_vivid::x86_64::boot::MAX_VCPUS;
-    use rvisor_vivid::x86_64::layout::{MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
     use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
+
+    #[cfg(target_arch = "aarch64")]
+    use rvisor_vivid::arm64::layout::{MAX_VCPUS, MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
+    #[cfg(target_arch = "x86_64")]
+    use rvisor_vivid::x86_64::layout::{MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
+    #[cfg(target_arch = "x86_64")]
+    const MAX_VCPUS: u32 = rvisor_vivid::x86_64::boot::MAX_VCPUS as u32;
+    const MIN_MEMORY_MIB: u64 = MIN_RAM_BYTES / (1024 * 1024);
+    const ALIGN_MIB: u64 = RAM_ALIGN / (1024 * 1024);
 
     enum Action {
         Help,
@@ -91,7 +108,7 @@ mod x86_64_linux {
 
     fn probe_line(view: Option<[u8; 32]>, userfaultfd: bool) -> String {
         let mut line = format!(
-            "kvm={} userfaultfd={} arch=x86_64",
+            "kvm={} userfaultfd={} arch={ARCH}",
             u8::from(view.is_some()),
             u8::from(userfaultfd)
         );
@@ -105,28 +122,28 @@ mod x86_64_linux {
         line
     }
 
-    fn usage_text() -> &'static str {
-        "\
+    fn usage_text() -> String {
+        format!("\
 Usage: rvisor-vivid-monitor [OPTIONS]
 
 Required (unless --job-dir supplies socket and journal defaults):
   --control-socket <path>   Listening Unix domain control socket path
   --exit-journal <path>     Atomic exit-journal file path
-  --kernel <path>           Uncompressed x86-64 ELF Linux kernel image
+  --kernel <path>           Uncompressed Linux kernel (ELF on x86-64, flat Image on arm64)
 
 Optional:
   --job-dir <dir>           Default --control-socket to <dir>/warden.sock and
                             --exit-journal to <dir>/exit.journal
-  --initrd <path>           Uncompressed cpio initial RAM disk
+  --initrd <path>           Uncompressed cpio initial RAM disk (x86-64 only)
   --root-disk <path>        Writable root disk image (opened read-write, never created)
-  --vcpus <n>               Number of vCPUs (default: 1, range: 1..=254)
-  --memory-mib <n>          Guest RAM in MiB (default: 256, min: 32, even)
+  --vcpus <n>               Number of vCPUs (default: {DEFAULT_VCPUS}, range: 1..={MAX_VCPUS})
+  --memory-mib <n>          Guest RAM in MiB (default: {DEFAULT_MEMORY_MIB}, min: {MIN_MEMORY_MIB}, multiple of {ALIGN_MIB})
   --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
   -h, --help                Print this help and exit
   -V, --version             Print binary version and exit
   --wire-version            Print wire protocol versions and exit
   --probe                   Probe KVM and kernel-mode userfaultfd and exit
-"
+")
     }
 
     fn parse_args<I>(args: I) -> Result<Action, String>
@@ -202,7 +219,7 @@ Optional:
                     let parsed: u8 = raw_val
                         .parse()
                         .map_err(|_| format!("invalid value for --vcpus: {raw_val}"))?;
-                    if parsed == 0 || parsed > MAX_VCPUS {
+                    if parsed == 0 || u32::from(parsed) > MAX_VCPUS {
                         return Err(format!(
                             "invalid value for --vcpus: {parsed} (must be in 1..={MAX_VCPUS})"
                         ));
@@ -217,12 +234,18 @@ Optional:
                     let ram_bytes = parsed
                         .checked_mul(1024 * 1024)
                         .ok_or_else(|| format!("invalid value for --memory-mib: {parsed}"))?;
-                    if ram_regions(ram_bytes).is_err() {
-                        let min_mib = MIN_RAM_BYTES / (1024 * 1024);
-                        let align_mib = RAM_ALIGN / (1024 * 1024);
-                        return Err(format!(
-                            "invalid value for --memory-mib: {parsed} (must be >= {min_mib} and a multiple of {align_mib})"
-                        ));
+                    match ram_regions(ram_bytes) {
+                        Ok(_) => {}
+                        Err(rvisor_vivid::Error::RamSizeOverflow { .. }) => {
+                            return Err(format!(
+                                "invalid value for --memory-mib: {parsed} (too large for the machine's physical addresses)"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "invalid value for --memory-mib: {parsed} (must be >= {MIN_MEMORY_MIB} and a multiple of {ALIGN_MIB})"
+                            ));
+                        }
                     }
                     set_once(&mut memory_mib, parsed, flag)?;
                 }
@@ -339,11 +362,11 @@ Optional:
                 let uffd = u8::from(userfaultfd);
                 assert_eq!(
                     probe_line(None, userfaultfd),
-                    format!("kvm=0 userfaultfd={uffd} arch=x86_64\n")
+                    format!("kvm=0 userfaultfd={uffd} arch={ARCH}\n")
                 );
                 assert_eq!(
                     probe_line(Some(digest), userfaultfd),
-                    format!("kvm=1 userfaultfd={uffd} arch=x86_64 view={hex}\n")
+                    format!("kvm=1 userfaultfd={uffd} arch={ARCH} view={hex}\n")
                 );
             }
         }
@@ -411,6 +434,14 @@ Optional:
 
             let err = parse_args(args(&["--control-socket"])).err().unwrap();
             assert!(err.contains("--control-socket"));
+
+            let mib = (u64::MAX >> 20) - 1;
+            let err = parse_args(args(&["--memory-mib", &mib.to_string()]))
+                .err()
+                .unwrap();
+            assert!(err.contains("too large"), "{err}");
+            let err = parse_args(args(&["--memory-mib", "2"])).err().unwrap();
+            assert!(err.contains("must be >= "), "{err}");
 
             let err = parse_args(args(&["--control-socket", "/s", "--exit-journal", "/j"]))
                 .err()
