@@ -2626,11 +2626,13 @@ impl FsSnapshotGuard {
     ///   unsupported FDs fail closed during `VfsSnapshot::capture_filtered`.
     /// - When `parts` does not include [`SnapshotParts::FILESYSTEM`], `--tty`, open FDs,
     ///   `FsContext`, and `TmpFs` remain strictly checked against the boot baseline,
-    ///   exempting `/run/rvisor` and (when `parts` includes [`SnapshotParts::GPU`])
-    ///   registered GPU device nodes installed in `/dev` for this sandbox.
+    ///   exempting only `/run/rvisor`. Open GPU device nodes are refused whatever
+    ///   `parts` holds.
     pub fn check_for_parts(&self, parts: SnapshotParts) -> Result<(), SnapshotError> {
         let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
-        let allow_gpu_dev_fds = parts.contains(SnapshotParts::GPU);
+        // After `rvisor-gpu-checkpoint quiesce`, a checkpointed CUDA process holds no
+        // `/dev/nvidia*` FDs; any that remain must refuse the snapshot.
+        let allow_gpu_dev_fds = false;
         match self.uncaptured_state(allow_fs_capture, allow_gpu_dev_fds, false) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
@@ -2645,8 +2647,7 @@ impl FsSnapshotGuard {
         parts: SnapshotParts,
     ) -> Result<(), SnapshotError> {
         let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
-        let allow_gpu_dev_fds = parts.contains(SnapshotParts::GPU);
-        match self.uncaptured_state(allow_fs_capture, allow_gpu_dev_fds, true) {
+        match self.uncaptured_state(allow_fs_capture, false, true) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}"

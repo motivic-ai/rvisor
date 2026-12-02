@@ -36,7 +36,7 @@ pub use gpu::{
 };
 pub use gpu_snapshot::{
     GpuSnapshotComparison, GpuSnapshotConfig, GpuSnapshotReport, HostGpuProbe,
-    LiveSnapshotResumeRow, PercentileSummary, ProbedNvidiaGpu, UuidRemapCloneRow,
+    LiveSnapshotResumeRow, PercentileSummary, ProbedNvidiaGpu, StopRestoreRow, UuidRemapCloneRow,
     UvmPreLockRefusalResult, ZeroCheckpointHandoverResult, compare_gpu_snapshot_reports,
     probe_host_gpu_prerequisites, run_gpu_snapshot_scoreboard,
 };

@@ -61,14 +61,17 @@ impl JobKind {
 ///   committed record with an item error while the others create the job, so job tables and
 ///   sequence counters differ between replicas, and an older leader later hands out a `JobId`
 ///   that is already taken.
+/// - **Then every scheduler**, which decodes create records too: one that does not know the
+///   value refuses the record and never places the job.
 /// - **Then the API** that admits the value, which is what writes the first such record.
-/// - **Workers in any order.** The runtime reaches a worker as a spawn source that exists only
-///   from a wire version ([`crate::SPAWN_BARE_PROTOCOL_VERSION`] for `Bare`), and the scheduler
-///   places such a job only on a worker whose session negotiated that version. Until one with
-///   room has joined, the job stays pending.
+/// - **Workers in any order.** The runtime reaches a worker as [`crate::SpawnItem::runtime`],
+///   and a worker says what it runs in its [`crate::HostProbe`]; the scheduler places a job
+///   only on a worker that runs its runtime. Until one with room has joined, the job stays
+///   pending.
 ///
 /// `Bare` (value 1) is the first value added this way. `Vivid` (value 2) is reserved the same
-/// way: every build from this one decodes it, and nothing admits, places or runs one yet.
+/// way: every build from this one decodes it and carries it to a worker, and nothing admits,
+/// places or runs one yet.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum JobRuntime {
@@ -82,8 +85,8 @@ pub enum JobRuntime {
     /// must be [`PreemptionOutcome::Terminate`].
     Bare = 1,
     /// One virtual machine under one monitor process, with a guest kernel of its own. Reserved:
-    /// the API refuses it as unsupported and the scheduler refuses to place it, until the
-    /// monitor and its spawn source exist.
+    /// the API refuses it as unsupported and the scheduler refuses to place it, until a worker
+    /// starts the monitor.
     Vivid = 2,
 }
 

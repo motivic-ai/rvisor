@@ -522,7 +522,7 @@ fn build<S: BlobStore + ?Sized>(
 /// Summary statistics returned by [`build_root_lower`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RootLowerStats {
-    /// Deterministic cache key for `(image_id, overlay)`.
+    /// The image's [`root_lower_key`].
     pub lower_key: Digest,
     /// Length of the image: what its content takes, up to the next [`ROOT_LOWER_ALIGN`].
     pub size_bytes: u64,

@@ -1,0 +1,388 @@
+#![forbid(unsafe_code)]
+
+//! What checking a job's grant costs (#1606).
+//!
+//! ```sh
+//! cargo bench -p rvisor-infra-data --bench job_grant
+//! cargo bench -p rvisor-infra-data --bench job_grant -- --rounds 60
+//! ```
+//!
+//! Three parts, each comparing its variants in the same run, a round at a time and in an order
+//! that rotates:
+//!
+//! - **(a) the check alone**, in process: one clock read and one `JobGrant::check_object`, for a
+//!   grant of 1 entry and one of 64 (the most a grant holds).
+//! - **(b) a request**, over loopback mTLS: `DictGet` of one key and `RingAppend` of 64 bytes, sent
+//!   by an `api` peer (no grant, no check) and by a `worker` peer under a grant of 1 and of 64
+//!   entries.
+//! - **(c) taking up a job**: `GrantPresent` on a connection that is already open, against the
+//!   alternative of one connection per job (a TLS handshake and a `Ping`).
+
+use std::hint::black_box;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rustls::{ClientConfig, ServerConfig};
+use rvisor_infra_data::{
+    BoundAddress, Clock, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
+    DataClient, DataServer, DataServerHandle, DataService, JobGrant, JobId, ObjectKind, Opcode,
+    SystemClock,
+};
+use rvisor_infra_svid::{
+    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
+    DataGrantKeyPair, DataGrantVerifier, PeerPolicy, RotatingSvidStore, SvidId, SvidRole,
+    SvidRoleKind, TwoLoopAuthority, build_mtls_client_config, build_mtls_server_config,
+    now_unix_secs,
+};
+use rvisor_protocol::{
+    Attempt, DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DataGrant, DataGrantEntry,
+    MAX_DATA_GRANT_ENTRIES, PlacementEpoch,
+};
+
+const TRUST_DOMAIN: &str = "rvisor.bench";
+const REGION: &str = "us-west";
+const AUDIENCE: &str = "rvisor.bench/data";
+const NS: &str = "tenant-a";
+const DEFAULT_ROUNDS: usize = 30;
+const CHECKS_PER_ROUND: u64 = 2_000_000;
+const REQUESTS_PER_ROUND: u64 = 5_000;
+const JOBS_PER_ROUND: u64 = 50;
+
+struct Node {
+    authority: TwoLoopAuthority,
+    issuer: DataGrantIssuer,
+    addr: SocketAddr,
+    _handle: DataServerHandle,
+}
+
+fn server_cfg(authority: &TwoLoopAuthority) -> Arc<ServerConfig> {
+    let role = SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "node-bench");
+    let svid = SvidId::from_role(TRUST_DOMAIN, &role).unwrap();
+    let leaf = authority
+        .issue_leaf(&svid, now_unix_secs(), DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    build_mtls_server_config(
+        Arc::new(RotatingSvidStore::new(&leaf).unwrap()),
+        authority.trust_bundle_store(),
+        PeerPolicy::roles_in_trust_domain(TRUST_DOMAIN, DEFAULT_DATA_CLIENT_ROLES),
+    )
+    .unwrap()
+}
+
+impl Node {
+    fn start() -> Self {
+        let authority = TwoLoopAuthority::new(
+            TRUST_DOMAIN,
+            now_unix_secs(),
+            DEFAULT_ROOT_TTL_SECS,
+            DEFAULT_INTERMEDIATE_TTL_SECS,
+        )
+        .unwrap();
+        let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+        let svc = Arc::new(DataService::in_memory());
+        svc.require_grants(
+            DataGrantVerifier::new([issuer.active_public_key()]),
+            AUDIENCE,
+        );
+        let handle = DataServer::bind_tcp_tls("127.0.0.1:0", svc, server_cfg(&authority))
+            .unwrap()
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+        let addr = match handle.bound_addr() {
+            BoundAddress::Tcp(addr) => *addr,
+            #[cfg(unix)]
+            BoundAddress::Unix(path) => panic!("expected TCP, got {}", path.display()),
+        };
+        Self {
+            authority,
+            issuer,
+            addr,
+            _handle: handle,
+        }
+    }
+
+    fn client_cfg(&self, role: &SvidRole) -> Arc<ClientConfig> {
+        let svid = SvidId::from_role(TRUST_DOMAIN, role).unwrap();
+        let leaf = self
+            .authority
+            .issue_leaf(&svid, now_unix_secs(), DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        build_mtls_client_config(
+            Arc::new(RotatingSvidStore::new(&leaf).unwrap()),
+            self.authority.trust_bundle_store(),
+            PeerPolicy::roles_in_trust_domain(TRUST_DOMAIN, [SvidRoleKind::Log]),
+        )
+        .unwrap()
+    }
+
+    fn connect(&self, cfg: &Arc<ClientConfig>) -> DataClient {
+        DataClient::connect_tcp_tls_default_name(self.addr, Arc::clone(cfg)).unwrap()
+    }
+}
+
+/// A grant for job `(0, sequence)` naming `dict` and `ring` with both bits, padded with entries
+/// for objects that do not exist up to `entries` in all. The two real ids sort first, so a
+/// binary search over a padded grant takes its longest path to them.
+fn grant(sequence: u64, dict: u64, ring: u64, entries: usize) -> DataGrant {
+    let both = DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1;
+    let mut list = vec![
+        DataGrantEntry::new(dict, ObjectKind::Dict as u8, both),
+        DataGrantEntry::new(ring, ObjectKind::Ring as u8, both),
+    ];
+    let mut filler = dict.max(ring) + 1_000;
+    while list.len() < entries {
+        list.push(DataGrantEntry::new(filler, ObjectKind::Dict as u8, both));
+        filler += 1;
+    }
+    list.truncate(entries.max(1));
+    list.sort_by_key(|e| (e.object_id, e.kind));
+    DataGrant {
+        kid: 1,
+        job_id: JobId::new(0, sequence),
+        incarnation: 1,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        worker_id: 1,
+        not_after_unix_ms: SystemClock::new().now_ms() + 3_600_000,
+        ephemeral_kinds: 0,
+        audience: AUDIENCE.into(),
+        namespace: NS.into(),
+        holder: SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "i-0abc"))
+            .unwrap()
+            .to_spiffe_uri(),
+        entries: list,
+    }
+}
+
+/// Median and range of one variant's rounds.
+fn summarise(samples: &mut [f64]) -> (f64, f64, f64) {
+    samples.sort_by(f64::total_cmp);
+    (
+        samples[samples.len() / 2],
+        samples[0],
+        samples[samples.len() - 1],
+    )
+}
+
+fn print_rows(unit: &str, rows: &mut [(String, Vec<f64>)]) {
+    let base = summarise(&mut rows[0].1.clone()).0;
+    for (label, samples) in rows.iter_mut() {
+        let (median, min, max) = summarise(samples);
+        println!(
+            "  {label:<44} {median:>10.1} {unit}  [{min:.1} to {max:.1}]  {:+.1}% of the first row's median",
+            (median - base) / base * 100.0
+        );
+    }
+}
+
+/// A row's label and the closure that runs one round of it.
+type Variant<'a> = (String, Box<dyn FnMut() -> f64 + 'a>);
+
+/// Run every variant once a round, starting one further along each round.
+fn rounds(rounds: usize, variants: &mut [Variant<'_>]) -> Vec<(String, Vec<f64>)> {
+    let n = variants.len();
+    let mut out: Vec<(String, Vec<f64>)> = variants
+        .iter()
+        .map(|(label, _)| (label.clone(), Vec::with_capacity(rounds)))
+        .collect();
+    for round in 0..rounds {
+        for k in 0..n {
+            let at = (round + k) % n;
+            out[at].1.push((variants[at].1)());
+        }
+    }
+    out
+}
+
+fn part_a(n_rounds: usize) {
+    println!(
+        "(a) the check alone: one clock read and one JobGrant::check_object, {CHECKS_PER_ROUND} a round"
+    );
+    let clock = SystemClock::new();
+    let one = JobGrant::new(grant(1, 10, 11, 1));
+    let full = JobGrant::new(grant(1, 10, 11, MAX_DATA_GRANT_ENTRIES));
+    let time = |grant: &JobGrant| {
+        let began = Instant::now();
+        for _ in 0..CHECKS_PER_ROUND {
+            let now = clock.now_ms();
+            black_box(
+                grant
+                    .check_object(
+                        black_box(Opcode::DictGet),
+                        black_box(10),
+                        ObjectKind::Dict,
+                        NS,
+                        now,
+                    )
+                    .is_ok(),
+            );
+        }
+        began.elapsed().as_nanos() as f64 / CHECKS_PER_ROUND as f64
+    };
+    let clock_only = || {
+        let began = Instant::now();
+        for _ in 0..CHECKS_PER_ROUND {
+            black_box(clock.now_ms());
+        }
+        began.elapsed().as_nanos() as f64 / CHECKS_PER_ROUND as f64
+    };
+    let mut variants: Vec<Variant<'_>> = vec![
+        ("the clock read alone".into(), Box::new(clock_only)),
+        (
+            "clock + check, grant of 1 entry".into(),
+            Box::new(|| time(&one)),
+        ),
+        (
+            "clock + check, grant of 64 entries".into(),
+            Box::new(|| time(&full)),
+        ),
+    ];
+    print_rows("ns", &mut rounds(n_rounds, &mut variants));
+}
+
+fn part_b(n_rounds: usize, node: &Node) {
+    println!("(b) a request over loopback mTLS, {REQUESTS_PER_ROUND} a round, one connection each");
+    let api_cfg = node.client_cfg(&SvidRole::api(REGION, "api-1"));
+    let worker_cfg = node.client_cfg(&SvidRole::worker(REGION, "i-0abc"));
+    let mut api = node.connect(&api_cfg);
+    let dict = api
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, NS, "d"))
+        .unwrap()
+        .object_id;
+    let ring = api
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, NS, "r"))
+        .unwrap()
+        .object_id;
+    api.dict_put(dict, &[(b"k", [7u8; 64])], false).unwrap();
+
+    let under = |entries: usize, sequence: u64| {
+        let mut worker = node.connect(&worker_cfg);
+        let signed = node
+            .issuer
+            .issue(&grant(sequence, dict, ring, entries))
+            .unwrap();
+        let handle = worker.present_grant(&signed).unwrap();
+        worker.act_under_grant(Some(handle));
+        worker
+    };
+    let mut one = under(1 + 1, 1);
+    let mut full = under(MAX_DATA_GRANT_ENTRIES, 2);
+
+    let get = |client: &mut DataClient| {
+        let began = Instant::now();
+        for _ in 0..REQUESTS_PER_ROUND {
+            black_box(client.dict_get(dict, &[b"k"], false).unwrap());
+        }
+        began.elapsed().as_nanos() as f64 / REQUESTS_PER_ROUND as f64 / 1_000.0
+    };
+    let append = |client: &mut DataClient| {
+        let payload = [9u8; 64];
+        let began = Instant::now();
+        for _ in 0..REQUESTS_PER_ROUND {
+            black_box(client.ring_append_batch(ring, &[payload], false).unwrap());
+        }
+        began.elapsed().as_nanos() as f64 / REQUESTS_PER_ROUND as f64 / 1_000.0
+    };
+
+    for (name, op) in [
+        ("DictGet", &get as &dyn Fn(&mut DataClient) -> f64),
+        ("RingAppend", &append),
+    ] {
+        // Warm every connection before the first measured round.
+        for client in [&mut api, &mut one, &mut full] {
+            op(client);
+        }
+        let mut variants: Vec<Variant<'_>> = vec![
+            (
+                format!("{name}, api peer, no grant"),
+                Box::new(|| op(&mut api)),
+            ),
+            (
+                format!("{name}, worker under a grant of 2 entries"),
+                Box::new(|| op(&mut one)),
+            ),
+            (
+                format!("{name}, worker under a grant of 64 entries"),
+                Box::new(|| op(&mut full)),
+            ),
+        ];
+        print_rows("us", &mut rounds(n_rounds, &mut variants));
+    }
+}
+
+fn part_c(n_rounds: usize, node: &Node) {
+    println!("(c) taking up a job, {JOBS_PER_ROUND} a round");
+    let api_cfg = node.client_cfg(&SvidRole::api(REGION, "api-1"));
+    let worker_cfg = node.client_cfg(&SvidRole::worker(REGION, "i-0abc"));
+    let mut api = node.connect(&api_cfg);
+    let dict = api
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, NS, "c"))
+        .unwrap()
+        .object_id;
+    // One signed grant a job, each for a different job, so each takes a new handle.
+    let total = (n_rounds as u64 + 1) * JOBS_PER_ROUND;
+    let signed: Vec<Vec<u8>> = (0..total)
+        .map(|i| {
+            node.issuer
+                .issue(&grant(100 + i, dict, dict + 1, 8))
+                .unwrap()
+        })
+        .collect();
+    let mut next = 0usize;
+    let mut pooled = node.connect(&worker_cfg);
+
+    let mut present = || {
+        // A connection holds 4,096 grants; start another before this one is full.
+        if next > 0 && next.is_multiple_of(4_000) {
+            pooled = node.connect(&worker_cfg);
+        }
+        let began = Instant::now();
+        for grant in &signed[next..next + JOBS_PER_ROUND as usize] {
+            black_box(pooled.present_grant(grant).unwrap());
+        }
+        next += JOBS_PER_ROUND as usize;
+        began.elapsed().as_nanos() as f64 / JOBS_PER_ROUND as f64 / 1_000.0
+    };
+    let connect = || {
+        let began = Instant::now();
+        for i in 0..JOBS_PER_ROUND {
+            let mut conn = node.connect(&worker_cfg);
+            black_box(conn.ping(i).unwrap());
+        }
+        began.elapsed().as_nanos() as f64 / JOBS_PER_ROUND as f64 / 1_000.0
+    };
+    present();
+    connect();
+    let mut variants: Vec<Variant<'_>> = vec![
+        (
+            "GrantPresent on an open connection".into(),
+            Box::new(&mut present),
+        ),
+        ("a new mTLS connection and a Ping".into(), Box::new(connect)),
+    ];
+    print_rows("us", &mut rounds(n_rounds, &mut variants));
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    let n_rounds = match args.as_slice() {
+        [] => DEFAULT_ROUNDS,
+        [flag, n] if flag == "--rounds" => n.parse().expect("--rounds <n>"),
+        _ => {
+            eprintln!("usage: job_grant [--rounds <n>]");
+            std::process::exit(1);
+        }
+    };
+    assert!(n_rounds > 0, "--rounds must be at least 1");
+    println!(
+        "job_grant: {n_rounds} rounds; each row is the median of its rounds [fastest to slowest]"
+    );
+    part_a(n_rounds);
+    let node = Node::start();
+    part_b(n_rounds, &node);
+    part_c(n_rounds, &node);
+}
