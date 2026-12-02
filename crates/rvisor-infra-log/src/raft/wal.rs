@@ -1720,10 +1720,7 @@ mod tests {
         };
         match err {
             RaftError::Corruption(msg) => {
-                assert!(
-                    msg.contains('2'),
-                    "WAL version error must name version found (2), got: {msg}"
-                );
+                assert_eq!(msg, "unsupported raft WAL version: 2");
             }
             other => panic!("expected RaftError::Corruption for v2 WAL, got {other:?}"),
         }
@@ -1748,17 +1745,17 @@ mod tests {
         };
         match err {
             RaftError::Corruption(msg) => {
-                assert!(
-                    msg.contains('2'),
-                    "snapshot version error must name version found (2), got: {msg}"
-                );
+                assert_eq!(msg, "unsupported raft snapshot version: 2");
             }
             other => panic!("expected RaftError::Corruption for v2 snapshot, got {other:?}"),
         }
 
         // 3. RaftNode::spawn surfaces both refusals as startup errors rather than empty state.
         use crate::raft::node::{BoundRaftNode, NoopStateMachine, RaftConfig, RaftNode};
-        for dir in [&wal_dir.0, &snap_dir.0] {
+        for (dir, expected) in [
+            (&wal_dir.0, "unsupported raft WAL version: 2"),
+            (&snap_dir.0, "unsupported raft snapshot version: 2"),
+        ] {
             let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
             let cfg = RaftConfig::new(
                 1,
@@ -1771,7 +1768,7 @@ mod tests {
                 Err(e) => e,
             };
             match spawn_err {
-                RaftError::Corruption(msg) => assert!(msg.contains('2'), "{msg}"),
+                RaftError::Corruption(msg) => assert_eq!(msg, expected),
                 other => panic!("expected RaftError::Corruption on spawn, got {other:?}"),
             }
         }
