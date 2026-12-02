@@ -1025,6 +1025,7 @@ impl ShardLog {
                 }
                 match request.flags.mode() {
                     CreateMode::Create => {
+                        check_claims_manifest(self.state_machine_version, &request)?;
                         let seq = self.next_sequence;
                         let next_seq = seq
                             .checked_add(1)
@@ -1060,6 +1061,7 @@ impl ShardLog {
                                 result: None,
                             },
                         );
+                        self.claim_manifest(&request);
                         Ok(CreateOutcome {
                             job_id: assigned_job_id,
                             deduplicated: false,
@@ -1093,6 +1095,7 @@ impl ShardLog {
         let validated = validate_create_against(
             self.shard_id,
             self.leader_term,
+            self.state_machine_version,
             self.next_sequence,
             self.log_index,
             |req_id| self.dedup.get(req_id).copied(),
@@ -1772,6 +1775,19 @@ impl ShardLog {
         Ok(())
     }
 
+    /// A create whose flags claim its manifest makes it the tenant's in the step that applies the
+    /// create. No job's `last_snapshot` changes: the manifest was taken from another job, which
+    /// would not resume from it. For a create only: a resume's record keeps the job's bit
+    /// (`resumed_record`) and claims nothing, or resuming a fork's child would give back a
+    /// snapshot the tenant deleted.
+    #[inline]
+    fn claim_manifest(&mut self, request: &JobCreateRequest) {
+        if request.flags.claims_manifest() {
+            self.manifest_owners
+                .insert((request.tenant_id, request.manifest_digest));
+        }
+    }
+
     fn apply_create_committed(&mut self, log_index: u64, job_id: JobId, request: JobCreateRequest) {
         self.log_index = log_index;
         self.dedup.insert(
@@ -1805,6 +1821,7 @@ impl ShardLog {
                         result: None,
                     },
                 );
+                self.claim_manifest(&request);
             }
             CreateMode::Resume => {
                 let prev_next_sequence = self.next_sequence;
@@ -1817,7 +1834,7 @@ impl ShardLog {
                     .jobs
                     .get_mut(&job_id.sequence)
                     .expect("validated resumed job exists");
-                existing.create_request = request;
+                existing.create_request = resumed_record(&existing.create_request, request);
                 existing.state = JobState::Pending;
                 existing.current_placement = None;
                 existing.open_move_intent = None;
@@ -2294,6 +2311,36 @@ impl ShardLog {
     }
 }
 
+/// The owner set is v2 state, so a create that writes it needs a v2 shard, as
+/// `record_manifest_owner` does.
+#[inline]
+fn check_claims_manifest(
+    version: ShardStateMachineVersion,
+    request: &JobCreateRequest,
+) -> Result<(), LogError> {
+    if request.flags.claims_manifest() && version < SHARD_SM_VERSION_V2 {
+        return Err(LogError::UnsupportedCapability {
+            feature: "create_claims_manifest",
+            required: SHARD_SM_VERSION_V2,
+            effective: version,
+        });
+    }
+    Ok(())
+}
+
+/// The record a job holds once `resume` is applied. A job's record is replaced by each resume,
+/// so what its create settled is carried over from `prev`, whatever the request said of it:
+/// whether the create claimed its manifest, and the create's request id. A resume claims
+/// nothing itself.
+#[inline]
+fn resumed_record(prev: &JobCreateRequest, mut resume: JobCreateRequest) -> JobCreateRequest {
+    resume.flags = resume
+        .flags
+        .with_claims_manifest(prev.flags.claims_manifest());
+    resume.origin_request_id = prev.creating_request_id();
+    resume
+}
+
 fn validate_create_request(req: &JobCreateRequest) -> Result<(), LogError> {
     req.encode()?;
     Ok(())
@@ -2373,6 +2420,7 @@ fn check_leader_term_against(current: LeaderTerm, got: LeaderTerm) -> Result<(),
 fn validate_create_against<'a, D, J>(
     shard_id: ShardId,
     current_term: LeaderTerm,
+    state_machine_version: ShardStateMachineVersion,
     next_sequence: u64,
     log_index: u64,
     dedup_get: D,
@@ -2420,6 +2468,7 @@ where
 
     let assigned_job_id = match request.flags.mode() {
         CreateMode::Create => {
+            check_claims_manifest(state_machine_version, &request)?;
             next_sequence
                 .checked_add(1)
                 .ok_or(LogError::CounterOverflow("job_sequence"))?;
@@ -2766,6 +2815,7 @@ impl<'a> StagedBatch<'a> {
         let validated = validate_create_against(
             self.log.shard_id,
             self.log.leader_term,
+            self.log.state_machine_version,
             self.next_sequence,
             self.log_index,
             |req_id| {
@@ -2828,7 +2878,7 @@ impl<'a> StagedBatch<'a> {
                         .expect("validated job exists")
                         .clone()
                 });
-                entry.create_request = request;
+                entry.create_request = resumed_record(&entry.create_request, request);
                 entry.state = JobState::Pending;
                 entry.current_placement = None;
                 entry.open_move_intent = None;
@@ -3266,6 +3316,7 @@ mod tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 

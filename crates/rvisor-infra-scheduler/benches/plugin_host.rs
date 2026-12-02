@@ -114,6 +114,7 @@ fn build_requests(
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         let mut b_req = BatchPlacementRequest::new(JobId::new(0, i as u64 + 1), req);
         if i % 16 == 0 {
