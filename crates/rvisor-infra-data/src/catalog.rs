@@ -670,6 +670,7 @@ pub struct ObjectMeta {
     pub object_id: u64,
     pub kind: ObjectKind,
     pub namespace: String,
+    pub reserved_namespace: bool,
     pub name: String,
     pub ephemeral: bool,
     pub session_id: u64,

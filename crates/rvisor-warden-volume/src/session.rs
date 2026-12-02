@@ -48,6 +48,13 @@ pub struct SessionInfo {
     pub leader_term: LeaderTerm,
 }
 
+/// Target of an unacknowledged lease acquire replayed during [`VolumeSession::reconnect`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReplayedAcquireTarget {
+    File(InodeId),
+    Dir(InodeId),
+}
+
 /// Outcome of an explicit [`VolumeSession::reconnect`] call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReconnectOutcome {
@@ -208,8 +215,15 @@ impl<T: VolumeTransport> VolumeSession<T> {
     }
 
     /// Register or update an active file lease so it is re-presented on reconnect.
+    /// Never regresses an already-tracked newer lease epoch for the same inode.
     pub fn track_file_lease(&self, inode: InodeId, mode: LeaseMode, epoch: LeaseEpoch) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::File(inode)),
+            Some(HeldLease::File { epoch: existing, .. }) if *existing > epoch
+        ) {
+            return;
+        }
         st.held_leases.insert(
             LeaseKey::File(inode),
             HeldLease::File { inode, mode, epoch },
@@ -222,9 +236,27 @@ impl<T: VolumeTransport> VolumeSession<T> {
         st.held_leases.remove(&LeaseKey::File(inode));
     }
 
+    /// Remove a file lease from reconnect re-presentation if its tracked epoch is at most `epoch`.
+    pub fn untrack_file_lease_epoch(&self, inode: InodeId, epoch: LeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::File(inode)),
+            Some(HeldLease::File { epoch: e, .. }) if *e <= epoch
+        ) {
+            st.held_leases.remove(&LeaseKey::File(inode));
+        }
+    }
+
     /// Register or update an active directory lease so it is re-presented on reconnect.
+    /// Never regresses an already-tracked newer lease epoch for the same directory.
     pub fn track_dir_lease(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::Dir(dir_inode)),
+            Some(HeldLease::Dir { epoch: existing, .. }) if *existing > epoch
+        ) {
+            return;
+        }
         st.held_leases.insert(
             LeaseKey::Dir(dir_inode),
             HeldLease::Dir { dir_inode, epoch },
@@ -237,10 +269,62 @@ impl<T: VolumeTransport> VolumeSession<T> {
         st.held_leases.remove(&LeaseKey::Dir(dir_inode));
     }
 
+    /// Remove a directory lease from reconnect re-presentation if its tracked epoch is at most `epoch`.
+    pub fn untrack_dir_lease_epoch(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::Dir(dir_inode)),
+            Some(HeldLease::Dir { epoch: e, .. }) if *e <= epoch
+        ) {
+            st.held_leases.remove(&LeaseKey::Dir(dir_inode));
+        }
+    }
+
+    /// Remove any unacknowledged `ReleaseLease` RPCs matching `(inode, epoch)` once that
+    /// release has been confirmed by a subsequent retry (`Unit` or stale epoch).
+    pub(crate) fn clear_pending_file_release(&self, inode: InodeId, epoch: LeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_unacked.retain(|_, req| {
+            !matches!(
+                req,
+                VolumeRequest::ReleaseLease { inode: i, epoch: e } if *i == inode && *e == epoch
+            )
+        });
+    }
+
+    /// Remove any unacknowledged `ReleaseDirLease` RPCs matching `(dir_inode, epoch)` once
+    /// that release has been confirmed by a subsequent retry (`Unit` or stale epoch).
+    pub(crate) fn clear_pending_dir_release(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_unacked.retain(|_, req| {
+            !matches!(
+                req,
+                VolumeRequest::ReleaseDirLease { dir_inode: d, epoch: e }
+                    if *d == dir_inode && *e == epoch
+            )
+        });
+    }
+
     /// Snapshot all currently tracked held leases.
     pub fn held_leases(&self) -> Vec<HeldLease> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.held_leases.values().copied().collect()
+    }
+
+    /// Returns `true` if this session currently tracks any held file/directory lease or has an
+    /// unacknowledged lease acquire/release RPC in flight or awaiting reconnect replay.
+    pub fn has_held_or_pending_lease(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.held_leases.is_empty()
+            || st.pending_unacked.values().any(|req| {
+                matches!(
+                    req,
+                    VolumeRequest::AcquireLease { .. }
+                        | VolumeRequest::AcquireDirLease { .. }
+                        | VolumeRequest::ReleaseLease { .. }
+                        | VolumeRequest::ReleaseDirLease { .. }
+                )
+            })
     }
 
     /// Sequence numbers of calls currently unacknowledged (pending replay on reconnect).
@@ -266,16 +350,30 @@ impl<T: VolumeTransport> VolumeSession<T> {
     /// leader failover), opens a fresh session re-presenting held leases and retries the
     /// exact same request with the exact same `seq` for idempotent, exactly-once execution.
     pub fn call(&self, request: VolumeRequest) -> Result<VolumeResponse, VolumeClientError> {
+        self.call_reporting_disconnect(request).0
+    }
+
+    /// Issue a stateful/mutating RPC and report whether it was removed from `pending_unacked`
+    /// after at least one earlier attempt ended in a transient disconnect (`Disconnected` or
+    /// `StaleSession`).
+    pub(crate) fn call_reporting_disconnect(
+        &self,
+        request: VolumeRequest,
+    ) -> (Result<VolumeResponse, VolumeClientError>, bool) {
         let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
         self.call_with_seq(seq, request)
     }
 
     /// Issue a request using an explicit sequence number (internal helper for idempotent retry).
+    ///
+    /// Returns `(result, dropped_after_disconnect)` where `dropped_after_disconnect` is `true`
+    /// iff `seq` was removed from `pending_unacked` after at least one prior attempt failed with
+    /// a transient disconnect.
     fn call_with_seq(
         &self,
         seq: u64,
         request: VolumeRequest,
-    ) -> Result<VolumeResponse, VolumeClientError> {
+    ) -> (Result<VolumeResponse, VolumeClientError>, bool) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pending_unacked.insert(seq, request.clone());
@@ -298,13 +396,13 @@ impl<T: VolumeTransport> VolumeSession<T> {
                 Ok(resp) => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending_unacked.remove(&seq);
-                    return Ok(resp);
+                    return (Ok(resp), attempt > 0);
                 }
                 Err(err) if err.is_transient_disconnect() => {
                     if attempt >= self.max_reconnect_retries {
                         // Leave `(seq, request)` in `pending_unacked` so a subsequent explicit
                         // `reconnect(new_epoch)` can replay it with the same `seq`.
-                        return Err(err);
+                        return (Err(err), false);
                     }
                     attempt += 1;
                     // Attempt automatic reopen at the current placement epoch.
@@ -312,13 +410,13 @@ impl<T: VolumeTransport> VolumeSession<T> {
                     if let Err(reopen_err) = reopen_res
                         && attempt >= self.max_reconnect_retries
                     {
-                        return Err(reopen_err);
+                        return (Err(reopen_err), false);
                     }
                 }
                 Err(err) => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending_unacked.remove(&seq);
-                    return Err(err);
+                    return (Err(err), attempt > 0);
                 }
             }
         }
@@ -365,7 +463,10 @@ impl<T: VolumeTransport> VolumeSession<T> {
             st.leader_term = new_leader_term;
         }
         for revoked in revoked_leases {
-            st.held_leases.remove(&LeaseKey::from_held(revoked));
+            let key = LeaseKey::from_held(revoked);
+            if st.held_leases.get(&key) == Some(&revoked) {
+                st.held_leases.remove(&key);
+            }
             st.revoked_queue.push(revoked);
         }
         Ok(())
@@ -381,6 +482,15 @@ impl<T: VolumeTransport> VolumeSession<T> {
         &self,
         new_epoch: PlacementEpoch,
     ) -> Result<ReconnectOutcome, VolumeClientError> {
+        self.reconnect_with_acquire_outcomes(new_epoch, |_| {})
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn reconnect_with_acquire_outcomes(
+        &self,
+        new_epoch: PlacementEpoch,
+        mut on_possible_orphan: impl FnMut(ReplayedAcquireTarget),
+    ) -> Result<(ReconnectOutcome, Vec<ReplayedAcquireTarget>), VolumeClientError> {
         let held_leases = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if new_epoch < st.placement_epoch {
@@ -419,7 +529,10 @@ impl<T: VolumeTransport> VolumeSession<T> {
             st.session_id = new_session_id;
             st.leader_term = new_leader_term;
             for revoked in &revoked_leases {
-                st.held_leases.remove(&LeaseKey::from_held(*revoked));
+                let key = LeaseKey::from_held(*revoked);
+                if st.held_leases.get(&key) == Some(revoked) {
+                    st.held_leases.remove(&key);
+                }
             }
             st.pending_unacked
                 .iter()
@@ -429,18 +542,88 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
         // Replay unacknowledged calls in ascending sequence order with their exact original `seq`.
         let mut replayed = Vec::with_capacity(pending_to_replay.len());
+        let mut granted_acquires = Vec::new();
         for (seq, req) in pending_to_replay {
             let replay_res = self.transport.send_request(VolumeRequestEnvelope {
                 session_id: new_session_id,
                 seq,
-                request: req,
+                request: req.clone(),
             });
             match &replay_res {
-                Ok(_) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending_unacked.remove(&seq);
-                }
+                Ok(resp) => match (&req, resp) {
+                    (
+                        VolumeRequest::AcquireLease { inode, mode },
+                        VolumeResponse::LeaseGranted { epoch, .. },
+                    ) => {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                        let should_insert = match st.held_leases.get(&LeaseKey::File(*inode)) {
+                            Some(HeldLease::File { epoch: cur, .. }) => *cur < *epoch,
+                            _ => true,
+                        };
+                        if should_insert {
+                            st.held_leases.insert(
+                                LeaseKey::File(*inode),
+                                HeldLease::File {
+                                    inode: *inode,
+                                    mode: *mode,
+                                    epoch: *epoch,
+                                },
+                            );
+                        }
+                        granted_acquires.push(ReplayedAcquireTarget::File(*inode));
+                    }
+                    (
+                        VolumeRequest::AcquireDirLease { dir_inode, .. },
+                        VolumeResponse::DirLeaseGranted { epoch, .. },
+                    ) => {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                        let should_insert = match st.held_leases.get(&LeaseKey::Dir(*dir_inode)) {
+                            Some(HeldLease::Dir { epoch: cur, .. }) => *cur < *epoch,
+                            _ => true,
+                        };
+                        if should_insert {
+                            st.held_leases.insert(
+                                LeaseKey::Dir(*dir_inode),
+                                HeldLease::Dir {
+                                    dir_inode: *dir_inode,
+                                    epoch: *epoch,
+                                },
+                            );
+                        }
+                        granted_acquires.push(ReplayedAcquireTarget::Dir(*dir_inode));
+                    }
+                    (VolumeRequest::AcquireLease { inode, .. }, _) => {
+                        // Any non-grant answer (including LeasePendingRecall) after an earlier
+                        // disconnect leaves the original attempt's outcome unknown; record as a
+                        // possible orphan BEFORE removing `seq` from `pending_unacked`.
+                        on_possible_orphan(ReplayedAcquireTarget::File(*inode));
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                    }
+                    (VolumeRequest::AcquireDirLease { dir_inode, .. }, _) => {
+                        on_possible_orphan(ReplayedAcquireTarget::Dir(*dir_inode));
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                    }
+                    _ => {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                    }
+                },
                 Err(err) if !err.is_transient_disconnect() => {
+                    // Any non-disconnect error on a replayed acquire leaves the earlier
+                    // attempt's outcome unknown; record BEFORE removing `seq`.
+                    match &req {
+                        VolumeRequest::AcquireLease { inode, .. } => {
+                            on_possible_orphan(ReplayedAcquireTarget::File(*inode));
+                        }
+                        VolumeRequest::AcquireDirLease { dir_inode, .. } => {
+                            on_possible_orphan(ReplayedAcquireTarget::Dir(*dir_inode));
+                        }
+                        _ => {}
+                    }
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending_unacked.remove(&seq);
                 }
@@ -451,13 +634,16 @@ impl<T: VolumeTransport> VolumeSession<T> {
             replayed.push((seq, replay_res));
         }
 
-        Ok(ReconnectOutcome {
-            session_id: new_session_id,
-            placement_epoch: new_epoch,
-            leader_term: new_leader_term,
-            revoked_leases,
-            replayed,
-        })
+        Ok((
+            ReconnectOutcome {
+                session_id: new_session_id,
+                placement_epoch: new_epoch,
+                leader_term: new_leader_term,
+                revoked_leases,
+                replayed,
+            },
+            granted_acquires,
+        ))
     }
 
     /// Announce a planned pause (e.g. snapshot or live migration freeze) so the volume

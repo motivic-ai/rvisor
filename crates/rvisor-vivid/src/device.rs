@@ -68,6 +68,16 @@ pub trait VirtioDevice: Send {
         Ok(false)
     }
 
+    /// Advances any in-flight chain without popping new ones; returns `Ok(true)` if one remains.
+    fn finish_pending(
+        &mut self,
+        _queues: &mut [Queue],
+        _mem: &GuestMemory,
+        _irq: &dyn Interrupt,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Resets device-internal state after the driver writes `0` to `Status`.
     fn reset(&mut self);
 }

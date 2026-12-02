@@ -1871,6 +1871,22 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
             imported_state: None,
         })
         .expect("register sandbox on DNS switch");
+    let (nic_target, _warden_target) = InMemoryNicPort::pair(64);
+    sw_dns
+        .register_sandbox(SandboxRegistration {
+            job_id: target_alias_job,
+            tenant_id: 10,
+            network_id: 100,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 100_000,
+            egress_blocks: vec![],
+            dedicated_ingress_ips: vec![],
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(nic_target),
+            imported_state: None,
+        })
+        .expect("register alias target sandbox on DNS switch");
 
     let dns_ip = sw_dns.address_config().dns_ipv6;
     let query_wire = build_dns_query(0xBEEF, "db-primary.rvisor.internal", DNS_TYPE_AAAA);

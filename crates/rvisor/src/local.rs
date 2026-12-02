@@ -185,6 +185,9 @@ pub struct LocalUpOptions {
     pub state_dir: Option<PathBuf>,
     pub env_file: Option<PathBuf>,
     pub addr_file: Option<PathBuf>,
+    pub pid_file: Option<PathBuf>,
+    /// Each started process's stdout and stderr are appended to `<label>.out` and `<label>.err` here.
+    pub log_dir: Option<PathBuf>,
     pub bin_dir: Option<PathBuf>,
     pub fixtures_dir: Option<PathBuf>,
     /// Seed the pinned Ubuntu 24.04 root filesystem into the worker blob dir for `rvisor shell`.
@@ -231,6 +234,8 @@ impl Default for LocalUpOptions {
             state_dir: None,
             env_file: None,
             addr_file: None,
+            pid_file: None,
+            log_dir: None,
             bin_dir: None,
             fixtures_dir: None,
             shell: false,
@@ -375,24 +380,40 @@ pub struct ChildGuard {
 }
 
 impl ChildGuard {
-    pub fn spawn(cmd: &mut Command, label: impl Into<String>) -> Result<Self, String> {
-        Self::spawn_inner(cmd, label, false)
+    pub fn spawn(
+        cmd: &mut Command,
+        label: impl Into<String>,
+        log_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(cmd, label, log_dir, false)
     }
 
     /// Spawn a child with a piped stdin handle kept open for the lifetime of the guard.
     ///
     /// Used for daemons (such as `rvisor-worker --personality data`) whose supervisor lifecycle
     /// exits cleanly when stdin reaches EOF.
-    pub fn spawn_with_stdin(cmd: &mut Command, label: impl Into<String>) -> Result<Self, String> {
-        Self::spawn_inner(cmd, label, true)
+    pub fn spawn_with_stdin(
+        cmd: &mut Command,
+        label: impl Into<String>,
+        log_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(cmd, label, log_dir, true)
     }
 
     fn spawn_inner(
         cmd: &mut Command,
         label: impl Into<String>,
+        log_dir: Option<&Path>,
         keep_stdin_open: bool,
     ) -> Result<Self, String> {
         let label = label.into();
+        let (out_log, err_log) = match log_dir {
+            Some(dir) => {
+                let (out, err) = open_child_logs(dir, &label)?;
+                (Some(out), Some(err))
+            }
+            None => (None, None),
+        };
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(cmd, 0);
         let mut child = cmd
@@ -416,11 +437,11 @@ impl ChildGuard {
 
         if let Some(stdout) = child.stdout.take() {
             let sink = Arc::clone(&stdout_buf);
-            thread::spawn(move || drain_pipe(stdout, sink));
+            thread::spawn(move || drain_pipe(stdout, sink, out_log));
         }
         if let Some(stderr) = child.stderr.take() {
             let sink = Arc::clone(&stderr_buf);
-            thread::spawn(move || drain_pipe(stderr, sink));
+            thread::spawn(move || drain_pipe(stderr, sink, err_log));
         }
 
         Ok(Self {
@@ -434,6 +455,10 @@ impl ChildGuard {
 
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
@@ -473,14 +498,56 @@ impl Drop for ChildGuard {
     }
 }
 
-fn drain_pipe<R: Read>(pipe: R, sink: Arc<Mutex<String>>) {
+fn check_log_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create log directory `{}`: {e}", dir.display()))?;
+    let probe = dir.join(format!(".probe.{}", std::process::id()));
+    fs::File::create(&probe)
+        .map_err(|e| format!("log directory `{}` is not writable: {e}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn open_child_logs(dir: &Path, label: &str) -> Result<(fs::File, fs::File), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create log directory `{}`: {e}", dir.display()))?;
+    let mut name: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if name.chars().all(|c| c == '.') {
+        name = "child".to_owned();
+    }
+    let open = |ext: &str| {
+        let path = dir.join(format!("{name}.{ext}"));
+        std::os::unix::fs::OpenOptionsExt::mode(
+            fs::OpenOptions::new().append(true).create(true),
+            0o600,
+        )
+        .open(&path)
+        .map_err(|e| format!("failed to open `{}`: {e}", path.display()))
+    };
+    Ok((open("out")?, open("err")?))
+}
+
+fn drain_pipe<R: Read>(pipe: R, sink: Arc<Mutex<String>>, mut log: Option<fs::File>) {
     let mut reader = BufReader::new(pipe);
-    let mut line = String::new();
+    let mut raw = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
+                if let Some(file) = log.as_mut() {
+                    let _ = file.write_all(&raw);
+                }
+                let line = String::from_utf8_lossy(&raw);
                 let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() > 32 * 1024 {
                     let cut = guard.ceil_char_boundary(guard.len() - 16 * 1024);
@@ -511,6 +578,27 @@ impl Drop for DockerCidGuard {
         }
         let _ = fs::remove_file(&self.cid_file);
     }
+}
+
+struct PidFileGuard(PathBuf);
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Format tracked child processes as JSON lines: `{"name": "<role>", "pid": <n>}\n`.
+pub fn format_pid_file_lines<'a, I>(entries: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, u32)>,
+{
+    let mut out = String::new();
+    for (name, pid) in entries {
+        let escaped = JsonValue::from(name).to_json_string();
+        out.push_str(&format!("{{\"name\": {escaped}, \"pid\": {pid}}}\n"));
+    }
+    out
 }
 
 /// Specification of a `docker run` invocation for macOS real-mode delegation.
@@ -627,6 +715,7 @@ pub struct LocalStack {
     // before closing the data Unix socket bridge / unlinking the data-worker socket and
     // removing temp dirs.
     children: Vec<ChildGuard>,
+    _pid_file_guard: Option<PidFileGuard>,
     _data_bridge: Option<DataUnixBridge>,
     _data_worker_socket_guard: Option<UnixSocketPathGuard>,
     _docker_cid: Option<DockerCidGuard>,
@@ -684,6 +773,10 @@ impl LocalStack {
             }
         };
 
+        if let Some(dir) = &opts.log_dir {
+            check_log_dir(dir)?;
+        }
+
         let mut stack = match opts.mode {
             LocalMode::Sim => Self::start_sim(opts, state_dir, owned_temp_dir)?,
             LocalMode::Real => Self::start_real(opts, state_dir, owned_temp_dir, shutdown)?,
@@ -708,6 +801,7 @@ impl LocalStack {
                         strict_g1: opts.strict_g1,
                         state_dir,
                         children: real_parts.children,
+                        _pid_file_guard: None,
                         _data_bridge: real_parts.data_bridge,
                         _data_worker_socket_guard: real_parts.data_worker_socket_guard,
                         _docker_cid: real_parts.docker_cid,
@@ -746,6 +840,18 @@ impl LocalStack {
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         stack.exposed_without_auth = (!opts.bind_host.is_loopback() && opts.api_key.is_none())
             .then(|| client_api_url(opts.bind_host, stack.api_addr));
+
+        // Write --pid-file before --addr-file/--env-file because harnesses poll --env-file for readiness.
+        if let Some(ref pid_file) = opts.pid_file {
+            let content = format_pid_file_lines(
+                stack
+                    .children
+                    .iter()
+                    .filter_map(|c| c.pid().map(|pid| (c.label(), pid))),
+            );
+            write_file_atomic(pid_file, &content)?;
+            stack._pid_file_guard = Some(PidFileGuard(pid_file.clone()));
+        }
 
         // Atomically write requested --addr-file and --env-file.
         if let Some(ref addr_file) = opts.addr_file {
@@ -1005,6 +1111,7 @@ impl LocalStack {
     /// Explicitly shut down simulator/children early (also called automatically on Drop).
     pub fn stop(&mut self) {
         self.children.clear();
+        self._pid_file_guard = None;
         self._data_bridge = None;
         self._data_worker_socket_guard = None;
         self._docker_cid = None;
@@ -1051,6 +1158,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             state_dir,
             children: Vec::new(),
+            _pid_file_guard: None,
             _data_bridge: None,
             _data_worker_socket_guard: None,
             _docker_cid: None,
@@ -1085,6 +1193,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             state_dir,
             children: parts.children,
+            _pid_file_guard: None,
             _data_bridge: parts.data_bridge,
             _data_worker_socket_guard: parts.data_worker_socket_guard,
             _docker_cid: parts.docker_cid,
@@ -1871,7 +1980,11 @@ fn start_real_components(
         }
         let mut cmd = Command::new(&spec.program);
         cmd.current_dir(&workspace_root).args(&spec.args);
-        let mut children = vec![ChildGuard::spawn(&mut cmd, "docker rvisor-dev:arm64")?];
+        let mut children = vec![ChildGuard::spawn(
+            &mut cmd,
+            "docker rvisor-dev:arm64",
+            opts.log_dir.as_deref(),
+        )?];
         let docker_cid = DockerCidGuard { cid_file };
 
         wait_for_health(
@@ -1915,7 +2028,7 @@ fn start_real_components(
             .arg(state_dir)
             .arg("--addr-file")
             .arg(&internal_addr_file);
-        let mut child = ChildGuard::spawn(&mut cmd, "rvisor-local-stack")?;
+        let mut child = ChildGuard::spawn(&mut cmd, "rvisor-local-stack", opts.log_dir.as_deref())?;
         let bound_addr = wait_for_addr_or_stdout(
             &internal_addr_file,
             &mut child,
@@ -2011,7 +2124,11 @@ fn start_real_components(
     let api_addr_file = state_dir.join("api.addr");
 
     let mut sched_cmd = build_scheduler_command(&sched_bin, &sched_state, &sched_addr_file);
-    let mut sched_child = ChildGuard::spawn(&mut sched_cmd, "rvisor-infra-scheduler")?;
+    let mut sched_child = ChildGuard::spawn(
+        &mut sched_cmd,
+        "rvisor-infra-scheduler",
+        opts.log_dir.as_deref(),
+    )?;
     let sched_addr = wait_for_addr_or_stdout(
         &sched_addr_file,
         &mut sched_child,
@@ -2032,7 +2149,8 @@ fn start_real_components(
         shell_guest.as_ref(),
         opts,
     );
-    let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
+    let mut api_child =
+        ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api", opts.log_dir.as_deref())?;
     let bound_api_addr = wait_for_addr_or_stdout(
         &api_addr_file,
         &mut api_child,
@@ -2079,8 +2197,11 @@ fn start_real_components(
                     ));
                 }
                 let mut relay_cmd = build_data_relay_command(worker_bin, &sock_path, addr);
-                let mut relay_child =
-                    ChildGuard::spawn_with_stdin(&mut relay_cmd, "rvisor-worker-data")?;
+                let mut relay_child = ChildGuard::spawn_with_stdin(
+                    &mut relay_cmd,
+                    "rvisor-worker-data",
+                    opts.log_dir.as_deref(),
+                )?;
                 wait_for_unix_socket(
                     &sock_path,
                     &mut relay_child,
@@ -2143,7 +2264,7 @@ fn start_real_components(
                 } else {
                     format!("rvisor-worker-{idx}")
                 };
-                ChildGuard::spawn(&mut cmd, label)?
+                ChildGuard::spawn(&mut cmd, label, opts.log_dir.as_deref())?
             }
             WorkerBins::Null { bench_bin } => {
                 let identity = if opts.workers == 1 {
@@ -2166,7 +2287,7 @@ fn start_real_components(
                     .arg(opts.null_worker_capacity.to_string())
                     .arg("--identity")
                     .arg(&identity);
-                ChildGuard::spawn(&mut cmd, label)?
+                ChildGuard::spawn(&mut cmd, label, opts.log_dir.as_deref())?
             }
         };
         children.push(worker_child);
@@ -2284,7 +2405,12 @@ fn start_data_service(
         .arg("--addr-file")
         .arg(&data_addr_file);
 
-    let mut child = match ChildGuard::spawn(&mut cmd, "rvisor-infra-data") {
+    // A log file that cannot be opened is an error even when the data service is optional.
+    if let Some(dir) = opts.log_dir.as_deref() {
+        open_child_logs(dir, "rvisor-infra-data")?;
+    }
+    let mut child = match ChildGuard::spawn(&mut cmd, "rvisor-infra-data", opts.log_dir.as_deref())
+    {
         Ok(c) => c,
         Err(reason) => {
             if required {
@@ -3145,6 +3271,226 @@ mod tests {
         assert!(
             std::net::TcpStream::connect_timeout(&data_addr, Duration::from_millis(200)).is_err(),
             "expected fake data service at {data_addr} to stop after LocalStack drop"
+        );
+    }
+
+    #[test]
+    fn format_pid_file_lines_renders_jsonl() {
+        let rendered = format_pid_file_lines([
+            ("rvisor-infra-scheduler", 101),
+            ("rvisor-infra-api", 202),
+            ("rvisor-worker-0", 303),
+            ("rvisor-bench null-worker-1", 404),
+        ]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                r#"{"name": "rvisor-infra-scheduler", "pid": 101}"#,
+                r#"{"name": "rvisor-infra-api", "pid": 202}"#,
+                r#"{"name": "rvisor-worker-0", "pid": 303}"#,
+                r#"{"name": "rvisor-bench null-worker-1", "pid": 404}"#,
+            ]
+        );
+        assert!(rendered.ends_with('\n'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stack_writes_and_removes_pid_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("rvisor-pid-file-test").expect("temp dir");
+        let bin_dir = tmp.path().join("bin");
+        let state_dir = tmp.path().join("state");
+        let pid_file = tmp.path().join("stack.pids");
+        let child_pid_file = tmp.path().join("child.pid");
+        fs::create_dir_all(&bin_dir).expect("create bin_dir");
+
+        let fake_data = bin_dir.join("rvisor-infra-data");
+        let script = format!(
+            "#!/bin/sh\n\
+             addr_file=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--addr-file\" ]; then\n\
+                 addr_file=\"$2\"\n\
+                 shift 2\n\
+                 continue\n\
+               fi\n\
+               shift\n\
+             done\n\
+             exec python3 -c \"import os, socket, sys, time; open(sys.argv[2], 'w').write(str(os.getpid())); s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{{h}}:{{p}}\\n'); time.sleep(60)\" \"$addr_file\" \"{}\"\n",
+            child_pid_file.display()
+        );
+        fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
+        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+
+        let opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            state_dir: Some(state_dir),
+            pid_file: Some(pid_file.clone()),
+            bin_dir: Some(bin_dir),
+            startup_timeout: Duration::from_secs(5),
+            ..LocalUpOptions::default()
+        };
+
+        let mut stack = LocalStack::start(&opts).expect("start local stack with pid file");
+        let expected_pid: u32 = fs::read_to_string(&child_pid_file)
+            .expect("read child pid")
+            .trim()
+            .parse()
+            .expect("parse child pid");
+        let pid_text = fs::read_to_string(&pid_file).expect("read pid file");
+        assert_eq!(
+            pid_text,
+            format!("{{\"name\": \"rvisor-infra-data\", \"pid\": {expected_pid}}}\n")
+        );
+
+        stack.stop();
+        assert!(
+            !pid_file.exists(),
+            "expected pid file to be removed after stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_output_is_appended_to_the_log_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("rvisor-log-dir-test").expect("temp dir");
+        let logs = tmp.path().join("logs");
+        let read = |name: &str| fs::read(logs.join(name)).unwrap_or_default();
+        let wait_for = |name: &str, want: &[u8]| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while read(name) != want && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(read(name), want, "{name}");
+        };
+        let spawn = |script: &str, label: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            ChildGuard::spawn(&mut cmd, label, Some(&logs)).expect("spawn")
+        };
+
+        let first = spawn("echo to-stdout; echo to-stderr >&2", "odd label:1");
+        wait_for("odd-label-1.out", b"to-stdout\n");
+        wait_for("odd-label-1.err", b"to-stderr\n");
+        // The in-memory tail is filled just after the file, so it is waited for as well.
+        let wait_tail = |tail: &dyn Fn() -> String, want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while tail() != want && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(tail(), want);
+        };
+        wait_tail(&|| first.stdout_snapshot(), "to-stdout\n");
+        wait_tail(&|| first.stderr_snapshot(), "to-stderr\n");
+        for name in ["odd-label-1.out", "odd-label-1.err"] {
+            let mode = fs::metadata(logs.join(name))
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+
+        // A second process with the same name appends; bytes that are not UTF-8 reach the file as they are
+        // and do not end the reading of what follows.
+        let second = spawn(r"printf 'a\377b\nafter\n'", "odd label:1");
+        wait_for("odd-label-1.out", b"to-stdout\na\xffb\nafter\n");
+        wait_tail(&|| second.stdout_snapshot(), "a\u{fffd}b\nafter\n");
+
+        let _dots = spawn("echo x", "..");
+        wait_for("child.out", b"x\n");
+
+        let not_a_dir = tmp.path().join("file");
+        fs::write(&not_a_dir, "x").expect("write file");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "true"]);
+        assert!(ChildGuard::spawn(&mut cmd, "child", Some(&not_a_dir)).is_err());
+    }
+
+    #[test]
+    fn local_stack_refuses_a_log_dir_it_cannot_write_in_every_mode() {
+        let tmp = TempDirGuard::new("rvisor-log-dir-modes").expect("temp dir");
+        let not_a_dir = tmp.path().join("file");
+        fs::write(&not_a_dir, "x").expect("write file");
+        for mode in [LocalMode::Auto, LocalMode::Sim, LocalMode::Real] {
+            let opts = LocalUpOptions {
+                mode,
+                bin_dir: Some(tmp.path().join("empty-bin")),
+                log_dir: Some(not_a_dir.clone()),
+                startup_timeout: Duration::from_secs(2),
+                ..LocalUpOptions::default()
+            };
+            let err = match LocalStack::start(&opts) {
+                Ok(_) => panic!("{mode:?}: started with a log directory that is a file"),
+                Err(e) => e,
+            };
+            assert!(err.contains("log directory"), "{mode:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn local_stack_writes_pid_before_env_and_leaves_another_stacks_pid_file() {
+        let tmp = TempDirGuard::new("rvisor-pid-file-order").expect("temp dir");
+        let other_pid = tmp.path().join("other.pids");
+        let other_text = "{\"name\": \"old\", \"pid\": 99999}\n";
+        fs::write(&other_pid, other_text).expect("write other pid file");
+
+        // A start that fails may be a second invocation beside a live stack: the file stays.
+        let fail_opts = LocalUpOptions {
+            mode: LocalMode::Real,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(other_pid.clone()),
+            startup_timeout: Duration::from_secs(1),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&fail_opts).is_err());
+        assert_eq!(
+            fs::read_to_string(&other_pid).expect("read other pid file"),
+            other_text
+        );
+
+        // If --pid-file write fails, --env-file must not have been written yet.
+        // With a 248-byte filename write_file_atomic's `.name.tmp.<pid>.<seq>` exceeds
+        // NAME_MAX (255) and fails deterministically.
+        let env_file = tmp.path().join("stack.env");
+        let long_pid = tmp.path().join("p".repeat(248));
+        let order_opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(long_pid),
+            env_file: Some(env_file.clone()),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&order_opts).is_err());
+        assert!(
+            !env_file.exists(),
+            "expected --pid-file to be written before --env-file"
+        );
+
+        // If --env-file write fails after --pid-file succeeds, PidFileGuard cleans up --pid-file.
+        let blocker = tmp.path().join("not-a-dir");
+        fs::write(&blocker, "x").expect("write blocker file");
+        let cleanup_pid = tmp.path().join("cleanup.pids");
+        let bad_env = blocker.join("stack.env");
+        let cleanup_opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(cleanup_pid.clone()),
+            env_file: Some(bad_env),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&cleanup_opts).is_err());
+        assert!(
+            !cleanup_pid.exists(),
+            "expected PidFileGuard to remove pid file when env_file write fails"
         );
     }
 

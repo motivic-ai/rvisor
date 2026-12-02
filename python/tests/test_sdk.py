@@ -8,6 +8,7 @@ Shared-machine isolation:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -1563,6 +1564,43 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
 
             # All sequential operations reused a single keep-alive TCP connection!
             self.assertEqual(srv.accepted_connections, 1)
+        finally:
+            srv.close()
+
+    def test_pause_and_both_resume_forms(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            # No default client points at this server. The bound form must use its handle.
+            with rvisor.Client(srv.url) as client:
+                with rvisor.Sandbox(client=client) as sb:
+                    job_id = sb.id
+                    snap = sb.pause()
+                    self.assertEqual(sb.state, "stopped")
+                    self.assertEqual(sb.last_snapshot, snap.manifest_digest)
+                self.assertEqual(client.get_sandbox(job_id).state, "stopped")
+                self.assertIs(sb.resume(manifest_digest=snap, wait_ready=True), sb)
+                self.assertEqual((sb.id, sb.state), (job_id, "running"))
+                sb.pause()
+                # The bound form resumes with its own client and app, and from the last snapshot when none is named.
+                with rvisor.Client(srv.url) as other:
+                    with self.assertRaises(ValueError):
+                        sb.resume(client=other)
+                with self.assertRaises(ValueError):
+                    sb.resume(app=rvisor.App("another"))
+                self.assertEqual(sb.state, "stopped")
+                self.assertIs(sb.resume(), sb)
+                self.assertEqual((sb.id, sb.state), (job_id, "running"))
+                sb.pause()
+                with rvisor.Sandbox.resume(job_id=job_id, client=client) as by_id:
+                    self.assertIsNot(by_id, sb)
+                    self.assertEqual((by_id.id, by_id.state), (job_id, "running"))
+
+                # A state reported in another case still counts as paused when the handle leaves a context.
+                sb._info = dataclasses.replace(by_id.info, state="Stopped")
+                before = len(srv.requests)
+                with sb:
+                    pass
+                self.assertEqual(len(srv.requests), before)
         finally:
             srv.close()
 

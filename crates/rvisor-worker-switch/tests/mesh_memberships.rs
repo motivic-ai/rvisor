@@ -2,6 +2,8 @@
 
 //! Integration tests for private mesh memberships in `rvisor-worker-switch`.
 
+mod support;
+
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,9 +15,11 @@ use rvisor_worker_switch::{
     MeshSetError, MockUpstreamResolver, NicFrame, NonceGenerator, RCODE_NOERROR, RCODE_NXDOMAIN,
     RateLimits, SandboxRegistration, Switch, SwitchConfig, SwitchError, TransportMeta,
     TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport, WardenNicHandle, build_dns_query,
-    build_ipv6_udp_packet, encode_dns_name, encode_tunnel_datagram, format_sandbox_internal_name,
-    parse_ip_packet,
+    build_ipv6_tcp_packet, build_ipv6_udp_packet, encode_tunnel_datagram,
+    format_sandbox_internal_name, parse_ip_packet, parse_ip_packet_with_gso, tcp_flags,
+    verify_tcp_checksum,
 };
+use support::{assert_same_negative_dns_reply, parse_single_aaaa_answer};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -183,59 +187,6 @@ fn query_dns_aaaa(
     name: &str,
 ) -> DnsMessage {
     query_dns_aaaa_wire(sw, warden, src_ip, txid, name).1
-}
-
-fn parse_single_aaaa_answer(msg: &DnsMessage) -> Ipv6Addr {
-    assert_eq!(msg.rcode(), RCODE_NOERROR);
-    assert_eq!(msg.answers.len(), 1);
-    let octets: [u8; 16] = msg.answers[0]
-        .rdata
-        .as_slice()
-        .try_into()
-        .expect("AAAA rdata must be 16 bytes");
-    Ipv6Addr::from(octets)
-}
-
-fn assert_same_negative_dns_reply(
-    actual_name: &str,
-    actual_wire: &[u8],
-    actual_msg: &DnsMessage,
-    unknown_name: &str,
-    unknown_wire: &[u8],
-    unknown_msg: &DnsMessage,
-) {
-    assert_eq!(unknown_msg.rcode(), RCODE_NXDOMAIN);
-    assert!(unknown_msg.answers.is_empty());
-    assert!(unknown_msg.authorities.is_empty());
-    assert!(unknown_msg.additional.is_empty());
-
-    assert_eq!(actual_msg.rcode(), unknown_msg.rcode());
-    assert_eq!(actual_msg.flags, unknown_msg.flags);
-    assert_eq!(actual_msg.answers, unknown_msg.answers);
-    assert_eq!(actual_msg.authorities, unknown_msg.authorities);
-    assert_eq!(actual_msg.additional, unknown_msg.additional);
-
-    // Compare the raw DNS wire bytes apart from the 2-byte query id and the echoed question name
-    // (which carries the queried domain). Every header byte after the id, plus qtype/qclass and
-    // all trailing section bytes, must be byte-for-byte identical.
-    let mut encoded_actual = Vec::new();
-    encode_dns_name(&mut encoded_actual, actual_name);
-    let mut encoded_unknown = Vec::new();
-    encode_dns_name(&mut encoded_unknown, unknown_name);
-
-    assert_eq!(&actual_wire[2..12], &unknown_wire[2..12]);
-    assert_eq!(
-        &actual_wire[12..12 + encoded_actual.len()],
-        encoded_actual.as_slice()
-    );
-    assert_eq!(
-        &unknown_wire[12..12 + encoded_unknown.len()],
-        encoded_unknown.as_slice()
-    );
-    assert_eq!(
-        &actual_wire[12 + encoded_actual.len()..],
-        &unknown_wire[12 + encoded_unknown.len()..]
-    );
 }
 
 #[test]
@@ -1079,17 +1030,43 @@ fn cached_address_after_removal_same_switch() {
     let cluster = MeshCluster::new();
     let sw = cluster.spawn_switch(1, 1);
 
-    let mesh = MeshSet::new(&[MESH_ID_BIT | 401]).unwrap();
+    let mesh_id = MESH_ID_BIT | 401;
+    let mesh = MeshSet::new(&[mesh_id]).unwrap();
     let job_a = JobId::new(4, 1);
     let job_b = JobId::new(4, 2);
     let (ip_a, warden_a) = cluster.register(&sw, job_a, 1, 10, mesh);
     let (ip_b, warden_b) = cluster.register(&sw, job_b, 1, 20, mesh);
 
-    // Positive: A resolves B's job-id name via switch DNS and caches the returned IPv6 address.
+    cluster.aliases.set_alias(1, 0, mesh_id, "peer-a", job_a);
+    cluster.aliases.set_alias(1, 0, mesh_id, "peer-b", job_b);
+
+    // Positive: A resolves B's job-id name and mesh alias via UDP DNS and caches the returned IPv6
+    // address; B resolves A's mesh alias as well.
+    let job_a_name = format_sandbox_internal_name(job_a);
     let job_b_name = format_sandbox_internal_name(job_b);
     let resp_b = query_dns_aaaa(&sw, &warden_a, ip_a, 1, &job_b_name);
     let cached_ip_b = parse_single_aaaa_answer(&resp_b);
     assert_eq!(cached_ip_b, ip_b);
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(
+            &sw,
+            &warden_a,
+            ip_a,
+            10,
+            "peer-b.rvisor.internal"
+        )),
+        ip_b
+    );
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(
+            &sw,
+            &warden_b,
+            ip_b,
+            11,
+            "peer-a.rvisor.internal"
+        )),
+        ip_a
+    );
 
     // Positive: frames flow in both directions over the shared mesh.
     send_udp_v6(&warden_a, ip_a, cached_ip_b, b"before-remove-ab");
@@ -1113,7 +1090,7 @@ fn cached_address_after_removal_same_switch() {
     assert_eq!(st.mesh_forwarded_frames, 2);
     assert_eq!(st.cross_tenant_drops, 0);
 
-    // Remove A's membership; A still holds B's cached IPv6 address.
+    // Remove A's membership; A still holds B's cached IPv6 address and B remains in `mesh`.
     sw.set_mesh_memberships(job_a, 0, MeshSet::EMPTY).unwrap();
 
     // Negative: A -> cached_ip_b is dropped and counted in cross_tenant_drops.
@@ -1135,8 +1112,9 @@ fn cached_address_after_removal_same_switch() {
     assert_eq!(st.mesh_forwarded_frames, 2);
     assert_eq!(st.cross_tenant_drops, 2);
 
-    // Negative DNS: querying B's name matches a nonexistent name byte-for-byte apart from txid
-    // and echoed question name.
+    // Negative UDP DNS: both the removed querier (A asking for B) and the remaining peer (B
+    // asking for removed peer A by job-id and mesh alias) match a nonexistent name byte-for-byte
+    // apart from txid and echoed question name.
     let unknown_name = "does-not-exist.rvisor.internal";
     let (unknown_wire, unknown_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 2, unknown_name);
     let (b_after_wire, b_after_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 3, &job_b_name);
@@ -1147,6 +1125,37 @@ fn cached_address_after_removal_same_switch() {
         unknown_name,
         &unknown_wire,
         &unknown_msg,
+    );
+    let (b_alias_wire, b_alias_msg) =
+        query_dns_aaaa_wire(&sw, &warden_a, ip_a, 4, "peer-b.rvisor.internal");
+    assert_same_negative_dns_reply(
+        "peer-b.rvisor.internal",
+        &b_alias_wire,
+        &b_alias_msg,
+        unknown_name,
+        &unknown_wire,
+        &unknown_msg,
+    );
+
+    let (b_unk_wire, b_unk_msg) = query_dns_aaaa_wire(&sw, &warden_b, ip_b, 5, unknown_name);
+    let (a_after_wire, a_after_msg) = query_dns_aaaa_wire(&sw, &warden_b, ip_b, 6, &job_a_name);
+    assert_same_negative_dns_reply(
+        &job_a_name,
+        &a_after_wire,
+        &a_after_msg,
+        unknown_name,
+        &b_unk_wire,
+        &b_unk_msg,
+    );
+    let (a_alias_wire, a_alias_msg) =
+        query_dns_aaaa_wire(&sw, &warden_b, ip_b, 7, "peer-a.rvisor.internal");
+    assert_same_negative_dns_reply(
+        "peer-a.rvisor.internal",
+        &a_alias_wire,
+        &a_alias_msg,
+        unknown_name,
+        &b_unk_wire,
+        &b_unk_msg,
     );
 }
 
@@ -1225,17 +1234,30 @@ fn cached_address_after_removal_two_switches_stale_location_cache() {
     let sw1 = cluster.spawn_switch(1, 1);
     let sw2 = cluster.spawn_switch(2, 1);
 
-    let mesh = MeshSet::new(&[MESH_ID_BIT | 403]).unwrap();
+    let mesh_id = MESH_ID_BIT | 403;
+    let mesh = MeshSet::new(&[mesh_id]).unwrap();
     let job_a = JobId::new(4, 30);
     let job_b = JobId::new(4, 40);
     let (ip_a, warden_a) = cluster.register(&sw1, job_a, 1, 10, mesh);
     let (ip_b, warden_b) = cluster.register(&sw2, job_b, 1, 20, mesh);
+    cluster.aliases.set_alias(1, 0, mesh_id, "peer-b", job_b);
 
-    // Positive: A resolves B's name and sends once so sw1's location cache holds B with `mesh`.
+    // Positive: A resolves B's job-id name and mesh alias and sends once so sw1's location cache
+    // holds B with `mesh`.
     let job_b_name = format_sandbox_internal_name(job_b);
     let resp_b = query_dns_aaaa(&sw1, &warden_a, ip_a, 1, &job_b_name);
     let cached_ip_b = parse_single_aaaa_answer(&resp_b);
     assert_eq!(cached_ip_b, ip_b);
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(
+            &sw1,
+            &warden_a,
+            ip_a,
+            10,
+            "peer-b.rvisor.internal"
+        )),
+        ip_b
+    );
 
     send_udp_v6(&warden_a, ip_a, cached_ip_b, b"stale-cache-warmup");
     let mut got_b = None;
@@ -1321,7 +1343,8 @@ fn cached_address_after_removal_two_switches_stale_location_cache() {
     assert!(recv_one(&warden_b).is_none());
     assert_eq!(sw1.cached_location(job_b), Some(updated_b));
 
-    // After cache expiry, DNS on sw1 for B's job-id name is also negative.
+    // After cache expiry, DNS on sw1 for B's job-id name and mesh alias is negative with byte
+    // parity.
     let unknown_name = "does-not-exist.rvisor.internal";
     let (unknown_wire, unknown_msg) = query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 2, unknown_name);
     let (b_after_wire, b_after_msg) = query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 3, &job_b_name);
@@ -1329,6 +1352,16 @@ fn cached_address_after_removal_two_switches_stale_location_cache() {
         &job_b_name,
         &b_after_wire,
         &b_after_msg,
+        unknown_name,
+        &unknown_wire,
+        &unknown_msg,
+    );
+    let (b_alias_wire, b_alias_msg) =
+        query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 4, "peer-b.rvisor.internal");
+    assert_same_negative_dns_reply(
+        "peer-b.rvisor.internal",
+        &b_alias_wire,
+        &b_alias_msg,
         unknown_name,
         &unknown_wire,
         &unknown_msg,
@@ -2408,4 +2441,1392 @@ fn move_cutover_carries_environment_id_across_stragglers_and_move_in() {
     assert_eq!(sw3_cached_after.worker_id, sw2.worker_id());
     assert_eq!(sw3_cached_after.epoch, PlacementEpoch(2));
     assert_eq!(sw3_cached_after.environment_id, 7);
+}
+
+// ============================================================================
+// Case 1: Removal across a move, seen through a `Moved`-refreshed cache
+// ============================================================================
+
+// Pins:
+// - `src/switch.rs` (Case C `moving_out` mesh re-validation drop on sw1),
+// - `src/switch.rs` (Case B `pending_move_in` mesh re-validation drop on sw2),
+// - `src/switch.rs` (Case A local destination mesh re-validation drop on sw2),
+// - `src/switch.rs` & `src/location.rs` (`LocationCache::apply_moved` keeping cached
+//   `mesh_ids` and renewing `expires_at_ms`),
+// - `src/switch.rs` (source-side `LocationLookup` drop on sw3 after TTL expiry; zero
+//   tunnel TX),
+// - `src/switch.rs` (`resolve_sandbox_network`) & `src/dns.rs` (post-TTL DNS
+//   job-id and mesh-alias visibility checks with byte parity).
+// Removing any of the Case C / Case B / Case A mesh checks would deliver frames to B during or
+// after the move; removing `src/switch.rs` would keep transmitting into the tunnel after
+// TTL expiry.
+#[test]
+fn removal_across_move_before_and_during_moved_cache_refresh() {
+    let unknown_name = "does-not-exist.rvisor.internal";
+
+    // Sub-scenario 1a: B's membership of M is removed on sw1 (and directory updated) before
+    // begin_move_out, and B moves sw1 -> sw2.
+    {
+        let cluster = MeshCluster::new();
+        let sw1 = cluster.spawn_switch(1, 1);
+        let sw2 = cluster.spawn_switch(2, 1);
+        let sw3 = cluster.spawn_switch(3, 1);
+        let ttl_ms = SwitchConfig::new(3, 1, cluster.inter_region_key, cluster.policy_token_key)
+            .location_cache_ttl_ms;
+
+        let mesh_id = MESH_ID_BIT | 0x7001;
+        let mesh = MeshSet::new(&[mesh_id]).unwrap();
+        let job_b = JobId::new(10, 1);
+        let job_a = JobId::new(10, 2);
+        let (ip_b, warden_b1) = cluster.register(&sw1, job_b, 1, 20, mesh);
+        let (ip_a, warden_a) = cluster.register(&sw3, job_a, 1, 10, mesh);
+        let job_b_name = format_sandbox_internal_name(job_b);
+        let alias_name = "peer-b.rvisor.internal";
+        cluster.aliases.set_alias(1, 0, mesh_id, "peer-b", job_b);
+
+        // Positive: A resolves B by job-id and mesh alias and sends to B so sw3 caches B at sw1
+        // with M.
+        assert_eq!(
+            parse_single_aaaa_answer(&query_dns_aaaa(&sw3, &warden_a, ip_a, 1, &job_b_name)),
+            ip_b
+        );
+        assert_eq!(
+            parse_single_aaaa_answer(&query_dns_aaaa(&sw3, &warden_a, ip_a, 2, alias_name)),
+            ip_b
+        );
+        send_udp_v6(&warden_a, ip_a, ip_b, b"move-pre-remove-ok");
+        let mut got = None;
+        poll_until("initial A->B delivery on sw1", &[&sw3, &sw1], || {
+            got = recv_one(&warden_b1);
+            got.is_some()
+        });
+        assert!(got.unwrap().payload.ends_with(b"move-pre-remove-ok"));
+        assert_eq!(
+            sw3.cached_location(job_b).unwrap().worker_id,
+            sw1.worker_id()
+        );
+        assert_eq!(sw3.cached_location(job_b).unwrap().mesh_ids, mesh);
+
+        // Remove B's membership on sw1, update the directory, and begin moving B sw1 -> sw2.
+        sw1.set_mesh_memberships(job_b, 0, MeshSet::EMPTY).unwrap();
+        sw2.prepare_move_in(
+            job_b,
+            PlacementEpoch(2),
+            20,
+            0,
+            MeshSet::EMPTY,
+            Some(sw1.local_tunnel_addr()),
+        )
+        .expect("prepare_move_in on sw2");
+        let move_out = sw1
+            .begin_move_out(
+                job_b,
+                0,
+                sw2.worker_id(),
+                sw2.local_tunnel_addr(),
+                sw2.region_id(),
+                PlacementEpoch(2),
+            )
+            .expect("begin_move_out on sw1");
+        let updated_b = LocationEntry {
+            job_id: job_b,
+            worker_id: sw2.worker_id(),
+            worker_addr: sw2.local_tunnel_addr(),
+            region_id: sw2.region_id(),
+            epoch: PlacementEpoch(2),
+            tenant_id: 1,
+            environment_id: 0,
+            network_id: 20,
+            mesh_ids: MeshSet::EMPTY,
+        };
+        assert!(cluster.locations.upsert(updated_b));
+
+        // During move: sw3's cache is stale (points to sw1 with M); sw1 drops in Case C.
+        send_udp_v6(&warden_a, ip_a, ip_b, b"during-move-dropped");
+        poll_until(
+            "sw1 Case C moving_out drop during move",
+            &[&sw3, &sw1, &sw2],
+            || sw1.stats().cross_tenant_drops == 1,
+        );
+        assert_eq!(sw1.stats().move_out_stragglers_forwarded, 0);
+        assert_eq!(sw2.stats().move_in_buffered_frames, 0);
+
+        // Complete move on sw2.
+        let (port_b2, warden_b2) = InMemoryNicPort::pair(256);
+        let summary = sw2
+            .attach_moved_sandbox(SandboxRegistration {
+                job_id: job_b,
+                tenant_id: 1,
+                network_id: 20,
+                epoch: PlacementEpoch(2),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port_b2),
+                imported_state: Some(rvisor_worker_switch::ImportedSandboxState::SealedToken(
+                    move_out.sealed_state_token,
+                )),
+            })
+            .expect("attach_moved_sandbox on sw2");
+        assert_eq!(summary.delivered_buffered_frames, 0);
+        assert_eq!(sw2.mesh_memberships(job_b), Some(MeshSet::EMPTY));
+        assert!(recv_one(&warden_b2).is_none());
+
+        // After move (before TTL): A sends again -> still dropped, B receives nothing.
+        send_udp_v6(&warden_a, ip_a, ip_b, b"after-move-before-ttl-dropped");
+        poll_until(
+            "sw1 Case C drop after move before TTL",
+            &[&sw3, &sw1, &sw2],
+            || sw1.stats().cross_tenant_drops == 2,
+        );
+        assert!(recv_one(&warden_b2).is_none());
+
+        // Stated bound: a remote switch's source check and DNS answers (job-id and alias) follow a
+        // removal within one location TTL; `LocationCache::apply_moved` keeps the cached
+        // memberships and renews the entry, so the bound counts from the last lookup or `Moved`.
+
+        // Advance ManualClock past location TTL: drop moves to source sw3 (nothing leaves sw3).
+        let tx_before_ttl = sw3.stats().tunnel_tx_datagrams;
+        cluster.clock.advance_ms(ttl_ms);
+        assert!(sw3.cached_location(job_b).is_none());
+
+        send_udp_v6(&warden_a, ip_a, ip_b, b"after-ttl-source-drop");
+        poll_until("source drop on sw3 after TTL", &[&sw3, &sw1, &sw2], || {
+            sw3.stats().cross_tenant_drops == 1
+        });
+        assert_eq!(sw3.stats().tunnel_tx_datagrams, tx_before_ttl);
+        assert!(recv_one(&warden_b2).is_none());
+        assert_eq!(sw3.cached_location(job_b), Some(updated_b));
+
+        // DNS after TTL must be negative with byte parity for both job-id and mesh alias.
+        let (unk_post_wire, unk_post_msg) =
+            query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 4, unknown_name);
+        let (b_post_wire, b_post_msg) = query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 5, &job_b_name);
+        assert_same_negative_dns_reply(
+            &job_b_name,
+            &b_post_wire,
+            &b_post_msg,
+            unknown_name,
+            &unk_post_wire,
+            &unk_post_msg,
+        );
+        let (alias_post_wire, alias_post_msg) =
+            query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 6, alias_name);
+        assert_same_negative_dns_reply(
+            alias_name,
+            &alias_post_wire,
+            &alias_post_msg,
+            unknown_name,
+            &unk_post_wire,
+            &unk_post_msg,
+        );
+    }
+
+    // Sub-scenario 1b: removal applied at move target `prepare_move_in(..., MeshSet::EMPTY)` and
+    // directory updated while sw1's `moving_out` still holds M so sw1 sends `Moved` to sw3,
+    // exercising `LocationCache::apply_moved` keeping stale `mesh_ids` and renewing TTL.
+    {
+        let cluster = MeshCluster::new();
+        let sw1 = cluster.spawn_switch(1, 1);
+        let sw2 = cluster.spawn_switch(2, 1);
+        let sw3 = cluster.spawn_switch(3, 1);
+        let ttl_ms = SwitchConfig::new(3, 1, cluster.inter_region_key, cluster.policy_token_key)
+            .location_cache_ttl_ms;
+
+        let mesh_id = MESH_ID_BIT | 0x7002;
+        let mesh = MeshSet::new(&[mesh_id]).unwrap();
+        let job_b = JobId::new(10, 11);
+        let job_a = JobId::new(10, 12);
+        let (ip_b, warden_b1) = cluster.register(&sw1, job_b, 1, 20, mesh);
+        let (ip_a, warden_a) = cluster.register(&sw3, job_a, 1, 10, mesh);
+        let job_b_name = format_sandbox_internal_name(job_b);
+        let alias_name = "peer-b.rvisor.internal";
+        cluster.aliases.set_alias(1, 0, mesh_id, "peer-b", job_b);
+
+        // Positive warmup so sw3 caches B at sw1 with M (and verify alias before removal).
+        assert_eq!(
+            parse_single_aaaa_answer(&query_dns_aaaa(&sw3, &warden_a, ip_a, 1, alias_name)),
+            ip_b
+        );
+        send_udp_v6(&warden_a, ip_a, ip_b, b"moved-refresh-warmup");
+        let mut got = None;
+        poll_until("warmup A->B on sw1", &[&sw3, &sw1], || {
+            got = recv_one(&warden_b1);
+            got.is_some()
+        });
+        assert!(got.unwrap().payload.ends_with(b"moved-refresh-warmup"));
+
+        // Advance half a TTL so we can verify `apply_moved` renews the cache lifetime.
+        cluster.clock.advance_ms(ttl_ms / 2);
+
+        sw2.prepare_move_in(
+            job_b,
+            PlacementEpoch(2),
+            20,
+            0,
+            MeshSet::EMPTY,
+            Some(sw1.local_tunnel_addr()),
+        )
+        .expect("prepare_move_in with empty meshes");
+        let move_out = sw1
+            .begin_move_out(
+                job_b,
+                0,
+                sw2.worker_id(),
+                sw2.local_tunnel_addr(),
+                sw2.region_id(),
+                PlacementEpoch(2),
+            )
+            .expect("begin_move_out");
+        let updated_b = LocationEntry {
+            job_id: job_b,
+            worker_id: sw2.worker_id(),
+            worker_addr: sw2.local_tunnel_addr(),
+            region_id: sw2.region_id(),
+            epoch: PlacementEpoch(2),
+            tenant_id: 1,
+            environment_id: 0,
+            network_id: 20,
+            mesh_ids: MeshSet::EMPTY,
+        };
+        assert!(cluster.locations.upsert(updated_b));
+
+        // During move: sw3 -> sw1 -> sw1 forwards straggler with M to sw2 and replies `Moved`.
+        // sw2 drops in Case B (`pending_move_in`) and sw3's cache updates to sw2 (epoch 2) while
+        // keeping stale `mesh_ids == mesh` and renewing TTL.
+        send_udp_v6(&warden_a, ip_a, ip_b, b"during-move-straggler-dropped");
+        poll_until(
+            "sw2 pending_move_in drop and sw3 Moved receipt",
+            &[&sw3, &sw1, &sw2],
+            || sw2.stats().cross_tenant_drops == 1 && sw3.stats().moved_control_received == 1,
+        );
+        assert_eq!(sw2.stats().move_in_buffered_frames, 0);
+        let refreshed = sw3.cached_location(job_b).expect("sw3 cache refreshed");
+        assert_eq!(refreshed.worker_id, sw2.worker_id());
+        assert_eq!(refreshed.epoch, PlacementEpoch(2));
+        assert_eq!(refreshed.mesh_ids, mesh);
+
+        // Complete move on sw2.
+        let (port_b2, warden_b2) = InMemoryNicPort::pair(256);
+        let summary = sw2
+            .attach_moved_sandbox(SandboxRegistration {
+                job_id: job_b,
+                tenant_id: 1,
+                network_id: 20,
+                epoch: PlacementEpoch(2),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port_b2),
+                imported_state: Some(rvisor_worker_switch::ImportedSandboxState::SealedToken(
+                    move_out.sealed_state_token,
+                )),
+            })
+            .expect("attach_moved_sandbox");
+        assert_eq!(summary.delivered_buffered_frames, 0);
+        assert!(recv_one(&warden_b2).is_none());
+
+        // Advance past original TTL, still inside the `Moved`-renewed TTL: sw3 still holds the
+        // renewed entry pointing directly to sw2, and sw2 drops in Case A.
+        cluster.clock.advance_ms(ttl_ms / 2);
+        assert_eq!(sw3.cached_location(job_b), Some(refreshed));
+        send_udp_v6(&warden_a, ip_a, ip_b, b"after-move-direct-to-sw2-dropped");
+        poll_until("sw2 Case A drop after Moved refresh", &[&sw3, &sw2], || {
+            sw2.stats().cross_tenant_drops == 2
+        });
+        assert!(recv_one(&warden_b2).is_none());
+
+        // Stated bound: a remote switch's source check and DNS answers (job-id and alias) follow a
+        // removal within one location TTL; `LocationCache::apply_moved` keeps the cached
+        // memberships and renews the entry, so the bound counts from the last `Moved`.
+
+        // Advance past the renewed TTL: drop moves to source sw3 (zero tunnel TX).
+        let tx_before_ttl = sw3.stats().tunnel_tx_datagrams;
+        cluster.clock.advance_ms(ttl_ms / 2);
+        assert!(sw3.cached_location(job_b).is_none());
+
+        send_udp_v6(&warden_a, ip_a, ip_b, b"after-renewed-ttl-source-drop");
+        poll_until(
+            "source drop on sw3 after renewed TTL",
+            &[&sw3, &sw2],
+            || sw3.stats().cross_tenant_drops == 1,
+        );
+        assert_eq!(sw3.stats().tunnel_tx_datagrams, tx_before_ttl);
+        assert!(recv_one(&warden_b2).is_none());
+        assert_eq!(sw3.cached_location(job_b), Some(updated_b));
+
+        // DNS after renewed TTL must be negative with byte parity for both job-id and mesh alias.
+        let (unk_post_wire, unk_post_msg) =
+            query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 4, unknown_name);
+        let (b_post_wire, b_post_msg) = query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 5, &job_b_name);
+        assert_same_negative_dns_reply(
+            &job_b_name,
+            &b_post_wire,
+            &b_post_msg,
+            unknown_name,
+            &unk_post_wire,
+            &unk_post_msg,
+        );
+        let (alias_post_wire, alias_post_msg) =
+            query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 6, alias_name);
+        assert_same_negative_dns_reply(
+            alias_name,
+            &alias_post_wire,
+            &alias_post_msg,
+            unknown_name,
+            &unk_post_wire,
+            &unk_post_msg,
+        );
+    }
+}
+
+// Pins:
+// - `src/switch.rs` & `src/location.rs` (`LocationCache::apply_moved` keeping
+//   `mesh_ids` and renewing TTL after B completes a move),
+// - `src/switch.rs` (Case A destination re-validation drop on sw2 after post-move
+//   removal while sw3 uses its `Moved`-refreshed cache),
+// - `src/switch.rs` (source-side drop on sw3 after renewed TTL expiry; zero tunnel TX),
+// - `src/switch.rs` (`resolve_sandbox_network`) & `src/dns.rs` (post-TTL DNS
+//   job-id and mesh-alias visibility checks with byte parity).
+// Removing destination re-validation at `src/switch.rs` would deliver frames to B after
+// post-move removal; removing source lookup at `src/switch.rs` would keep sending into
+// the tunnel after TTL expiry.
+#[test]
+fn removal_after_move_and_moved_cache_refresh() {
+    let cluster = MeshCluster::new();
+    let sw1 = cluster.spawn_switch(1, 1);
+    let sw2 = cluster.spawn_switch(2, 1);
+    let sw3 = cluster.spawn_switch(3, 1);
+    let ttl_ms = SwitchConfig::new(3, 1, cluster.inter_region_key, cluster.policy_token_key)
+        .location_cache_ttl_ms;
+
+    let mesh_id = MESH_ID_BIT | 0x7003;
+    let mesh = MeshSet::new(&[mesh_id]).unwrap();
+    let job_b = JobId::new(10, 21);
+    let job_a = JobId::new(10, 22);
+    let (ip_b, warden_b1) = cluster.register(&sw1, job_b, 1, 20, mesh);
+    let (ip_a, warden_a) = cluster.register(&sw3, job_a, 1, 10, mesh);
+    let job_b_name = format_sandbox_internal_name(job_b);
+    let alias_name = "peer-b.rvisor.internal";
+    let unknown_name = "does-not-exist.rvisor.internal";
+    cluster.aliases.set_alias(1, 0, mesh_id, "peer-b", job_b);
+
+    // Positive warmup on sw1 so sw3 caches B at sw1 with M (and verify alias before removal).
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(&sw3, &warden_a, ip_a, 1, alias_name)),
+        ip_b
+    );
+    send_udp_v6(&warden_a, ip_a, ip_b, b"post-move-warmup-sw1");
+    let mut got1 = None;
+    poll_until("warmup A->B on sw1", &[&sw3, &sw1], || {
+        got1 = recv_one(&warden_b1);
+        got1.is_some()
+    });
+    assert!(got1.unwrap().payload.ends_with(b"post-move-warmup-sw1"));
+
+    // Advance half a TTL BEFORE begin_move_out so sw3's cache is half-expired (allowing us to
+    // prove `apply_moved` renews it) while sw1's `straggler_grace_ms` (10s) stays active.
+    cluster.clock.advance_ms(ttl_ms / 2);
+
+    // Move B from sw1 to sw2 while keeping mesh M.
+    sw2.prepare_move_in(
+        job_b,
+        PlacementEpoch(2),
+        20,
+        0,
+        mesh,
+        Some(sw1.local_tunnel_addr()),
+    )
+    .expect("prepare_move_in");
+    let move_out = sw1
+        .begin_move_out(
+            job_b,
+            0,
+            sw2.worker_id(),
+            sw2.local_tunnel_addr(),
+            sw2.region_id(),
+            PlacementEpoch(2),
+        )
+        .expect("begin_move_out");
+    let (port_b2, warden_b2) = InMemoryNicPort::pair(256);
+    sw2.attach_moved_sandbox(SandboxRegistration {
+        job_id: job_b,
+        tenant_id: 1,
+        network_id: 20,
+        epoch: PlacementEpoch(2),
+        lease_deadline_ms: u64::MAX,
+        egress_blocks: Vec::new(),
+        dedicated_ingress_ips: Vec::new(),
+        egress_policy: EgressPolicy::deny_all(),
+        rate_limits: RateLimits::UNLIMITED,
+        nic: Arc::new(port_b2),
+        imported_state: Some(rvisor_worker_switch::ImportedSandboxState::SealedToken(
+            move_out.sealed_state_token,
+        )),
+    })
+    .expect("attach_moved_sandbox");
+    assert!(cluster.locations.upsert(LocationEntry {
+        job_id: job_b,
+        worker_id: sw2.worker_id(),
+        worker_addr: sw2.local_tunnel_addr(),
+        region_id: sw2.region_id(),
+        epoch: PlacementEpoch(2),
+        tenant_id: 1,
+        environment_id: 0,
+        network_id: 20,
+        mesh_ids: mesh,
+    }));
+
+    // Send A -> B while sw3 still points to sw1 so sw1 forwards to sw2 and sw3 learns sw2 via
+    // `Moved` (renewing sw3's cache TTL while keeping `mesh`).
+    send_udp_v6(&warden_a, ip_a, ip_b, b"learn-sw2-via-moved");
+    let mut got2 = None;
+    poll_until(
+        "straggler delivery on sw2 and Moved receipt on sw3",
+        &[&sw3, &sw1, &sw2],
+        || {
+            if got2.is_none() {
+                got2 = recv_one(&warden_b2);
+            }
+            got2.is_some() && sw3.stats().moved_control_received == 1
+        },
+    );
+    assert!(got2.unwrap().payload.ends_with(b"learn-sw2-via-moved"));
+    let learned = sw3.cached_location(job_b).expect("sw3 learned sw2");
+    assert_eq!(learned.worker_id, sw2.worker_id());
+    assert_eq!(learned.epoch, PlacementEpoch(2));
+    assert_eq!(learned.mesh_ids, mesh);
+
+    // Positive direct delivery on sw2 after `Moved` (sw1 is not involved).
+    let sw1_stragglers_before = sw1.stats().move_out_stragglers_forwarded;
+    send_udp_v6(&warden_a, ip_a, ip_b, b"direct-to-sw2-ok");
+    let mut got3 = None;
+    poll_until("direct A->B delivery on sw2", &[&sw3, &sw2], || {
+        got3 = recv_one(&warden_b2);
+        got3.is_some()
+    });
+    assert!(got3.unwrap().payload.ends_with(b"direct-to-sw2-ok"));
+    assert_eq!(
+        sw1.stats().move_out_stragglers_forwarded,
+        sw1_stragglers_before
+    );
+
+    // NOW remove B's membership on sw2 and update the location directory.
+    sw2.set_mesh_memberships(job_b, 0, MeshSet::EMPTY).unwrap();
+    let updated_b = LocationEntry {
+        job_id: job_b,
+        worker_id: sw2.worker_id(),
+        worker_addr: sw2.local_tunnel_addr(),
+        region_id: sw2.region_id(),
+        epoch: PlacementEpoch(2),
+        tenant_id: 1,
+        environment_id: 0,
+        network_id: 20,
+        mesh_ids: MeshSet::EMPTY,
+    };
+    assert!(cluster.locations.upsert(updated_b));
+
+    // Advance past the original TTL (still inside the `Moved`-renewed TTL): sw3 still sends to
+    // sw2 using the stale `Moved`-refreshed entry, and sw2 drops at destination re-validation.
+    cluster.clock.advance_ms(ttl_ms / 2);
+    assert_eq!(sw3.cached_location(job_b), Some(learned));
+    send_udp_v6(&warden_a, ip_a, ip_b, b"post-move-removed-dest-drop");
+    poll_until(
+        "sw2 destination drop after post-move removal",
+        &[&sw3, &sw2],
+        || sw2.stats().cross_tenant_drops == 1,
+    );
+    assert!(recv_one(&warden_b2).is_none());
+
+    // Stated bound: a remote switch's source check and DNS answers (job-id and alias) follow a
+    // removal within one location TTL; `LocationCache::apply_moved` keeps the cached memberships
+    // and renews the entry, so the bound counts from the last `Moved`.
+
+    // Advance past the renewed TTL: drop moves to source sw3 (zero tunnel TX).
+    let tx_before_ttl = sw3.stats().tunnel_tx_datagrams;
+    cluster.clock.advance_ms(ttl_ms / 2);
+    assert!(sw3.cached_location(job_b).is_none());
+
+    send_udp_v6(&warden_a, ip_a, ip_b, b"post-move-expired-source-drop");
+    poll_until(
+        "sw3 source drop after renewed TTL expiry",
+        &[&sw3, &sw2],
+        || sw3.stats().cross_tenant_drops == 1,
+    );
+    assert_eq!(sw3.stats().tunnel_tx_datagrams, tx_before_ttl);
+    assert!(recv_one(&warden_b2).is_none());
+    assert_eq!(sw3.cached_location(job_b), Some(updated_b));
+
+    // DNS after renewed TTL must be negative with byte parity for both job-id and mesh alias.
+    let (unk_post_wire, unk_post_msg) =
+        query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 12, unknown_name);
+    let (b_post_wire, b_post_msg) = query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 13, &job_b_name);
+    assert_same_negative_dns_reply(
+        &job_b_name,
+        &b_post_wire,
+        &b_post_msg,
+        unknown_name,
+        &unk_post_wire,
+        &unk_post_msg,
+    );
+    let (alias_post_wire, alias_post_msg) =
+        query_dns_aaaa_wire(&sw3, &warden_a, ip_a, 14, alias_name);
+    assert_same_negative_dns_reply(
+        alias_name,
+        &alias_post_wire,
+        &alias_post_msg,
+        unknown_name,
+        &unk_post_wire,
+        &unk_post_msg,
+    );
+}
+
+// ============================================================================
+// Case 3: Established TCP flow (including GSO) across removal
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn send_tcp_v6(
+    warden: &WardenNicHandle,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) {
+    let pkt = build_ipv6_tcp_packet(
+        src, dst, src_port, dst_port, seq, ack, flags, 65535, payload,
+    );
+    warden.tx_send(NicFrame::new_ip(pkt)).expect("tx_send TCP");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_gso_tcp_v6(
+    warden: &WardenNicHandle,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    mss: u16,
+    payload: &[u8],
+) {
+    let pkt = build_ipv6_tcp_packet(
+        src, dst, src_port, dst_port, seq, ack, flags, 65535, payload,
+    );
+    warden
+        .tx_send(NicFrame::new_gso_tcp(pkt, mss, true))
+        .expect("tx_send GSO TCP");
+}
+
+fn recv_tcp_frame(switches: &[&Switch], warden: &WardenNicHandle, what: &str) -> NicFrame {
+    let mut got = None;
+    poll_until(what, switches, || {
+        got = recv_one(warden);
+        got.is_some()
+    });
+    got.unwrap()
+}
+
+fn extract_tcp_payload(frame: &NicFrame) -> Vec<u8> {
+    let is_gso = frame.header.flags.is_gso() || frame.header.gso_mss > 0;
+    let parsed = parse_ip_packet_with_gso(&frame.payload, is_gso).expect("valid IPv6 TCP frame");
+    let TransportMeta::Tcp {
+        payload_offset,
+        payload_len,
+        ..
+    } = parsed.transport
+    else {
+        panic!("expected TCP frame");
+    };
+    if !is_gso {
+        assert!(verify_tcp_checksum(&frame.payload), "valid TCP checksum");
+    }
+    frame.payload[payload_offset..payload_offset + payload_len].to_vec()
+}
+
+// Pins:
+// - `src/switch.rs` (local `forward_sandbox_to_sandbox` checks shared mesh on
+//   every packet before `LocalDeliver`, with no cached flow-level bypass for established TCP or
+//   GSO frames).
+// Removing the mesh check in `forward_sandbox_to_sandbox` (`src/switch.rs`) would deliver the post-removal
+// data segment, GSO frame, ACK, and FIN instead of incrementing `cross_tenant_drops`.
+#[test]
+fn established_tcp_flow_across_mesh_removal_same_switch() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 0x7101]).unwrap();
+    let job_a = JobId::new(11, 1);
+    let job_b = JobId::new(11, 2);
+    let (ip_a, warden_a) = cluster.register(&sw, job_a, 1, 10, mesh);
+    let (ip_b, warden_b) = cluster.register(&sw, job_b, 1, 20, mesh);
+
+    let (port_a, port_b) = (40_000u16, 8080u16);
+    let mut seq_a = 1_000u32;
+    let mut seq_b = 5_000u32;
+
+    // 3-way TCP handshake over the shared mesh.
+    send_tcp_v6(
+        &warden_a,
+        ip_a,
+        ip_b,
+        port_a,
+        port_b,
+        seq_a,
+        0,
+        tcp_flags::SYN,
+        &[],
+    );
+    let _ = recv_tcp_frame(&[&sw], &warden_b, "TCP SYN A->B");
+    seq_a += 1;
+
+    send_tcp_v6(
+        &warden_b,
+        ip_b,
+        ip_a,
+        port_b,
+        port_a,
+        seq_b,
+        seq_a,
+        tcp_flags::SYN | tcp_flags::ACK,
+        &[],
+    );
+    let _ = recv_tcp_frame(&[&sw], &warden_a, "TCP SYN-ACK B->A");
+    seq_b += 1;
+
+    send_tcp_v6(
+        &warden_a,
+        ip_a,
+        ip_b,
+        port_a,
+        port_b,
+        seq_a,
+        seq_b,
+        tcp_flags::ACK,
+        &[],
+    );
+    let _ = recv_tcp_frame(&[&sw], &warden_b, "TCP ACK A->B");
+
+    // Bidirectional data + positive multi-segment GSO frame before removal.
+    let data_a = b"established-tcp-a-to-b";
+    send_tcp_v6(
+        &warden_a,
+        ip_a,
+        ip_b,
+        port_a,
+        port_b,
+        seq_a,
+        seq_b,
+        tcp_flags::ACK | tcp_flags::PSH,
+        data_a,
+    );
+    let f_a = recv_tcp_frame(&[&sw], &warden_b, "TCP data A->B");
+    assert_eq!(extract_tcp_payload(&f_a), data_a);
+    seq_a += data_a.len() as u32;
+
+    let gso_before: Vec<u8> = (0..4000usize).map(|i| (i % 251) as u8).collect();
+    send_gso_tcp_v6(
+        &warden_a,
+        ip_a,
+        ip_b,
+        port_a,
+        port_b,
+        seq_a,
+        seq_b,
+        tcp_flags::ACK | tcp_flags::PSH,
+        1440,
+        &gso_before,
+    );
+    let f_gso = recv_tcp_frame(&[&sw], &warden_b, "TCP GSO A->B");
+    assert_eq!(f_gso.header.gso_mss, 1440);
+    assert_eq!(extract_tcp_payload(&f_gso), gso_before);
+    seq_a += gso_before.len() as u32;
+
+    let data_b = b"established-tcp-b-to-a";
+    send_tcp_v6(
+        &warden_b,
+        ip_b,
+        ip_a,
+        port_b,
+        port_a,
+        seq_b,
+        seq_a,
+        tcp_flags::ACK | tcp_flags::PSH,
+        data_b,
+    );
+    let f_b = recv_tcp_frame(&[&sw], &warden_a, "TCP data B->A");
+    assert_eq!(extract_tcp_payload(&f_b), data_b);
+    seq_b += data_b.len() as u32;
+
+    let st_before = sw.stats();
+    assert_eq!(st_before.local_forwarded_frames, 6);
+    assert_eq!(st_before.mesh_forwarded_frames, 6);
+    assert_eq!(st_before.cross_tenant_drops, 0);
+
+    // Remove B's membership on the active flow.
+    sw.set_mesh_memberships(job_b, 0, MeshSet::EMPTY).unwrap();
+
+    // 1. Further data segment from A -> dropped and counted.
+    let after_data = b"post-removal-tcp-data";
+    send_tcp_v6(
+        &warden_a,
+        ip_a,
+        ip_b,
+        port_a,
+        port_b,
+        seq_a,
+        seq_b,
+        tcp_flags::ACK | tcp_flags::PSH,
+        after_data,
+    );
+    poll_until("same-switch TCP data drop", &[&sw], || {
+        sw.stats().cross_tenant_drops == 1
+    });
+    assert!(recv_one(&warden_b).is_none());
+    seq_a += after_data.len() as u32;
+
+    // 2. Multi-segment GSO frame from A -> dropped and counted.
+    let gso_after: Vec<u8> = (0..4000usize).map(|i| ((i * 7) % 251) as u8).collect();
+    send_gso_tcp_v6(
+        &warden_a,
+        ip_a,
+        ip_b,
+        port_a,
+        port_b,
+        seq_a,
+        seq_b,
+        tcp_flags::ACK | tcp_flags::PSH,
+        1440,
+        &gso_after,
+    );
+    poll_until("same-switch TCP GSO drop", &[&sw], || {
+        sw.stats().cross_tenant_drops == 2
+    });
+    assert!(recv_one(&warden_b).is_none());
+
+    // 3. ACK from B -> dropped and counted.
+    send_tcp_v6(
+        &warden_b,
+        ip_b,
+        ip_a,
+        port_b,
+        port_a,
+        seq_b,
+        seq_a,
+        tcp_flags::ACK,
+        &[],
+    );
+    poll_until("same-switch TCP ACK drop", &[&sw], || {
+        sw.stats().cross_tenant_drops == 3
+    });
+    assert!(recv_one(&warden_a).is_none());
+
+    // 4. FIN from B -> dropped and counted.
+    send_tcp_v6(
+        &warden_b,
+        ip_b,
+        ip_a,
+        port_b,
+        port_a,
+        seq_b,
+        seq_a,
+        tcp_flags::FIN | tcp_flags::ACK,
+        &[],
+    );
+    poll_until("same-switch TCP FIN drop", &[&sw], || {
+        sw.stats().cross_tenant_drops == 4
+    });
+    assert!(recv_one(&warden_a).is_none());
+    assert!(recv_one(&warden_b).is_none());
+
+    let st_after = sw.stats();
+    assert_eq!(
+        st_after.local_forwarded_frames,
+        st_before.local_forwarded_frames
+    );
+    assert_eq!(
+        st_after.mesh_forwarded_frames,
+        st_before.mesh_forwarded_frames
+    );
+    assert_eq!(st_after.cross_tenant_drops, 4);
+}
+
+// Pins:
+// - `src/switch.rs` (source-side cached-location mesh check runs BEFORE
+//   `segment_tcp_gso` and tunnel TX),
+// - `src/switch.rs` (destination re-validation checks every incoming tunnel segment,
+//   dropping each GSO-split segment individually when the sender's location cache is still stale).
+// Removing `src/switch.rs` would deliver A's data and GSO segments to B across the tunnel;
+// removing `src/switch.rs` would leak B's ACK/FIN (or A's GSO frame) into the tunnel.
+#[test]
+fn established_tcp_flow_across_mesh_removal_two_switches() {
+    fn run_variant(remove_receiver_b: bool) {
+        let cluster = MeshCluster::new();
+        let sw1 = cluster.spawn_switch(1, 1);
+        let sw2 = cluster.spawn_switch(2, 1);
+
+        let mesh = MeshSet::new(&[MESH_ID_BIT | 0x7102]).unwrap();
+        let job_a = JobId::new(11, 10);
+        let job_b = JobId::new(11, 20);
+        let (ip_a, warden_a) = cluster.register(&sw1, job_a, 1, 10, mesh);
+        let (ip_b, warden_b) = cluster.register(&sw2, job_b, 1, 20, mesh);
+
+        let (port_a, port_b) = (41_000u16, 8081u16);
+        let mut seq_a = 10_000u32;
+        let mut seq_b = 20_000u32;
+
+        // Establish TCP connection across the tunnel.
+        send_tcp_v6(
+            &warden_a,
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            seq_a,
+            0,
+            tcp_flags::SYN,
+            &[],
+        );
+        let _ = recv_tcp_frame(&[&sw1, &sw2], &warden_b, "tunnel TCP SYN");
+        seq_a += 1;
+
+        send_tcp_v6(
+            &warden_b,
+            ip_b,
+            ip_a,
+            port_b,
+            port_a,
+            seq_b,
+            seq_a,
+            tcp_flags::SYN | tcp_flags::ACK,
+            &[],
+        );
+        let _ = recv_tcp_frame(&[&sw1, &sw2], &warden_a, "tunnel TCP SYN-ACK");
+        seq_b += 1;
+
+        send_tcp_v6(
+            &warden_a,
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            seq_a,
+            seq_b,
+            tcp_flags::ACK,
+            &[],
+        );
+        let _ = recv_tcp_frame(&[&sw1, &sw2], &warden_b, "tunnel TCP ACK");
+
+        // Positive bidirectional data + positive 3-segment GSO frame (4000B / 1440B = 3 segs).
+        let data_a = b"tunnel-tcp-a-to-b";
+        send_tcp_v6(
+            &warden_a,
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            seq_a,
+            seq_b,
+            tcp_flags::ACK | tcp_flags::PSH,
+            data_a,
+        );
+        let f_a = recv_tcp_frame(&[&sw1, &sw2], &warden_b, "tunnel TCP data A->B");
+        assert_eq!(extract_tcp_payload(&f_a), data_a);
+        seq_a += data_a.len() as u32;
+
+        let gso_before: Vec<u8> = (0..4000usize).map(|i| (i % 241) as u8).collect();
+        send_gso_tcp_v6(
+            &warden_a,
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            seq_a,
+            seq_b,
+            tcp_flags::ACK | tcp_flags::PSH,
+            1440,
+            &gso_before,
+        );
+        let mut reassembled = Vec::new();
+        poll_until("tunnel GSO A->B delivery", &[&sw1, &sw2], || {
+            while let Some(f) = recv_one(&warden_b) {
+                reassembled.extend_from_slice(&extract_tcp_payload(&f));
+            }
+            reassembled.len() == gso_before.len()
+        });
+        assert_eq!(reassembled, gso_before);
+        assert_eq!(sw1.stats().gso_segments_emitted, 3);
+        seq_a += gso_before.len() as u32;
+
+        let data_b = b"tunnel-tcp-b-to-a";
+        send_tcp_v6(
+            &warden_b,
+            ip_b,
+            ip_a,
+            port_b,
+            port_a,
+            seq_b,
+            seq_a,
+            tcp_flags::ACK | tcp_flags::PSH,
+            data_b,
+        );
+        let f_b = recv_tcp_frame(&[&sw1, &sw2], &warden_a, "tunnel TCP data B->A");
+        assert_eq!(extract_tcp_payload(&f_b), data_b);
+        seq_b += data_b.len() as u32;
+
+        assert!(sw1.cached_location(job_b).is_some());
+        assert!(sw2.cached_location(job_a).is_some());
+
+        // Remove membership on one side while the peer's location cache is still stale.
+        if remove_receiver_b {
+            sw2.set_mesh_memberships(job_b, 0, MeshSet::EMPTY).unwrap();
+        } else {
+            sw1.set_mesh_memberships(job_a, 0, MeshSet::EMPTY).unwrap();
+        }
+
+        let sw1_before = sw1.stats();
+        let sw2_before = sw2.stats();
+
+        // 1. Further data segment from A.
+        let after_data = b"tunnel-post-removal-data";
+        send_tcp_v6(
+            &warden_a,
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            seq_a,
+            seq_b,
+            tcp_flags::ACK | tcp_flags::PSH,
+            after_data,
+        );
+        if remove_receiver_b {
+            poll_until("sw2 dest drop of A data", &[&sw1, &sw2], || {
+                sw2.stats().cross_tenant_drops == sw2_before.cross_tenant_drops + 1
+            });
+        } else {
+            poll_until("sw1 source drop of A data", &[&sw1, &sw2], || {
+                sw1.stats().cross_tenant_drops == sw1_before.cross_tenant_drops + 1
+            });
+            sw2.poll_once();
+            assert_eq!(
+                sw1.stats().tunnel_tx_datagrams,
+                sw1_before.tunnel_tx_datagrams
+            );
+        }
+        assert!(recv_one(&warden_b).is_none());
+        seq_a += after_data.len() as u32;
+
+        // 2. Multi-segment GSO frame from A (4000B / 1440B = 3 segments).
+        let gso_after: Vec<u8> = (0..4000usize).map(|i| ((i * 13) % 241) as u8).collect();
+        send_gso_tcp_v6(
+            &warden_a,
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            seq_a,
+            seq_b,
+            tcp_flags::ACK | tcp_flags::PSH,
+            1440,
+            &gso_after,
+        );
+        if remove_receiver_b {
+            // sw1 segments into 3 datagrams and sw2 drops all 3 on destination re-validation.
+            poll_until("sw2 dest drop of 3 GSO segments", &[&sw1, &sw2], || {
+                sw2.stats().cross_tenant_drops == sw2_before.cross_tenant_drops + 4
+            });
+            assert_eq!(
+                sw1.stats().gso_segments_emitted,
+                sw1_before.gso_segments_emitted + 3
+            );
+        } else {
+            // sw1 drops the GSO frame at source before segmentation; nothing enters the tunnel.
+            poll_until("sw1 source drop of GSO frame", &[&sw1, &sw2], || {
+                sw1.stats().cross_tenant_drops == sw1_before.cross_tenant_drops + 2
+            });
+            sw2.poll_once();
+            assert_eq!(
+                sw1.stats().gso_segments_emitted,
+                sw1_before.gso_segments_emitted
+            );
+            assert_eq!(
+                sw1.stats().tunnel_tx_datagrams,
+                sw1_before.tunnel_tx_datagrams
+            );
+        }
+        assert!(recv_one(&warden_b).is_none());
+
+        // 3. ACK from B.
+        send_tcp_v6(
+            &warden_b,
+            ip_b,
+            ip_a,
+            port_b,
+            port_a,
+            seq_b,
+            seq_a,
+            tcp_flags::ACK,
+            &[],
+        );
+        if remove_receiver_b {
+            poll_until("sw2 source drop of B ACK", &[&sw1, &sw2], || {
+                sw2.stats().cross_tenant_drops == sw2_before.cross_tenant_drops + 5
+            });
+            sw1.poll_once();
+            assert_eq!(
+                sw2.stats().tunnel_tx_datagrams,
+                sw2_before.tunnel_tx_datagrams
+            );
+        } else {
+            poll_until("sw1 dest drop of B ACK", &[&sw1, &sw2], || {
+                sw1.stats().cross_tenant_drops == sw1_before.cross_tenant_drops + 3
+            });
+        }
+        assert!(recv_one(&warden_a).is_none());
+
+        // 4. FIN from B.
+        send_tcp_v6(
+            &warden_b,
+            ip_b,
+            ip_a,
+            port_b,
+            port_a,
+            seq_b,
+            seq_a,
+            tcp_flags::FIN | tcp_flags::ACK,
+            &[],
+        );
+        if remove_receiver_b {
+            poll_until("sw2 source drop of B FIN", &[&sw1, &sw2], || {
+                sw2.stats().cross_tenant_drops == sw2_before.cross_tenant_drops + 6
+            });
+            sw1.poll_once();
+            assert_eq!(
+                sw2.stats().tunnel_tx_datagrams,
+                sw2_before.tunnel_tx_datagrams
+            );
+        } else {
+            poll_until("sw1 dest drop of B FIN", &[&sw1, &sw2], || {
+                sw1.stats().cross_tenant_drops == sw1_before.cross_tenant_drops + 4
+            });
+        }
+        assert!(recv_one(&warden_a).is_none());
+        assert!(recv_one(&warden_b).is_none());
+    }
+
+    run_variant(true);
+    run_variant(false);
+}
+
+// ============================================================================
+// Case 4: Open TCP/53 session across removal (zero and non-zero environments)
+// ============================================================================
+
+struct TcpDnsClient {
+    src_ip: Ipv6Addr,
+    dns_ip: Ipv6Addr,
+    src_port: u16,
+    client_seq: u32,
+    server_seq: u32,
+}
+
+impl TcpDnsClient {
+    fn open(sw: &Switch, warden: &WardenNicHandle, src_ip: Ipv6Addr, src_port: u16) -> Self {
+        let dns_ip = sw.address_config().dns_ipv6;
+        let client_isn = 10_000u32;
+        send_tcp_v6(
+            warden,
+            src_ip,
+            dns_ip,
+            src_port,
+            53,
+            client_isn,
+            0,
+            tcp_flags::SYN,
+            &[],
+        );
+        let reply = recv_tcp_frame(&[sw], warden, "TCP/53 SYN-ACK");
+        let parsed = parse_ip_packet(&reply.payload).expect("valid IPv6 TCP/53 SYN-ACK");
+        assert_eq!(parsed.src_ip, IpAddr::V6(dns_ip));
+        let TransportMeta::Tcp {
+            src_port: 53,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            ..
+        } = parsed.transport
+        else {
+            panic!("expected TCP/53 SYN-ACK");
+        };
+        assert_eq!(dst_port, src_port);
+        assert_eq!(
+            flags & (tcp_flags::SYN | tcp_flags::ACK),
+            tcp_flags::SYN | tcp_flags::ACK
+        );
+        assert_eq!(ack, client_isn.wrapping_add(1));
+
+        Self {
+            src_ip,
+            dns_ip,
+            src_port,
+            client_seq: client_isn.wrapping_add(1),
+            server_seq: seq.wrapping_add(1),
+        }
+    }
+
+    fn query_aaaa_wire(
+        &mut self,
+        sw: &Switch,
+        warden: &WardenNicHandle,
+        txid: u16,
+        name: &str,
+    ) -> (Vec<u8>, DnsMessage) {
+        let query = build_dns_query(txid, name, DNS_TYPE_AAAA);
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&query);
+
+        send_tcp_v6(
+            warden,
+            self.src_ip,
+            self.dns_ip,
+            self.src_port,
+            53,
+            self.client_seq,
+            self.server_seq,
+            tcp_flags::ACK | tcp_flags::PSH,
+            &framed,
+        );
+        self.client_seq = self.client_seq.wrapping_add(framed.len() as u32);
+
+        let reply = recv_tcp_frame(&[sw], warden, "TCP/53 DNS reply");
+        assert!(verify_tcp_checksum(&reply.payload));
+        let parsed = parse_ip_packet(&reply.payload).expect("valid IPv6 TCP/53 reply");
+        assert_eq!(parsed.src_ip, IpAddr::V6(self.dns_ip));
+        let TransportMeta::Tcp {
+            src_port: 53,
+            dst_port,
+            seq,
+            ack,
+            payload_offset,
+            payload_len,
+            ..
+        } = parsed.transport
+        else {
+            panic!("expected TCP/53 data reply");
+        };
+        assert_eq!(dst_port, self.src_port);
+        assert_eq!(seq, self.server_seq);
+        assert_eq!(ack, self.client_seq);
+        assert!(
+            payload_len >= 2,
+            "TCP/53 reply must carry 2-byte length prefix"
+        );
+        self.server_seq = self.server_seq.wrapping_add(payload_len as u32);
+
+        let tcp_payload = &reply.payload[payload_offset..payload_offset + payload_len];
+        let wire_len = u16::from_be_bytes([tcp_payload[0], tcp_payload[1]]) as usize;
+        assert_eq!(
+            wire_len,
+            tcp_payload.len() - 2,
+            "TCP/53 2-byte length prefix must match DNS message length"
+        );
+        let wire = tcp_payload[2..].to_vec();
+        let msg = DnsMessage::parse(&wire).expect("valid TCP/53 DNS wire reply");
+        assert_eq!(msg.id, txid);
+        (wire, msg)
+    }
+
+    fn close(mut self, sw: &Switch, warden: &WardenNicHandle) {
+        send_tcp_v6(
+            warden,
+            self.src_ip,
+            self.dns_ip,
+            self.src_port,
+            53,
+            self.client_seq,
+            self.server_seq,
+            tcp_flags::FIN | tcp_flags::ACK,
+            &[],
+        );
+        self.client_seq = self.client_seq.wrapping_add(1);
+        let reply = recv_tcp_frame(&[sw], warden, "TCP/53 FIN-ACK");
+        let parsed = parse_ip_packet(&reply.payload).expect("valid IPv6 TCP/53 FIN-ACK");
+        let TransportMeta::Tcp {
+            src_port: 53,
+            dst_port,
+            ack,
+            flags,
+            ..
+        } = parsed.transport
+        else {
+            panic!("expected TCP/53 FIN-ACK");
+        };
+        assert_eq!(dst_port, self.src_port);
+        assert_eq!(ack, self.client_seq);
+        assert_ne!(flags & tcp_flags::FIN, 0);
+        assert_ne!(flags & tcp_flags::ACK, 0);
+    }
+}
+
+fn run_tcp_dns_open_session_removal(env_id: u32, remove_b: bool) {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let tenant_id = 1u64;
+    let mesh_id = MESH_ID_BIT | 0x7201;
+    let mesh = MeshSet::new(&[mesh_id]).unwrap();
+    let job_a = JobId::new(12, 1);
+    let job_b = JobId::new(12, 2);
+    let (ip_a, warden_a) = cluster.register_in_env(&sw, job_a, tenant_id, env_id, 10, mesh);
+    let (ip_b, _warden_b) = cluster.register_in_env(&sw, job_b, tenant_id, env_id, 20, mesh);
+
+    let alias_label = "db";
+    let alias_name = "db.rvisor.internal";
+    let job_b_name = format_sandbox_internal_name(job_b);
+    let unknown_name = "does-not-exist.rvisor.internal";
+    cluster
+        .aliases
+        .set_alias(tenant_id, env_id, mesh_id, alias_label, job_b);
+
+    // Open ONE TCP/53 session and resolve both B's job-id name and B's mesh alias positively.
+    let mut tcp = TcpDnsClient::open(&sw, &warden_a, ip_a, 54_000 + env_id as u16);
+    let (_, pos_id_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 1, &job_b_name);
+    assert_eq!(parse_single_aaaa_answer(&pos_id_msg), ip_b);
+    let (_, pos_alias_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 2, alias_name);
+    assert_eq!(parse_single_aaaa_answer(&pos_alias_msg), ip_b);
+
+    // Remove membership while the TCP/53 session stays open.
+    let removed_job = if remove_b { job_b } else { job_a };
+    sw.set_mesh_memberships(removed_job, env_id, MeshSet::EMPTY)
+        .unwrap();
+
+    // Baseline unknown-name negative reply on the SAME TCP/53 connection.
+    let (unk_wire, unk_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 3, unknown_name);
+
+    // Second query for B's job-id name on the SAME TCP/53 connection: negative with byte parity.
+    let (b_id_wire, b_id_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 4, &job_b_name);
+    assert_same_negative_dns_reply(
+        &job_b_name,
+        &b_id_wire,
+        &b_id_msg,
+        unknown_name,
+        &unk_wire,
+        &unk_msg,
+    );
+
+    // Second query for B's mesh alias on the SAME TCP/53 connection: negative with byte parity.
+    let (b_alias_wire, b_alias_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 5, alias_name);
+    assert_same_negative_dns_reply(
+        alias_name,
+        &b_alias_wire,
+        &b_alias_msg,
+        unknown_name,
+        &unk_wire,
+        &unk_msg,
+    );
+
+    tcp.close(&sw, &warden_a);
+}
+
+// Pins:
+// - `src/switch.rs` (`handle_tcp_dns_packet` re-reads fresh `environment_id`
+//   and `mesh_ids` on every TCP/53 packet rather than caching them per `TcpDnsSession`),
+// - `src/dns.rs` (`TcpDnsTable` delegates each length-prefixed query to
+//   `DnsProxy::handle_query` with the caller's live `environment_id` and `mesh_ids`).
+// Caching `mesh_ids` on `TcpDnsSession` at SYN time would cause post-removal queries on the open
+// TCP/53 connection to keep returning `ip_b`.
+#[test]
+fn tcp_dns_open_session_after_removing_querier_membership() {
+    run_tcp_dns_open_session_removal(0, false);
+    run_tcp_dns_open_session_removal(7, false);
+}
+
+// Pins:
+// - `src/switch.rs` (`handle_tcp_dns_packet` + `resolve_sandbox_network`),
+// - `src/dns.rs` (job-id resolution checks target's live `mesh_ids`, and mesh alias
+//   resolution must not return a peer whose membership in `mesh_id` was removed).
+// Without checking the alias target's live membership in `src/dns.rs`, removing B's
+// membership while A remains in `mesh_id` still resolves B's mesh alias on the open TCP/53 session.
+#[test]
+fn tcp_dns_open_session_after_removing_peer_membership() {
+    run_tcp_dns_open_session_removal(0, true);
+    run_tcp_dns_open_session_removal(7, true);
+}
+
+// Pins:
+// - `src/switch.rs` (`handle_tcp_dns_packet` passes non-zero `environment_id`
+//   into `TcpDnsTable::handle_tcp_packet`),
+// - `src/dns.rs` (exact `dst_env == environment_id` check for job-id resolution and
+//   environment-scoped `AliasDirectory::resolve_alias` for mesh aliases over TCP/53).
+// Dropping `environment_id` in `handle_tcp_dns_packet` (e.g. hardcoding `0`) or removing
+// `dst_env == environment_id` in `src/dns.rs` would resolve B or fail to resolve A's own
+// env-1 alias over TCP/53.
+#[test]
+fn tcp_dns_different_environments_negative_from_first_query() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let tenant_id = 1u64;
+    let mesh_id = MESH_ID_BIT | 0x7202;
+    let mesh = MeshSet::new(&[mesh_id]).unwrap();
+    let job_a = JobId::new(12, 11);
+    let job_b = JobId::new(12, 12);
+    let (ip_a, warden_a) = cluster.register_in_env(&sw, job_a, tenant_id, 1, 10, mesh);
+    let (ip_b, _warden_b) = cluster.register_in_env(&sw, job_b, tenant_id, 2, 20, mesh);
+
+    cluster
+        .aliases
+        .set_alias(tenant_id, 1, mesh_id, "svc-a", job_a);
+    cluster
+        .aliases
+        .set_alias(tenant_id, 2, mesh_id, "db", job_b);
+
+    let job_b_name = format_sandbox_internal_name(job_b);
+    let unknown_name = "does-not-exist.rvisor.internal";
+
+    let mut tcp = TcpDnsClient::open(&sw, &warden_a, ip_a, 54_100);
+    let (unk_wire, unk_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 1, unknown_name);
+
+    // First query for B's job-id name across environments: negative with byte parity.
+    let (b_id_wire, b_id_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 2, &job_b_name);
+    assert_same_negative_dns_reply(
+        &job_b_name,
+        &b_id_wire,
+        &b_id_msg,
+        unknown_name,
+        &unk_wire,
+        &unk_msg,
+    );
+
+    // First query for B's env-2 mesh alias: negative with byte parity.
+    let (b_alias_wire, b_alias_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 3, "db.rvisor.internal");
+    assert_same_negative_dns_reply(
+        "db.rvisor.internal",
+        &b_alias_wire,
+        &b_alias_msg,
+        unknown_name,
+        &unk_wire,
+        &unk_msg,
+    );
+
+    // Positive proof on the same TCP/53 connection: A's own env-1 mesh alias resolves to ip_a
+    // (confirming non-zero environment_id=1 is forwarded through handle_tcp_dns_packet).
+    let (_, a_alias_msg) = tcp.query_aaaa_wire(&sw, &warden_a, 4, "svc-a.rvisor.internal");
+    assert_eq!(parse_single_aaaa_answer(&a_alias_msg), ip_a);
+    assert_ne!(ip_a, ip_b);
+
+    tcp.close(&sw, &warden_a);
 }
