@@ -1589,6 +1589,377 @@ impl ExtentTree {
             internals,
         })
     }
+
+    /// Create a streaming [`ExtentTreeWriter`] that builds a full [`ExtentTree`] of `total_size`
+    /// bytes in bounded `O(blob_cap)` memory without holding the whole image in RAM.
+    pub fn writer<S: BlobStore + ?Sized>(
+        store: &S,
+        total_size: u64,
+        blob_cap: usize,
+    ) -> Result<ExtentTreeWriter<'_, S>, BlobError> {
+        ExtentTreeWriter::new(store, total_size, blob_cap)
+    }
+
+    /// Create a streaming [`ExtentDeltaWriter`] that builds an incremental delta [`ExtentTree`]
+    /// over `self` in bounded `O(blob_cap)` memory, sharing every untouched leaf and internal
+    /// subtree directly with `self`.
+    pub fn delta_writer<'a, S: BlobStore + ?Sized>(
+        &'a self,
+        store: &'a S,
+        blob_cap: usize,
+    ) -> Result<ExtentDeltaWriter<'a, S>, BlobError> {
+        ExtentDeltaWriter::new(self, store, blob_cap)
+    }
+}
+
+/// Bounded-memory streaming blob packer shared by [`ExtentTreeWriter`] and [`ExtentDeltaWriter`].
+struct StreamingBlobPacker<'a, S: BlobStore + ?Sized> {
+    store: &'a S,
+    cap: usize,
+    buf: Vec<u8>,
+    /// Coalesced `(guest_offset, buf_offset, len)` segments currently buffered in `buf`.
+    pending: Vec<(u64, u32, u32)>,
+    seen_blobs: HashMap<BlobId, u64>,
+}
+
+impl<'a, S: BlobStore + ?Sized> StreamingBlobPacker<'a, S> {
+    fn new(store: &'a S, cap: usize) -> Self {
+        Self {
+            store,
+            cap,
+            buf: Vec::new(),
+            pending: Vec::new(),
+            seen_blobs: HashMap::new(),
+        }
+    }
+
+    fn push_page(
+        &mut self,
+        guest_offset: u64,
+        page: &[u8; EXTENT_PAGE_SIZE as usize],
+        buckets: &mut BTreeMap<u64, Vec<ExtentRun>>,
+    ) -> Result<(), BlobError> {
+        if self.buf.capacity() == 0 {
+            self.buf.reserve_exact(self.cap);
+        }
+        let buf_offset = self.buf.len() as u32;
+        self.buf.extend_from_slice(page);
+        let page_len = EXTENT_PAGE_SIZE as u32;
+        if let Some(last) = self.pending.last_mut()
+            && last.0 + u64::from(last.2) == guest_offset
+            && last.1 + last.2 == buf_offset
+        {
+            last.2 += page_len;
+        } else {
+            self.pending.push((guest_offset, buf_offset, page_len));
+        }
+        if self.buf.len() == self.cap {
+            self.flush(buckets)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, buckets: &mut BTreeMap<u64, Vec<ExtentRun>>) -> Result<(), BlobError> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let (blob_id, _) = self.store.put_data(&self.buf)?;
+        let blob_len = self.buf.len() as u64;
+        self.seen_blobs
+            .entry(blob_id)
+            .and_modify(|m| *m = (*m).max(blob_len))
+            .or_insert(blob_len);
+
+        for (guest_offset, blob_offset, len) in self.pending.drain(..) {
+            let run = ExtentRun {
+                guest_offset,
+                len: u64::from(len),
+                source: ExtentSource::Blob {
+                    blob_id,
+                    blob_offset,
+                },
+            };
+            push_run_into_buckets(buckets, run);
+        }
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn record_stats(&self, stats: &mut ExtentWriteStats) {
+        stats.data_blobs_written = self.seen_blobs.len();
+        stats.data_bytes_written = self.seen_blobs.values().sum();
+    }
+}
+
+fn push_run_into_buckets(buckets: &mut BTreeMap<u64, Vec<ExtentRun>>, run: ExtentRun) {
+    let mut cur = run.guest_offset;
+    let end = run.end();
+    while cur < end {
+        let bucket = cur / EXTENT_LEAF_SPAN;
+        let bucket_end = bucket.saturating_add(1).saturating_mul(EXTENT_LEAF_SPAN);
+        let piece_end = end.min(bucket_end);
+        let delta = cur - run.guest_offset;
+        let len = piece_end - cur;
+        let source = slice_extent_source(run.source, delta)
+            .expect("validated ExtentRun slice offset must not overflow");
+        push_coalesced(
+            buckets.entry(bucket).or_default(),
+            ExtentRun {
+                guest_offset: cur,
+                len,
+                source,
+            },
+        );
+        cur = piece_end;
+    }
+}
+
+#[inline]
+fn is_page_all_zero(page: &[u8; EXTENT_PAGE_SIZE as usize]) -> bool {
+    let (words, _) = page.as_chunks::<8>();
+    words.iter().all(|w| u64::from_ne_bytes(*w) == 0)
+}
+
+/// Streaming full [`ExtentTree`] writer operating in bounded `O(blob_cap)` memory.
+///
+/// Callers feed non-overlapping, page-aligned ranges in strictly ascending `guest_offset` order
+/// via [`Self::write_range`]. Unwritten gaps and all-zero 4 KiB pages become zero runs and store
+/// no data blobs. Non-zero pages are packed contiguously into exact `blob_cap`-byte data blobs
+/// (with a shorter final blob if needed), so the resulting blobs and tree root are identical for
+/// the same logical content regardless of how the caller chunks or skips holes.
+pub struct ExtentTreeWriter<'a, S: BlobStore + ?Sized> {
+    packer: StreamingBlobPacker<'a, S>,
+    total_size: u64,
+    cursor: u64,
+    buckets: BTreeMap<u64, Vec<ExtentRun>>,
+    zero_pages_skipped: u64,
+}
+
+impl<'a, S: BlobStore + ?Sized> ExtentTreeWriter<'a, S> {
+    /// Start a new streaming writer for an image of `total_size` bytes (a multiple of
+    /// [`EXTENT_PAGE_SIZE`]). Passing `blob_cap == 0` uses [`DEFAULT_BLOB_CAP`].
+    pub fn new(store: &'a S, total_size: u64, blob_cap: usize) -> Result<Self, BlobError> {
+        validate_page_aligned_len(total_size)?;
+        let cap = if blob_cap == 0 {
+            DEFAULT_BLOB_CAP
+        } else {
+            blob_cap
+        };
+        validate_blob_cap(cap)?;
+        Ok(Self {
+            packer: StreamingBlobPacker::new(store, cap),
+            total_size,
+            cursor: 0,
+            buckets: BTreeMap::new(),
+            zero_pages_skipped: 0,
+        })
+    }
+
+    /// Return the number of all-zero 4 KiB pages encountered inside supplied `write_range` slices.
+    pub const fn zero_pages_skipped(&self) -> u64 {
+        self.zero_pages_skipped
+    }
+
+    /// Feed a page-aligned slice covering `[guest_offset, guest_offset + data.len())`.
+    ///
+    /// `guest_offset` must be `>=` the end of the previous range (any skipped gap is treated as
+    /// zero runs), and `guest_offset + data.len()` must not exceed `total_size`.
+    pub fn write_range(&mut self, guest_offset: u64, data: &[u8]) -> Result<(), BlobError> {
+        validate_page_aligned_len(guest_offset)?;
+        validate_page_aligned_len(data.len() as u64)?;
+        let end = guest_offset
+            .checked_add(data.len() as u64)
+            .ok_or(BlobError::OutOfBounds {
+                offset: guest_offset,
+                len: data.len() as u64,
+                total: self.total_size,
+            })?;
+        if end > self.total_size {
+            return Err(BlobError::OutOfBounds {
+                offset: guest_offset,
+                len: data.len() as u64,
+                total: self.total_size,
+            });
+        }
+        if guest_offset < self.cursor {
+            return Err(BlobError::InvalidFormat(format!(
+                "ExtentTreeWriter range start {guest_offset} precedes cursor {}",
+                self.cursor
+            )));
+        }
+
+        let (pages, _) = data.as_chunks::<{ EXTENT_PAGE_SIZE as usize }>();
+        let mut off = guest_offset;
+        for page in pages {
+            if is_page_all_zero(page) {
+                self.zero_pages_skipped += 1;
+            } else {
+                self.packer.push_page(off, page, &mut self.buckets)?;
+            }
+            off += EXTENT_PAGE_SIZE;
+        }
+        self.cursor = end;
+        Ok(())
+    }
+
+    /// Flush any buffered data blob, persist the radix tree once, and return `(tree, stats)`.
+    pub fn finish(mut self) -> Result<(ExtentTree, ExtentWriteStats), BlobError> {
+        self.packer.flush(&mut self.buckets)?;
+        let mut stats = ExtentWriteStats {
+            dirty_bytes_submitted: self.total_size,
+            ..ExtentWriteStats::default()
+        };
+        self.packer.record_stats(&mut stats);
+        let height = required_height(self.total_size);
+        let tree = ExtentTree::persist_from_buckets(
+            self.packer.store,
+            self.total_size,
+            height,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            self.buckets,
+            &mut stats,
+        )?;
+        Ok((tree, stats))
+    }
+}
+
+/// Streaming incremental delta [`ExtentTree`] writer operating in bounded `O(blob_cap)` memory.
+///
+/// Callers feed non-overlapping, page-aligned dirty ranges in strictly ascending `guest_offset`
+/// order via [`Self::write_range`]. All-zero dirty pages become zero overrides (writing no data
+/// blobs), non-zero dirty pages are packed into exact `blob_cap`-byte data blobs, and untouched
+/// leaves and internal subtrees are reused directly from the base tree.
+pub struct ExtentDeltaWriter<'a, S: BlobStore + ?Sized> {
+    base: &'a ExtentTree,
+    packer: StreamingBlobPacker<'a, S>,
+    cursor: u64,
+    dirty_bytes_submitted: u64,
+    overrides_by_bucket: BTreeMap<u64, Vec<ExtentRun>>,
+}
+
+impl<'a, S: BlobStore + ?Sized> ExtentDeltaWriter<'a, S> {
+    /// Start a new streaming delta writer relative to `base`. Passing `blob_cap == 0` uses
+    /// [`DEFAULT_BLOB_CAP`].
+    pub fn new(base: &'a ExtentTree, store: &'a S, blob_cap: usize) -> Result<Self, BlobError> {
+        let cap = if blob_cap == 0 {
+            DEFAULT_BLOB_CAP
+        } else {
+            blob_cap
+        };
+        validate_blob_cap(cap)?;
+        Ok(Self {
+            base,
+            packer: StreamingBlobPacker::new(store, cap),
+            cursor: 0,
+            dirty_bytes_submitted: 0,
+            overrides_by_bucket: BTreeMap::new(),
+        })
+    }
+
+    /// Feed a page-aligned dirty slice covering `[guest_offset, guest_offset + data.len())`.
+    ///
+    /// `guest_offset` must be `>=` the end of the previous range, and `guest_offset + data.len()`
+    /// must not exceed `base.total_size()`.
+    pub fn write_range(&mut self, guest_offset: u64, data: &[u8]) -> Result<(), BlobError> {
+        validate_page_aligned_len(guest_offset)?;
+        validate_page_aligned_len(data.len() as u64)?;
+        let end = guest_offset
+            .checked_add(data.len() as u64)
+            .ok_or(BlobError::OutOfBounds {
+                offset: guest_offset,
+                len: data.len() as u64,
+                total: self.base.total_size,
+            })?;
+        if end > self.base.total_size {
+            return Err(BlobError::OutOfBounds {
+                offset: guest_offset,
+                len: data.len() as u64,
+                total: self.base.total_size,
+            });
+        }
+        if guest_offset < self.cursor {
+            return Err(BlobError::InvalidFormat(format!(
+                "ExtentDeltaWriter range start {guest_offset} precedes cursor {}",
+                self.cursor
+            )));
+        }
+
+        self.dirty_bytes_submitted += data.len() as u64;
+        let (pages, _) = data.as_chunks::<{ EXTENT_PAGE_SIZE as usize }>();
+        let mut off = guest_offset;
+        for page in pages {
+            if is_page_all_zero(page) {
+                push_run_into_buckets(
+                    &mut self.overrides_by_bucket,
+                    ExtentRun {
+                        guest_offset: off,
+                        len: EXTENT_PAGE_SIZE,
+                        source: ExtentSource::Zero,
+                    },
+                );
+            } else {
+                self.packer
+                    .push_page(off, page, &mut self.overrides_by_bucket)?;
+            }
+            off += EXTENT_PAGE_SIZE;
+        }
+        self.cursor = end;
+        Ok(())
+    }
+
+    /// Flush any buffered data blob, apply overrides to modified leaves, persist modified subtrees
+    /// once, and return `(tree, stats)`.
+    pub fn finish(mut self) -> Result<(ExtentTree, ExtentWriteStats), BlobError> {
+        self.packer.flush(&mut self.overrides_by_bucket)?;
+        let mut stats = ExtentWriteStats {
+            dirty_bytes_submitted: self.dirty_bytes_submitted,
+            ..ExtentWriteStats::default()
+        };
+        self.packer.record_stats(&mut stats);
+
+        if self.overrides_by_bucket.is_empty() {
+            stats.subtrees_reused = self.base.leaves.len();
+            return Ok((self.base.clone(), stats));
+        }
+
+        let mut updated_buckets: BTreeMap<u64, Vec<ExtentRun>> = BTreeMap::new();
+        for (bucket, ov_runs) in self.overrides_by_bucket {
+            let existing = self
+                .base
+                .leaves
+                .get(&bucket)
+                .map(|(_, r)| r.as_slice())
+                .unwrap_or(&[]);
+            let merged = apply_bucket_overrides(existing, &ov_runs);
+            if merged != existing {
+                updated_buckets.insert(bucket, merged);
+            }
+        }
+
+        if updated_buckets.is_empty() {
+            stats.subtrees_reused = self.base.leaves.len();
+            return Ok((self.base.clone(), stats));
+        }
+
+        stats.subtrees_reused = self
+            .base
+            .leaves
+            .keys()
+            .filter(|b| !updated_buckets.contains_key(b))
+            .count();
+
+        let tree = ExtentTree::persist_from_buckets(
+            self.packer.store,
+            self.base.total_size,
+            self.base.height,
+            self.base.leaves.clone(),
+            self.base.internals.clone(),
+            updated_buckets,
+            &mut stats,
+        )?;
+        Ok((tree, stats))
+    }
 }
 
 /// Unified snapshot / image manifest (`IndexKind::Manifest`, magic `"RVMF"`).
@@ -2934,5 +3305,145 @@ mod tests {
                 "delete_family_prefix must propagate EACCES"
             );
         }
+    }
+
+    #[test]
+    fn extent_tree_writer_is_window_size_invariant_and_handles_sparse_and_empty() {
+        let tmp = TestTempDir::new("stream-writer");
+        let store_a = LocalDirStore::open(tmp.path().join("a")).unwrap();
+        let store_b = LocalDirStore::open(tmp.path().join("b")).unwrap();
+        let store_c = LocalDirStore::open(tmp.path().join("c")).unwrap();
+
+        let total = 3 * EXTENT_LEAF_SPAN as usize; // 1.5 MiB (height 1)
+        let mut img = vec![0u8; total];
+        // Data at [0..16K), zero hole inside data at [16K..24K), data at [24K..40K),
+        // gap to [512K+4K..512K+64K), and non-zero last page.
+        for (i, b) in img[0..16 * 1024].iter_mut().enumerate() {
+            *b = ((i * 7 + 1) & 0xff).max(1) as u8;
+        }
+        for (i, b) in img[24 * 1024..40 * 1024].iter_mut().enumerate() {
+            *b = ((i * 13 + 3) & 0xff).max(1) as u8;
+        }
+        for (i, b) in img[512 * 1024 + 4096..512 * 1024 + 64 * 1024]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = ((i * 17 + 5) & 0xff).max(1) as u8;
+        }
+        img[total - 4096..].fill(0xab);
+
+        let blob_cap = 32 * 1024; // 32 KiB cap forces multiple blobs across runs
+
+        // Write in 12 KiB windows.
+        let mut wa = ExtentTree::writer(&store_a, total as u64, blob_cap).unwrap();
+        for (idx, chunk) in img.chunks(12 * 1024).enumerate() {
+            wa.write_range((idx * 12 * 1024) as u64, chunk).unwrap();
+        }
+        let (tree_a, stats_a) = wa.finish().unwrap();
+
+        // Write in 64 KiB windows.
+        let mut wb = ExtentTree::writer(&store_b, total as u64, blob_cap).unwrap();
+        for (idx, chunk) in img.chunks(64 * 1024).enumerate() {
+            wb.write_range((idx * 64 * 1024) as u64, chunk).unwrap();
+        }
+        let (tree_b, stats_b) = wb.finish().unwrap();
+
+        // Write only the non-zero ranges (simulating SEEK_DATA/SEEK_HOLE skipping).
+        let mut wc = ExtentTree::writer(&store_c, total as u64, blob_cap).unwrap();
+        wc.write_range(0, &img[0..40 * 1024]).unwrap();
+        wc.write_range(
+            512 * 1024 + 4096,
+            &img[512 * 1024 + 4096..512 * 1024 + 64 * 1024],
+        )
+        .unwrap();
+        wc.write_range((total - 4096) as u64, &img[total - 4096..])
+            .unwrap();
+        let (tree_c, stats_c) = wc.finish().unwrap();
+
+        assert_eq!(tree_a.root_blob(), tree_b.root_blob());
+        assert_eq!(tree_a.root_blob(), tree_c.root_blob());
+        assert_eq!(tree_a, tree_b);
+        assert_eq!(tree_a, tree_c);
+        assert_eq!(stats_a, stats_b);
+        assert_eq!(stats_a, stats_c);
+        assert_eq!(tree_a.read_bytes(&store_a, 0, total).unwrap(), img);
+
+        // Reload from root and verify exact bytes.
+        let reloaded = ExtentTree::load(&store_a, tree_a.root_blob(), total as u64).unwrap();
+        assert_eq!(reloaded.read_bytes(&store_a, 0, total).unwrap(), img);
+
+        // All-zero non-empty and zero-length trees store zero data blobs.
+        let store_z = LocalDirStore::open(tmp.path().join("z")).unwrap();
+        let (zero_tree, zero_stats) = ExtentTree::writer(&store_z, 1024 * 1024, blob_cap)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(zero_stats.data_blobs_written, 0);
+        assert_eq!(zero_stats.data_bytes_written, 0);
+        assert!(store_z.list(Some(BlobClass::Data)).unwrap().is_empty());
+        assert_eq!(
+            zero_tree.read_bytes(&store_z, 0, 1024 * 1024).unwrap(),
+            vec![0u8; 1024 * 1024]
+        );
+
+        let (empty_tree, empty_stats) = ExtentTree::writer(&store_z, 0, blob_cap)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(empty_tree.total_size(), 0);
+        assert_eq!(empty_stats.data_blobs_written, 0);
+
+        // Reject unaligned total_size, out-of-order range, and OOB range.
+        assert!(ExtentTree::writer(&store_z, 4097, blob_cap).is_err());
+        let mut w_err = ExtentTree::writer(&store_z, 16 * 1024, blob_cap).unwrap();
+        w_err.write_range(4096, &[1u8; 4096]).unwrap();
+        assert!(w_err.write_range(0, &[1u8; 4096]).is_err());
+        assert!(w_err.write_range(16 * 1024, &[1u8; 4096]).is_err());
+    }
+
+    #[test]
+    fn extent_delta_writer_shares_untouched_subtrees_and_handles_zeroing() {
+        let tmp = TestTempDir::new("delta-writer");
+        let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+        let total = 2 * EXTENT_LEAF_SPAN as usize; // 1 MiB (2 leaf buckets)
+        let mut base_img = vec![0u8; total];
+        base_img[0..8192].fill(0x11);
+        base_img[EXTENT_LEAF_SPAN as usize..EXTENT_LEAF_SPAN as usize + 8192].fill(0x22);
+
+        let mut bw = ExtentTree::writer(&store, total as u64, 32 * 1024).unwrap();
+        bw.write_range(0, &base_img).unwrap();
+        let (base_tree, _) = bw.finish().unwrap();
+
+        // No writes -> exact same root, zero bytes written.
+        let (same_tree, same_stats) = base_tree
+            .delta_writer(&store, 32 * 1024)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(same_tree.root_blob(), base_tree.root_blob());
+        assert_eq!(same_stats.total_bytes_written(), 0);
+        assert_eq!(same_stats.subtrees_reused, base_tree.leaf_count());
+
+        // Zeroing an already-zero page -> exact same root, zero bytes written.
+        let mut zw = base_tree.delta_writer(&store, 32 * 1024).unwrap();
+        zw.write_range(16 * 1024, &[0u8; 4096]).unwrap();
+        let (z_tree, z_stats) = zw.finish().unwrap();
+        assert_eq!(z_tree.root_blob(), base_tree.root_blob());
+        assert_eq!(z_stats.total_bytes_written(), 0);
+
+        // Overwrite page 0 with zeros and write page 2 with new data; bucket 1 is untouched.
+        let mut dw = base_tree.delta_writer(&store, 32 * 1024).unwrap();
+        dw.write_range(0, &[0u8; 4096]).unwrap();
+        dw.write_range(8192, &[0x99u8; 4096]).unwrap();
+        let (delta_tree, delta_stats) = dw.finish().unwrap();
+
+        assert_eq!(delta_stats.data_blobs_written, 1);
+        assert_eq!(delta_stats.data_bytes_written, 4096);
+        assert_eq!(delta_stats.subtrees_reused, 1);
+
+        let mut expected = base_img.clone();
+        expected[0..4096].fill(0);
+        expected[8192..12 * 1024].fill(0x99);
+        assert_eq!(delta_tree.read_bytes(&store, 0, total).unwrap(), expected);
     }
 }
