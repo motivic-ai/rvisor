@@ -2864,7 +2864,8 @@ where
             "Service Unavailable",
             "replica_spawn_exhausted",
             "exceeded replica creation attempt limit after skipped slots",
-        ));
+        )
+        .with_header("Retry-After", "1"));
     }
     Ok(Some(SpawnCommitOutcome {
         entry: final_entry,
@@ -3480,6 +3481,7 @@ fn queue_full_response(queued: u64, max_queued: u64, count: u64) -> HttpResponse
     obj.insert("queued".into(), JsonValue::from(queued));
     obj.insert("max_queued".into(), JsonValue::from(max_queued));
     HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(obj))
+        .with_header("Retry-After", "1")
 }
 
 fn admit_ok_response(
@@ -6332,6 +6334,14 @@ mod tests {
         a_go_tx.send(()).unwrap();
         let resp_a = thread_a.join().unwrap();
         assert_eq!(resp_a.status, 503);
+        assert!(
+            resp_a
+                .extra_headers
+                .iter()
+                .any(|(name, value)| *name == "Retry-After" && value == "1"),
+            "{:?}",
+            resp_a.extra_headers
+        );
         let body_a = String::from_utf8(resp_a.body).unwrap();
         assert!(
             body_a.contains("replica_spawn_exhausted"),

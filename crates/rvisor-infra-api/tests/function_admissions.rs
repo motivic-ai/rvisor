@@ -1117,8 +1117,19 @@ fn max_queued_enforces_429_counts_admitted_since_sample_skips_stale_and_resets_o
     assert_eq!(st, 200, "body={s0}");
 
     // 6 + 5 = 11 > 10 -> 429 queue_full, counted in rejected.
-    let (st, full1) = h.admit("bp-fn", &h.key_a, 5);
+    let (st, headers, full1) = send_raw(
+        h.api.local_addr(),
+        "POST",
+        "/v1/functions/bp-fn/admissions",
+        Some(&h.key_a),
+        Some(r#"{"count":5}"#),
+    );
     assert_eq!(st, 429, "body={full1}");
+    assert_eq!(
+        header_value(&headers, "Retry-After"),
+        Some("1"),
+        "{headers}"
+    );
     assert!(full1.contains(r#""error":"queue_full""#), "body={full1}");
     assert_eq!(extract_u64_field(&full1, "queued"), 6, "body={full1}");
     assert_eq!(extract_u64_field(&full1, "max_queued"), 10, "body={full1}");
