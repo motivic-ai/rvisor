@@ -3789,3 +3789,69 @@ fn epoll_readiness_check_holds_a_poll_pin_and_no_external_pin() {
         .finish_release(&sb.thread, sb.vfs.mounts(), sb.vfs.ops_registry(), fh);
     sb.vfs.close(&main_thread, &sb.fds, epfd).unwrap();
 }
+
+#[test]
+fn a_restored_listener_queued_in_its_own_pending_connection_is_collected() {
+    const NAME: &[u8] = b"gc_restored_self";
+    let addr = LinuxSockAddr::Unix(UnixAddr::Abstract(NAME.to_vec()));
+    let sb = TestSandbox::new(25);
+    let srv = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, srv, &addr)
+        .unwrap();
+    sb.net.listen(&sb.vfs, &sb.thread, &sb.fds, srv, 8).unwrap();
+
+    let snap = rvisor_kernel_fs::VfsSnapshot::capture(
+        &sb.vfs,
+        &sb.thread,
+        &[(1, sb.fs_ctx)],
+        &[(1, &sb.fds)],
+    )
+    .unwrap();
+    let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&snap.encode()).unwrap();
+
+    let domain2 = QuiescenceDomain::new();
+    let thread2 = domain2.register();
+    let vfs2 = Vfs::new(Arc::clone(&domain2)).unwrap();
+    let net2 = NetSubsystem::new_default(JobId::new(1, 26));
+    net2.register_with_vfs(&vfs2);
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    let fds2 = &restored.fd_tables[&1];
+
+    let cli = net2
+        .socket(&vfs2, &thread2, fds2, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    net2.connect(&vfs2, &thread2, fds2, cli, &addr).unwrap();
+    let ctrl = SendMsgControl {
+        rights_fds: vec![srv as i32],
+        ..Default::default()
+    };
+    net2.sendmsg(
+        &vfs2,
+        &thread2,
+        fds2,
+        cli,
+        b"self_l",
+        None,
+        &ctrl,
+        MsgFlags::EMPTY,
+        TestSandbox::creds(),
+    )
+    .unwrap();
+    assert_eq!(net2.unix().live_count(), 3);
+
+    vfs2.close(&thread2, fds2, srv).unwrap();
+    assert_eq!(net2.unix().live_count(), 1);
+    let probe = net2
+        .socket(&vfs2, &thread2, fds2, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    net2.bind(&vfs2, &thread2, fds2, probe, &addr)
+        .expect("the collected listener's name is free");
+
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
+    assert_eq!(net2.unix().live_count(), 0);
+}
