@@ -284,7 +284,7 @@ impl SimState {
         digest_bytes[18] = mode as u8;
         let manifest_digest = encode_hex(&digest_bytes);
         self.snapshots
-            .insert(snapshot_id.clone(), manifest_digest.clone());
+            .insert(manifest_digest.clone(), snapshot_id.clone());
         (snapshot_id, manifest_digest)
     }
 
@@ -2480,7 +2480,7 @@ fn handle_snapshot(
             "sandbox not found",
         );
     };
-    if !state.sandboxes.contains_key(&id) {
+    let Some(sb) = state.sandboxes.get(&id) else {
         return RawResponse::error(
             wants_json,
             404,
@@ -2488,7 +2488,7 @@ fn handle_snapshot(
             "not_found",
             "sandbox not found",
         );
-    }
+    };
 
     let body_str = match std::str::from_utf8(&req.body) {
         Ok(s) => s.trim(),
@@ -2551,13 +2551,39 @@ fn handle_snapshot(
         }
     };
 
-    let (snapshot_id, manifest_digest) = state.alloc_snapshot(id, mode);
-    if let Some(sb) = state.sandboxes.get_mut(&id) {
-        sb.last_snapshot = Some(manifest_digest.clone());
-        if mode == SnapshotMode::Stop && sb.state == "running" {
-            sb.state = "stopped".to_owned();
+    let (snapshot_id, manifest_digest) = if sb.state == "stopped" && mode == SnapshotMode::Stop {
+        let Some((digest, snapshot_id)) = sb
+            .last_snapshot
+            .as_ref()
+            .and_then(|digest| state.snapshots.get_key_value(digest))
+        else {
+            return RawResponse::error(
+                wants_json,
+                409,
+                "Conflict",
+                "stop_not_recorded",
+                &format!("sandbox {id} has no recorded stop manifest"),
+            );
+        };
+        (snapshot_id.clone(), digest.clone())
+    } else if sb.state == "running" {
+        let (snapshot_id, digest) = state.alloc_snapshot(id, mode);
+        if let Some(sb) = state.sandboxes.get_mut(&id) {
+            sb.last_snapshot = Some(digest.clone());
+            if mode == SnapshotMode::Stop {
+                sb.state = "stopped".to_owned();
+            }
         }
-    }
+        (snapshot_id, digest)
+    } else {
+        return RawResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "not_running",
+            &format!("sandbox {id} is {}", sb.state),
+        );
+    };
 
     let snap = SnapshotResponse {
         job_id: Some(id),
@@ -2609,9 +2635,7 @@ fn handle_delete_snapshot(
         }
     };
     let hex = encode_hex(&digest);
-    let before = state.snapshots.len();
-    state.snapshots.retain(|_, v| v != &hex);
-    if state.snapshots.len() == before {
+    if state.snapshots.remove(&hex).is_none() {
         return RawResponse::error(
             wants_json,
             404,
