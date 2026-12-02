@@ -9,6 +9,10 @@
 //!    over `RingPair` sessions and as direct `PagerCache::resolve` calls.
 //! 6. Cached page-read round trip through `PagerClient` + `PagerDaemon` across client ring
 //!    spin policies (`0`, `128`, `4096` iterations and `20 us` time budget).
+//! 7. Concurrent warm cache-hit resolves (1, 2, 8, 32 client threads) comparing `iter=128` vs
+//!    `time=20us` with latency percentiles, throughput, wake fraction, and process CPU us/resolve.
+//! 8. Cold latency-injected S3 resolves (2 ms and 10 ms RTT, 1 and 8 client threads) comparing
+//!    `iter=128` vs `time=20us` with latency percentiles, wake fraction, and process CPU us/resolve.
 //!
 //! Run in release mode for settlement measurements:
 //! ```sh
@@ -508,14 +512,13 @@ fn bench_warm_resolve_spin_policy() {
                 .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
                 .unwrap();
 
-            let (mut c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
-            c_ep.rx_mut().set_spin_policy(policy);
-            c_ep.tx_mut().set_spin_policy(policy);
+            let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
             let client_wakes = c_ep.rx().wake_counter();
             let server_wakes = s_ep.rx().wake_counter();
 
             daemon.attach_session(job, s_ep).unwrap();
             let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+            client.set_spin_policy(policy);
 
             // Pre-warm all fetch units in the daemon's host cache.
             for u in 0..NUM_UNITS {
@@ -607,5 +610,486 @@ fn bench_warm_resolve_spin_policy() {
             srv_wakes[0],
             srv_wakes[srv_wakes.len() - 1],
         );
+    }
+}
+
+/// Reads whole-process user + system CPU time in microseconds from `/proc/self/stat`.
+///
+/// Uses Linux `USER_HZ = 100` (10 000 us per clock tick) so this stays `#![forbid(unsafe_code)]`
+/// with no extra dependencies and includes CPU time from short-lived threads that exited during
+/// the measured window.
+fn process_cpu_us() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        const TICKS_PER_SEC: u64 = 100;
+        let stat = fs::read_to_string("/proc/self/stat").expect("read /proc/self/stat");
+        let after_comm = stat
+            .rfind(')')
+            .map(|i| &stat[i + 1..])
+            .expect("parse /proc/self/stat comm");
+        let mut fields = after_comm.split_ascii_whitespace();
+        // Fields after `(comm)` start at field 3 (`state`, index 0).
+        // Field 14 (`utime`) is index 11; field 15 (`stime`) is index 12.
+        let utime: u64 = fields
+            .nth(11)
+            .expect("utime field in /proc/self/stat")
+            .parse()
+            .expect("parse utime");
+        let stime: u64 = fields
+            .next()
+            .expect("stime field in /proc/self/stat")
+            .parse()
+            .expect("parse stime");
+        utime
+            .saturating_add(stime)
+            .saturating_mul(1_000_000 / TICKS_PER_SEC)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn median_min_max(values: &[f64]) -> (f64, f64, f64) {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    (sorted[mid], sorted[0], sorted[sorted.len() - 1])
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench bench_concurrent_warm_resolve_spin_policy -- --ignored --nocapture --test-threads=1"]
+fn bench_concurrent_warm_resolve_spin_policy() {
+    const UNIT: usize = 256 * 1024;
+    const UNITS: usize = 4;
+    const REPS: usize = 3;
+    const THREAD_COUNTS: &[usize] = &[1, 2, 8, 32];
+
+    #[cfg(debug_assertions)]
+    let warmup: usize = 4;
+    #[cfg(not(debug_assertions))]
+    let warmup: usize = 100;
+
+    let iters_for_threads = |threads: usize| -> usize {
+        #[cfg(debug_assertions)]
+        {
+            match threads {
+                1 | 2 => 50,
+                8 => 25,
+                _ => 10,
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            match threads {
+                1 => 20_000,
+                2 => 10_000,
+                8 => 5_000,
+                _ => 2_000,
+            }
+        }
+    };
+
+    let mode = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let blobs: Vec<BlobId> = (0..32u8)
+        .map(|i| seed_blob(store.as_ref(), &fill_pattern(UNIT * UNITS, 0x90 + i)))
+        .collect();
+
+    let policies: &[(&str, SpinPolicy)] = &[
+        ("iter=128", SpinPolicy::Iters(DEFAULT_SPIN_ITERS)),
+        ("time=20us", SpinPolicy::Duration(Duration::from_micros(20))),
+    ];
+
+    println!(
+        "\n=== 7. CONCURRENT WARM RESOLVE VS CLIENT RING SPIN POLICY ({mode}, {REPS} reps, 256 KiB units, one blob/thread) ==="
+    );
+
+    let cells = THREAD_COUNTS.len() * policies.len();
+    let mut all_p50: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_p95: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_p99: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_rate: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_wake: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_cpu: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+
+    for rep in 0..REPS {
+        println!("\n--- Repetition {}/{REPS} ---", rep + 1);
+        println!(
+            "  {:>7} | {:10} | {:>7} | {:>8} | {:>8} | {:>8} | {:>10} | {:>9} | {:>9}",
+            "threads",
+            "policy",
+            "ops",
+            "p50_us",
+            "p95_us",
+            "p99_us",
+            "resolves/s",
+            "wake_frac",
+            "cpu_us/op"
+        );
+
+        for (t_idx, &threads) in THREAD_COUNTS.iter().enumerate() {
+            let iters = iters_for_threads(threads);
+            let total_ops = threads * iters;
+
+            for (p_idx, &(label, policy)) in policies.iter().enumerate() {
+                let tmp = BenchTempDir::new("conc-warm-spin");
+                let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+                cfg.fetch_unit_bytes = UNIT;
+                cfg.verify_mode = VerifyMode::Eager;
+                cfg.max_cache_bytes = (blobs.len() * UNIT * UNITS) as u64 * 2;
+
+                let daemon =
+                    PagerDaemon::new(cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+                let start_barrier = Arc::new(Barrier::new(threads + 1));
+                let end_barrier = Arc::new(Barrier::new(threads + 1));
+
+                let handles: Vec<_> = (0..threads)
+                    .map(|j| {
+                        let job = JobId::new(
+                            7,
+                            ((rep * cells + t_idx * policies.len() + p_idx) * 64 + j + 1) as u64,
+                        );
+                        daemon
+                            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+                            .unwrap();
+                        let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+                        let client_wakes = c_ep.rx().wake_counter();
+                        daemon.attach_session(job, s_ep).unwrap();
+                        let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+                        client.set_spin_policy(policy);
+
+                        let blob = blobs[j];
+                        let start_barrier = Arc::clone(&start_barrier);
+                        let end_barrier = Arc::clone(&end_barrier);
+                        thread::spawn(move || {
+                            for u in 0..UNITS {
+                                let off = (u * UNIT) as u64;
+                                drop(client.resolve_blob(blob, off, 4096).unwrap());
+                            }
+                            for i in 0..warmup {
+                                let off = ((i % UNITS) * UNIT) as u64;
+                                drop(client.resolve_blob(blob, off, 4096).unwrap());
+                            }
+
+                            start_barrier.wait();
+                            let mut samples = Vec::with_capacity(iters);
+                            let mut woke_rts = 0usize;
+                            for i in 0..iters {
+                                let off = ((i % UNITS) * UNIT) as u64;
+                                let cw0 = client_wakes.load(Ordering::Relaxed);
+                                let t0 = Instant::now();
+                                let resolved = client.resolve_blob(blob, off, 4096).unwrap();
+                                let dt = t0.elapsed().as_nanos() as u64;
+                                let cw1 = client_wakes.load(Ordering::Relaxed);
+                                drop(resolved);
+                                samples.push(dt);
+                                if cw1 > cw0 {
+                                    woke_rts += 1;
+                                }
+                            }
+                            end_barrier.wait();
+                            client.close();
+                            (samples, woke_rts)
+                        })
+                    })
+                    .collect();
+
+                start_barrier.wait();
+                let wall_t0 = Instant::now();
+                let cpu_t0 = process_cpu_us();
+                end_barrier.wait();
+                let wall = wall_t0.elapsed();
+                let cpu_t1 = process_cpu_us();
+
+                let mut samples = Vec::with_capacity(total_ops);
+                let mut total_woke = 0usize;
+                for h in handles {
+                    let (mut s, w) = h.join().unwrap();
+                    samples.append(&mut s);
+                    total_woke += w;
+                }
+                daemon.shutdown();
+
+                let (_mean, p50_us, p95_us, p99_us) = summarize_ns(samples);
+                let rate = total_ops as f64 / wall.as_secs_f64();
+                let wake_frac = total_woke as f64 / total_ops as f64;
+                let cpu_us_per_op = cpu_t1.saturating_sub(cpu_t0) as f64 / total_ops as f64;
+
+                println!(
+                    "  {threads:7} | {label:10} | {total_ops:7} | {p50_us:8.2} | {p95_us:8.2} | {p99_us:8.2} | {rate:10.0} | {wake_frac:9.4} | {cpu_us_per_op:9.2}"
+                );
+
+                let cell = t_idx * policies.len() + p_idx;
+                all_p50[cell].push(p50_us);
+                all_p95[cell].push(p95_us);
+                all_p99[cell].push(p99_us);
+                all_rate[cell].push(rate);
+                all_wake[cell].push(wake_frac);
+                all_cpu[cell].push(cpu_us_per_op);
+            }
+        }
+    }
+
+    println!("\n--- 3-Repetition Summary (median [min..max]) ---");
+    println!(
+        "  {:>7} | {:10} | {:>23} | {:>23} | {:>23} | {:>26} | {:>23} | {:>23}",
+        "threads",
+        "policy",
+        "p50_us med [min..max]",
+        "p95_us med [min..max]",
+        "p99_us med [min..max]",
+        "resolves/s med [min..max]",
+        "wake med [min..max]",
+        "cpu_us/op med [min..max]"
+    );
+    for (t_idx, &threads) in THREAD_COUNTS.iter().enumerate() {
+        for (p_idx, &(label, _)) in policies.iter().enumerate() {
+            let cell = t_idx * policies.len() + p_idx;
+            let (p50_m, p50_lo, p50_hi) = median_min_max(&all_p50[cell]);
+            let (p95_m, p95_lo, p95_hi) = median_min_max(&all_p95[cell]);
+            let (p99_m, p99_lo, p99_hi) = median_min_max(&all_p99[cell]);
+            let (rt_m, rt_lo, rt_hi) = median_min_max(&all_rate[cell]);
+            let (wk_m, wk_lo, wk_hi) = median_min_max(&all_wake[cell]);
+            let (cp_m, cp_lo, cp_hi) = median_min_max(&all_cpu[cell]);
+            println!(
+                "  {threads:7} | {label:10} | {p50_m:6.2} [{p50_lo:6.2}..{p50_hi:6.2}] | {p95_m:6.2} [{p95_lo:6.2}..{p95_hi:6.2}] | {p99_m:6.2} [{p99_lo:6.2}..{p99_hi:6.2}] | {rt_m:7.0} [{rt_lo:7.0}..{rt_hi:7.0}] | {wk_m:.4} [{wk_lo:.4}..{wk_hi:.4}] | {cp_m:6.2} [{cp_lo:6.2}..{cp_hi:6.2}]"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench bench_cold_resolve_spin_policy -- --ignored --nocapture --test-threads=1"]
+fn bench_cold_resolve_spin_policy() {
+    const UNIT: usize = 256 * 1024;
+    const NUM_BLOBS: usize = 8;
+    const REPS: usize = 3;
+    const THREAD_COUNTS: &[usize] = &[1, 8];
+
+    #[cfg(debug_assertions)]
+    const COLD_UNITS_PER_BLOB: usize = 4;
+    #[cfg(not(debug_assertions))]
+    const COLD_UNITS_PER_BLOB: usize = 128;
+
+    let latencies: &[(&str, Duration)] = &[
+        ("2ms", Duration::from_millis(2)),
+        ("10ms", Duration::from_millis(10)),
+    ];
+
+    let total_ops_for = |lat_label: &str, threads: usize| -> usize {
+        #[cfg(debug_assertions)]
+        {
+            let _ = lat_label;
+            threads * COLD_UNITS_PER_BLOB
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            match (lat_label, threads) {
+                ("2ms", 1) => 512,
+                ("2ms", 8) => 1_024,
+                ("10ms", 1) => 256,
+                _ => 512,
+            }
+        }
+    };
+
+    let mode = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+
+    let srv = MockS3Server::start_with_bucket("bench-cold-spin", true).unwrap();
+    srv.set_latency(Duration::ZERO);
+    let s3_cfg = S3Config::new(srv.endpoint(), "us-east-1", "bench-cold-spin", "ak", "sk");
+    let s3_store = Arc::new(S3Store::new(s3_cfg).unwrap());
+
+    // Seed 8 blobs once with latency=0: unit 0 pre-warms blob size + leaf manifest,
+    // units 1..=COLD_UNITS_PER_BLOB are resolved cold during the measured window.
+    let units_per_blob = COLD_UNITS_PER_BLOB + 1;
+    let blobs: Vec<BlobId> = (0..NUM_BLOBS)
+        .map(|i| {
+            seed_blob(
+                s3_store.as_ref(),
+                &fill_pattern(UNIT * units_per_blob, 0xC0 + i as u8),
+            )
+        })
+        .collect();
+
+    let policies: &[(&str, SpinPolicy)] = &[
+        ("iter=128", SpinPolicy::Iters(DEFAULT_SPIN_ITERS)),
+        ("time=20us", SpinPolicy::Duration(Duration::from_micros(20))),
+    ];
+
+    println!(
+        "\n=== 8. COLD LATENCY-INJECTED S3 RESOLVE VS CLIENT RING SPIN POLICY ({mode}, {REPS} reps, 256 KiB units) ==="
+    );
+
+    let cells = latencies.len() * THREAD_COUNTS.len() * policies.len();
+    let mut all_p50: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_p95: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_wake: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+    let mut all_cpu: Vec<Vec<f64>> = vec![Vec::with_capacity(REPS); cells];
+
+    for rep in 0..REPS {
+        println!("\n--- Repetition {}/{REPS} ---", rep + 1);
+        println!(
+            "  {:>7} | {:>7} | {:10} | {:>5} | {:>9} | {:>9} | {:>9} | {:>9}",
+            "s3_rtt", "threads", "policy", "ops", "p50_us", "p95_us", "wake_frac", "cpu_us/op"
+        );
+
+        for (l_idx, &(lat_label, latency)) in latencies.iter().enumerate() {
+            for (t_idx, &threads) in THREAD_COUNTS.iter().enumerate() {
+                let total_ops = total_ops_for(lat_label, threads);
+                assert_eq!(total_ops % threads, 0);
+                let ops_per_thread = total_ops / threads;
+
+                for (p_idx, &(pol_label, policy)) in policies.iter().enumerate() {
+                    let cell = (l_idx * THREAD_COUNTS.len() + t_idx) * policies.len() + p_idx;
+                    let tmp = BenchTempDir::new("cold-spin");
+                    let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+                    cfg.fetch_unit_bytes = UNIT;
+                    cfg.verify_mode = VerifyMode::Eager;
+                    cfg.max_cache_bytes = (NUM_BLOBS * units_per_blob * UNIT) as u64 * 2;
+
+                    let daemon =
+                        PagerDaemon::new(cfg, Arc::clone(&s3_store) as Arc<dyn PagerBlobStore>)
+                            .unwrap();
+
+                    // Pre-warm unit 0 of each blob used with zero latency so metadata and
+                    // leaf manifests are cached before the timed cold-fetch window starts.
+                    srv.set_latency(Duration::ZERO);
+                    let pre_barrier = Arc::new(Barrier::new(threads + 1));
+                    let start_barrier = Arc::new(Barrier::new(threads + 1));
+                    let end_barrier = Arc::new(Barrier::new(threads + 1));
+
+                    let handles: Vec<_> = (0..threads)
+                        .map(|j| {
+                            let job = JobId::new(8, ((rep * cells + cell) * 16 + j + 1) as u64);
+                            daemon
+                                .register_sandbox(SandboxRegistration::new(
+                                    job,
+                                    1,
+                                    PlacementEpoch(1),
+                                ))
+                                .unwrap();
+                            let (c_ep, s_ep) =
+                                RingPair::create(default_pager_ring_config()).unwrap();
+                            let client_wakes = c_ep.rx().wake_counter();
+                            daemon.attach_session(job, s_ep).unwrap();
+                            let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+                            client.set_spin_policy(policy);
+
+                            let blobs_for_thread: Vec<BlobId> = if threads == 1 {
+                                let num_blobs = ops_per_thread.div_ceil(COLD_UNITS_PER_BLOB);
+                                blobs[..num_blobs].to_vec()
+                            } else {
+                                vec![blobs[j]]
+                            };
+                            let pre_barrier = Arc::clone(&pre_barrier);
+                            let start_barrier = Arc::clone(&start_barrier);
+                            let end_barrier = Arc::clone(&end_barrier);
+                            thread::spawn(move || {
+                                for &b in &blobs_for_thread {
+                                    drop(client.resolve_blob(b, 0, 4096).unwrap());
+                                }
+                                pre_barrier.wait();
+                                start_barrier.wait();
+
+                                let mut samples = Vec::with_capacity(ops_per_thread);
+                                let mut woke_rts = 0usize;
+                                for i in 0..ops_per_thread {
+                                    let b = blobs_for_thread[i / COLD_UNITS_PER_BLOB];
+                                    let unit = (i % COLD_UNITS_PER_BLOB) + 1;
+                                    let off = (unit * UNIT) as u64;
+                                    let cw0 = client_wakes.load(Ordering::Relaxed);
+                                    let t0 = Instant::now();
+                                    let resolved = client.resolve_blob(b, off, 4096).unwrap();
+                                    let dt = t0.elapsed().as_nanos() as u64;
+                                    let cw1 = client_wakes.load(Ordering::Relaxed);
+                                    drop(resolved);
+                                    samples.push(dt);
+                                    if cw1 > cw0 {
+                                        woke_rts += 1;
+                                    }
+                                }
+                                end_barrier.wait();
+                                client.close();
+                                (samples, woke_rts)
+                            })
+                        })
+                        .collect();
+
+                    pre_barrier.wait();
+                    srv.set_latency(latency);
+                    let reqs_before = srv.request_count();
+                    let cpu_t0 = process_cpu_us();
+                    start_barrier.wait();
+                    end_barrier.wait();
+                    let cpu_t1 = process_cpu_us();
+                    let reqs_after = srv.request_count();
+
+                    let mut samples = Vec::with_capacity(total_ops);
+                    let mut total_woke = 0usize;
+                    for h in handles {
+                        let (mut s, w) = h.join().unwrap();
+                        samples.append(&mut s);
+                        total_woke += w;
+                    }
+                    daemon.shutdown();
+
+                    assert_eq!(
+                        reqs_after - reqs_before,
+                        total_ops as u64,
+                        "every measured resolve must be a cold S3 GET"
+                    );
+
+                    let (_mean, p50_us, p95_us, _p99_us) = summarize_ns(samples);
+                    let wake_frac = total_woke as f64 / total_ops as f64;
+                    let cpu_us_per_op = cpu_t1.saturating_sub(cpu_t0) as f64 / total_ops as f64;
+
+                    println!(
+                        "  {lat_label:>7} | {threads:7} | {pol_label:10} | {total_ops:5} | {p50_us:9.2} | {p95_us:9.2} | {wake_frac:9.4} | {cpu_us_per_op:9.2}"
+                    );
+
+                    all_p50[cell].push(p50_us);
+                    all_p95[cell].push(p95_us);
+                    all_wake[cell].push(wake_frac);
+                    all_cpu[cell].push(cpu_us_per_op);
+                }
+            }
+        }
+    }
+
+    println!("\n--- 3-Repetition Summary (median [min..max]) ---");
+    println!(
+        "  {:>7} | {:>7} | {:10} | {:>27} | {:>27} | {:>23} | {:>23}",
+        "s3_rtt",
+        "threads",
+        "policy",
+        "p50_us med [min..max]",
+        "p95_us med [min..max]",
+        "wake med [min..max]",
+        "cpu_us/op med [min..max]"
+    );
+    for (l_idx, &(lat_label, _)) in latencies.iter().enumerate() {
+        for (t_idx, &threads) in THREAD_COUNTS.iter().enumerate() {
+            for (p_idx, &(pol_label, _)) in policies.iter().enumerate() {
+                let cell = (l_idx * THREAD_COUNTS.len() + t_idx) * policies.len() + p_idx;
+                let (p50_m, p50_lo, p50_hi) = median_min_max(&all_p50[cell]);
+                let (p95_m, p95_lo, p95_hi) = median_min_max(&all_p95[cell]);
+                let (wk_m, wk_lo, wk_hi) = median_min_max(&all_wake[cell]);
+                let (cp_m, cp_lo, cp_hi) = median_min_max(&all_cpu[cell]);
+                println!(
+                    "  {lat_label:>7} | {threads:7} | {pol_label:10} | {p50_m:8.2} [{p50_lo:8.2}..{p50_hi:8.2}] | {p95_m:8.2} [{p95_lo:8.2}..{p95_hi:8.2}] | {wk_m:.4} [{wk_lo:.4}..{wk_hi:.4}] | {cp_m:6.2} [{cp_lo:6.2}..{cp_hi:6.2}]"
+                );
+            }
+        }
     }
 }

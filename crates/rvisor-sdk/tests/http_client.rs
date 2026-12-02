@@ -275,7 +275,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                 ),
                 ("GET", "/v1/workers") => http_json(
                     "200 OK",
-                    r#"{"workers":[{"worker_id":1,"state":"ready","endpoint":"127.0.0.1:9000","arch":"x86_64","reclaimable":false,"active_sandboxes":1}]}"#,
+                    r#"{"workers":[{"worker_id":1,"state":"ready","endpoint":"127.0.0.1:9000","arch":"x86_64","reclaimable":false,"active_jobs":1}]}"#,
                     true,
                 ),
                 ("POST", "/v1/sandboxes/0:42/terminate") => {

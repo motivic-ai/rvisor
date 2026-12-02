@@ -409,18 +409,27 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
             config: VolumeConfig::default(),
         },
     ] {
-        let err = svcs[&follower_a_id]
-            .execute(VolumeRequestEnvelope {
+        let hint_deadline = Instant::now() + ELECTION_TIMEOUT;
+        loop {
+            match svcs[&follower_a_id].execute(VolumeRequestEnvelope {
                 session_id: 0,
                 seq: 1,
-                request: req,
-            })
-            .unwrap_err();
-        match err {
-            VolumeError::NotLeader { leader_hint, .. } => {
-                assert_eq!(leader_hint.as_deref(), Some(want_hint.as_str()));
+                request: req.clone(),
+            }) {
+                Err(VolumeError::NotLeader {
+                    leader_hint: Some(hint),
+                    ..
+                }) => {
+                    assert_eq!(hint, want_hint);
+                    break;
+                }
+                Err(VolumeError::NotLeader {
+                    leader_hint: None, ..
+                }) if Instant::now() < hint_deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                other => panic!("expected NotLeader with hint {want_hint}, got {other:?}"),
             }
-            other => panic!("expected NotLeader with hint {want_hint}, got {other:?}"),
         }
     }
 
