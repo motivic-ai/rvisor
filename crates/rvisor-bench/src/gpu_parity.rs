@@ -539,6 +539,9 @@ pub fn live_interruption_ms(
         .iter()
         .position(|&(_, _, real)| real > ack_real_ns)
         .ok_or("no launch completed on the source after the checkpoint was acknowledged")?;
+    if before > after {
+        return Err("the wall clock went backwards across the checkpoint".into());
+    }
     let mut longest = 0u64;
     for pair in ops[before..=after].windows(2) {
         if pair[1].0 != pair[0].0 + 1 {
@@ -1585,10 +1588,14 @@ fn last_seq(lines: &[(u64, String)]) -> Result<u64, String> {
 
 /// Waits for the destination's first launch and the full check after it. Returns the wall-clock
 /// completion of each and the log position following the check.
-fn wait_destination(log: &StampedLog, last_source_seq: u64) -> Result<(u64, u64, usize), String> {
+fn wait_destination(
+    log: &StampedLog,
+    last_source_seq: u64,
+    timeout: Duration,
+) -> Result<(u64, u64, usize), String> {
     wait_log(
         log,
-        STEP_TIMEOUT,
+        timeout,
         "a launch and a full check on the destination",
         |lines| {
             let mut first_op = None;
@@ -1634,8 +1641,9 @@ fn wait_clone_launch(
     from_line: usize,
     after: u64,
     what: &str,
+    timeout: Duration,
 ) -> Result<(), String> {
-    wait_log(log, STEP_TIMEOUT, what, |lines| {
+    wait_log(log, timeout, what, |lines| {
         launch_after(&lines[from_line..], after).then_some(Ok(()))
     })
 }
@@ -1650,16 +1658,11 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
     Ok(())
 }
 
-/// The clone phase orders the source's launches, the clone's and the harness's own readings by
-/// the wall clock, as the rest of the scoreboard does. The row fails when the host's wall clock
-/// may have moved by more than this against its monotonic clock between two samples of a
-/// `ClockWatch` that runs from before the source starts, when a probe's realtime moves by more
-/// than this against its monotonic clock between two of its stamps, or when the harness reads a
-/// line at a wall-clock time further than this from the line's own. A step whose samples allow
-/// no more than this, one that comes and goes between two samples (the sampler sleeps 10 ms after
-/// each and may be kept from running), and a probe clock that is wrong by the time its line spent
-/// on the way are not seen. A step that is not seen can move the window of the source's gap
-/// across a whole stall.
+/// From before the source's broker is spawned until after the row's last restore is verified,
+/// the host's sampled realtime-minus-monotonic spread must stay within this limit, as must
+/// changes in each probe's offset and differences between line and reader stamps during cloning.
+/// A step within the limit or between samples (the sampler sleeps 10 ms and may be delayed),
+/// or a probe clock error masked by transit time, can still move the gap window across a stall.
 const CLOCK_STEP_LIMIT: Duration = Duration::from_millis(100);
 
 /// The lowest and highest wall-clock minus monotonic reading of the host that its samples allow,
@@ -1669,30 +1672,40 @@ struct ClockWatch {
     stop: Arc<AtomicBool>,
     range: Arc<Mutex<Option<(i128, i128)>>>,
     t0: Instant,
+    first_sample: Instant,
 }
 
 impl ClockWatch {
     fn start() -> Result<Self, String> {
+        let t0 = Instant::now();
+        let range = Arc::default();
+        let first_sample = (0..100)
+            .find_map(|_| sample_clock(t0, &range))
+            .ok_or("the host's clocks could not be sampled before the row")?;
         let watch = Self {
             stop: Arc::default(),
-            range: Arc::default(),
-            t0: Instant::now(),
+            range: Arc::clone(&range),
+            t0,
+            first_sample,
         };
-        let (stop, range, t0) = (Arc::clone(&watch.stop), Arc::clone(&watch.range), watch.t0);
-        if !(0..100).any(|_| sample_clock(t0, &range)) {
-            return Err("the host's clocks could not be sampled before the row".to_owned());
-        }
+        let stop = Arc::clone(&watch.stop);
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                sample_clock(t0, &range);
+                let _ = sample_clock(t0, &range);
                 thread::sleep(Duration::from_millis(10));
             }
         });
         Ok(watch)
     }
 
+    fn first_sample(&self) -> Instant {
+        self.first_sample
+    }
+
     fn check(&self) -> Result<(), String> {
-        sample_clock(self.t0, &self.range);
+        if !(0..100).any(|_| sample_clock(self.t0, &self.range).is_some()) {
+            return Err("could not take a closing sample of the host's clocks".into());
+        }
         check_clock_range(*self.range.lock().map_err(|_| "clock watch lock poisoned")?)
     }
 }
@@ -1703,14 +1716,14 @@ impl Drop for ClockWatch {
     }
 }
 
-fn sample_clock(t0: Instant, range: &Mutex<Option<(i128, i128)>>) -> bool {
-    let Some(offsets) = clock_offsets(t0.elapsed(), realtime_ns(), t0.elapsed()) else {
-        return false;
-    };
-    range
-        .lock()
-        .map(|mut range| *range = Some(widen(*range, offsets)))
-        .is_ok()
+fn sample_clock(t0: Instant, range: &Mutex<Option<(i128, i128)>>) -> Option<Instant> {
+    let before = t0.elapsed();
+    let real_ns = realtime_ns();
+    let after = Instant::now();
+    let offsets = clock_offsets(before, real_ns, after - t0)?;
+    let mut range = range.lock().ok()?;
+    *range = Some(widen(*range, offsets));
+    Some(after)
 }
 
 /// The least and greatest wall-clock minus monotonic offset a wall-clock reading taken between
@@ -1863,6 +1876,7 @@ enum RestoreTarget<'a> {
         row: &'a mut RunRow,
         source: &'a StampedLog,
         clock: &'a ClockWatch,
+        source_start: Instant,
     },
 }
 
@@ -1908,71 +1922,26 @@ fn restore_warden(
     } else {
         String::new()
     };
-    let (first_op, verified, after_full) = wait_destination(&log, floor_seq)?;
-    let dest = session.pid();
-    let disk_read_bytes = tree_sum(dest, "io", "read_bytes:");
-    match target {
-        RestoreTarget::Clone { row, source, clock } => {
-            row.set("clone_to_ready_ms", ready_ms);
-            row.set("clone_to_verified_ms", ms_between(request, verified));
-            row.set("clone_helper_resume_ms", helper_ms);
-            if let Some(b) = disk_read_bytes {
-                row.set("clone_disk_read_bytes", b);
-            } else {
-                row.lacks(
-                    &["clone_disk_read_bytes"],
-                    "no readable /proc/<pid>/io in the clone's process tree",
-                );
-            }
-            wait_clone_launch(
-                &log,
-                after_full,
-                verified,
-                "the clone's own launch after its first full check",
-            )?;
-            let gap = wait_log(
-                source,
-                STEP_TIMEOUT,
-                "a source launch after clone verification",
-                |lines| clone_source_gap(lines, source_line, request, verified),
-            )?;
-            row.set("clone_source_longest_gap_ms", gap);
-            row.set(
-                "clone_device_used_bytes",
-                device_used_bytes(ctx.gpu_uuid, Duration::from_secs(10))? as f64,
-            );
-            wait_clone_launch(
-                &log,
-                log_len(&log),
-                realtime_ns(),
-                "a clone launch after the device memory sample",
-            )?;
-            clock.check()?;
-            let lines = log.lock().map_err(|_| "probe log lock poisoned")?;
-            check_clocks("the clone", &lines)?;
-        }
-        RestoreTarget::Live => {}
-        RestoreTarget::Stop(row) => {
-            row.set("restore_message_to_ready_ms", message_to_ready_ms);
-            row.set("helper_resume_ms", helper_ms);
-            set_backing_counters(row, &backing);
-            if let Some(b) = tree_peak_rss_bytes(dest) {
-                row.set("restore_peak_rss_bytes", b);
-            }
-            if let Some(b) = tree_pss_bytes(dest) {
-                row.set("restore_pss_bytes", b);
-            }
-            if let Some(b) = disk_read_bytes {
-                row.set("restore_disk_read_bytes", b);
-            }
-            if let Some(n) = tree_sum(dest, "io", "syscr:") {
-                row.set("restore_read_calls", n);
-            }
-            if let Some(b) = tree_sum(dest, "io", "rchar:") {
-                row.set("restore_read_call_bytes", b);
-            }
-        }
-    }
+    let (first_op, verified, disk_read_bytes) = verify_restore(
+        &log,
+        RestoreReady {
+            floor_seq,
+            source_line,
+            request,
+            ready_ms,
+            message_to_ready_ms,
+            helper_ms,
+            backing: &backing,
+        },
+        target,
+        || {
+            let dest = session.pid();
+            (dest, tree_sum(dest, "io", "read_bytes:"))
+        },
+        set_restore_tree_scores,
+        || device_used_bytes(ctx.gpu_uuid, Duration::from_secs(10)),
+        STEP_TIMEOUT,
+    )?;
     session.send(
         &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
         2,
@@ -1991,6 +1960,103 @@ fn restore_warden(
         lines: log_snapshot(&log),
         disk_read_bytes,
     })
+}
+
+struct RestoreReady<'a> {
+    floor_seq: u64,
+    source_line: usize,
+    request: u64,
+    ready_ms: f64,
+    message_to_ready_ms: f64,
+    helper_ms: f64,
+    backing: &'a str,
+}
+
+fn verify_restore(
+    log: &StampedLog,
+    ready: RestoreReady<'_>,
+    target: RestoreTarget<'_>,
+    read_disk_bytes: impl FnOnce() -> (u32, Option<f64>),
+    set_tree_scores: impl FnOnce(&mut RunRow, u32, Option<f64>),
+    device_used: impl FnOnce() -> Result<u64, String>,
+    timeout: Duration,
+) -> Result<(u64, u64, Option<f64>), String> {
+    let (first_op, verified, after_full) = wait_destination(log, ready.floor_seq, timeout)?;
+    let (dest, disk_read_bytes) = read_disk_bytes();
+    match target {
+        RestoreTarget::Clone {
+            row,
+            source,
+            clock,
+            source_start,
+        } => {
+            if clock.first_sample() > source_start {
+                return Err("the clock watch started after the source".into());
+            }
+            row.set("clone_to_ready_ms", ready.ready_ms);
+            row.set("clone_to_verified_ms", ms_between(ready.request, verified));
+            row.set("clone_helper_resume_ms", ready.helper_ms);
+            if let Some(b) = disk_read_bytes {
+                row.set("clone_disk_read_bytes", b);
+            } else {
+                row.lacks(
+                    &["clone_disk_read_bytes"],
+                    "no readable /proc/<pid>/io in the clone's process tree",
+                );
+            }
+            wait_clone_launch(
+                log,
+                after_full,
+                verified,
+                "the clone's own launch after its first full check",
+                timeout,
+            )?;
+            let gap = wait_log(
+                source,
+                timeout,
+                "a source launch after clone verification",
+                |lines| clone_source_gap(lines, ready.source_line, ready.request, verified),
+            )?;
+            row.set("clone_source_longest_gap_ms", gap);
+            row.set("clone_device_used_bytes", device_used()? as f64);
+            wait_clone_launch(
+                log,
+                log_len(log),
+                realtime_ns(),
+                "a clone launch after the device memory sample",
+                timeout,
+            )?;
+            clock.check()?;
+            let lines = log.lock().map_err(|_| "probe log lock poisoned")?;
+            check_clocks("the clone", &lines)?;
+        }
+        RestoreTarget::Live => {}
+        RestoreTarget::Stop(row) => {
+            row.set("restore_message_to_ready_ms", ready.message_to_ready_ms);
+            row.set("helper_resume_ms", ready.helper_ms);
+            set_backing_counters(row, ready.backing);
+            set_tree_scores(row, dest, disk_read_bytes);
+        }
+    }
+    Ok((first_op, verified, disk_read_bytes))
+}
+
+fn set_restore_tree_scores(row: &mut RunRow, dest: u32, disk_read_bytes: Option<f64>) {
+    if let Some(b) = tree_peak_rss_bytes(dest) {
+        row.set("restore_peak_rss_bytes", b);
+    }
+    if let Some(b) = tree_pss_bytes(dest) {
+        row.set("restore_pss_bytes", b);
+    }
+    if let Some(b) = disk_read_bytes {
+        row.set("restore_disk_read_bytes", b);
+    }
+    if let Some(n) = tree_sum(dest, "io", "syscr:") {
+        row.set("restore_read_calls", n);
+    }
+    if let Some(b) = tree_sum(dest, "io", "rchar:") {
+        row.set("restore_read_call_bytes", b);
+    }
 }
 
 fn set_restore_scores(row: &mut RunRow, stop: &Restored, live: &Restored) {
@@ -2185,6 +2251,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         .then(ClockWatch::start)
         .transpose()
         .map_err(|e| format!("live snapshot clone: {e}"))?;
+    let source_start = Instant::now();
     let (mut broker1, mut s1) = spawn_warden(ctx, tmp.path(), 1)?;
     s1.send(
         &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
@@ -2237,9 +2304,14 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
                     row,
                     source: &log1,
                     clock,
+                    source_start,
                 },
             )
             .map_err(|e| format!("live snapshot clone: {e}"))?;
+        } else {
+            clock
+                .check()
+                .map_err(|e| format!("live snapshot clone: {e}"))?;
         }
     }
 
@@ -2295,6 +2367,11 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     lines.extend(from_stop.lines);
     lines.extend(from_live.lines);
     set_clock_offsets(row, &lines);
+    if let Some(clock) = &clock {
+        clock
+            .check()
+            .map_err(|e| format!("live snapshot clone: {e}"))?;
+    }
     Ok(())
 }
 
@@ -2464,7 +2541,7 @@ impl RunscCtx {
             return Err("runsc restore failed".to_owned());
         }
         let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (first_op, verified, _) = wait_destination(&log, floor_seq)?;
+        let (first_op, verified, _) = wait_destination(&log, floor_seq, STEP_TIMEOUT)?;
         guard.cleanup();
         Ok(Restored {
             request,
@@ -3066,6 +3143,112 @@ mod tests {
     }
 
     #[test]
+    fn clone_checks_after_ready() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        const MS: u64 = 1_000_000;
+        let base = (realtime_ns() / 1_000_000_000 - 1) * 1000;
+        let launch = |seq, offset: u64| op(seq, base + offset, base + offset);
+        let src = [launch(7, 0), launch(8, 10), launch(9, 35)];
+        let dst = [launch(8, 12), full(8, base + 20, 0), launch(9, 22)];
+        let early_start = Instant::now();
+        let clock = ClockWatch::start().unwrap();
+        let source_start = Instant::now();
+
+        let verify = |src: &[String], dst: &[String], floor_seq, start| {
+            let source = Arc::new(Mutex::new(stamped_lines(src)));
+            let log = Arc::new(Mutex::new(stamped_lines(dst)));
+            let mut row = RunRow::new("warden", 1 << 30, 0);
+            let result = thread::scope(|scope| {
+                let (stop, stopped) = mpsc::channel::<()>();
+                let result = verify_restore(
+                    &log,
+                    RestoreReady {
+                        floor_seq,
+                        source_line: 1,
+                        request: (base + 4) * MS,
+                        ready_ms: 2.0,
+                        message_to_ready_ms: 1.0,
+                        helper_ms: 1.0,
+                        backing: "",
+                    },
+                    RestoreTarget::Clone {
+                        row: &mut row,
+                        source: &source,
+                        clock: &clock,
+                        source_start: start,
+                    },
+                    || (0, Some(0.0)),
+                    |_, _, _| unreachable!("only a stop restore reads these counters"),
+                    || {
+                        // The post-sample wait takes its log position after this call returns.
+                        let log = Arc::clone(&log);
+                        scope.spawn(move || {
+                            let mut seq = 10;
+                            while stopped.recv_timeout(Duration::from_millis(2))
+                                == Err(RecvTimeoutError::Timeout)
+                            {
+                                let now = realtime_ns();
+                                log.lock().unwrap().push((now, op(seq, now / MS, now / MS)));
+                                seq += 1;
+                            }
+                        });
+                        Ok(64)
+                    },
+                    Duration::from_millis(50),
+                );
+                drop(stop);
+                result
+            });
+            (row, result)
+        };
+
+        let (row, result) = verify(&src, &dst, 7, source_start);
+        result.unwrap();
+        assert_eq!(row.values["clone_to_verified_ms"], 16.0);
+        assert_eq!(row.values["clone_source_longest_gap_ms"], 25.0);
+
+        let missing = [dst[0].clone(), dst[2].clone()];
+        let failed = [dst[0].clone(), full(8, base + 20, 1), dst[2].clone()];
+        for (source, clone, floor, expected) in [
+            (
+                &src[..],
+                &missing[..],
+                7,
+                "waiting for a launch and a full check on the destination",
+            ),
+            (
+                &src[..],
+                &failed[..],
+                7,
+                "full check on the destination failed",
+            ),
+            (
+                &src[..],
+                &dst[..],
+                8,
+                "first launch is seq 8, not after the source's last (8)",
+            ),
+            (
+                &src[..2],
+                &dst[..],
+                7,
+                "waiting for a source launch after clone verification",
+            ),
+        ] {
+            let error = verify(source, clone, floor, source_start).1.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+
+        let (row, result) = verify(&src, &dst, 7, early_start);
+        assert_eq!(
+            result.unwrap_err(),
+            "the clock watch started after the source"
+        );
+        assert!(row.values.is_empty());
+    }
+
+    #[test]
     fn restore_fault_requires_a_reply_after_injection() {
         use RestoreFault::{StallBroker, Terminate};
         let job_id = JobId::new(22, 100);
@@ -3178,6 +3361,27 @@ mod tests {
         )
     }
 
+    fn full(seq: u64, done_ms: u64, mismatches: u64) -> String {
+        let done_ns = done_ms * 1_000_000;
+        let status = if mismatches == 0 { "ok" } else { "FAIL" };
+        format!(
+            "FULL seq={seq} launches={} mismatches={mismatches} mono_done_ns={done_ns} real_done_ns={done_ns} {status}",
+            (seq + 1) % 256
+        )
+    }
+
+    fn stamped_lines(lines: &[String]) -> Vec<(u64, String)> {
+        lines
+            .iter()
+            .map(|line| {
+                (
+                    kv_u64(line, "real_done_ns").unwrap_or_default(),
+                    line.clone(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn probe_lines_parse_and_a_failed_or_torn_line_is_a_failure() {
         assert_eq!(
@@ -3256,6 +3460,15 @@ mod tests {
         let mut jumped = ops.clone();
         jumped[3].0 = 7;
         assert!(live_interruption_ms(&jumped, 1_025_000_000, 1_500_000_000).is_err());
+    }
+
+    #[test]
+    fn live_interruption_rejects_reversed_checkpoint_endpoints() {
+        let ops = [(0, 1, 998), (1, 2, 999), (2, 3, 1000), (3, 4, 511)];
+        assert_eq!(
+            live_interruption_ms(&ops, 1000, 500),
+            Err("the wall clock went backwards across the checkpoint".into())
+        );
     }
 
     fn sample_report() -> GpuParityReport {
@@ -3363,28 +3576,20 @@ mod tests {
 
     #[test]
     fn the_first_full_check_is_timed_from_the_launch_it_follows() {
-        let full = |seq: u64, real_ms: u64| {
-            format!(
-                "FULL seq={seq} launches=1 mismatches=0 mono_done_ns=1 real_done_ns={} ok",
-                real_ms * 1_000_000
-            )
-        };
-        let lines =
-            |l: Vec<String>| -> Vec<(u64, String)> { l.into_iter().map(|l| (0, l)).collect() };
-        let log = lines(vec![
+        let log = stamped_lines(&[
             "READY pid=1 mib=64 dev_bytes=67108864 cuda_driver=13040".to_owned(),
             op(6, 90, 900),
             op(7, 100, 1_000),
-            full(7, 1_250),
+            full(7, 1_250, 0),
             op(8, 110, 1_260),
             op(9, 120, 1_270),
-            full(9, 9_000),
+            full(9, 9_000, 0),
         ]);
         assert_eq!(first_full_check_ms(&log), Some(250.0));
-        assert_eq!(first_full_check_ms(&lines(vec![op(0, 1, 1)])), None);
-        assert_eq!(first_full_check_ms(&lines(vec![full(0, 5)])), None);
+        assert_eq!(first_full_check_ms(&stamped_lines(&[op(0, 1, 1)])), None);
+        assert_eq!(first_full_check_ms(&stamped_lines(&[full(0, 5, 0)])), None);
         assert_eq!(
-            first_full_check_ms(&lines(vec![op(0, 1, 1), full(1, 5)])),
+            first_full_check_ms(&stamped_lines(&[op(0, 1, 1), full(1, 5, 0)])),
             None
         );
     }
