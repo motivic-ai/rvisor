@@ -69,6 +69,19 @@ pub const DEFAULT_MAX_MSG_LEN: u32 = 16 * 1024;
 /// Default adaptive busy-spin iterations before falling back to `poll(2)`.
 pub const DEFAULT_SPIN_ITERS: u32 = 128;
 
+/// Iterations between monotonic-clock reads during time-bounded spinning (power of two).
+pub const SPIN_CLOCK_CHECK_INTERVAL: u32 = 16;
+
+/// Pre-sleep busy-spin policy for blocking ring operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpinPolicy {
+    /// Spin for a fixed number of `core::hint::spin_loop()` iterations (`0` disables spinning).
+    Iters(u32),
+    /// Spin until the monotonic clock reports at least `Duration` elapsed
+    /// (`Duration::ZERO` disables spinning).
+    Duration(Duration),
+}
+
 /// Byte offset where the circular data region begins (page-aligned, isolating control atomics from
 /// data even on 128-byte cache-line CPUs).
 pub const DATA_OFFSET: usize = 4096;
@@ -114,6 +127,7 @@ const _: () = {
     assert!(DATA_OFFSET.is_multiple_of(4096));
     assert!(FRAME_HEADER_SIZE == 8);
     assert!(FRAME_ALIGN == 8);
+    assert!(SPIN_CLOCK_CHECK_INTERVAL.is_power_of_two());
 };
 
 /// Returns `true` if `version` is within the supported `MIN_RING_VERSION..=RING_VERSION` window.
@@ -607,12 +621,13 @@ pub struct RingProducer {
     capacity: u32,
     mask: usize,
     max_msg_len: u32,
-    spin_iters: u32,
+    spin_policy: SpinPolicy,
     local_head: u64,
     last_tail: u64,
     local_closed: AtomicBool,
     prod_wake_rx: WakeReceiver,
     cons_wake_tx: WakeSender,
+    wake_waits: Arc<AtomicU64>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -633,12 +648,13 @@ impl RingProducer {
             capacity,
             mask: (capacity as usize) - 1,
             max_msg_len,
-            spin_iters,
+            spin_policy: SpinPolicy::Iters(spin_iters),
             local_head: initial_head,
             last_tail: initial_tail,
             local_closed: AtomicBool::new(false),
             prod_wake_rx,
             cons_wake_tx,
+            wake_waits: Arc::new(AtomicU64::new(0)),
             _not_sync: PhantomData,
         }
     }
@@ -786,15 +802,39 @@ impl RingProducer {
             return Err(RingError::TimedOut);
         }
 
-        for _ in 0..self.spin_iters {
-            core::hint::spin_loop();
-            match self.try_push(msg) {
-                Err(RingError::Full) => {}
-                other => return other,
+        let mut spin_start = None;
+        match self.spin_policy {
+            SpinPolicy::Iters(iters) => {
+                for _ in 0..iters {
+                    core::hint::spin_loop();
+                    match self.try_push(msg) {
+                        Err(RingError::Full) => {}
+                        other => return other,
+                    }
+                }
             }
+            SpinPolicy::Duration(budget) if !budget.is_zero() => {
+                let effective = timeout.map_or(budget, |t| budget.min(t));
+                let start = Instant::now();
+                spin_start = Some(start);
+                let mut iter = 0u32;
+                loop {
+                    core::hint::spin_loop();
+                    match self.try_push(msg) {
+                        Err(RingError::Full) => {}
+                        other => return other,
+                    }
+                    iter = iter.wrapping_add(1);
+                    if (iter & (SPIN_CLOCK_CHECK_INTERVAL - 1)) == 0 && start.elapsed() >= effective
+                    {
+                        break;
+                    }
+                }
+            }
+            SpinPolicy::Duration(_) => {}
         }
 
-        let deadline = timeout.map(|d| Instant::now() + d);
+        let deadline = timeout.map(|d| spin_start.unwrap_or_else(Instant::now) + d);
 
         loop {
             self.shm
@@ -827,6 +867,9 @@ impl RingProducer {
             };
 
             let woken = self.prod_wake_rx.wait(remaining, hangup);
+            if matches!(woken, Ok(true)) {
+                self.wake_waits.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.prod_wake_rx.drain();
             self.shm
                 .prod_state()
@@ -953,7 +996,34 @@ impl RingProducer {
 
     /// Sets the adaptive busy-spin iteration count used by [`Self::push_blocking`].
     pub fn set_spin_iters(&mut self, spin_iters: u32) {
-        self.spin_iters = spin_iters;
+        self.spin_policy = SpinPolicy::Iters(spin_iters);
+    }
+
+    /// Sets a monotonic-clock time budget for busy-spinning in [`Self::push_blocking`].
+    ///
+    /// `Duration::ZERO` disables spinning, matching `set_spin_iters(0)`.
+    pub fn set_spin_duration(&mut self, budget: Duration) {
+        self.spin_policy = SpinPolicy::Duration(budget);
+    }
+
+    /// Sets the busy-spin policy used by [`Self::push_blocking`].
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.spin_policy = policy;
+    }
+
+    /// Returns the active busy-spin policy for [`Self::push_blocking`].
+    pub const fn spin_policy(&self) -> SpinPolicy {
+        self.spin_policy
+    }
+
+    /// Returns the number of kernel wakeup waits (`eventfd`/`poll`) completed by this producer.
+    pub fn wake_count(&self) -> u64 {
+        self.wake_waits.load(Ordering::Relaxed)
+    }
+
+    /// Returns a shared handle to this producer's kernel wakeup counter.
+    pub fn wake_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.wake_waits)
     }
 
     /// Wraps this exclusive producer into a thread-safe, cloneable [`MultiProducer`].
@@ -1189,12 +1259,13 @@ pub struct RingConsumer {
     capacity: u32,
     mask: usize,
     max_msg_len: u32,
-    spin_iters: u32,
+    spin_policy: SpinPolicy,
     local_tail: u64,
     last_head: u64,
     local_closed: AtomicBool,
     cons_wake_rx: WakeReceiver,
     prod_wake_tx: WakeSender,
+    wake_waits: Arc<AtomicU64>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -1215,12 +1286,13 @@ impl RingConsumer {
             capacity,
             mask: (capacity as usize) - 1,
             max_msg_len,
-            spin_iters,
+            spin_policy: SpinPolicy::Iters(spin_iters),
             local_tail: initial_tail,
             last_head: initial_head,
             local_closed: AtomicBool::new(false),
             cons_wake_rx,
             prod_wake_tx,
+            wake_waits: Arc::new(AtomicU64::new(0)),
             _not_sync: PhantomData,
         }
     }
@@ -1380,15 +1452,39 @@ impl RingConsumer {
             return Err(RingError::TimedOut);
         }
 
-        for _ in 0..self.spin_iters {
-            core::hint::spin_loop();
-            match self.try_pop(out) {
-                Err(RingError::Empty) => {}
-                other => return other,
+        let mut spin_start = None;
+        match self.spin_policy {
+            SpinPolicy::Iters(iters) => {
+                for _ in 0..iters {
+                    core::hint::spin_loop();
+                    match self.try_pop(out) {
+                        Err(RingError::Empty) => {}
+                        other => return other,
+                    }
+                }
             }
+            SpinPolicy::Duration(budget) if !budget.is_zero() => {
+                let effective = timeout.map_or(budget, |t| budget.min(t));
+                let start = Instant::now();
+                spin_start = Some(start);
+                let mut iter = 0u32;
+                loop {
+                    core::hint::spin_loop();
+                    match self.try_pop(out) {
+                        Err(RingError::Empty) => {}
+                        other => return other,
+                    }
+                    iter = iter.wrapping_add(1);
+                    if (iter & (SPIN_CLOCK_CHECK_INTERVAL - 1)) == 0 && start.elapsed() >= effective
+                    {
+                        break;
+                    }
+                }
+            }
+            SpinPolicy::Duration(_) => {}
         }
 
-        let deadline = timeout.map(|d| Instant::now() + d);
+        let deadline = timeout.map(|d| spin_start.unwrap_or_else(Instant::now) + d);
 
         loop {
             self.shm
@@ -1421,6 +1517,9 @@ impl RingConsumer {
             };
 
             let woken = self.cons_wake_rx.wait(remaining, hangup);
+            if matches!(woken, Ok(true)) {
+                self.wake_waits.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.cons_wake_rx.drain();
             self.shm
                 .cons_state()
@@ -1523,7 +1622,34 @@ impl RingConsumer {
 
     /// Sets the adaptive busy-spin iteration count used by [`Self::pop_blocking`].
     pub fn set_spin_iters(&mut self, spin_iters: u32) {
-        self.spin_iters = spin_iters;
+        self.spin_policy = SpinPolicy::Iters(spin_iters);
+    }
+
+    /// Sets a monotonic-clock time budget for busy-spinning in [`Self::pop_blocking`].
+    ///
+    /// `Duration::ZERO` disables spinning, matching `set_spin_iters(0)`.
+    pub fn set_spin_duration(&mut self, budget: Duration) {
+        self.spin_policy = SpinPolicy::Duration(budget);
+    }
+
+    /// Sets the busy-spin policy used by [`Self::pop_blocking`].
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.spin_policy = policy;
+    }
+
+    /// Returns the active busy-spin policy for [`Self::pop_blocking`].
+    pub const fn spin_policy(&self) -> SpinPolicy {
+        self.spin_policy
+    }
+
+    /// Returns the number of kernel wakeup waits (`eventfd`/`poll`) completed by this consumer.
+    pub fn wake_count(&self) -> u64 {
+        self.wake_waits.load(Ordering::Relaxed)
+    }
+
+    /// Returns a shared handle to this consumer's kernel wakeup counter.
+    pub fn wake_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.wake_waits)
     }
 
     /// Duplicates the `(shm_fd, cons_wake_rx_fd, prod_wake_tx_fd)` triple for handing this

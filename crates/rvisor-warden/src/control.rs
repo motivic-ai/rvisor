@@ -169,7 +169,8 @@ where
         std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
     }
     if let Some(ref path) = args.export_root {
-        if let Some(parent) = path.parent()
+        if args.export_root_from_job_dir
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
@@ -1128,6 +1129,19 @@ mod tests {
                 (Failed, -1),
             ),
             Case(term, no, (Signaled, SIGTERM), (Signaled, SIGTERM)),
+            Case(
+                term,
+                [true, false, false],
+                (Signaled, SIGTERM),
+                (Signaled, SIGTERM),
+            ),
+            Case(
+                term,
+                [false, true, false],
+                (Signaled, SIGTERM),
+                (Signaled, SIGTERM),
+            ),
+            Case(term, [false, false, true], (Moved, 0), (Moved, 0)),
             Case(kill, no, (Signaled, SIGKILL), (Signaled, SIGKILL)),
             Case(
                 kill,
@@ -1136,6 +1150,9 @@ mod tests {
                 (Killed, SIGKILL),
             ),
             Case(kill, [false, true, false], (Failed, -1), (Failed, -1)),
+            Case(kill, [true, true, false], (Failed, -1), (Failed, -1)),
+            Case(exit0, [true, false, false], (Exited, 0), (Failed, -1)),
+            Case(exit0, [false, true, false], (Exited, 0), (Failed, -1)),
             Case(error, no, (Failed, -1), (Failed, -1)),
             Case(exit0, [false, false, true], (Moved, 0), (Moved, 0)),
             Case(kill, [true, false, true], (Moved, 0), (Moved, 0)),
