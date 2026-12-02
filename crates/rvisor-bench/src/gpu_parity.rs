@@ -435,6 +435,15 @@ pub struct GpuParityReport {
 }
 
 impl GpuParityReport {
+    /// The report of a host where the probe cannot be built: no column can run.
+    fn without_probe(mut self, why: &str) -> Self {
+        for column in &self.columns {
+            self.column_unavailable
+                .insert(column.clone(), format!("the probe was not built: {why}"));
+        }
+        self
+    }
+
     /// True when every requested column produced every repeat without an error, and every
     /// score of every column has a value or a reason.
     pub fn passed(&self) -> bool {
@@ -1728,8 +1737,14 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
     let tmp = TempDirGuard::new("rvisor-gpu-parity-img")?;
     let stop = AtomicBool::new(false);
     let src = resolve_probe_src_dir();
-    let ckpt = build_ckpt_probe(&src, &tmp.path().join("ckpt"), &stop)?;
-    let ptx = build_ckpt_ptx(&src, &tmp.path().join("ckpt_kernel.ptx"), &stop)?;
+    let built = build_ckpt_probe(&src, &tmp.path().join("ckpt"), &stop).and_then(|ckpt| {
+        let ptx = build_ckpt_ptx(&src, &tmp.path().join("ckpt_kernel.ptx"), &stop)?;
+        Ok((ckpt, ptx))
+    });
+    let (ckpt, ptx) = match built {
+        Ok(built) => built,
+        Err(e) => return Ok(report.without_probe(&e)),
+    };
     report.probe_sha256 = sha256_hex(&ckpt);
 
     let cuda_checkpoint = config
@@ -2030,6 +2045,35 @@ mod tests {
         let json = report.to_json();
         assert!(json.contains("\"error\":\"restore \\\"timed out\\\"\""));
         assert!(json.contains("\"column_unavailable\":{\"runsc\":\"not installed\"}"));
+    }
+
+    #[test]
+    fn a_probe_that_cannot_be_built_is_the_reason_of_every_requested_column() {
+        let mut report = sample_report();
+        report.rows.clear();
+        report.column_unavailable.clear();
+        report.columns.retain(|c| c != "runsc");
+        let report = report.without_probe("CUDA headers not found");
+        let reason = "unavailable: the probe was not built: CUDA headers not found";
+        assert_eq!(
+            report.cell("native", 1 << 30, "live_interruption_ms"),
+            reason
+        );
+        assert_eq!(
+            report.cell("warden", 1 << 30, "restore_to_ready_ms"),
+            reason
+        );
+        assert!(!report.column_unavailable.contains_key("runsc"));
+        assert!(!report.passed());
+        let table = report.render_table();
+        assert!(
+            table.contains(&format!("column native {reason}\n")),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("column warden {reason}\n")),
+            "{table}"
+        );
     }
 
     #[test]

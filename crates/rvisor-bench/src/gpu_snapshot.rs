@@ -287,6 +287,23 @@ impl HostGpuProbe {
         self.gpus.iter().find(|g| g.uuid == uuid)
     }
 
+    /// Every requested UUID has to be one of the host's cards, when the host has any.
+    pub fn check_requested(&self, uuids: &[String]) -> Result<(), String> {
+        if self.gpus.is_empty() {
+            return Ok(());
+        }
+        match uuids.iter().find(|u| self.find_gpu_by_uuid(u).is_none()) {
+            None => Ok(()),
+            Some(uuid) => {
+                let found: Vec<&str> = self.gpus.iter().map(|g| g.uuid.as_str()).collect();
+                Err(format!(
+                    "requested GPU UUID `{uuid}` not found among host GPUs (found: {})",
+                    found.join(", ")
+                ))
+            }
+        }
+    }
+
     /// Return the primary probed GPU (matching the first override UUID if provided).
     pub fn primary_gpu(&self, override_uuids: &[String]) -> Option<&ProbedNvidiaGpu> {
         if let Some(first) = override_uuids.first() {
@@ -1711,18 +1728,7 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     let probe = probe_host_gpu_prerequisites(config);
     let kernel = read_kernel_release();
 
-    if !probe.gpus.is_empty()
-        && let Some(req_uuid) = config
-            .gpu_uuids
-            .iter()
-            .find(|u| probe.find_gpu_by_uuid(u).is_none())
-    {
-        let found: Vec<&str> = probe.gpus.iter().map(|g| g.uuid.as_str()).collect();
-        return Err(format!(
-            "requested GPU UUID `{req_uuid}` not found among host GPUs (found: {})",
-            found.join(", ")
-        ));
-    }
+    probe.check_requested(&config.gpu_uuids)?;
 
     let primary_gpu = probe.primary_gpu(&config.gpu_uuids);
     let clone_pair = probe.identical_gpu_pair_probed(&config.gpu_uuids);
@@ -4112,6 +4118,26 @@ mod tests {
         let pair = probe.identical_gpu_pair(&[]).unwrap();
         assert_eq!(pair.0, "GPU-11111111-2222-3333-4444-555555555555");
         assert_eq!(pair.1, "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+
+        let unknown = "GPU-00000000-0000-0000-0000-000000000000".to_owned();
+        assert_eq!(probe.check_requested(&[]), Ok(()));
+        assert_eq!(
+            probe.check_requested(&[pair.0.clone(), pair.1.clone()]),
+            Ok(())
+        );
+        let second = probe
+            .check_requested(&[pair.0.clone(), unknown.clone()])
+            .unwrap_err();
+        assert!(
+            second.contains(&unknown) && second.contains(&pair.1),
+            "{second}"
+        );
+        assert!(probe.check_requested(&[unknown.clone(), pair.0]).is_err());
+        let no_card = HostGpuProbe {
+            gpus: Vec::new(),
+            ..probe
+        };
+        assert_eq!(no_card.check_requested(&[unknown]), Ok(()));
     }
 
     #[test]
