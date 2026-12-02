@@ -2,12 +2,13 @@
 
 use rvisor_protocol::{
     Attempt, DATA_GRANT_DOMAIN, DATA_GRANT_ENTRY_WIRE_LEN, DATA_GRANT_EPHEMERAL_KINDS_MASK,
-    DATA_GRANT_FIXED_HEADER_LEN, DATA_GRANT_KIND_RANGE, DATA_GRANT_MAGIC, DATA_GRANT_OP_BIT0,
-    DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DATA_GRANT_OPS_MASK, DATA_GRANT_SIGNATURE_LEN,
-    DATA_GRANT_VERSION, DataGrant, DataGrantEntry, JobId, MAX_DATA_GRANT_AUDIENCE_LEN,
-    MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_LEN, MAX_DATA_GRANT_NAMESPACE_LEN,
-    MAX_DATA_GRANT_SIGNED_LEN, MAX_DATA_OBJECT_KIND, MIN_DATA_OBJECT_KIND, PlacementEpoch,
-    WireError, is_valid_data_object_kind,
+    DATA_GRANT_FIXED_HEADER_LEN, DATA_GRANT_HOLDER_SCHEME, DATA_GRANT_KIND_RANGE, DATA_GRANT_MAGIC,
+    DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DATA_GRANT_OPS_MASK,
+    DATA_GRANT_SIGNATURE_LEN, DATA_GRANT_VERSION, DataGrant, DataGrantEntry, JobId,
+    MAX_DATA_GRANT_AUDIENCE_LEN, MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_HOLDER_LEN,
+    MAX_DATA_GRANT_LEN, MAX_DATA_GRANT_NAMESPACE_LEN, MAX_DATA_GRANT_SIGNED_LEN,
+    MAX_DATA_OBJECT_KIND, MIN_DATA_OBJECT_KIND, PlacementEpoch, WireError,
+    is_valid_data_object_kind,
 };
 
 fn sample_grant() -> DataGrant {
@@ -22,6 +23,7 @@ fn sample_grant() -> DataGrant {
         ephemeral_kinds: (1 << 1) | (1 << 3) | (1 << 8), // Ring, Dict, Future = 0x010A
         audience: "rvisor.prod/data".into(),
         namespace: "tenant-42".into(),
+        holder: "spiffe://rvisor.prod/region/r1/worker/w-42".into(),
         entries: vec![
             DataGrantEntry::new(10, 1, DATA_GRANT_OP_BIT0),
             DataGrantEntry::new(10, 3, DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1),
@@ -46,8 +48,8 @@ fn golden_signed_bytes_and_roundtrip() {
     let expected: &[u8] = &[
         // 0..4: magic "RVDG"
         b'R', b'V', b'D', b'G',
-        // 4..6: version = 1 (u16 LE)
-        0x01, 0x00,
+        // 4..6: version = 2 (u16 LE)
+        0x02, 0x00,
         // 6..10: kid = 0x0403_0201 (u32 LE)
         0x01, 0x02, 0x03, 0x04,
         // 10..20: job_id = (shard 0x0201, sequence 0x0807_0605_0403_0201) LE
@@ -70,15 +72,21 @@ fn golden_signed_bytes_and_roundtrip() {
         // 75..85: namespace = len 9 + "tenant-42"
         9,
         b't', b'e', b'n', b'a', b'n', b't', b'-', b'4', b'2',
-        // 85: entry_count = 3
+        // 85..128: holder = len 42 + "spiffe://rvisor.prod/region/r1/worker/w-42"
+        42,
+        b's', b'p', b'i', b'f', b'f', b'e', b':', b'/', b'/', b'r', b'v', b'i', b's', b'o',
+        b'r', b'.', b'p', b'r', b'o', b'd', b'/', b'r', b'e', b'g', b'i', b'o', b'n', b'/',
+        b'r', b'1', b'/', b'w', b'o', b'r', b'k', b'e', b'r', b'/', b'w', b'-', b'4', b'2',
+        // 128: entry_count = 3
         3,
-        // 86..96: entry 0 = (object_id 10, kind 1 Ring, ops 0x01 BIT0)
+        // 129..139: entry 0 = (object_id 10, kind 1 Ring, ops 0x01 BIT0)
         0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
-        // 96..106: entry 1 = (object_id 10, kind 3 Dict, ops 0x03 BIT0|BIT1)
+        // 139..149: entry 1 = (object_id 10, kind 3 Dict, ops 0x03 BIT0|BIT1)
         0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03,
-        // 106..116: entry 2 = (object_id 256, kind 8 Future, ops 0x06 BIT1|DELETE)
+        // 149..159: entry 2 = (object_id 256, kind 8 Future, ops 0x06 BIT1|DELETE)
         0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x06,
     ];
+    assert_eq!(expected.len(), 159);
 
     assert_eq!(DATA_GRANT_FIXED_HEADER_LEN, 58);
     assert_eq!(DATA_GRANT_DOMAIN, b"rvisor.data-grant.v1");
@@ -104,8 +112,8 @@ fn golden_signed_bytes_and_roundtrip() {
 #[test]
 fn length_constants_match_maximal_grant() {
     assert_eq!(DATA_GRANT_FIXED_HEADER_LEN, 58);
-    assert_eq!(MAX_DATA_GRANT_SIGNED_LEN, 1084);
-    assert_eq!(MAX_DATA_GRANT_LEN, 1148);
+    assert_eq!(MAX_DATA_GRANT_SIGNED_LEN, 1340);
+    assert_eq!(MAX_DATA_GRANT_LEN, 1404);
     assert_eq!(
         MAX_DATA_GRANT_LEN,
         DATA_GRANT_FIXED_HEADER_LEN
@@ -113,6 +121,8 @@ fn length_constants_match_maximal_grant() {
             + MAX_DATA_GRANT_AUDIENCE_LEN
             + 1
             + MAX_DATA_GRANT_NAMESPACE_LEN
+            + 1
+            + MAX_DATA_GRANT_HOLDER_LEN
             + 1
             + MAX_DATA_GRANT_ENTRIES * DATA_GRANT_ENTRY_WIRE_LEN
             + DATA_GRANT_SIGNATURE_LEN
@@ -122,6 +132,10 @@ fn length_constants_match_maximal_grant() {
     max_grant.ephemeral_kinds = DATA_GRANT_EPHEMERAL_KINDS_MASK;
     max_grant.audience = "a".repeat(MAX_DATA_GRANT_AUDIENCE_LEN);
     max_grant.namespace = "n".repeat(MAX_DATA_GRANT_NAMESPACE_LEN);
+    max_grant.holder = format!(
+        "{DATA_GRANT_HOLDER_SCHEME}{}",
+        "h".repeat(MAX_DATA_GRANT_HOLDER_LEN - DATA_GRANT_HOLDER_SCHEME.len())
+    );
     max_grant.entries = (1..=MAX_DATA_GRANT_ENTRIES as u64)
         .map(|id| {
             DataGrantEntry::new(
@@ -193,7 +207,7 @@ fn decode_refuses_wrong_magic_and_unknown_version() {
     );
     assert_eq!(DATA_GRANT_MAGIC, *b"RVDG");
 
-    for version in [0u16, 2, 3, u16::MAX] {
+    for version in [0u16, 1, 3, u16::MAX] {
         assert_ne!(version, DATA_GRANT_VERSION);
         let mut bad_ver = full.clone();
         bad_ver[4..6].copy_from_slice(&version.to_le_bytes());
@@ -204,11 +218,11 @@ fn decode_refuses_wrong_magic_and_unknown_version() {
     }
 
     // Even a short buffer with an unknown version refuses by version name.
-    let mut short_v2 = Vec::from(*b"RVDG");
-    short_v2.extend_from_slice(&2u16.to_le_bytes());
+    let mut short_v1 = Vec::from(*b"RVDG");
+    short_v1.extend_from_slice(&1u16.to_le_bytes());
     assert_eq!(
-        DataGrant::decode(&short_v2),
-        Err(WireError::UnsupportedVersion(2))
+        DataGrant::decode(&short_v1),
+        Err(WireError::UnsupportedVersion(1))
     );
 }
 
@@ -331,6 +345,70 @@ fn validate_and_decode_refuse_every_invalid_field_and_bound() {
         Err(WireError::InvalidField("data_grant.namespace"))
     );
 
+    // Holder: 1..=255 bytes, a whole SPIFFE URI (validate + decode).
+    let too_long = format!(
+        "{DATA_GRANT_HOLDER_SCHEME}{}",
+        "h".repeat(MAX_DATA_GRANT_HOLDER_LEN + 1 - DATA_GRANT_HOLDER_SCHEME.len())
+    );
+    assert_eq!(too_long.len(), MAX_DATA_GRANT_HOLDER_LEN + 1);
+    for bad_holder in [
+        String::new(),
+        too_long,
+        DATA_GRANT_HOLDER_SCHEME.to_owned(),
+        "region/r1/worker/w-42".to_owned(),
+        "/region/r1/worker/w-42".to_owned(),
+        "SPIFFE://rvisor.prod/region/r1/worker/w-42".to_owned(),
+        "42".to_owned(),
+    ] {
+        let mut g = sample_grant();
+        g.holder = bad_holder.clone();
+        assert_eq!(
+            g.validate(),
+            Err(WireError::InvalidField("data_grant.holder")),
+            "{bad_holder:?}"
+        );
+        assert_eq!(
+            g.encode_signed_bytes(),
+            Err(WireError::InvalidField("data_grant.holder")),
+            "{bad_holder:?}"
+        );
+    }
+    let holder_len_at = ns_first_byte + sample_grant().namespace.len();
+    assert_eq!(base_full[holder_len_at], 42);
+    for bad in [
+        &b""[..],
+        b"region/r1/worker/w-42",
+        b"spiffe://",
+        b"spiffe:/x",
+    ] {
+        let mut raw = base_full[..holder_len_at].to_vec();
+        raw.push(bad.len() as u8);
+        raw.extend_from_slice(bad);
+        raw.push(0); // entry_count = 0
+        raw.extend_from_slice(&[0u8; DATA_GRANT_SIGNATURE_LEN]);
+        assert_eq!(
+            DataGrant::decode(&raw),
+            Err(WireError::InvalidField("data_grant.holder")),
+            "raw holder {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    let mut bad_utf8_holder = base_full.clone();
+    bad_utf8_holder[holder_len_at + 1 + DATA_GRANT_HOLDER_SCHEME.len()] = 0xFF;
+    assert_eq!(
+        DataGrant::decode(&bad_utf8_holder),
+        Err(WireError::InvalidField("data_grant.holder"))
+    );
+    // The longest holder crosses the wire.
+    let mut g = sample_grant();
+    g.holder = format!(
+        "{DATA_GRANT_HOLDER_SCHEME}{}",
+        "h".repeat(MAX_DATA_GRANT_HOLDER_LEN - DATA_GRANT_HOLDER_SCHEME.len())
+    );
+    let longest = g.encode_signed_bytes().unwrap();
+    assert_eq!(longest[holder_len_at], 255);
+    assert_eq!(DataGrant::decode_signed_bytes(&longest).unwrap(), g);
+
     // Too many entries (> MAX_DATA_GRANT_ENTRIES) in validate + decode.
     let mut g = sample_grant();
     g.entries = (1..=(MAX_DATA_GRANT_ENTRIES + 1) as u64)
@@ -346,6 +424,8 @@ fn validate_and_decode_refuse_every_invalid_field_and_bound() {
     raw_too_many.push(b'a');
     raw_too_many.push(1);
     raw_too_many.push(b'n');
+    raw_too_many.push(10);
+    raw_too_many.extend_from_slice(b"spiffe://w");
     raw_too_many.push((MAX_DATA_GRANT_ENTRIES + 1) as u8);
     for id in 1..=(MAX_DATA_GRANT_ENTRIES + 1) as u64 {
         raw_too_many.extend_from_slice(&id.to_le_bytes());

@@ -743,11 +743,27 @@ fn cancel_of_a_stopped_job_commits_a_terminal_exit_without_a_worker() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(r#""status":"already_exited""#), "{body}");
 
-    // A cancelled job is an exited job: an explicit resume by id is still accepted, and a
-    // terminate of the resumed incarnation goes to its worker at the new epoch.
+    // A cancelled job ended for good: a resume by id is refused and it stays as it is.
     let (status, body) = stack.post(
         "/v1/sandboxes",
         &resume_body(job, "000000000000000000000000000000d1"),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
+    let (_, view) = stack.get(&path);
+    assert!(view.contains(r#""state":"exited""#), "{view}");
+    assert!(view.contains(r#""reason":"killed""#), "{view}");
+    assert!(stack.worker.terminates.lock().unwrap().is_empty());
+
+    // A stopped job that is resumed instead runs again, and a terminate of the resumed
+    // incarnation goes to its worker at the new epoch.
+    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000004"}"#);
+    let path = format!("/v1/sandboxes/{}", job);
+    let (status, _) = stack.post(&format!("{path}/snapshot"), r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200);
+    let (status, body) = stack.post(
+        "/v1/sandboxes",
+        &resume_body(job, "000000000000000000000000000000d2"),
     );
     assert_eq!(status, 201, "{body}");
     stack.run(job, 2);
@@ -1383,6 +1399,108 @@ fn a_bare_job_cannot_be_resumed_on_either_protocol() {
         .unwrap_err();
     assert_eq!(err.code, StatusCode::InvalidArgument, "{err:?}");
     assert_eq!(stack.log.list_jobs().len(), jobs_before);
+}
+
+/// Termination is final for a job's id: a sandbox that ended for good is not started again
+/// under it on either protocol, with a manifest of its own or without one, and its record
+/// stays as it was. Its snapshots start new jobs.
+#[test]
+fn a_terminal_job_is_not_resumed_on_either_protocol() {
+    let stack = Stack::start();
+    let conn = ClientConn::connect(
+        stack.api.rpc_addr().unwrap(),
+        ClientConnectConfig::default(),
+    )
+    .expect("connect RVRP");
+    let client = EdgeServiceClient::new(conn);
+    let opts = CallOptions::default().with_deadline(Duration::from_secs(5));
+
+    for (n, (reason, text)) in [
+        (ExitReason::Killed, "killed"),
+        (ExitReason::Exited, "exited"),
+        (ExitReason::Signaled, "signaled"),
+        (ExitReason::Failed, "failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = n as u8;
+        let job = stack.create_running(&format!(
+            r#"{{"request_id":"{}"}}"#,
+            &hex(&[0x60 + n; 32])[..32]
+        ));
+        stack.log.record_manifest_owner(job, MANIFEST).unwrap();
+        stack
+            .log
+            .append_exit(
+                TERM,
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: job,
+                    worker_id: WORKER,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    exit_code: 0,
+                    reason,
+                    exited_at_unix_ms: 2_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+            )
+            .unwrap();
+        let jobs_before = stack.log.list_jobs().len();
+
+        let without_manifest = format!(
+            r#"{{"mode":"resume","job_id":"{job}","request_id":"{}"}}"#,
+            &hex(&[0x70 + n; 32])[..32]
+        );
+        let with_manifest = restore_body("resume", &MANIFEST, 0x80 + n, &job_field(job));
+        for body in [without_manifest, with_manifest] {
+            let (status, resp) = stack.post("/v1/sandboxes", &body);
+            assert_eq!(status, 409, "{text}: {resp}");
+            assert!(
+                resp.contains(r#""error":"resume_conflict""#),
+                "{text}: {resp}"
+            );
+        }
+
+        let err = client
+            .restore_sandbox(
+                &RestoreSandboxRequest {
+                    request_id: [0x90 + n; 16],
+                    manifest_digest: MANIFEST,
+                    mode: RestoreMode::Resume,
+                    job_shard: job.shard,
+                    job_seq: job.sequence,
+                    tier: RpcTier::OnDemand,
+                    preemption: RpcPreemption::Move,
+                    wait_ready: false,
+                    cpu_millis: 0,
+                    memory_mib: 0,
+                    name: String::new(),
+                },
+                &opts,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, StatusCode::FailedPrecondition, "{text}: {err:?}");
+
+        let after = stack.log.query_job(job);
+        assert_eq!(after.state, JobState::Exited, "{text}");
+        assert_eq!(after.incarnation, 1, "{text}");
+        assert_eq!(after.exit.map(|e| e.reason), Some(reason));
+        assert_eq!(stack.log.list_jobs().len(), jobs_before, "{text}");
+        let (status, view) = stack.get(&format!("/v1/sandboxes/{job}"));
+        assert_eq!(status, 200, "{view}");
+        assert!(view.contains(&format!(r#""reason":"{text}""#)), "{view}");
+
+        // The same snapshot still starts a new sandbox under a new id.
+        let (status, resp) = stack.post(
+            "/v1/sandboxes",
+            &restore_body("clone", &MANIFEST, 0xa0 + n, ""),
+        );
+        assert_eq!(status, 201, "{text}: {resp}");
+        assert_ne!(job_id_of(&resp), job);
+    }
 }
 
 #[test]

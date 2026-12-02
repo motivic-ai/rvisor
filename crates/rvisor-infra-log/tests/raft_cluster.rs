@@ -2203,6 +2203,82 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
     }
 }
 
+/// A shard of several voters starts at state machine version 1 and stays there until its
+/// first stop. A job that ended for good there is not resumed either, on any voter.
+#[test]
+fn cluster_of_three_current_voters_refuses_a_resume_of_a_terminal_job() {
+    let cluster = ShardCluster::start_3node("terminal-resume", 4, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+
+    let created = leader
+        .append_creates(now_ms, vec![make_request(4, 1, now_ms + 120_000, 0)])
+        .expect("create");
+    assert_eq!(created.created_count, 1);
+    let job_id = JobId::new(4, 1);
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+            1_000,
+        ))
+        .expect("place");
+    let killed = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Killed,
+        worker_id: 101,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: now_ms + 5,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    assert!(matches!(
+        leader.append_exit(killed).expect("exit"),
+        ExitOutcome::Recorded { .. }
+    ));
+    assert_eq!(
+        leader.applied_state_machine_version().unwrap(),
+        SHARD_SM_VERSION_V1
+    );
+
+    let mut resume = make_request(4, 2, now_ms + 120_000, 0);
+    resume.flags = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::OnDemand,
+        PreemptionOutcome::Move,
+        false,
+    );
+    resume.job_id = job_id;
+    let answer = leader
+        .append_creates(now_ms + 10, vec![resume])
+        .expect("resume answered");
+    assert_eq!(answer.created_count, 0);
+    match &answer.items[..] {
+        [CreateBatchItem::Error(msg)] => {
+            assert!(msg.starts_with("resume precondition failed"), "{msg}")
+        }
+        other => panic!("a killed job was resumed: {other:?}"),
+    }
+
+    cluster.wait_all_applied(&[1, 2, 3], leader.commit_index(), Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited, "node {id}");
+        assert_eq!(entry.incarnation, 1, "node {id}");
+        assert_eq!(entry.last_exit, Some(killed), "node {id}");
+    }
+}
+
 #[test]
 fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapshot() {
     let cluster = ShardCluster::start_3node("snap-incarnation", 3, WalDurability::Fdatasync);
