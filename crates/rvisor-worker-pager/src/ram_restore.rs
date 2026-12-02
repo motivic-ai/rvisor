@@ -611,6 +611,85 @@ impl RamRestorePlan {
     }
 }
 
+/// What [`fetch_image_ranges`] asked of its source.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FetchedImageRanges {
+    /// Calls to [`BlobRangeSource::resolve_range`]: one for each blob run a range touches.
+    pub requests: u64,
+    /// Bytes of the given ranges that lie in blob runs.
+    pub blob_bytes: u64,
+}
+
+/// Fetch what backs `ranges` of `tree`'s image, each `(image_offset, len)`, and return when it is
+/// in the cache, so that a [`RamRestorePlan`] built next from the same source finds it resident.
+///
+/// A range in a zero run or a hole needs nothing; an empty range or list does nothing. The source
+/// rounds each request out to its fetch units. With a [`PagerClient`] every blob touched is pinned
+/// and charged to the job, as in [`RamRestorePlan::build`], so it cannot be evicted before the
+/// plan. An error is returned as it comes, without a retry; what was fetched before it stays.
+pub fn fetch_image_ranges<S: BlobRangeSource + ?Sized>(
+    tree: &ExtentTree,
+    ranges: &[(u64, u64)],
+    source: &mut S,
+) -> Result<FetchedImageRanges, PagerError> {
+    let total = tree.total_size();
+    let runs = tree.all_runs();
+    let mut fetched = FetchedImageRanges::default();
+    for &(offset, len) in ranges {
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= total)
+            .ok_or(PagerError::OutOfBounds { offset, len, total })?;
+        if len == 0 {
+            continue;
+        }
+        let first = runs.partition_point(|run| run.end() <= offset);
+        for run in runs[first..]
+            .iter()
+            .take_while(|run| run.guest_offset < end)
+        {
+            let start = offset.max(run.guest_offset);
+            let piece_len = end.min(run.end()) - start;
+            match run.source {
+                ExtentSource::Zero => {}
+                ExtentSource::Peer {
+                    worker_id,
+                    job_id,
+                    placement_epoch,
+                    ..
+                } => {
+                    return Err(peer_run_error(
+                        run.guest_offset,
+                        run.len,
+                        worker_id,
+                        job_id,
+                        placement_epoch.0,
+                    ));
+                }
+                ExtentSource::Blob {
+                    blob_id,
+                    blob_offset,
+                } => {
+                    let blob_start = u64::from(blob_offset) + (start - run.guest_offset);
+                    let resolved = source.resolve_range(blob_id, blob_start, piece_len)?;
+                    let present_end = resolved.present_offset.saturating_add(resolved.present_len);
+                    if resolved.present_offset > blob_start || present_end < blob_start + piece_len
+                    {
+                        return Err(PagerError::Protocol(format!(
+                            "resolve_range returned span [{}..{present_end}) that does not cover requested [{blob_start}..{})",
+                            resolved.present_offset,
+                            blob_start + piece_len
+                        )));
+                    }
+                    fetched.requests += 1;
+                    fetched.blob_bytes += piece_len;
+                }
+            }
+        }
+    }
+    Ok(fetched)
+}
+
 // ---------------------------------------------------------------------------
 // Resolver
 // ---------------------------------------------------------------------------
@@ -4147,5 +4226,105 @@ mod tests {
             elapsed2 >= Duration::from_millis(50) && elapsed2 < Duration::from_millis(450),
             "transport reconnects must stay at fixed 10ms pacing (~60ms), took {elapsed2:?}"
         );
+    }
+
+    #[test]
+    fn fetched_image_ranges_are_resident_in_the_next_plan() {
+        let unit = DEFAULT_FETCH_UNIT;
+        let page = EXTENT_PAGE_SIZE;
+        let ram = build_sample_ram_image(unit);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+        let mut source = InMemorySource::new("fetch-ranges", Arc::clone(&store), unit as u64);
+
+        assert_eq!(
+            fetch_image_ranges(&tree, &[], &mut source).unwrap(),
+            FetchedImageRanges::default()
+        );
+
+        // A page of the 3-unit run's middle unit, a zero page, an empty range and, out of order,
+        // a range from the small run's last page into the zeros after it.
+        let small_end = (unit + 32 * 1024) as u64;
+        let ranges = [
+            ((3 * unit) as u64 + page, page),
+            (0, page),
+            ((5 * unit) as u64, 0),
+            (small_end - page, 2 * page),
+        ];
+        let fetched = fetch_image_ranges(&tree, &ranges, &mut source).unwrap();
+        assert_eq!(
+            fetched,
+            FetchedImageRanges {
+                requests: 2,
+                blob_bytes: 2 * page
+            }
+        );
+        assert_eq!(source.total_unit_fetches(), 2);
+
+        let plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut source).unwrap();
+        assert_eq!(plan.resident_bytes(), (32 * 1024 + unit) as u64);
+        assert_eq!(
+            plan.missing_ranges(),
+            vec![
+                ((2 * unit) as u64, unit as u64),
+                ((4 * unit) as u64, unit as u64)
+            ]
+        );
+        assert_eq!(source.total_unit_fetches(), 2);
+    }
+
+    #[test]
+    fn fetch_image_ranges_refuses_a_range_outside_the_image_and_a_reply_that_falls_short() {
+        struct OnePage(PathBuf);
+
+        impl BlobRangeSource for OnePage {
+            fn query_present(
+                &mut self,
+                _: BlobId,
+                _: u64,
+                _: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                unreachable!()
+            }
+
+            fn resolve_range(
+                &mut self,
+                _: BlobId,
+                _: u64,
+                _: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                Ok(ResolvedRange {
+                    file: File::open(&self.0)?,
+                    present_offset: 0,
+                    present_len: EXTENT_PAGE_SIZE,
+                    total_len: 4 * EXTENT_PAGE_SIZE,
+                })
+            }
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        let ram = pattern_bytes(16 * 1024, 9);
+        let total = ram.len() as u64;
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 64 * 1024, &[]).unwrap();
+
+        let mut source = InMemorySource::new("fetch-errors", Arc::clone(&store), 64 * 1024);
+        for range in [(total, 1), (total - 4096, 8192), (u64::MAX, 4096)] {
+            assert!(matches!(
+                fetch_image_ranges(&tree, &[range], &mut source),
+                Err(PagerError::OutOfBounds { .. })
+            ));
+        }
+        assert_eq!(source.resolve_calls.load(Ordering::Relaxed), 0);
+        fetch_image_ranges(&tree, &[(total, 0)], &mut source).unwrap();
+        assert_eq!(source.resolve_calls.load(Ordering::Relaxed), 0);
+
+        let dir = TempDir::new("fetch-short");
+        let path = dir.0.join("one-page");
+        fs::write(&path, &ram).unwrap();
+        fetch_image_ranges(&tree, &[(0, 4096)], &mut OnePage(path.clone())).unwrap();
+        assert!(matches!(
+            fetch_image_ranges(&tree, &[(0, 8192)], &mut OnePage(path)),
+            Err(PagerError::Protocol(_))
+        ));
     }
 }

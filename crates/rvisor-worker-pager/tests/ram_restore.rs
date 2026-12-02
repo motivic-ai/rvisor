@@ -22,9 +22,10 @@ use rvisor_blob::{
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::RingPair;
 use rvisor_worker_pager::{
-    PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PagerRequest, PagerResponse,
-    RamPiece, RamRegion, RamRestorePlan, RamRestoreResolver, RamRestoreRetryPolicy,
-    SandboxRegistration, decode_request, default_pager_ring_config, encode_response,
+    FetchedImageRanges, PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError,
+    PagerRequest, PagerResponse, RamPiece, RamRegion, RamRestorePlan, RamRestoreResolver,
+    RamRestoreRetryPolicy, SandboxRegistration, decode_request, default_pager_ring_config,
+    encode_response, fetch_image_ranges,
 };
 
 // ---------------------------------------------------------------------------
@@ -1708,6 +1709,74 @@ fn ram_restore_pager_restart_with_different_fetch_unit() {
 
     drop(resolver);
     daemon2.shutdown();
+}
+
+#[test]
+fn fetched_image_ranges_are_resident_in_the_plan_over_real_daemon() {
+    let tmp = TempDir::new("fetch-ranges");
+    let unit = DEFAULT_FETCH_UNIT;
+    let (backing, _daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    // [0..256K) zero, [256K..320K) data, [320K..512K) zero, [512K..1536K) data (4 fetch units),
+    // [1536K..1792K) zero.
+    let mut ram = vec![0u8; 7 * unit];
+    ram[unit..unit + 64 * 1024].copy_from_slice(&non_zero_pattern(64 * 1024, 20));
+    ram[2 * unit..6 * unit].copy_from_slice(&non_zero_pattern(4 * unit, 21));
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+    let multi_run = tree
+        .all_runs()
+        .into_iter()
+        .find(|r| r.guest_offset == (2 * unit) as u64)
+        .unwrap();
+    let ExtentSource::Blob {
+        blob_id: multi_blob,
+        blob_offset: 0,
+    } = multi_run.source
+    else {
+        panic!("expected 4-unit Blob run at blob_offset 0");
+    };
+    backing.reset_counters();
+
+    // One page in the third unit of the 4-unit run, and a zero page.
+    let mut client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let ranges = [
+        ((4 * unit) as u64 + 8192, EXTENT_PAGE_SIZE),
+        (0, EXTENT_PAGE_SIZE),
+    ];
+    let fetched = fetch_image_ranges(&tree, &ranges, &mut client).unwrap();
+    assert_eq!(
+        fetched,
+        FetchedImageRanges {
+            requests: 1,
+            blob_bytes: EXTENT_PAGE_SIZE
+        }
+    );
+    assert_eq!(backing.get_calls(), 0);
+    assert_eq!(
+        backing.ranges_fetched(),
+        vec![(multi_blob, (2 * unit) as u64, unit)]
+    );
+    assert!(client.held_pins().contains(&multi_blob));
+
+    let mut plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut client).unwrap();
+    assert_eq!(plan.resident_bytes(), unit as u64);
+    assert_eq!(
+        plan.missing_ranges(),
+        vec![
+            (unit as u64, 64 * 1024),
+            ((2 * unit) as u64, (2 * unit) as u64),
+            ((5 * unit) as u64, unit as u64),
+        ]
+    );
+    assert_eq!(backing.get_range_calls(), 1);
+
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    plan.apply_resident(&region).unwrap();
+    assert_eq!(
+        &region.image()[4 * unit..5 * unit],
+        &ram[4 * unit..5 * unit]
+    );
 }
 
 #[path = "vivid_snapshot/restore.rs"]
