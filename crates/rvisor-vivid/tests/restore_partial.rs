@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -1042,13 +1043,14 @@ fn build_virtio_guest_elf(guest: &VirtioGuest<'_>) -> Vec<u8> {
 ///
 /// With a resolver that supplies the page, `served` checks the device did its work. With one
 /// that fails, the machine must end with `MachineExit::DeviceError` for the device's slot,
-/// carrying the platform error, and `refused` checks the device did none.
+/// carrying the platform error, and `refused` checks the device did none. Both are given the
+/// agent channel's host end, taken before the machine starts, when the machine has one.
 fn device_thread_reaches_a_missing_page(
     tag: &str,
     config: &dyn Fn() -> MachineConfig,
     guest: &VirtioGuest<'_>,
-    served: &dyn Fn(&mut X86_64Machine),
-    refused: &dyn Fn(&mut X86_64Machine),
+    served: &dyn Fn(&mut X86_64Machine, Option<UnixStream>),
+    refused: &dyn Fn(&mut X86_64Machine, Option<UnixStream>),
 ) {
     let ps = dirty_page_bytes();
     let tmp = TempDir::new(tag);
@@ -1086,9 +1088,10 @@ fn device_thread_reaches_a_missing_page(
             return;
         };
 
+        let host = prepared.take_agent_channel();
         let mut machine = StopOnDrop(prepared.start().expect("start the restored guest"));
         if !fail {
-            served(&mut machine.0);
+            served(&mut machine.0, host);
             assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
             assert_eq!(machine.0.stop(), MachineExit::Stopped);
             continue;
@@ -1107,7 +1110,7 @@ fn device_thread_reaches_a_missing_page(
             }
         );
         assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
-        refused(&mut machine.0);
+        refused(&mut machine.0, host);
         assert_eq!(machine.0.stop(), exit);
     }
 }
@@ -1134,7 +1137,7 @@ fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
         "device-thread-console",
         &|| make_cfg(MIN_RAM_BYTES),
         &guest,
-        &|machine| {
+        &|machine, _| {
             assert!(
                 machine
                     .console_output()
@@ -1142,13 +1145,13 @@ fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
                 "the console did not send the buffer"
             );
         },
-        &|machine| assert!(machine.console_output().snapshot().is_empty()),
+        &|machine, _| assert!(machine.console_output().snapshot().is_empty()),
     );
 }
 
 /// The agent channel has a loop of its own. Its transmit buffer is in the missing page:
 /// supplied, the bytes reach the host's end of the channel; refused, the machine ends at the
-/// channel's thread.
+/// channel's thread and no byte reached the host's end.
 #[test]
 fn restore_partial_failing_resolver_ends_machine_at_the_agent_channels_thread() {
     use std::io::Read;
@@ -1174,23 +1177,30 @@ fn restore_partial_failing_resolver_ends_machine_at_the_agent_channels_thread() 
             ..make_cfg(MIN_RAM_BYTES)
         },
         &guest,
-        &|machine| {
-            let mut host = machine
-                .take_agent_channel()
-                .expect("the channel's host end");
+        &|_, host| {
+            let mut host = host.expect("the channel's host end");
             host.set_read_timeout(Some(DEADLINE)).expect("read timeout");
             let mut got = [0u8; 4];
             host.read_exact(&mut got)
                 .expect("the agent channel did not send the buffer");
             assert_eq!(&got, TX_TEXT);
         },
-        // The machine closes the channel's host end when it ends.
-        &|_| {},
+        // The machine has ended, so its threads have: whatever was sent is in the socket.
+        &|_, host| {
+            let mut host = host.expect("the channel's host end");
+            host.set_nonblocking(true).expect("nonblocking");
+            match host.read(&mut [0u8; 1]) {
+                Ok(0) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                other => panic!("the agent channel sent for the refused buffer: {other:?}"),
+            }
+        },
     );
 }
 
 /// A block request's header is in the missing page: supplied, the device reads the first
-/// sector into the guest's buffer; refused, the machine ends at the block device's thread.
+/// sector into the guest's buffer; refused, the machine ends at the block device's thread with
+/// the buffer and the status byte as the guest left them.
 #[test]
 fn restore_partial_failing_resolver_ends_machine_at_the_block_devices_thread() {
     const DATA: u64 = READ_BASE + 0x7000;
@@ -1239,7 +1249,7 @@ fn restore_partial_failing_resolver_ends_machine_at_the_block_devices_thread() {
             }
         },
         &guest,
-        &|machine| {
+        &|machine, _| {
             let deadline = Instant::now() + DEADLINE;
             let mut status = [0xffu8];
             while status[0] == 0xff {
@@ -1259,12 +1269,17 @@ fn restore_partial_failing_resolver_ends_machine_at_the_block_devices_thread() {
                 "the first sector was not read into the buffer"
             );
         },
-        &|machine| {
+        &|machine, _| {
             let mut status = [0u8];
             machine
                 .read_guest_memory(GuestAddress(STATUS), &mut status)
                 .expect("read the status byte");
             assert_eq!(status[0], 0xff, "the request was answered");
+            let mut data = vec![0xffu8; SECTOR];
+            machine
+                .read_guest_memory(GuestAddress(DATA), &mut data)
+                .expect("read the data buffer");
+            assert!(data == [0u8; SECTOR], "the data buffer was written");
         },
     );
 }
