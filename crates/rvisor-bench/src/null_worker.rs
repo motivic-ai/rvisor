@@ -2277,12 +2277,15 @@ mod tests {
         // However the peer fared, the gate opens, the connection ends and the worker is joined.
         drop(release);
         drop(listener);
-        let reply = peer.map(|(reply, cp)| {
-            let _ = cp.shutdown(Shutdown::Write);
-            (reply, cp)
+        let peer = peer.map(|(reply, cp)| {
+            // Half-closed, the socket stays open until the worker has left. If the
+            // half-close failed it is closed whole, so the worker is not left reading.
+            let closed = cp.shutdown(Shutdown::Write);
+            (reply, closed.is_ok().then_some(cp), closed)
         });
         let (result, stderr) = worker.join().unwrap();
-        let (reply, _cp) = reply.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let (reply, _cp, closed) = peer.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        closed.unwrap();
         result.unwrap();
         let first = stderr.lines().next().unwrap();
         assert!(first.contains(" join lease_term=3 "), "{first}");
