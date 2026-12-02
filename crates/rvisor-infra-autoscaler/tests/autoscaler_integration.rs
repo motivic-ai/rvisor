@@ -62,6 +62,8 @@ fn make_probe(
         total_memory_mib: mem_mib,
         total_cpu_millis: cpu_millis,
         has_kvm,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
         gpu_count,

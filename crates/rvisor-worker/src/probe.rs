@@ -73,6 +73,8 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
         total_memory_mib,
         total_cpu_millis,
         has_kvm,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable: opts.reclaimable,
         reclaim_notice_ms: opts.reclaim_notice_ms,
         gpu_count,
