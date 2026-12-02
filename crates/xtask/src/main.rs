@@ -15,7 +15,7 @@
 //!   `bench storage [suite...]` runs the storage swath's `storage_runsc_bench` (rootfs/volume),
 //!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
-//! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
+//! - `e2e [args...]`: runs the Python SDK and bench workload unit tests and `e2e/run_e2e.py`
 //! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]`: builds the
 //!   musl-static gate test binaries under `target/fixtures/` and fetches a pinned static musl
 //!   `busybox`; `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem;
@@ -778,6 +778,20 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
                 .env("PYTHONPATH", &pythonpath)
                 .args(["-m", "unittest", "discover", "-s", "python/tests", "-v"]),
             "python SDK unit tests",
+        )?;
+        println!("==> Running the root-disk lifecycle workload's unit tests");
+        run_checked(
+            Command::new("python3")
+                .current_dir(root)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .args([
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "crates/rvisor-bench/root_lifecycle",
+                ]),
+            "root-disk lifecycle workload unit tests",
         )?;
     }
 

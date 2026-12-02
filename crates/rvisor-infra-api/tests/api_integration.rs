@@ -898,7 +898,7 @@ fn terminate_waits_for_pending_placement_and_handles_unplaced_timeout() {
 }
 
 #[test]
-fn reserved_m2_m3_routes_return_501() {
+fn fork_and_exec_refuse_bad_requests() {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let api = ApiServer::start(ApiConfig::new(
         "127.0.0.1:0".parse().unwrap(),
@@ -916,12 +916,12 @@ fn reserved_m2_m3_routes_return_501() {
             &[("Content-Type", "application/json")],
             "{}",
         );
-        assert_eq!(resp_json.status, 501, "path={path} body={}", resp_json.body);
-        assert!(resp_json.body.contains(r#""error":"not_implemented""#));
+        assert_eq!(resp_json.status, 404, "path={path} body={}", resp_json.body);
+        assert!(resp_json.body.contains(r#""error":"not_found""#));
 
         let resp_txt = http_send(addr, "POST", path, &[], "");
-        assert_eq!(resp_txt.status, 501, "path={path} body={}", resp_txt.body);
-        assert!(resp_txt.body.contains("error=not_implemented"));
+        assert_eq!(resp_txt.status, 404, "path={path} body={}", resp_txt.body);
+        assert!(resp_txt.body.contains("error=not_found"));
 
         let wrong_method = http_send(addr, "GET", path, &[], "");
         assert_eq!(wrong_method.status, 405);
