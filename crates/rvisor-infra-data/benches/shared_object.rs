@@ -252,6 +252,7 @@ fn run_cell(op: Op, clients: usize) -> Cell {
                     one(&mut conn);
                 }
                 let _ = warmed.send(());
+                drop(warmed);
                 measuring.wait();
                 let mut lat = Vec::with_capacity(16_384);
                 let mut errors = 0u64;
