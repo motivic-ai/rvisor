@@ -4111,9 +4111,10 @@ cleanup: ok (terminated=14175/14175, remaining=0, in_doubt=0, errors=0)
 The grid of the section above, run again after the embedded log began committing in groups (#1767, `00866769`), for
 #1588. The stack is `rvisor local up --mode real --worker null`, so jobs are placed and recorded and no guest runs.
 This tracks the same harness over time on the same machine; it is not a paired comparison with the first grid, whose
-numbers are from another day and from fixed rates this stack would not notice.
+numbers are from another day and from fixed rates.
 
-- **Command:** `crates/rvisor-bench/dashboard_load/grid.sh --calibrate <release binaries> <output directory> 3`
+- **Command:** `crates/rvisor-bench/dashboard_load/grid.sh --calibrate target/release ./dashboard-grid 3`, after
+  the release build below, with `./dashboard-grid` a directory that does not exist yet
   (a calibration stage, then nine cells, three runs each, a fresh stack per run, 60 s measured per run). The
   calibration is `load.py --calibrate --resolve-in-doubt --resources 10000` in steps of 50 events/s held 5 s each,
   and gives the held rate C. Each run is one `load.py` invocation with `--duration 60 --interval 2
@@ -4146,7 +4147,7 @@ the median over each half of the minute.
 |---|---|---:|---:|---:|---:|
 | `res-1k` | 1,000 / 0 / 10 / 773 | `15 .. 16` | `52 .. 56` | `0.37 .. 0.38` | `0.62 .. 0.77` |
 | `base` | 10,000 / 0 / 10 / 773 | `32 .. 33` | `73 .. 75` | `0.44 .. 0.50` | `0.80 .. 0.88` |
-| `res-100k` | 100,000 / 0 / 10 / 773 | `222 .. 225` | `269 .. 272` | `0.74 .. 0.98` | `1.16 .. 1.42` |
+| `res-100k` † | 100,000 / 0 / 10 / 773 | `222 .. 225` | `269 .. 272` | `0.74 .. 0.98` | `1.16 .. 1.42` |
 | `view-1` | 10,000 / 0 / 1 / 773 | `30 .. 32` | `70 .. 83` | `0.33 .. 0.46` | `0.52 .. 0.78` |
 | `view-100` | 10,000 / 0 / 100 / 773 | `32 .. 33` | `77 .. 80` | `0.58 .. 0.62` | `1.56 .. 1.70` |
 | `rate-10` | 10,000 / 0 / 10 / 155 | `18 .. 19` | `28 .. 28` | `0.20 .. 0.21` | `0.33 .. 0.36` |
@@ -4154,10 +4155,15 @@ the median over each half of the minute.
 | `hist-10k` | 10,000 / 10,000 / 10 / 773 | `59 .. 62` | `106 .. 109` | `0.55 .. 0.63` | `0.86 .. 0.87` |
 | `hist-100k` | 10,000 / 100,000 / 10 / 773 | `372 .. 386` | `406 .. 415` | `1.00 .. 1.42` | `2.20 .. 2.87` |
 
-The read of one sandbox (a response of about 410 bytes) is between 0.20 and 2.87 ms in every half of every run, `rate-1000`
-included, which has a write backlog in all 61 seconds. The list gets slower through the minute in every cell,
-`rate-10` included, which has a backlog in at most 6 seconds: the list is the unpaged route, exited sandboxes stay in
-it, and a minute at these rates adds tens of thousands of them (the `base` body averages 4.85 MB and ends at 8.1 MB).
+† Two of the three `res-100k` runs exited 1 at cleanup, after the measured minute (see "Correctness in the same
+runs"). All three runs' measurements are in the row, in this table and the two below.
+
+The median read of one sandbox (a response of about 410 bytes) is between 0.20 and 2.87 ms in every half of every
+run, `rate-1000` included, which has a write backlog in all 61 seconds. These are medians of a half: a single read
+took up to 261.53 ms (`hist-100k` run 1). The list gets slower through the minute in every cell, `rate-10`
+included, which has a backlog in at most 6 seconds: the list is the unpaged route, exited sandboxes stay in it, and
+a minute adds about 6,000 of them in `rate-10` and tens of thousands at the other rates (the `base` body averages
+4.85 MB and is 8.1 MB at its largest).
 
 ### Whole-window figures
 
@@ -4168,7 +4174,7 @@ viewer, 2 s interval).
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | `res-1k` | 1,000 / 0 / 10 / 773 | `32 .. 34` | `71 .. 86` | `73 .. 88` | `0.45 .. 0.50` | `3.4 .. 4.3` | `3.32 .. 3.33` | `100 .. 100` |
 | `base` | 10,000 / 0 / 10 / 773 | `50 .. 50` | `117 .. 119` | `119 .. 129` | `0.61 .. 0.65` | `3.0 .. 4.0` | `4.85 .. 4.85` | `145 .. 146` |
-| `res-100k` | 100,000 / 0 / 10 / 773 | `254 .. 260` | `395 .. 426` | `405 .. 436` | `1.00 .. 1.10` | `19.4 .. 23.5` | `20.13 .. 20.14` | `604 .. 604` |
+| `res-100k` † | 100,000 / 0 / 10 / 773 | `254 .. 260` | `395 .. 426` | `405 .. 436` | `1.00 .. 1.10` | `19.4 .. 23.5` | `20.13 .. 20.14` | `604 .. 604` |
 | `view-1` | 10,000 / 0 / 1 / 773 | `44 .. 50` | `94 .. 155` | `97 .. 157` | `0.47 .. 0.57` | `2.1 .. 3.4` | `4.75 .. 4.76` | `143 .. 143` |
 | `view-100` | 10,000 / 0 / 100 / 773 | `52 .. 55` | `140 .. 147` | `149 .. 157` | `0.94 .. 1.01` | `8.7 .. 9.7` | `4.74 .. 4.77` | `142 .. 143` |
 | `rate-10` | 10,000 / 0 / 10 / 155 | `22 .. 23` | `32 .. 36` | `36 .. 38` | `0.24 .. 0.33` | `1.2 .. 1.3` | `2.42 .. 2.42` | `73 .. 73` |
@@ -4180,7 +4186,7 @@ viewer, 2 s interval).
 |---|---|---:|---:|---:|---:|---:|---:|
 | `res-1k` | 1,000 / 0 / 10 / 773 | `870 .. 870` | `870 .. 870` | `350 .. 1358` | `17 .. 21` | `3 .. 4` | `29.5 .. 30.3` |
 | `base` | 10,000 / 0 / 10 / 773 | `870 .. 870` | `870 .. 870` | `1212 .. 1367` | `14 .. 18` | `6 .. 7` | `31.6 .. 32.6` |
-| `res-100k` | 100,000 / 0 / 10 / 773 | `870 .. 870` | `870 .. 870` | `3626 .. 3749` | `36 .. 42` | `91 .. 123` | `47.5 .. 48.2` |
+| `res-100k` † | 100,000 / 0 / 10 / 773 | `870 .. 870` | `870 .. 870` | `3626 .. 3749` | `36 .. 42` | `91 .. 123` | `47.5 .. 48.2` |
 | `view-1` | 10,000 / 0 / 1 / 773 | `870 .. 870` | `870 .. 870` | `933 .. 1288` | `15 .. 21` | `37 .. 41` | `28.4 .. 30.4` |
 | `view-100` | 10,000 / 0 / 100 / 773 | `870 .. 870` | `868 .. 870` | `4005 .. 4097` | `40 .. 41` | `27 .. 32` | `52.0 .. 53.0` |
 | `rate-10` | 10,000 / 0 / 10 / 155 | `206 .. 206` | `206 .. 206` | `1 .. 1` | `3 .. 6` | `2 .. 3` | `8.6 .. 9.3` |
@@ -4189,12 +4195,13 @@ viewer, 2 s interval).
 | `hist-100k` | 10,000 / 100,000 / 10 / 773 | `870 .. 870` | `870 .. 870` | `4136 .. 4429` | `45 .. 48` | `184 .. 191` | `53.5 .. 54.9` |
 
 Intended churn is the average over the minute with the burst. A backlog is events the harness had due and had not
-yet sent; the burst cells work theirs off inside the minute, `rate-1000` is asked for more than the stack holds and
-has up to 25,572 queued.
+yet sent; in the burst cells it falls again after the burst, though the summary does not say when it is empty and
+one run ended short (`view-100` run 3 completed 52,086 of 52,191 intended calls, none failed); `rate-1000` is asked
+for more than the stack holds and has up to 25,572 queued.
 
 ### Correctness in the same runs
 
-- No request failed: 61,528 reads over the three routes, and 1,413,183 churn calls. No poll was dropped. Of the
+- No measured read and no churn call failed: 61,528 reads over the three routes, and 1,413,183 churn calls. No poll was dropped. Of the
   list responses checked for consistency (60 per run, 30 in the `view-1` runs), none had a duplicate `job_id` and
   none missed a sandbox it had to contain. Seeding at 64 concurrent creates needed no retry in any run.
 - `res-100k` runs 1 and 3 are not clean: `load.py` exited 1 at cleanup, with 23,688 and 26,962 of 126,096
@@ -4208,16 +4215,21 @@ has up to 25,572 queued.
 
 ### What Is Decided vs Open
 
-- **Observed: a read no longer waits on the write path.** With a backlog in every second (`rate-1000`) the median
-  read of one sandbox is 1.14 to 1.43 ms; in the first grid it was 134 to 163 ms. Inside each run, the median read
-  in seconds with a backlog and in seconds without differ by at most 2.45 ms (`hist-100k` run 1).
+- **Observed: under a write backlog in every second, the median read of one sandbox is 1.14 to 1.43 ms**
+  (`rate-1000`, both halves). The harness does not measure what a read waited on, and the first grid's 134 to
+  163 ms is another day and another schedule, so this says what the medians are and not what changed them. In the
+  24 runs that have seconds of both kinds (the three `rate-1000` runs have no second without a backlog), the
+  median read in seconds with a backlog and in seconds without differ by at most 2.45 ms (`hist-100k` run 1, over
+  all read routes).
 - **Observed: this stack completes about 1,550 creates and terminates per second here.** 1,546 held in the
   calibration and 1,540 to 1,584 completed in `rate-1000`, asked for 1,965; the first grid completed 170 to 202.
   One API process and one log on one loaded machine with null workers; it says nothing about a deployed region.
-- **Not recurred: a run slow from its first second.** Two of the first grid's 27 runs were; none of these is.
-- **Still decided, and now the larger cost: the dashboard does not poll the full list, and exited sandboxes have
-  to leave it or be paged.** At these write rates one minute takes the `base` list from 32 to 33 ms to 73 to 75 ms
-  and a viewer polling every 2 s reads 145 MB a minute. The harness reads the unpaged route only.
+- **Not recurred: a run slow from its first second.** Two of the first grid's 27 runs were; none of these is, as
+  far as a first-half median shows (the largest is 1.43 ms; a stall of a second would not move it).
+- **Still decided, and the larger read cost in this grid: the dashboard does not poll the full list, and exited
+  sandboxes have to leave it or be paged.** At these write rates one minute takes the `base` list from 32 to 33 ms
+  to 73 to 75 ms and a viewer polling every 2 s reads 145 to 146 MB a minute. The harness reads the unpaged route
+  only.
 - **Open: `stale_term` on terminate** (one occurrence, above, not reproduced), and why cleanup after `res-100k`
   failed in two runs of three.
 - **Nothing is decided from the difference between this grid and the first.** The rates differ and so does the
