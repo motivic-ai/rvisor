@@ -17,12 +17,13 @@ use rvisor_protocol::JobId;
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinReader, BinWriter, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
-    DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite,
-    FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
-    LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MAX_BLOB_ROOTS_PAGE,
-    MIN_DATA_PROTO_VERSION, ObjectKind, ObjectScanEntry, ObjectScanResp, ObjectSummary, Opcode,
-    QueueDelivery, QueuePutResp, QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp,
-    RingSeekResp, RingStatsResp, decode_error_payload, read_raw_frame, write_frame,
+    DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry,
+    DictScanResp, DictTxWrite, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp,
+    FutureSubscribeResp, HelloResp, LockAcquireResp, LockCheckResp, LockMode, LockRenewResp,
+    MAX_BLOB_ROOTS_PAGE, MIN_DATA_PROTO_VERSION, ObjectKind, ObjectScanEntry, ObjectScanResp,
+    ObjectSummary, Opcode, QueueDelivery, QueuePutResp, QueueStatsResp, RingAppendResp,
+    RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp, decode_error_payload,
+    read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
 use crate::tls::{
@@ -1141,6 +1142,50 @@ impl DataClient {
             done,
             total_len,
             keys,
+        })
+    }
+
+    pub fn dict_scan(
+        &mut self,
+        object_id: u64,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: u32,
+        preview_bytes: u32,
+        stale_ok: bool,
+    ) -> Result<DictScanResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_bytes(prefix);
+        self.req_buf.write_opt_bytes(after_key);
+        self.req_buf.write_u32(limit);
+        self.req_buf.write_u32(preview_bytes);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::DictScan, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let done = r.read_bool_u8("done")?;
+        let dict_version = r.read_u64()?;
+        let live_len = r.read_u64()?;
+        let count = r.read_checked_count(24)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = r.read_bytes_vec()?;
+            let version = r.read_u64()?;
+            let value_len = r.read_u64()?;
+            let preview = r.read_bytes_vec()?;
+            entries.push(DictScanEntry {
+                key,
+                version,
+                value_len,
+                preview,
+            });
+        }
+        r.finish()?;
+        Ok(DictScanResp {
+            done,
+            dict_version,
+            live_len,
+            entries,
         })
     }
 

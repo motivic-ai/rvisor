@@ -3817,6 +3817,107 @@ fn raft_lock_wait_expiry_returns_lock_contended_and_proposal_timeout_returns_tim
 }
 
 #[test]
+fn raft_3node_dict_scan_leader_follower_stale_and_no_log_append() {
+    let cluster = RaftDataCluster::start_3node("dict-scan", WalDurability::Fdatasync, 50_000);
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("initial leader");
+    let leader_addr = cluster.replicas[&leader_id].client_addr.clone();
+    let follower_id = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != leader_id)
+        .expect("follower");
+
+    let mut leader_cli = cluster.replicas[&leader_id].client();
+    let mut follower_cli = cluster.replicas[&follower_id].client();
+
+    let dict = leader_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "raft", "scan"))
+        .unwrap();
+    let mut expected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut to_delete: Vec<Vec<u8>> = Vec::new();
+    for i in 0..50u32 {
+        let prefix = if i % 2 == 0 { "a/" } else { "b/" };
+        let k = format!("{prefix}{i:03}").into_bytes();
+        let v = format!("raft-value-{i:03}-0123456789abcdef0123456789").into_bytes();
+        leader_cli
+            .dict_put(dict.object_id, &[(k.as_slice(), v.as_slice())], true)
+            .unwrap();
+        if i % 5 == 0 {
+            to_delete.push(k);
+        } else {
+            expected.push((k, v));
+        }
+    }
+    leader_cli
+        .dict_delete(dict.object_id, &to_delete, true)
+        .unwrap();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let commit_before = cluster.replicas[&leader_id].raft.commit_index();
+    let applied_before = cluster.replicas[&leader_id].raft.applied_index();
+    cluster.wait_all_applied(commit_before, Duration::from_secs(30));
+
+    // Helper to walk all pages on a given client.
+    let walk = |cli: &mut DataClient, stale_ok: bool| -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = cli
+                .dict_scan(dict.object_id, b"", after.as_deref(), 15, 20, stale_ok)
+                .expect("dict_scan");
+            assert_eq!(page.live_len, expected.len() as u64);
+            for e in &page.entries {
+                out.push((e.key.clone(), e.value_len, e.preview.clone()));
+            }
+            if page.done {
+                break;
+            }
+            after = Some(page.entries.last().unwrap().key.clone());
+        }
+        out
+    };
+
+    // 1. Leader serves non-stale DictScan.
+    let leader_rows = walk(&mut leader_cli, false);
+    assert_eq!(leader_rows.len(), expected.len());
+    for ((got_k, got_len, got_prev), (exp_k, exp_v)) in leader_rows.iter().zip(&expected) {
+        assert_eq!(got_k, exp_k);
+        assert_eq!(*got_len, exp_v.len() as u64);
+        assert_eq!(got_prev.as_slice(), &exp_v[..20]);
+    }
+
+    // 2. Follower rejects non-stale DictScan with NotLeader naming the leader.
+    let err = follower_cli
+        .dict_scan(dict.object_id, b"", None, 15, 20, false)
+        .unwrap_err();
+    assert!(
+        matches!(err, DataError::NotLeader { leader_addr: ref hint, .. } if hint == &leader_addr),
+        "expected NotLeader({leader_addr}) from follower, got {err:?}"
+    );
+
+    // 3. Follower answers DictScan under FLAG_STALE_OK.
+    let follower_rows = walk(&mut follower_cli, true);
+    assert_eq!(follower_rows, leader_rows);
+
+    // 4. Nothing was appended to the Raft log by any of the DictScan calls.
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.commit_index(),
+        commit_before,
+        "DictScan must not append to the Raft log"
+    );
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.applied_index(),
+        applied_before
+    );
+    for rep in cluster.replicas.values() {
+        assert_eq!(rep.raft.commit_index(), commit_before);
+        assert_eq!(rep.raft.applied_index(), applied_before);
+    }
+}
+
+#[test]
 fn raft_open_object_and_object_scan_read_routing_and_failover() {
     let mut cluster = RaftDataCluster::start_3node("obj-scan", WalDurability::InMemory, 10_000);
     let leader_id = cluster

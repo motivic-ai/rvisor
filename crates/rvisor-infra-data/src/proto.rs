@@ -36,6 +36,13 @@ pub const MAX_BLOB_ROOTS_PAGE: usize = 65_536;
 /// Default cap on the ids one [`crate::DataClient::blob_roots`] walk accepts (about 550 MiB of ids).
 pub const DEFAULT_MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
 
+/// Maximum entries returned by a single `DictScan` response (`limit == 0` uses this value; larger
+/// values are clamped to it).
+pub const MAX_DICT_SCAN_LIMIT: u32 = 200;
+
+/// Maximum value preview bytes returned per entry by `DictScan` (larger values are clamped to it).
+pub const MAX_DICT_SCAN_PREVIEW_BYTES: u32 = 4096;
+
 /// Maximum number of objects returned by one `ObjectScan` page (`limit == 0` uses this value;
 /// larger limits are clamped to it).
 pub const MAX_OBJECT_SCAN_LIMIT: u32 = 200;
@@ -201,6 +208,7 @@ pub enum Opcode {
     DictTx = 0x0306,
     DictLen = 0x0307,
     DictClear = 0x0308,
+    DictScan = 0x0309,
 
     // Counter (0x04xx)
     CounterAdd = 0x0401,
@@ -261,6 +269,7 @@ impl Opcode {
             0x0306 => Some(Self::DictTx),
             0x0307 => Some(Self::DictLen),
             0x0308 => Some(Self::DictClear),
+            0x0309 => Some(Self::DictScan),
 
             0x0401 => Some(Self::CounterAdd),
             0x0402 => Some(Self::CounterGet),
@@ -814,14 +823,19 @@ impl<'a> BinReader<'a> {
     }
 
     #[inline]
-    pub fn read_opt_bytes(&mut self) -> Result<Option<Vec<u8>>, DataError> {
+    pub fn read_opt_bytes_slice(&mut self) -> Result<Option<&'a [u8]>, DataError> {
         match self.read_u8()? {
             0 => Ok(None),
-            1 => Ok(Some(self.read_bytes_vec()?)),
+            1 => Ok(Some(self.read_bytes_slice()?)),
             other => Err(DataError::InvalidFrame(format!(
                 "invalid opt_bytes tag {other}"
             ))),
         }
+    }
+
+    #[inline]
+    pub fn read_opt_bytes(&mut self) -> Result<Option<Vec<u8>>, DataError> {
+        Ok(self.read_opt_bytes_slice()?.map(<[u8]>::to_vec))
     }
 
     #[inline]
@@ -833,11 +847,6 @@ impl<'a> BinReader<'a> {
                 "invalid opt_str tag {other}"
             ))),
         }
-    }
-
-    #[inline]
-    pub fn read_opt_string(&mut self) -> Result<Option<String>, DataError> {
-        Ok(self.read_opt_str_slice()?.map(str::to_owned))
     }
 
     #[inline]
@@ -1356,6 +1365,22 @@ pub struct DictKeysResp {
     pub done: bool,
     pub total_len: u64,
     pub keys: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictScanEntry {
+    pub key: Vec<u8>,
+    pub version: u64,
+    pub value_len: u64,
+    pub preview: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictScanResp {
+    pub done: bool,
+    pub dict_version: u64,
+    pub live_len: u64,
+    pub entries: Vec<DictScanEntry>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
