@@ -3216,7 +3216,7 @@ mod group_commit_tests {
     fn same_batch_resume_conflict_and_placement_use_job_overlay() {
         // Fresh `CreateMode::Create` + placement cannot occur through the public API because
         // `JobId` is assigned by `ShardLog` during staging and returned only after Phase 3 commits.
-        // `CreateMode::Resume`, however, targets an already-known exited `JobId`, so a resume, a
+        // `CreateMode::Resume`, however, targets an already-known stopped `JobId`, so a resume, a
         // conflicting second resume, and a placement for the resumed job can all share one batch.
         let dir_batched = TempWalDir::new("overlay-resume-batched");
         let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
@@ -3238,7 +3238,7 @@ mod group_commit_tests {
                 ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
-                    reason: ExitReason::Exited,
+                    reason: ExitReason::Moved,
                     worker_id: 1,
                     epoch: PlacementEpoch(1),
                     attempt: Attempt(1),
