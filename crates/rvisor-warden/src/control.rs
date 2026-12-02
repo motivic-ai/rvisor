@@ -669,34 +669,54 @@ fn start_sandbox_from_manifest(
         );
         if let Err(msg) = resumed {
             let err = &WardenError::Gpu(msg);
-            thread::scope(|scope| {
-                let (done, teardown) = mpsc::channel::<()>();
-                let watch = thread::Builder::new().name("warden-restore-teardown".into());
-                if let Err(spawn_err) = watch.spawn_scoped(scope, move || {
-                    // Give ordinary teardown time to reap the stubs before reporting failure.
-                    let _ = teardown.recv_timeout(KILL_REAP_WAIT);
-                    report_manifest_start_failure(server, err);
-                    let result = teardown.recv_timeout(SNAPSHOT_TEARDOWN_TIMEOUT);
-                    if result == Err(mpsc::RecvTimeoutError::Timeout) {
-                        eprintln!(
-                            "rvisor-warden: GPU restore teardown still blocked {SNAPSHOT_TEARDOWN_TIMEOUT:?} after start failure"
-                        );
-                        std::process::exit(1);
-                    }
-                }) {
-                    report_manifest_start_failure(server, err);
-                    eprintln!("rvisor-warden: cannot supervise GPU restore teardown: {spawn_err}");
+            watch_restore_teardown(
+                KILL_REAP_WAIT,
+                SNAPSHOT_TEARDOWN_TIMEOUT,
+                || report_manifest_start_failure(server, err),
+                || {
+                    eprintln!(
+                        "rvisor-warden: GPU restore teardown still blocked {SNAPSHOT_TEARDOWN_TIMEOUT:?} after start failure"
+                    );
                     std::process::exit(1);
-                }
-                fence_gpu_proxy(&sandbox.installed_gpus_weak());
-                let _ = sandbox.send_sigkill();
-                drop(sandbox);
-                drop(done);
-            });
+                },
+                || {
+                    fence_gpu_proxy(&sandbox.installed_gpus_weak());
+                    let _ = sandbox.send_sigkill();
+                    drop(sandbox);
+                },
+            );
             return Ok(None);
         }
     }
     Ok(Some(sandbox))
+}
+
+fn watch_restore_teardown(
+    reap_wait: Duration,
+    teardown_timeout: Duration,
+    report: impl Fn() + Sync,
+    stuck: impl FnOnce() + Send,
+    teardown: impl FnOnce(),
+) {
+    thread::scope(|scope| {
+        let (done, completion) = mpsc::channel::<()>();
+        let report = &report;
+        let watch = thread::Builder::new().name("warden-restore-teardown".into());
+        if let Err(spawn_err) = watch.spawn_scoped(scope, move || {
+            // Give ordinary teardown time to reap the stubs before reporting failure.
+            let _ = completion.recv_timeout(reap_wait);
+            report();
+            if completion.recv_timeout(teardown_timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+                stuck();
+            }
+        }) {
+            report();
+            eprintln!("rvisor-warden: cannot supervise GPU restore teardown: {spawn_err}");
+            std::process::exit(1);
+        }
+        teardown();
+        drop(done);
+    });
 }
 
 fn start_sandbox_from_blob_dir<F>(
@@ -1397,6 +1417,44 @@ mod tests {
     use rvisor_kernel_abi::signal::SIGTERM;
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_sys::RunLoopError;
+
+    #[test]
+    fn gpu_teardown_reports_once_after_completion() {
+        let events = Mutex::new(Vec::new());
+        watch_restore_teardown(
+            Duration::from_millis(250),
+            Duration::from_millis(20),
+            || events.lock().unwrap().push("reported"),
+            || panic!("completed teardown marked stuck"),
+            || events.lock().unwrap().push("done"),
+        );
+        assert_eq!(events.into_inner().unwrap(), ["done", "reported"]);
+    }
+
+    #[test]
+    fn gpu_teardown_reports_before_stuck_action() {
+        let reap_wait = Duration::from_millis(15);
+        let teardown_timeout = Duration::from_millis(30);
+        let bound = Duration::from_secs(2);
+        let (report, reported) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let start = Instant::now();
+        watch_restore_teardown(
+            reap_wait,
+            teardown_timeout,
+            || report.send(Instant::now()).unwrap(),
+            || release.send(Instant::now()).unwrap(),
+            || {
+                let reported = reported.recv_timeout(bound).expect("missing start failure");
+                assert!(reported.duration_since(start) >= reap_wait);
+                let stuck = blocked.recv_timeout(bound).expect("teardown still blocked");
+                assert!(
+                    stuck.duration_since(reported) >= teardown_timeout,
+                    "start failure must precede the second wait"
+                );
+            },
+        );
+    }
 
     #[test]
     fn a_failed_volume_publish_turns_a_normal_exit_into_failed_and_changes_nothing_else() {

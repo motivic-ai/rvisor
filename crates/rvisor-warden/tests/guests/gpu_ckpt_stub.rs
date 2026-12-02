@@ -98,6 +98,10 @@ fn run_init(mode: &str) -> ! {
     println!("READY");
     let _ = io::stdout().flush();
 
+    if mode == "open-after-ready" {
+        fs::File::open("/dev/nvidiactl").expect("open GPU control device");
+    }
+
     if mode == "page-in" {
         while !Path::new(RESUME_STARTED_PATH).exists() {
             thread::sleep(Duration::from_millis(5));
