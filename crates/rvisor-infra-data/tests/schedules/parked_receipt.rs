@@ -142,7 +142,15 @@ fn parked_write_read_sees_a_put_already_applied_on_a_follower() {
 
 #[test]
 fn parked_write_put_and_piggyback_expiry_share_an_index() {
-    let (cl, leader, followers) = cluster_with_short_write_wait("atomic-queue-write");
+    let (mut cl, leader, followers) = cluster_with_short_write_wait("atomic-queue-write");
+    // Only the writer may flush the pending expiry on this leader.
+    cl.replicas
+        .get_mut(&leader)
+        .unwrap()
+        .server
+        .take()
+        .unwrap()
+        .shutdown();
     let (_server, mut writer) = service_without_snapshots_or_reaper(&cl, leader);
     bound_client_waits(&writer);
     let q = writer
