@@ -405,7 +405,7 @@ The foreground task waits in one of five ways:
 - **Machine:** Intel Xeon 6975P-C, 96 online vCPUs; KVM virtual machine with nested VT-x; shared with other builds, nothing pinned
 - **OS:** Ubuntu 24.04, Linux `7.0.0-1017-aws` x86_64
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
-- **Commit:** the commit that added this section.
+- **Commit:** `3718a725`, the commit that added this section.
 - **Guest:** Linux 6.1.193, 256 MiB, `HZ=250`. "Not preemptible" is the fixture as `cargo xtask fixtures --vivid --arch x86_64` builds it at this commit (`CONFIG_PREEMPT_NONE=y`). "Preemptible" is the same command in a second checkout whose `fixtures/vivid/x86_64.config` has one more line, `CONFIG_PREEMPT=y`. That line is not committed, so the preemptible rows cannot be had with one command from this checkout; they are here as a measurement of an alternative, and nothing below is decided from them alone.
 
 ### Command

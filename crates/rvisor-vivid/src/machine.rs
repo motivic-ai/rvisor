@@ -123,12 +123,17 @@ impl From<File> for Mapped {
 
 /// Memory of `len` bytes that `resolve` supplies.
 ///
-/// `resolve(memory, offset, len)` is called on a thread of its own for each first touch of a
-/// page that has not been supplied, with the page's range. The vCPU or monitor thread that
-/// touched it waits until that page is there; `resolve` may supply more than it was asked for.
-/// It must return. If it fails, or returns without supplying the page, the page stays
-/// inaccessible and a vCPU that touches it ends the machine with a platform error; retry what
-/// can be retried inside it. Needs kernel-mode `userfaultfd` on the host.
+/// `resolve(memory, offset, len)` is called for each first touch of a page that has not been
+/// supplied, with the page's range, on the one thread the device has for it. The calls come
+/// one at a time: while it works on one page, every other first touch of the device waits
+/// behind it. The vCPU or monitor thread that touched the page waits until that page is
+/// there; `resolve` may supply more than it was asked for. It must return.
+///
+/// If it fails, or returns without supplying the page, the page stays inaccessible. A vCPU
+/// that touches it ends the machine with a platform error. A monitor or device thread that
+/// touches it, through [`Machine::read_guest_memory`] or a buffer the guest handed a device,
+/// is killed by `SIGSEGV`, and the process with it. Retry what can be retried inside it.
+/// Needs kernel-mode `userfaultfd` on the host.
 pub struct LazyMapped {
     /// Bytes of memory the guest sees.
     pub len: u64,
