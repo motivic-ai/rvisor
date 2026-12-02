@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
 # An ordinary job that has waited this long is ordered with the merge queue entries.
 ORDINARY_WAIT_LIMIT = 30 * 60
+ACTIVE = ("pending", "queued", "in_progress")
 
 
 class GitHubUnavailable(RuntimeError):
@@ -417,15 +418,18 @@ def queued(repo, run_id, workflow_id, seen=None):
         # A concurrency-pending workflow may already have real queued jobs.
         # During pagination or a transition the same run can appear more than once.
         by_id = {}
-        for status in ("pending", "queued", "in_progress"):
+        listing = f"repos/{repo}/actions/workflows/{workflow_id}/runs?"
+        # The listings by status have left out runs whose jobs were waiting, while the plain
+        # listing held them: its first page is read as well, for runs in the same three states.
+        for status in (*ACTIVE, None):
             page = 1
             while True:
-                batch = gh(f"repos/{repo}/actions/workflows/{workflow_id}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
+                batch = gh(f"{listing}{f'status={status}&' if status else ''}per_page=100&page={page}")["workflow_runs"]
                 for run in batch:
                     previous = by_id.get(run["id"])
-                    if previous is None or run["run_attempt"] >= previous["run_attempt"]:
+                    if (status or run["status"] in ACTIVE) and (previous is None or run["run_attempt"] >= previous["run_attempt"]):
                         by_id[run["id"]] = run
-                if len(batch) < 100:
+                if len(batch) < 100 or not status:
                     break
                 page += 1
         runs = list(by_id.values())

@@ -4,6 +4,9 @@
 //! fails if the wake source it exercises is not in the epoll set (the loop has no fallback timer
 //! while every port and the tunnel have a wake fd).
 
+#[path = "support/fd_limit.rs"]
+mod fd_limit;
+
 use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -95,6 +98,7 @@ fn registration(job_id: JobId, nic: Arc<dyn NicPort>) -> SandboxRegistration {
 }
 
 fn shm_pair() -> (Arc<SharedMemNicPort>, WardenShmNicHandle) {
+    fd_limit::raise_open_file_limit();
     let (port, warden) = SharedMemNicPort::pair().expect("shm pair");
     (Arc::new(port), warden)
 }
