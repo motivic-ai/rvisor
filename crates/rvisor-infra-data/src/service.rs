@@ -8510,4 +8510,40 @@ mod tests {
         svc.reaper.register_leader(&deleted);
         assert!(svc.reaper.leader.lock().unwrap().is_empty());
     }
+    /// The storage lead's probe from the second review of #1931. A delete has taken its entry
+    /// out of the catalog and not yet retired it when a restore reinstalls the id: the late
+    /// `retire` must not remove the restored entry's slot. It is why the registry is keyed per
+    /// entry and not per object id.
+    #[test]
+    fn retiring_a_deleted_entry_after_a_restore_keeps_the_restored_one() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let mut put = BinWriter::with_capacity(32);
+        put.write_u64(oid);
+        put.write_u64(3_600_000);
+        put.write_u32(1);
+        put.write_bytes(b"m");
+        let mut out = BinWriter::with_capacity(32);
+        svc.dispatch_frame_for_conn(1, Opcode::QueuePut, 0, 1, put.into_vec(), &mut out)
+            .0
+            .unwrap();
+        let snap = svc
+            .capture_frozen_snapshot(1, LeaderTerm(1))
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        // The delete handler's two steps, with a restore between them.
+        let deleted = svc.catalog.write().unwrap().by_id.remove(&oid).unwrap();
+        svc.restore_snapshot(&snap).unwrap();
+        svc.reaper.retire(&deleted);
+
+        let restored = Arc::clone(&svc.catalog.read().unwrap().by_id[&oid]);
+        assert!(restored.needs_leader_tick());
+        let report = svc.reaper_verify_coverage();
+        assert!(report.is_complete(), "{report:?}");
+    }
 }

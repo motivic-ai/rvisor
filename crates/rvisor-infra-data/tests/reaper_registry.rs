@@ -1614,3 +1614,63 @@ fn a_write_racing_the_tick_that_unregisters_its_object_leaves_it_registered() {
     });
     assert_coverage(&svc, "after the race");
 }
+
+/// The same race on the local side of the registry. With an idle time of zero every tick drops
+/// the dict's scan index and takes the dict out of the registry, while each scan builds the
+/// index again. A dict left with an index and no registration would keep it for ever.
+#[test]
+fn a_scan_racing_the_tick_that_unregisters_its_dict_leaves_it_registered() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                dict_scan_index_idle_ms: 0,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open"),
+    );
+    let did = create(&svc, ObjectKind::Dict, "d");
+    let mut w = BinWriter::with_capacity(64);
+    w.write_u64(did);
+    w.write_u32(1);
+    w.write_bytes(b"k1");
+    w.write_bytes(b"v1");
+    dispatch_ok(&svc, Opcode::DictPut, 0, &w);
+    w.clear();
+    w.write_u64(did);
+    w.write_bytes(b"");
+    w.write_opt_bytes(None);
+    w.write_u32(10);
+    w.write_u32(16);
+    let scan = w;
+
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                svc.tick_reaper();
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        let started = Instant::now();
+        for round in 0..200_000 {
+            if started.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            dispatch_ok(&svc, Opcode::DictScan, 0, &scan);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !svc.reaper_verify_coverage().missing_local.is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "round {round}: the dict has a scan index and is not in the registry"
+                );
+                std::hint::spin_loop();
+            }
+        }
+    });
+    assert_coverage(&svc, "after the race");
+}
