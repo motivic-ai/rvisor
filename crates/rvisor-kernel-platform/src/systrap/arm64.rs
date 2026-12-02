@@ -5227,10 +5227,17 @@ impl StubProcess {
         prot: u64,
     ) -> Result<(), PlatformError> {
         // Always send at least one RPC: `activate_live_space` probes with `mprotect(0, 0, 0)`.
+        let start = addr;
         loop {
             let chunk = rem.min(MAX_MM_RANGE_RPC_LEN);
             self.rpc_mm_prepare_locked(mm, cmd, [addr, chunk, prot, 0, 0, 0]);
-            self.rpc_mm_submit_locked(mm)?;
+            if let Err(err) = self.rpc_mm_submit_locked(mm) {
+                // Earlier pieces succeeded: no caller may see that with the stub alive.
+                if addr != start {
+                    self.terminate_and_reap();
+                }
+                return Err(err);
+            }
             rem -= chunk;
             if rem == 0 {
                 return Ok(());
@@ -11357,8 +11364,8 @@ mod tests {
             );
         }
 
-        // Release the backing so its cached fd becomes dead; `rpc_munmap_locked` runs
-        // `close_dead_fds_locked` once after the 3 `CMD_MUNMAP` pieces (3 + 1 = 4 RPCs).
+        // Release the backing so its cached fd becomes dead: 3 `CMD_MUNMAP` pieces and one
+        // `CMD_CLOSE` (the count does not show where in the walk the close ran).
         host.release_region(big_reg.id).expect("release big_reg");
         let before = read_seq();
         plat.unmap(space, GuestRange::new(BASE, map_len))
@@ -11420,7 +11427,7 @@ mod tests {
     }
 
     #[test]
-    fn rpc_mprotect_error_on_middle_piece_stops_walk() {
+    fn rpc_mprotect_error_after_the_first_piece_stops_walk_and_ends_the_stub() {
         use crate::host::LinuxHost;
         use rvisor_kernel_arch::arm64::PAGE_SIZE;
         use rvisor_kernel_core::{ExtentRun, Host};
@@ -11472,56 +11479,42 @@ mod tests {
         )
         .expect("map piece 3");
 
-        let before = stub
-            .mm_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mm_seq;
+        let mm_seq = || {
+            stub.mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mm_seq
+        };
+
+        // A failure on the first piece leaves the stub alive.
+        let before = mm_seq();
+        let res = plat.protect(
+            space,
+            GuestRange::new(BASE + MAX_MM_RANGE_RPC_LEN, TOTAL_LEN),
+            Prot::READ,
+        );
+        assert_eq!(res, Err(PlatformError::OutOfMemory));
+        assert_eq!(mm_seq().wrapping_sub(before), 1);
+        assert!(!stub.poll_stub_exited());
+        plat.protect(space, GuestRange::new(PIECE3_VA, PAGE_SIZE), Prot::READ)
+            .expect("the stub still answers after a failed first piece");
+
+        // A failure on the second piece stops the walk and ends the stub.
+        let before = mm_seq();
         let res = plat.protect(space, GuestRange::new(BASE, TOTAL_LEN), Prot::READ);
         assert_eq!(res, Err(PlatformError::OutOfMemory));
-        let after = stub
-            .mm_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mm_seq;
         assert_eq!(
-            after.wrapping_sub(before),
+            mm_seq().wrapping_sub(before),
             2,
             "walk must stop after piece 2 fails and not issue piece 3"
         );
-
-        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("read stub maps");
-        let mut saw_piece1 = false;
-        let mut saw_piece3 = false;
-        for line in maps.lines() {
-            let mut cols = line.split_whitespace();
-            let Some((lo_hex, hi_hex)) = cols.next().and_then(|r| r.split_once('-')) else {
-                continue;
-            };
-            let Some(perms) = cols.next() else {
-                continue;
-            };
-            let Ok(lo) = u64::from_str_radix(lo_hex, 16) else {
-                continue;
-            };
-            let Ok(hi) = u64::from_str_radix(hi_hex, 16) else {
-                continue;
-            };
-            if lo == BASE && hi == BASE + PIECE1_LEN {
-                assert_eq!(perms, "r--s", "piece 1 should already be protected R");
-                saw_piece1 = true;
-            }
-            if lo == PIECE3_VA && hi == PIECE3_VA + PAGE_SIZE {
-                assert_eq!(perms, "rw-s", "piece 3 must remain untouched RW");
-                saw_piece3 = true;
-            }
-        }
-        assert!(saw_piece1, "missing piece 1 mapping in /proc/{pid}/maps");
-        assert!(saw_piece3, "missing piece 3 mapping in /proc/{pid}/maps");
+        assert!(stub.poll_stub_exited());
+        assert!(
+            plat.protect(space, GuestRange::new(PIECE3_VA, PAGE_SIZE), Prot::READ)
+                .is_err()
+        );
 
         drop(stub);
-        plat.unmap(space, GuestRange::new(BASE, TOTAL_LEN))
-            .expect("cleanup unmap");
         plat.destroy_address_space(space).expect("destroy space");
         drop(plat);
         assert_pid_fully_reaped(pid);
