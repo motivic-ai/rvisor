@@ -40,7 +40,8 @@ impl Drop for ChildGuard {
     }
 }
 
-fn locate_or_build_rvisor_infra_api() -> &'static Path {
+/// Always builds: a binary left in the target directory by another checkout would be run as is.
+fn build_rvisor_infra_api() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -56,21 +57,19 @@ fn locate_or_build_rvisor_infra_api() -> &'static Path {
         let binary = target
             .join(profile)
             .join(format!("rvisor-infra-api{}", std::env::consts::EXE_SUFFIX));
-        if !binary.is_file() {
-            let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-            cmd.current_dir(workspace).args([
-                "build",
-                "-q",
-                "-p",
-                "rvisor-infra-api",
-                "--bin",
-                "rvisor-infra-api",
-            ]);
-            if release {
-                cmd.arg("--release");
-            }
-            assert!(cmd.status().expect("build rvisor-infra-api").success());
+        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cmd.current_dir(workspace).args([
+            "build",
+            "-q",
+            "-p",
+            "rvisor-infra-api",
+            "--bin",
+            "rvisor-infra-api",
+        ]);
+        if release {
+            cmd.arg("--release");
         }
+        assert!(cmd.status().expect("build rvisor-infra-api").success());
         assert!(
             binary.is_file(),
             "missing API binary at {}",
@@ -91,7 +90,7 @@ impl LiveApi {
         let dir = TempDirGuard::new();
         let addr_file = dir.0.join("api.addr");
         let mut child = ChildGuard(
-            Command::new(locate_or_build_rvisor_infra_api())
+            Command::new(build_rvisor_infra_api())
                 .args([
                     "--log",
                     &log.to_string(),
@@ -123,14 +122,21 @@ impl LiveApi {
         }
     }
 
-    pub fn request(&self, method: &str, path: &str, key: &str, body: &str) -> (u16, String) {
+    pub fn request(
+        &self,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
         let timeout = Duration::from_secs(5);
         let mut stream = TcpStream::connect_timeout(&self.addr, timeout).unwrap();
         stream.set_read_timeout(Some(timeout)).unwrap();
         stream.set_write_timeout(Some(timeout)).unwrap();
+        let authorization = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
         write!(
             stream,
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{authorization}\
              Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.addr,
             body.len()
@@ -147,7 +153,7 @@ impl LiveApi {
         let (status, body) = self.request(
             "POST",
             "/v1/tenants",
-            ADMIN,
+            Some(ADMIN),
             r#"{"tenant_id":100,"name":"location-test","issue_key":true}"#,
         );
         assert_eq!(status, 201, "{body}");

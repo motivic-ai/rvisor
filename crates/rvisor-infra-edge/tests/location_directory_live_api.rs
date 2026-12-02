@@ -47,12 +47,14 @@ impl Fixture {
         }
     }
 
-    fn directory(&self, key: &str) -> ApiLocationDirectory {
+    fn directory(&self, key: Option<&str>) -> ApiLocationDirectory {
         let now = self.now.clone();
+        let mut client = ApiClientConfig::new(self.api.addr).with_timeouts(WAIT, WAIT);
+        if let Some(key) = key {
+            client = client.with_bearer_token(key);
+        }
         ApiLocationDirectory::with_clock(
-            ApiClientConfig::new(self.api.addr)
-                .with_bearer_token(key)
-                .with_timeouts(WAIT, WAIT),
+            client,
             LocationDirectoryConfig {
                 refresh_after: REFRESH_AFTER,
                 ..Default::default()
@@ -139,7 +141,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn location_response(&self, key: &str) -> (u16, String) {
+    fn location_response(&self, key: Option<&str>) -> (u16, String) {
         self.api.request(
             "GET",
             &format!("/v1/internal/locations/{}", self.job),
@@ -164,7 +166,7 @@ impl Fixture {
         }
     }
 
-    fn expect_failed_fetch(&self, key: &str) {
+    fn expect_failed_fetch(&self, key: Option<&str>) {
         let dir = self.directory(key);
         self.expect_lookup(&dir, LookupResult::NotFound);
         let stats = dir.stats();
@@ -217,17 +219,17 @@ fn create(log: &SharedShardLog) -> JobId {
 fn placed_job_resolves_to_its_registered_tunnel_and_placement() {
     let f = Fixture::new();
     let placed = f.place(77, 42);
-    f.expect_lookup(&f.directory(ADMIN), LookupResult::Found(placed));
+    f.expect_lookup(&f.directory(Some(ADMIN)), LookupResult::Found(placed));
 }
 
 #[test]
 fn created_job_without_placement_counts_as_not_found() {
     let f = Fixture::new();
-    let (status, body) = f.location_response(ADMIN);
+    let (status, body) = f.location_response(Some(ADMIN));
     assert_eq!(status, 404, "{body}");
     assert!(body.contains(r#""error":"not_placed""#), "{body}");
 
-    let dir = f.directory(ADMIN);
+    let dir = f.directory(Some(ADMIN));
     f.expect_lookup(&dir, LookupResult::NotFound);
     assert_eq!(dir.stats().fetches_not_found, 1);
 }
@@ -241,13 +243,13 @@ fn placement_with_another_network_fails_the_fetch() {
         PlacementEpoch(42),
         f.job.private_network_id().unwrap() ^ 1,
     );
-    let (status, body) = f.location_response(ADMIN);
+    let (status, body) = f.location_response(Some(ADMIN));
     assert_eq!(status, 409, "{body}");
     assert!(
         body.contains(r#""error":"incompatible_placement""#),
         "{body}"
     );
-    f.expect_failed_fetch(ADMIN);
+    f.expect_failed_fetch(Some(ADMIN));
 }
 
 #[test]
@@ -255,10 +257,10 @@ fn worker_without_a_tunnel_address_fails_the_fetch() {
     let f = Fixture::new();
     f.register(77, None);
     f.assign(77, PlacementEpoch(42), f.job.private_network_id().unwrap());
-    let (status, body) = f.location_response(ADMIN);
+    let (status, body) = f.location_response(Some(ADMIN));
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("\"tunnel_addr\""), "{body}");
-    f.expect_failed_fetch(ADMIN);
+    f.expect_failed_fetch(Some(ADMIN));
 }
 
 #[test]
@@ -266,15 +268,24 @@ fn tenant_key_cannot_resolve_its_own_job() {
     let f = Fixture::new();
     let key = f.api.tenant_key();
     f.place(77, 42);
-    let (status, body) = f.location_response(&key);
+    let (status, body) = f.location_response(Some(&key));
     assert_eq!(status, 403, "{body}");
-    f.expect_failed_fetch(&key);
+    f.expect_failed_fetch(Some(&key));
+}
+
+#[test]
+fn request_without_a_credential_cannot_resolve_a_placed_job() {
+    let f = Fixture::new();
+    f.place(77, 42);
+    let (status, body) = f.location_response(None);
+    assert_eq!(status, 401, "{body}");
+    f.expect_failed_fetch(None);
 }
 
 #[test]
 fn refresh_after_exit_replaces_the_cached_location_with_not_found() {
     let f = Fixture::new();
-    let dir = f.directory(ADMIN);
+    let dir = f.directory(Some(ADMIN));
     let placed = f.place(77, 42);
     f.expect_lookup(&dir, LookupResult::Found(placed.clone()));
     f.exit(&placed);
@@ -286,7 +297,7 @@ fn refresh_after_exit_replaces_the_cached_location_with_not_found() {
 #[test]
 fn refresh_after_replacement_finds_the_new_worker_and_epoch() {
     let f = Fixture::new();
-    let dir = f.directory(ADMIN);
+    let dir = f.directory(Some(ADMIN));
     f.expect_lookup(&dir, LookupResult::Found(f.place(77, 42)));
     let moved = f.place(78, 43);
     f.advance_to_refresh();
