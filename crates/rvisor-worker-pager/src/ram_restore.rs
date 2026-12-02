@@ -17,8 +17,9 @@
 //!    concurrent faults to the same unit, and tracking [`RamRestoreCounters`] and bounded
 //!    first-touch order.
 
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::ops::Bound;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -262,7 +263,7 @@ impl<S: BlobRangeSource + ?Sized> BlobRangeSource for &mut S {
 pub enum RamPiece {
     /// Zero-filled range; the reservation's anonymous zero pages stand.
     Zero { image_offset: u64, len: u64 },
-    /// Range already resident in a host cache file.
+    /// Range already resident in a host cache file. Pieces of one cache file share `file`.
     Resident {
         image_offset: u64,
         file: Arc<File>,
@@ -460,13 +461,8 @@ impl RamRestorePlan {
                                 let img_off = run.guest_offset + (hit_start - run_blob_start);
                                 let file_key =
                                     file_identity(&resolved.file).map(|id| (blob_id, id));
-                                builder.push_resident(
-                                    img_off,
-                                    Arc::new(resolved.file),
-                                    hit_start,
-                                    res_len,
-                                    file_key,
-                                );
+                                let file = builder.shared_file(resolved.file, file_key);
+                                builder.push_resident(img_off, file, hit_start, res_len, file_key);
                                 cur_blob = hit_end;
                             }
                         }
@@ -1409,9 +1405,25 @@ fn file_identity(file: &File) -> Option<(u64, u64)> {
 struct PlanBuilder {
     pieces: Vec<RamPiece>,
     last_resident_key: Option<(BlobId, (u64, u64))>,
+    files: HashMap<(BlobId, (u64, u64)), Arc<File>>,
 }
 
 impl PlanBuilder {
+    /// One descriptor per cache file: a later answer for the same file is closed here, after the
+    /// kept descriptor has taken the shared lock that answer may hold.
+    fn shared_file(&mut self, file: File, key: Option<(BlobId, (u64, u64))>) -> Arc<File> {
+        let Some(key) = key else {
+            return Arc::new(file);
+        };
+        match self.files.entry(key) {
+            Entry::Occupied(kept) => {
+                let lock = kept.get().try_lock_shared();
+                kept_or_later(kept.get(), file, lock)
+            }
+            Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::new(file))),
+        }
+    }
+
     fn push_zero(&mut self, image_offset: u64, len: u64) {
         if len == 0 {
             return;
@@ -1461,10 +1473,11 @@ impl PlanBuilder {
             && self.last_resident_key == file_key
             && let Some(RamPiece::Resident {
                 image_offset: prev_off,
+                file: prev_file,
                 file_offset: prev_foff,
                 len: prev_len,
-                ..
             }) = self.pieces.last_mut()
+            && Arc::ptr_eq(prev_file, &file)
             && *prev_off + *prev_len == image_offset
             && *prev_foff + *prev_len == file_offset
         {
@@ -1478,6 +1491,16 @@ impl PlanBuilder {
             len,
         });
         self.last_resident_key = file_key;
+    }
+}
+
+/// `kept` serves the piece unless it could not be locked for a reason other than an exclusive
+/// holder; then `later` stays open for the piece with whatever lock it has. An exclusive holder
+/// means `later` has no shared lock to lose.
+fn kept_or_later(kept: &Arc<File>, later: File, lock: Result<(), TryLockError>) -> Arc<File> {
+    match lock {
+        Ok(()) | Err(TryLockError::WouldBlock) => Arc::clone(kept),
+        Err(TryLockError::Error(_)) => Arc::new(later),
     }
 }
 
@@ -2845,6 +2868,153 @@ mod tests {
             .on_missing(96 * 1024 + 8192, EXTENT_PAGE_SIZE)
             .unwrap();
         assert_eq!(cold_region.image(), expected);
+    }
+
+    /// Answers each query with the next scripted file, with or without the shared lock.
+    struct ScriptedSource(std::vec::IntoIter<(PathBuf, bool)>);
+
+    impl BlobRangeSource for ScriptedSource {
+        fn query_present(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<Option<ResolvedRange>, PagerError> {
+            let (path, lock) = self.0.next().expect("scripted answer");
+            let file = File::open(path)?;
+            if lock {
+                file.try_lock_shared().expect("shared lock");
+            }
+            Ok(Some(ResolvedRange {
+                file,
+                present_offset: 0,
+                present_len: EXTENT_PAGE_SIZE,
+                total_len: EXTENT_PAGE_SIZE,
+            }))
+        }
+
+        fn resolve_range(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<ResolvedRange, PagerError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn pieces_of_one_cache_file_share_a_locked_descriptor_and_a_replacement_gets_its_own() {
+        let dir = TempDir::new("shared-fd");
+        let page = EXTENT_PAGE_SIZE as usize;
+        let cache_file = |name: &str, seed| {
+            let path = dir.0.join(name);
+            fs::write(&path, pattern_bytes(page, seed)).unwrap();
+            path
+        };
+        let first = cache_file("first", 1);
+        let other = cache_file("other", 2);
+        let replacement = cache_file("replacement", 3);
+
+        let store = MemoryStore::new();
+        let (blob, _) = store.put_data(&pattern_bytes(page, 1)).unwrap();
+        let (other_blob, _) = store.put_data(&pattern_bytes(page, 2)).unwrap();
+        let runs = [blob, other_blob, blob, blob]
+            .into_iter()
+            .enumerate()
+            .map(|(i, blob_id)| ExtentRun {
+                guest_offset: (i * page) as u64,
+                len: page as u64,
+                source: ExtentSource::Blob {
+                    blob_id,
+                    blob_offset: 0,
+                },
+            })
+            .collect();
+        let leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs,
+        };
+        let (root, _) = store.put_index(&leaf.to_envelope().unwrap()).unwrap();
+        let ram_len = 4 * page;
+        let tree = ExtentTree::load(&store, root, ram_len as u64).unwrap();
+
+        // `blob` is answered from `first` without the lock, from `first` again with it, and then
+        // from the file that replaced it.
+        let mut source = ScriptedSource(
+            vec![
+                (first.clone(), false),
+                (other, true),
+                (first.clone(), true),
+                (replacement, true),
+            ]
+            .into_iter(),
+        );
+        let mut plan = RamRestorePlan::build(&tree, ram_len as u64, &mut source).unwrap();
+        let files: Vec<&Arc<File>> = plan
+            .pieces()
+            .iter()
+            .map(|piece| match piece {
+                RamPiece::Resident { file, .. } => file,
+                _ => panic!("expected a resident piece"),
+            })
+            .collect();
+        assert_eq!(files.len(), 4);
+        assert!(Arc::ptr_eq(files[0], files[2]));
+        assert!(!Arc::ptr_eq(files[0], files[1]));
+        assert!(!Arc::ptr_eq(files[0], files[3]));
+        assert!(matches!(
+            File::open(&first).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+
+        let region = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        plan.apply_resident(&region).unwrap();
+        let expected = [1, 2, 1, 3].map(|seed| pattern_bytes(page, seed)).concat();
+        assert_eq!(region.image(), expected);
+    }
+
+    #[test]
+    fn a_later_answer_stays_open_when_the_kept_descriptor_cannot_be_locked() {
+        let dir = TempDir::new("kept-or-later");
+        let path = dir.0.join("cache-file");
+        fs::write(&path, b"x").unwrap();
+        let kept = Arc::new(File::open(&path).unwrap());
+        let later = || File::open(&path).unwrap();
+        let failed = TryLockError::Error(io::Error::from(io::ErrorKind::OutOfMemory));
+
+        assert!(Arc::ptr_eq(&kept_or_later(&kept, later(), Ok(())), &kept));
+        let blocked = kept_or_later(&kept, later(), Err(TryLockError::WouldBlock));
+        assert!(Arc::ptr_eq(&blocked, &kept));
+        assert!(!Arc::ptr_eq(
+            &kept_or_later(&kept, later(), Err(failed)),
+            &kept
+        ));
+    }
+
+    #[test]
+    fn contiguous_pieces_coalesce_only_on_one_descriptor() {
+        let dir = TempDir::new("no-coalesce");
+        let path = dir.0.join("cache-file");
+        let page = EXTENT_PAGE_SIZE;
+        fs::write(&path, pattern_bytes(3 * page as usize, 5)).unwrap();
+        let (blob, _) = MemoryStore::new().put_data(b"x").unwrap();
+        let unlocked = Arc::new(File::open(&path).unwrap());
+        let key = file_identity(&unlocked).map(|id| (blob, id));
+        let locked = Arc::new(File::open(&path).unwrap());
+        locked.try_lock_shared().unwrap();
+
+        let mut builder = PlanBuilder::default();
+        builder.push_resident(0, Arc::clone(&unlocked), 0, page, key);
+        builder.push_resident(page, Arc::clone(&unlocked), page, page, key);
+        assert_eq!(builder.pieces.len(), 1);
+        // The same file through the descriptor that holds the lock: its piece must keep it.
+        builder.push_resident(2 * page, locked, 2 * page, page, key);
+        assert_eq!(builder.pieces.len(), 2);
+        assert!(matches!(
+            File::open(&path).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
     }
 
     #[test]

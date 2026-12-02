@@ -527,28 +527,36 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
-pub(crate) fn build_x86_64(
-    root: &Path,
-    busybox_path: &Path,
-    vivid_agent: Option<&Path>,
-) -> Result<VividBuildOutcome, String> {
-    build_vivid(&X86_64_SPEC, root, busybox_path, vivid_agent)
+fn initrd(path: &Path) -> Result<Vec<u8>, String> {
+    use crate::newc::{Entry, archive};
+    let init = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    archive(&[
+        (
+            "init",
+            Entry::File {
+                mode: 0o755,
+                data: &init,
+            },
+        ),
+        ("dev", Entry::Directory),
+        ("dev/console", Entry::CharDevice { major: 5, minor: 1 }),
+        ("proc", Entry::Directory),
+        ("sys", Entry::Directory),
+        ("lower", Entry::Directory),
+        ("upper", Entry::Directory),
+        ("newroot", Entry::Directory),
+        ("run", Entry::Directory),
+    ])
 }
 
-pub(crate) fn build_arm64(
+pub(crate) fn build_vivid(
+    arch: VividArch,
     root: &Path,
     busybox_path: &Path,
     vivid_agent: Option<&Path>,
+    init: Option<&Path>,
 ) -> Result<VividBuildOutcome, String> {
-    build_vivid(&ARM64_SPEC, root, busybox_path, vivid_agent)
-}
-
-fn build_vivid(
-    spec: &VividArchSpec,
-    root: &Path,
-    busybox_path: &Path,
-    vivid_agent: Option<&Path>,
-) -> Result<VividBuildOutcome, String> {
+    let spec = arch.spec();
     let fixtures_dir = root.join("target").join("fixtures");
     let _lock = acquire_vivid_lock(&fixtures_dir.join(VIVID_LOCK_FILE), || {
         println!("==> waiting for another --vivid build in this checkout");
@@ -626,7 +634,28 @@ fn build_vivid(
         },
     )?;
 
-    if decision == ReuseDecision::ReuseAll {
+    let archive = init.map(initrd).transpose()?;
+    let archive_path = out_dir.join("initrd.cpio");
+    let archive_manifest = match &archive {
+        Some(bytes) => format!(
+            "initrd.cpio_sha256={}\ninitrd.cpio_size={}\n",
+            sha256_bytes(bytes)?,
+            bytes.len()
+        ),
+        None => String::new(),
+    };
+    let reuse_disk = decision == ReuseDecision::ReuseAll;
+    let archive_matches = || -> Result<bool, String> {
+        let manifest = fs::read_to_string(&manifest_dst).map_err(|e| e.to_string())?;
+        Ok(match &archive {
+            None => !archive_path.exists() && !manifest.contains("initrd.cpio_sha256="),
+            Some(bytes) => {
+                manifest.ends_with(&archive_manifest)
+                    && fs::read(&archive_path).is_ok_and(|disk| disk == *bytes)
+            }
+        })
+    };
+    if reuse_disk && archive_matches()? {
         return Ok(VividBuildOutcome {
             out_dir,
             reused: true,
@@ -650,7 +679,7 @@ fn build_vivid(
     remove_if_exists(&manifest_dst)?;
 
     match decision {
-        ReuseDecision::ReuseAll => unreachable!("returned above"),
+        ReuseDecision::ReuseAll => {}
         ReuseDecision::RebuildRootfs { reason } => {
             println!(
                 "==> Reusing cached Vivid Linux {VIVID_KERNEL_VERSION} ({}) kernel in {} ({reason}; rebuilding rootfs)",
@@ -671,7 +700,16 @@ fn build_vivid(
         }
     }
 
-    build_rootfs(&build_root, &tools, busybox_path, vivid_agent, &rootfs_dst)?;
+    if !reuse_disk {
+        build_rootfs(&build_root, &tools, busybox_path, vivid_agent, &rootfs_dst)?;
+    }
+    if let Some(bytes) = archive {
+        write_file_atomic(&archive_path, |tmp| {
+            fs::write(tmp, &bytes).map_err(|e| format!("write initrd.cpio: {e}"))
+        })?;
+    } else {
+        remove_if_exists(&archive_path)?;
+    }
 
     let mut artifacts = BTreeMap::new();
     let mut manifest_digests: Vec<(&str, String)> = Vec::new();
@@ -688,13 +726,14 @@ fn build_vivid(
         .iter()
         .map(|(name, sha)| (*name, sha.as_str()))
         .collect();
-    let manifest_text = format_manifest(
+    let mut manifest_text = format_manifest(
         VIVID_KERNEL_VERSION,
         VIVID_KERNEL_SHA256,
         &fragment_sha256,
         &digest_refs,
         vivid_agent_sha256.as_deref(),
     );
+    manifest_text.push_str(&archive_manifest);
     write_file_atomic(&manifest_dst, |tmp| {
         fs::write(tmp, manifest_text.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", tmp.display()))

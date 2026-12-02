@@ -56,7 +56,10 @@ pub mod mem;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod mmio;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod monitor;
 #[cfg(all(
     target_os = "linux",
