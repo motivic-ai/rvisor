@@ -510,7 +510,7 @@ mod tests {
             LogBackend::from_config(ApiBackend::EmbeddedLog(shared), Duration::from_secs(1))
                 .unwrap();
         // The timer the backend built, made to report every call.
-        assert_eq!(backend.slow.bound(), SLOW_LOG_WRITE_BOUND);
+        assert_eq!(backend.slow.bound(), Duration::from_millis(250));
         backend.slow = backend
             .slow
             .with_gate(SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO))
@@ -573,7 +573,7 @@ mod tests {
             }),
         ];
         for (name, call) in calls {
-            let expected = format!("{SLOW_LOG_PREFIX}: slow log write {name}: ");
+            let expected = format!("rvisor-infra-api: slow log write {name}: ");
             let seen = (0..1_000).any(|_| {
                 call();
                 let lines = lines.lock().unwrap();

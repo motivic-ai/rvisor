@@ -220,7 +220,7 @@ impl LogHandle {
     /// The timer this handle was built with, made to report every call to `sink`.
     #[cfg(test)]
     fn reporting_every_write_to(mut self, sink: rvisor_infra_log::SlowWriteSink) -> Self {
-        assert_eq!(self.slow.bound(), SLOW_LOG_WRITE_BOUND);
+        assert_eq!(self.slow.bound(), Duration::from_millis(250));
         self.slow = self
             .slow
             .with_gate(rvisor_infra_log::SlowWriteGate::with_interval(
@@ -685,7 +685,7 @@ mod tests {
             }),
         ];
         for (name, call) in calls {
-            let expected = format!("{SLOW_LOG_PREFIX}: slow log write {name}: ");
+            let expected = format!("rvisor-infra-scheduler: slow log write {name}: ");
             let seen = (0..1_000).any(|_| {
                 call();
                 let lines = lines.lock().unwrap();

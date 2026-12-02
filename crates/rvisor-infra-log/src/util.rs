@@ -488,6 +488,11 @@ mod tests {
         );
         timer.record(
             "append_exit",
+            Duration::from_millis(401),
+            t0 + Duration::from_millis(999),
+        );
+        timer.record(
+            "append_exit",
             Duration::from_millis(405),
             t0 + Duration::from_secs(1),
         );
@@ -495,23 +500,25 @@ mod tests {
             *lines.lock().unwrap(),
             [
                 "rvisor-infra-api: slow log write append_create: 310 ms",
-                "rvisor-infra-api: slow log write append_exit: 405 ms (suppressed=1)",
+                "rvisor-infra-api: slow log write append_exit: 405 ms (suppressed=2)",
             ]
         );
 
         lines.lock().unwrap().clear();
-        let every_call = SlowWriteTimer::new("client", Duration::ZERO).with_sink(sink(&lines));
-        let out = every_call.time("write", || {
-            std::thread::sleep(Duration::from_millis(2));
+        let no_bound = SlowWriteTimer::new("client", Duration::ZERO).with_sink(sink(&lines));
+        let out = no_bound.time("write", || {
+            std::thread::sleep(Duration::from_millis(20));
             7
         });
         assert_eq!(out, 7);
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].starts_with("client: slow log write write: ") && lines[0].ends_with(" ms"),
-            "{lines:?}"
-        );
+        // The line reports the time the call took, which the sleep bounds from below.
+        let ms = lines[0]
+            .strip_prefix("client: slow log write write: ")
+            .and_then(|rest| rest.strip_suffix(" ms"))
+            .and_then(|ms| ms.parse::<u64>().ok());
+        assert!(ms.is_some_and(|ms| ms >= 20), "{lines:?}");
     }
 
     #[test]
