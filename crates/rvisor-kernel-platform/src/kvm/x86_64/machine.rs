@@ -335,11 +335,9 @@ impl MachineArch for X86_64 {
     }
 
     fn irq_line(_chip: &Self::IrqChip, device_index: u32) -> Option<u32> {
-        if device_index < 3 {
-            Some(5 + device_index)
-        } else {
-            None
-        }
+        // ISA lines nothing else in the machine uses.
+        const LINES: [u32; 6] = [5, 6, 7, 9, 10, 11];
+        LINES.get(usize::try_from(device_index).ok()?).copied()
     }
 
     fn encode_config(vm: &Self::VmConfig, vcpus: &[Self::VcpuConfig], out: &mut Vec<u8>) {

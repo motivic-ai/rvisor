@@ -247,10 +247,16 @@ impl RingObject {
 
     /// Reap expired or cancelled direct-parked async waiters.
     pub fn reap_async_waiters(&self, now: Instant) {
+        let _ = self.reap_async_waiters_check(now);
+    }
+
+    /// Reap expired or cancelled direct-parked async waiters, returning `true` if any waiter
+    /// remains parked afterwards.
+    pub fn reap_async_waiters_check(&self, now: Instant) -> bool {
         if !self.has_async_waiters.load(Ordering::Acquire) {
-            return;
+            return false;
         }
-        let drained: Vec<ReadyAsyncWaiter> = {
+        let (drained, remaining): (Vec<ReadyAsyncWaiter>, bool) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
             let mut i = 0;
@@ -287,14 +293,27 @@ impl RingObject {
                     i += 1;
                 }
             }
-            if g.async_waiters.is_empty() {
+            let still_has = !g.async_waiters.is_empty();
+            if !still_has {
                 self.has_async_waiters.store(false, Ordering::Release);
             }
-            out
+            (out, still_has)
         };
         for (h, res) in drained {
             h.complete(res);
         }
+        remaining
+    }
+
+    /// Locked check for whether any direct-parked async waiter is present.
+    /// Synchronizes with `try_fetch_or_register_waiter` through `self.inner`.
+    pub fn has_async_waiters_locked(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .async_waiters
+            .is_empty()
     }
 
     /// Cancel direct-parked async waiters for `conn_id` (optionally filtered to `stream_id`).

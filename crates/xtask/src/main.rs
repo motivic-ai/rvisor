@@ -149,8 +149,19 @@ fn print_usage() {
 }
 
 fn workspace_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
+    workspace_root_from(
+        env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+/// `cargo run` names the checkout it runs in (`running`); `built` is the checkout this binary
+/// was compiled in, which is another one when two checkouts share a target directory.
+fn workspace_root_from(running: Option<PathBuf>, built: &Path) -> PathBuf {
+    running
+        .filter(|dir| dir.ends_with("crates/xtask"))
+        .as_deref()
+        .unwrap_or(built)
         .parent()
         .and_then(Path::parent)
         .expect("xtask lives under <workspace>/crates/xtask")
@@ -2981,6 +2992,19 @@ mod tests {
         assert!(check_static_elf(&elf(EM_AARCH64, 2), EM_AARCH64).is_err());
         assert!(check_static_elf(&elf(EM_AARCH64, 3), EM_AARCH64).is_err());
         assert!(check_static_elf(&elf(EM_AARCH64, 1)[..66], EM_AARCH64).is_err());
+    }
+
+    #[test]
+    fn workspace_is_the_checkout_xtask_runs_in_not_the_one_it_was_built_in() {
+        let built = Path::new("/built/crates/xtask");
+        let from = |running: Option<&str>| workspace_root_from(running.map(PathBuf::from), built);
+        assert_eq!(from(Some("/running/crates/xtask")), Path::new("/running"));
+        assert_eq!(from(None), Path::new("/built"));
+        // Run by another crate's test, the variable names that crate.
+        assert_eq!(
+            from(Some("/running/crates/rvisor-bench")),
+            Path::new("/built")
+        );
     }
 
     #[test]
