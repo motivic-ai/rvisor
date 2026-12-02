@@ -3301,10 +3301,9 @@ impl DataService {
                 out,
             );
             // A barrier that succeeded in a later term says nothing for a catalog synchronized
-            // in an earlier one.
+            // in an earlier one, whether the read found a value there or found nothing.
             let term = ADMITTED_TERM.replace(0);
             if term != 0
-                && res.is_ok()
                 && (self.log.leader_term().0 != term
                     || self.synced_leader_term.load(Ordering::Acquire) != term)
             {
@@ -3398,7 +3397,10 @@ impl DataService {
                     if let Err(err) = self.sync_from_log_as_follower() {
                         return (Err(err), req_payload);
                     }
-                } else if let Err(err) = self.log.check_leader() {
+                } else {
+                    // Refused even if an election has made this member the leader since it
+                    // looked: nothing above synchronized it for that term.
+                    let err = self.leadership_error("this member did not lead when the read came");
                     return (Err(err), req_payload);
                 }
             }

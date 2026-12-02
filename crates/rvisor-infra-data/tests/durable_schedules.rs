@@ -1063,6 +1063,59 @@ fn a_read_whose_barrier_lands_in_a_later_term_is_refused() {
     server.shutdown();
 }
 
+/// The same read of an object the term-1 catalog does not have: "not found" would be an answer
+/// from the old catalog just as a value is.
+#[test]
+fn a_read_whose_barrier_lands_in_a_later_term_does_not_report_an_object_missing() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let read = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame(
+                Opcode::CounterGet,
+                0,
+                1,
+                (oid + 1).to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(read), Err(DataError::NotLeader { .. })));
+    server.shutdown();
+}
+
+/// A linearizable read that found this member a follower is refused, though an election has
+/// made it the leader by the time it looks again.
+#[test]
+fn a_read_that_found_a_follower_is_refused_though_the_member_leads_by_then() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let read = thread::Builder::new()
+        .name("delayed-follower".into())
+        .spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame(
+                Opcode::CounterGet,
+                0,
+                1,
+                oid.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.follower_path);
+    log.resume_follower.store(true, Ordering::Release);
+    assert!(matches!(join(read), Err(DataError::NotLeader { .. })));
+    server.shutdown();
+}
+
 #[test]
 fn an_explicit_sync_does_not_report_a_write_that_arrived_during_its_walk() {
     let (log, server, mut first, a) = setup(ObjectKind::Counter);
