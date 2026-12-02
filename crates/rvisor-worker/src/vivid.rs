@@ -60,7 +60,8 @@ pub fn probe(
     })
 }
 
-/// The monitor to run Vivid jobs with, if this host can: `host` then advertises the runtime.
+/// Sets in `host` what the probe found, and returns the monitor to run Vivid jobs with.
+/// A job is placed only on a worker with both capabilities, so the monitor is kept only then.
 pub(crate) fn advertise(
     config: Option<VividConfig>,
     host: &mut HostProbe,
@@ -71,7 +72,12 @@ pub(crate) fn advertise(
         Ok(caps) => {
             host.vivid = true;
             host.vivid_partial_restore = caps.partial_restore;
-            Some(config)
+            if !caps.partial_restore {
+                eprintln!(
+                    "rvisor-worker: this worker will not run vivid jobs: the monitor's probe does not say `userfaultfd=1`"
+                );
+            }
+            caps.partial_restore.then_some(config)
         }
         Err(why) => {
             eprintln!("rvisor-worker: this worker will not run vivid jobs: {why}");
@@ -381,7 +387,7 @@ mod tests {
             vivid_partial_restore: false,
             ..host
         };
-        assert!(advertise(Some(config), &mut host, &dirs).is_some());
+        assert_eq!(advertise(Some(config), &mut host, &dirs), None);
         assert!(host.vivid && !host.vivid_partial_restore);
     }
 
