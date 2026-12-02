@@ -4156,10 +4156,10 @@ mod tests {
         let election_in_progress = map_log_create_error("no leader elected yet", true);
         assert_eq!(election_in_progress.status, 503);
 
-        let missing_job = map_log_create_error("job 0:99 not found", true);
+        let missing_job = map_log_create_error("job job-0000000000000033 not found", true);
         assert_eq!(missing_job.status, 404);
 
-        let live_job = map_log_create_error("job 0:3 is already live", true);
+        let live_job = map_log_create_error("job job-0000000000000003 is already live", true);
         assert_eq!(live_job.status, 409);
 
         let req_conflict =

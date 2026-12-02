@@ -194,14 +194,10 @@ impl fmt::Display for LogError {
                 ..
             } => write!(
                 f,
-                "request_id conflict: existing={}:{}, requested={}:{}",
-                existing_job_id.shard,
-                existing_job_id.sequence,
-                requested_job_id.shard,
-                requested_job_id.sequence
+                "request_id conflict: existing={existing_job_id}, requested={requested_job_id}"
             ),
             Self::JobAlreadyLive(id) => {
-                write!(f, "job {}:{} is already live", id.shard, id.sequence)
+                write!(f, "job {} is already live", id)
             }
             Self::JobKindMismatch {
                 job_id,
@@ -209,8 +205,8 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "job kind mismatch for {}:{}: expected={expected:?}, got={got:?}",
-                job_id.shard, job_id.sequence
+                "job kind mismatch for {}: expected={expected:?}, got={got:?}",
+                job_id
             ),
             Self::JobRuntimeMismatch {
                 job_id,
@@ -218,8 +214,8 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "job runtime mismatch for {}:{}: expected={expected:?}, got={got:?}",
-                job_id.shard, job_id.sequence
+                "job runtime mismatch for {}: expected={expected:?}, got={got:?}",
+                job_id
             ),
             Self::ResumePreconditionFailed {
                 job_id,
@@ -228,24 +224,20 @@ impl fmt::Display for LogError {
                 last_exit_reason,
             } => write!(
                 f,
-                "resume precondition failed for {}:{}: expected_incarnation={expected_incarnation}, actual_incarnation={actual_incarnation}, last_exit_reason={last_exit_reason:?}",
-                job_id.shard, job_id.sequence
+                "resume precondition failed for {}: expected_incarnation={expected_incarnation}, actual_incarnation={actual_incarnation}, last_exit_reason={last_exit_reason:?}",
+                job_id
             ),
             Self::InvalidJobId(id) => {
-                write!(f, "invalid job_id {}:{}", id.shard, id.sequence)
+                write!(f, "invalid job_id {}", id)
             }
             Self::JobNotFound(id) => {
-                write!(f, "job {}:{} not found", id.shard, id.sequence)
+                write!(f, "job {} not found", id)
             }
             Self::JobNotLive(id) => {
-                write!(f, "job {}:{} is not live", id.shard, id.sequence)
+                write!(f, "job {} is not live", id)
             }
             Self::JobNotPlaced(id) => {
-                write!(
-                    f,
-                    "job {}:{} has no active placement",
-                    id.shard, id.sequence
-                )
+                write!(f, "job {} has no active placement", id)
             }
             Self::StalePlacementEpoch {
                 job_id,
@@ -253,13 +245,13 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "stale placement epoch for {}:{}: expected >= {}, got {}",
-                job_id.shard, job_id.sequence, expected_min.0, got.0
+                "stale placement epoch for {}: expected >= {}, got {}",
+                job_id, expected_min.0, got.0
             ),
             Self::MoveIntentAlreadyOpen { job_id, open_epoch } => write!(
                 f,
-                "move intent already open for {}:{} at epoch {}",
-                job_id.shard, job_id.sequence, open_epoch.0
+                "move intent already open for {} at epoch {}",
+                job_id, open_epoch.0
             ),
             Self::MoveIntentMismatch {
                 job_id,
@@ -271,9 +263,8 @@ impl fmt::Display for LogError {
                 got_epoch,
             } => write!(
                 f,
-                "move intent mismatch for {}:{}: expected (worker={}, attempt={}, epoch={}), got (worker={}, attempt={}, epoch={})",
-                job_id.shard,
-                job_id.sequence,
+                "move intent mismatch for {}: expected (worker={}, attempt={}, epoch={}), got (worker={}, attempt={}, epoch={})",
+                job_id,
                 expected_worker,
                 expected_attempt.0,
                 expected_epoch.0,
@@ -282,7 +273,7 @@ impl fmt::Display for LogError {
                 got_epoch.0
             ),
             Self::NoOpenMoveIntent(id) => {
-                write!(f, "no open move intent for {}:{}", id.shard, id.sequence)
+                write!(f, "no open move intent for {}", id)
             }
             Self::StaleExit {
                 job_id,
@@ -290,8 +281,8 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "stale exit for {}:{}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
-                job_id.shard, job_id.sequence, got.0, got.1.0, got.2.0
+                "stale exit for {}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
+                job_id, got.0, got.1.0, got.2.0
             ),
             Self::UnexpectedExitResult {
                 job_id,
@@ -299,8 +290,8 @@ impl fmt::Display for LogError {
                 reason,
             } => write!(
                 f,
-                "unexpected exit result for {kind:?} job {}:{} with reason {reason:?}",
-                job_id.shard, job_id.sequence
+                "unexpected exit result for {kind:?} job {} with reason {reason:?}",
+                job_id
             ),
             Self::UnsupportedCapability {
                 feature,
