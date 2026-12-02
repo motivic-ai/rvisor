@@ -120,6 +120,10 @@ pub struct InodeCacheEntry {
     pub dirty_pages: BTreeMap<u64, DirtyPage>,
     pub lease: Option<ActiveFileLease>,
     pub lease_revoked: bool,
+    /// `true` once this mount's `unlink` or replacing `rename` removed this inode (or a local
+    /// unlink removed a never-published file under a directory lease). Dirty pages stay intact
+    /// so still-open descriptors can read them back, while `sync_mount()` skips this inode.
+    pub unlinked: bool,
     /// Root leased directory inode if this file was created under a directory lease and has
     /// not yet been published to the volume service.
     pub created_under_dir_lease: Option<InodeId>,
@@ -143,6 +147,7 @@ impl InodeCacheEntry {
             dirty_pages: BTreeMap::new(),
             lease: None,
             lease_revoked: false,
+            unlinked: false,
             created_under_dir_lease: None,
             writable_shared_mmaps: 0,
             shared_mmap_revoked: false,

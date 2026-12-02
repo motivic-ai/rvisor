@@ -541,6 +541,9 @@ const LIBRARY_CATALOG: &[LibrarySpec] = &[
     },
 ];
 
+/// Guest tool the warden runs around a GPU snapshot (`rvisor-warden-gpuio`'s binary).
+pub const CHECKPOINT_HELPER_BIN: &str = "rvisor-gpu-checkpoint";
+
 const BINARY_CATALOG: &[BinarySpec] = &[
     BinarySpec {
         name: "nvidia-smi",
@@ -555,6 +558,11 @@ const BINARY_CATALOG: &[BinarySpec] = &[
     BinarySpec {
         name: "nvidia-persistenced",
         caps: UTILITY,
+        required_for: CapabilityMask::NONE,
+    },
+    BinarySpec {
+        name: CHECKPOINT_HELPER_BIN,
+        caps: COMPUTE,
         required_for: CapabilityMask::NONE,
     },
     BinarySpec {
