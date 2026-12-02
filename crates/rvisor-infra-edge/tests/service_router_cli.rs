@@ -739,6 +739,30 @@ fn cli_router_validates_load_report_ms_range() {
 }
 
 #[test]
+fn cli_router_exits_when_ready_line_has_no_reader() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = ChildGuard(
+        router_command()
+            .args(["service-router", "--run-ms", "60000"])
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let status = child
+        .wait(Duration::from_secs(5))
+        .expect("router kept running after readiness failed");
+    let stderr = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("write service-router ready line"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
 fn cli_router_keeps_reporting_after_stderr_closes() {
     // Leave the backend request in flight across successive report periods.
     let backend = TcpListener::bind("127.0.0.1:0").unwrap();

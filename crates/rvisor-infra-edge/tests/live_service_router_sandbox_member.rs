@@ -1756,6 +1756,7 @@ mod linux_e2e {
                     .unwrap()
                     .read_to_string(&mut stderr)
                     .unwrap();
+                assert_key_absent(&stderr, &secret);
                 assert!(!stderr.contains("panicked"), "{stderr}");
                 assert_eq!(status.code(), Some(1), "{stderr}");
                 assert!(

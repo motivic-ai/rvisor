@@ -1000,13 +1000,8 @@ fn run_service_router_cli(original: &[String]) -> Result<(), String> {
     let mut router =
         ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
     let print_ready = |line: std::fmt::Arguments<'_>| {
-        if tun.is_some() {
-            writeln!(std::io::stdout().lock(), "{line}")
-                .map_err(|e| format!("write service-router ready line: {e}"))
-        } else {
-            println!("{line}");
-            Ok(())
-        }
+        writeln!(std::io::stdout().lock(), "{line}")
+            .map_err(|e| format!("write service-router ready line: {e}"))
     };
     if api_host_check {
         print_ready(format_args!(
@@ -1224,7 +1219,7 @@ fn print_usage() {
          \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a well-formed credential at startup; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
          \x20   Every service-router option that takes a value requires an operand. With or without --tun, write --option=VALUE when VALUE starts with --.\n\
          \x20   The edge checks the TUN options and API credential before creating the device. Errors in other options can occur later. Every failed start releases the device.\n\
-         \x20   The API's locations route accepts the admin key or the ingress signer token. Scoped router tokens are currently refused. Host lookup takes only a bearer token, so use the admin key as the bearer token (--router-token) when both calls are needed.\n\
+         \x20   The API's locations route accepts the admin key, the ingress signer token, or a scoped router token for a job in its own service's pool and tenant. Host lookup takes only a bearer token, so give the edge a router token (--router-token; scoped, or the admin key) when both calls are needed.\n\
          \x20   The edge brings up NAME with the fd00:7276:3::/48 ingress address as a /128. Configure the host route with: ip -6 route add fd00:7276::/48 dev NAME src IPV6\n\
          \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\

@@ -295,7 +295,8 @@ fn parse_ipv6(pkt: &[u8]) -> Result<ParsedPacket, PacketParseError> {
                 quotes_request: quote.len() >= 40
                     && quote[0] >> 4 == 6
                     && quote[8..24] == dst_octets
-                    && quote[24..40] == src_octets,
+                    && quote[24..40] == src_octets
+                    && !(quote.len() > 40 && quote[6] == IPPROTO_ICMPV6 && quote[40] < 128),
             }
         }
         _ => Ipv6TransportInfo::Other,

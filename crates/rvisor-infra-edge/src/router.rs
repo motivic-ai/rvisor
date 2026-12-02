@@ -4251,6 +4251,14 @@ mod tests {
         let mut wrong_version = invoking_packet.clone();
         wrong_version[0] = 0x40;
         let unrelated = tcp(other_edge, ip_b, tcp_flags::ACK, b"request");
+        let quoted_icmp = |kind| {
+            crate::packet::build_ipv6_packet(
+                ingress_addr,
+                ip_a,
+                crate::packet::IPPROTO_ICMPV6,
+                &[kind, 0, 0, 0, 0, 0, 0, 0],
+            )
+        };
         let icmp = |kind, quote: &[u8], len| {
             use rvisor_kernel_net::wire::{icmpv6_checksum, ip::IpAddrBytes};
 
@@ -4288,6 +4296,7 @@ mod tests {
             icmp(2, &unrelated, 8 + 60),
             icmp(2, &tcp(other_edge, ip_a, tcp_flags::ACK, &[]), 8 + 40),
             icmp(2, &tcp(ingress_addr, ip_b, tcp_flags::ACK, &[]), 8 + 40),
+            icmp(2, &quoted_icmp(1), 8 + 41),
         ] {
             let before = router.metrics().edge_ingress_reply_drops;
             let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
@@ -4304,6 +4313,8 @@ mod tests {
             icmp(1, &invoking_packet, 8 + 40),
             icmp(2, &invoking_packet, 8 + 40),
             icmp(2, &invoking_packet, 8 + invoking_packet.len()),
+            icmp(2, &quoted_icmp(1), 8 + 40),
+            icmp(2, &quoted_icmp(128), 8 + 41),
             icmp(3, &invoking_packet, 8 + 40),
             icmp(4, &invoking_packet, 8 + 40),
         ] {
