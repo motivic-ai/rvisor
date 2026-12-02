@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SigSet;
-use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
+use rvisor_kernel_core::kind::{Dentry, FileContent, FileDescription, FsContext, Mount, Task};
 use rvisor_kernel_core::{HostError, host};
+use rvisor_kernel_mm::VmaOrigin;
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
 use rvisor_kernel_task::{Deadline, SignalFdNotifier, TaskTables, WaitTable};
 
@@ -21,7 +22,9 @@ use crate::abi::{
 };
 use crate::attr::AttrFileStore;
 use crate::cgroupfs::{CgroupConfig, CgroupFs};
-use crate::devfs::{CHAR_DEV_PTMX, CHAR_DEV_TTY, CharDevFileOps, DevFs, char_dev_for_rdev};
+use crate::devfs::{
+    CHAR_DEV_PTMX, CHAR_DEV_TTY, CHAR_DEV_ZERO, CharDevFileOps, DevFs, char_dev_for_rdev,
+};
 use crate::epoll::{
     EPOLL_CLOEXEC, EpollEvent, EpollRegistry, EpollWaitOutcome, PollFd, PollOutcome, SelectReady,
     poll_fds, select_fds,
@@ -33,7 +36,8 @@ use crate::extentfs::{
 use crate::fd_table::FdTable;
 use crate::file::{FileDescMeta, FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
 use crate::fs::{
-    BackingSetattr, CreateInodeSpec, Filesystem, FsBudget, MagicLink, TableMemoryTracker,
+    BackingSetattr, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED, Filesystem, FsBudget,
+    MagicLink, TableMemoryTracker,
 };
 use crate::fs_context::FsContextTable;
 use crate::lock::FileLocks;
@@ -2706,6 +2710,204 @@ impl Vfs {
             }
             Ok(fc)
         })
+    }
+
+    /// Build [`VmaOrigin`] metadata for an open descriptor being mapped via `mmap(2)`
+    /// or `execve(2)`.
+    pub fn vma_origin_for_fd(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        shared: bool,
+        override_path: Option<&str>,
+    ) -> Result<Option<VmaOrigin>, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            let st = ops.stat(ctx).ok().or_else(|| {
+                let fs = ctx.fs?;
+                ctx.inode
+                    .is_valid()
+                    .then(|| fs.stat_inode(ctx.inode).ok())?
+            });
+            let (dev, ino) = st.map_or((0, 0), |s| (s.dev, s.ino));
+
+            if ctx.kind == FileKind::MEMFD {
+                let path = override_path
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
+                            .then(|| {
+                                self.mounts
+                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| format!("/memfd:anon-{}", ctx.backend_id));
+                return Ok(Some(VmaOrigin::new(
+                    path,
+                    dev,
+                    ino,
+                    Handle::INVALID,
+                    Handle::INVALID,
+                    true,
+                )));
+            }
+
+            if ctx.kind == FileKind::CHAR_DEV && ctx.backend_id == CHAR_DEV_ZERO {
+                let path = override_path
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
+                            .then(|| {
+                                self.mounts
+                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| "/dev/zero".to_string());
+                if shared {
+                    return Ok(Some(VmaOrigin::new(
+                        path,
+                        dev,
+                        ino,
+                        Handle::INVALID,
+                        Handle::INVALID,
+                        true,
+                    )));
+                }
+                let deleted = ctx.fs.is_some_and(|fs| {
+                    let pin = thread.pin();
+                    fs.dentry_pin_word(&pin, ctx.dentry)
+                        .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+                });
+                return Ok(Some(VmaOrigin::new(
+                    path, dev, ino, ctx.mount, ctx.dentry, deleted,
+                )));
+            }
+
+            let path = override_path.map(str::to_string).or_else(|| {
+                (ctx.mount.is_valid() && ctx.dentry.is_valid())
+                    .then(|| {
+                        self.mounts
+                            .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                    })
+                    .flatten()
+            });
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let has_dentry = ctx.mount.is_valid() && ctx.dentry.is_valid();
+            let deleted = has_dentry
+                && ctx.fs.is_some_and(|fs| {
+                    let pin = thread.pin();
+                    fs.dentry_pin_word(&pin, ctx.dentry)
+                        .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+                });
+            Ok(Some(VmaOrigin::new(
+                path,
+                dev,
+                ino,
+                if has_dentry {
+                    ctx.mount
+                } else {
+                    Handle::INVALID
+                },
+                if has_dentry {
+                    ctx.dentry
+                } else {
+                    Handle::INVALID
+                },
+                deleted,
+            )))
+        })
+    }
+
+    /// Build [`VmaOrigin`] metadata by resolving `path` through `fs_ctx` (used for
+    /// cold-booted in-memory ELF images mirrored into the rootfs).
+    pub fn vma_origin_for_path(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+    ) -> Option<VmaOrigin> {
+        let pinned = self
+            .lookup_path(thread, fs_ctx, path, LookupFlags::FOLLOW_LAST_SYMLINK)
+            .ok()?;
+        let res = (|| {
+            let fs = self.mounts.get_fs_for_thread(thread, pinned.mount)?;
+            let st = fs.stat_inode(pinned.inode).ok()?;
+            let resolved = self
+                .mounts
+                .resolve_dentry_path(thread, pinned.mount, pinned.dentry)?;
+            let deleted = {
+                let pin = thread.pin();
+                fs.dentry_pin_word(&pin, pinned.dentry)
+                    .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+            };
+            Some(VmaOrigin::new(
+                resolved,
+                st.dev,
+                st.ino,
+                pinned.mount,
+                pinned.dentry,
+                deleted,
+            ))
+        })();
+        self.unpin_path(thread, pinned);
+        res
+    }
+
+    /// Return `true` if `dentry` on `mount` has been unlinked since it was recorded.
+    pub fn is_dentry_unlinked(
+        &self,
+        thread: &RegisteredThread,
+        mount: Handle<Mount>,
+        dentry: Handle<Dentry>,
+        path: &str,
+        dev: u64,
+        ino: u64,
+    ) -> bool {
+        if !mount.is_valid() || !dentry.is_valid() {
+            return false;
+        }
+        let Some(fs) = self.mounts.get_fs_for_thread(thread, mount) else {
+            return true;
+        };
+        {
+            let pin = thread.pin();
+            if let Some(word) = fs.dentry_pin_word(&pin, dentry) {
+                return (word & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0;
+            }
+        }
+        // Dentry slot was freed (either unlinked + closed, or evicted from a read-through
+        // cache): re-check `path` from root without following the final symlink.
+        let root_mount = self.mounts.root_mount();
+        if !root_mount.is_valid() {
+            return true;
+        }
+        let Some(root_fs) = self.mounts.get_fs_for_thread(thread, root_mount) else {
+            return true;
+        };
+        let root = PathHandle {
+            mount: root_mount,
+            dentry: root_fs.root_dentry(),
+            inode: root_fs.root_inode(),
+        };
+        let Ok(pinned) =
+            self.lookup_path_from(thread, root, root, path.as_bytes(), LookupFlags::EMPTY)
+        else {
+            return true;
+        };
+        let same = self
+            .mounts
+            .get_fs_for_thread(thread, pinned.mount)
+            .and_then(|f| f.stat_inode(pinned.inode).ok())
+            .is_some_and(|st| st.dev == dev && st.ino == ino);
+        self.unpin_path(thread, pinned);
+        !same
     }
 
     // -----------------------------------------------------------------------

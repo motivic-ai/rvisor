@@ -543,7 +543,7 @@ fn connect_with_deadline(addr: SocketAddr, deadline: Duration) -> Res<TcpStream>
     }
 }
 
-const ROUTE_COUNTER_FIELDS: usize = 11;
+const ROUTE_COUNTER_FIELDS: usize = 12;
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 struct RouteCounters {
@@ -558,6 +558,7 @@ struct RouteCounters {
     rate_limited_drops: u64,
     lease_fenced_drops: u64,
     tunnel_recv_errors: u64,
+    tunnel_tx_failed_datagrams: u64,
 }
 
 impl RouteCounters {
@@ -574,6 +575,7 @@ impl RouteCounters {
             s.rate_limited_drops,
             s.lease_fenced_drops,
             s.tunnel_recv_errors,
+            s.tunnel_tx_failed_datagrams,
         ])
     }
 
@@ -590,6 +592,7 @@ impl RouteCounters {
             self.rate_limited_drops,
             self.lease_fenced_drops,
             self.tunnel_recv_errors,
+            self.tunnel_tx_failed_datagrams,
         ]
     }
 
@@ -606,6 +609,7 @@ impl RouteCounters {
             rate_limited_drops: f[8],
             lease_fenced_drops: f[9],
             tunnel_recv_errors: f[10],
+            tunnel_tx_failed_datagrams: f[11],
         }
     }
 
@@ -658,21 +662,13 @@ impl RouteCounters {
         Ok(Self::from_array(arr))
     }
 
-    fn summary_str(&self, show_unsent: bool) -> String {
-        let unsent = if show_unsent {
-            format!(
-                " unsent={}",
-                self.mesh_forwarded_frames
-                    .saturating_sub(self.tunnel_tx_datagrams)
-            )
-        } else {
-            String::new()
-        };
+    fn summary_str(&self) -> String {
         format!(
-            "local={} mesh={} tun_tx={}{unsent} tun_rx={} drops(tenant={} auth={} epoch={} rate={} lease={} rx_err={})",
+            "local={} mesh={} tun_tx={} tx_failed={} tun_rx={} drops(tenant={} auth={} epoch={} rate={} lease={} rx_err={})",
             self.local_forwarded_frames,
             self.mesh_forwarded_frames,
             self.tunnel_tx_datagrams,
+            self.tunnel_tx_failed_datagrams,
             self.tunnel_rx_datagrams,
             self.cross_tenant_drops,
             self.crypto_auth_drops,
@@ -1475,12 +1471,12 @@ fn run_role_a(
         print_rtt_line(COLS[0], &sw_rtt);
         println!(
             "    route[same-worker rtt]:  sw1({})",
-            d_sw_rtt.summary_str(false)
+            d_sw_rtt.summary_str()
         );
         print_bulk_line(COLS[0], &sw_bulk);
         println!(
             "    route[same-worker bulk]: sw1({})",
-            d_sw_bulk.summary_str(false)
+            d_sw_bulk.summary_str()
         );
 
         // =====================================================================
@@ -1512,17 +1508,7 @@ fn run_role_a(
             build_ipv6_udp_packet(ip_a, ip_b_remote, SRC_PORT, DST_PORT, &[0xA5; BULK_PAYLOAD]);
         let sent_remote = sandbox_blast(&mut nic_a, &bulk_pkt_remote, p.bulk_secs, p.busy_poll)?;
         wait_switch_mesh_forwarded(&sw1, sw1_before.mesh_forwarded_frames, sent_remote)?;
-        if !wait_counter_quiet(
-            || {
-                sw1.stats()
-                    .tunnel_tx_datagrams
-                    .saturating_sub(sw1_before.tunnel_tx_datagrams)
-            },
-            Some(sent_remote),
-            Duration::from_millis(5),
-        ) {
-            return Err("switch 1 tunnel TX did not drain within drain deadline".to_owned());
-        }
+        wait_switch_tunnel_handed(&sw1, &sw1_before, sent_remote)?;
         let sw1_after = RouteCounters::from_stats(&sw1.stats());
         let d_cw1_bulk = RouteCounters::delta(sw1_before, sw1_after);
 
@@ -1549,14 +1535,14 @@ fn run_role_a(
         print_rtt_line(COLS[1], &cw_rtt);
         println!(
             "    route[cross-worker rtt]:  sw1({}) | sw2({})",
-            d_cw1_rtt.summary_str(true),
-            d_cw2_rtt.summary_str(true)
+            d_cw1_rtt.summary_str(),
+            d_cw2_rtt.summary_str()
         );
         print_bulk_line(COLS[1], &cw_bulk);
         println!(
             "    route[cross-worker bulk]: sw1({}) | sw2({}, gro_deliv={})",
-            d_cw1_bulk.summary_str(true),
-            d_cw2_bulk.summary_str(true),
+            d_cw1_bulk.summary_str(),
+            d_cw2_bulk.summary_str(),
             d_cw2_bulk.gro_frames_delivered
         );
 
@@ -1627,6 +1613,27 @@ fn wait_switch_mesh_forwarded(sw: &Switch, before: u64, expected: u64) -> Res<()
     ))
 }
 
+// A forwarded frame is counted before its datagram leaves the batch; wait for every one to be
+// counted as sent or failed.
+fn wait_switch_tunnel_handed(sw: &Switch, before: &RouteCounters, expected: u64) -> Res<()> {
+    let handed = || {
+        let s = sw.stats();
+        (s.tunnel_tx_datagrams + s.tunnel_tx_failed_datagrams)
+            .saturating_sub(before.tunnel_tx_datagrams + before.tunnel_tx_failed_datagrams)
+    };
+    let end = Instant::now() + DRAIN_DEADLINE;
+    while Instant::now() < end {
+        if handed() >= expected {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Err(format!(
+        "switch 1 drain timeout: tun_tx + tx_failed grew by {}, expected {expected}",
+        handed()
+    ))
+}
+
 fn quiet_drain_nic(nic: &mut WardenShmNicHandle) {
     thread::sleep(QUIET_WINDOW);
     let mut scratch = Vec::new();
@@ -1644,10 +1651,13 @@ fn verify_same_worker_rtt(
     timeouts: u64,
 ) -> Res<()> {
     d1.check_zero_drops("same-worker rtt sw1")?;
-    if d1.tunnel_tx_datagrams != 0 || d1.tunnel_rx_datagrams != 0 {
+    if d1.tunnel_tx_datagrams != 0
+        || d1.tunnel_tx_failed_datagrams != 0
+        || d1.tunnel_rx_datagrams != 0
+    {
         return Err(format!(
-            "same-worker rtt used tunnel: tun_tx={} tun_rx={}",
-            d1.tunnel_tx_datagrams, d1.tunnel_rx_datagrams
+            "same-worker rtt used tunnel: tun_tx={} tx_failed={} tun_rx={}",
+            d1.tunnel_tx_datagrams, d1.tunnel_tx_failed_datagrams, d1.tunnel_rx_datagrams
         ));
     }
     let expected = a_sent + b_echoed;
@@ -1662,10 +1672,13 @@ fn verify_same_worker_rtt(
 
 fn verify_same_worker_bulk(d1: &RouteCounters, sent: u64, received: u64) -> Res<()> {
     d1.check_zero_drops("same-worker bulk sw1")?;
-    if d1.tunnel_tx_datagrams != 0 || d1.tunnel_rx_datagrams != 0 {
+    if d1.tunnel_tx_datagrams != 0
+        || d1.tunnel_tx_failed_datagrams != 0
+        || d1.tunnel_rx_datagrams != 0
+    {
         return Err(format!(
-            "same-worker bulk used tunnel: tun_tx={} tun_rx={}",
-            d1.tunnel_tx_datagrams, d1.tunnel_rx_datagrams
+            "same-worker bulk used tunnel: tun_tx={} tx_failed={} tun_rx={}",
+            d1.tunnel_tx_datagrams, d1.tunnel_tx_failed_datagrams, d1.tunnel_rx_datagrams
         ));
     }
     if d1.mesh_forwarded_frames != sent || d1.local_forwarded_frames != sent {
@@ -1698,19 +1711,26 @@ fn verify_cross_worker_rtt(
             d1.local_forwarded_frames, d2.local_forwarded_frames
         ));
     }
-    if d1.mesh_forwarded_frames != a_sent || d1.tunnel_tx_datagrams != a_sent {
+    if d1.mesh_forwarded_frames != a_sent
+        || d1.tunnel_tx_datagrams != a_sent
+        || d1.tunnel_tx_failed_datagrams != 0
+    {
         return Err(format!(
-            "cross-worker rtt sw1 tx mismatch: expected mesh=tun_tx={a_sent}, got mesh={} tun_tx={}",
-            d1.mesh_forwarded_frames, d1.tunnel_tx_datagrams
+            "cross-worker rtt sw1 tx mismatch: expected mesh=tun_tx={a_sent} tx_failed=0, got mesh={} tun_tx={} tx_failed={}",
+            d1.mesh_forwarded_frames, d1.tunnel_tx_datagrams, d1.tunnel_tx_failed_datagrams
         ));
     }
     if d2.tunnel_rx_datagrams != b_echoed
         || d2.mesh_forwarded_frames != b_echoed
         || d2.tunnel_tx_datagrams != b_echoed
+        || d2.tunnel_tx_failed_datagrams != 0
     {
         return Err(format!(
-            "cross-worker rtt sw2 mismatch: expected tun_rx=mesh=tun_tx={b_echoed}, got tun_rx={} mesh={} tun_tx={}",
-            d2.tunnel_rx_datagrams, d2.mesh_forwarded_frames, d2.tunnel_tx_datagrams
+            "cross-worker rtt sw2 mismatch: expected tun_rx=mesh=tun_tx={b_echoed} tx_failed=0, got tun_rx={} mesh={} tun_tx={} tx_failed={}",
+            d2.tunnel_rx_datagrams,
+            d2.mesh_forwarded_frames,
+            d2.tunnel_tx_datagrams,
+            d2.tunnel_tx_failed_datagrams
         ));
     }
     if d1.tunnel_rx_datagrams < a_recv || d1.tunnel_rx_datagrams > d2.tunnel_tx_datagrams {
@@ -1748,16 +1768,29 @@ fn verify_cross_worker_bulk(
             d1.mesh_forwarded_frames
         ));
     }
-    if d1.tunnel_tx_datagrams == 0 || d1.tunnel_tx_datagrams > sent {
+    if d1.tunnel_tx_datagrams + d1.tunnel_tx_failed_datagrams != sent {
         return Err(format!(
-            "cross-worker bulk sw1 tunnel_tx_datagrams={} out of range (sent={sent})",
-            d1.tunnel_tx_datagrams
+            "cross-worker bulk sw1 tun_tx={} + tx_failed={} != sent={sent}",
+            d1.tunnel_tx_datagrams, d1.tunnel_tx_failed_datagrams
         ));
     }
-    if d1.tunnel_rx_datagrams != 0 || d2.tunnel_tx_datagrams != 0 || d2.mesh_forwarded_frames != 0 {
+    if d1.tunnel_tx_datagrams == 0 {
         return Err(format!(
-            "cross-worker bulk unexpected reverse traffic: sw1_tun_rx={} sw2_tun_tx={} sw2_mesh={}",
-            d1.tunnel_rx_datagrams, d2.tunnel_tx_datagrams, d2.mesh_forwarded_frames
+            "cross-worker bulk sw1 sent nothing on the tunnel (tx_failed={})",
+            d1.tunnel_tx_failed_datagrams
+        ));
+    }
+    if d1.tunnel_rx_datagrams != 0
+        || d2.tunnel_tx_datagrams != 0
+        || d2.tunnel_tx_failed_datagrams != 0
+        || d2.mesh_forwarded_frames != 0
+    {
+        return Err(format!(
+            "cross-worker bulk unexpected reverse traffic: sw1_tun_rx={} sw2_tun_tx={} sw2_tx_failed={} sw2_mesh={}",
+            d1.tunnel_rx_datagrams,
+            d2.tunnel_tx_datagrams,
+            d2.tunnel_tx_failed_datagrams,
+            d2.mesh_forwarded_frames
         ));
     }
     if received == 0 || received > sent {
@@ -2127,14 +2160,11 @@ fn print_summary(p: &Params, all: &Collected) {
         "\n=== cumulative route counters verified across {} rounds ===",
         p.rounds
     );
-    println!(
-        "  same-worker:  sw1({})",
-        all.same_worker_sw1.summary_str(false)
-    );
+    println!("  same-worker:  sw1({})", all.same_worker_sw1.summary_str());
     println!(
         "  cross-worker: sw1({}) | sw2({})",
-        all.cross_worker_sw1.summary_str(true),
-        all.cross_worker_sw2.summary_str(true)
+        all.cross_worker_sw1.summary_str(),
+        all.cross_worker_sw2.summary_str()
     );
     println!("  native:       plain UDP socket (no switch, no tunnel)");
 }

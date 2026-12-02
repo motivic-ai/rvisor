@@ -21,7 +21,7 @@ use rvisor_kernel_table::{Handle, RegisteredThread};
 
 use crate::error::MmError;
 use crate::space::MmManager;
-use crate::types::MappingFlags;
+use crate::types::{MappingFlags, VmaOrigin};
 
 /// Warden-side fault-tolerant copy interface for a mapped host device range.
 ///
@@ -256,6 +256,25 @@ impl<P: Platform> MmManager<P> {
         may_write: bool,
         map: DeviceMapping,
     ) -> Result<u64, MmError> {
+        self.mmap_device_with_origin(
+            thread, as_handle, addr, len, prot, flags, may_write, map, None,
+        )
+    }
+
+    /// [`Self::mmap_device`] with explicit `/proc/<pid>/maps` [`VmaOrigin`] metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_device_with_origin(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        flags: u32,
+        may_write: bool,
+        map: DeviceMapping,
+        origin: Option<Arc<VmaOrigin>>,
+    ) -> Result<u64, MmError> {
         if flags & (MAP_SHARED | MAP_ANONYMOUS) != MAP_SHARED {
             return Err(MmError::InvalidArgument);
         }
@@ -266,12 +285,26 @@ impl<P: Platform> MmManager<P> {
         if !may_write {
             vma_flags = vma_flags.union(MappingFlags::NO_MAYWRITE);
         }
+        let origin = origin.or_else(|| {
+            map.path
+                .as_deref()
+                .map(|p| Arc::new(VmaOrigin::path_only(p)))
+        });
         let device = DeviceInstall {
             map,
             flags: vma_flags,
         };
         let flags = flags | MAP_ANONYMOUS;
-        self.mmap_placed(thread, as_handle, addr, len, prot, flags, Some(device))
+        self.mmap_placed(
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot,
+            flags,
+            Some(device),
+            origin,
+        )
     }
 
     /// The installed device ranges of `as_handle`, in address order.

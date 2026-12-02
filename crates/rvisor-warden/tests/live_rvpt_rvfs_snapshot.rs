@@ -7,7 +7,7 @@
 //! Phase 2 Step 4C end-to-end live snapshot/restore integration tests for:
 //! 1. Modified `TmpFs` + open file with non-zero seek offset + pipe with unread
 //!    buffered bytes + `cwd` + `umask` (`RVFS0001`).
-//! 2. `/proc/self/{comm,cmdline,exe,limits}` round-trip (`proc_meta_v1` +
+//! 2. `/proc/self/{comm,cmdline,exe,limits}` round-trip (`proc_meta_v2` +
 //!    `RVPT0001` rlimits).
 //! 3. Multi-thread (`clone`) live snapshot/restore (`RVPT0001`).
 //! 4. Multi-process (`fork`) live snapshot/restore (`RVPT0001` + multi-space).

@@ -20,7 +20,7 @@ use rvisor_kernel_abi::errno::Errno;
 #[cfg(target_os = "linux")]
 use rvisor_kernel_core::RegionId;
 use rvisor_kernel_core::kind::{
-    FileContent, FileDescription, FsContext, Mount, ThreadGroup, WaitQueue,
+    AddressSpace, FileContent, FileDescription, FsContext, Mount, ThreadGroup, WaitQueue,
 };
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_fs::{
@@ -31,7 +31,7 @@ use rvisor_kernel_fs::{
     ProcProcessRegistry, RestoredVfsState, S_IFCHR, Stat, SysFsConfig, TmpFs, TmpFsConfig,
     UtimeSpec, Vfs, VfsSnapshot, VfsSnapshotError, makedev,
 };
-use rvisor_kernel_mm::{FileBacking, MmManager};
+use rvisor_kernel_mm::{FileBacking, MappingKind, MmManager};
 #[cfg(target_os = "linux")]
 use rvisor_kernel_platform::BackingRegistry;
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
@@ -1967,16 +1967,17 @@ pub(crate) use rvisor_warden_snapshot::RVIM_FS_KIND;
 pub(crate) const CONSOLE_FDS_MOUNT_PATH: &str = "/dev/console";
 /// Manifest `fs_roots` fs_kind for saved warden console state (`RVCD0002`).
 pub(crate) const CONSOLE_FDS_KIND: &str = "console_fds_v2";
-/// Manifest `fs_roots` mount path for saved `/proc/<tgid>` process metadata (`RVPM0001`).
+/// Manifest `fs_roots` mount path for saved `/proc/<tgid>` process metadata (`RVPM0002`).
 pub(crate) const PROC_META_MOUNT_PATH: &str = "/proc";
-/// Manifest `fs_roots` fs_kind for saved `/proc/<tgid>` process metadata (`RVPM0001`).
-pub(crate) const PROC_META_KIND: &str = "proc_meta_v1";
+/// Manifest `fs_roots` fs_kind for saved `/proc/<tgid>` process metadata (`RVPM0002`).
+pub(crate) const PROC_META_KIND: &str = "proc_meta_v2";
 
 const CONSOLE_FD_MAGIC: [u8; 8] = *b"RVCD0002";
-const PROC_META_MAGIC: [u8; 8] = *b"RVPM0001";
+const PROC_META_MAGIC: [u8; 8] = *b"RVPM0002";
 const MAX_SAVED_CONSOLE_FDS: usize = 65_536;
 const MAX_SAVED_PROC_ENTRIES: usize = 65_536;
 const MAX_SAVED_CMDLINE_ARGS: usize = 65_536;
+const MAX_SAVED_VMA_ORIGINS: usize = 131_072;
 const MAX_SAVED_STRING_LEN: usize = 1024 * 1024;
 
 /// Whether the snapshotted sandbox had a warden-managed console terminal (`--tty`).
@@ -2115,7 +2116,18 @@ impl ConsoleFdSnapshot {
     }
 }
 
-/// Per-process `/proc/<tgid>/{comm,cmdline,exe,auxv}` metadata carried across snapshot/restore.
+/// Single named VMA origin carried across snapshot/restore for `/proc/<tgid>/maps`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SavedVmaOrigin {
+    pub start: u64,
+    pub end: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub path: String,
+    pub deleted: bool,
+}
+
+/// Per-process `/proc/<tgid>/{comm,cmdline,exe,auxv,maps}` metadata carried across snapshot/restore.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SavedProcMeta {
     pub tgid: u32,
@@ -2123,9 +2135,10 @@ pub struct SavedProcMeta {
     pub cmdline: Vec<String>,
     pub exe: Option<String>,
     pub auxv: Vec<u8>,
+    pub vmas: Vec<SavedVmaOrigin>,
 }
 
-/// Serialized `/proc/<tgid>` process metadata (`proc_meta_v1`).
+/// Serialized `/proc/<tgid>` process metadata (`proc_meta_v2`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProcMetaSnapshot {
     pub entries: Vec<SavedProcMeta>,
@@ -2152,6 +2165,15 @@ impl ProcMetaSnapshot {
             }
             out.extend_from_slice(&(e.auxv.len() as u32).to_le_bytes());
             out.extend_from_slice(&e.auxv);
+            out.extend_from_slice(&(e.vmas.len() as u32).to_le_bytes());
+            for v in &e.vmas {
+                out.extend_from_slice(&v.start.to_le_bytes());
+                out.extend_from_slice(&v.end.to_le_bytes());
+                out.extend_from_slice(&v.dev.to_le_bytes());
+                out.extend_from_slice(&v.ino.to_le_bytes());
+                out.push(u8::from(v.deleted));
+                put_str(&mut out, &v.path);
+            }
         }
         out
     }
@@ -2161,10 +2183,10 @@ impl ProcMetaSnapshot {
         let take = |pos: &mut usize, n: usize| -> Result<&[u8], SnapshotError> {
             let end = pos
                 .checked_add(n)
-                .ok_or_else(|| SnapshotError::InvalidManifest("proc_meta_v1 overflow".into()))?;
+                .ok_or_else(|| SnapshotError::InvalidManifest("proc_meta_v2 overflow".into()))?;
             if end > bytes.len() {
                 return Err(SnapshotError::InvalidManifest(
-                    "truncated proc_meta_v1 blob".into(),
+                    "truncated proc_meta_v2 blob".into(),
                 ));
             }
             let slice = &bytes[*pos..end];
@@ -2174,28 +2196,31 @@ impl ProcMetaSnapshot {
         let take_u32 = |pos: &mut usize| -> Result<u32, SnapshotError> {
             Ok(u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()))
         };
+        let take_u64 = |pos: &mut usize| -> Result<u64, SnapshotError> {
+            Ok(u64::from_le_bytes(take(pos, 8)?.try_into().unwrap()))
+        };
         let take_str = |pos: &mut usize| -> Result<String, SnapshotError> {
             let len = take_u32(pos)? as usize;
             if len > MAX_SAVED_STRING_LEN {
                 return Err(SnapshotError::InvalidManifest(
-                    "proc_meta_v1 string exceeds bound".into(),
+                    "proc_meta_v2 string exceeds bound".into(),
                 ));
             }
             let raw = take(pos, len)?;
             String::from_utf8(raw.to_vec()).map_err(|_| {
-                SnapshotError::InvalidManifest("non-UTF-8 string in proc_meta_v1".into())
+                SnapshotError::InvalidManifest("non-UTF-8 string in proc_meta_v2".into())
             })
         };
 
         if take(&mut pos, 8)? != PROC_META_MAGIC {
             return Err(SnapshotError::InvalidManifest(
-                "invalid proc_meta_v1 magic".into(),
+                "invalid proc_meta_v2 magic".into(),
             ));
         }
         let count = take_u32(&mut pos)? as usize;
         if count > MAX_SAVED_PROC_ENTRIES {
             return Err(SnapshotError::InvalidManifest(
-                "proc_meta_v1 entry count exceeds bound".into(),
+                "proc_meta_v2 entry count exceeds bound".into(),
             ));
         }
         let mut entries = Vec::with_capacity(count.min(256));
@@ -2205,7 +2230,7 @@ impl ProcMetaSnapshot {
             let argc = take_u32(&mut pos)? as usize;
             if argc > MAX_SAVED_CMDLINE_ARGS {
                 return Err(SnapshotError::InvalidManifest(
-                    "proc_meta_v1 cmdline argc exceeds bound".into(),
+                    "proc_meta_v2 cmdline argc exceeds bound".into(),
                 ));
             }
             let mut cmdline = Vec::with_capacity(argc.min(256));
@@ -2217,28 +2242,60 @@ impl ProcMetaSnapshot {
                 1 => Some(take_str(&mut pos)?),
                 _ => {
                     return Err(SnapshotError::InvalidManifest(
-                        "invalid exe tag in proc_meta_v1".into(),
+                        "invalid exe tag in proc_meta_v2".into(),
                     ));
                 }
             };
             let auxv_len = take_u32(&mut pos)? as usize;
             if auxv_len > MAX_SAVED_STRING_LEN {
                 return Err(SnapshotError::InvalidManifest(
-                    "proc_meta_v1 auxv exceeds bound".into(),
+                    "proc_meta_v2 auxv exceeds bound".into(),
                 ));
             }
             let auxv = take(&mut pos, auxv_len)?.to_vec();
+            let vma_count = take_u32(&mut pos)? as usize;
+            if vma_count > MAX_SAVED_VMA_ORIGINS {
+                return Err(SnapshotError::InvalidManifest(
+                    "proc_meta_v2 vma count exceeds bound".into(),
+                ));
+            }
+            let mut vmas = Vec::with_capacity(vma_count.min(256));
+            for _ in 0..vma_count {
+                let start = take_u64(&mut pos)?;
+                let end = take_u64(&mut pos)?;
+                let dev = take_u64(&mut pos)?;
+                let ino = take_u64(&mut pos)?;
+                let deleted = match take(&mut pos, 1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => {
+                        return Err(SnapshotError::InvalidManifest(
+                            "invalid deleted flag in proc_meta_v2".into(),
+                        ));
+                    }
+                };
+                let path = take_str(&mut pos)?;
+                vmas.push(SavedVmaOrigin {
+                    start,
+                    end,
+                    dev,
+                    ino,
+                    path,
+                    deleted,
+                });
+            }
             entries.push(SavedProcMeta {
                 tgid,
                 comm,
                 cmdline,
                 exe,
                 auxv,
+                vmas,
             });
         }
         if pos != bytes.len() {
             return Err(SnapshotError::InvalidManifest(
-                "trailing bytes in proc_meta_v1 blob".into(),
+                "trailing bytes in proc_meta_v2 blob".into(),
             ));
         }
         Ok(Self { entries })
@@ -2370,7 +2427,7 @@ impl FsSnapshotGuard {
         Some(quiesce.lock_and_flush_resize(vfs.as_deref(), thread))
     }
 
-    /// Capture `RVFS0001` (`VfsSnapshot`), `console_fds_v2`, and `proc_meta_v1` while
+    /// Capture `RVFS0001` (`VfsSnapshot`), `console_fds_v2`, and `proc_meta_v2` while
     /// the guest is stopped under STW (with `quiesce_tty_for_snapshot` already held).
     /// Fails closed if any open FD is of an unsupported kind (sockets, non-exempted
     /// GPU device FDs, etc.).
@@ -2378,7 +2435,7 @@ impl FsSnapshotGuard {
         &self,
         fs_contexts: &[(u32, Handle<FsContext>)],
         fd_tables: &[(u32, &FdTable)],
-        live_tgids: &[u32],
+        live_tgids: &[(u32, Handle<AddressSpace>)],
         allow_gpu_dev_fds: bool,
     ) -> Result<Option<CapturedVfsBlobs>, SnapshotError> {
         let Some(vfs) = self.vfs.upgrade() else {
@@ -2487,11 +2544,49 @@ impl FsSnapshotGuard {
         )
         .map_err(|err| SnapshotError::InvalidArgument(format!("live snapshot refused: {err}")))?;
 
+        let proc_mem = vfs.proc_memory();
         let mut proc_entries = Vec::with_capacity(live_tgids.len());
         let mut sorted_tgids = live_tgids.to_vec();
-        sorted_tgids.sort_unstable();
-        sorted_tgids.dedup();
-        for tgid in sorted_tgids {
+        sorted_tgids.sort_unstable_by_key(|&(tgid, _)| tgid);
+        sorted_tgids.dedup_by_key(|(tgid, _)| *tgid);
+        for (tgid, space) in sorted_tgids {
+            let mut vmas = Vec::new();
+            if space.is_valid()
+                && let Some(ref mem) = proc_mem
+            {
+                for named in mem.named_vmas(space) {
+                    if let Some(orig) = named.origin.as_deref() {
+                        let deleted = orig.deleted
+                            || (orig.mount.is_valid()
+                                && orig.dentry.is_valid()
+                                && vfs.is_dentry_unlinked(
+                                    &thread,
+                                    orig.mount,
+                                    orig.dentry,
+                                    &orig.path,
+                                    orig.dev,
+                                    orig.ino,
+                                ));
+                        vmas.push(SavedVmaOrigin {
+                            start: named.vma.start,
+                            end: named.vma.end,
+                            dev: orig.dev,
+                            ino: orig.ino,
+                            path: orig.path.to_string(),
+                            deleted,
+                        });
+                    } else if named.vma.kind == MappingKind::Brk {
+                        vmas.push(SavedVmaOrigin {
+                            start: named.vma.start,
+                            end: named.vma.end,
+                            dev: 0,
+                            ino: 0,
+                            path: "[heap]".to_string(),
+                            deleted: false,
+                        });
+                    }
+                }
+            }
             if let Some(info) = vfs.proc_processes().process_info(tgid) {
                 proc_entries.push(SavedProcMeta {
                     tgid,
@@ -2499,6 +2594,13 @@ impl FsSnapshotGuard {
                     cmdline: info.cmdline,
                     exe: info.exe,
                     auxv: info.auxv,
+                    vmas,
+                });
+            } else if !vmas.is_empty() {
+                proc_entries.push(SavedProcMeta {
+                    tgid,
+                    vmas,
+                    ..SavedProcMeta::default()
                 });
             }
         }
@@ -3175,7 +3277,7 @@ mod tests {
         let guard_tty = fs_tty.snapshot_guard();
         let tty_io = guard_tty.quiesce_tty_for_snapshot(&thread);
         let blobs_tty = guard_tty
-            .capture_vfs_and_proc_state(&[], &[], &[1], false)
+            .capture_vfs_and_proc_state(&[], &[], &[(1, Handle::INVALID)], false)
             .expect("capture tty VFS")
             .expect("captured blobs");
         drop(tty_io);
@@ -3231,7 +3333,7 @@ mod tests {
             .expect("open guest /dev/pts/0");
         let guard_plain = fs_plain.snapshot_guard();
         let blobs_plain = guard_plain
-            .capture_vfs_and_proc_state(&[], &[], &[1], false)
+            .capture_vfs_and_proc_state(&[], &[], &[(1, Handle::INVALID)], false)
             .expect("capture plain VFS")
             .expect("captured plain blobs");
         let guest_pty_vfs =
