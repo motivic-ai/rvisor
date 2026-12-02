@@ -1,7 +1,7 @@
 //! ISA-neutral Vivid machine construction and vCPU execution loop.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::io::{Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -24,7 +24,7 @@ use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
 use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
-use crate::ram_image::{RamPiece, RegionPiece, plan_ram_pieces};
+use crate::ram_image::{RamImage, RamPiece, RegionPiece, plan_missing_ranges, plan_ram_pieces};
 use crate::serial::Serial8250;
 use crate::snapshot::{
     DecodedSnapshot, DeviceSnapshotState, MachineSnapshotConfig, RootDiskSnapshotConfig,
@@ -331,7 +331,9 @@ mod private {
     use std::sync::Mutex;
 
     use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::{Kicker, Kvm, Machine as KvmMachine, MachineArch, VmExit};
+    use rvisor_kernel_platform::{
+        Kicker, Kvm, Machine as KvmMachine, MachineArch, MissingWatch, VmExit,
+    };
 
     use crate::error::Error;
     use crate::loader::LoadedKernel;
@@ -355,6 +357,8 @@ mod private {
         // `kickers` precedes `machine` so kickers drop their `RunPage` references before `machine`.
         pub(super) kickers: Vec<Kicker>,
         pub machine: KvmMachine<A>,
+        // Dropped after `machine` (and after vCPU/device threads join) and before `mem`.
+        pub(super) _missing_watches: Vec<MissingWatch>,
         pub(super) mem: GuestMemory,
     }
 
@@ -1058,6 +1062,7 @@ fn build_unbooted<A: private::VividArch>(
 fn finish_shared<A: private::VividArch>(
     unbooted: UnbootedMachine<A>,
     cmdline: String,
+    missing_watches: Vec<rvisor_kernel_platform::MissingWatch>,
 ) -> Arc<SharedState<A>> {
     let kickers = unbooted.machine.vcpus.iter().map(|v| v.kicker()).collect();
     let total_threads = unbooted.devices.len() + unbooted.machine.vcpus.len();
@@ -1074,6 +1079,7 @@ fn finish_shared<A: private::VividArch>(
         devices: unbooted.devices,
         kickers,
         machine: unbooted.machine,
+        _missing_watches: missing_watches,
         mem: unbooted.mem,
     })
 }
@@ -1246,6 +1252,18 @@ fn restore_into_shared<A: private::VividArch>(
     Ok(())
 }
 
+fn io_error_to_platform(err: &io::Error) -> PlatformError {
+    if let Some(code) = err.raw_os_error() {
+        return PlatformError::Backend(code);
+    }
+    match err.kind() {
+        io::ErrorKind::OutOfMemory => PlatformError::OutOfMemory,
+        io::ErrorKind::InvalidInput => PlatformError::InvalidArgument,
+        io::ErrorKind::Unsupported => PlatformError::Unsupported,
+        _ => PlatformError::Backend(5), // EIO
+    }
+}
+
 /// A validated, loaded Vivid machine whose vCPUs have not yet been started.
 pub struct PreparedMachine<A: private::VividArch> {
     shared: Arc<SharedState<A>>,
@@ -1363,7 +1381,7 @@ impl<A: private::VividArch> Machine<A> {
         )?;
 
         Ok(PreparedMachine {
-            shared: finish_shared(unbooted, cmdline),
+            shared: finish_shared(unbooted, cmdline, Vec::new()),
         })
     }
 
@@ -1402,7 +1420,7 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             None,
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), Vec::new());
         restore_into_shared(&shared, &validated.decoded, Some(ram))?;
         Ok(PreparedMachine { shared })
     }
@@ -1434,7 +1452,81 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             Some(&planned),
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), Vec::new());
+        restore_into_shared(&shared, &validated.decoded, None)?;
+        Ok(PreparedMachine { shared })
+    }
+
+    /// Rebuilds an unbooted Vivid machine from `config` and `state` whose guest RAM image is only
+    /// partly resident on the host.
+    ///
+    /// Validates `config`, `state`, and `missing` before opening KVM or reserving memory, reserves
+    /// every RAM region, calls `prepare(handle)` to place resident ranges, then switches `handle`
+    /// to missing-only mode and watches `missing` via `userfaultfd` before restoring ISA and
+    /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
+    /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
+    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
+    ///
+    /// If the resolver `R` returns an error (or returns `Ok(())` without supplying the faulting
+    /// page), that page becomes inaccessible: a vCPU touching it ends the machine with
+    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], while a monitor or device thread
+    /// touching it takes `SIGSEGV`.
+    pub fn restore_partial<P, R>(
+        config: MachineConfig,
+        state: &[u8],
+        missing: &[(u64, u64)],
+        prepare: P,
+    ) -> Result<PreparedMachine<A>, Error>
+    where
+        P: FnOnce(RamImage) -> io::Result<R>,
+        R: FnMut(u64, u64) -> io::Result<()> + Send + 'static,
+    {
+        let validated = validate_restore_inputs::<A>(&config, state)?;
+        let page_size = dirty_page_bytes();
+        let planned_missing = plan_missing_ranges(&validated.regions, missing, page_size)?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let kvm_machine =
+            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            &validated.regions,
+            kvm_machine,
+            Some(&[]),
+        )?;
+
+        let region_rams = unbooted.mem.region_rams();
+        let handle = RamImage::new(&region_rams, page_size, planned_missing.merged_image_ranges)?;
+        let prepare_res = prepare(handle.clone());
+        handle.enter_missing_only();
+        let resolver = prepare_res.map_err(|err| Error::Io(err.kind()))?;
+
+        let mut watches = Vec::with_capacity(planned_missing.per_region.len());
+        if !planned_missing.per_region.is_empty() {
+            let resolver = Arc::new(Mutex::new(resolver));
+            for region_plan in planned_missing.per_region {
+                let (_, ram) =
+                    region_rams
+                        .get(region_plan.region_index)
+                        .ok_or(Error::SnapshotMalformed(
+                            "missing region index out of bounds",
+                        ))?;
+                let resolver_cb = Arc::clone(&resolver);
+                let image_base = region_plan.image_base;
+                let watch = ram
+                    .watch_missing(&region_plan.ranges, move |region_offset, len| {
+                        let image_offset = image_base + region_offset;
+                        let mut cb = lock_unpoison(&resolver_cb);
+                        (cb)(image_offset, len).map_err(|err| io_error_to_platform(&err))
+                    })
+                    .map_err(Error::Platform)?;
+                watches.push(watch);
+            }
+        }
+
+        let shared = finish_shared(unbooted, String::new(), watches);
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
     }

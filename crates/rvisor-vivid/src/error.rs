@@ -360,6 +360,13 @@ pub enum Error {
         /// Actual byte length of the backing file.
         file_len: u64,
     },
+    /// A post-prepare guest RAM placement reached outside the declared missing ranges.
+    RamPieceOutsideMissing {
+        /// Piece offset in the raw guest RAM image.
+        image_offset: u64,
+        /// Piece length in bytes.
+        len: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -606,6 +613,10 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "guest RAM image piece file range {file_offset:#x}..+{len:#x} exceeds file length {file_len:#x}"
+            ),
+            Self::RamPieceOutsideMissing { image_offset, len } => write!(
+                f,
+                "guest RAM image range {image_offset:#x}..+{len:#x} extends outside declared missing ranges"
             ),
         }
     }

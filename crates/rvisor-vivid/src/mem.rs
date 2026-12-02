@@ -88,6 +88,13 @@ impl GuestMemory {
         self.regions.len()
     }
 
+    pub(crate) fn region_rams(&self) -> Vec<(GuestAddress, Arc<GuestRam>)> {
+        self.regions
+            .iter()
+            .map(|r| (GuestAddress(r.base), Arc::clone(&r.ram)))
+            .collect()
+    }
+
     fn find_region(&self, addr: GuestAddress, len: u64) -> Result<(&Region, u64), Error> {
         let end = addr
             .0
