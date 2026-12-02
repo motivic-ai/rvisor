@@ -720,7 +720,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
         r#""cpu_millis_available":6000"#,
         r#""memory_mib_total":16384"#,
         r#""memory_mib_available":12288"#,
-        r#""active_sandboxes":1"#,
+        r#""active_jobs":1"#,
         r#""lease_term":11"#,
         r#""identity":"worker-42""#,
     ] {
