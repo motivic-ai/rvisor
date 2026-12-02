@@ -22,7 +22,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # A public repository's run is readable with no permission granted to the token.
-          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at) || started=
+          started=$(timeout 15 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at) || started=
           echo "started=$started" >> "$GITHUB_OUTPUT"
 
       - id: heartbeat
