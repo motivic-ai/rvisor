@@ -379,9 +379,10 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
     prepared.start().map_err(start_failure_from_vivid)
 }
 
-/// Creates and drops a minimum-size monitor machine before loading a kernel.
-pub fn probe_kvm() -> Result<(), Error> {
-    crate::machine::UnbootedMachine::<X86_64>::new(machine_config(MIN_RAM_BYTES, 1)).map(drop)
+/// Returns the machine view digest of a minimum-size monitor machine before loading a kernel.
+pub fn probe_kvm() -> Result<[u8; 32], Error> {
+    let machine = crate::machine::UnbootedMachine::<X86_64>::new(machine_config(MIN_RAM_BYTES, 1))?;
+    Ok(machine.view_digest())
 }
 
 fn machine_config(ram_bytes: u64, vcpus: u8) -> MachineConfig {

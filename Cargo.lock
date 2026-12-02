@@ -1433,6 +1433,7 @@ dependencies = [
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-warden-control",
+ "sha2 0.11.2",
 ]
 
 [[package]]
