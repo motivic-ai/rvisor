@@ -711,6 +711,7 @@ pub struct AckPin<'a> {
     dids: Vec<u64>,
     seqs: Vec<u64>,
     active: bool,
+    pub(crate) skipped_pinned: bool,
 }
 
 impl AckPin<'_> {
@@ -1345,8 +1346,10 @@ impl QueueObject {
         let mut seen = HashSet::with_hasher(FastBuildHasher::new());
         let mut pinned_dids = Vec::with_capacity(delivery_ids.len());
         let mut seqs = Vec::with_capacity(delivery_ids.len());
+        let mut skipped_pinned = false;
         for &did in delivery_ids {
             if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
+                skipped_pinned = true;
                 continue;
             }
             if let Some(inf) = g.in_flight.get(&did) {
@@ -1366,6 +1369,7 @@ impl QueueObject {
             dids: pinned_dids,
             seqs,
             active,
+            skipped_pinned,
         }
     }
 

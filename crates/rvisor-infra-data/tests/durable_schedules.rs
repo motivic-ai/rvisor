@@ -44,6 +44,9 @@ enum Action {
 
 #[derive(Default)]
 struct ScheduledLog {
+    hold_receipt_unresolved: AtomicBool,
+    refuse_on_barrier: AtomicBool,
+    ack_refused: AtomicBool,
     snapshot: AtomicBool,
     hold_snapshot: AtomicBool,
     snapshot_taken: AtomicBool,
@@ -105,6 +108,11 @@ thread_local! {
 
 impl rvisor_infra_data::Clock for ScheduledLog {
     fn now_ms(&self) -> u64 {
+        if thread::current().name() == Some("old-standalone-tick") {
+            self.snapshot_taken.store(true, Ordering::Release);
+            hold(&self.release_snapshot);
+        }
+
         if matches!(
             thread::current().name(),
             Some("prepared-dict-put" | "prepared-create" | "prepared-tick")
@@ -203,7 +211,32 @@ impl DataLog for ScheduledLog {
         }
         Ok((0, token))
     }
+    fn proposal_timeout(&self) -> Duration {
+        if self.hold_receipt_unresolved.load(Ordering::Acquire) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+    fn is_unresolved(&self, token: u64) -> bool {
+        self.hold_receipt_unresolved.load(Ordering::Acquire)
+            && token == i64::MAX as u64
+            && self.uncommitted.lock().unwrap().is_some()
+    }
+    fn poll_unresolved(&self, token: u64) -> rvisor_infra_data::UnresolvedSync {
+        use rvisor_infra_data::UnresolvedSync::*;
+        assert_eq!(token, i64::MAX as u64);
+        if self.ack_refused.load(Ordering::Acquire) {
+            self.uncommitted.lock().unwrap().take();
+            Lost
+        } else {
+            Pending
+        }
+    }
     fn wait_synced_index(&self, token: u64) -> Result<u64, DataError> {
+        if self.is_unresolved(token) {
+            return Err(DataError::Timeout("actor has not answered".into()));
+        }
         if token == i64::MAX as u64 {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
@@ -285,6 +318,13 @@ impl DataLog for ScheduledLog {
         self.snapshot.load(Ordering::Acquire)
     }
     fn linearize_barrier(&self) -> Result<u64, DataError> {
+        if thread::current().name() == Some("discard-during-submit") {
+            return Err(DataError::Draining("Raft stopped after commit".into()));
+        }
+        if self.refuse_on_barrier.swap(false, Ordering::AcqRel) {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.ack_refused.store(true, Ordering::Release);
+        }
         if thread::current().name() == Some("prepared-read") {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
@@ -1111,4 +1151,109 @@ fn an_open_is_not_handed_the_id_of_a_creation_that_did_not_commit() {
     // A number given out here would be given again to the next creation.
     assert!(matches!(join(opening), Err(DataError::NotLeader { .. })));
     server.shutdown();
+}
+
+#[test]
+fn a_replicated_log_without_an_actor_round_refuses_the_parked_head_barrier() {
+    let (log, _server, mut client, id) = setup_server(ObjectKind::Counter, false, false);
+    log.hold_receipt_unresolved.store(true, Ordering::Release);
+    *log.next_action.lock().unwrap() = Action::HoldCommit;
+    assert!(matches!(
+        client.counter_add(id, 1, true),
+        Err(DataError::Timeout(_))
+    ));
+    assert!(log.linearize_barrier().is_ok());
+    assert!(matches!(
+        client.counter_get(id, false),
+        Err(DataError::Timeout(_))
+    ));
+}
+
+#[test]
+fn an_ack_retry_times_out_until_the_prior_removal_releases_its_pin() {
+    let (log, _s, mut c, q) = setup_server(ObjectKind::Queue, false, false);
+    c.queue_put_batch(q, &["only"], true).unwrap();
+    let did = c.queue_get(q, "worker", 1, 0, 60_000, false).unwrap()[0].delivery_id;
+    let before = log.last_index();
+    log.hold_receipt_unresolved.store(true, Ordering::Release);
+    *log.next_action.lock().unwrap() = Action::HoldCommit;
+    assert!(matches!(
+        c.queue_ack(q, &[did], true),
+        Err(DataError::Timeout(_))
+    ));
+    log.refuse_on_barrier.store(true, Ordering::Release);
+    let first_retry = c.queue_ack(q, &[did], true);
+    assert!(log.ack_refused.load(Ordering::Acquire));
+    assert_eq!(log.last_index(), before);
+    let second_retry = c.queue_ack(q, &[did], true);
+    assert!(
+        matches!(first_retry, Err(DataError::Timeout(_))),
+        "{first_retry:?}"
+    );
+    assert_eq!(second_retry.unwrap(), 1);
+}
+
+#[test]
+fn a_stale_tick_cannot_unlink_a_current_term_put() {
+    let (log, server, mut c, _) = setup_server(ObjectKind::Dict, true, false);
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Dict, "test", 0);
+    req.ttl_ms = 10;
+    let oid = c.create_or_open(&req).unwrap().object_id;
+    let base = log.last_index();
+    log.clock_ms.store(100, Ordering::Release);
+    let svc = server.service().clone();
+    let old = thread::Builder::new()
+        .name("old-standalone-tick".into())
+        .spawn(move || svc.tick_reaper())
+        .unwrap();
+    wait_for(&log.snapshot_taken);
+    log.term.store(2, Ordering::Release);
+    assert_eq!(recover(&server), base);
+    let put = prepared_dict_put(&server, oid);
+    wait_for(&log.entered);
+    log.release_snapshot.store(true, Ordering::Release);
+    join(old);
+    let after_tick = log.last_index();
+    log.release.store(true, Ordering::Release);
+    let result = join(put);
+    let after_put = log.last_index();
+    let live = c.dict_len(oid, false);
+    recover(&server);
+    let replay = c.dict_len(oid, false);
+    server.shutdown();
+    result.unwrap();
+    assert_eq!((after_tick, after_put), (base, base + 1));
+    assert_eq!((live.unwrap(), replay.unwrap()), (1, 1));
+}
+
+#[test]
+fn a_commit_discarded_during_submission_keeps_its_unknown_status() {
+    let (log, server, client, id) = setup_server(ObjectKind::Counter, false, false);
+    drop(client);
+    let before = log.last_index();
+    *log.next_action.lock().unwrap() = Action::HoldAfterCommit;
+    let service = server.service().clone();
+    let write = thread::Builder::new()
+        .name("discard-during-submit".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(id);
+            req.write_i64(1);
+            service
+                .dispatch_frame(
+                    Opcode::CounterAdd,
+                    0,
+                    1,
+                    req.into_vec(),
+                    &mut BinWriter::new(),
+                )
+                .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    assert_eq!(log.last_index(), before + 1);
+    server.shutdown();
+    log.release.store(true, Ordering::Release);
+    let err = join(write).unwrap_err();
+    assert_eq!(err.status_code(), rvisor_infra_data::StatusCode::Timeout);
 }

@@ -2,6 +2,7 @@
 //! `rvisor-blob` spilling, group-commit WAL replay, Raft regional replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -96,9 +97,8 @@ impl Drop for AdmittedTerm {
     }
 }
 
-// Session commands are written in Raft mode; `WAL_CMD_SESSION_OPEN_FENCED` is always persisted
-// (both local WAL and Raft) so `highest_placement_epoch` survives single-node restarts and
-// Raft failovers alike.
+// Local WAL persists fenced opens and their closes so placement epochs and session
+// membership survive restart. Raft persists every session command.
 const WAL_CMD_SESSION_OPEN: u8 = 21;
 const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
 const WAL_CMD_SESSION_CLOSE: u8 = 23;
@@ -346,6 +346,7 @@ struct DurableApplyQueue {
     registry: Weak<ApplyQueues>,
     inner: Mutex<ApplyQueueInner>,
     pending_count: AtomicUsize,
+    apply_failed: AtomicBool,
     /// A slot was refused before append and slots made under its generation may remain.
     refused: AtomicBool,
     cv: Condvar,
@@ -364,6 +365,7 @@ impl DurableApplyQueue {
                 watched: false,
             }),
             pending_count: AtomicUsize::new(0),
+            apply_failed: AtomicBool::new(false),
             refused: AtomicBool::new(false),
             cv: Condvar::new(),
         })
@@ -372,6 +374,25 @@ impl DurableApplyQueue {
     #[inline]
     fn pending_count(&self) -> usize {
         self.pending_count.load(Ordering::Acquire)
+    }
+
+    fn check_apply(&self) -> Result<(), DataError> {
+        if self.apply_failed.load(Ordering::Acquire) {
+            return Err(Self::apply_error());
+        }
+        Ok(())
+    }
+
+    fn apply_error() -> DataError {
+        DataError::Timeout("object requires recovery after a durable apply panicked".into())
+    }
+
+    fn apply<R>(&self, f: impl FnOnce() -> R) -> Result<R, DataError> {
+        self.check_apply()?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| {
+            self.apply_failed.store(true, Ordering::Release);
+            Self::apply_error()
+        })
     }
 
     /// The generation a new slot is made under, and whether it has a predecessor to depend on.
@@ -393,6 +414,7 @@ impl DurableApplyQueue {
         apply: Box<dyn FnOnce() + Send>,
     ) -> Result<u64, DataError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_apply()?;
         if guard.discarded {
             return Err(DataError::Timeout(
                 "service stopped during durable admission".into(),
@@ -441,7 +463,7 @@ impl DurableApplyQueue {
             if item.status != ApplySlotStatus::Failed
                 && let Some(apply_fn) = item.apply.take()
             {
-                apply_fn();
+                let _ = self.apply(apply_fn);
             }
         }
         if drained > 0 {
@@ -549,6 +571,9 @@ impl DurableApplyQueue {
             };
             if !committed {
                 slot.apply = None;
+                if guard.waiters != 0 {
+                    self.cv.notify_all();
+                }
             }
         }
         self.drain_front(&mut guard, 0);
@@ -561,7 +586,8 @@ impl DurableApplyQueue {
             self.drain_front(&mut guard, 0);
             // Graceful shutdown lets admitted writers deliver their receipts in order. A
             // parked predecessor can outlive shutdown; final discard wakes every waiter.
-            if !guard.slots.iter().any(|s| s.order_key == order_key)
+            if self.apply_failed.load(Ordering::Acquire)
+                || !guard.slots.iter().any(|s| s.order_key == order_key)
                 || (guard.stopping
                     && guard
                         .slots
@@ -583,11 +609,11 @@ impl DurableApplyQueue {
     /// A read captures a finite tail. Only an actor round orders a parked receipt against it.
     fn wait_in_flight(&self, read_log: Option<&dyn DataLog>) -> Result<(), DataError> {
         if self.pending_count() == 0 {
-            return Ok(());
+            return self.check_apply();
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(target) = guard.slots.back().map(|s| s.order_key) else {
-            return Ok(());
+            return self.check_apply();
         };
         let mut actor_round = read_log;
         loop {
@@ -595,6 +621,7 @@ impl DurableApplyQueue {
                 return Err(DataError::Draining("service is shutting down".into()));
             }
             self.drain_front(&mut guard, 0);
+            self.check_apply()?;
             match guard.slots.front() {
                 Some(f) if f.order_key <= target && f.status == ApplySlotStatus::Parked => {
                     let Some(log) = actor_round.take() else {
@@ -611,10 +638,28 @@ impl DurableApplyQueue {
     }
 
     fn wait_empty(&self, service: &DataService) -> Result<(), DataError> {
+        self.check_apply()?;
+        self.settle(service)?;
+        self.check_apply()
+    }
+
+    fn settle(&self, service: &DataService) -> Result<(), DataError> {
         if self.pending_count() == 0 {
             return Ok(());
         }
-        let deadline = Instant::now() + service.log.proposal_timeout();
+        self.wait_until(
+            service,
+            Instant::now() + service.log.proposal_timeout(),
+            |inner| inner.slots.is_empty(),
+        )
+    }
+
+    fn wait_until(
+        &self,
+        service: &DataService,
+        deadline: Instant,
+        done: impl Fn(&ApplyQueueInner) -> bool,
+    ) -> Result<(), DataError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -624,7 +669,7 @@ impl DurableApplyQueue {
                 ));
             }
             self.drain_front(&mut guard, 0);
-            if guard.slots.is_empty() {
+            if done(&guard) {
                 return Ok(());
             }
             guard = self.wait_for_drain(
@@ -643,7 +688,7 @@ struct ApplyQueues {
     // A session can unlink an object while a writer still owns its entry. Track entry lifetime
     // independently of catalog membership for forced sync and shutdown.
     live: Mutex<HashMap<u64, Weak<ObjectEntry>>>,
-    queues: Mutex<Vec<Arc<DurableApplyQueue>>>,
+    queues: Mutex<HashMap<usize, Arc<DurableApplyQueue>>>,
 }
 
 impl ApplyQueues {
@@ -660,21 +705,23 @@ impl ApplyQueues {
         self.queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::clone(queue));
+            .insert(Arc::as_ptr(queue).addr(), Arc::clone(queue));
     }
 
     fn remove(&self, queue: &DurableApplyQueue) {
         self.queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|q| !std::ptr::eq(q.as_ref(), queue));
+            .remove(&std::ptr::from_ref(queue).addr());
     }
 
     fn queues(&self) -> Vec<Arc<DurableApplyQueue>> {
         self.queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .values()
+            .cloned()
+            .collect()
     }
 
     fn poll(&self) {
@@ -703,7 +750,7 @@ enum PipelinedEnqueue<'a, R> {
 /// Owns the reservation from insertion through handoff to the receipt waiter.
 struct ApplyReservation<'a> {
     service: &'a DataService,
-    queue: &'a Arc<DurableApplyQueue>,
+    queue: Cow<'a, Arc<DurableApplyQueue>>,
     order_key: u64,
     submitted: Option<u64>,
     armed: bool,
@@ -915,9 +962,8 @@ type StoredBatchWithWire = (
     Option<Arc<Vec<u8>>>,
 );
 
-struct PendingBurstDrain {
-    entry: Arc<ObjectEntry>,
-    wal_idx: u64,
+struct PendingBurstDrain<'a> {
+    reservation: ApplyReservation<'a>,
     sync_tok: u64,
     applied: Arc<AtomicBool>,
     slots: Vec<usize>,
@@ -1568,19 +1614,22 @@ impl DataService {
             })
     }
 
-    fn settle_catalog(&self, retire: bool) -> Result<(), DataError> {
+    fn settle_catalog(&self, replacing: bool) -> Result<(), DataError> {
         let entries = {
             // A create that checked its admitted term must finish publishing before this walk.
             let _catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             self.apply_queues.live_entries()
         };
-        let retire = retire && self.log.has_state_snapshot();
+        let retire = replacing && self.log.has_state_snapshot();
         for entry in entries {
             let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             if retire && gate.retired.is_none() {
                 gate.retired = Some(Retirement::Resynced);
             }
-            entry.pending_applies.wait_empty(self)?;
+            entry.pending_applies.settle(self)?;
+            if !replacing && gate.retired.is_none() {
+                entry.pending_applies.check_apply()?;
+            }
         }
         Ok(())
     }
@@ -2420,6 +2469,7 @@ impl DataService {
         if self.is_shutdown() {
             return Err(DataError::Draining("service is shutting down".into()));
         }
+        entry.pending_applies.check_apply()?;
         match gate.retired {
             Some(Retirement::Deleted) => {
                 return Err(DataError::NotFound(format!(
@@ -2568,6 +2618,7 @@ impl DataService {
         entry: &ObjectEntry,
         stale_ok: bool,
     ) -> Result<(), DataError> {
+        entry.pending_applies.check_apply()?;
         if self.log.is_replicated() && !stale_ok {
             entry
                 .pending_applies
@@ -2628,7 +2679,7 @@ impl DataService {
     ) -> Result<R, DataError> {
         if !self.log.is_replicated() {
             self.commit_wal_bytes(payload)?;
-            return Ok(apply(&entry.body));
+            return entry.pending_applies.apply(|| apply(&entry.body));
         }
         let target = Arc::clone(entry);
         let pending = self.enqueue_write(
@@ -2672,7 +2723,7 @@ impl DataService {
             )?;
             let mut reservation = ApplyReservation {
                 service: self,
-                queue: &entry.pending_applies,
+                queue: Cow::Borrowed(&entry.pending_applies),
                 order_key,
                 submitted: None,
                 armed: true,
@@ -2707,6 +2758,7 @@ impl DataService {
                 slot.sync_tok = sync_tok;
             } else {
                 reservation.armed = false;
+                CONFIRMED.set(true);
                 self.log.forget_unresolved(sync_tok);
                 return Err(DataError::Timeout(
                     "service stopped during submission".into(),
@@ -2731,8 +2783,10 @@ impl DataService {
             self.log.append_enqueue_prefixed(wal.prefix, wal.payload)?
         };
         if sync_tok == 0 && entry.pending_applies.pending_count() == 0 {
-            let res = apply_fn();
-            return Ok(PipelinedEnqueue::Immediate(res));
+            return entry
+                .pending_applies
+                .apply(apply_fn)
+                .map(PipelinedEnqueue::Immediate);
         }
         let result_cell = Arc::new((AtomicBool::new(false), Mutex::new(None)));
         let cell_writer = Arc::clone(&result_cell);
@@ -2748,7 +2802,7 @@ impl DataService {
         Ok(PipelinedEnqueue::Pending {
             reservation: ApplyReservation {
                 service: self,
-                queue: &entry.pending_applies,
+                queue: Cow::Borrowed(&entry.pending_applies),
                 order_key,
                 submitted: Some(sync_tok),
                 armed: true,
@@ -2801,7 +2855,11 @@ impl DataService {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .ok_or_else(|| {
-                        DataError::Timeout("service stopped before applying receipt".into())
+                        if entry.pending_applies.apply_failed.load(Ordering::Acquire) {
+                            DurableApplyQueue::apply_error()
+                        } else {
+                            DataError::Timeout("service stopped before applying receipt".into())
+                        }
                     })?;
                 Ok(out)
             }
@@ -2879,6 +2937,7 @@ impl DataService {
             }
             return Err(DataError::NotFound(format!("object {object_id} not found")));
         }
+        entry.pending_applies.check_apply()?;
         Ok(Arc::clone(entry))
     }
 
@@ -3444,7 +3503,7 @@ impl DataService {
         let headers: Vec<FrameHeader> = frames.iter().map(|f| f.hdr).collect();
         let shared_outputs: SharedBurstOutputs = Arc::new(Mutex::new(vec![None; n]));
         let mut pending_run: Vec<PreparedBurstItem> = Vec::with_capacity(n);
-        let mut pending_drains: Vec<PendingBurstDrain> = Vec::new();
+        let mut pending_drains: Vec<PendingBurstDrain<'_>> = Vec::new();
         let mut max_sync_tok = 0u64;
         let mut sync_resp_writer = BinWriter::with_capacity(1024);
 
@@ -3513,8 +3572,8 @@ impl DataService {
         out_results.reserve(n);
         for (hdr, slot) in headers.into_iter().zip(outs.iter_mut()) {
             let res = slot.take().unwrap_or_else(|| {
-                Err(DataError::InternalError(
-                    "missing durable burst response slot".into(),
+                Err(DataError::Timeout(
+                    "durable burst did not finish applying".into(),
                 ))
             });
             out_results.push((hdr, res));
@@ -3738,11 +3797,11 @@ impl DataService {
         }
     }
 
-    fn enqueue_same_object_burst_run(
-        &self,
+    fn enqueue_same_object_burst_run<'a>(
+        &'a self,
         run: Vec<PreparedBurstItem>,
         shared_outputs: &SharedBurstOutputs,
-        pending_drains: &mut Vec<PendingBurstDrain>,
+        pending_drains: &mut Vec<PendingBurstDrain<'a>>,
         max_sync_tok: &mut u64,
     ) {
         if run.is_empty() {
@@ -4101,7 +4160,15 @@ impl DataService {
         match enqueue_res {
             Ok((_last_wal_idx, sync_tok)) => {
                 if sync_tok == 0 && entry.pending_applies.pending_count() == 0 {
-                    run_apply(&entry, apply_tasks, shared_outputs);
+                    if let Err(err) = entry
+                        .pending_applies
+                        .apply(|| run_apply(&entry, apply_tasks, shared_outputs))
+                    {
+                        let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
+                        for index in slot_indices {
+                            outs[index] = Some(Err(err.clone()));
+                        }
+                    }
                     drop(_gate);
                     return;
                 }
@@ -4128,6 +4195,13 @@ impl DataService {
                         return;
                     }
                 };
+                let reservation = ApplyReservation {
+                    service: self,
+                    queue: Cow::Owned(entry.pending_applies.clone()),
+                    order_key,
+                    submitted: Some(sync_tok),
+                    armed: true,
+                };
                 if sync_tok == 0 {
                     entry
                         .pending_applies
@@ -4135,8 +4209,7 @@ impl DataService {
                 }
                 drop(_gate);
                 pending_drains.push(PendingBurstDrain {
-                    entry: Arc::clone(&entry),
-                    wal_idx: order_key,
+                    reservation,
                     sync_tok,
                     applied,
                     slots: slot_indices,
@@ -4154,7 +4227,7 @@ impl DataService {
 
     fn commit_burst_drains(
         &self,
-        pending_drains: &mut Vec<PendingBurstDrain>,
+        pending_drains: &mut Vec<PendingBurstDrain<'_>>,
         max_sync_tok: &mut u64,
         shared_outputs: &SharedBurstOutputs,
     ) {
@@ -4169,8 +4242,9 @@ impl DataService {
         let synced_opt = self.log.synced_token();
         let mut failed_slots = Vec::new();
         let mut need_wait = Vec::new();
-        for drain in pending_drains.drain(..) {
+        for mut drain in pending_drains.drain(..) {
             if drain.applied.load(Ordering::Acquire) {
+                drain.reservation.armed = false;
                 continue;
             }
             let own_err = match sync_res {
@@ -4179,29 +4253,28 @@ impl DataService {
                 }
                 _ => None,
             };
+            let reservation = &drain.reservation;
             let done = if let Some(err) = own_err {
                 failed_slots.extend(drain.slots.into_iter().map(|slot| (slot, err.clone())));
-                drain
-                    .entry
-                    .pending_applies
-                    .mark_and_drain_nonblocking(drain.wal_idx, false)
+                reservation
+                    .queue
+                    .mark_and_drain_nonblocking(reservation.order_key, false)
             } else if let Some(synced_tok) = synced_opt {
-                drain
-                    .entry
-                    .pending_applies
-                    .drain_synced(drain.wal_idx, synced_tok.max(drain.sync_tok))
+                reservation
+                    .queue
+                    .drain_synced(reservation.order_key, synced_tok.max(drain.sync_tok))
             } else {
-                drain
-                    .entry
-                    .pending_applies
-                    .mark_and_drain_nonblocking(drain.wal_idx, true)
+                reservation
+                    .queue
+                    .mark_and_drain_nonblocking(reservation.order_key, true)
             };
+            drain.reservation.armed = false;
             if !done && !drain.applied.load(Ordering::Acquire) {
-                need_wait.push((drain.entry, drain.wal_idx));
+                need_wait.push(drain.reservation);
             }
         }
-        for (entry, wal_idx) in need_wait {
-            entry.pending_applies.wait_drained(wal_idx);
+        for reservation in need_wait {
+            reservation.queue.wait_drained(reservation.order_key);
         }
         if !failed_slots.is_empty() {
             let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
@@ -4460,29 +4533,67 @@ impl DataService {
     /// Close `session_id` and delete its ephemeral objects. In Raft mode one replicated
     /// `WAL_CMD_SESSION_CLOSE` covers the objects too.
     fn close_session(&self, session_id: u64) -> Result<u32, DataError> {
-        let replicated = self.log.is_replicated();
-        if replicated {
-            let open = self
+        if self.log.is_replicated() {
+            if !self
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(session_id);
-            if !open {
+                .contains(session_id)
+            {
                 return Ok(0);
             }
-            let mut w = BinWriter::with_capacity(16);
-            w.write_u8(WAL_CMD_SESSION_CLOSE);
-            w.write_u64(session_id);
-            self.commit_wal_bytes(w.as_slice())?;
+            self.log_session_close(session_id)?;
+            return Ok(self.remove_session_objects(session_id).len() as u32);
         }
-        let removed = self.remove_session_objects(session_id);
-        let reaped = removed.len() as u32;
-        if !replicated {
-            for e in &removed {
-                self.persist_delete_if_logged(e)?;
+
+        let mut reaped = 0;
+        let close_error = |removed, err| {
+            if removed == 0 {
+                err
+            } else {
+                DataError::Timeout(format!(
+                    "session close removed {removed} objects before failing: {err}"
+                ))
+            }
+        };
+        loop {
+            let ids: Vec<_> = {
+                let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = sessions.get(session_id) else {
+                    return Ok(reaped);
+                };
+                if session.ephemeral_objects.is_empty() {
+                    if session.fencing.is_some() {
+                        self.log_session_close(session_id)
+                            .map_err(|err| close_error(reaped, err))?;
+                    }
+                    let (_, locks) = sessions.close_with_locks(session_id);
+                    drop(sessions);
+                    self.release_session_locks(locks, self.clock.now_ms());
+                    return Ok(reaped);
+                }
+                session.ephemeral_objects.iter().copied().collect()
+            };
+            for id in ids {
+                if let Ok(entry) = self.lookup_object_unchecked(id) {
+                    self.persist_delete_if_logged(&entry)
+                        .map_err(|err| close_error(reaped, err))?;
+                    reaped += u32::from(self.unlink_object(&entry));
+                } else {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .detach_ephemeral(session_id, id);
+                }
             }
         }
-        Ok(reaped)
+    }
+
+    fn log_session_close(&self, session_id: u64) -> Result<(), DataError> {
+        let mut w = BinWriter::with_capacity(16);
+        w.write_u8(WAL_CMD_SESSION_CLOSE);
+        w.write_u64(session_id);
+        self.commit_wal_bytes(w.as_slice()).map(drop)
     }
 
     fn remove_session_objects(&self, session_id: u64) -> Vec<Arc<ObjectEntry>> {
@@ -4826,10 +4937,16 @@ impl DataService {
             self.persist_delete_if_logged(&entry)?;
         }
 
+        out.write_u8(u8::from(self.unlink_object(&entry)));
+        Ok(())
+    }
+
+    fn unlink_object(&self, entry: &Arc<ObjectEntry>) -> bool {
+        let object_id = entry.meta.object_id;
         let removed = {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if let Some(cur) = cat.by_id.get(&object_id)
-                && Arc::ptr_eq(cur, &entry)
+                && Arc::ptr_eq(cur, entry)
             {
                 let e = cat.by_id.remove(&object_id).unwrap();
                 if !e.meta.ephemeral {
@@ -4849,11 +4966,10 @@ impl DataService {
         if let Some(e) = removed {
             self.reaper.retire(&e);
             e.close_and_wake();
-            out.write_u8(1);
+            true
         } else {
-            out.write_u8(0);
+            false
         }
-        Ok(())
     }
 
     fn handle_blob_roots(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
@@ -5783,60 +5899,54 @@ impl DataService {
         };
         let durable = durable_flag || entry.meta.durable_default;
         let acked = if durable {
-            let mut waited_pinned = false;
+            let mut deadline = None;
             loop {
-                let (maybe_enqueued, any_pinned) = {
-                    let gate = self.durable_gate(&entry)?;
-                    let ack_pin = queue.peek_ack_seqs(&dids);
-                    if !ack_pin.is_empty() {
-                        let acked_seqs = ack_pin.seqs();
-                        let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
-                        w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
-                        w.write_u64(object_id);
-                        w.write_u32(acked_seqs.len() as u32);
-                        for &s in acked_seqs {
-                            w.write_u64(s);
-                        }
-                        let expire_seqs = queue.try_claim_pending_expired_seqs(
-                            piggyback_expiry_limit(w.as_slice().len()),
-                            acked_seqs,
-                        );
-                        let expire_guard = (!expire_seqs.is_empty()).then(|| {
-                            OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs.clone())
-                        });
-                        let owned_pin =
-                            OwnedAckPin::new(Arc::clone(&entry), ack_pin.into_dids_and_seqs());
-                        let apply_fn = move || {
-                            if let Some(eg) = expire_guard {
-                                eg.commit();
-                            }
-                            owned_pin.commit()
-                        };
-                        let record = queue_wal_with_expiry(w.into_vec(), &expire_seqs);
-                        let enqueued = self.enqueue_pipelined_under_gate(
-                            &entry,
-                            gate,
-                            PipelinedWalPayload {
-                                prefix: &[],
-                                payload: &record,
-                            },
-                            apply_fn,
-                        )?;
-                        (Some(enqueued), false)
-                    } else {
-                        let pinned = !waited_pinned && queue.has_any_pinned_ack(&dids);
-                        (None, pinned)
+                let gate = self.durable_gate(&entry)?;
+                let ack_pin = queue.peek_ack_seqs(&dids);
+                if ack_pin.is_empty() {
+                    if !ack_pin.skipped_pinned {
+                        break 0;
                     }
-                };
-                if let Some(enqueued) = maybe_enqueued {
-                    break self.finish_pipelined_commit(&entry, enqueued)?;
-                }
-                if any_pinned {
-                    waited_pinned = true;
-                    entry.pending_applies.wait_in_flight(None)?;
+                    let deadline = *deadline
+                        .get_or_insert_with(|| Instant::now() + self.log.proposal_timeout());
+                    drop(gate);
+                    entry.pending_applies.wait_until(self, deadline, |inner| {
+                        inner.slots.is_empty() || !queue.has_any_pinned_ack(&dids)
+                    })?;
                     continue;
                 }
-                break 0;
+                let acked_seqs = ack_pin.seqs();
+                let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
+                w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
+                w.write_u64(object_id);
+                w.write_u32(acked_seqs.len() as u32);
+                for &s in acked_seqs {
+                    w.write_u64(s);
+                }
+                let expire_seqs = queue.try_claim_pending_expired_seqs(
+                    piggyback_expiry_limit(w.as_slice().len()),
+                    acked_seqs,
+                );
+                let expire_guard = (!expire_seqs.is_empty())
+                    .then(|| OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs.clone()));
+                let owned_pin = OwnedAckPin::new(Arc::clone(&entry), ack_pin.into_dids_and_seqs());
+                let apply_fn = move || {
+                    if let Some(eg) = expire_guard {
+                        eg.commit();
+                    }
+                    owned_pin.commit()
+                };
+                let record = queue_wal_with_expiry(w.into_vec(), &expire_seqs);
+                let enqueued = self.enqueue_pipelined_under_gate(
+                    &entry,
+                    gate,
+                    PipelinedWalPayload {
+                        prefix: &[],
+                        payload: &record,
+                    },
+                    apply_fn,
+                )?;
+                break self.finish_pipelined_commit(&entry, enqueued)?;
             }
         } else {
             queue.ack(&dids).0
@@ -8758,7 +8868,7 @@ mod tests {
     use std::net::TcpStream;
     use std::path::{Path, PathBuf};
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl Drop for TempDir {
         fn drop(&mut self) {
@@ -8766,7 +8876,7 @@ mod tests {
         }
     }
 
-    fn fresh_dir(tag: &str) -> TempDir {
+    pub(super) fn fresh_dir(tag: &str) -> TempDir {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =

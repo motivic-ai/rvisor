@@ -591,7 +591,9 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&sync_token)
-            .ok_or_else(|| DataError::Io(format!("unknown Raft sync token {sync_token}")))?;
+            .ok_or_else(|| {
+                DataError::Timeout(format!("no receipt for Raft sync token {sync_token}"))
+            })?;
         let receipts = match pending.wait_or_keep() {
             Ok(res) => res.map_err(|e| self.map_propose_error(e))?,
             Err(kept) => {

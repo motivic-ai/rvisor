@@ -123,6 +123,11 @@ pub trait DataLog: Send + Sync {
 
     /// Order a read with the actor's delivery of proposal receipts.
     fn actor_read_index(&self) -> Result<u64, DataError> {
+        if self.is_replicated() {
+            return Err(DataError::Timeout(
+                "log cannot order a read with a parked receipt".into(),
+            ));
+        }
         self.linearize_barrier()
     }
 

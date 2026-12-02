@@ -43,7 +43,7 @@ impl DataLog for DelayedReceipt {
         self.log.linearize_barrier()
     }
     fn actor_read_index(&self) -> Result<u64, DataError> {
-        let index = self.log.read_index()?;
+        let index = self.log.actor_read_index()?;
         self.hold.store(false, Ordering::Release);
         Ok(index)
     }
@@ -75,7 +75,17 @@ impl DataLog for DelayedReceipt {
 
 #[test]
 fn parked_write_read_sees_a_put_already_applied_on_a_follower() {
-    let (cl, leader, followers) = cluster_with_short_write_wait("parked-read");
+    let cl = RaftDataCluster::start_3node_configured(
+        "parked-read",
+        WalDurability::InMemory,
+        1000,
+        |cfg| {
+            cfg.default_timeout = Duration::from_millis(300);
+            cfg.lease_reads = true;
+        },
+    );
+    let leader = cl.wait_for_leader(Duration::from_secs(10), None).unwrap();
+    let followers: Vec<_> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
     let adapter = Arc::new(DelayedReceipt {
         log: cl.replicas[&leader].raft_log.clone(),
         hold: AtomicBool::new(true),
@@ -110,6 +120,16 @@ fn parked_write_read_sees_a_put_already_applied_on_a_follower() {
     let visible = observer.queue_peek(q, None, 10, 64, true).unwrap().entries;
     assert_eq!(visible.len(), 2);
     assert!(adapter.hold.load(Ordering::Acquire));
+    // With a live lease the first barrier succeeds in isolation. The parked head
+    // needs a fresh quorum response before the fixture may release its receipt.
+    set_partitioned(&cl, &followers, true);
+    assert!(adapter.log.has_lease());
+    assert!(matches!(
+        client.queue_peek(q, None, 10, 64, false),
+        Err(DataError::Timeout(_))
+    ));
+    assert!(adapter.hold.load(Ordering::Acquire));
+    set_partitioned(&cl, &followers, false);
     let seen = client.queue_peek(q, None, 10, 64, false).unwrap().entries;
     let messages = |entries: Vec<rvisor_infra_data::QueuePeekEntry>| {
         entries
