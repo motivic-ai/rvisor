@@ -10,11 +10,17 @@
 //!
 //! Every child and background thread is reaped by an RAII guard; every listener binds `127.0.0.1:0`.
 
+#[path = "support/router_process.rs"]
+mod router_process;
 mod support;
+use router_process::{
+    ChildGuard, assert_key_absent, command_output, mentions_flag, router_command,
+};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -43,15 +49,9 @@ impl<T> Drop for JoinGuard<T> {
 }
 
 struct RouterChild {
-    child: Child,
+    child: ChildGuard,
     _reserved_ports: Vec<DeadPort>,
-}
-
-impl Drop for RouterChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    _logs: support::temp_dir::TempDir,
 }
 
 /// A loopback TCP port reserved for the lifetime of this guard without calling `listen()`, so
@@ -92,28 +92,41 @@ fn base_args(backend: SocketAddr) -> Vec<String> {
 }
 
 fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) {
+    let tmp = support::temp_dir::TempDir::new();
+    let log = tmp.0.join("router.log");
+    let file = File::create(&log).unwrap();
     let mut child = RouterChild {
-        child: Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn service-router"),
+        child: ChildGuard(
+            router_command()
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(file.try_clone().unwrap())
+                .stdout(file)
+                .spawn()
+                .expect("spawn service-router"),
+        ),
         _reserved_ports: Vec::new(),
+        _logs: tmp,
     };
-    let stdout = child.child.stdout.take().unwrap();
-    let stderr = child.child.stderr.take().unwrap();
-    let mut line = String::new();
-    let n = BufReader::new(stdout)
-        .read_line(&mut line)
-        .expect("ready line");
-    if n == 0 {
-        let mut err_buf = String::new();
-        let _ = BufReader::new(stderr).read_to_string(&mut err_buf);
-        let status = child.child.try_wait().ok().flatten();
-        panic!("service-router exited before ready (status={status:?}): {err_buf}");
-    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let line = loop {
+        let output = fs::read_to_string(&log).unwrap();
+        if let Some(line) = output
+            .split_inclusive('\n')
+            .find(|line| line.ends_with('\n') && line.contains("service-router ready "))
+        {
+            break line.to_owned();
+        }
+        assert!(
+            child.child.0.try_wait().unwrap().is_none(),
+            "service-router exited before ready: {output}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for service-router ready: {output}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
     let addr = line
         .split_whitespace()
         .find_map(|w| w.strip_prefix("listen="))
@@ -524,11 +537,7 @@ fn cli_router_refuses_contradictory_auth_flags() {
             base_args_no_backend()
         };
         args.extend(extra.iter().map(|s| s.to_string()));
-        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run service-router");
+        let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
         assert!(!out.status.success(), "{extra:?} must refuse to start");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.contains("ready"), "{extra:?} started: {stdout}");
@@ -546,11 +555,7 @@ fn cli_router_refuses_backend_with_api_host_check() {
             .into_iter()
             .map(str::to_owned),
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run service-router");
+    let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
     assert!(
         !out.status.success(),
         "--backend with --api-host-check must refuse to start"
@@ -559,7 +564,7 @@ fn cli_router_refuses_backend_with_api_host_check() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
     assert!(
-        stderr.contains("--backend") && stderr.contains("--api-host-check"),
+        mentions_flag(&stderr, "--backend") && mentions_flag(&stderr, "--api-host-check"),
         "stderr must name --backend and --api-host-check, got: {stderr}"
     );
 }
@@ -627,11 +632,7 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
             base_args_no_backend()
         };
         args.extend(extra.iter().map(|s| s.to_string()));
-        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run service-router");
+        let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
         assert!(!out.status.success(), "{extra:?} must refuse to start");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -688,11 +689,7 @@ fn cli_router_validates_load_report_ms_range() {
             .into_iter()
             .map(str::to_owned),
         );
-        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run service-router");
+        let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
         assert!(
             !out.status.success(),
             "--load-report-ms {bad} must refuse to start"
@@ -701,7 +698,7 @@ fn cli_router_validates_load_report_ms_range() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
         assert!(
-            stderr.contains("--load-report-ms") && stderr.contains("1000..=20000"),
+            mentions_flag(&stderr, "--load-report-ms") && stderr.contains("1000..=20000"),
             "--load-report-ms {bad} stderr must name flag and its range, got: {stderr}"
         );
     }
@@ -739,11 +736,7 @@ fn cli_router_scale_from_zero_requires_api_host_check() {
             .into_iter()
             .map(str::to_owned),
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run service-router");
+    let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
     assert!(
         !out.status.success(),
         "--api --scale-from-zero without --api-host-check must fail"
@@ -752,7 +745,7 @@ fn cli_router_scale_from_zero_requires_api_host_check() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
     assert!(
-        stderr.contains("--api-host-check"),
+        mentions_flag(&stderr, "--api-host-check"),
         "stderr must name --api-host-check, got: {stderr}"
     );
 }
@@ -1243,19 +1236,84 @@ fn cli_router_refuses_tun_without_an_api_credential() {
     assert_tun_refused(&args[..6], "--api-token", &secret);
 }
 
+fn run_cli<'a>(args: impl IntoIterator<Item = &'a str>) -> Output {
+    command_output(
+        router_command()
+            .args(["service-router", "--run-ms", "0"])
+            .args(args),
+        Duration::from_secs(10),
+    )
+    .unwrap()
+}
+
 fn assert_tun_refused(args: &[(&str, &str)], flag: &str, secret: &str) {
-    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-        .args(["service-router", "--run-ms", "0"])
-        .args(args.iter().flat_map(|&(k, v)| [k, v]))
-        .output()
-        .unwrap();
+    check_refusal(
+        run_cli(args.iter().flat_map(|&(k, v)| [k, v])),
+        flag,
+        secret,
+    );
+}
+
+fn check_refusal(out: Output, flag: &str, secret: &str) -> String {
     let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-    assert!(!output.contains(secret), "key in service-router output");
+    assert_key_absent(&output, secret);
     assert!(
         !out.status.success() && !output.contains("ready"),
         "{output}"
     );
-    assert!(output.contains(flag), "missing {flag} in {output}");
+    assert!(mentions_flag(&output, flag), "missing {flag} in {output}");
+    output
+}
+
+#[test]
+fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    std::fs::write(&path, &secret).unwrap();
+    let mut options = tun_args(path.to_str().unwrap());
+    let device = format!("rt{:x}", std::process::id());
+    options[0].1 = &device;
+    for (token, flag) in [
+        (&["--api-token="][..], "--api-token"),
+        (&["--router-token", " "], "--router-token"),
+        (&["--router-token", "two words"], "--router-token"),
+        (&["--router-token", "bad\x7fvalue"], "--router-token"),
+        (&["--router-token", "--invalid"], "--router-token"),
+        (&["--router-token"], "--router-token"),
+    ] {
+        let args = token
+            .iter()
+            .copied()
+            .chain(options[..6].iter().flat_map(|&(k, v)| [k, v]));
+        let output = check_refusal(run_cli(args), flag, &secret);
+        if let Some(value) = token.get(1).filter(|value| !value.trim().is_empty()) {
+            assert!(!output.contains(value), "credential value in diagnostic");
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            !tappers::Interface::new(&device).unwrap().exists().unwrap(),
+            "credential refusal left a TUN device"
+        );
+    }
+}
+
+#[test]
+fn cli_router_accepts_tun_as_service_id() {
+    for args in [&["--service-id", "--tun"][..], &["--service-id=--tun"]] {
+        let out = run_cli(args.iter().copied());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let line = stdout.trim_end();
+        assert!(line.starts_with(
+            "rvisor-infra-edge service-router ready service_id=--tun listen=127.0.0.1:"
+        ));
+        assert!(line.ends_with(" policy=least-in-flight backends=0"));
+    }
 }
 
 #[test]

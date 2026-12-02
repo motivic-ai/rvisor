@@ -569,6 +569,9 @@ fn explicit_null_absent_member_fields_accepted() {
 // ===========================================================================
 
 #[cfg(target_os = "linux")]
+#[path = "support/router_process.rs"]
+mod router_process;
+#[cfg(target_os = "linux")]
 mod support;
 
 #[cfg(target_os = "linux")]
@@ -577,7 +580,7 @@ mod linux_e2e {
     use std::io::{Read, Write};
     use std::net::{Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
@@ -614,6 +617,9 @@ mod linux_e2e {
         UpstreamResolver, WardenShmNicHandle,
     };
 
+    use super::router_process::{
+        ChildGuard, assert_key_absent, command_output, mentions_flag, router_command,
+    };
     use super::{MockApiServer, MockHttpResponse, replica_pool_lookup_json};
 
     const IN_NETNS_ENV: &str = "RVISOR_SERVICE_ROUTER_SANDBOX_MEMBER_IN_NETNS";
@@ -626,35 +632,6 @@ mod linux_e2e {
     const SERVICE_ID: &str = "svc-sandbox-port";
     const SERVICE_HOST: &str = "sandbox.apps.rvisor.test";
     const LINUX_EAGAIN: i32 = 11;
-
-    struct ChildGuard {
-        child: Option<Child>,
-    }
-
-    impl ChildGuard {
-        fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
-            let child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            Ok(Self { child: Some(child) })
-        }
-
-        fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
-            let child = self.child.take().expect("child present");
-            child.wait_with_output()
-        }
-    }
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-    }
 
     struct ThreadGuard<T> {
         stop: Arc<AtomicBool>,
@@ -688,26 +665,27 @@ mod linux_e2e {
         }
     }
 
-    fn unshare_available() -> bool {
-        let ok = Command::new("unshare")
-            .args(["-Urn", "--", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        ok && Path::new("/dev/net/tun").exists()
+    fn netns_unavailable() -> Option<&'static str> {
+        if !command_output(
+            Command::new("unshare").args(["-Urn", "--", "true"]),
+            Duration::from_secs(5),
+        )
+        .is_ok_and(|out| out.status.success())
+        {
+            Some("unshare -Urn")
+        } else if !Path::new("/dev/net/tun").exists() {
+            Some("/dev/net/tun")
+        } else {
+            None
+        }
     }
 
     fn run_cmd(prog: &str, args: &[&str]) {
-        let status = Command::new(prog)
-            .args(args)
-            .status()
-            .unwrap_or_else(|e| panic!("run `{prog} {}`: {e}", args.join(" ")));
+        let out = command_output(Command::new(prog).args(args), Duration::from_secs(5)).unwrap();
         assert!(
-            status.success(),
-            "`{prog} {}` failed: {status}",
-            args.join(" ")
+            out.status.success(),
+            "{prog} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 
@@ -718,10 +696,12 @@ mod linux_e2e {
             return;
         }
 
-        if !unshare_available() {
-            eprintln!(
-                "SKIP {test_name}: unprivileged `unshare -Urn` or `/dev/net/tun` unavailable in this environment"
+        if let Some(missing) = netns_unavailable() {
+            assert!(
+                std::env::var("RVISOR_REQUIRE_EDGE_NETNS").as_deref() != Ok("1"),
+                "{test_name} requires {missing}, which is unavailable"
             );
+            eprintln!("SKIP {test_name}: {missing} unavailable");
             return;
         }
 
@@ -732,22 +712,17 @@ mod linux_e2e {
             .args(["--exact", test_name, "--nocapture"])
             .env(IN_NETNS_ENV, "1");
 
-        let guard = ChildGuard::spawn(&mut cmd).expect("spawn unshare child");
-        let output = guard
-            .wait_with_output()
-            .expect("wait for unshare child test");
+        let output =
+            command_output(&mut cmd, Duration::from_secs(60)).expect("wait for unshare child test");
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stdout.is_empty() {
-            print!("{stdout}");
-        }
-        if !output.status.success() {
-            panic!(
-                "unshare -Urn child failed for {test_name} (status={:?}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
-                output.status
-            );
-        }
+        print!("{stdout}");
+        assert!(
+            output.status.success(),
+            "unshare -Urn child failed for {test_name} ({}): {stderr}",
+            output.status
+        );
     }
 
     #[inline]
@@ -818,7 +793,12 @@ mod linux_e2e {
             sent
         }
 
-        fn pump_rx(&mut self, max_frames: usize) -> usize {
+        fn pump_rx(
+            &mut self,
+            max_frames: usize,
+            watched: Option<&[u8]>,
+            seen: &AtomicBool,
+        ) -> usize {
             let mut raw_batch = Vec::with_capacity(max_frames.min(64));
             for _ in 0..max_frames {
                 match self.warden_nic.try_recv() {
@@ -835,6 +815,9 @@ mod linux_e2e {
             for frame in raw_batch {
                 if frame.header.flags.contains(NicFrameFlags::CONTROL_ENDPOINT) {
                     continue;
+                }
+                if Some(frame.payload.as_slice()) == watched {
+                    seen.store(true, Ordering::Release);
                 }
                 let meta = switch_frame_to_net_meta(&frame);
                 data_frames.push((meta, frame.payload));
@@ -900,18 +883,20 @@ mod linux_e2e {
         sw: Arc<Switch>,
         egress_capture: Arc<CaptureEgressSink>,
         port: u16,
+        probe_seen: Arc<AtomicBool>,
         sandbox_thread: ThreadGuard<(usize, usize)>,
     }
 
     fn start_sandbox(
-        edge_addr: SocketAddr,
+        authenticated_edges: &[SocketAddr],
         transport: Arc<UdpTunnelTransport>,
         intra_key: [u8; 32],
+        watched_packet: Option<Vec<u8>>,
     ) -> Sandbox {
         let egress_capture = Arc::new(CaptureEgressSink::new());
         let mut sw_cfg = SwitchConfig::new(WORKER, REGION, [0x5Au8; 32], [0xC3u8; 32]);
         sw_cfg.tunnel_crypto.intra_region_key = Some(intra_key);
-        sw_cfg.authenticated_edges.insert(edge_addr);
+        sw_cfg.authenticated_edges.extend(authenticated_edges);
         let sw = Arc::new(
             Switch::new(
                 sw_cfg,
@@ -967,6 +952,8 @@ mod linux_e2e {
         let sw_bg = Arc::clone(&sw);
         let stop_bg = Arc::clone(&stop_sandbox);
 
+        let probe_seen = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&probe_seen);
         let sandbox_thread = ThreadGuard::new(
             Arc::clone(&stop_sandbox),
             thread::spawn(move || {
@@ -981,7 +968,7 @@ mod linux_e2e {
                     let mut work = 0usize;
                     work += node.pump_tx();
                     work += sw_bg.poll_once();
-                    work += node.pump_rx(64);
+                    work += node.pump_rx(64, watched_packet.as_deref(), &seen);
 
                     loop {
                         match node.stack.tcp_accept(listen_sock) {
@@ -1118,6 +1105,7 @@ mod linux_e2e {
             egress_capture,
             port,
             sandbox_thread,
+            probe_seen,
         }
     }
 
@@ -1177,7 +1165,8 @@ mod linux_e2e {
                     egress_capture,
                     port,
                     sandbox_thread,
-                } = start_sandbox(edge.tunnel_addr(), transport, intra_key);
+                    ..
+                } = start_sandbox(&[edge.tunnel_addr()], transport, intra_key, None);
 
                 edge_dir.set_location(
                     JOB,
@@ -1362,23 +1351,10 @@ mod linux_e2e {
             },
         );
     }
-    fn signed_echo(job: JobId, from: Ipv6Addr, to: Ipv6Addr, seq: u16, key: &[u8; 32]) -> Vec<u8> {
+    fn signed_frame(job: JobId, packet: &[u8], key: &[u8; 32]) -> Vec<u8> {
         use rvisor_infra_edge::tunnel::{
             TunnelFlags, TunnelHeader, encode_intra_region_frame_into,
         };
-        use rvisor_kernel_net::wire::icmp::build_icmp_echo_vec;
-
-        let packet = build_icmp_echo_vec(
-            &IpAddrBytes::from_v6(from),
-            &IpAddrBytes::from_v6(to),
-            false,
-            1,
-            seq,
-            0,
-            64,
-            b"edge probe",
-            ChecksumMode::Software,
-        );
         let header = TunnelHeader::data(
             job,
             NETWORK,
@@ -1389,40 +1365,83 @@ mod linux_e2e {
             packet.len() as u32,
         );
         let mut frame = Vec::new();
-        encode_intra_region_frame_into(&header, &packet, Some(key), &mut frame).unwrap();
+        encode_intra_region_frame_into(&header, packet, Some(key), &mut frame).unwrap();
         frame
     }
 
     fn check_edge_mac(probe: &UdpSocket, edge: SocketAddr, job: JobId, key: &[u8; 32]) {
         use rvisor_infra_edge::tunnel::decode_intra_region_frame;
-        use rvisor_kernel_net::wire::icmp::parse_ip_icmp;
-
+        use rvisor_kernel_net::wire::tcp::parse_ip_tcp;
+        use rvisor_worker_switch::{build_ipv6_tcp_packet, tcp_flags};
+        // Linux answers an ACK to a listening port with a RST whose sequence is the ACK number.
+        let listener = std::net::TcpListener::bind((EDGE_INGRESS_IP, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
         let ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job);
-        probe
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut buf = [0; 2048];
-        probe
-            .send_to(&signed_echo(job, ip, EDGE_INGRESS_IP, 1, key), edge)
-            .unwrap();
-        let (n, peer) = probe.recv_from(&mut buf).expect("authenticated echo reply");
-        assert_eq!(peer, edge);
-        let (hdr, packet) = decode_intra_region_frame(&buf[..n], Some(key)).unwrap();
-        assert_eq!(hdr.job_id, job);
-        let echo = parse_ip_icmp(packet, ChecksumMode::Software).unwrap();
-        assert!(echo.is_echo_reply());
-        assert_eq!(echo.echo_seq(), 1);
-
-        let mut forged = signed_echo(job, ip, EDGE_INGRESS_IP, 2, key);
+        let src_port = probe.local_addr().unwrap().port();
+        let ack_frame = |marker| {
+            signed_frame(
+                job,
+                &build_ipv6_tcp_packet(
+                    ip,
+                    EDGE_INGRESS_IP,
+                    src_port,
+                    port,
+                    1,
+                    marker,
+                    tcp_flags::ACK,
+                    1024,
+                    &[],
+                ),
+                key,
+            )
+        };
+        let got_reset = |marker, timeout| {
+            let deadline = Instant::now() + timeout;
+            let mut buf = [0; 2048];
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                probe
+                    .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                    .unwrap();
+                match probe.recv_from(&mut buf) {
+                    Ok((n, peer)) if peer == edge => {
+                        let (hdr, inner) = decode_intra_region_frame(&buf[..n], Some(key)).unwrap();
+                        if hdr.job_id == job
+                            && parse_ip_tcp(inner, ChecksumMode::Software).is_some_and(|tcp| {
+                                tcp.src_ip == IpAddrBytes::from_v6(EDGE_INGRESS_IP)
+                                    && tcp.dst_ip == IpAddrBytes::from_v6(ip)
+                                    && tcp.src_port == port
+                                    && tcp.dst_port == src_port
+                                    && tcp.flags & tcp_flags::RST != 0
+                                    && tcp.seq == marker
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => panic!("receive edge probe response: {e}"),
+                }
+            }
+            false
+        };
+        probe.send_to(&ack_frame(0xabc001), edge).unwrap();
+        assert!(
+            got_reset(0xabc001, Duration::from_secs(3)),
+            "missing tagged reset from edge for signed ACK"
+        );
+        let mut forged = ack_frame(0xabc002);
         *forged.last_mut().unwrap() ^= 1;
         probe.send_to(&forged, edge).unwrap();
-        probe
-            .set_read_timeout(Some(Duration::from_millis(150)))
-            .unwrap();
         assert!(
-            matches!(probe.recv_from(&mut buf), Err(e) if matches!(e.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
-            "reply to forged echo"
+            !got_reset(0xabc002, Duration::from_secs(1)),
+            "waited for the edge host's reset for the bad-MAC ACK and received it"
         );
     }
 
@@ -1445,15 +1464,13 @@ mod linux_e2e {
                 build.arg("--release");
             }
             assert!(
-                ChildGuard::spawn(&mut build)
-                    .unwrap()
-                    .wait_with_output()
+                command_output(&mut build, Duration::from_secs(50))
                     .unwrap()
                     .status
                     .success()
             );
         }
-        let mut cmd = Command::new(bin);
+        let mut cmd = router_command();
         cmd.arg("service-router");
         cmd
     }
@@ -1549,26 +1566,18 @@ mod linux_e2e {
 
                 let file = fs::File::create(&log).unwrap();
                 let bind = "127.0.0.1:0".parse().unwrap();
-                let mut guard = ChildGuard {
-                    child: Some(
-                        command("edge0", bind, "10000")
-                            .stdin(Stdio::null())
-                            .stderr(file.try_clone().unwrap())
-                            .stdout(file)
-                            .spawn()
-                            .unwrap(),
-                    ),
-                };
-                let child = guard.child.as_mut().unwrap();
+                let mut guard = ChildGuard(
+                    command("edge0", bind, "10000")
+                        .stdin(Stdio::null())
+                        .stderr(file.try_clone().unwrap())
+                        .stdout(file)
+                        .spawn()
+                        .unwrap(),
+                );
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let (listener, tunnel) = loop {
                     let output = fs::read_to_string(&log).unwrap();
-                    assert!(
-                        !output
-                            .to_ascii_lowercase()
-                            .contains(&secret.to_ascii_lowercase()),
-                        "key in startup output"
-                    );
+                    assert_key_absent(&output, &secret);
                     if let Some(line) = output
                         .lines()
                         .find(|line| line.contains("service-router ready "))
@@ -1584,7 +1593,7 @@ mod linux_e2e {
                         break (address("listen="), address("tunnel="));
                     }
                     assert!(
-                        child.try_wait().unwrap().is_none(),
+                        guard.0.try_wait().unwrap().is_none(),
                         "exited before ready: {output}"
                     );
                     assert!(Instant::now() < deadline, "timed out waiting for ready");
@@ -1595,29 +1604,21 @@ mod linux_e2e {
                 for (name, addr, flag) in
                     [("edge0", bind, "--tun"), ("edge1", tunnel, "--tunnel-bind")]
                 {
-                    let out = ChildGuard::spawn(&mut command(name, addr, "0"))
-                        .unwrap()
-                        .wait_with_output()
+                    let out = command_output(&mut command(name, addr, "0"), Duration::from_secs(5))
                         .unwrap();
                     let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-                    assert!(
-                        !output
-                            .to_ascii_lowercase()
-                            .contains(&secret.to_ascii_lowercase()),
-                        "key in failure output"
-                    );
+                    assert_key_absent(&output, &secret);
                     assert!(
                         !out.status.success()
                             && !output.contains("service-router ready ")
-                            && output.contains(flag),
+                            && mentions_flag(&output, flag),
                         "{output}"
                     );
                 }
-                let addrs = ChildGuard::spawn(
+                let addrs = command_output(
                     Command::new("ip").args(["-6", "-o", "addr", "show", "dev", "edge0"]),
+                    Duration::from_secs(5),
                 )
-                .unwrap()
-                .wait_with_output()
                 .unwrap();
                 assert!(addrs.status.success());
                 let cidr = format!("{EDGE_INGRESS_IP}/128");
@@ -1639,7 +1640,20 @@ mod linux_e2e {
                         &EDGE_INGRESS_IP.to_string(),
                     ],
                 );
-                let sandbox = start_sandbox(tunnel, transport, key);
+                let unlisted = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let unlisted_packet = rvisor_kernel_net::wire::icmp::build_icmp_echo_vec(
+                    &IpAddrBytes::from_v6(EDGE_INGRESS_IP),
+                    &IpAddrBytes::from_v6(derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, JOB)),
+                    false,
+                    unlisted.local_addr().unwrap().port(),
+                    0x1234,
+                    0,
+                    64,
+                    b"unlisted edge probe",
+                    ChecksumMode::Software,
+                );
+                let unlisted_frame = signed_frame(JOB, &unlisted_packet, &key);
+                let sandbox = start_sandbox(&[tunnel], transport, key, Some(unlisted_packet));
                 member_port.set(sandbox.port).unwrap();
                 let before = sandbox.sw.stats();
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -1659,40 +1673,44 @@ mod linux_e2e {
                 assert!(after.edge_ingress_delivered > before.edge_ingress_delivered);
                 assert!(after.edge_ingress_reply_forwarded > before.edge_ingress_reply_forwarded);
 
-                let ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, JOB);
-                probe
-                    .send_to(&signed_echo(JOB, EDGE_INGRESS_IP, ip, 0, &key), worker)
-                    .unwrap();
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while sandbox.sw.stats().edge_ingress_unauthenticated_drops
-                    == after.edge_ingress_unauthenticated_drops
-                {
-                    assert!(Instant::now() < deadline, "missing unlisted edge drop");
-                    thread::yield_now();
+                unlisted.send_to(&unlisted_frame, worker).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < deadline {
+                    assert!(
+                        !sandbox.probe_seen.load(Ordering::Acquire),
+                        "waited for the tagged unlisted-peer echo at the sandbox NIC and received it"
+                    );
+                    thread::sleep(Duration::from_millis(5));
                 }
+                assert_eq!(
+                    sandbox.sw.stats().edge_ingress_unauthenticated_drops,
+                    after.edge_ingress_unauthenticated_drops + 1,
+                    "worker switch did not count the unlisted peer's frame"
+                );
                 check_edge_mac(&probe, tunnel, probe_job, &key);
                 assert_eq!(
                     send_http1_get(listener, SERVICE_HOST, "/after-forgery"),
                     (200, "sandbox-ok:/after-forgery".into())
                 );
                 assert_eq!(sandbox.sandbox_thread.join().0, 2);
-
-                let deadline = Instant::now() + Duration::from_secs(20);
-                loop {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        assert!(status.success());
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "service-router did not shut down"
-                    );
-                    thread::sleep(Duration::from_millis(10));
-                }
-                let output = fs::read_to_string(&log).unwrap().to_ascii_lowercase();
                 assert!(
-                    !output.contains(&secret.to_ascii_lowercase()),
-                    "key in binary output"
+                    !sandbox.probe_seen.load(Ordering::Acquire),
+                    "tagged unlisted-peer echo reached the sandbox NIC"
+                );
+
+                assert!(
+                    guard
+                        .wait(Duration::from_secs(20))
+                        .expect("service-router did not shut down")
+                        .success()
+                );
+                let output = fs::read_to_string(&log).unwrap();
+                assert_key_absent(&output, &secret);
+                assert!(
+                    output
+                        .lines()
+                        .any(|line| line == "service-router stopped tunnel_auth_drops=1"),
+                    "edge did not count exactly one rejected tunnel authentication: {output}"
                 );
                 for name in ["edge0", "edge1"] {
                     assert!(!tappers::Interface::new(name).unwrap().exists().unwrap());

@@ -78,6 +78,8 @@ pub struct EdgeTunStatsSnapshot {
     pub tunnel_rx_packets: u64,
     /// RVTN v2 datagrams sent to worker switches over the UDP tunnel socket.
     pub tunnel_tx_packets: u64,
+    /// Worker tunnel frames rejected by intra-region authentication.
+    pub tunnel_auth_drops: u64,
     /// Outbound worker frames dropped due to spoofed/unowned egress port blocks or failed auth.
     pub spoof_or_unowned_drops: u64,
 }
@@ -175,6 +177,7 @@ mod linux_impl {
         tun_tx_errors: AtomicU64,
         tunnel_rx_packets: AtomicU64,
         tunnel_tx_packets: AtomicU64,
+        tunnel_auth_drops: AtomicU64,
         spoof_or_unowned_drops: AtomicU64,
     }
 
@@ -187,6 +190,7 @@ mod linux_impl {
                 tun_tx_errors: self.tun_tx_errors.load(Ordering::Relaxed),
                 tunnel_rx_packets: self.tunnel_rx_packets.load(Ordering::Relaxed),
                 tunnel_tx_packets: self.tunnel_tx_packets.load(Ordering::Relaxed),
+                tunnel_auth_drops: self.tunnel_auth_drops.load(Ordering::Relaxed),
                 spoof_or_unowned_drops: self.spoof_or_unowned_drops.load(Ordering::Relaxed),
             }
         }
@@ -312,7 +316,14 @@ mod linux_impl {
                             let (hdr, verified_payload) =
                                 match verify_worker_frame(frame, tunnel_key.as_ref()) {
                                     Ok(v) => v,
-                                    Err(_) => {
+                                    Err(reason) => {
+                                        if reason
+                                            == crate::router::DropReason::IntraRegionAuthFailed
+                                        {
+                                            stats_bg
+                                                .tunnel_auth_drops
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
                                         stats_bg
                                             .spoof_or_unowned_drops
                                             .fetch_add(1, Ordering::Relaxed);
@@ -503,8 +514,17 @@ mod linux_impl {
                                 Err(_) => break,
                             }
                         }
-                    })?;
-                handles.push(h);
+                    });
+                match h {
+                    Ok(h) => handles.push(h),
+                    Err(e) => {
+                        stop.store(true, Ordering::Release);
+                        for handle in handles {
+                            let _ = handle.join();
+                        }
+                        return Err(e);
+                    }
+                }
             }
 
             Ok(Self {

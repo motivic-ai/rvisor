@@ -707,6 +707,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         );
     }
 
+    let tun_options = service_router_tun::TunOptions::parse(args)?;
     let api_client_cfg = match api_addr {
         Some(addr) => {
             let client = ApiClientConfig::new(addr);
@@ -717,15 +718,27 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
             } else if let Some(path) = api_token_file_flag {
                 let raw = std::fs::read_to_string(path)
                     .map_err(|e| format!("failed to read --api-token-file `{path}`: {e}"))?;
-                let tok = raw.trim();
-                if tok.is_empty() {
+                let tok = if tun_options.is_some() {
+                    raw.as_str()
+                } else {
+                    raw.trim()
+                };
+                if tok.is_empty() && tun_options.is_none() {
                     return Err(format!("--api-token-file `{path}` is empty"));
                 }
                 configure_api_client_token(client, tok, false)
             } else if let Ok(env_tok) = std::env::var("RVISOR_ROUTER_TOKEN")
                 && !env_tok.trim().is_empty()
             {
-                configure_api_client_token(client, env_tok.trim(), true)
+                configure_api_client_token(
+                    client,
+                    if tun_options.is_some() {
+                        &env_tok
+                    } else {
+                        env_tok.trim()
+                    },
+                    true,
+                )
             } else {
                 client
             };
@@ -734,7 +747,9 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
-    let tun = service_router_tun::start(args, api_client_cfg.as_ref())?;
+    let tun = tun_options
+        .map(|options| options.start(api_client_cfg.as_ref()))
+        .transpose()?;
     let tun_suffix = tun.as_ref().map_or("", |tun| tun.ready_suffix.as_str());
     let auth_feed = match &api_client_cfg {
         Some(client) => {
@@ -912,6 +927,14 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     if let Some(ms) = run_ms {
         thread::sleep(Duration::from_millis(ms));
         let _ = router.drain_and_shutdown(drain_timeout);
+        #[cfg(target_os = "linux")]
+        if let Some(mut tun) = tun {
+            tun.node.shutdown();
+            println!(
+                "service-router stopped tunnel_auth_drops={}",
+                tun.node.stats().tunnel_auth_drops
+            );
+        }
     } else {
         loop {
             thread::sleep(Duration::from_secs(60));
@@ -1096,7 +1119,8 @@ fn print_usage() {
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
-         \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a credential the API's locations route accepts; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
+         \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a well-formed credential at startup; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
+         \x20   Traffic requires a credential accepted by the API's locations route, which accepts the admin key, and the router credential choice is open in #2328.\n\
          \x20   The edge brings up NAME with the fd00:7276:3::/48 ingress address as a /128. Configure the host route with: ip -6 route add fd00:7276::/48 dev NAME src IPV6\n\
          \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
