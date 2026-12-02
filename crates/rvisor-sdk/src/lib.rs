@@ -45,7 +45,9 @@ pub use cron::{
 pub use error::{Error, Result};
 pub use functions::{
     CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionPool, FunctionPoolList,
-    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, validate_function_name,
+    FunctionQueueSample, FunctionRevision, FunctionRevisionStatus, FunctionStatus,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse,
+    ScaleFunctionRequest, ScaleFunctionResponse, UpdateFunctionPoolRequest, validate_function_name,
 };
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,

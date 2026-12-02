@@ -172,15 +172,31 @@ impl MockMtlsApiServer {
                     obs.lock().unwrap().push(peer_svid);
 
                     // Read HTTP request headers (and optional body).
+                    const MAX_MOCK_HTTP_HEADER_BYTES: usize = 64 * 1024;
+                    const MAX_MOCK_HTTP_BODY_BYTES: usize = 1024 * 1024;
                     let mut req_buf = Vec::with_capacity(1024);
                     let mut chunk = [0u8; 1024];
                     let header_end = loop {
-                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos;
-                        }
+                        let prev_len = req_buf.len();
                         match tls.read(&mut chunk) {
                             Ok(0) | Err(_) => return,
-                            Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&chunk[..n]);
+                                let search_start = prev_len.saturating_sub(3);
+                                if let Some(rel) = req_buf[search_start..]
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                {
+                                    let pos = search_start + rel;
+                                    if pos > MAX_MOCK_HTTP_HEADER_BYTES {
+                                        return;
+                                    }
+                                    break pos;
+                                }
+                                if req_buf.len() > MAX_MOCK_HTTP_HEADER_BYTES {
+                                    return;
+                                }
+                            }
                         }
                     };
                     let (first_line, content_len) = {
@@ -199,15 +215,20 @@ impl MockMtlsApiServer {
                             .unwrap_or(0);
                         (first_line, content_len)
                     };
-                    while req_buf.len() < header_end + 4 + content_len {
-                        match tls.read(&mut chunk) {
+                    if content_len > MAX_MOCK_HTTP_BODY_BYTES {
+                        return;
+                    }
+                    let target_len = header_end + 4 + content_len;
+                    while req_buf.len() < target_len {
+                        let to_read = (target_len - req_buf.len()).min(chunk.len());
+                        match tls.read(&mut chunk[..to_read]) {
                             Ok(0) | Err(_) => return,
                             Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
                         }
                     }
 
                     let body = if first_line.starts_with("GET /v1/ingress/lookup") {
-                        r#"{"routable":true,"hostname":"app.rvisor.dev","directory_version":42,"tenant_id":7,"domain_kind":"platform_wildcard","exposure_mode":"shared_proxy","cert_id":99,"cert_tenant_id":7,"ownership_state":"platform_wildcard","target":{"kind":"replica_pool","service_id":"svc-mtls","tenant_id":7,"network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":false,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:101","endpoint":"127.0.0.1:45001","state":"healthy"}]}}"#.to_owned()
+                        r#"{"routable":true,"hostname":"app.rvisor.dev","directory_epoch":"0123456789abcdef","directory_version":42,"tenant_id":7,"domain_kind":"platform_wildcard","exposure_mode":"shared_proxy","cert_id":99,"cert_tenant_id":7,"ownership_state":"platform_wildcard","target":{"kind":"replica_pool","service_id":"svc-mtls","tenant_id":7,"network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":false,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:101","endpoint":"127.0.0.1:45001","state":"healthy"}]}}"#.to_owned()
                     } else if first_line.starts_with("POST /v1/internal/ingress/sign") {
                         let sig = base64_encode(&[0x5au8; 64]);
                         format!(r#"{{"signature_b64":"{sig}"}}"#)

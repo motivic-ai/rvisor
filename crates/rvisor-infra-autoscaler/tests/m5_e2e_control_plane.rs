@@ -647,7 +647,9 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     exit: e.last_exit,
                     exit_count: e.exit_count,
                     last_snapshot: e.last_snapshot,
+                    last_snapshot_incarnation: e.last_snapshot_incarnation,
                     incarnation: e.incarnation,
+                    result: e.result,
                 },
                 None => ControlMessage::QueryJobReply {
                     found: false,
@@ -662,7 +664,9 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     exit: None,
                     exit_count: 0,
                     last_snapshot: None,
+                    last_snapshot_incarnation: 0,
                     incarnation: 0,
+                    result: None,
                 },
             })
         }

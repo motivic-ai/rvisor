@@ -28,6 +28,8 @@ pub use compactor::{
 };
 pub use error::{QuotaKind, VolumeError};
 pub use log::{LocalWalVolumeLog, LogEntry, RaftVolumeLog, VolumeLog, WAL_MAGIC, WAL_VERSION};
+#[cfg(unix)]
+pub use mtls::SvidSighupReloader;
 pub use mtls::{
     DEFAULT_SVID_RELOAD_INTERVAL, DEFAULT_SVID_RELOAD_INTERVAL_MS,
     DEFAULT_VOLUME_MTLS_HANDSHAKE_TIMEOUT, VolumeRaftMtlsConfig, VolumeSvidPemMaterial,
@@ -43,7 +45,7 @@ pub use proto::{
     VolumeGcRoots, VolumeId, VolumeMessage, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
     WireVolumeError, is_supported_volume_version, negotiate_volume_version,
 };
-pub use raft_sm::VolumeRaftStateMachine;
+pub use raft_sm::{VolumeRaftFatalHandle, VolumeRaftStateMachine, validate_raft_state_dir};
 pub use server::{BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle};
 pub use service::{
     SnapshotRecord, VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeService,

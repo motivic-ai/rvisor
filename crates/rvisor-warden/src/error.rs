@@ -80,6 +80,8 @@ pub enum WardenError {
     Gpu(String),
     /// Host nested cgroup v2 discovery or snapshot error.
     Cgroup(CgroupError),
+    /// Shared volume mount, relay, or final publish error.
+    Volume(String),
 }
 
 impl WardenError {
@@ -95,7 +97,8 @@ impl WardenError {
             | Self::Mm(_)
             | Self::Fs { .. }
             | Self::Gpu(_)
-            | Self::Cgroup(_) => warden_error_codes::RUNTIME_INIT_FAILED,
+            | Self::Cgroup(_)
+            | Self::Volume(_) => warden_error_codes::RUNTIME_INIT_FAILED,
             Self::Snapshot(_)
             | Self::SandboxExited
             | Self::Control(ControlError::IncompatibleBuild { .. }) => {
@@ -138,6 +141,7 @@ impl fmt::Display for WardenError {
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
             Self::Gpu(msg) => write!(f, "GPU setup failed: {msg}"),
             Self::Cgroup(err) => write!(f, "host cgroup setup failed: {err}"),
+            Self::Volume(msg) => write!(f, "shared volume error: {msg}"),
         }
     }
 }
@@ -163,7 +167,8 @@ impl std::error::Error for WardenError {
             | Self::Fs { .. }
             | Self::SandboxExited
             | Self::Internal(_)
-            | Self::Gpu(_) => None,
+            | Self::Gpu(_)
+            | Self::Volume(_) => None,
         }
     }
 }

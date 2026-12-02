@@ -1026,4 +1026,205 @@ mod linux_x86_64 {
         let manifest_id = parse_blob_id_hex(digest_hex).expect("valid BlobId");
         assert_eq!(tx_backend.last_manifest_id(), Some(manifest_id));
     }
+
+    /// Guest that verifies `/run/rvisor/ready` reads `0\n`, writes `1\n`, verifies `1\n`,
+    /// closes the FD (so no guestfs FDs stay open), prints `READY_SET\n`, sleeps briefly
+    /// for a live snapshot, then re-opens `/run/rvisor/ready` and prints its contents.
+    fn build_ready_carry_elf() -> Vec<u8> {
+        let mut a = X86Asm::new();
+        let path_ready = a.add_rodata(b"/run/rvisor/ready\0");
+        let payload_one = a.add_rodata(b"1\n");
+        let lbl_fail = a.label();
+
+        a.sub_rsp_imm32(64);
+
+        // openat(AT_FDCWD, "/run/rvisor/ready", O_RDWR, 0)
+        a.mov_imm64(0, SYS_OPENAT);
+        a.mov_imm64(7, AT_FDCWD);
+        a.lea_rodata(6, path_ready);
+        a.mov_imm64(2, O_RDWR);
+        a.mov_imm64(10, 0);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+        a.mov_rr(12, 0);
+
+        // Read initial value ("0\n") and print "BEFORE:<val>"
+        a.mov_imm64(0, SYS_READ);
+        a.mov_rr(7, 12);
+        a.lea_rsp_off(6, 0);
+        a.mov_imm64(2, 16);
+        a.syscall();
+        a.cmp_rax_imm32(2);
+        a.jne(lbl_fail);
+        a.mov_rr(13, 0);
+        a.emit_write_rodata(b"BEFORE:");
+        a.mov_imm64(0, SYS_WRITE);
+        a.mov_imm64(7, 1);
+        a.lea_rsp_off(6, 0);
+        a.mov_rr(2, 13);
+        a.syscall();
+
+        // Write "1\n" to /run/rvisor/ready
+        a.mov_imm64(0, SYS_WRITE);
+        a.mov_rr(7, 12);
+        a.lea_rodata(6, payload_one);
+        a.mov_imm64(2, 2);
+        a.syscall();
+        a.cmp_rax_imm32(2);
+        a.jne(lbl_fail);
+
+        // Rewind and verify "1\n" before snapshot
+        a.mov_imm64(0, SYS_LSEEK);
+        a.mov_rr(7, 12);
+        a.mov_imm64(6, 0);
+        a.mov_imm64(2, SEEK_SET);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+
+        a.mov_imm64(0, SYS_READ);
+        a.mov_rr(7, 12);
+        a.lea_rsp_off(6, 0);
+        a.mov_imm64(2, 16);
+        a.syscall();
+        a.cmp_rax_imm32(2);
+        a.jne(lbl_fail);
+        a.mov_rr(13, 0);
+        a.emit_write_rodata(b"SET:");
+        a.mov_imm64(0, SYS_WRITE);
+        a.mov_imm64(7, 1);
+        a.lea_rsp_off(6, 0);
+        a.mov_rr(2, 13);
+        a.syscall();
+
+        // Close FD so snapshot captures ready=true even with zero open guestfs FDs.
+        a.mov_imm64(0, SYS_CLOSE);
+        a.mov_rr(7, 12);
+        a.syscall();
+
+        a.emit_write_rodata(b"READY_SET\n");
+        a.emit_nanosleep_ms(300);
+
+        // After restore, open /run/rvisor/ready fresh and print "AFTER:<val>".
+        a.mov_imm64(0, SYS_OPENAT);
+        a.mov_imm64(7, AT_FDCWD);
+        a.lea_rodata(6, path_ready);
+        a.mov_imm64(2, O_RDONLY);
+        a.mov_imm64(10, 0);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+        a.mov_rr(12, 0);
+
+        a.mov_imm64(0, SYS_READ);
+        a.mov_rr(7, 12);
+        a.lea_rsp_off(6, 0);
+        a.mov_imm64(2, 16);
+        a.syscall();
+        a.cmp_rax_imm32(2);
+        a.jne(lbl_fail);
+        a.mov_rr(13, 0);
+        a.emit_write_rodata(b"AFTER:");
+        a.mov_imm64(0, SYS_WRITE);
+        a.mov_imm64(7, 1);
+        a.lea_rsp_off(6, 0);
+        a.mov_rr(2, 13);
+        a.syscall();
+
+        a.mov_imm64(0, SYS_CLOSE);
+        a.mov_rr(7, 12);
+        a.syscall();
+        a.add_rsp_imm32(64);
+        a.emit_exit(0);
+
+        a.bind(lbl_fail);
+        a.add_rsp_imm32(64);
+        a.emit_exit(47);
+        a.build_elf()
+    }
+
+    #[test]
+    fn guestfs_carry_ready_state_across_resume_and_clone() {
+        let console = ConsoleTestGuard::install();
+        let tmp = TempDirGuard::new("rvisor-guestfs-ready-carry");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
+        let orig_job = JobId::new(6, 596);
+
+        let elf = build_ready_carry_elf();
+        let mut parent =
+            RunningSandbox::launch_on_backend(PlatformBackend::Auto, cold_boot(elf, "ready-carry"))
+                .expect("launch ready-carry");
+
+        assert!(
+            console
+                .capture
+                .wait_for("READY_SET\n", Duration::from_secs(5)),
+            "guest should declare readiness; console:\n{}",
+            console.capture.text()
+        );
+        let pre_out = console.capture.text();
+        assert!(pre_out.contains("BEFORE:0\n"), "console:\n{pre_out}");
+        assert!(pre_out.contains("SET:1\n"), "console:\n{pre_out}");
+        assert!(parent.guestfs().is_ready());
+
+        let committed = parent
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_full(orig_job, HostArch::X86_64),
+            )
+            .expect("live snapshot after ready=1");
+        assert!(committed.manifest.guestfs_state.is_some());
+
+        let _ = parent.send_sigkill();
+        let pcomp = parent
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("parent teardown");
+        assert_eq!(pcomp.live_frames_after_teardown, 0);
+
+        // 1. Resume restore -> /run/rvisor/ready still reads 1\n.
+        console.capture.clear();
+        let (mut resumed, _) = RunningSandbox::restore_on_backend(
+            PlatformBackend::Auto,
+            &store,
+            &committed.manifest_id,
+            RestoreOptions::resume(1),
+        )
+        .expect("resume restore");
+        assert!(resumed.guestfs().is_ready());
+        let rcomp = resumed
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("resumed completion");
+        let resume_out = console.capture.text();
+        assert_eq!(
+            rcomp.result.expect("resumed run loop ok"),
+            TaskExit::GroupExited(0),
+            "resumed console:\n{resume_out}"
+        );
+        assert_eq!(rcomp.live_frames_after_teardown, 0);
+        assert!(resume_out.contains("AFTER:1\n"), "resumed:\n{resume_out}");
+
+        // 2. Clone restore -> /run/rvisor/ready still reads 1\n.
+        console.capture.clear();
+        let clone_job = JobId::new(6, 597);
+        let (mut cloned, _) = RunningSandbox::restore_on_backend(
+            PlatformBackend::Auto,
+            &store,
+            &committed.manifest_id,
+            RestoreOptions::clone_sandbox(1, clone_job, None),
+        )
+        .expect("clone restore");
+        assert!(cloned.guestfs().is_ready());
+        let ccomp = cloned
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("cloned completion");
+        let clone_out = console.capture.text();
+        assert_eq!(
+            ccomp.result.expect("cloned run loop ok"),
+            TaskExit::GroupExited(0),
+            "cloned console:\n{clone_out}"
+        );
+        assert_eq!(ccomp.live_frames_after_teardown, 0);
+        assert!(clone_out.contains("AFTER:1\n"), "cloned:\n{clone_out}");
+    }
 }

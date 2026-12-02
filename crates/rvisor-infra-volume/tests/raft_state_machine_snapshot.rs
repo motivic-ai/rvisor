@@ -15,17 +15,20 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, StateMachine,
-    WalDurability,
+    BoundRaftNode, ClusterConfig, EntryKind, HardState, LogEntry as RaftLogEntry, NodeId,
+    NoopStateMachine, PersistRequest, RaftConfig, RaftError, RaftNode, RaftWal, ReplicatedLog,
+    Role, Snapshot as RaftSnapshot, StateMachine, WalDurability,
 };
 use rvisor_infra_volume::{
-    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, LocalWalVolumeLog, LockKind,
-    LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog, SessionId, SystemClock,
-    TREE_SHARD_FANOUT, VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeConfig,
-    VolumeError, VolumeId, VolumeLog, VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope,
-    VolumeResponse, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, shard_for_inode,
+    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, ListenEndpoint,
+    LocalWalVolumeLog, LockKind, LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog,
+    SessionId, SystemClock, TREE_SHARD_FANOUT, VOLUME_RAFT_SNAPSHOT_MAGIC,
+    VOLUME_RAFT_SNAPSHOT_VERSION, VolumeClient, VolumeConfig, VolumeError, VolumeId, VolumeLog,
+    VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeServer,
+    VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, shard_for_inode,
+    validate_raft_state_dir,
 };
-use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, WireError};
 
 fn job(n: u64) -> JobId {
     JobId::new(0, n)
@@ -374,10 +377,10 @@ fn rvvr_snapshot_roundtrip_async_determinism_and_corruption_rejection() {
     let vol_id: VolumeId = 7;
     svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess1, _, _) = svc
-        .open_session(vol_id, job(101), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(101), PlacementEpoch(1), vec![])
         .unwrap();
     let (sess2, _, _) = svc
-        .open_session(vol_id, job(102), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(102), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq1 = 0u64;
     let payload = vec![0xAB; 4096];
@@ -568,13 +571,23 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     let follower_b_log = Arc::new(
         RaftVolumeLog::from_node(Arc::clone(&followers[0])).with_peer_addrs(peer_hints.clone()),
     );
-    let err = follower_b_log.append(b"noop").unwrap_err();
-    match err {
-        VolumeError::NotLeader {
-            leader_hint: Some(hint),
-            ..
-        } => assert_eq!(hint, peer_hints[&leader1_id]),
-        other => panic!("expected NotLeader with resolved peer hint, got {other:?}"),
+    let hint_deadline = Instant::now() + ELECTION_TIMEOUT;
+    loop {
+        match follower_b_log.append(b"noop") {
+            Err(VolumeError::NotLeader {
+                leader_hint: Some(hint),
+                ..
+            }) => {
+                assert_eq!(hint, peer_hints[&leader1_id]);
+                break;
+            }
+            Err(VolumeError::NotLeader {
+                leader_hint: None, ..
+            }) if Instant::now() < hint_deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            other => panic!("expected NotLeader with resolved peer hint, got {other:?}"),
+        }
     }
 
     let leader1_log = Arc::new(
@@ -593,7 +606,7 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     let vol_id: VolumeId = 42;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess_old, _, _) = svc1
-        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let payload_initial = vec![0x11; 8192];
@@ -618,7 +631,7 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     // write 20 files, lock one, take a second snapshot, flush CoW root, and compact the Raft log
     // strictly past `before_kill_idx` so Follower C MUST catch up via `InstallSnapshot`.
     let (sess_new, _, _) = svc1
-        .open_session(vol_id, job(1), PlacementEpoch(2), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(2), vec![])
         .unwrap();
     let mut seq2 = 0u64;
     let mut expected_files: Vec<(InodeId, Vec<u8>)> = vec![(ino_initial, payload_initial.clone())];
@@ -797,7 +810,7 @@ fn standby_volume_service_sync_from_log_recovers_across_compaction() {
     let vol_id: VolumeId = 99;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc1
-        .open_session(vol_id, job(5), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(5), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let mut last_ino = ROOT_INODE;
@@ -847,7 +860,7 @@ fn raft_node_restarts_cleanly_from_persisted_rvvr_snapshot_on_disk() {
     let vol_id: VolumeId = 55;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc1
-        .open_session(vol_id, job(8), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(8), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let pre_data = vec![0x33; 4096];
@@ -942,7 +955,7 @@ fn learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader()
     let vol_id: VolumeId = 77;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc1
-        .open_session(vol_id, job(42), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(42), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let mut files = Vec::new();
@@ -1137,7 +1150,7 @@ fn hydrate_cow_tree_fallback_marks_all_shards_dirty_on_missing_root_blob() {
     let vol_id: VolumeId = 88;
     svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc
-        .open_session(vol_id, job(11), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(11), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     // Seed 66 files across shard 0 and shard 1 and flush to `cluster.blob_store`.
@@ -1298,4 +1311,1084 @@ fn sync_from_log_retries_and_fails_closed_on_compaction_race() {
         "sync_from_log must have retried after observing the compaction race"
     );
     assert!(standby.gc_roots(123).is_ok());
+}
+
+fn test_crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn resign_rvvr_snapshot(mut bytes: Vec<u8>) -> Vec<u8> {
+    let body_len = bytes.len() - 4;
+    let crc = test_crc32c(&bytes[..body_len]);
+    bytes[body_len..].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn build_empty_v1_rvvr_snapshot(applied_index: u64, applied_term: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&VOLUME_RAFT_SNAPSHOT_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes()); // legacy v1
+    out.extend_from_slice(&applied_index.to_le_bytes());
+    out.extend_from_slice(&applied_term.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes()); // next_session_id
+    out.extend_from_slice(&0u64.to_le_bytes()); // leader_grace_until_ms
+    out.extend_from_slice(&0u64.to_le_bytes()); // root_set_epoch
+    for _ in 0..5 {
+        // volumes, active_sessions, fenced_sessions, pauses, recall_queues
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let crc = test_crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() {
+    let cluster = StatefulVolumeCluster::start("undecodable-fatal", 1, WalDurability::InMemory);
+    let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
+    let svc = Arc::new(
+        VolumeService::open(
+            cluster.blob_store.clone(),
+            raft_log.clone(),
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    // 1. Apply a valid v2 command and verify normal progress.
+    svc.create_volume(
+        700,
+        VolumeConfig {
+            tenant_id: 7,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let good_idx = node.query_state(|sm| sm.last_applied_index()).unwrap();
+    assert!(good_idx >= 1);
+
+    // 2. A decodable command that returns a deterministic error (wrong-tenant OpenSession)
+    //    must still advance last_applied_index and NOT poison the state machine.
+    let mut bad_tenant_open = Vec::new();
+    bad_tenant_open.extend_from_slice(&2u16.to_le_bytes()); // LOG_CMD_VERSION = 2
+    bad_tenant_open.push(2u8); // LogCommand::OpenSession tag
+    bad_tenant_open.extend_from_slice(&700u64.to_le_bytes()); // volume_id
+    bad_tenant_open.extend_from_slice(&8u64.to_le_bytes()); // wrong tenant_id
+    bad_tenant_open.extend_from_slice(&job(88).to_le_bytes());
+    bad_tenant_open.extend_from_slice(&1u64.to_le_bytes()); // placement_epoch
+    bad_tenant_open.extend_from_slice(&0u32.to_le_bytes()); // held_leases len = 0
+    let det_receipt = node.propose(bad_tenant_open).unwrap();
+    assert_eq!(det_receipt.response.first().copied(), Some(1));
+    let after_det_idx = node.query_state(|sm| sm.last_applied_index()).unwrap();
+    assert_eq!(
+        after_det_idx, det_receipt.index,
+        "deterministic command error on decoded record must advance last_applied_index"
+    );
+    assert!(
+        node.query_state(|sm| sm.encode_snapshot().is_ok()).unwrap(),
+        "deterministic command error must not poison snapshot encoding"
+    );
+
+    // Start a real VolumeServer backed by `svc` so we also verify serve_until halts and errors.
+    let server =
+        VolumeServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc)).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv_handle = thread::spawn(move || server.serve_until(stop_srv));
+
+    // 3. Propose an undecodable v1 LogCommand record directly to Raft.
+    let mut v1_payload = Vec::new();
+    v1_payload.extend_from_slice(&1u16.to_le_bytes()); // unsupported LOG_CMD_VERSION == 1
+    v1_payload.push(1u8);
+    let bad_index = match node.propose(v1_payload) {
+        Ok(receipt) => receipt.index,
+        Err(_) => after_det_idx + 1,
+    };
+
+    // The poisoned RaftNode MUST shut itself down promptly (leaving consensus), and any
+    // subsequent proposal MUST be rejected with NodeStopped rather than committing.
+    assert!(
+        wait_until(Duration::from_secs(5), || node.is_stopped()),
+        "poisoned RaftNode must stop itself promptly after fatal decode error"
+    );
+    assert!(!node.is_leader());
+    assert!(!node.has_lease());
+    assert!(matches!(
+        node.query_state(|_| ()),
+        Err(RaftError::NodeStopped)
+    ));
+
+    let dummy_v2 = encode_v2_announce_pause(job(99), 12345);
+    assert!(
+        matches!(node.propose(dummy_v2.clone()), Err(RaftError::NodeStopped)),
+        "poisoned RaftNode must reject subsequent proposals with NodeStopped"
+    );
+
+    // The latched fatal error message MUST survive after the RaftNode stops.
+    let latched = raft_log
+        .fatal_error()
+        .expect("RaftVolumeLog must retain fatal_error after node stops");
+    assert!(
+        latched.contains(&bad_index.to_string()) && latched.contains('1'),
+        "fatal error should name index {bad_index} and version 1, got: {latched}"
+    );
+
+    // VolumeService::execute must immediately reject requests with CorruptLog naming index & version.
+    let svc_err = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::GetVolumeInfo { volume_id: 700 },
+        })
+        .expect_err("poisoned VolumeService must stop serving requests");
+    let svc_err_msg = svc_err.to_string();
+    assert!(
+        matches!(svc_err, VolumeError::CorruptLog(_)),
+        "expected CorruptLog from poisoned service, got: {svc_err:?}"
+    );
+    assert!(
+        svc_err_msg.contains(&bad_index.to_string()) && svc_err_msg.contains('1'),
+        "service fatal error must name index {bad_index} and version 1, got: {svc_err_msg}"
+    );
+
+    // VolumeServer::serve_until must stop serving on its own and return Err(CorruptLog) naming index & version.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv_handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !srv_handle.is_finished() {
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+        panic!("VolumeServer::serve_until did not halt on fatal decode error");
+    }
+    let srv_err = srv_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect_err("VolumeServer::serve_until must exit with Err on fatal decode error");
+    let srv_err_msg = srv_err.to_string();
+    assert!(
+        matches!(srv_err, VolumeError::CorruptLog(_)),
+        "expected CorruptLog from VolumeServer, got: {srv_err:?}"
+    );
+    assert!(
+        srv_err_msg.contains(&bad_index.to_string()) && srv_err_msg.contains('1'),
+        "server fatal error must name index {bad_index} and version 1, got: {srv_err_msg}"
+    );
+
+    // 4. Truncated record, v1 record, and unknown command tag are fatal on VolumeRaftStateMachine::apply,
+    //    do not advance last_applied_index, ignore subsequent entries, and refuse snapshots.
+    for (label, bad_bytes, expected_substr) in [
+        ("v1", vec![1u8, 0u8, 1u8], "version 1"),
+        ("truncated", vec![2u8], "truncated"),
+        ("unknown tag", vec![2u8, 0u8, 255u8], "version 2"),
+    ] {
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut sm = VolumeRaftStateMachine::new().with_stop_signal(Arc::clone(&stop_flag));
+        let resp = sm.apply(7, LeaderTerm(1), &bad_bytes);
+        assert_eq!(resp.first().copied(), Some(1));
+        assert_eq!(
+            sm.last_applied_index(),
+            0,
+            "{label} record must not advance last_applied_index"
+        );
+        assert!(
+            stop_flag.load(Ordering::SeqCst),
+            "{label} record must trigger stop_signal"
+        );
+        let msg = sm
+            .fatal_error()
+            .expect("fatal_error must be set after undecodable record");
+        assert!(
+            msg.contains("index 7") && msg.contains(expected_substr),
+            "{label} fatal error must name index 7 and `{expected_substr}`, got: {msg}"
+        );
+        // Subsequent valid entries must also be refused without advancing last_applied_index.
+        let follow_resp = sm.apply(8, LeaderTerm(1), &dummy_v2);
+        assert_eq!(follow_resp.first().copied(), Some(1));
+        assert_eq!(
+            sm.last_applied_index(),
+            0,
+            "subsequent entries must not apply after fatal decode error"
+        );
+        assert!(sm.encode_snapshot().is_err());
+        assert!(sm.begin_async_snapshot().is_none());
+    }
+
+    // 5. Wrapping a node with `from_node_with_handle` preserves the fatal message even if the
+    //    node already stopped before `RaftVolumeLog::from_node_with_handle` was called.
+    {
+        let bound = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
+        let cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+        let sm = VolumeRaftStateMachine::new();
+        let fatal = sm.fatal_handle();
+        let raw_node = Arc::new(
+            RaftNode::spawn(
+                RaftConfig::new(1, cfg, WalDurability::InMemory, None),
+                sm,
+                Some(bound),
+            )
+            .unwrap(),
+        );
+        fatal.bind_node(&raw_node);
+        assert!(wait_until(ELECTION_TIMEOUT, || raw_node.is_leader()));
+        wait_read_index(&raw_node, ELECTION_TIMEOUT);
+        let _ = raw_node.propose(vec![1u8, 0u8, 1u8]);
+        assert!(wait_until(Duration::from_secs(5), || raw_node.is_stopped()));
+        // Now wrap the ALREADY-STOPPED node with `from_node_with_handle`: message must survive.
+        let wrapped = RaftVolumeLog::from_node_with_handle(Arc::clone(&raw_node), fatal);
+        let msg = wrapped
+            .fatal_error()
+            .expect("from_node_with_handle must preserve fatal_error on an already-stopped node");
+        assert!(msg.contains("version 1"), "got: {msg}");
+        wrapped.shutdown();
+    }
+}
+
+#[test]
+fn snapshot_v1_refused_and_v2_validates_session_volume_and_tenant() {
+    assert_eq!(
+        VOLUME_RAFT_SNAPSHOT_VERSION, 2,
+        "RVVR snapshot version must be 2"
+    );
+
+    // 1. Valid CRC32C v1 RVVR snapshot must be refused cleanly on restore_from_bytes,
+    //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
+    let v1_snap = build_empty_v1_rvvr_snapshot(5, 1);
+    let mut sm = VolumeRaftStateMachine::new();
+    let err = sm
+        .restore_from_bytes(&v1_snap)
+        .expect_err("v1 RVVR snapshot must be refused");
+    assert!(
+        matches!(err, VolumeError::Wire(WireError::UnsupportedVersion(1))),
+        "expected UnsupportedVersion(1) for v1 RVVR snapshot, got: {err:?}"
+    );
+    let sm_err = StateMachine::restore_snapshot(&mut sm, &v1_snap)
+        .expect_err("InstallSnapshot restore_snapshot must refuse v1 RVVR snapshot");
+    assert!(
+        sm_err.contains('1'),
+        "InstallSnapshot error should mention version 1, got: {sm_err}"
+    );
+
+    // Persist the v1 RVVR snapshot into a Raft state dir and confirm RaftNode::spawn refuses it.
+    let dir = TempDirGuard::new("v1-snap-spawn");
+    let raft_dir = dir.path().join("raft");
+    let bound = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
+    let cluster_cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+    {
+        let (mut wal, _) = RaftWal::open_and_recover(&raft_dir, WalDurability::WriteOnly).unwrap();
+        let req = PersistRequest {
+            persist_id: 1,
+            hard_state: Some(HardState {
+                term: LeaderTerm(1),
+                voted_for: Some(1),
+            }),
+            truncate_after: None,
+            entries: Vec::new(),
+            snapshot: Some(RaftSnapshot {
+                last_included_index: 5,
+                last_included_term: LeaderTerm(1),
+                config: cluster_cfg.clone(),
+                data: v1_snap.clone().into(),
+            }),
+            snapshot_suffix: Vec::new(),
+        };
+        wal.apply_persist_group(&[req]).unwrap();
+    }
+    let spawn_err = RaftNode::spawn(
+        RaftConfig::new(1, cluster_cfg, WalDurability::WriteOnly, Some(raft_dir)),
+        VolumeRaftStateMachine::new(),
+        Some(bound),
+    )
+    .err()
+    .expect("RaftNode::spawn must refuse state dir containing v1 RVVR snapshot");
+    assert!(
+        spawn_err.to_string().contains('1'),
+        "spawn error should mention unsupported version 1, got: {spawn_err}"
+    );
+
+    // 2. Produce a genuine v2 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
+    let cluster = StatefulVolumeCluster::start("v2-snap-tenant", 1, WalDurability::InMemory);
+    let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
+    let svc = VolumeService::open(
+        cluster.blob_store.clone(),
+        raft_log,
+        Arc::new(SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    svc.create_volume(
+        700,
+        VolumeConfig {
+            tenant_id: 7,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let (sid, _, _) = svc
+        .open_session(700, 7, JobId::new(1, 77), PlacementEpoch(1), vec![])
+        .unwrap();
+    assert!(sid > 0);
+
+    let snap_v2 = node
+        .query_state(|sm| sm.encode_snapshot().unwrap())
+        .unwrap();
+    assert_eq!(u16::from_le_bytes([snap_v2[4], snap_v2[5]]), 2);
+
+    // Clean round-trip succeeds.
+    let mut restored = VolumeRaftStateMachine::new();
+    restored.restore_from_bytes(&snap_v2).unwrap();
+    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v2);
+
+    // Refusing a v1 snapshot on a POPULATED state machine must leave its volumes and sessions intact.
+    let populated_v1_err = StateMachine::restore_snapshot(&mut restored, &v1_snap)
+        .expect_err("populated state machine must refuse v1 RVVR snapshot");
+    assert!(
+        populated_v1_err.contains('1'),
+        "populated restore_snapshot error should mention version 1, got: {populated_v1_err}"
+    );
+    assert_eq!(restored.volume_count(), 1);
+    assert!(restored.fatal_error().is_none());
+    assert_eq!(
+        restored.encode_to_bytes().unwrap(),
+        snap_v2,
+        "failed v1 restore_snapshot must leave populated volumes and sessions intact"
+    );
+
+    // Locate the single active session record near the tail:
+    // vol_id(8) + job_id(10) + session_id(8) + tenant_id(8) + placement_epoch(8)
+    // + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + recalls_len(4) + crc(4) = 62 bytes.
+    let len = snap_v2.len();
+    let vol_off = len - 62;
+    let tenant_off = len - 36;
+    assert_eq!(&snap_v2[vol_off..vol_off + 8], &700u64.to_le_bytes());
+    assert_eq!(&snap_v2[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
+
+    // Mutate session tenant_id from 7 to 8 and re-sign CRC32C -> MUST fail with CorruptLog.
+    let mut wrong_tenant_snap = snap_v2.clone();
+    wrong_tenant_snap[tenant_off..tenant_off + 8].copy_from_slice(&8u64.to_le_bytes());
+    let wrong_tenant_snap = resign_rvvr_snapshot(wrong_tenant_snap);
+    let err_tenant = VolumeRaftStateMachine::new()
+        .restore_from_bytes(&wrong_tenant_snap)
+        .expect_err("v2 snapshot with mismatched session tenant must be refused");
+    assert!(
+        matches!(err_tenant, VolumeError::CorruptLog(_)),
+        "expected CorruptLog for mismatched session tenant, got: {err_tenant:?}"
+    );
+
+    // Mutate session vol_id from 700 to missing volume 9999 and re-sign CRC32C -> MUST fail with CorruptLog.
+    let mut missing_vol_snap = snap_v2;
+    missing_vol_snap[vol_off..vol_off + 8].copy_from_slice(&9999u64.to_le_bytes());
+    let missing_vol_snap = resign_rvvr_snapshot(missing_vol_snap);
+    let err_missing = VolumeRaftStateMachine::new()
+        .restore_from_bytes(&missing_vol_snap)
+        .expect_err("v2 snapshot with session referencing missing volume must be refused");
+    assert!(
+        matches!(err_missing, VolumeError::CorruptLog(_)),
+        "expected CorruptLog for missing-volume session, got: {err_missing:?}"
+    );
+}
+
+fn wait_until<F>(timeout: Duration, mut cond: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    cond()
+}
+
+fn encode_v2_announce_pause(job_id: JobId, until_unix_ms: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&2u16.to_le_bytes()); // LOG_CMD_VERSION = 2
+    out.push(4u8); // LogCommand::AnnouncePause tag
+    out.extend_from_slice(&job_id.to_le_bytes());
+    out.extend_from_slice(&until_unix_ms.to_le_bytes());
+    out
+}
+
+#[test]
+fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() {
+    // Part 1: 3-node all-VolumeRaftStateMachine cluster (Fdatasync).
+    // When an undecodable committed v1 record is applied:
+    // - every node that applies it stops promptly (`is_stopped() == true`);
+    // - the poisoned former leader ceases to be leader and rejects `propose`;
+    // - restarting any node's state dir refuses at startup via `validate_raft_state_dir`.
+    {
+        let cluster = StatefulVolumeCluster::start("3node-poison-all", 3, WalDurability::Fdatasync);
+        let mut logs: HashMap<NodeId, Arc<RaftVolumeLog<RaftNode<VolumeRaftStateMachine>>>> =
+            HashMap::new();
+        for (&id, node) in &cluster.nodes {
+            logs.insert(id, Arc::new(RaftVolumeLog::from_node(Arc::clone(node))));
+        }
+
+        let leader = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+        let leader_id = leader.node_id();
+        let leader_svc = VolumeService::open(
+            cluster.blob_store.clone(),
+            Arc::clone(&logs[&leader_id]) as Arc<dyn VolumeLog>,
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap();
+        leader_svc
+            .create_volume(
+                710,
+                VolumeConfig {
+                    tenant_id: 7,
+                    ..VolumeConfig::default()
+                },
+            )
+            .unwrap();
+        let good_idx = leader.applied_index();
+        for node in cluster.nodes.values() {
+            assert!(
+                wait_until(CATCHUP_TIMEOUT, || node.applied_index() >= good_idx),
+                "node {} did not catch up to index {good_idx}",
+                node.node_id()
+            );
+        }
+
+        // Propose an undecodable v1 LogCommand directly to the leader.
+        let mut v1_payload = Vec::new();
+        v1_payload.extend_from_slice(&1u16.to_le_bytes());
+        v1_payload.push(1u8);
+        let bad_index = match leader.propose(v1_payload) {
+            Ok(receipt) => receipt.index,
+            Err(_) => good_idx + 1,
+        };
+
+        // The poisoned former leader MUST leave consensus promptly.
+        assert!(
+            wait_until(Duration::from_secs(5), || leader.is_stopped()),
+            "poisoned former leader {} did not stop",
+            leader_id
+        );
+        assert!(
+            !leader.is_leader(),
+            "poisoned leader must not remain leader"
+        );
+        assert!(
+            !leader.has_lease(),
+            "poisoned leader must not retain leader lease"
+        );
+        assert_eq!(leader.role(), Role::Follower);
+        assert!(
+            matches!(
+                leader.propose(encode_v2_announce_pause(job(1), 100)),
+                Err(RaftError::NodeStopped)
+            ),
+            "poisoned former leader must reject further proposals with NodeStopped"
+        );
+        let leader_fatal = logs[&leader_id]
+            .fatal_error()
+            .expect("poisoned leader must retain fatal_error after stopping");
+        assert!(
+            leader_fatal.contains(&bad_index.to_string()) && leader_fatal.contains('1'),
+            "leader fatal_error must name index {bad_index} and version 1, got: {leader_fatal}"
+        );
+
+        // The remaining two followers form a quorum, elect a new leader, commit its Noop
+        // (advancing commit_index >= bad_index), apply `bad_index`, and halt as well.
+        assert!(
+            wait_until(ELECTION_TIMEOUT, || {
+                cluster.nodes.values().filter(|n| n.is_stopped()).count() >= 2
+            }),
+            "at least 2 of 3 nodes must halt after bad record commits"
+        );
+
+        // Give the third node a short bounded chance to observe commit_index and halt too
+        // if it received the commit update before the second node stopped.
+        let all_stopped = wait_until(Duration::from_millis(500), || {
+            cluster.nodes.values().all(|n| n.is_stopped())
+        });
+        for (&id, node) in &cluster.nodes {
+            if logs[&id].fatal_error().is_some() {
+                assert!(
+                    wait_until(Duration::from_secs(5), || node.is_stopped()),
+                    "node {id} latched fatal_error but did not stop"
+                );
+                assert!(!node.is_leader());
+                assert!(!node.has_lease());
+            } else {
+                // If the 3rd node did not receive the final leader_commit before the other two
+                // halted, it is 1-of-3 and cannot become leader.
+                assert!(
+                    !all_stopped && !node.is_leader(),
+                    "surviving 1-of-3 node {id} must not be leader"
+                );
+            }
+        }
+
+        // Shut down all nodes cleanly (idempotent on already-stopped nodes) so their WALs are
+        // closed, then assert restarting ANY of the 3 nodes refuses at startup.
+        for (&id, log) in &logs {
+            log.shutdown();
+            assert!(cluster.nodes[&id].is_stopped());
+        }
+        for id in 1u64..=3 {
+            let dir = cluster.temp_dir.path().join(format!("node-{id}"));
+            let err = validate_raft_state_dir(&dir, WalDurability::Fdatasync)
+                .expect_err("restarting any node holding the undecodable record must refuse");
+            assert!(
+                matches!(err, VolumeError::CorruptLog(ref m) if m.contains("version 1")),
+                "node {id} restart validation expected CorruptLog naming version 1, got: {err:?}"
+            );
+        }
+    }
+
+    // Part 2: Dedicated poisoned-follower test in a 3-node cluster.
+    // Nodes 1 & 2 run `NoopStateMachine` (simulating newer-binary majority); Node 3 runs
+    // `VolumeRaftStateMachine` as follower. When a version-3 record commits on Nodes 1 & 2 and
+    // replicates to Follower Node 3, Node 3 stops immediately, stops ACKing appends, cannot be
+    // elected or grant votes, and refuses restart.
+    {
+        let tmp = TempDirGuard::new("3node-poison-follower");
+        let b1 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let b2 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let b3 = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
+        let addrs = vec![(1, b1.addr), (2, b2.addr), (3, b3.addr)];
+        let cluster_cfg = ClusterConfig::voters_only(addrs);
+
+        let dir1 = tmp.path().join("node-1");
+        let dir2 = tmp.path().join("node-2");
+        let dir3 = tmp.path().join("node-3");
+
+        let cfg1 = RaftConfig::new(1, cluster_cfg.clone(), WalDurability::Fdatasync, Some(dir1));
+        let cfg2 = RaftConfig::new(
+            2,
+            cluster_cfg.clone(),
+            WalDurability::Fdatasync,
+            Some(dir2.clone()),
+        );
+        let mut cfg3 = RaftConfig::new(
+            3,
+            cluster_cfg.clone(),
+            WalDurability::Fdatasync,
+            Some(dir3.clone()),
+        );
+        cfg3.election_timeout_min_ms = 500;
+        cfg3.election_timeout_max_ms = 800;
+
+        let n1 = Arc::new(RaftNode::spawn(cfg1, NoopStateMachine, Some(b1)).unwrap());
+        let mut n2 = Some(Arc::new(
+            RaftNode::spawn(cfg2, NoopStateMachine, Some(b2)).unwrap(),
+        ));
+        let sm3 = VolumeRaftStateMachine::new();
+        let fatal3 = sm3.fatal_handle();
+        let n3 = Arc::new(RaftNode::spawn(cfg3, sm3, Some(b3)).unwrap());
+        let n3_log = Arc::new(RaftVolumeLog::from_node_with_handle(
+            Arc::clone(&n3),
+            fatal3,
+        ));
+
+        // Wait for a leader among {1, 2, 3}; if node 3 won, transfer leadership to node 1.
+        assert!(
+            wait_until(ELECTION_TIMEOUT, || {
+                n1.is_leader() || n2.as_ref().unwrap().is_leader() || n3.is_leader()
+            }),
+            "mixed 3-node cluster must elect a leader"
+        );
+        if n3.is_leader() {
+            n3.transfer_leadership(Some(1), ELECTION_TIMEOUT).unwrap();
+            assert!(wait_until(ELECTION_TIMEOUT, || {
+                n1.is_leader() || n2.as_ref().unwrap().is_leader()
+            }));
+        }
+        let (leader, follower_noop_id) = if n1.is_leader() {
+            (Arc::clone(&n1), 2u64)
+        } else {
+            (Arc::clone(n2.as_ref().unwrap()), 1u64)
+        };
+        assert!(
+            wait_until(ELECTION_TIMEOUT, || leader.read_index().is_ok()),
+            "mixed leader read_index barrier"
+        );
+
+        // Commit a valid v2 entry and confirm follower Node 3 applies it.
+        let ok_receipt = leader
+            .propose(encode_v2_announce_pause(job(10), 5_000))
+            .unwrap();
+        assert!(
+            wait_until(CATCHUP_TIMEOUT, || n3.applied_index() >= ok_receipt.index),
+            "follower node 3 did not apply valid v2 entry"
+        );
+
+        // Commit an undecodable v3 entry followed by another v2 entry so leader_commit >= bad_idx
+        // is guaranteed to reach follower Node 3.
+        let bad_v3 = vec![3u8, 0u8, 1u8];
+        let bad_receipt = leader.propose(bad_v3).unwrap();
+        let _ = leader
+            .propose(encode_v2_announce_pause(job(11), 6_000))
+            .unwrap();
+
+        // Follower Node 3 MUST stop promptly and retain the fatal error message.
+        assert!(
+            wait_until(Duration::from_secs(5), || n3.is_stopped()),
+            "poisoned follower node 3 did not stop"
+        );
+        assert!(!n3.is_leader());
+        assert!(!n3.has_lease());
+        assert_eq!(n3.role(), Role::Follower);
+        assert!(matches!(
+            n3.propose(encode_v2_announce_pause(job(12), 7_000)),
+            Err(RaftError::NodeStopped)
+        ));
+        let n3_fatal = n3_log
+            .fatal_error()
+            .expect("poisoned follower must retain fatal_error after stopping");
+        assert!(
+            n3_fatal.contains(&bad_receipt.index.to_string()) && n3_fatal.contains('3'),
+            "follower fatal_error must name index {} and version 3, got: {n3_fatal}",
+            bad_receipt.index
+        );
+
+        // Prove poisoned follower Node 3 does NOT acknowledge further appends:
+        // shut down the other healthy Noop peer so only {leader, poisoned Node 3} remain.
+        let other_healthy = if follower_noop_id == 2 {
+            n2.take().unwrap()
+        } else {
+            Arc::clone(&n1)
+        };
+        other_healthy.shutdown();
+
+        let no_quorum_res = leader.propose_with_timeout(
+            encode_v2_announce_pause(job(13), 8_000),
+            None,
+            Duration::from_millis(600),
+        );
+        assert!(
+            no_quorum_res.is_err(),
+            "leader must NOT reach quorum via poisoned follower node 3, got: {no_quorum_res:?}"
+        );
+
+        // Shut down the leader and restart the stopped healthy peer so only {restarted healthy
+        // peer, poisoned Node 3} exist: poisoned Node 3 must neither grant a vote nor win election.
+        let leader_id = leader.node_id();
+        leader.shutdown();
+        let restart_addr = cluster_cfg
+            .addrs
+            .iter()
+            .find(|&&(id, _)| id == follower_noop_id)
+            .unwrap()
+            .1;
+        let restart_dir = tmp.path().join(format!("node-{follower_noop_id}"));
+        let rebind_deadline = Instant::now() + Duration::from_secs(10);
+        let bound_restart = loop {
+            match BoundRaftNode::<NoopStateMachine>::bind(restart_addr) {
+                Ok(b) => break b,
+                Err(err) => {
+                    assert!(
+                        Instant::now() < rebind_deadline,
+                        "could not rebind {restart_addr}: {err}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let restarted = Arc::new(
+            RaftNode::spawn(
+                RaftConfig::new(
+                    follower_noop_id,
+                    cluster_cfg,
+                    WalDurability::Fdatasync,
+                    Some(restart_dir),
+                ),
+                NoopStateMachine,
+                Some(bound_restart),
+            )
+            .unwrap(),
+        );
+        let read_res = restarted.read_index_with_timeout(Duration::from_millis(700));
+        assert!(
+            read_res.is_err(),
+            "healthy peer {follower_noop_id} must not win election with only poisoned node 3 (leader {leader_id} stopped), got: {read_res:?}"
+        );
+        assert!(
+            !n3.is_leader(),
+            "poisoned follower node 3 must never become leader"
+        );
+        assert!(n3.is_stopped());
+
+        restarted.shutdown();
+        n3_log.shutdown();
+        if let Some(n2) = n2 {
+            n2.shutdown();
+        }
+        n1.shutdown();
+
+        // Restart validation on Node 3's state dir must refuse the v3 record at startup.
+        let restart_err = validate_raft_state_dir(&dir3, WalDurability::Fdatasync)
+            .expect_err("restarting poisoned follower node 3 must refuse at startup");
+        assert!(
+            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("version 3")),
+            "expected CorruptLog naming version 3, got: {restart_err:?}"
+        );
+    }
+}
+
+#[test]
+fn raft_inflight_write_behind_undecodable_record_returns_corrupt_log_without_applying() {
+    // 1. Build a 3-node Fdatasync cluster with lease reads and generous election/quorum timers so
+    //    we can hold followers partitioned while deterministically ordering an undecodable v1
+    //    record K strictly ahead of an in-flight client CreateVolume(901) through VolumeServer.
+    let tmp = TempDirGuard::new("inflight-behind-bad");
+    let blob_store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let ids: [NodeId; 3] = [1, 2, 3];
+    let mut bounds = Vec::with_capacity(3);
+    let mut addr_list = Vec::with_capacity(3);
+    for &id in &ids {
+        let b = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
+        addr_list.push((id, b.addr));
+        bounds.push(b);
+    }
+    let cluster_cfg = ClusterConfig::voters_only(addr_list);
+    let mut nodes: HashMap<NodeId, Arc<RaftNode<VolumeRaftStateMachine>>> = HashMap::new();
+    let mut logs: HashMap<NodeId, Arc<RaftVolumeLog<RaftNode<VolumeRaftStateMachine>>>> =
+        HashMap::new();
+    for (id, b) in ids.into_iter().zip(bounds) {
+        let mut cfg = RaftConfig::new(
+            id,
+            cluster_cfg.clone(),
+            WalDurability::Fdatasync,
+            Some(tmp.path().join(format!("node-{id}"))),
+        );
+        cfg.election_timeout_min_ms = 2_000;
+        cfg.election_timeout_max_ms = 3_000;
+        cfg.check_quorum_timeout_ms = 4_000;
+        cfg.lease_reads = true;
+        cfg.lease_margin_ms = 50;
+        let sm = VolumeRaftStateMachine::new();
+        let fatal = sm.fatal_handle();
+        let node = Arc::new(RaftNode::spawn(cfg, sm, Some(b)).unwrap());
+        let log = Arc::new(RaftVolumeLog::from_node_with_handle(
+            Arc::clone(&node),
+            fatal,
+        ));
+        nodes.insert(id, node);
+        logs.insert(id, log);
+    }
+
+    assert!(
+        wait_until(ELECTION_TIMEOUT, || nodes.values().any(|n| n.is_leader())),
+        "3-node cluster must elect a leader"
+    );
+    let leader_id = nodes
+        .iter()
+        .find(|(_, n)| n.is_leader())
+        .map(|(&id, _)| id)
+        .unwrap();
+    let leader = Arc::clone(&nodes[&leader_id]);
+    wait_read_index(&leader, ELECTION_TIMEOUT);
+    let followers: Vec<Arc<RaftNode<VolumeRaftStateMachine>>> = nodes
+        .iter()
+        .filter(|&(&id, _)| id != leader_id)
+        .map(|(_, n)| Arc::clone(n))
+        .collect();
+
+    let svc = Arc::new(
+        VolumeService::open(
+            blob_store.clone(),
+            Arc::clone(&logs[&leader_id]) as Arc<dyn VolumeLog>,
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap(),
+    );
+    let syncs_before_create = leader.wal_sync_count();
+    svc.create_volume(
+        700,
+        VolumeConfig {
+            tenant_id: 7,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            leader.wal_sync_count() > syncs_before_create
+        }),
+        "initial CreateVolume(700) must finish local WAL sync before partitioning followers"
+    );
+
+    // Start a real VolumeServer loop backed by `svc` and connect a real TCP VolumeClient.
+    let server =
+        VolumeServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc)).unwrap();
+    let bound_addr = server.bound_addr().clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv_handle = thread::spawn(move || server.serve_until(stop_srv));
+
+    let mut client = VolumeClient::connect(&bound_addr).unwrap();
+    client
+        .set_timeouts(Some(Duration::from_secs(10)), Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(client.handshake().unwrap(), 2);
+    // Confirm the client path and leader lease are warm.
+    assert!(matches!(
+        client
+            .call(0, 0, VolumeRequest::GetVolumeInfo { volume_id: 700 })
+            .unwrap(),
+        VolumeResponse::VolumeInfo { volume_id: 700, .. }
+    ));
+    assert!(
+        wait_until(Duration::from_secs(2), || leader.has_lease()),
+        "leader must hold a read lease before partitioning followers"
+    );
+
+    let before_applied = svc.last_applied_index();
+    let before_epoch = svc.root_set_epoch();
+
+    // Partition both followers so neither K nor K+1 can commit until we heal one follower.
+    for f in &followers {
+        f.set_partitioned(true);
+    }
+
+    // Enqueue undecodable v1 record K first and wait for it to hit the leader's local WAL.
+    let syncs_before_k = leader.wal_sync_count();
+    let leader_k = Arc::clone(&leader);
+    let mut v1_payload = Vec::new();
+    v1_payload.extend_from_slice(&1u16.to_le_bytes());
+    v1_payload.push(1u8);
+    let k_handle = thread::spawn(move || leader_k.propose(v1_payload));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            leader.wal_sync_count() > syncs_before_k
+        }),
+        "undecodable entry K must be persisted to leader WAL before client write"
+    );
+
+    // Now send CreateVolume(901) from the real TCP client through VolumeServer -> VolumeService ->
+    // RaftVolumeLog::append -> leader.propose, and wait for it to hit the leader's WAL behind K.
+    let syncs_after_k = leader.wal_sync_count();
+    let client_handle = thread::spawn(move || {
+        client.call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: 901,
+                config: VolumeConfig {
+                    tenant_id: 7,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+    });
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            leader.wal_sync_count() > syncs_after_k
+        }),
+        "in-flight client write CreateVolume(901) must be persisted to leader WAL behind K"
+    );
+
+    // Heal one follower so [K, K+1] commit together on the leader!
+    followers[0].set_partitioned(false);
+
+    let _ = k_handle.join().expect("K proposer thread must not panic");
+    let client_res = client_handle.join().expect("client thread must not panic");
+    match client_res {
+        Err(VolumeError::CorruptLog(msg))
+        | Err(VolumeError::Remote {
+            code: 23,
+            message: msg,
+        }) => {
+            assert!(
+                msg.contains("version 1"),
+                "client CorruptLog error must name version 1, got: {msg}"
+            );
+        }
+        other => panic!(
+            "in-flight write behind undecodable record MUST return Err(CorruptLog / wire code 23), never Ok; got: {other:?}"
+        ),
+    }
+
+    // VolumeService's in-memory state MUST NOT contain volume 901 (last_applied_index and
+    // root_set_epoch must be unchanged).
+    assert_eq!(
+        svc.last_applied_index(),
+        before_applied,
+        "in-flight write behind undecodable record must NOT advance VolumeService last_applied_index"
+    );
+    assert_eq!(
+        svc.root_set_epoch(),
+        before_epoch,
+        "in-flight write behind undecodable record must NOT mutate VolumeService state"
+    );
+
+    // The real server loop must halt on its own and return Err(CorruptLog).
+    assert!(
+        wait_until(Duration::from_secs(5), || srv_handle.is_finished()),
+        "VolumeServer::serve_until did not halt after fatal decode error"
+    );
+    let srv_err = srv_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect_err("VolumeServer must exit with Err(CorruptLog)");
+    assert!(
+        matches!(srv_err, VolumeError::CorruptLog(_)),
+        "expected CorruptLog from VolumeServer, got: {srv_err:?}"
+    );
+
+    for log in logs.values() {
+        log.shutdown();
+    }
+
+    // 2. Also verify direct `RaftVolumeLog::append` on an undecodable payload returns CorruptLog.
+    let single = StatefulVolumeCluster::start("direct-append-bad", 1, WalDurability::InMemory);
+    let single_node = single.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let single_log = RaftVolumeLog::from_node(Arc::clone(&single_node));
+    let append_err = single_log
+        .append(&[1u8, 0u8, 1u8])
+        .expect_err("RaftVolumeLog::append of undecodable payload must return Err(CorruptLog)");
+    assert!(
+        matches!(append_err, VolumeError::CorruptLog(_)),
+        "expected CorruptLog from RaftVolumeLog::append, got: {append_err:?}"
+    );
+    single_log.shutdown();
+}
+
+#[test]
+fn validate_raft_state_dir_handles_empty_snapshot_plus_tail_and_torn_tail() {
+    // 1. Empty directory and non-existent directory return Ok(()) without creating files.
+    let tmp = TempDirGuard::new("validate-raft-dir");
+    let absent_dir = tmp.path().join("does-not-exist");
+    validate_raft_state_dir(&absent_dir, WalDurability::Fdatasync).unwrap();
+    assert!(!absent_dir.exists());
+
+    let empty_dir = tmp.path().join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+    validate_raft_state_dir(&empty_dir, WalDurability::Fdatasync).unwrap();
+    assert!(!empty_dir.join("raft.wal").exists());
+    assert!(!empty_dir.join("raft.snap").exists());
+
+    // 2. Valid v2 RVVR snapshot + valid v2 WAL tail -> Ok(()); snapshot + v1 tail -> Err.
+    let mut sm = VolumeRaftStateMachine::new();
+    let v2_tail = encode_v2_announce_pause(job(42), 9_999);
+    assert!(sm.apply(1, LeaderTerm(1), &v2_tail).is_empty());
+    let valid_v2_snap = sm.encode_to_bytes().unwrap();
+
+    let snap_tail_dir = tmp.path().join("snap-plus-tail");
+    let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:1".parse().unwrap())]);
+    {
+        let (mut wal, _) =
+            RaftWal::open_and_recover(&snap_tail_dir, WalDurability::Fdatasync).unwrap();
+        let req_snap = PersistRequest {
+            persist_id: 1,
+            hard_state: Some(HardState {
+                term: LeaderTerm(1),
+                voted_for: Some(1),
+            }),
+            truncate_after: None,
+            entries: Vec::new(),
+            snapshot: Some(RaftSnapshot {
+                last_included_index: 1,
+                last_included_term: LeaderTerm(1),
+                config: cfg.clone(),
+                data: valid_v2_snap.into(),
+            }),
+            snapshot_suffix: Vec::new(),
+        };
+        let req_tail = PersistRequest {
+            persist_id: 2,
+            hard_state: None,
+            truncate_after: None,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: LeaderTerm(1),
+                kind: EntryKind::Normal,
+                payload: encode_v2_announce_pause(job(43), 10_000),
+            }],
+            snapshot: None,
+            snapshot_suffix: Vec::new(),
+        };
+        wal.apply_persist_group(&[req_snap]).unwrap();
+        wal.apply_persist_group(&[req_tail]).unwrap();
+    }
+    validate_raft_state_dir(&snap_tail_dir, WalDurability::Fdatasync)
+        .expect("valid v2 snapshot + valid v2 WAL tail must pass validation");
+
+    // Appending an undecodable v1 tail entry after the valid v2 snapshot must be refused.
+    {
+        let (mut wal, _) =
+            RaftWal::open_and_recover(&snap_tail_dir, WalDurability::Fdatasync).unwrap();
+        let req_bad_tail = PersistRequest {
+            persist_id: 3,
+            hard_state: None,
+            truncate_after: None,
+            entries: vec![RaftLogEntry {
+                index: 3,
+                term: LeaderTerm(1),
+                kind: EntryKind::Normal,
+                payload: vec![1u8, 0u8, 1u8],
+            }],
+            snapshot: None,
+            snapshot_suffix: Vec::new(),
+        };
+        wal.apply_persist_group(&[req_bad_tail]).unwrap();
+    }
+    let bad_tail_err = validate_raft_state_dir(&snap_tail_dir, WalDurability::Fdatasync)
+        .expect_err("valid v2 snapshot + v1 WAL tail must be refused");
+    assert!(
+        matches!(bad_tail_err, VolumeError::CorruptLog(ref m) if m.contains("version 1")),
+        "expected CorruptLog naming version 1 for v1 WAL tail, got: {bad_tail_err:?}"
+    );
+
+    // 3. Log whose last record is partially written (torn tail) is tolerated just like recovery.
+    let torn_dir = tmp.path().join("torn-tail");
+    {
+        let (mut wal, _) = RaftWal::open_and_recover(&torn_dir, WalDurability::Fdatasync).unwrap();
+        let req = PersistRequest {
+            persist_id: 1,
+            hard_state: Some(HardState {
+                term: LeaderTerm(1),
+                voted_for: Some(1),
+            }),
+            truncate_after: None,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: LeaderTerm(1),
+                    kind: EntryKind::Normal,
+                    payload: encode_v2_announce_pause(job(50), 1_000),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: LeaderTerm(1),
+                    kind: EntryKind::Normal,
+                    payload: encode_v2_announce_pause(job(51), 2_000),
+                },
+            ],
+            snapshot: None,
+            snapshot_suffix: Vec::new(),
+        };
+        wal.apply_persist_group(&[req]).unwrap();
+    }
+    let wal_path = torn_dir.join("raft.wal");
+    let raw = fs::read(&wal_path).unwrap();
+    // Chop 5 bytes off the last record so it is partially written.
+    fs::write(&wal_path, &raw[..raw.len() - 5]).unwrap();
+    validate_raft_state_dir(&torn_dir, WalDurability::Fdatasync)
+        .expect("partially written last WAL record must be tolerated like RaftWal recovery");
 }

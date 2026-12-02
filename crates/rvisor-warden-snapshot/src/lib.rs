@@ -21,9 +21,9 @@ pub mod template_upgrade;
 
 pub use capture::{
     BackgroundCommitHandle, CaptureInput, CaptureOptions, CleanPageRecord, CommittedSnapshot,
-    FrozenExtentHold, FrozenSnapshot, InMemoryForkResult, LazyBackedRange, SnapshotCommitStats,
-    SnapshotEngine, SnapshotLineage, SnapshotTableSource, TableLineage, TableSource,
-    TransientSecretsProvider, alloc_family_id,
+    FrozenExtentHold, FrozenSnapshot, ImageFileInodes, InMemoryForkResult, LazyBackedRange,
+    SnapshotCommitStats, SnapshotEngine, SnapshotLineage, SnapshotTableSource, TableLineage,
+    TableSource, TransientSecretsProvider, alloc_family_id,
 };
 pub use cpu_compat::{
     ARM64_CPU_FEATURES_WIRE_LEN, GUEST_CPU_TAG_ARM64, GUEST_CPU_TAG_X86_64, GuestCpuFeatures,
@@ -51,10 +51,10 @@ pub use handover::{
 };
 pub use manifest::{
     CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MAX_TABLE_IMAGE_BYTES,
-    MAX_TABLE_IMAGE_SLICES, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc,
+    MAX_TABLE_IMAGE_SLICES, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc, RVIM_FS_KIND,
     SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest,
     SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC, TABLE_IMAGE_INDEX_VERSION,
-    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
+    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc, VolumeMountManifestEntry,
 };
 pub use migration::{
     CommitEpochGuard, DirtySource, GuestPageRange, InMemoryMigrationTransport,

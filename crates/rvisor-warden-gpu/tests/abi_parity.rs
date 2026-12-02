@@ -29,8 +29,8 @@ use rvisor_warden_gpu::abi::versions::{
     bench_lookup_rm_control_match_latest, bench_lookup_uvm_match_latest,
 };
 use rvisor_warden_gpu::abi::{
-    AbiError, ClassId, DriverAbi, DriverCapabilities, DriverSupportStatus, DriverVersion,
-    HandlerKind, IoctlKind, MAX_IOCTL_PAYLOAD_SIZE, NvHandle, NvP64, NvUuid,
+    AbiError, AbiProfile, ClassId, DriverAbi, DriverCapabilities, DriverSupportStatus,
+    DriverVersion, HandlerKind, IoctlKind, MAX_IOCTL_PAYLOAD_SIZE, NvHandle, NvP64, NvUuid,
 };
 
 // ---------------------------------------------------------------------------
@@ -294,6 +294,16 @@ const EXPECTED_TAGS: &[&str] = &[
     "580.196.11",
     "595.112.13",
     "615.78.08",
+    "620.70.10",
+];
+
+const EXPECTED_SUPPORTED_VERSIONS: &[&str] = &[
+    "550.54.15",
+    "570.133.07",
+    "580.196.11",
+    "595.112.13",
+    "615.78.08",
+    "615.71.09",
     "620.70.10",
 ];
 
@@ -589,12 +599,38 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
     let snap = load_snapshot();
     let releases = snap.get("releases").as_obj();
 
-    // Verify SUPPORTED_VERSIONS matches EXPECTED_TAGS exactly
+    // Verify SUPPORTED_VERSIONS matches expected profiles + zero-drift verified aliases
     let supported_strs: Vec<String> = DriverAbi::supported_versions()
         .iter()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(supported_strs, EXPECTED_TAGS);
+    assert_eq!(supported_strs, EXPECTED_SUPPORTED_VERSIONS);
+
+    // Every Supported version-tree alias must carry a zero-drift proof in spec_snapshot.json
+    let verified_aliases = snap.get("verified_aliases").as_obj();
+    for node in snap.get("version_tree").as_arr() {
+        let ver = node.get("version").as_str();
+        let profile_tag = node.get("profile_tag").as_str();
+        if node.get("status").as_str() == "Supported" && ver != profile_tag {
+            let proof = verified_aliases
+                .get(ver)
+                .unwrap_or_else(|| panic!("Supported alias `{ver}` missing from verified_aliases"));
+            assert_eq!(proof.get("profile_tag").as_str(), profile_tag);
+            assert_eq!(proof.get("drifted_structs").as_u64(), 0);
+            assert_eq!(proof.get("drifted_constants").as_u64(), 0);
+            assert!(proof.get("exact_release_match").as_bool());
+            let alias_targets: Vec<&str> = proof
+                .get("targets_verified")
+                .as_arr()
+                .iter()
+                .map(Json::as_str)
+                .collect();
+            assert_eq!(
+                alias_targets,
+                vec!["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+            );
+        }
+    }
 
     for &tag in EXPECTED_TAGS {
         let ver = DriverVersion::parse(tag).expect("valid version tag");
@@ -1001,6 +1037,7 @@ fn version_tree_inheritance_and_qualification_policy() {
     let v580 = DriverVersion::new(580, 196, 11);
     let v595 = DriverVersion::new(595, 112, 13);
     let v615 = DriverVersion::new(615, 78, 8);
+    let v615_71 = DriverVersion::new(615, 71, 9);
     let v620_unqual = DriverVersion::new(620, 51, 0);
     let v620 = DriverVersion::new(620, 70, 10);
     let unknown = DriverVersion::new(535, 104, 5);
@@ -1008,6 +1045,10 @@ fn version_tree_inheritance_and_qualification_policy() {
     // Qualification statuses
     assert_eq!(
         DriverAbi::support_status(v550),
+        DriverSupportStatus::Supported
+    );
+    assert_eq!(
+        DriverAbi::support_status(v615_71),
         DriverSupportStatus::Supported
     );
     assert_eq!(
@@ -1053,6 +1094,18 @@ fn version_tree_inheritance_and_qualification_policy() {
         Err(AbiError::UnqualifiedDriver(v620_unqual))
     );
     let abi_615 = DriverAbi::for_version(v615, false).unwrap();
+    let abi_615_71 = DriverAbi::for_version(v615_71, false).unwrap();
+    assert_eq!(abi_615_71.status(), DriverSupportStatus::Supported);
+    assert_eq!(abi_615_71.profile(), AbiProfile::R615);
+    assert_eq!(abi_615_71.parent_version(), Some(v615));
+    assert_eq!(
+        abi_615_71.all_frontend_ioctls(),
+        abi_615.all_frontend_ioctls()
+    );
+    assert_eq!(abi_615_71.all_rm_allocs(), abi_615.all_rm_allocs());
+    assert_eq!(abi_615_71.all_rm_controls(), abi_615.all_rm_controls());
+    assert_eq!(abi_615_71.all_uvm_ioctls(), abi_615.all_uvm_ioctls());
+
     let abi_620_u = DriverAbi::for_version(v620_unqual, true).unwrap();
     assert_eq!(abi_620_u.parent_version(), Some(v615));
     assert_eq!(abi_620_u.all_rm_allocs(), abi_615.all_rm_allocs());
@@ -1061,6 +1114,10 @@ fn version_tree_inheritance_and_qualification_policy() {
     assert_eq!(
         DriverAbi::version_ancestry(v620),
         Some(vec![v620, v615, v595, v580, v570, v550])
+    );
+    assert_eq!(
+        DriverAbi::version_ancestry(v615_71),
+        Some(vec![v615_71, v615, v595, v580, v570, v550])
     );
     assert_eq!(
         DriverAbi::version_ancestry(v570_unqual),
@@ -1527,13 +1584,13 @@ fn live_nvidia_headers_verify_when_env_set() {
         .arg("--headers-dir")
         .arg(&headers_path);
 
-    // If only a subset of release tag directories are present locally, verify that subset.
-    let present_tags: Vec<&str> = EXPECTED_TAGS
+    // If only a subset of release/alias tag directories are present locally, verify that subset.
+    let present_tags: Vec<&str> = EXPECTED_SUPPORTED_VERSIONS
         .iter()
         .copied()
         .filter(|t| headers_path.join(t).is_dir())
         .collect();
-    if !present_tags.is_empty() && present_tags.len() < EXPECTED_TAGS.len() {
+    if !present_tags.is_empty() && present_tags.len() < EXPECTED_SUPPORTED_VERSIONS.len() {
         cmd.arg("--tags").arg(present_tags.join(","));
     }
 

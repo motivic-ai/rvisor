@@ -1,0 +1,18 @@
+loadavg start: 2.51 3.87 3.73
+Conformance triage (5 binaries not passing under rvisor; native `strace -f -c` census vs 200 syscalls registered in rvisor-kernel-sys for x86_64):
+  traced: 5 (2 hit the 25s timeout, partial census; no trace from: []; harness errors: [])
+  failing although every syscall they use natively is registered: 3
+
+rvisor failure signatures (status: last diagnostic line):
+     1  failed: failed_subtests=[ExecTest.InterpreterScript, ExecTest.SUIDExecGainsUID, ExecTest.SGIDExecGainsGID, ExecTest.ExecuteOnlySpecialFiles, ExecTest.ExecuteOnlyPtyReplicaAcquiresNoControllingTerminal]
+     1  failed: failed_subtests=[ForkTest.Affinity, CloneTest.NewUserNamespacePermitsAllOtherNamespaces, CloneTest.NewUserMountNamespace, CloneTest.CloneParentInitProcessFails, CloneTest.Clone3NewUserAndNewNamespaceWithoutCapSysAdmin]
+     1  failed: failed_subtests=[StatTest.StatxMntIdBindMount, StatTest.StatxMountRootBindMountSourceAndUnmount, StatTest.StatxMountRootBindMountFile, All/StatxMountRootTest.SetOnMountRoot/Tmpfs, All/StatxMountRootTest.SetOnMountRoot/BindMount]
+     1  timed_out: failed_subtests=[Pipes/PipeTest.BlockPartialWriteClosed/pipe]
+     1  timed_out: failed_subtests=[Waiters/WaitAnyChildTest.WaitedChildRusage/0]
+
+| Rank | Missing syscall | Binaries using it | Binaries fully covered through this rank |
+|---:|---|---:|---:|
+| 1 | `memfd_create` | 1 | 1 |
+| 2 | `restart_syscall` | 1 | 2 |
+exit=0
+loadavg end: 4.58 4.25 3.86

@@ -581,7 +581,7 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
         }
     }
 
-    // Retired G1 client must now fail TLS 1.3 handshake with Io error before RVPM handler.
+    // Retired G1 client must now be rejected with Io error before RVPM handler.
     let err = g1_client
         .release(42, "unknown-transfer", &PeerTransferToken::new([0x33; 32]))
         .expect_err("retired G1 client must be rejected after G2 trust-bundle hot-reload");
@@ -589,4 +589,576 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
         matches!(err, PagerError::Io(_)),
         "expected TLS Io rejection for retired G1 client, got {err:?}"
     );
+}
+
+#[cfg(unix)]
+mod sighup_tests {
+    use super::*;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::thread::JoinHandle;
+
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+    use rvisor_infra_svid::build_mtls_server_config;
+    use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+    use rvisor_warden_volume::{
+        VolumeFrameHeader, VolumeMessage, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
+        WireVolumeError,
+    };
+    use rvisor_worker_pager::{PagerAdminClient, PagerClient};
+
+    fn atomic_write_pem(path: &Path, content: &str) {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+        fs::write(&tmp, content).expect("write temp pem file");
+        fs::rename(&tmp, path).expect("atomic rename pem file");
+    }
+
+    fn write_svid_pems_atomic(
+        cert_path: &Path,
+        key_path: &Path,
+        bundle_path: &Path,
+        leaf: &LeafSvid,
+        bundle_ders: &[Vec<u8>],
+    ) {
+        let mut cert_pem = String::new();
+        for cert in &leaf.cert_chain_der {
+            cert_pem.push_str(&encode_pem("CERTIFICATE", cert.as_ref()));
+        }
+        atomic_write_pem(cert_path, &cert_pem);
+        atomic_write_pem(
+            key_path,
+            &encode_pem("PRIVATE KEY", &leaf.private_key_pkcs8_der),
+        );
+        let mut bundle_pem = String::new();
+        for anchor in bundle_ders {
+            bundle_pem.push_str(&encode_pem("CERTIFICATE", anchor));
+        }
+        atomic_write_pem(bundle_path, &bundle_pem);
+    }
+
+    fn send_sighup(child: &Child) {
+        let status = Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .expect("invoke kill -HUP");
+        assert!(status.success(), "kill -HUP failed: {status}");
+    }
+
+    fn wait_stderr_occurrences(
+        stderr_path: &Path,
+        needle: &str,
+        min_count: usize,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let content = fs::read_to_string(stderr_path).unwrap_or_default();
+            if content.matches(needle).count() >= min_count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {min_count} occurrence(s) of {needle:?} in {}; stderr:\n{content}",
+                stderr_path.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    struct MockMtlsVolumeServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handshakes: Arc<AtomicU64>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl MockMtlsVolumeServer {
+        fn start(tls_cfg: Arc<ServerConfig>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock volume listener");
+            let addr = listener.local_addr().expect("mock volume local_addr");
+            listener.set_nonblocking(true).expect("set nonblocking");
+            let stop = Arc::new(AtomicBool::new(false));
+            let handshakes = Arc::new(AtomicU64::new(0));
+            let stop_bg = Arc::clone(&stop);
+            let handshakes_bg = Arc::clone(&handshakes);
+            let join = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut tcp, _)) => {
+                            let _ = tcp.set_nonblocking(false);
+                            let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+                            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                            let cfg = Arc::clone(&tls_cfg);
+                            let stop_conn = Arc::clone(&stop_bg);
+                            let handshakes_conn = Arc::clone(&handshakes_bg);
+                            thread::spawn(move || {
+                                let Ok(mut conn) = ServerConnection::new(cfg) else {
+                                    return;
+                                };
+                                while conn.is_handshaking() {
+                                    if stop_conn.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    match conn.complete_io(&mut tcp) {
+                                        Ok(_) => {}
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                ErrorKind::WouldBlock
+                                                    | ErrorKind::TimedOut
+                                                    | ErrorKind::Interrupted
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                }
+                                handshakes_conn.fetch_add(1, Ordering::Release);
+                                let mut stream = StreamOwned::new(conn, tcp);
+                                // Serve a single request per connection and close cleanly so every
+                                // subsequent volume relay RPC forces a fresh mTLS handshake against
+                                // the current server & client SVID credentials.
+                                while !stop_conn.load(Ordering::Relaxed) {
+                                    let mut hdr_buf = [0u8; VolumeFrameHeader::WIRE_LEN];
+                                    match stream.read_exact(&mut hdr_buf) {
+                                        Ok(()) => {}
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                    let Ok(hdr) = VolumeFrameHeader::decode(&hdr_buf) else {
+                                        return;
+                                    };
+                                    let mut body = vec![0u8; hdr.payload_len as usize];
+                                    if stream.read_exact(&mut body).is_err() {
+                                        return;
+                                    }
+                                    let mut full = Vec::with_capacity(hdr_buf.len() + body.len());
+                                    full.extend_from_slice(&hdr_buf);
+                                    full.extend_from_slice(&body);
+                                    let Ok((_h, msg)) = VolumeMessage::decode_frame(&full) else {
+                                        return;
+                                    };
+                                    let reply = match msg {
+                                        VolumeMessage::Hello { max_version, .. } => {
+                                            VolumeMessage::HelloAck {
+                                                negotiated_version: max_version,
+                                            }
+                                        }
+                                        VolumeMessage::Request(VolumeRequestEnvelope {
+                                            request: VolumeRequest::OpenSession { .. },
+                                            ..
+                                        }) => VolumeMessage::Response(Ok(
+                                            VolumeResponse::SessionOpened {
+                                                session_id: 42,
+                                                leader_term: LeaderTerm(1),
+                                                revoked_leases: Vec::new(),
+                                            },
+                                        )),
+                                        other => VolumeMessage::Response(Err(WireVolumeError {
+                                            code: 20,
+                                            message: format!("unexpected request: {other:?}"),
+                                        })),
+                                    };
+                                    let encoded = reply
+                                        .encode_frame(hdr.correlation_id)
+                                        .expect("encode reply");
+                                    if stream.write_all(&encoded).is_err()
+                                        || stream.flush().is_err()
+                                    {
+                                        return;
+                                    }
+                                    stream.conn.send_close_notify();
+                                    let _ = stream.conn.complete_io(&mut stream.sock);
+                                    return;
+                                }
+                            });
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handshakes,
+                join: Some(join),
+            }
+        }
+
+        fn handshakes(&self) -> u64 {
+            self.handshakes.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for MockMtlsVolumeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn wait_path_exists(path: &Path, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn encode_open_session_frame(seq: u64, volume_id: u64, job_id: JobId) -> Vec<u8> {
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 0,
+            seq,
+            request: VolumeRequest::OpenSession {
+                volume_id,
+                tenant_id: 0,
+                job_id,
+                placement_epoch: PlacementEpoch(1),
+                held_leases: Vec::new(),
+            },
+        })
+        .encode_frame(seq)
+        .expect("encode OpenSession")
+    }
+
+    #[test]
+    fn cli_pager_mtls_sighup_rotation_peer_and_volume_relay() {
+        let dir = TempDir::new("sighup");
+        let now = now_unix_secs();
+        let mut authority = TwoLoopAuthority::new(
+            TRUST_DOMAIN,
+            now,
+            DEFAULT_ROOT_TTL_SECS,
+            DEFAULT_INTERMEDIATE_TTL_SECS,
+        )
+        .expect("bootstrap authority");
+
+        let pager_svid =
+            SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "pager-sighup")).unwrap();
+        let peer_cli_svid =
+            SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "peer-cli-sighup")).unwrap();
+        let vol_svid =
+            SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-sighup", "node-1"))
+                .unwrap();
+        let wrong_svid =
+            SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "pager-wrong")).unwrap();
+
+        // Generation 1 credentials.
+        let pager_leaf_g1 = authority
+            .issue_leaf(&pager_svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let peer_cli_leaf_g1 = authority
+            .issue_leaf(&peer_cli_svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let vol_leaf_g1 = authority
+            .issue_leaf(&vol_svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let g1_bundle = authority.trust_bundle_store().current();
+        let g1_bundle_ders: Vec<Vec<u8>> = g1_bundle
+            .anchors()
+            .iter()
+            .map(|a| a.raw_der.clone())
+            .collect();
+
+        // Start in-process mTLS RVVM server backed by hot-swappable G1 -> G2 stores.
+        let vol_resolver = Arc::new(RotatingSvidStore::new(&vol_leaf_g1).unwrap());
+        let vol_trust_bundle = TrustBundleStore::new((*g1_bundle).clone());
+        let vol_server_tls = build_mtls_server_config(
+            Arc::clone(&vol_resolver),
+            vol_trust_bundle.clone(),
+            PeerPolicy::exact(pager_svid.clone()),
+        )
+        .expect("build mock volume server TLS");
+        let vol_srv = MockMtlsVolumeServer::start(vol_server_tls);
+
+        let (cert_pem, key_pem, bundle_pem) =
+            write_svid_pems(&dir.0, "pager", &pager_leaf_g1, &g1_bundle_ders);
+
+        let cache_dir = dir.join("c");
+        let sock_path = dir.join("p.sock");
+        let admin_sock = dir.join("a.sock");
+        let peer_addr_file = dir.join("peer.addr");
+        let stderr_file = dir.join("pager.stderr");
+
+        let stderr_handle = fs::File::create(&stderr_file).expect("create stderr file");
+        let mut pager_guard = ChildGuard(Some(
+            Command::new(env!("CARGO_BIN_EXE_rvisor-worker-pager"))
+                .args([
+                    "--cache-dir",
+                    cache_dir.to_str().unwrap(),
+                    "--socket",
+                    sock_path.to_str().unwrap(),
+                    "--admin-socket",
+                    admin_sock.to_str().unwrap(),
+                    "--peer-listen",
+                    "127.0.0.1:0",
+                    "--peer-addr-file",
+                    peer_addr_file.to_str().unwrap(),
+                    "--volume-addr",
+                    &vol_srv.addr.to_string(),
+                    "--tls-cert",
+                    cert_pem.to_str().unwrap(),
+                    "--tls-key",
+                    key_pem.to_str().unwrap(),
+                    "--tls-trust-bundle",
+                    bundle_pem.to_str().unwrap(),
+                    "--tls-trust-domain",
+                    TRUST_DOMAIN,
+                    "--tls-region",
+                    REGION,
+                    "--tls-volume-cluster",
+                    "vol-sighup",
+                    "--tls-reload-interval-ms",
+                    "0",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_handle))
+                .spawn()
+                .expect("spawn mTLS pager with --tls-reload-interval-ms 0"),
+        ));
+
+        let peer_addr = wait_socket_addr_file(&peer_addr_file);
+        wait_path_exists(&sock_path, Duration::from_secs(10));
+        wait_path_exists(&admin_sock, Duration::from_secs(10));
+
+        // Register a sandbox allowed to access volume 77 and connect a PagerClient.
+        let job_id = JobId::new(1, 77);
+        let mut admin = PagerAdminClient::connect(&admin_sock).expect("connect admin");
+        admin
+            .register_sandbox(job_id, 1, PlacementEpoch(1), &[77])
+            .expect("register sandbox");
+        let mut pager_cli =
+            PagerClient::connect_unix(job_id, &sock_path).expect("connect pager unix");
+
+        let sni = ServerName::try_from("pager-peer.rvisor.internal").unwrap();
+        let g1_peer_tls = build_mtls_client_config(
+            Arc::new(RotatingSvidStore::new(&peer_cli_leaf_g1).unwrap()),
+            TrustBundleStore::new((*g1_bundle).clone()),
+            PeerPolicy::exact(pager_svid.clone()),
+        )
+        .expect("build G1 peer client TLS");
+        let g1_peer_client = PeerStreamClient::new(peer_addr)
+            .with_timeout(Duration::from_secs(2))
+            .with_tls_config(sni.clone(), g1_peer_tls);
+
+        // 1. G1 inbound PeerStreamServer + outbound SocketVolumeRelayBackend both work.
+        assert!(matches!(
+            g1_peer_client.release(42, "unknown", &PeerTransferToken::new([0x44; 32])),
+            Err(PagerError::Unauthorized(_))
+        ));
+        let open_reply_g1 = pager_cli
+            .volume_relay_call(77, 1, &encode_open_session_frame(1, 77, job_id))
+            .expect("G1 outbound volume relay must succeed");
+        let (_, msg_g1) = VolumeMessage::decode_frame(&open_reply_g1).expect("decode G1 reply");
+        assert!(matches!(
+            msg_g1,
+            VolumeMessage::Response(Ok(VolumeResponse::SessionOpened { session_id: 42, .. }))
+        ));
+        assert_eq!(
+            vol_srv.handshakes(),
+            1,
+            "initial G1 volume relay RPC must complete 1 mTLS handshake"
+        );
+
+        // 2. Rotate Root CA + issue G2 leaves + retire G1 root.
+        authority
+            .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+            .unwrap();
+        let pager_leaf_g2 = authority
+            .issue_leaf(&pager_svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let peer_cli_leaf_g2 = authority
+            .issue_leaf(&peer_cli_svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let vol_leaf_g2 = authority
+            .issue_leaf(&vol_svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        authority.retire_previous_root();
+
+        let g2_bundle = authority.trust_bundle_store().current();
+        assert_eq!(g2_bundle.anchors().len(), 1, "only G2 root remains");
+        let g2_bundle_ders: Vec<Vec<u8>> = g2_bundle
+            .anchors()
+            .iter()
+            .map(|a| a.raw_der.clone())
+            .collect();
+
+        // Switch mock volume server to G2-only, atomically write pager G2 PEMs, send SIGHUP.
+        vol_trust_bundle.update((*g2_bundle).clone());
+        vol_resolver.update(&vol_leaf_g2).unwrap();
+        write_svid_pems_atomic(
+            &cert_pem,
+            &key_pem,
+            &bundle_pem,
+            &pager_leaf_g2,
+            &g2_bundle_ders,
+        );
+
+        send_sighup(pager_guard.0.as_ref().expect("pager child"));
+        wait_stderr_occurrences(
+            &stderr_file,
+            "reloaded SVID PEM on SIGHUP",
+            1,
+            Duration::from_secs(5),
+        );
+        assert!(
+            pager_guard
+                .0
+                .as_mut()
+                .expect("child")
+                .try_wait()
+                .expect("try_wait")
+                .is_none(),
+            "pager must stay alive after SIGHUP"
+        );
+
+        let g2_peer_tls = build_mtls_client_config(
+            Arc::new(RotatingSvidStore::new(&peer_cli_leaf_g2).unwrap()),
+            TrustBundleStore::new((*g2_bundle).clone()),
+            PeerPolicy::exact(pager_svid),
+        )
+        .expect("build G2 peer client TLS");
+        let g2_peer_client = PeerStreamClient::new(peer_addr)
+            .with_timeout(Duration::from_secs(2))
+            .with_tls_config(sni, g2_peer_tls);
+
+        // Both inbound PeerStreamServer and outbound SocketVolumeRelayBackend switch to G2!
+        assert!(matches!(
+            g2_peer_client.release(42, "unknown", &PeerTransferToken::new([0x44; 32])),
+            Err(PagerError::Unauthorized(_))
+        ));
+        assert!(
+            matches!(
+                g1_peer_client.release(42, "unknown", &PeerTransferToken::new([0x44; 32])),
+                Err(PagerError::Io(_))
+            ),
+            "retired G1 peer client must be rejected after SIGHUP rotation to G2"
+        );
+
+        let hello_frame = |corr_id: u64| -> Vec<u8> {
+            VolumeMessage::Hello {
+                min_version: 2,
+                max_version: 2,
+            }
+            .encode_frame(corr_id)
+            .expect("encode Hello frame")
+        };
+
+        let hello_reply_g2 = pager_cli
+            .volume_relay_call(77, 2, &hello_frame(2))
+            .expect("G2 outbound volume relay must succeed after SIGHUP");
+        let (_, msg_g2) = VolumeMessage::decode_frame(&hello_reply_g2).expect("decode G2 reply");
+        assert!(matches!(
+            msg_g2,
+            VolumeMessage::HelloAck {
+                negotiated_version: 2
+            }
+        ));
+        assert_eq!(
+            vol_srv.handshakes(),
+            2,
+            "post-SIGHUP volume relay RPC must complete a fresh G2 mTLS handshake"
+        );
+
+        // 3. Corrupt PEM + SIGHUP -> stays alive, logs failure, keeps G2 active.
+        let saved_g2_key = fs::read_to_string(&key_pem).unwrap();
+        atomic_write_pem(
+            &key_pem,
+            "-----BEGIN PRIVATE KEY-----\ncorrupt-key\n-----END PRIVATE KEY-----\n",
+        );
+        send_sighup(pager_guard.0.as_ref().expect("pager child"));
+        wait_stderr_occurrences(
+            &stderr_file,
+            "SIGHUP SVID PEM reload failed",
+            1,
+            Duration::from_secs(5),
+        );
+        assert!(
+            pager_guard
+                .0
+                .as_mut()
+                .expect("child")
+                .try_wait()
+                .expect("try_wait")
+                .is_none(),
+            "pager must stay alive after corrupt PEM SIGHUP"
+        );
+        assert!(matches!(
+            g2_peer_client.release(42, "unknown", &PeerTransferToken::new([0x44; 32])),
+            Err(PagerError::Unauthorized(_))
+        ));
+        assert!(
+            pager_cli.volume_relay_call(77, 3, &hello_frame(3)).is_ok(),
+            "outbound G2 volume relay must keep working after corrupt PEM SIGHUP"
+        );
+        assert_eq!(
+            vol_srv.handshakes(),
+            3,
+            "volume relay RPC after corrupt PEM SIGHUP must complete a fresh G2 mTLS handshake"
+        );
+        atomic_write_pem(&key_pem, &saved_g2_key);
+
+        // 4. Valid G2-signed PEM with WRONG SPIFFE ID + SIGHUP -> rejected, keeps G2 active.
+        let wrong_leaf_g2 = authority
+            .issue_leaf(&wrong_svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        write_svid_pems_atomic(
+            &cert_pem,
+            &key_pem,
+            &bundle_pem,
+            &wrong_leaf_g2,
+            &g2_bundle_ders,
+        );
+        send_sighup(pager_guard.0.as_ref().expect("pager child"));
+        wait_stderr_occurrences(
+            &stderr_file,
+            "SIGHUP SVID PEM reload failed",
+            2,
+            Duration::from_secs(5),
+        );
+        assert!(
+            pager_guard
+                .0
+                .as_mut()
+                .expect("child")
+                .try_wait()
+                .expect("try_wait")
+                .is_none(),
+            "pager must stay alive after wrong-SPIFFE-ID SIGHUP"
+        );
+        assert!(matches!(
+            g2_peer_client.release(42, "unknown", &PeerTransferToken::new([0x44; 32])),
+            Err(PagerError::Unauthorized(_))
+        ));
+        assert!(
+            pager_cli.volume_relay_call(77, 4, &hello_frame(4)).is_ok(),
+            "outbound G2 volume relay must keep working after wrong-SPIFFE-ID SIGHUP"
+        );
+        assert_eq!(
+            vol_srv.handshakes(),
+            4,
+            "volume relay RPC after wrong-SPIFFE-ID SIGHUP must complete a fresh G2 mTLS handshake"
+        );
+    }
 }

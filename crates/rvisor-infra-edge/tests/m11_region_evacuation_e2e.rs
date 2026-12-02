@@ -50,9 +50,9 @@ use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, EgressBlock as SwitchEgressBlock, EgressPolicy, ImportedSandboxState,
     InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup,
-    ManualClock, MonotonicClock, NicFrame, NicFrameFlags, NicPort, RateLimits, SandboxRegistration,
-    SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport, UpstreamResolver,
-    WardenShmNicHandle,
+    ManualClock, MeshSet, MonotonicClock, NicFrame, NicFrameFlags, NicPort, RateLimits,
+    SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport,
+    UpstreamResolver, WardenShmNicHandle,
 };
 
 const LINUX_EAGAIN: i32 = 11;
@@ -782,7 +782,10 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
         worker_addr: sw1.local_tunnel_addr(),
         region_id: region1_id,
         epoch: PlacementEpoch(1),
+        tenant_id,
+        environment_id: 0,
         network_id,
+        mesh_ids: MeshSet::EMPTY,
     });
 
     let tcp_cfg = TcpConfig::default();
@@ -937,6 +940,8 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
         job_a,
         PlacementEpoch(2),
         network_id,
+        0,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare_move_in on sw2");
@@ -1013,7 +1018,10 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
         worker_addr: sw2.local_tunnel_addr(),
         region_id: region2_id,
         epoch: PlacementEpoch(2),
+        tenant_id,
+        environment_id: 0,
         network_id,
+        mesh_ids: MeshSet::EMPTY,
     });
     // Evict stale worker 1 location cache on Edge 1 so it immediately queries updated Region 2 location.
     edge1.on_worker_departed(1);

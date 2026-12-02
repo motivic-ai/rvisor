@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -39,10 +39,11 @@ use rvisor_worker::live_upgrade::{
     WorkerUpgradeCoordinator, WorkerUpgradeState, recv_handover_ack, send_handover_ack,
     send_handover_request,
 };
-use rvisor_worker::net::{NetConfig, WorkerNet};
+use rvisor_worker::net::{EgressUplinkMode, NetConfig, WorkerNet};
 use rvisor_worker_switch::{
-    ShmNicError, SwitchUpgradeError, WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle,
-    WardenShmNicPump,
+    CidrProto, CidrRule, EgressPolicy, IpCidr, NetPolicySpec, NonceGenerator, PortRange,
+    RuleAction, ShmNicError, SwitchUpgradeError, TunnelCrypto, TunnelHeader, WardenNicDriver,
+    WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, encode_tunnel_datagram,
 };
 
 struct TempDirGuard {
@@ -163,6 +164,7 @@ fn attach_live_sandbox(
     job_id: JobId,
     epoch: PlacementEpoch,
     lease_deadline: Instant,
+    net_policy: Option<&[u8]>,
 ) -> AttachedSandbox {
     let sock_path = tmp.join(format!("warden-{}-{}.nic", job_id.shard, job_id.sequence));
     let listener = UnixListener::bind(&sock_path).expect("bind warden nic socket");
@@ -173,8 +175,16 @@ fn attach_live_sandbox(
         WardenShmNicHandle::attach_from_peer_default(&stream).expect("attach shm nic handle")
     });
 
-    net.attach(job_id, None, epoch, lease_deadline, &sock_path, me)
-        .expect("WorkerNet::attach");
+    net.attach(
+        job_id,
+        None,
+        epoch,
+        lease_deadline,
+        &sock_path,
+        me,
+        net_policy,
+    )
+    .expect("WorkerNet::attach");
     let handle = accept_thread.join().expect("join warden accept thread");
 
     let stack = Arc::new(NetStack::new_default(SandboxId::new(
@@ -321,7 +331,30 @@ fn test_net_config() -> NetConfig {
         egress_uplink: rvisor_worker::EgressUplinkMode::None,
         egress_uplink_allow: Vec::new(),
         egress_uplink_deny: Vec::new(),
+        ..NetConfig::default()
     }
+}
+
+fn send_test_tunnel_datagram(dst: SocketAddr, region_id: u16, tunnel_key: [u8; 32]) {
+    let crypto = TunnelCrypto {
+        inter_region_key: tunnel_key,
+        inter_region_key_id: 0,
+        intra_region_key: None,
+    };
+    let nonce_gen = NonceGenerator::new();
+    let hdr = TunnelHeader::unknown_sandbox(
+        JobId::new(9, 999),
+        42,
+        PlacementEpoch(1),
+        region_id.wrapping_add(1),
+        region_id,
+    );
+    let datagram =
+        encode_tunnel_datagram(hdr, &[], &crypto, &nonce_gen).expect("encode tunnel datagram");
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind test tunnel sender");
+    sender
+        .send_to(&datagram, dst)
+        .expect("send test tunnel datagram");
 }
 
 fn sample_envelope(worker_id: u64, job_a: JobId, job_b: JobId) -> HandoverEnvelope {
@@ -363,14 +396,30 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
 
     let active_net =
         WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+    let tunnel_addr = active_net.tunnel_addr();
+    assert_ne!(tunnel_addr.port(), 0);
     assert_eq!(active_net.free_egress_block_count(), 3);
 
     let lease = Instant::now() + Duration::from_secs(60);
     let job_a = JobId::new(1, 101);
     let job_b = JobId::new(1, 102);
 
-    let sb_a = attach_live_sandbox(&active_net, tmp.path(), job_a, PlacementEpoch(1), lease);
-    let sb_b = attach_live_sandbox(&active_net, tmp.path(), job_b, PlacementEpoch(1), lease);
+    let sb_a = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_a,
+        PlacementEpoch(1),
+        lease,
+        None,
+    );
+    let sb_b = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_b,
+        PlacementEpoch(1),
+        lease,
+        None,
+    );
     assert_eq!(active_net.attached_sandbox_count(), 2);
     assert_eq!(active_net.free_egress_block_count(), 1);
 
@@ -396,7 +445,10 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     let (job_b_ctl, _job_b_peer) = UnixStream::pair().unwrap();
     let envelope = sample_envelope(worker_id, job_a, job_b);
 
-    let standby_cfg = cfg.clone();
+    let mut standby_cfg = cfg.clone();
+    // Matches a live upgrade where the standby carries the same explicit `--net-tunnel-bind`
+    // as the active worker: `prepare_from_peer` must inherit the socket rather than re-bind.
+    standby_cfg.tunnel_bind = tunnel_addr;
     let standby_thread = thread::spawn(move || {
         let session = StandbyHandoverSession::prepare(
             &standby_handover_sock,
@@ -455,6 +507,36 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     assert_eq!(committed.listen_fds.len(), 1);
     assert_eq!(committed.job_fds.len(), 2);
     let new_net = committed.net.expect("standby committed WorkerNet");
+    assert_eq!(
+        new_net.tunnel_addr(),
+        tunnel_addr,
+        "tunnel address must survive live upgrade unchanged"
+    );
+    assert_eq!(active_net.switch().stats().tunnel_rx_datagrams, 0);
+    assert_eq!(new_net.switch().stats().tunnel_rx_datagrams, 0);
+    send_test_tunnel_datagram(tunnel_addr, region_id, tunnel_key);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            new_net.switch().stats().tunnel_rx_datagrams == 1
+        }),
+        "new switch did not receive tunnel datagram at {tunnel_addr}: {:?}",
+        new_net.switch().stats()
+    );
+    assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
+    assert_eq!(active_net.switch().stats().tunnel_rx_datagrams, 0);
+
+    // The old worker goes away: its descriptor closes and the inherited socket keeps working.
+    active_net.stop();
+    drop(active_net);
+    send_test_tunnel_datagram(tunnel_addr, region_id, tunnel_key);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            new_net.switch().stats().tunnel_rx_datagrams == 2
+        }),
+        "new switch did not receive a tunnel datagram after the old worker closed its socket: {:?}",
+        new_net.switch().stats()
+    );
+    assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
     assert_eq!(new_net.attached_sandbox_count(), 2);
     assert_eq!(new_net.switch().registered_sandbox_count(), 2);
     assert_eq!(
@@ -503,7 +585,6 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     drop(sb_a);
     drop(sb_b);
     new_net.stop();
-    active_net.stop();
 }
 
 #[test]
@@ -516,13 +597,29 @@ fn atomic_rollback_on_rejected_handover_leaves_tcp_uninterrupted() {
 
     let active_net =
         WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+    let tunnel_addr = active_net.tunnel_addr();
+    assert_ne!(tunnel_addr.port(), 0);
 
     let lease = Instant::now() + Duration::from_secs(60);
     let job_a = JobId::new(2, 201);
     let job_b = JobId::new(2, 202);
 
-    let sb_a = attach_live_sandbox(&active_net, tmp.path(), job_a, PlacementEpoch(1), lease);
-    let sb_b = attach_live_sandbox(&active_net, tmp.path(), job_b, PlacementEpoch(1), lease);
+    let sb_a = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_a,
+        PlacementEpoch(1),
+        lease,
+        None,
+    );
+    let sb_b = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_b,
+        PlacementEpoch(1),
+        lease,
+        None,
+    );
 
     let (client_sock, server_sock) = establish_tcp(&sb_a, &sb_b, 9090);
     let pre = deterministic_bytes(3, 16 * 1024);
@@ -581,6 +678,21 @@ fn atomic_rollback_on_rejected_handover_leaves_tcp_uninterrupted() {
     assert_eq!(coordinator.state(), WorkerUpgradeState::Active);
     assert_eq!(active_net.attached_sandbox_count(), 2);
     assert_eq!(active_net.switch().registered_sandbox_count(), 2);
+    assert_eq!(
+        active_net.tunnel_addr(),
+        tunnel_addr,
+        "tunnel address must be unchanged after aborted upgrade"
+    );
+    assert_eq!(active_net.switch().stats().tunnel_rx_datagrams, 0);
+    send_test_tunnel_datagram(tunnel_addr, region_id, tunnel_key);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            active_net.switch().stats().tunnel_rx_datagrams == 1
+        }),
+        "active switch did not receive tunnel datagram at {tunnel_addr} after abort: {:?}",
+        active_net.switch().stats()
+    );
+    assert_eq!(active_net.switch().stats().crypto_auth_drops, 0);
 
     // The exact same established TCP connection continues streaming uninterrupted.
     for round in 0u8..3 {
@@ -617,8 +729,22 @@ fn fail_closed_on_mismatched_tunnel_key_rolls_back_cleanly() {
     let job_a = JobId::new(3, 301);
     let job_b = JobId::new(3, 302);
 
-    let sb_a = attach_live_sandbox(&active_net, tmp.path(), job_a, PlacementEpoch(1), lease);
-    let sb_b = attach_live_sandbox(&active_net, tmp.path(), job_b, PlacementEpoch(1), lease);
+    let sb_a = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_a,
+        PlacementEpoch(1),
+        lease,
+        None,
+    );
+    let sb_b = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_b,
+        PlacementEpoch(1),
+        lease,
+        None,
+    );
 
     let (client_sock, server_sock) = establish_tcp(&sb_a, &sb_b, 9091);
     let pre = deterministic_bytes(5, 16 * 1024);
@@ -847,5 +973,159 @@ fn standby_commit_refreshes_handover_timeout_on_switch_socket() {
     );
 
     drop(active_switch_sock);
+    active_net.stop();
+}
+
+#[test]
+fn per_job_net_policy_survives_worker_and_switch_live_upgrade() {
+    let tmp = TempDirGuard::new("per-job-policy");
+    let cfg = NetConfig {
+        egress_uplink: EgressUplinkMode::Host,
+        ..test_net_config()
+    };
+    let worker_id = 82;
+    let region_id = 3;
+    let tunnel_key = [0x99; 32];
+
+    let active_net =
+        WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+
+    let spec = NetPolicySpec {
+        default_action: RuleAction::Deny,
+        allow_http_host_on_port_80: false,
+        cidr_rules: vec![
+            CidrRule::allow(IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24))
+                .with_proto(CidrProto::Tcp)
+                .with_ports(PortRange { lo: 443, hi: 443 }),
+        ],
+        domain_rules: Vec::new(),
+    };
+    let policy_bytes = spec.encode().expect("encode NetPolicySpec");
+    let compiled = spec.compile();
+    let worker_wide = EgressPolicy::allow_cidrs(vec![
+        IpCidr::v4(Ipv4Addr::UNSPECIFIED, 0),
+        IpCidr::v6(Ipv6Addr::UNSPECIFIED, 0),
+    ]);
+    assert_ne!(
+        compiled.digest(),
+        worker_wide.digest(),
+        "test requires per-job policy digest to differ from worker-wide policy digest"
+    );
+
+    let lease = Instant::now() + Duration::from_secs(60);
+    let job_policy = JobId::new(4, 401);
+    let job_default = JobId::new(4, 402);
+
+    let sb_policy = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_policy,
+        PlacementEpoch(1),
+        lease,
+        Some(&policy_bytes),
+    );
+    let sb_default = attach_live_sandbox(
+        &active_net,
+        tmp.path(),
+        job_default,
+        PlacementEpoch(1),
+        lease,
+        None,
+    );
+
+    assert_eq!(
+        active_net
+            .switch()
+            .export_sandbox_state(job_policy)
+            .expect("export pre-upgrade per-job state")
+            .policy_digest,
+        compiled.digest()
+    );
+    assert_eq!(
+        active_net
+            .switch()
+            .export_sandbox_state(job_default)
+            .expect("export pre-upgrade default state")
+            .policy_digest,
+        worker_wide.digest()
+    );
+
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (job_policy_ctl, _job_policy_peer) = UnixStream::pair().unwrap();
+    let (job_default_ctl, _job_default_peer) = UnixStream::pair().unwrap();
+    let envelope = sample_envelope(worker_id, job_policy, job_default);
+
+    let standby_cfg = cfg.clone();
+    let standby_thread = thread::spawn(move || {
+        let session = StandbyHandoverSession::prepare(
+            &standby_handover_sock,
+            Some((&standby_cfg, worker_id, region_id, tunnel_key)),
+        )
+        .expect("standby prepare");
+
+        let standby_net = session.standby_net().expect("standby switch prepared");
+        assert_eq!(standby_net.sandbox_count(), 2);
+        assert_eq!(standby_net.shm_port_count(), 2);
+
+        session
+            .accept_and_commit(&standby_handover_sock, std::process::id(), 2026_1201)
+            .expect("standby commit")
+    });
+
+    let mut coordinator = WorkerUpgradeCoordinator::new();
+    coordinator.begin_upgrade().unwrap();
+    let listen_fds = [listener.as_fd()];
+    let job_fds = [job_policy_ctl.as_fd(), job_default_ctl.as_fd()];
+
+    let outcome = coordinator
+        .execute_handover_with_net(
+            &active_handover_sock,
+            &envelope,
+            &listen_fds,
+            &job_fds,
+            Some(&active_net),
+            Duration::from_secs(10),
+        )
+        .expect("active execute_handover_with_net");
+
+    assert_eq!(coordinator.state(), WorkerUpgradeState::HandedOff);
+    assert!(matches!(outcome.ack, HandoverAck::Accepted { .. }));
+
+    let committed = standby_thread.join().expect("join standby thread");
+    let new_net = committed.net.expect("standby committed WorkerNet");
+
+    let new_policy_digest = new_net
+        .switch()
+        .export_sandbox_state(job_policy)
+        .expect("export post-upgrade per-job state")
+        .policy_digest;
+    assert_eq!(
+        new_policy_digest,
+        compiled.digest(),
+        "per-job policy must survive live upgrade intact"
+    );
+    assert_ne!(
+        new_policy_digest,
+        worker_wide.digest(),
+        "per-job policy must not fall back to worker-wide policy"
+    );
+
+    let new_default_digest = new_net
+        .switch()
+        .export_sandbox_state(job_default)
+        .expect("export post-upgrade default state")
+        .policy_digest;
+    assert_eq!(
+        new_default_digest,
+        worker_wide.digest(),
+        "default-policy sandbox must keep worker-wide policy after live upgrade"
+    );
+
+    new_net.detach(sb_policy.job_id);
+    new_net.detach(sb_default.job_id);
+    drop(sb_policy);
+    drop(sb_default);
+    new_net.stop();
     active_net.stop();
 }

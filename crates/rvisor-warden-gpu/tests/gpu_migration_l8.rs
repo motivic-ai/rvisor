@@ -27,9 +27,9 @@ use rvisor_warden_gpu::scrub::{
     GpuScrubManager, GpuSlotKey, MemoryCleanMarkStore, MockGpuHealthChecker, MockGpuScrubber,
 };
 use rvisor_warden_gpu::snapshot::{
-    CheckpointStorageMode, GpuHardwareSpec, GpuSnapshotOrchestrator, InMemoryCustomStorageSink,
-    MockCudaCheckpointDriver, MockCudaProcessState, MockSandboxProcessControl,
-    SandboxProcessControl, SnapshotConfig, TaskInfo,
+    CheckpointStorageMode, DeviceMappingFault, GpuHardwareSpec, GpuSnapshotOrchestrator,
+    InMemoryCustomStorageSink, MockCudaCheckpointDriver, MockCudaProcessState,
+    MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig, TaskInfo,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -1953,4 +1953,101 @@ fn pinned_range_cap_and_checkpoint_failure_leave_source_unwedged() {
         None
     );
     assert_eq!(source.phase(), GpuMigrationPhase::Aborted);
+}
+
+#[test]
+fn failed_migration_rollback_and_target_restore_keep_proxy_gate_closed() {
+    let vram_size = MIB;
+    let base_limit = 8 * MIB;
+    let base_usage = 2 * MIB;
+
+    let src_gpu = h100_gpu(0, 0x100, 0x41);
+    let src_uuid = src_gpu.uuid;
+    let src_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = src_proxy.open_ctl(0).unwrap();
+    let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&src_proxy, 0xC410, 0, vram_size);
+
+    let backing = InMemoryExtentBacking::new();
+    let pinned = PinnedExtentTracker::new();
+    let mut src_ctrl = MockSandboxProcessControl::new(base_limit, base_usage);
+    src_ctrl.add_task(TaskInfo {
+        tid: 100,
+        tgid: 100,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let mut src_driver = MockCudaCheckpointDriver::new(true);
+    src_driver.register_process(100, src_uuid, vec![0x77; vram_size as usize], Some(102));
+
+    let dst_gpu = h100_gpu(2, 0x300, 0x89);
+    let dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![dst_gpu.clone()]),
+        vec![dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let target_caps = make_target_caps(dst_proxy.assigned_gpus(), true);
+
+    let mut source = GpuMigrationSource::new(
+        802,
+        1,
+        10,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    source.prepare(&src_proxy, &pinned, &target_caps).unwrap();
+    let payload = source
+        .checkpoint_and_freeze(
+            &src_proxy,
+            &pinned,
+            &backing,
+            &mut src_ctrl,
+            &mut src_driver,
+            None,
+        )
+        .unwrap();
+    let wire = payload.encode().unwrap();
+
+    // Target restore failure keeps target proxy gate Armed and never resumes tasks.
+    let mut target = GpuMigrationTarget::new(
+        802,
+        1,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    target.verify_payload(&wire, &target_caps).unwrap();
+    let mut dst_ctrl = MockSandboxProcessControl::new(base_limit, base_usage);
+    let mut dst_driver = MockCudaCheckpointDriver::new(true);
+    dst_driver.inject_fault_during_restore = Some(DeviceMappingFault {
+        tgid: 100,
+        tid: 102,
+        fault_addr: 0x3000,
+    });
+    let target_err = target
+        .restore_and_activate(&dst_proxy, &mut dst_ctrl, &mut dst_driver, None)
+        .unwrap_err();
+    assert!(matches!(target_err, GpuMigrationError::Snapshot(_)));
+    assert_eq!(target.phase(), GpuTargetPhase::Aborted);
+    assert_eq!(dst_proxy.gate().state(), GateState::Armed);
+    assert_eq!(dst_ctrl.resume_all_count, 0);
+    assert_eq!(dst_ctrl.memory_headroom_bytes(), 0);
+
+    // Source rollback failure keeps source proxy gate Armed and world stopped.
+    src_driver.inject_fault_during_restore = Some(DeviceMappingFault {
+        tgid: 100,
+        tid: 102,
+        fault_addr: 0x4000,
+    });
+    let rollback_err = source
+        .abort_and_resume_source(&src_proxy, &mut src_ctrl, &mut src_driver, None)
+        .unwrap_err();
+    assert!(matches!(rollback_err, GpuMigrationError::Snapshot(_)));
+    assert_eq!(source.phase(), GpuMigrationPhase::Aborted);
+    assert!(src_ctrl.is_world_stopped());
+    assert_eq!(src_proxy.gate().state(), GateState::Armed);
+    assert_eq!(src_ctrl.memory_headroom_bytes(), 0);
 }

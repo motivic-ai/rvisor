@@ -65,7 +65,7 @@ use rvisor_infra_edge::api_client::{
 use rvisor_infra_edge::proxy_tier::{
     BalancingPolicy, DomainConfig, ExposureMode, InMemoryIngressDirectory, NoopReplicaWakeup,
     ProxyTierConfig, ProxyTierServer, ReplicaWakeup, ScaleFromZeroConfig, ScaleFromZeroCoordinator,
-    ServicePool, ServiceSpec, WakeupError,
+    ServicePool, ServiceSpec, WakeDemand, WakeupError,
 };
 use rvisor_infra_edge::service_router::{
     ServiceRouter, ServiceRouterConfig, ServiceTlsConfig, TlsKeySource,
@@ -787,7 +787,7 @@ struct BenchDelayedWakeup {
 }
 
 impl ReplicaWakeup for BenchDelayedWakeup {
-    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, service_id: &str, _demand: WakeDemand) -> Result<(), WakeupError> {
         thread::sleep(self.cold_start);
         self.pool.add_replica(self.replica_id, self.replica_addr);
         if let Some(c) = self.coord.lock().unwrap().as_ref() {

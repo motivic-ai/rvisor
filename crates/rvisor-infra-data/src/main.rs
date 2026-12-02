@@ -20,25 +20,26 @@ use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::service::DEFAULT_RAFT_MAX_SNAPSHOT_BYTES;
 use rvisor_infra_data::{
     DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_TLS_SERVER_NAME, DataLog,
-    DataNodeMtlsConfig, DataRaftStateMachine, DataServer, DataService, DataServiceConfig,
-    DurabilityMode, ListenEndpoint, LocalWalDataLog, RaftDataLog, SystemClock,
-    parse_svid_role_list, parse_tls_server_name, write_addr_file,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_SVID_RELOAD_INTERVAL_MS,
+    DEFAULT_TLS_SERVER_NAME, DataLog, DataNodeMtlsConfig, DataRaftStateMachine, DataServer,
+    DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog, RaftDataLog,
+    SystemClock, parse_svid_role_list, parse_tls_server_name, write_addr_file,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_LEASE_MARGIN_MS,
     MIN_LEASE_MARGIN_MS, NodeId, RaftConfig, RaftNode, WalDurability,
 };
 use rvisor_infra_svid::SvidRoleKind;
+#[cfg(unix)]
+use rvisor_infra_svid::{
+    PemReloadOutcome, PemReloadTrigger, PemSvidReloadHandle, PemSvidReloader, spawn_pem_reloader,
+};
 
 const PEER_ADDR_FILE_WAIT: Duration = Duration::from_secs(60);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(3_000);
 /// Past the shutdown timeout, the final WAL flush gets this long before the process is cut off.
 #[cfg(unix)]
 const SHUTDOWN_HARD_SLACK: Duration = Duration::from_secs(1);
-
-#[cfg(unix)]
-const SIGHUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 struct RaftPeer {
     id: NodeId,
@@ -64,6 +65,8 @@ struct TlsArgs {
     shard: String,
     server_name: String,
     client_roles: Vec<SvidRoleKind>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    reload_interval_ms: u64,
 }
 
 struct CliArgs {
@@ -86,7 +89,7 @@ struct CliArgs {
 
 fn usage() -> &'static str {
     "Usage: rvisor-infra-data [OPTIONS]\n\n\
-     High-throughput binary RVDT v1 data primitives service.\n\n\
+     High-throughput binary RVDT v2 data primitives service.\n\n\
      Options:\n\
        --listen <addr|unix://path>      Client listen address (default: 127.0.0.1:0)\n\
        --state-dir <dir>                Persistent state directory (WAL, Raft log in <dir>/raft, blobs)\n\
@@ -118,11 +121,12 @@ fn usage() -> &'static str {
        --tls-region <region>            Expected SPIFFE region for Raft peers (default: --region)\n\
        --tls-shard <shard>              Expected SPIFFE log shard segment (default: data)\n\
        --tls-server-name <sni>          TLS SNI server name for outbound peer links (default: rvisor-data.internal)\n\
-       --tls-client-roles <csv>         Comma-separated allowed RVDT client roles (default: worker,switch,edge,api,scheduler,log,membership,autoscaler)\n\n\
-     Certificate rotation: on Unix, sending SIGHUP while --tls-* is enabled reloads --tls-cert,\n\
-     --tls-key, and --tls-trust-bundle from disk without dropping connections or restarting listeners.\n\
-     Invalid or mismatched replacement files are rejected and the previously active credentials stay\n\
-     in service.\n\n\
+       --tls-client-roles <csv>         Comma-separated allowed RVDT client roles (default: worker,switch,edge,api,scheduler,log,membership,autoscaler)\n\
+       --tls-reload-interval-ms <ms>    On-disk SVID PEM hot-reload poll interval in ms (default: 5000, 0 disables; Unix SIGHUP always triggers immediate reload)\n\n\
+     Certificate rotation: while --tls-* is enabled, --tls-cert, --tls-key, and --tls-trust-bundle\n\
+     are reloaded from disk on --tls-reload-interval-ms (unless 0) and on Unix SIGHUP without\n\
+     dropping connections or restarting listeners. Invalid, mismatched, or wrong-role/region/shard\n\
+     replacement files are rejected and the previously active credentials stay in service.\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads use the\n\
@@ -190,6 +194,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut tls_shard: Option<String> = None;
     let mut tls_server_name: Option<String> = None;
     let mut tls_client_roles: Option<String> = None;
+    let mut tls_reload_interval_ms: Option<u64> = None;
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
@@ -335,6 +340,13 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--tls-shard" => tls_shard = Some(next_val()?),
             "--tls-server-name" => tls_server_name = Some(next_val()?),
             "--tls-client-roles" => tls_client_roles = Some(next_val()?),
+            "--tls-reload-interval-ms" => {
+                let v = next_val()?;
+                let ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --tls-reload-interval-ms `{v}`"))?;
+                tls_reload_interval_ms = Some(ms);
+            }
             other => {
                 return Err(format!(
                     "unknown argument `{other}`\n\n{}",
@@ -413,7 +425,8 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         || tls_region.is_some()
         || tls_shard.is_some()
         || tls_server_name.is_some()
-        || tls_client_roles.is_some();
+        || tls_client_roles.is_some()
+        || tls_reload_interval_ms.is_some();
 
     let tls = if any_tls {
         let cert_path = tls_cert.ok_or_else(|| {
@@ -483,6 +496,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             shard: resolved_tls_shard,
             server_name: resolved_tls_server_name,
             client_roles: resolved_tls_client_roles,
+            reload_interval_ms: tls_reload_interval_ms.unwrap_or(DEFAULT_SVID_RELOAD_INTERVAL_MS),
         })
     } else {
         None
@@ -594,70 +608,49 @@ fn start_raft(
     Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
 }
 
-/// RAII guard for the `SIGHUP` reloader thread so both normal shutdown and early startup error
-/// paths stop and join the thread cleanly without leaking it.
-#[cfg(unix)]
-struct SighupReloadGuard {
-    reload_stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+#[cfg_attr(not(unix), allow(dead_code))]
+fn reload_interval(reload_interval_ms: u64) -> Option<Duration> {
+    (reload_interval_ms > 0).then(|| Duration::from_millis(reload_interval_ms))
 }
 
 #[cfg(unix)]
-impl Drop for SighupReloadGuard {
-    fn drop(&mut self) {
-        self.reload_stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+fn spawn_tls_reloader(
+    reloader: PemSvidReloader,
+    reload_interval_ms: u64,
+) -> Result<PemSvidReloadHandle, String> {
+    let interval = reload_interval(reload_interval_ms);
+    let mut last_periodic_err: Option<String> = None;
+    spawn_pem_reloader(reloader, interval, move |trigger, res| match res {
+        Ok(PemReloadOutcome::Swapped(svid_id)) => {
+            last_periodic_err = None;
+            let suffix = match trigger {
+                PemReloadTrigger::Sighup => " on SIGHUP",
+                PemReloadTrigger::Interval => "",
+            };
+            eprintln!(
+                "rvisor-infra-data: reloaded TLS SVID and trust bundle{suffix} (identity={})",
+                svid_id.to_spiffe_uri()
+            );
         }
-    }
-}
-
-/// Installs a `SIGHUP` flag and spawns a lightweight reloader thread that hot-swaps the leaf
-/// SVID and trust bundle across all three transports without dropping active connections.
-#[cfg(unix)]
-fn spawn_sighup_reload_thread(
-    mtls: DataNodeMtlsConfig,
-    cert_path: PathBuf,
-    key_path: PathBuf,
-    trust_bundle_path: PathBuf,
-    require_log_role: bool,
-    stop: Arc<AtomicBool>,
-) -> Result<SighupReloadGuard, String> {
-    use signal_hook::consts::SIGHUP;
-    let reload_flag = Arc::new(AtomicBool::new(false));
-    let reload_stop = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(SIGHUP, Arc::clone(&reload_flag))
-        .map_err(|e| format!("failed to install SIGHUP handler: {e}"))?;
-    let thread_reload_stop = Arc::clone(&reload_stop);
-    let handle = thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) && !thread_reload_stop.load(Ordering::Acquire) {
-            if reload_flag.swap(false, Ordering::AcqRel) {
-                match mtls.reload_from_pem_files(
-                    &cert_path,
-                    &key_path,
-                    &trust_bundle_path,
-                    require_log_role,
-                ) {
-                    Ok(svid_id) => {
-                        eprintln!(
-                            "rvisor-infra-data: reloaded TLS SVID and trust bundle on SIGHUP (identity={})",
-                            svid_id.to_spiffe_uri()
-                        );
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "rvisor-infra-data: SIGHUP TLS reload failed (retaining active identity): {err}"
-                        );
-                    }
-                }
+        Ok(PemReloadOutcome::Unchanged) => {
+            last_periodic_err = None;
+        }
+        Err(err) if trigger == PemReloadTrigger::Sighup => {
+            eprintln!(
+                "rvisor-infra-data: SIGHUP TLS reload failed (retaining active identity): {err}"
+            );
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if last_periodic_err.as_deref() != Some(msg.as_str()) {
+                eprintln!(
+                    "rvisor-infra-data: periodic TLS reload failed (retaining active identity): {msg}"
+                );
+                last_periodic_err = Some(msg);
             }
-            thread::sleep(SIGHUP_POLL_INTERVAL);
         }
-    });
-    Ok(SighupReloadGuard {
-        reload_stop,
-        handle: Some(handle),
     })
+    .map_err(|e| format!("failed to start TLS SVID reloader: {e}"))
 }
 
 /// First SIGTERM or SIGINT sets `stop`; a second one finds it set and exits at once. A watchdog
@@ -711,17 +704,12 @@ fn run() -> Result<(), String> {
     #[cfg(unix)]
     stop_on_signals(&stop, cli.shutdown_timeout + SHUTDOWN_HARD_SLACK)?;
     #[cfg(unix)]
-    let sighup_guard = if let (Some(mtls), Some(tls)) = (&mtls, &cli.tls) {
-        Some(spawn_sighup_reload_thread(
-            mtls.clone(),
-            tls.cert_path.clone(),
-            tls.key_path.clone(),
-            tls.trust_bundle_path.clone(),
-            cli.raft.is_some(),
-            Arc::clone(&stop),
-        )?)
-    } else {
-        None
+    let pem_reload_guard = match (&mtls, &cli.tls) {
+        (Some(mtls), Some(tls)) => Some(spawn_tls_reloader(
+            mtls.reloader().clone(),
+            tls.reload_interval_ms,
+        )?),
+        _ => None,
     };
     // A peer waiting on `@<path>` must never read the address of a previous run.
     let raft_addr_file = cli.raft.as_ref().and_then(|r| r.addr_file.as_ref());
@@ -808,7 +796,8 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to build RVDT mTLS server config: {e}"))?;
         server = server
             .with_tls_config(server_tls)
-            .map_err(|e| format!("failed to enable TLS on listener: {e}"))?;
+            .map_err(|e| format!("failed to enable TLS on listener: {e}"))?
+            .with_tls_peer_identity(&mtls.trust_domain, &mtls.expected_shard);
     }
     if let Some(raft_log) = &raft_log {
         server = server.with_raft_shutdown(Arc::clone(raft_log));
@@ -843,7 +832,7 @@ fn run() -> Result<(), String> {
 
     let served = server.serve_until(Arc::clone(&stop));
     #[cfg(unix)]
-    drop(sighup_guard);
+    drop(pem_reload_guard);
     if let Some(raft_log) = &raft_log {
         raft_log.shutdown();
     }
@@ -866,6 +855,16 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Option<CliArgs>, String> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         parse_args(&owned)
+    }
+
+    #[test]
+    fn zero_reload_interval_disables_the_periodic_reload() {
+        assert_eq!(reload_interval(0), None);
+        assert_eq!(reload_interval(1), Some(Duration::from_millis(1)));
+        assert_eq!(
+            reload_interval(DEFAULT_SVID_RELOAD_INTERVAL_MS),
+            Some(Duration::from_millis(5_000))
+        );
     }
 
     #[test]
@@ -974,6 +973,7 @@ mod tests {
         assert_eq!(tls.shard, DEFAULT_DATA_SVID_SHARD);
         assert_eq!(tls.server_name, DEFAULT_TLS_SERVER_NAME);
         assert_eq!(tls.client_roles.as_slice(), &DEFAULT_DATA_CLIENT_ROLES);
+        assert_eq!(tls.reload_interval_ms, DEFAULT_SVID_RELOAD_INTERVAL_MS);
 
         let custom = parse(&[
             "--region",
@@ -990,6 +990,7 @@ mod tests {
             "--tls-shard=custom-data",
             "--tls-server-name=data.prod.internal",
             "--tls-client-roles=worker,log",
+            "--tls-reload-interval-ms=250",
         ])
         .expect("valid custom tls args")
         .unwrap();
@@ -1001,6 +1002,23 @@ mod tests {
             tls.client_roles,
             vec![SvidRoleKind::Worker, SvidRoleKind::Log]
         );
+        assert_eq!(tls.reload_interval_ms, 250);
+
+        let disabled = parse(&[
+            "--tls-cert",
+            "c.pem",
+            "--tls-key",
+            "k.pem",
+            "--tls-trust-bundle",
+            "ca.pem",
+            "--tls-trust-domain",
+            "rvisor.prod",
+            "--tls-reload-interval-ms",
+            "0",
+        ])
+        .expect("valid zero reload interval")
+        .unwrap();
+        assert_eq!(disabled.tls.expect("tls args").reload_interval_ms, 0);
     }
 
     #[test]
@@ -1009,6 +1027,7 @@ mod tests {
         assert!(parse(&["--tls-cert", "c.pem"]).is_err());
         assert!(parse(&["--tls-trust-domain", "rvisor.test"]).is_err());
         assert!(parse(&["--tls-client-roles", "worker"]).is_err());
+        assert!(parse(&["--tls-reload-interval-ms", "250"]).is_err());
         assert!(
             parse(&[
                 "--tls-cert",
@@ -1108,6 +1127,12 @@ mod tests {
             ])
             .is_err()
         );
+
+        for bad in ["not-a-number", "-1"] {
+            let mut args = base.to_vec();
+            args.extend(["--tls-reload-interval-ms", bad]);
+            assert!(parse(&args).is_err());
+        }
 
         // Unix listen socket + TLS rejected
         assert!(

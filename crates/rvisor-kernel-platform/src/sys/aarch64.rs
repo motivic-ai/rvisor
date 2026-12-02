@@ -46,6 +46,7 @@ pub const SYS_RECVFROM: usize = 207;
 pub const SYS_SENDMSG: usize = 211;
 pub const SYS_RECVMSG: usize = 212;
 pub const SYS_MUNMAP: usize = 215;
+pub const SYS_MREMAP: usize = 216;
 pub const SYS_CLONE: usize = 220;
 pub const SYS_MMAP: usize = 222;
 pub const SYS_MPROTECT: usize = 226;

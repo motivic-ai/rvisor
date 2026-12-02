@@ -271,10 +271,10 @@ fn nvidia_epoll_add_needs_broker_poll_notifications_and_never_works_on_uvm() {
         check(mock_nvidia_proxy(), b"/dev/nvidia-uvm"),
         (PollEvents(0x0145), Err(Errno::EPERM))
     );
-    // An `N - 1` broker sends no notifications: Linux-incompatible, but nothing could wake it.
-    let n_minus_1 = MockNvidiaBroker::new(host_gpus()).without_poll_notifier();
+    // A transport without a notifier cannot wake blocked poll/epoll waiters.
+    let no_notifier = MockNvidiaBroker::new(host_gpus()).without_poll_notifier();
     assert_eq!(
-        check(nvidia_proxy(n_minus_1), b"/dev/nvidiactl"),
+        check(nvidia_proxy(no_notifier), b"/dev/nvidiactl"),
         (PollEvents::EMPTY, Err(Errno::EPERM))
     );
 }

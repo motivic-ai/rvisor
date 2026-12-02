@@ -2,7 +2,8 @@
 //! `rvisor-blob` spilling, group-commit WAL replay, Raft regional replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -13,12 +14,19 @@ use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
 use rvisor_protocol::{JobId, LeaderTerm};
 
+use crate::auth::{
+    Caller, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
+    can_read_reserved, is_reserved_namespace,
+};
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
     StoredValue, parse_session_holder_id,
 };
 use crate::counter::{CounterCasPreview, CounterObject, FrozenCounter};
-use crate::dict::{DictCasPreview, DictObject, FrozenDict, PreparedDictTxWrite};
+use crate::dict::{
+    DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictCasPreview, DictObject, DictScanIndexStats, FrozenDict,
+    PreparedDictTxWrite,
+};
 use crate::error::DataError;
 use crate::future::{FrozenFuture, FutureObject, FutureSubscribePlan};
 use crate::lock::{FrozenLock, LockObject};
@@ -26,8 +34,9 @@ use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader,
-    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
-    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, negotiate_data_version,
+    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED,
+    MAX_OBJECT_SCAN_LIMIT, MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode,
+    negotiate_data_version,
 };
 use crate::queue::{FrozenQueue, QueueObject};
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
@@ -38,14 +47,15 @@ use crate::util::{
 };
 
 const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
-/// v2 adds each object's session and standalone expiry, then the session table; v1 still restores.
-const DATA_SNAPSHOT_VERSION: u16 = 2;
+/// v3 adds `total_expired` to the queue snapshot header and `expire_at_ms` to each queue entry.
+/// Older versions are refused.
+const DATA_SNAPSHOT_VERSION: u16 = 3;
 
 // WAL command record discriminants
 const WAL_CMD_CREATE_OBJECT: u8 = 1;
 const WAL_CMD_DELETE_OBJECT: u8 = 2;
 const WAL_CMD_RING_APPEND: u8 = 3;
-const WAL_CMD_QUEUE_PUT: u8 = 4;
+// 4: retired WAL_CMD_QUEUE_PUT (pre-max-wait layout); unknown command on replay.
 const WAL_CMD_QUEUE_ACK_SEQS: u8 = 5;
 const WAL_CMD_DICT_PUT: u8 = 6;
 const WAL_CMD_DICT_DELETE: u8 = 7;
@@ -75,6 +85,45 @@ const WAL_CMD_SESSION_OPEN: u8 = 21;
 const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
 const WAL_CMD_SESSION_CLOSE: u8 = 23;
 const WAL_CMD_SESSION_OPEN_FENCED: u8 = 24;
+const WAL_CMD_QUEUE_PUT_V2: u8 = 25;
+const WAL_CMD_QUEUE_EXPIRE_SEQS: u8 = 26;
+
+/// Maximum expired sequence numbers written in a single `WAL_CMD_QUEUE_EXPIRE_SEQS` record.
+const MAX_QUEUE_EXPIRE_WAL_BATCH: usize = 4096;
+
+struct ParsedQueuePut {
+    object_id: u64,
+    max_wait_ms: u64,
+    spans: Vec<(u32, u32)>,
+}
+
+fn parse_queue_put_payload(payload: &[u8]) -> Result<ParsedQueuePut, DataError> {
+    let mut r = BinReader::new(payload);
+    let object_id = r.read_u64()?;
+    let max_wait_ms = r.read_u64()?;
+    let count = r.read_checked_count(4)?;
+    let mut spans = Vec::with_capacity(count);
+    for _ in 0..count {
+        spans.push(r.read_bytes_span()?);
+    }
+    r.finish()?;
+    Ok(ParsedQueuePut {
+        object_id,
+        max_wait_ms,
+        spans,
+    })
+}
+
+fn encode_queue_expire_seqs_wal(object_id: u64, seqs: &[u64]) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(13 + seqs.len() * 8);
+    w.write_u8(WAL_CMD_QUEUE_EXPIRE_SEQS);
+    w.write_u64(object_id);
+    w.write_u32(seqs.len() as u32);
+    for &s in seqs {
+        w.write_u64(s);
+    }
+    w.into_vec()
+}
 
 /// Default automatic Raft log compaction threshold in applied log payload bytes (64 MiB).
 /// Set [`DataServiceConfig::raft_compact_bytes`] to `0` to disable automatic Raft log compaction.
@@ -152,6 +201,10 @@ pub struct DataServiceConfig {
     /// [`RegionHealth::Degraded`] to [`RegionHealth::Blackout`]. Defaults to
     /// [`DEFAULT_BLACKOUT_FAILURE_THRESHOLD`] (3).
     pub blackout_failure_threshold: u32,
+    /// Idle period (ms) with no `DictScan` on a dictionary before its derived ordered key index
+    /// is dropped by [`DataService::tick_reaper`]. Defaults to
+    /// [`DEFAULT_DICT_SCAN_INDEX_IDLE_MS`] (60,000 ms).
+    pub dict_scan_index_idle_ms: u64,
 }
 
 impl Default for DataServiceConfig {
@@ -169,13 +222,14 @@ impl Default for DataServiceConfig {
             raft_compact_trailing_entries: DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES,
             raft_max_snapshot_bytes: DEFAULT_RAFT_MAX_SNAPSHOT_BYTES,
             blackout_failure_threshold: DEFAULT_BLACKOUT_FAILURE_THRESHOLD,
+            dict_scan_index_idle_ms: DEFAULT_DICT_SCAN_INDEX_IDLE_MS,
         }
     }
 }
 
 enum PrimitiveBody {
     Ring(RingObject),
-    Queue(QueueObject),
+    Queue(Box<QueueObject>),
     Dict(DictObject),
     Counter(CounterObject),
     Lock(LockObject),
@@ -378,6 +432,7 @@ enum BurstOpAction {
         stored: Vec<StoredValue>,
     },
     QueuePut {
+        max_wait_ms: u64,
         stored: Vec<StoredValue>,
     },
 }
@@ -487,7 +542,37 @@ impl ObjectEntry {
 struct CatalogState {
     next_object_id: u64,
     by_id: HashMap<u64, Arc<ObjectEntry>, FastBuildHasher>,
-    by_name: HashMap<(String, String), u64, FastBuildHasher>,
+    /// Named objects grouped by namespace, each namespace ordered ascending by name.
+    /// Sole owner of the name index (zero-allocation open lookups and ordered `ObjectScan` pages).
+    by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher>,
+}
+
+impl CatalogState {
+    #[inline]
+    fn get_by_name(&self, namespace: &str, name: &str) -> Option<u64> {
+        self.by_name.get(namespace)?.get(name).copied()
+    }
+
+    #[inline]
+    fn insert_by_name(&mut self, namespace: &str, name: String, object_id: u64) {
+        if let Some(ns_map) = self.by_name.get_mut(namespace) {
+            ns_map.insert(name, object_id);
+        } else {
+            let mut ns_map = BTreeMap::new();
+            ns_map.insert(name, object_id);
+            self.by_name.insert(namespace.to_owned(), ns_map);
+        }
+    }
+
+    #[inline]
+    fn remove_by_name(&mut self, namespace: &str, name: &str) {
+        if let Some(ns_map) = self.by_name.get_mut(namespace) {
+            ns_map.remove(name);
+            if ns_map.is_empty() {
+                self.by_name.remove(namespace);
+            }
+        }
+    }
 }
 
 struct RaftCompactionTracker {
@@ -747,6 +832,18 @@ impl DataService {
         !self.remote_regions.is_empty()
     }
 
+    /// Snapshot a dictionary's derived `DictScan` ordered-index stats for testing and diagnostics.
+    #[doc(hidden)]
+    pub fn dict_scan_index_stats(&self, object_id: u64) -> Option<DictScanIndexStats> {
+        let entry = self
+            .lookup_object_kind(Caller::None, object_id, ObjectKind::Dict, Opcode::DictScan)
+            .ok()?;
+        let PrimitiveBody::Dict(ref dict) = entry.body else {
+            return None;
+        };
+        Some(dict.scan_index_stats())
+    }
+
     /// Return the current observed [`RegionHealth`] for a configured remote peer region.
     pub fn remote_region_health(&self, region: &str) -> Option<RegionHealth> {
         self.remote_regions.region_health(region)
@@ -825,7 +922,23 @@ impl DataService {
             | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::SyncDictDelta
-            | Opcode::SyncCounterDelta => return true,
+            | Opcode::SyncCounterDelta
+            // These write the WAL whatever the flags, or pass over the whole catalog.
+            | Opcode::SessionOpenFenced
+            | Opcode::CloseSession
+            | Opcode::ListObjects
+            // A page may build an index and read spilled bodies from the blob store.
+            | Opcode::QueuePeek
+            | Opcode::DictScan => return true,
+            // Their payloads do not start with an object id.
+            Opcode::Hello
+            | Opcode::Ping
+            | Opcode::OpenSession
+            | Opcode::HeartbeatSession
+            | Opcode::OpenObject
+            | Opcode::ObjectScan
+            | Opcode::CancelStream
+            | Opcode::BlobRoots => return false,
             _ => {}
         }
         // Check Global remote-region forwarding or durable-default object writes ONLY when those
@@ -1026,23 +1139,39 @@ impl DataService {
     /// compaction (leaders and followers), plus leader-only session + ephemeral object expiry,
     /// queue visibility timeouts, and lock TTL leases.
     pub fn tick_reaper(&self) {
-        // Reap local async ring long-poll waiters (timeouts and cancellations) on every node
-        // regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` calls may park on followers
-        // or stepped-down leaders, and this only touches local connection state (no WAL writes).
+        // Reap local async ring long-poll waiters and idle derived dict scan indexes on every
+        // node regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` / `DictScan` calls run
+        // on followers too, and both touch only node-local derived state (no WAL writes).
         {
-            let ring_entries: Vec<Arc<ObjectEntry>> = {
+            let (ring_entries, dict_entries): (Vec<Arc<ObjectEntry>>, Vec<Arc<ObjectEntry>>) = {
                 let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-                cat.by_id
-                    .values()
-                    .filter(|entry| matches!(entry.body, PrimitiveBody::Ring(_)))
-                    .cloned()
-                    .collect()
+                let mut rings = Vec::new();
+                let mut dicts = Vec::new();
+                for entry in cat.by_id.values() {
+                    match &entry.body {
+                        PrimitiveBody::Ring(_) => rings.push(Arc::clone(entry)),
+                        PrimitiveBody::Dict(d) if d.has_scan_index() => {
+                            dicts.push(Arc::clone(entry));
+                        }
+                        _ => {}
+                    }
+                }
+                (rings, dicts)
             };
             if !ring_entries.is_empty() {
                 let now = Instant::now();
                 for entry in ring_entries {
                     if let PrimitiveBody::Ring(r) = &entry.body {
                         r.reap_async_waiters(now);
+                    }
+                }
+            }
+            if !dict_entries.is_empty() {
+                let now_ms = self.clock.now_ms();
+                let idle_ms = self.cfg.dict_scan_index_idle_ms;
+                for entry in dict_entries {
+                    if let PrimitiveBody::Dict(d) = &entry.body {
+                        d.drop_index_if_idle(now_ms, idle_ms);
                     }
                 }
             }
@@ -1089,6 +1218,7 @@ impl DataService {
             match &entry.body {
                 PrimitiveBody::Queue(q) => {
                     q.tick(now_ms);
+                    self.flush_queue_expired_seqs(&entry, q);
                 }
                 PrimitiveBody::Lock(l) => {
                     l.tick(now_ms);
@@ -1103,6 +1233,9 @@ impl DataService {
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 for oid in expired_standalone {
                     if let Some(entry) = cat.by_id.remove(&oid) {
+                        if !entry.meta.ephemeral {
+                            cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
+                        }
                         removed.push(entry);
                     }
                 }
@@ -1339,6 +1472,43 @@ impl DataService {
         Ok(idx)
     }
 
+    fn commit_wal_batch(&self, wal_payloads: &[Vec<u8>]) -> Result<u64, DataError> {
+        CONFIRMED.set(true);
+        let indices = self.log.append_batch(wal_payloads)?;
+        let last_idx = indices.last().copied().unwrap_or(0);
+        if self.log.is_replicated() && last_idx > 0 {
+            let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+            if last_idx > *applied {
+                *applied = last_idx;
+            }
+        }
+        Ok(last_idx)
+    }
+
+    /// Replicate any locally-expired sequences for a WAL-tracked queue in bounded batches so the
+    /// replicated state machine and snapshots do not retain expired messages indefinitely.
+    fn flush_queue_expired_seqs(&self, entry: &ObjectEntry, queue: &QueueObject) {
+        if !entry.logged_in_wal_fast.load(Ordering::Acquire) || !queue.has_pending_expired_seqs() {
+            return;
+        }
+        loop {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            let seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            if seqs.is_empty() {
+                break;
+            }
+            let wal = encode_queue_expire_seqs_wal(entry.meta.object_id, &seqs);
+            if self.commit_wal_bytes(&wal).is_err() {
+                break;
+            }
+            queue.commit_expire_seqs(&seqs);
+            if seqs.len() < MAX_QUEUE_EXPIRE_WAL_BATCH {
+                break;
+            }
+        }
+    }
+
     /// Execute an unconditional durable mutation with strict WAL-before-mutate AND strict
     /// WAL-index apply order, coalescing `fdatasync` across concurrent threads on the same object
     /// when running single-node local WAL group commit (not Raft).
@@ -1468,7 +1638,7 @@ impl DataService {
         Ok(())
     }
 
-    fn lookup_object(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
+    fn lookup_object_unchecked(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
         let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
         cat.by_id
             .get(&object_id)
@@ -1476,12 +1646,33 @@ impl DataService {
             .ok_or_else(|| DataError::NotFound(format!("object {object_id} not found")))
     }
 
+    fn lookup_object(
+        &self,
+        caller: Caller,
+        object_id: u64,
+        opcode: Opcode,
+    ) -> Result<Arc<ObjectEntry>, DataError> {
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = cat.by_id.get(&object_id) else {
+            return Err(DataError::NotFound(format!("object {object_id} not found")));
+        };
+        if let Err(unauth) = authorize_reserved(caller, entry.meta.reserved_namespace, opcode) {
+            if can_read_reserved(caller) {
+                return Err(unauth);
+            }
+            return Err(DataError::NotFound(format!("object {object_id} not found")));
+        }
+        Ok(Arc::clone(entry))
+    }
+
     fn lookup_object_kind(
         &self,
+        caller: Caller,
         object_id: u64,
         expected: ObjectKind,
+        opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
-        let entry = self.lookup_object(object_id)?;
+        let entry = self.lookup_object(caller, object_id, opcode)?;
         if entry.meta.kind != expected {
             return Err(DataError::KindMismatch(format!(
                 "object {object_id} is {:?}, expected {expected:?}",
@@ -1491,8 +1682,13 @@ impl DataService {
         Ok(entry)
     }
 
-    fn lookup_lock_object(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
-        let entry = self.lookup_object(object_id)?;
+    fn lookup_lock_object(
+        &self,
+        caller: Caller,
+        object_id: u64,
+        opcode: Opcode,
+    ) -> Result<Arc<ObjectEntry>, DataError> {
+        let entry = self.lookup_object(caller, object_id, opcode)?;
         if !entry.meta.kind.is_lock() {
             return Err(DataError::KindMismatch(format!(
                 "object {object_id} is {:?}, expected Lock/RLock/RWLock",
@@ -1590,6 +1786,7 @@ impl DataService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_ring_fetch_or_park<F, E>(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -1626,10 +1823,17 @@ impl DataService {
             Err(e) => return Ok(Err(e)),
         };
 
-        let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
-            Ok(e) => e,
-            Err(e) => return Ok(Err(e)),
-        };
+        let entry =
+            match self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingFetch) {
+                Ok(e) => e,
+                Err(e) => return Ok(Err(e)),
+            };
+        if !reader_id.is_empty()
+            && let Err(e) =
+                authorize_reserved_write(caller, entry.meta.reserved_namespace, Opcode::RingFetch)
+        {
+            return Ok(Err(e));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             return Ok(Ok(TryRingFetch::FallbackToWorker));
         }
@@ -1704,14 +1908,45 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        self.dispatch_frame_for_caller(
+            conn_id,
+            Caller::None,
+            opcode,
+            flags,
+            stream_id,
+            req_payload,
+            out,
+        )
+    }
+
+    /// Connection-scoped wire request dispatcher carrying the connection's verified [`Caller`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_frame_for_caller(
+        &self,
+        conn_id: u64,
+        caller: Caller,
+        opcode: Opcode,
+        flags: u16,
+        stream_id: u64,
+        req_payload: Vec<u8>,
+        out: &mut BinWriter,
+    ) -> (Result<(), DataError>, Vec<u8>) {
         if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
-            return self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+            return self.dispatch_frame_inner(
+                conn_id,
+                caller,
+                opcode,
+                flags,
+                stream_id,
+                req_payload,
+                out,
+            );
         }
         // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
         // object) was judged on local state, which a deposed leader may hold stale.
         CONFIRMED.set(false);
         let (res, payload) =
-            self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+            self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
         if !CONFIRMED.get()
             && !matches!(
                 res,
@@ -1725,9 +1960,11 @@ impl DataService {
         (res, payload)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_frame_inner(
         &self,
         conn_id: u64,
+        caller: Caller,
         opcode: Opcode,
         flags: u16,
         stream_id: u64,
@@ -1782,10 +2019,16 @@ impl DataService {
         // only when no oversized spilled sibling would pin the request buffer).
         match opcode {
             Opcode::RingAppend => {
-                return self.handle_ring_append_owned(flags, durable_flag, req_payload, out);
+                return self.handle_ring_append_owned(
+                    caller,
+                    flags,
+                    durable_flag,
+                    req_payload,
+                    out,
+                );
             }
             Opcode::QueuePut => {
-                return self.handle_queue_put_owned(flags, durable_flag, req_payload, out);
+                return self.handle_queue_put_owned(caller, flags, durable_flag, req_payload, out);
             }
             _ => {}
         }
@@ -1797,61 +2040,84 @@ impl DataService {
             Opcode::SessionOpenFenced => self.handle_session_open_fenced(&req_payload, out),
             Opcode::HeartbeatSession => self.handle_heartbeat_session(&req_payload, out),
             Opcode::CloseSession => self.handle_close_session(&req_payload, out),
-            Opcode::CreateOrOpenObject => self.handle_create_or_open(&req_payload, out),
-            Opcode::DeleteObject => self.handle_delete_object(&req_payload, out),
-            Opcode::ListObjects => self.handle_list_objects(&req_payload, out),
+            Opcode::CreateOrOpenObject => self.handle_create_or_open(caller, &req_payload, out),
+            Opcode::DeleteObject => self.handle_delete_object(caller, &req_payload, out),
+            Opcode::ListObjects => self.handle_list_objects(caller, &req_payload, out),
             Opcode::CancelStream => self.handle_cancel_stream(conn_id, &req_payload, out),
-            Opcode::BlobRoots => self.handle_blob_roots(&req_payload, out),
+            Opcode::BlobRoots => authorize_blob_roots(caller)
+                .and_then(|()| self.handle_blob_roots(&req_payload, out)),
+            Opcode::OpenObject => self.handle_open_object(caller, &req_payload, out),
+            Opcode::ObjectScan => self.handle_object_scan(caller, &req_payload, out),
 
             Opcode::RingFetch => {
-                self.handle_ring_fetch(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
             }
-            Opcode::RingSeek => self.handle_ring_seek(flags, &req_payload, out),
-            Opcode::RingStats => self.handle_ring_stats(flags, &req_payload, out),
+            Opcode::RingSeek => self.handle_ring_seek(caller, flags, &req_payload, out),
+            Opcode::RingStats => self.handle_ring_stats(caller, flags, &req_payload, out),
 
-            Opcode::QueueGet => {
-                self.handle_queue_get(conn_id, flags, durable_flag, stream_id, &req_payload, out)
+            Opcode::QueueGet => self.handle_queue_get(
+                conn_id,
+                caller,
+                flags,
+                durable_flag,
+                stream_id,
+                &req_payload,
+                out,
+            ),
+            Opcode::QueueAck => {
+                self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
-            Opcode::QueueAck => self.handle_queue_ack(flags, durable_flag, &req_payload, out),
-            Opcode::QueueNack => self.handle_queue_nack(flags, &req_payload, out),
-            Opcode::QueueStats | Opcode::QueueStatsV2 => {
-                self.handle_queue_stats(opcode, flags, &req_payload, out)
+            Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
+            Opcode::QueueStatsV2 => self.handle_queue_stats(caller, flags, &req_payload, out),
+            Opcode::QueuePeek => self.handle_queue_peek(caller, flags, &req_payload, out),
+
+            Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictPut => self.handle_dict_put(caller, flags, durable_flag, &req_payload, out),
+            Opcode::DictDelete => {
+                self.handle_dict_delete(caller, flags, durable_flag, &req_payload, out)
+            }
+            Opcode::DictCas => self.handle_dict_cas(caller, flags, durable_flag, &req_payload, out),
+            Opcode::DictKeys => self.handle_dict_keys(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictScan => self.handle_dict_scan(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictTx => self.handle_dict_tx(caller, flags, durable_flag, &req_payload, out),
+            Opcode::DictLen => self.handle_dict_len(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictClear => {
+                self.handle_dict_clear(caller, flags, durable_flag, &req_payload, out)
             }
 
-            Opcode::DictGet => self.handle_dict_get(flags, stale_ok, &req_payload, out),
-            Opcode::DictPut => self.handle_dict_put(flags, durable_flag, &req_payload, out),
-            Opcode::DictDelete => self.handle_dict_delete(flags, durable_flag, &req_payload, out),
-            Opcode::DictCas => self.handle_dict_cas(flags, durable_flag, &req_payload, out),
-            Opcode::DictKeys => self.handle_dict_keys(flags, stale_ok, &req_payload, out),
-            Opcode::DictTx => self.handle_dict_tx(flags, durable_flag, &req_payload, out),
-            Opcode::DictLen => self.handle_dict_len(flags, stale_ok, &req_payload, out),
-            Opcode::DictClear => self.handle_dict_clear(flags, durable_flag, &req_payload, out),
-
-            Opcode::CounterAdd => self.handle_counter_add(flags, durable_flag, &req_payload, out),
-            Opcode::CounterGet => self.handle_counter_get(flags, stale_ok, &req_payload, out),
-            Opcode::CounterSet => self.handle_counter_set(flags, durable_flag, &req_payload, out),
-            Opcode::CounterCas => self.handle_counter_cas(flags, durable_flag, &req_payload, out),
+            Opcode::CounterAdd => {
+                self.handle_counter_add(caller, flags, durable_flag, &req_payload, out)
+            }
+            Opcode::CounterGet => {
+                self.handle_counter_get(caller, flags, stale_ok, &req_payload, out)
+            }
+            Opcode::CounterSet => {
+                self.handle_counter_set(caller, flags, durable_flag, &req_payload, out)
+            }
+            Opcode::CounterCas => {
+                self.handle_counter_cas(caller, flags, durable_flag, &req_payload, out)
+            }
 
             Opcode::LockAcquire => {
-                self.handle_lock_acquire(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_lock_acquire(conn_id, caller, flags, stream_id, &req_payload, out)
             }
-            Opcode::LockRelease => self.handle_lock_release(flags, &req_payload, out),
-            Opcode::LockRenew => self.handle_lock_renew(flags, &req_payload, out),
-            Opcode::LockCheck => self.handle_lock_check(flags, &req_payload, out),
+            Opcode::LockRelease => self.handle_lock_release(caller, flags, &req_payload, out),
+            Opcode::LockRenew => self.handle_lock_renew(caller, flags, &req_payload, out),
+            Opcode::LockCheck => self.handle_lock_check(caller, flags, &req_payload, out),
 
-            Opcode::FutureResolve => self.handle_future_resolve(flags, &req_payload, out),
+            Opcode::FutureResolve => self.handle_future_resolve(caller, flags, &req_payload, out),
             Opcode::FutureAwait => {
-                self.handle_future_await(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_future_await(conn_id, caller, flags, stream_id, &req_payload, out)
             }
             Opcode::FutureSubscribe => {
-                self.handle_future_subscribe(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_future_subscribe(conn_id, caller, flags, stream_id, &req_payload, out)
             }
             Opcode::FutureAckNotification => {
-                self.handle_future_ack_notification(flags, &req_payload, out)
+                self.handle_future_ack_notification(caller, flags, &req_payload, out)
             }
 
-            Opcode::SyncDictDelta => self.handle_sync_dict_delta(&req_payload, out),
-            Opcode::SyncCounterDelta => self.handle_sync_counter_delta(&req_payload, out),
+            Opcode::SyncDictDelta => self.handle_sync_dict_delta(caller, &req_payload, out),
+            Opcode::SyncCounterDelta => self.handle_sync_counter_delta(caller, &req_payload, out),
 
             Opcode::RingAppend | Opcode::QueuePut => unreachable!(),
         };
@@ -1906,6 +2172,7 @@ impl DataService {
     pub(crate) fn dispatch_durable_burst(
         &self,
         conn_id: u64,
+        caller: Caller,
         frames: &mut Vec<BufferedBurstFrame>,
         out_results: &mut Vec<(FrameHeader, Result<Vec<u8>, DataError>)>,
     ) {
@@ -1932,7 +2199,7 @@ impl DataService {
         let mut sync_resp_writer = BinWriter::with_capacity(1024);
 
         for (slot_idx, frame) in frames.drain(..).enumerate() {
-            match self.prepare_burst_frame(slot_idx, frame) {
+            match self.prepare_burst_frame(caller, slot_idx, frame) {
                 BurstPrepareResult::Pipelineable(item) => {
                     if !pending_run.is_empty()
                         && pending_run[0].entry.meta.object_id != item.entry.meta.object_id
@@ -1966,8 +2233,9 @@ impl DataService {
                         &mut max_sync_tok,
                         &shared_outputs,
                     );
-                    let (res, _recycled) = self.dispatch_frame_for_conn(
+                    let (res, _recycled) = self.dispatch_frame_for_caller(
                         conn_id,
+                        caller,
                         sync_frame.hdr.opcode,
                         sync_frame.hdr.flags,
                         sync_frame.hdr.stream_id,
@@ -2005,6 +2273,7 @@ impl DataService {
 
     fn prepare_burst_frame(
         &self,
+        caller: Caller,
         slot_idx: usize,
         frame: BufferedBurstFrame,
     ) -> BurstPrepareResult {
@@ -2022,7 +2291,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Counter) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Counter,
+                    Opcode::CounterAdd,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2070,7 +2344,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Dict) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Dict,
+                    Opcode::DictPut,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2109,7 +2388,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Dict) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Dict,
+                    Opcode::DictDelete,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2140,7 +2424,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Ring,
+                    Opcode::RingAppend,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2160,22 +2449,20 @@ impl DataService {
                 })
             }
             Opcode::QueuePut => {
-                let parsed = (|| -> Result<(u64, Vec<(u32, u32)>), DataError> {
-                    let mut r = BinReader::new(&frame.payload);
-                    let oid = r.read_u64()?;
-                    let count = r.read_checked_count(4)?;
-                    let mut spans = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        spans.push(r.read_bytes_span()?);
-                    }
-                    r.finish()?;
-                    Ok((oid, spans))
-                })();
-                let (object_id, spans) = match parsed {
+                let ParsedQueuePut {
+                    object_id,
+                    max_wait_ms,
+                    spans,
+                } = match parse_queue_put_payload(&frame.payload) {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Queue) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Queue,
+                    Opcode::QueuePut,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2191,7 +2478,10 @@ impl DataService {
                 BurstPrepareResult::Pipelineable(PreparedBurstItem {
                     slot_idx,
                     entry,
-                    action: BurstOpAction::QueuePut { stored },
+                    action: BurstOpAction::QueuePut {
+                        max_wait_ms,
+                        stored,
+                    },
                 })
             }
             _ => BurstPrepareResult::FallbackSync(frame),
@@ -2235,7 +2525,11 @@ impl DataService {
             QueuePut {
                 slot_idx: usize,
                 first_seq: u64,
+                expire_at_ms: u64,
                 stored: Vec<StoredValue>,
+            },
+            QueueExpire {
+                seqs: Vec<u64>,
             },
         }
 
@@ -2360,15 +2654,23 @@ impl DataService {
                                 )),
                             }
                         }
-                        BurstOpAction::QueuePut { stored } => {
+                        BurstOpAction::QueuePut {
+                            max_wait_ms,
+                            stored,
+                        } => {
                             let PrimitiveBody::Queue(ref queue) = entry.body else {
                                 unreachable!();
                             };
-                            let first_seq = queue.reserve_seq_range(stored.len() as u64);
-                            let mut w = BinWriter::with_capacity(40 + stored.len() * 32);
-                            w.write_u8(WAL_CMD_QUEUE_PUT);
+                            let (first_seq, expire_at_ms) = queue.reserve_put(
+                                stored.len() as u64,
+                                max_wait_ms,
+                                self.clock.now_ms(),
+                            );
+                            let mut w = BinWriter::with_capacity(48 + stored.len() * 32);
+                            w.write_u8(WAL_CMD_QUEUE_PUT_V2);
                             w.write_u64(object_id);
                             w.write_u64(first_seq);
+                            w.write_u64(expire_at_ms);
                             w.write_u32(stored.len() as u32);
                             let mut enc_err = None;
                             for v in &stored {
@@ -2384,6 +2686,7 @@ impl DataService {
                                     ApplyTask::QueuePut {
                                         slot_idx: item.slot_idx,
                                         first_seq,
+                                        expire_at_ms,
                                         stored,
                                     },
                                 )),
@@ -2408,6 +2711,13 @@ impl DataService {
             }
         }
         flush_counter_delta(&mut pending_counter_delta, &mut wal_payloads);
+        if let PrimitiveBody::Queue(ref queue) = entry.body {
+            let expire_seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            if !expire_seqs.is_empty() {
+                wal_payloads.push(encode_queue_expire_seqs_wal(object_id, &expire_seqs));
+                apply_tasks.push(ApplyTask::QueueExpire { seqs: expire_seqs });
+            }
+        }
 
         let _gate = match maybe_gate {
             Some(g) => g,
@@ -2423,80 +2733,89 @@ impl DataService {
         }
 
         let clock = Arc::clone(&self.clock);
-        let run_apply =
-            move |entry_ref: &ObjectEntry, tasks: Vec<ApplyTask>, outputs: &BurstOutputSlots| {
-                let mut results = Vec::with_capacity(tasks.len());
-                let mut enc = BinWriter::with_capacity(32);
-                for task in tasks {
-                    enc.clear();
-                    match task {
-                        ApplyTask::CounterAdd { slot_idx, delta } => {
-                            let PrimitiveBody::Counter(ref counter) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let r = counter.add(delta).map(|val| {
-                                enc.write_i64(val);
-                                enc.as_slice().to_vec()
-                            });
-                            results.push((slot_idx, r));
-                        }
-                        ApplyTask::DictPut {
-                            slot_idx,
-                            pairs,
-                            now_ms,
-                        } => {
-                            let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let (version, written) = dict.put_batch(pairs, now_ms);
-                            enc.write_u64(version);
-                            enc.write_u32(written);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
-                        ApplyTask::DictDelete {
-                            slot_idx,
-                            keys,
-                            now_ms,
-                        } => {
-                            let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let (deleted, version) = dict.delete_batch(&keys, now_ms);
-                            enc.write_u32(deleted);
-                            enc.write_u64(version);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
-                        ApplyTask::RingAppend { slot_idx, stored } => {
-                            let PrimitiveBody::Ring(ref ring) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let resp = ring.append_batch(stored);
-                            enc.write_u64(resp.first_seq);
-                            enc.write_u64(resp.last_seq);
-                            enc.write_u64(resp.tail_seq);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
-                        ApplyTask::QueuePut {
-                            slot_idx,
-                            first_seq,
-                            stored,
-                        } => {
-                            let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let resp = queue.commit_put_batch(first_seq, stored, clock.as_ref());
-                            enc.write_u64(resp.first_seq);
-                            enc.write_u64(resp.last_seq);
-                            enc.write_u64(resp.backlog);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
+        let run_apply = move |entry_ref: &ObjectEntry,
+                              tasks: Vec<ApplyTask>,
+                              outputs: &BurstOutputSlots| {
+            let mut results = Vec::with_capacity(tasks.len());
+            let mut enc = BinWriter::with_capacity(32);
+            for task in tasks {
+                enc.clear();
+                match task {
+                    ApplyTask::CounterAdd { slot_idx, delta } => {
+                        let PrimitiveBody::Counter(ref counter) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let r = counter.add(delta).map(|val| {
+                            enc.write_i64(val);
+                            enc.as_slice().to_vec()
+                        });
+                        results.push((slot_idx, r));
+                    }
+                    ApplyTask::DictPut {
+                        slot_idx,
+                        pairs,
+                        now_ms,
+                    } => {
+                        let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let (version, written) = dict.put_batch(pairs, now_ms);
+                        enc.write_u64(version);
+                        enc.write_u32(written);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::DictDelete {
+                        slot_idx,
+                        keys,
+                        now_ms,
+                    } => {
+                        let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let (deleted, version) = dict.delete_batch(&keys, now_ms);
+                        enc.write_u32(deleted);
+                        enc.write_u64(version);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::RingAppend { slot_idx, stored } => {
+                        let PrimitiveBody::Ring(ref ring) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let resp = ring.append_batch(stored);
+                        enc.write_u64(resp.first_seq);
+                        enc.write_u64(resp.last_seq);
+                        enc.write_u64(resp.tail_seq);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::QueuePut {
+                        slot_idx,
+                        first_seq,
+                        expire_at_ms,
+                        stored,
+                    } => {
+                        let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let resp =
+                            queue.commit_put_batch(first_seq, expire_at_ms, stored, clock.as_ref());
+                        enc.write_u64(resp.first_seq);
+                        enc.write_u64(resp.last_seq);
+                        enc.write_u64(resp.backlog);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::QueueExpire { seqs } => {
+                        let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        queue.commit_expire_seqs(&seqs);
                     }
                 }
-                let mut outs = outputs.lock().unwrap_or_else(|e| e.into_inner());
-                for (slot_idx, res) in results {
-                    outs[slot_idx] = Some(res);
-                }
-            };
+            }
+            let mut outs = outputs.lock().unwrap_or_else(|e| e.into_inner());
+            for (slot_idx, res) in results {
+                outs[slot_idx] = Some(res);
+            }
+        };
 
         let enqueue_res = if wal_payloads.len() == 1 {
             self.log.append_enqueue(&wal_payloads[0])
@@ -2770,6 +3089,9 @@ impl DataService {
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 for oid in ephemeral_oids {
                     if let Some(entry) = cat.by_id.remove(&oid) {
+                        if !entry.meta.ephemeral {
+                            cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
+                        }
                         removed.push(entry);
                     }
                 }
@@ -2886,6 +3208,9 @@ impl DataService {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             for oid in ephemeral_oids {
                 if let Some(entry) = cat.by_id.remove(&oid) {
+                    if !entry.meta.ephemeral {
+                        cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
+                    }
                     removed.push(entry);
                 }
             }
@@ -2897,10 +3222,16 @@ impl DataService {
         removed
     }
 
-    fn handle_create_or_open(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_create_or_open(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let req = CreateOrOpenReq::decode(&mut r)?;
         r.finish()?;
+        authorize(caller, &req.namespace, Opcode::CreateOrOpenObject)?;
         let resp = self.create_or_open_internal(req)?;
         resp.encode(out);
         Ok(())
@@ -2932,6 +3263,11 @@ impl DataService {
         }
 
         let ephemeral = req.name.is_empty();
+        if ephemeral && is_reserved_namespace(&req.namespace) {
+            return Err(DataError::InvalidArgument(
+                "ephemeral objects are not permitted in reserved namespaces".into(),
+            ));
+        }
         if req.home_region.is_empty() {
             req.home_region = self.cfg.region_name.clone();
         }
@@ -2939,7 +3275,7 @@ impl DataService {
         // Fast check for existing named object.
         if !ephemeral {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(&existing_id) = cat.by_name.get(&(req.namespace.clone(), req.name.clone()))
+            if let Some(existing_id) = cat.get_by_name(&req.namespace, &req.name)
                 && let Some(entry) = cat.by_id.get(&existing_id)
             {
                 if entry.meta.kind != req.kind {
@@ -3012,8 +3348,7 @@ impl DataService {
         let (entry, created) = {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if !ephemeral
-                && let Some(&existing_id) =
-                    cat.by_name.get(&(req.namespace.clone(), req.name.clone()))
+                && let Some(existing_id) = cat.get_by_name(&req.namespace, &req.name)
                 && let Some(existing) = cat.by_id.get(&existing_id)
             {
                 if existing.meta.kind != req.kind {
@@ -3063,6 +3398,7 @@ impl DataService {
             let meta = ObjectMeta {
                 object_id,
                 kind: req.kind,
+                reserved_namespace: is_reserved_namespace(&req.namespace),
                 namespace: req.namespace.clone(),
                 name: req.name.clone(),
                 ephemeral,
@@ -3077,8 +3413,7 @@ impl DataService {
             let entry = Arc::new(ObjectEntry::new(meta, req.clone(), false, body));
             cat.by_id.insert(object_id, Arc::clone(&entry));
             if !ephemeral {
-                cat.by_name
-                    .insert((req.namespace.clone(), req.name.clone()), object_id);
+                cat.insert_by_name(&req.namespace, req.name.clone(), object_id);
             }
             (entry, true)
         };
@@ -3096,13 +3431,10 @@ impl DataService {
             {
                 cat.by_id.remove(&entry.meta.object_id);
                 if !entry.meta.ephemeral
-                    && cat
-                        .by_name
-                        .get(&(entry.meta.namespace.clone(), entry.meta.name.clone()))
-                        == Some(&entry.meta.object_id)
+                    && cat.get_by_name(&entry.meta.namespace, &entry.meta.name)
+                        == Some(entry.meta.object_id)
                 {
-                    cat.by_name
-                        .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
+                    cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
                 }
                 if entry.meta.ephemeral && entry.meta.session_id != 0 {
                     self.sessions
@@ -3125,19 +3457,32 @@ impl DataService {
         })
     }
 
-    fn handle_delete_object(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_delete_object(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let maybe_entry = {
+        let entry = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            cat.by_id.get(&object_id).cloned()
-        };
-
-        let Some(entry) = maybe_entry else {
-            out.write_u8(0);
-            return Ok(());
+            let Some(entry) = cat.by_id.get(&object_id) else {
+                out.write_u8(0);
+                return Ok(());
+            };
+            if let Err(unauth) =
+                authorize_reserved(caller, entry.meta.reserved_namespace, Opcode::DeleteObject)
+            {
+                if can_read_reserved(caller) {
+                    return Err(unauth);
+                }
+                out.write_u8(0);
+                return Ok(());
+            }
+            Arc::clone(entry)
         };
 
         // Forward Global deletes to home_region FIRST and propagate errors (except NotFound)
@@ -3158,8 +3503,7 @@ impl DataService {
             {
                 let e = cat.by_id.remove(&object_id).unwrap();
                 if !e.meta.ephemeral {
-                    cat.by_name
-                        .remove(&(e.meta.namespace.clone(), e.meta.name.clone()));
+                    cat.remove_by_name(&e.meta.namespace, &e.meta.name);
                 } else if e.meta.session_id != 0 {
                     self.sessions
                         .lock()
@@ -3198,11 +3542,20 @@ impl DataService {
         Ok(())
     }
 
-    fn handle_list_objects(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_list_objects(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let namespace = r.read_str_slice()?;
         let kind_filter = r.read_u8()?;
         r.finish()?;
+
+        if !namespace.is_empty() {
+            authorize(caller, namespace, Opcode::ListObjects)?;
+        }
 
         let filter_kind = if kind_filter == 0 {
             None
@@ -3212,12 +3565,14 @@ impl DataService {
             })?)
         };
 
+        let allow_reserved = can_read_reserved(caller);
         let mut items: Vec<ObjectMeta> = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             cat.by_id
                 .values()
                 .filter(|e| {
-                    (namespace.is_empty() || e.meta.namespace == namespace)
+                    (allow_reserved || !e.meta.reserved_namespace)
+                        && (namespace.is_empty() || e.meta.namespace == namespace)
                         && filter_kind.is_none_or(|k| e.meta.kind == k)
                 })
                 .map(|e| e.meta.clone())
@@ -3247,6 +3602,207 @@ impl DataService {
             written += 1;
         }
         out.patch_u32(count_pos, written);
+        Ok(())
+    }
+
+    fn handle_open_object(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let namespace = r.read_str_slice()?;
+        let name = r.read_str_slice()?;
+        let kind_raw = r.read_u8()?;
+        r.finish()?;
+
+        authorize(caller, namespace, Opcode::OpenObject)?;
+
+        if name.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "object name must not be empty".into(),
+            ));
+        }
+        let expected_kind = if kind_raw == 0 {
+            None
+        } else {
+            Some(ObjectKind::from_u8(kind_raw).ok_or_else(|| {
+                DataError::InvalidArgument(format!("unknown object kind {kind_raw}"))
+            })?)
+        };
+
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(object_id) = cat.get_by_name(namespace, name) else {
+            return Err(DataError::NotFound(format!(
+                "object '{namespace}/{name}' not found"
+            )));
+        };
+        let Some(entry) = cat.by_id.get(&object_id) else {
+            return Err(DataError::NotFound(format!(
+                "object '{namespace}/{name}' not found"
+            )));
+        };
+        if let Some(expected) = expected_kind
+            && entry.meta.kind != expected
+        {
+            return Err(DataError::KindMismatch(format!(
+                "object '{namespace}/{name}' has kind {:?}, requested {expected:?}",
+                entry.meta.kind
+            )));
+        }
+        let (read_token, write_token) = match &entry.body {
+            PrimitiveBody::Future(f) => {
+                let (read_token, write_token) = f.tokens();
+                let may_write = authorize_reserved_write(
+                    caller,
+                    entry.meta.reserved_namespace,
+                    Opcode::OpenObject,
+                )
+                .is_ok();
+                (read_token, if may_write { write_token } else { 0 })
+            }
+            _ => (0, 0),
+        };
+        CreateOrOpenResp {
+            object_id: entry.meta.object_id,
+            created: false,
+            kind: entry.meta.kind,
+            consistency: entry.meta.consistency,
+            read_token,
+            write_token,
+        }
+        .encode(out);
+        Ok(())
+    }
+
+    fn handle_object_scan(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let namespace = r.read_str_slice()?;
+        let kind_filter = r.read_u8()?;
+        let name_prefix = r.read_str_slice()?;
+        let after_name = r.read_opt_str_slice()?;
+        let limit_raw = r.read_u32()?;
+        r.finish()?;
+
+        if namespace.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "namespace must not be empty".into(),
+            ));
+        }
+        authorize(caller, namespace, Opcode::ObjectScan)?;
+
+        let filter_kind = if kind_filter == 0 {
+            None
+        } else {
+            Some(ObjectKind::from_u8(kind_filter).ok_or_else(|| {
+                DataError::InvalidArgument(format!("invalid kind_filter {kind_filter}"))
+            })?)
+        };
+        let limit = if limit_raw == 0 {
+            MAX_OBJECT_SCAN_LIMIT as usize
+        } else {
+            (limit_raw as usize).min(MAX_OBJECT_SCAN_LIMIT as usize)
+        };
+        let max_frame = MAX_DATA_FRAME_LEN as usize;
+
+        let (selected, cursor, done) = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ns_map) = cat.by_name.get(namespace) else {
+                out.write_u8(1);
+                out.write_str("");
+                out.write_u32(0);
+                return Ok(());
+            };
+
+            let start_bound: Bound<&str> = match after_name {
+                Some(after) if after >= name_prefix => Bound::Excluded(after),
+                _ => Bound::Included(name_prefix),
+            };
+
+            let mut selected: Vec<Arc<ObjectEntry>> = Vec::with_capacity(limit.min(ns_map.len()));
+            let mut examined = 0usize;
+            let mut wire_rows_bytes = 0usize;
+            let mut last_examined: Option<&str> = None;
+            let mut stopped_early = false;
+            let mut prefix_exhausted = false;
+
+            let mut iter = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
+            for (name, &object_id) in &mut iter {
+                if !name.starts_with(name_prefix) {
+                    prefix_exhausted = true;
+                    break;
+                }
+                let Some(entry) = cat.by_id.get(&object_id) else {
+                    continue;
+                };
+                let matches_kind = filter_kind.is_none_or(|k| entry.meta.kind == k);
+                let next_rows_bytes = if matches_kind {
+                    wire_rows_bytes.saturating_add(22usize.saturating_add(name.len()))
+                } else {
+                    wire_rows_bytes
+                };
+                let total_wire = 9usize
+                    .saturating_add(name.len())
+                    .saturating_add(next_rows_bytes);
+                if total_wire > max_frame {
+                    if examined == 0 {
+                        return Err(DataError::InvalidFrame(format!(
+                            "object name ({} bytes) exceeds max frame size",
+                            name.len()
+                        )));
+                    }
+                    stopped_early = true;
+                    break;
+                }
+
+                examined += 1;
+                last_examined = Some(name.as_str());
+                if matches_kind {
+                    wire_rows_bytes = next_rows_bytes;
+                    selected.push(Arc::clone(entry));
+                }
+                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
+                    break;
+                }
+            }
+
+            let done = if stopped_early {
+                false
+            } else if prefix_exhausted {
+                true
+            } else {
+                !iter.next().is_some_and(|(n, _)| n.starts_with(name_prefix))
+            };
+            let cursor = last_examined.unwrap_or("").to_owned();
+            (selected, cursor, done)
+        };
+
+        let mut now_ms: Option<u64> = None;
+        out.write_u8(u8::from(done));
+        out.write_str(&cursor);
+        out.write_u32(selected.len() as u32);
+        for entry in &selected {
+            let count = match &entry.body {
+                PrimitiveBody::Dict(d) => d.len(),
+                PrimitiveBody::Queue(q) => {
+                    let now = *now_ms.get_or_insert_with(|| self.clock.now_ms());
+                    q.live_count_readonly(now)
+                }
+                PrimitiveBody::Ring(r) => r.stats().len,
+                PrimitiveBody::Counter(_) | PrimitiveBody::Lock(_) | PrimitiveBody::Future(_) => 0,
+            };
+            out.write_u64(entry.meta.object_id);
+            out.write_u8(entry.meta.kind as u8);
+            out.write_u8(entry.meta.consistency as u8);
+            out.write_str(&entry.meta.name);
+            out.write_u64(count);
+        }
         Ok(())
     }
 
@@ -3337,6 +3893,7 @@ impl DataService {
 
     fn handle_ring_append_owned(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
@@ -3358,7 +3915,12 @@ impl DataService {
             Err(err) => return (Err(err), payload),
         };
 
-        let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
+        let entry = match self.lookup_object_kind(
+            caller,
+            object_id,
+            ObjectKind::Ring,
+            Opcode::RingAppend,
+        ) {
             Ok(e) => e,
             Err(err) => return (Err(err), payload),
         };
@@ -3441,6 +4003,7 @@ impl DataService {
     fn handle_ring_fetch(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -3455,7 +4018,11 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Ring)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingFetch)?;
+        if !reader_id.is_empty() {
+            authorize_reserved_write(caller, entry.meta.reserved_namespace, Opcode::RingFetch)?;
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::RingFetch, flags, payload)?;
             out.write_raw(&resp);
@@ -3487,6 +4054,7 @@ impl DataService {
 
     fn handle_ring_seek(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3497,7 +4065,8 @@ impl DataService {
         let target_seq = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Ring)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingSeek)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::RingSeek, flags, payload)?;
             out.write_raw(&resp);
@@ -3515,6 +4084,7 @@ impl DataService {
 
     fn handle_ring_stats(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3523,7 +4093,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Ring)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingStats)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::RingStats, flags, payload)?;
             out.write_raw(&resp);
@@ -3547,31 +4118,26 @@ impl DataService {
 
     fn handle_queue_put_owned(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
-        let parsed = (|| -> Result<(u64, Vec<(u32, u32)>), DataError> {
-            let mut r = BinReader::new(&payload);
-            let oid = r.read_u64()?;
-            let count = r.read_checked_count(4)?;
-            let mut spans = Vec::with_capacity(count);
-            for _ in 0..count {
-                spans.push(r.read_bytes_span()?);
-            }
-            r.finish()?;
-            Ok((oid, spans))
-        })();
-        let (object_id, spans) = match parsed {
+        let ParsedQueuePut {
+            object_id,
+            max_wait_ms,
+            spans,
+        } = match parse_queue_put_payload(&payload) {
             Ok(p) => p,
             Err(err) => return (Err(err), payload),
         };
 
-        let entry = match self.lookup_object_kind(object_id, ObjectKind::Queue) {
-            Ok(e) => e,
-            Err(err) => return (Err(err), payload),
-        };
+        let entry =
+            match self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueuePut) {
+                Ok(e) => e,
+                Err(err) => return (Err(err), payload),
+            };
         if entry.is_remote_global(&self.cfg.region_name) {
             let res = self
                 .forward_object_op(&entry, Opcode::QueuePut, flags, &payload)
@@ -3595,7 +4161,8 @@ impl DataService {
             if let Err(err) = self.ensure_object_logged(&entry) {
                 return (Err(err), recycled);
             }
-            let first_seq = queue.reserve_seq_range(stored.len() as u64);
+            let (first_seq, expire_at_ms) =
+                queue.reserve_put(stored.len() as u64, max_wait_ms, self.clock.now_ms());
             let inline = self.inline_wal_values();
             let est_bytes: usize = stored
                 .iter()
@@ -3607,22 +4174,35 @@ impl DataService {
                     }
                 })
                 .sum();
-            let mut w = BinWriter::with_capacity(24 + est_bytes);
-            w.write_u8(WAL_CMD_QUEUE_PUT);
+            let mut w = BinWriter::with_capacity(32 + est_bytes);
+            w.write_u8(WAL_CMD_QUEUE_PUT_V2);
             w.write_u64(object_id);
             w.write_u64(first_seq);
+            w.write_u64(expire_at_ms);
             w.write_u32(stored.len() as u32);
             for v in &stored {
                 if let Err(err) = self.spiller.encode_wal_value(v, inline, &mut w) {
                     return (Err(err), recycled);
                 }
             }
-            if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
-                return (Err(err), recycled);
+            let expire_seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            if expire_seqs.is_empty() {
+                if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+                    return (Err(err), recycled);
+                }
+            } else {
+                let batch = [
+                    w.into_vec(),
+                    encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                ];
+                if let Err(err) = self.commit_wal_batch(&batch) {
+                    return (Err(err), recycled);
+                }
+                queue.commit_expire_seqs(&expire_seqs);
             }
-            queue.commit_put_batch(first_seq, stored, self.clock.as_ref())
+            queue.commit_put_batch(first_seq, expire_at_ms, stored, self.clock.as_ref())
         } else {
-            queue.put_batch(stored, self.clock.as_ref())
+            queue.put_batch(stored, max_wait_ms, self.clock.as_ref())
         };
 
         out.write_u64(resp.first_seq);
@@ -3631,9 +4211,11 @@ impl DataService {
         (Ok(()), recycled)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_queue_get(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         stream_id: u64,
@@ -3649,7 +4231,8 @@ impl DataService {
         let auto_ack = r.read_bool_u8("auto_ack")?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueGet)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::QueueGet, flags, payload)?;
             out.write_raw(&resp);
@@ -3670,8 +4253,9 @@ impl DataService {
         let fast_acked = (entry.create_params.obj_flags & OBJ_FLAG_SINGLE_READER) != 0 || auto_ack;
         let durable = durable_flag || entry.meta.durable_default;
 
-        // Durable fast-path / auto-ack: peek & resolve blobs -> commit WAL_CMD_QUEUE_ACK_SEQS ->
-        // pop from `ready` ONLY AFTER WAL commit succeeds! Drop `durable_gate` before waiting!
+        // Durable fast-path / auto-ack: peek & resolve blobs -> commit WAL_CMD_QUEUE_ACK_SEQS
+        // (piggybacking any pending WAL_CMD_QUEUE_EXPIRE_SEQS) -> pop from `ready` ONLY AFTER WAL
+        // commit succeeds! Drop `durable_gate` before waiting!
         if fast_acked && durable {
             let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
             let deadline = if clamped_wait == 0 {
@@ -3684,23 +4268,35 @@ impl DataService {
                     let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
                     entry.pending_applies.wait_empty();
                     out.clear();
-                    let peeked_seqs = queue.peek_fast_path_into_writer(
+                    let fast_pin = queue.peek_fast_path_into_writer(
                         max_items,
                         self.clock.as_ref(),
                         &self.spiller,
                         out,
                     )?;
-                    if !peeked_seqs.is_empty() {
+                    if !fast_pin.is_empty() {
                         self.ensure_object_logged(&entry)?;
+                        let peeked_seqs = fast_pin.seqs();
                         let mut w = BinWriter::with_capacity(16 + peeked_seqs.len() * 8);
                         w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
                         w.write_u64(object_id);
                         w.write_u32(peeked_seqs.len() as u32);
-                        for &s in &peeked_seqs {
+                        for &s in peeked_seqs {
                             w.write_u64(s);
                         }
-                        self.commit_wal_bytes(w.as_slice())?;
-                        queue.commit_fast_path_pop(&peeked_seqs);
+                        let expire_seqs = queue
+                            .peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, peeked_seqs);
+                        if expire_seqs.is_empty() {
+                            self.commit_wal_bytes(w.as_slice())?;
+                        } else {
+                            let batch = [
+                                w.into_vec(),
+                                encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                            ];
+                            self.commit_wal_batch(&batch)?;
+                            queue.commit_expire_seqs(&expire_seqs);
+                        }
+                        queue.commit_fast_path_pop(fast_pin);
                         return Ok(());
                     }
                 }
@@ -3737,7 +4333,7 @@ impl DataService {
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
             if let Err(err) = self.log.linearize_barrier() {
-                queue.nack(&delivery_ids);
+                queue.nack(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }
             CONFIRMED.set(true);
@@ -3747,6 +4343,7 @@ impl DataService {
 
     fn handle_queue_ack(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -3761,7 +4358,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueAck)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::QueueAck, flags, payload)?;
             out.write_raw(&resp);
@@ -3774,18 +4372,30 @@ impl DataService {
         let acked = if durable {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             entry.pending_applies.wait_empty();
-            let acked_seqs = queue.peek_ack_seqs(&dids);
-            if !acked_seqs.is_empty() {
+            let ack_pin = queue.peek_ack_seqs(&dids);
+            if !ack_pin.is_empty() {
                 self.ensure_object_logged(&entry)?;
+                let acked_seqs = ack_pin.seqs();
                 let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
                 w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
                 w.write_u64(object_id);
                 w.write_u32(acked_seqs.len() as u32);
-                for &s in &acked_seqs {
+                for &s in acked_seqs {
                     w.write_u64(s);
                 }
-                self.commit_wal_bytes(w.as_slice())?;
-                queue.commit_ack_dids_and_seqs(&dids, &acked_seqs)
+                let expire_seqs =
+                    queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, acked_seqs);
+                if expire_seqs.is_empty() {
+                    self.commit_wal_bytes(w.as_slice())?;
+                } else {
+                    let batch = [
+                        w.into_vec(),
+                        encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                    ];
+                    self.commit_wal_batch(&batch)?;
+                    queue.commit_expire_seqs(&expire_seqs);
+                }
+                queue.commit_ack_dids_and_seqs(ack_pin)
             } else {
                 0
             }
@@ -3798,6 +4408,7 @@ impl DataService {
 
     fn handle_queue_nack(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3811,7 +4422,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueNack)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::QueueNack, flags, payload)?;
             out.write_raw(&resp);
@@ -3820,14 +4432,14 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let requeued = queue.nack(&dids);
+        let requeued = queue.nack(&dids, self.clock.now_ms());
         out.write_u32(requeued);
         Ok(())
     }
 
     fn handle_queue_stats(
         &self,
-        opcode: Opcode,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3836,9 +4448,10 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStatsV2)?;
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, opcode, flags, payload)?;
+            let resp = self.forward_object_op(&entry, Opcode::QueueStatsV2, flags, payload)?;
             out.write_raw(&resp);
             return Ok(());
         }
@@ -3852,10 +4465,43 @@ impl DataService {
         out.write_u64(st.total_acked);
         out.write_u64(st.total_redelivered);
         out.write_u8(u8::from(st.single_reader));
-        if opcode == Opcode::QueueStatsV2 {
-            out.write_opt_u64(st.oldest_queued_age.map(|age| age.as_millis() as u64));
-        }
+        out.write_opt_u64(st.oldest_queued_age.map(|age| age.as_millis() as u64));
+        out.write_u64(st.total_expired);
         Ok(())
+    }
+
+    fn handle_queue_peek(
+        &self,
+        caller: Caller,
+        flags: u16,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let object_id = r.read_u64()?;
+        let after_seq = r.read_opt_u64()?;
+        let limit = r.read_u32()?;
+        let preview_bytes = r.read_u32()?;
+        r.finish()?;
+
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueuePeek)?;
+        if entry.is_remote_global(&self.cfg.region_name) {
+            let resp = self.forward_object_op(&entry, Opcode::QueuePeek, flags, payload)?;
+            out.write_raw(&resp);
+            return Ok(());
+        }
+        let PrimitiveBody::Queue(ref queue) = entry.body else {
+            unreachable!();
+        };
+        queue.peek_into_writer(
+            after_seq,
+            limit,
+            preview_bytes,
+            self.clock.now_ms(),
+            &self.spiller,
+            out,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -3864,6 +4510,7 @@ impl DataService {
 
     fn handle_dict_get(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -3878,7 +4525,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictGet)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -3912,6 +4560,7 @@ impl DataService {
 
     fn handle_dict_put(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -3934,7 +4583,8 @@ impl DataService {
         // Validate trailing bytes AND object kind BEFORE spilling anything to BlobStore!
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictPut)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -3999,6 +4649,7 @@ impl DataService {
 
     fn handle_dict_delete(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4013,7 +4664,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictDelete)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4055,6 +4707,7 @@ impl DataService {
 
     fn handle_dict_cas(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4077,7 +4730,8 @@ impl DataService {
             )));
         }
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictCas)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4167,6 +4821,7 @@ impl DataService {
 
     fn handle_dict_keys(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4179,7 +4834,8 @@ impl DataService {
         let limit = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictKeys)?;
         if entry.is_remote_global(&self.cfg.region_name) && !stale_ok {
             let resp = self.forward_object_op(&entry, Opcode::DictKeys, flags, payload)?;
             out.write_raw(&resp);
@@ -4199,8 +4855,47 @@ impl DataService {
         Ok(())
     }
 
+    fn handle_dict_scan(
+        &self,
+        caller: Caller,
+        flags: u16,
+        stale_ok: bool,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let object_id = r.read_u64()?;
+        let prefix = r.read_bytes_slice()?;
+        let after_key = r.read_opt_bytes_slice()?;
+        let limit = r.read_u32()?;
+        let preview_bytes = r.read_u32()?;
+        r.finish()?;
+
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictScan)?;
+        if entry.is_remote_global(&self.cfg.region_name) && !stale_ok {
+            let resp = self.forward_object_op(&entry, Opcode::DictScan, flags, payload)?;
+            out.write_raw(&resp);
+            return Ok(());
+        }
+        let PrimitiveBody::Dict(ref dict) = entry.body else {
+            unreachable!();
+        };
+        let now_ms = self.clock.now_ms();
+        dict.scan_into_writer(
+            prefix,
+            after_key,
+            limit,
+            preview_bytes,
+            now_ms,
+            &self.spiller,
+            out,
+        )
+    }
+
     fn handle_dict_tx(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4247,7 +4942,7 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry = self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictTx)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4326,6 +5021,7 @@ impl DataService {
 
     fn handle_dict_len(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4335,7 +5031,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictLen)?;
         if entry.is_remote_global(&self.cfg.region_name) && !stale_ok {
             let resp = self.forward_object_op(&entry, Opcode::DictLen, flags, payload)?;
             out.write_raw(&resp);
@@ -4350,6 +5047,7 @@ impl DataService {
 
     fn handle_dict_clear(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4359,7 +5057,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictClear)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4400,6 +5099,7 @@ impl DataService {
 
     fn handle_counter_add(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4410,7 +5110,8 @@ impl DataService {
         let delta = r.read_i64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterAdd)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4456,6 +5157,7 @@ impl DataService {
 
     fn handle_counter_get(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4465,7 +5167,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterGet)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4485,6 +5188,7 @@ impl DataService {
 
     fn handle_counter_set(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4495,7 +5199,8 @@ impl DataService {
         let value = r.read_i64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterSet)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4532,6 +5237,7 @@ impl DataService {
 
     fn handle_counter_cas(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4543,7 +5249,8 @@ impl DataService {
         let new_value = r.read_i64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterCas)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4596,6 +5303,7 @@ impl DataService {
     fn handle_lock_acquire(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -4611,7 +5319,13 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockAcquire)?;
+        let holder_session_id = parse_session_holder_id(holder_id);
+        if entry.meta.reserved_namespace && holder_session_id.is_some() {
+            return Err(DataError::InvalidArgument(
+                "session-bound lock holders are not permitted in reserved namespaces".into(),
+            ));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockAcquire, flags, payload)?;
             out.write_raw(&resp);
@@ -4640,7 +5354,6 @@ impl DataService {
         // holders) and `durable_gate` ONLY during session validation + preview + WAL commit +
         // commit_acquire + attach_lock, NEVER while parked waiting for contention to clear!
         // Lock order: `fenced_session_gate` -> `entry.durable_gate` -> `self.sessions` / `lock`.
-        let holder_session_id = parse_session_holder_id(holder_id);
         let resp = loop {
             let _fenced_gate = holder_session_id.map(|_| {
                 self.fenced_session_gate
@@ -4689,7 +5402,9 @@ impl DataService {
                     }
                     break granted;
                 }
-                Err(DataError::LockContended { .. }) if deadline.is_some() => {
+                Err(contended @ DataError::LockContended { .. })
+                    if deadline.is_some_and(|dl| Instant::now() < dl) =>
+                {
                     drop(_commit_guard);
                     drop(_gate);
                     drop(_fenced_gate);
@@ -4697,7 +5412,7 @@ impl DataService {
                         holder_id,
                         mode,
                         deadline.unwrap(),
-                        clamped_wait,
+                        contended,
                         self.clock.as_ref(),
                         &self.shutdown,
                         cancel_ref,
@@ -4715,6 +5430,7 @@ impl DataService {
 
     fn handle_lock_release(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4725,7 +5441,7 @@ impl DataService {
         let fencing_token = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockRelease)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockRelease, flags, payload)?;
             out.write_raw(&resp);
@@ -4776,6 +5492,7 @@ impl DataService {
 
     fn handle_lock_renew(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4787,7 +5504,7 @@ impl DataService {
         let ttl_ms = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockRenew)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockRenew, flags, payload)?;
             out.write_raw(&resp);
@@ -4831,6 +5548,7 @@ impl DataService {
 
     fn handle_lock_check(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4841,7 +5559,7 @@ impl DataService {
         let fencing_token = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockCheck)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockCheck, flags, payload)?;
             out.write_raw(&resp);
@@ -4865,6 +5583,7 @@ impl DataService {
 
     fn handle_future_resolve(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4884,7 +5603,8 @@ impl DataService {
             )));
         }
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Future, Opcode::FutureResolve)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::FutureResolve, flags, payload)?;
             out.write_raw(&resp);
@@ -4921,6 +5641,7 @@ impl DataService {
     fn handle_future_await(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -4932,7 +5653,8 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Future, Opcode::FutureAwait)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::FutureAwait, flags, payload)?;
             out.write_raw(&resp);
@@ -4966,6 +5688,7 @@ impl DataService {
     fn handle_future_subscribe(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -4978,7 +5701,12 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            object_id,
+            ObjectKind::Future,
+            Opcode::FutureSubscribe,
+        )?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::FutureSubscribe, flags, payload)?;
             out.write_raw(&resp);
@@ -5042,6 +5770,7 @@ impl DataService {
 
     fn handle_future_ack_notification(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5051,7 +5780,12 @@ impl DataService {
         let delivery_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            object_id,
+            ObjectKind::Future,
+            Opcode::FutureAckNotification,
+        )?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp =
                 self.forward_object_op(&entry, Opcode::FutureAckNotification, flags, payload)?;
@@ -5082,7 +5816,12 @@ impl DataService {
     // Replication & Cross-Region Sync (0x07xx)
     // -----------------------------------------------------------------------
 
-    fn handle_sync_dict_delta(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_sync_dict_delta(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let namespace = r.read_string()?;
         let name = r.read_string()?;
@@ -5113,6 +5852,8 @@ impl DataService {
         }
         r.finish()?;
 
+        authorize(caller, &namespace, Opcode::SyncDictDelta)?;
+
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
                 "SyncDictDelta requires a named Dict".into(),
@@ -5124,7 +5865,12 @@ impl DataService {
             namespace,
             name,
         ))?;
-        let entry = self.lookup_object_kind(opened.object_id, ObjectKind::Dict)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            opened.object_id,
+            ObjectKind::Dict,
+            Opcode::SyncDictDelta,
+        )?;
         if entry.meta.consistency == Consistency::Global {
             return Err(DataError::InvalidArgument(
                 "SyncDictDelta cannot target a Consistency::Global Dict".into(),
@@ -5165,6 +5911,7 @@ impl DataService {
 
     fn handle_sync_counter_delta(
         &self,
+        caller: Caller,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -5186,6 +5933,8 @@ impl DataService {
         }
         r.finish()?;
 
+        authorize(caller, &namespace, Opcode::SyncCounterDelta)?;
+
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
                 "SyncCounterDelta requires a named Counter".into(),
@@ -5197,7 +5946,12 @@ impl DataService {
             namespace,
             name,
         ))?;
-        let entry = self.lookup_object_kind(opened.object_id, ObjectKind::Counter)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            opened.object_id,
+            ObjectKind::Counter,
+            Opcode::SyncCounterDelta,
+        )?;
         if entry.meta.consistency == Consistency::Global {
             return Err(DataError::InvalidArgument(
                 "SyncCounterDelta cannot target a Consistency::Global Counter".into(),
@@ -5405,7 +6159,7 @@ impl DataService {
     }
 
     /// Serialize the full durable catalog and all logged primitive bodies into a canonical,
-    /// self-contained, CRC32C-verified `RVDS` v2 snapshot suitable for Raft compaction and
+    /// self-contained, CRC32C-verified `RVDS` v3 snapshot suitable for Raft compaction and
     /// `InstallSnapshot` transfer.
     pub fn encode_snapshot(
         &self,
@@ -5449,9 +6203,9 @@ impl DataService {
             )));
         }
         let version = r.read_u16()?;
-        if version != 1 && version != DATA_SNAPSHOT_VERSION {
+        if version != DATA_SNAPSHOT_VERSION {
             return Err(DataError::InvalidFrame(format!(
-                "unsupported data snapshot version: {version}"
+                "unsupported data snapshot version: {version} (expected {DATA_SNAPSHOT_VERSION})"
             )));
         }
         let reserved = r.read_u16()?;
@@ -5466,7 +6220,8 @@ impl DataService {
         let object_count = r.read_checked_count(16)?;
 
         let mut by_id = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
-        let mut by_name = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
+        let mut by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher::new());
         let mut any_durable_default = false;
 
         for _ in 0..object_count {
@@ -5509,13 +6264,9 @@ impl DataService {
                     br.finish()?;
                 }
             }
-            let (session_id, standalone_expires_at_ms) = if version >= 2 {
-                let sid = r.read_u64()?;
-                let exp = r.read_u64()?;
-                (sid, (exp != 0).then_some(exp))
-            } else {
-                (0, None)
-            };
+            let sid = r.read_u64()?;
+            let exp = r.read_u64()?;
+            let (session_id, standalone_expires_at_ms) = (sid, (exp != 0).then_some(exp));
 
             let ephemeral = req.name.is_empty();
             let durable_default = req.durable_default || req.kind.always_durable();
@@ -5525,6 +6276,7 @@ impl DataService {
             let meta = ObjectMeta {
                 object_id,
                 kind: req.kind,
+                reserved_namespace: is_reserved_namespace(&req.namespace),
                 namespace: req.namespace.clone(),
                 name: req.name.clone(),
                 ephemeral,
@@ -5541,50 +6293,54 @@ impl DataService {
             };
             let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
             if !ephemeral {
-                by_name.insert((req.namespace, req.name), object_id);
+                if let Some(ns_map) = by_name.get_mut(&req.namespace) {
+                    ns_map.insert(req.name, object_id);
+                } else {
+                    let mut ns_map = BTreeMap::new();
+                    ns_map.insert(req.name, object_id);
+                    by_name.insert(req.namespace, ns_map);
+                }
             }
             by_id.insert(object_id, entry);
         }
 
         let mut sessions = SessionTable::new();
-        if version >= 2 {
-            sessions.raise_next_session_id(r.read_u64()?);
-            let count = r.read_checked_count(28)?;
-            for _ in 0..count {
-                let session_id = r.read_u64()?;
-                let ttl_ms = r.read_u64()?;
-                let expires_at_ms = r.read_u64()?;
-                let label = r.read_string()?;
-                sessions.insert(session_id, ttl_ms, expires_at_ms, label);
+        sessions.raise_next_session_id(r.read_u64()?);
+        let count = r.read_checked_count(28)?;
+        for _ in 0..count {
+            let session_id = r.read_u64()?;
+            let ttl_ms = r.read_u64()?;
+            let expires_at_ms = r.read_u64()?;
+            let label = r.read_string()?;
+            sessions.insert(session_id, ttl_ms, expires_at_ms, label);
+        }
+        for e in by_id.values().filter(|e| e.meta.session_id != 0) {
+            let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
+        }
+        // Trailing fencing & epoch table (omitted when all three tables are empty).
+        if r.remaining() > 0 {
+            let fenced_count = r.read_checked_count(26)?;
+            for _ in 0..fenced_count {
+                let sid = r.read_u64()?;
+                let shard = r.read_u16()?;
+                let seq = r.read_u64()?;
+                let epoch = r.read_u64()?;
+                sessions.set_session_fencing(sid, JobId::new(shard, seq), epoch);
             }
-            for e in by_id.values().filter(|e| e.meta.session_id != 0) {
-                let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
+            let epoch_count = r.read_checked_count(18)?;
+            for _ in 0..epoch_count {
+                let shard = r.read_u16()?;
+                let seq = r.read_u64()?;
+                let epoch = r.read_u64()?;
+                sessions.set_highest_placement_epoch(JobId::new(shard, seq), epoch);
             }
-            // Optional trailing fencing & epoch table (omitted in pre-P2.5 v2 snapshots).
-            if r.remaining() > 0 {
-                let fenced_count = r.read_checked_count(26)?;
-                for _ in 0..fenced_count {
-                    let sid = r.read_u64()?;
-                    let shard = r.read_u16()?;
-                    let seq = r.read_u64()?;
-                    let epoch = r.read_u64()?;
-                    sessions.set_session_fencing(sid, JobId::new(shard, seq), epoch);
-                }
-                let epoch_count = r.read_checked_count(18)?;
-                for _ in 0..epoch_count {
-                    let shard = r.read_u16()?;
-                    let seq = r.read_u64()?;
-                    let epoch = r.read_u64()?;
-                    sessions.set_highest_placement_epoch(JobId::new(shard, seq), epoch);
-                }
-                let lock_count = r.read_checked_count(28)?;
-                for _ in 0..lock_count {
-                    let sid = r.read_u64()?;
-                    let oid = r.read_u64()?;
-                    let token = r.read_u64()?;
-                    let holder_id = r.read_string()?;
-                    sessions.attach_lock(sid, oid, holder_id, token);
-                }
+            let lock_count = r.read_checked_count(28)?;
+            for _ in 0..lock_count {
+                let sid = r.read_u64()?;
+                let oid = r.read_u64()?;
+                let token = r.read_u64()?;
+                let holder_id = r.read_string()?;
+                sessions.attach_lock(sid, oid, holder_id, token);
             }
         }
         r.finish()?;
@@ -5594,9 +6350,7 @@ impl DataService {
             let old = std::mem::replace(&mut cat.by_id, by_id);
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
-            if version >= 2 {
-                *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
-            }
+            *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
             old.into_values().collect()
         };
         self.any_durable_default
@@ -5652,6 +6406,7 @@ impl DataService {
                 let meta = ObjectMeta {
                     object_id,
                     kind: req.kind,
+                    reserved_namespace: is_reserved_namespace(&req.namespace),
                     namespace: req.namespace.clone(),
                     name: req.name.clone(),
                     ephemeral,
@@ -5669,7 +6424,7 @@ impl DataService {
                 let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
                 cat.by_id.insert(object_id, entry);
                 if !ephemeral {
-                    cat.by_name.insert((req.namespace, req.name), object_id);
+                    cat.insert_by_name(&req.namespace, req.name, object_id);
                 }
             }
             WAL_CMD_SESSION_OPEN => {
@@ -5724,8 +6479,7 @@ impl DataService {
                     return Ok(());
                 };
                 if !entry.meta.ephemeral {
-                    cat.by_name
-                        .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
+                    cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
                 } else if entry.meta.session_id != 0 {
                     self.sessions
                         .lock()
@@ -5741,7 +6495,7 @@ impl DataService {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Ring)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
                     ring.append_batch(items);
@@ -5793,25 +6547,40 @@ impl DataService {
                         }
                     }
                 }
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Ring)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
                     ring.append_batch(items);
                 }
             }
-            WAL_CMD_QUEUE_PUT => {
+            WAL_CMD_QUEUE_PUT_V2 => {
                 let object_id = r.read_u64()?;
                 let first_seq = r.read_u64()?;
+                let expire_at_ms = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
-                    q.commit_put_batch(first_seq, items, self.clock.as_ref());
+                    q.replay_put_batch(first_seq, expire_at_ms, items, self.clock.now_ms());
+                }
+            }
+            WAL_CMD_QUEUE_EXPIRE_SEQS => {
+                let object_id = r.read_u64()?;
+                let count = r.read_checked_count(8)?;
+                let mut seqs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    seqs.push(r.read_u64()?);
+                }
+                r.finish()?;
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
+                    && let PrimitiveBody::Queue(ref q) = entry.body
+                {
+                    q.replay_expire_seqs(&seqs);
                 }
             }
             WAL_CMD_QUEUE_ACK_SEQS => {
@@ -5822,7 +6591,7 @@ impl DataService {
                     seqs.push(r.read_u64()?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_ack_seqs(&seqs);
@@ -5839,7 +6608,7 @@ impl DataService {
                     pairs.push((k, v));
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.put_batch(pairs, now_ms);
@@ -5854,7 +6623,7 @@ impl DataService {
                     keys.push(r.read_bytes_vec()?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.delete_batch(&keys, now_ms);
@@ -5864,7 +6633,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.clear(now_ms);
@@ -5891,7 +6660,7 @@ impl DataService {
                     });
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     let _ = d.merge_delta(deltas, &self.spiller);
@@ -5920,7 +6689,7 @@ impl DataService {
                 }
                 r.finish()?;
                 // Apply atomically with a SINGLE version bump!
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.apply_prepared_tx(ops, now_ms);
@@ -5930,7 +6699,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let value = r.read_i64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Counter)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
                     let _ = c.set(value);
@@ -5940,7 +6709,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let delta = r.read_i64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Counter)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
                     let _ = c.add(delta);
@@ -5961,7 +6730,7 @@ impl DataService {
                     });
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Counter)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
                     c.merge_delta(&slots);
@@ -5977,7 +6746,7 @@ impl DataService {
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_lock_object(object_id)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
                     && let Some(sid) = parse_session_holder_id(holder_id)
@@ -5995,7 +6764,7 @@ impl DataService {
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_lock_object(object_id)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                 {
                     let _ = l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms);
@@ -6007,7 +6776,7 @@ impl DataService {
                 let fencing_token = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_lock_object(object_id)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(0) = l.replay_release(holder_id, fencing_token, now_ms)
                     && let Some(sid) = parse_session_holder_id(holder_id)
@@ -6025,7 +6794,7 @@ impl DataService {
                 let error_code = r.read_u32()?;
                 let payload = self.spiller.decode_wal_value(&mut r)?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Future)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
                     f.replay_resolve(resolved_at_ms, is_error, error_code, payload);
@@ -6036,7 +6805,7 @@ impl DataService {
                 let subscriber_id = r.read_string()?;
                 let delivery_id = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Future)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
                     f.replay_subscriber(subscriber_id, delivery_id);
@@ -6046,7 +6815,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let delivery_id = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Future)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
                     f.ack_notification(delivery_id);
@@ -6093,11 +6862,11 @@ fn build_primitive_body(
         ))),
         ObjectKind::Queue => {
             let single_reader = (req.obj_flags & OBJ_FLAG_SINGLE_READER) != 0;
-            Ok(PrimitiveBody::Queue(QueueObject::new(
+            Ok(PrimitiveBody::Queue(Box::new(QueueObject::new(
                 single_reader,
                 req.ttl_ms,
                 req.capacity,
-            )))
+            ))))
         }
         ObjectKind::Dict => Ok(PrimitiveBody::Dict(DictObject::new(
             req.consistency,
@@ -6175,13 +6944,16 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
         Opcode::ListObjects
+            | Opcode::OpenObject
+            | Opcode::ObjectScan
             | Opcode::RingFetch
             | Opcode::RingSeek
             | Opcode::RingStats
-            | Opcode::QueueStats
             | Opcode::QueueStatsV2
+            | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys
+            | Opcode::DictScan
             | Opcode::DictLen
             | Opcode::CounterGet
             | Opcode::LockCheck
@@ -6235,7 +7007,7 @@ pub struct FrozenDataSnapshot {
 }
 
 impl FrozenDataSnapshot {
-    /// Encode this point-in-time frozen snapshot into the canonical `RVDS` v2 binary format
+    /// Encode this point-in-time frozen snapshot into the canonical `RVDS` v3 binary format
     /// with trailing CRC32C checksum.
     pub fn encode(mut self) -> Result<Vec<u8>, DataError> {
         self.entries.sort_unstable_by_key(|e| e.object_id);
@@ -6285,9 +7057,8 @@ impl FrozenDataSnapshot {
             w.write_u64(s.expires_at_ms);
             w.write_str(&s.label);
         }
-        // Optional trailing section (absent in legacy v2 snapshots so old snapshots decode
-        // identically): per-session fencing bindings, highest per-job placement epochs, and
-        // session-bound lock ownership.
+        // Optional trailing section (omitted when all three tables are empty): per-session
+        // fencing bindings, highest per-job placement epochs, and session-bound lock ownership.
         if !fenced_sessions.is_empty() || !highest_epochs.is_empty() || !held_locks.is_empty() {
             held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
             w.write_u32(fenced_sessions.len() as u32);
@@ -6318,7 +7089,7 @@ impl FrozenDataSnapshot {
     }
 }
 
-/// Exact serialized byte size of the `SessionTable` section in an `RVDS` v2 snapshot,
+/// Exact serialized byte size of the `SessionTable` section in an `RVDS` v3 snapshot,
 /// including the optional trailing fencing, placement-epoch, and session-bound held-lock tables.
 fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
     let sess_entries = sessions.entries();
@@ -6628,16 +7399,16 @@ mod tests {
         let est_sessions_only = svc.estimated_snapshot_bytes();
         let encoded_sessions_only = svc
             .encode_snapshot(18, LeaderTerm(4))
-            .expect("encode RVDS v2 snapshot with fenced sessions");
+            .expect("encode RVDS v3 snapshot with fenced sessions");
         assert_eq!(
             est_sessions_only,
             encoded_sessions_only.len(),
-            "estimated_snapshot_bytes ({est_sessions_only}) must exactly match encoded RVDS v2 snapshot ({}) with fenced sessions and placement epochs",
+            "estimated_snapshot_bytes ({est_sessions_only}) must exactly match encoded RVDS v3 snapshot ({}) with fenced sessions and placement epochs",
             encoded_sessions_only.len()
         );
 
         // 2. Acquire two session-bound locks on different lock objects so `held_locks` is also
-        // populated in the RVDS v2 trailing section.
+        // populated in the RVDS v3 trailing section.
         let lock1 = cli
             .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "est-v2", "l1"))
             .unwrap();
@@ -6653,7 +7424,7 @@ mod tests {
         let est = svc.estimated_snapshot_bytes();
         let encoded = svc
             .encode_snapshot(19, LeaderTerm(4))
-            .expect("encode RVDS v2 snapshot");
+            .expect("encode RVDS v3 snapshot");
 
         // `LockObject::estimated_snapshot_bytes()` is an upper-bound formula over `LeaseEngine`;
         // subtract only that known per-lock-body slack and assert exact byte-for-byte equality
@@ -6676,7 +7447,7 @@ mod tests {
         assert_eq!(
             est - lock_body_slack,
             encoded.len(),
-            "estimated_snapshot_bytes minus LockObject body slack must exactly match encoded RVDS v2 snapshot ({}) with fenced sessions, placement epochs, and held locks",
+            "estimated_snapshot_bytes minus LockObject body slack must exactly match encoded RVDS v3 snapshot ({}) with fenced sessions, placement epochs, and held locks",
             encoded.len()
         );
 
@@ -6736,7 +7507,7 @@ mod tests {
             assert_eq!(
                 est,
                 encoded.len(),
-                "estimated_snapshot_bytes must match exact RVDS v2 size when only highest_placement_epochs is non-empty"
+                "estimated_snapshot_bytes must match exact RVDS v3 size when only highest_placement_epochs is non-empty"
             );
 
             drop(cli);
@@ -6782,7 +7553,7 @@ mod tests {
             assert_eq!(
                 est - lock_body_slack,
                 encoded.len(),
-                "estimated_snapshot_bytes minus LockObject body slack must match exact RVDS v2 size when only held_locks is non-empty"
+                "estimated_snapshot_bytes minus LockObject body slack must match exact RVDS v3 size when only held_locks is non-empty"
             );
 
             drop(cli);
@@ -7102,5 +7873,213 @@ mod tests {
         drop(restored_srv);
         drop(cli);
         drop(server);
+    }
+
+    #[test]
+    fn try_ring_fetch_or_park_enforces_reserved_role_and_reader_id_rules() {
+        use crate::ring::RingWaiterHandle;
+        use rvisor_infra_svid::SvidRoleKind;
+
+        struct NoopWaiter;
+        impl RingWaiterHandle for NoopWaiter {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn complete(self: Box<Self>, _res: Result<Vec<u8>, DataError>) {}
+        }
+
+        let encode_fetch = |object_id: u64,
+                            reader_id: &str,
+                            from_seq: u64,
+                            max_items: u32,
+                            max_bytes: u32,
+                            wait_ms: u32| {
+            let mut w = BinWriter::with_capacity(64);
+            w.write_u64(object_id);
+            w.write_str(reader_id);
+            w.write_u64(from_seq);
+            w.write_u32(max_items);
+            w.write_u32(max_bytes);
+            w.write_u32(wait_ms);
+            w.into_vec()
+        };
+
+        let svc = DataService::in_memory();
+        let ring = svc
+            .create_or_open_internal(CreateOrOpenReq::named(
+                ObjectKind::Ring,
+                "rvisor.control",
+                "ctrl-ring",
+            ))
+            .expect("create reserved ring");
+
+        let mut out = BinWriter::with_capacity(256);
+
+        let call_must_not_park = |caller: Caller, payload: &[u8], out: &mut BinWriter| {
+            let mut parked = false;
+            let res = svc
+                .try_ring_fetch_or_park::<_, ()>(
+                    caller,
+                    0,
+                    payload,
+                    out,
+                    |reader_id, from_seq, start_seq, item_limit, byte_budget, deadline, spiller| {
+                        parked = true;
+                        Ok(AsyncRingWaiter {
+                            conn_id: 1,
+                            stream_id: 1,
+                            reader_id,
+                            from_seq,
+                            start_seq,
+                            item_limit,
+                            byte_budget,
+                            deadline,
+                            spiller,
+                            handle: Box::new(NoopWaiter),
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(!parked, "refused or ready call must not park a waiter");
+            res
+        };
+
+        let expect_refused = |res: Result<TryRingFetch, DataError>, ctx: &str| match res {
+            Err(e) => e,
+            Ok(_) => panic!("{ctx}: expected refusal, got Ok"),
+        };
+
+        // Empty ring with wait_ms = 5_000: refused callers must fail immediately without parking.
+        for reader_id in ["", "w-cur"] {
+            let payload = encode_fetch(ring.object_id, reader_id, 0, 10, 4096, 5_000);
+            let err = expect_refused(
+                call_must_not_park(Caller::Role(SvidRoleKind::Worker), &payload, &mut out),
+                "worker try_ring_fetch_or_park",
+            );
+            assert_eq!(err.status_code(), StatusCode::NotFound);
+        }
+        let named_wait = encode_fetch(ring.object_id, "api-cur", 0, 10, 4096, 5_000);
+        let err = expect_refused(
+            call_must_not_park(
+                Caller::Role(SvidRoleKind::Autoscaler),
+                &named_wait,
+                &mut out,
+            ),
+            "autoscaler named try_ring_fetch_or_park",
+        );
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+        let msg = err.to_string();
+        assert!(msg.contains("autoscaler") && msg.contains("reserved"));
+
+        // Append two entries and let `api` advance `"api-cur"` to seq 1.
+        let mut append_req = BinWriter::with_capacity(32);
+        append_req.write_u64(ring.object_id);
+        append_req.write_u32(2);
+        append_req.write_bytes(b"e0");
+        append_req.write_bytes(b"e1");
+        let (res, _) = svc.dispatch_frame_for_caller(
+            1,
+            Caller::Role(SvidRoleKind::Api),
+            Opcode::RingAppend,
+            0,
+            1,
+            append_req.into_vec(),
+            &mut out,
+        );
+        res.expect("api append");
+
+        let api_fetch_one = encode_fetch(ring.object_id, "api-cur", u64::MAX, 1, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Api), &api_fetch_one, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+
+        // Non-empty ring: worker still gets NotFound; autoscaler with reader_id gets Unauthorized;
+        // autoscaler with empty reader_id and explicit from_seq reads without moving api's cursor.
+        for reader_id in ["", "api-cur"] {
+            let payload = encode_fetch(ring.object_id, reader_id, 0, 10, 4096, 0);
+            let err = expect_refused(
+                call_must_not_park(Caller::Role(SvidRoleKind::Worker), &payload, &mut out),
+                "worker non-empty try_ring_fetch_or_park",
+            );
+            assert_eq!(err.status_code(), StatusCode::NotFound);
+        }
+
+        let as_named = encode_fetch(ring.object_id, "api-cur", 0, 10, 4096, 0);
+        let err = expect_refused(
+            call_must_not_park(Caller::Role(SvidRoleKind::Autoscaler), &as_named, &mut out),
+            "autoscaler named non-empty try_ring_fetch_or_park",
+        );
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+
+        let as_anon = encode_fetch(ring.object_id, "", 0, 10, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Autoscaler), &as_anon, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+        let mut r = BinReader::new(out.as_slice());
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u32().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 0);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e0");
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
+        r.finish().unwrap();
+
+        // `api`'s cursor for `"api-cur"` must still be at seq 1.
+        let api_fetch_next = encode_fetch(ring.object_id, "api-cur", u64::MAX, 10, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Api), &api_fetch_next, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+        let mut r = BinReader::new(out.as_slice());
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u32().unwrap(), 1);
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
+        r.finish().unwrap();
+    }
+
+    #[test]
+    fn delete_object_removes_entry_from_by_name() {
+        let svc = DataService::in_memory();
+
+        let a_id = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "ns-rm", "a"))
+            .unwrap()
+            .object_id;
+        let b_id = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "ns-rm", "b"))
+            .unwrap()
+            .object_id;
+
+        let mut out = BinWriter::with_capacity(64);
+        let mut del_a = BinWriter::with_capacity(8);
+        del_a.write_u64(a_id);
+        svc.dispatch_frame_for_conn(1, Opcode::DeleteObject, 0, 1, del_a.into_vec(), &mut out)
+            .0
+            .unwrap();
+        {
+            let cat = svc.catalog.read().unwrap();
+            assert_eq!(cat.get_by_name("ns-rm", "a"), None);
+            assert_eq!(cat.get_by_name("ns-rm", "b"), Some(b_id));
+        }
+
+        let mut del_b = BinWriter::with_capacity(8);
+        del_b.write_u64(b_id);
+        out.clear();
+        svc.dispatch_frame_for_conn(1, Opcode::DeleteObject, 0, 2, del_b.into_vec(), &mut out)
+            .0
+            .unwrap();
+        {
+            let cat = svc.catalog.read().unwrap();
+            assert_eq!(cat.get_by_name("ns-rm", "b"), None);
+            assert!(
+                !cat.by_name.contains_key("ns-rm"),
+                "empty namespace map must be removed on last delete"
+            );
+        }
     }
 }

@@ -25,7 +25,7 @@ Tiers:
   - `m2`:       `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
   - `m3`:       `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
                 (clean SKIP on HTTP 501 unless `--strict`).
-  - `data`:     Binary `RVDT` v1 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
+  - `data`:     Binary `RVDT` v2 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
                 `RWLock`, `Future`, ephemeral vs named lifetimes) via `from rvisor import rvisor`
                 (clean SKIP if neither `RVISOR_DATA_URL` nor a working `rvisor-infra-data` binary is available).
   - `compute`:  Issue #210 / #212 compute primitives (`Function` remote/spawn/map/bytes, `Workflow` +
@@ -1224,11 +1224,16 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def run_m2_tier(*, strict: bool) -> list[CaseResult]:
+def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
     results: list[CaseResult] = []
 
+    def start() -> rvisor.Sandbox:
+        if ubuntu:
+            return rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], env={"BASE": "inherited"})
+        return rvisor.Sandbox()
+
     def case_exec_basic() -> str:
-        with rvisor.Sandbox() as sb:
+        with start() as sb:
             res = sb.exec("echo", "rvisor-m2-ok", env={"E2E_ENV": "1"}, workdir="/tmp")
             if res.exit_code != 0:
                 raise AssertionError(f"exec failed with exit_code={res.exit_code}: {res.stderr}")
@@ -1237,13 +1242,39 @@ def run_m2_tier(*, strict: bool) -> list[CaseResult]:
             return f"stdout={res.stdout.strip()!r}"
 
     def case_exec_with_snapshot() -> str:
-        with rvisor.Sandbox() as sb:
-            res = sb.exec("echo", "snap-step", snapshot=True)
+        with start() as sb:
+            if ubuntu:
+                res = sb.exec("/bin/sh", "-c", "echo saved > /tmp/checkpoint", snapshot=True)
+            else:
+                res = sb.exec("echo", "snap-step", snapshot=True)
             if res.exit_code != 0:
                 raise AssertionError(f"exec snapshot failed: {res}")
             if not res.snapshot_id:
                 raise AssertionError("exec(..., snapshot=True) returned empty snapshot_id")
+            if ubuntu:
+                with rvisor.Sandbox(image=rvisor.Image.from_snapshot(res.snapshot_id), wait_ready=True) as clone:
+                    restored = clone.exec("/bin/sh", "-c", 'printf "%s:" "$BASE"; cat /tmp/checkpoint', timeout=10)
+                    if (restored.exit_code, restored.stdout) != (0, "inherited:saved\n"):
+                        raise AssertionError(f"restored exec lost environment or checkpointed file: {restored}")
             return f"snapshot_id={res.snapshot_id}"
+
+    def case_guest_exec() -> str:
+        with start() as sb:
+            result = sb.exec(
+                "/bin/sh", "-c",
+                'printf "%s|%s|%s" "$BASE" "$KEY" "$PWD" > marker; cat marker; echo error >&2; exit 23',
+                env={"KEY": "two words"}, workdir="/tmp", timeout=10,
+            )
+            expected = "inherited|two words|/tmp"
+            if (result.exit_code, result.stdout, result.stderr) != (23, expected, "error\n"):
+                raise AssertionError(f"unexpected guest result: {result}")
+            read = sb.exec("cat", "/tmp/marker", timeout=10)
+            if read.exit_code != 0 or read.stdout != expected:
+                raise AssertionError(f"second exec lost sandbox state: {read}")
+            return f"exit=23, separate streams, shared state on {sb.id}"
+
+    if ubuntu:
+        results.append(_run_case("m2", "exec_guest_process", case_guest_exec, strict=strict))
 
     for name, fn in [
         ("exec_basic", case_exec_basic),
@@ -1285,7 +1316,7 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
         sb = rvisor.Sandbox()
         resumed: rvisor.Sandbox | None = None
         try:
-            snap = sb.snapshot(mode=rvisor.SnapshotMode.STOP)
+            snap = sb.pause()
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid stop snapshot: {snap}")
             status = sb.status()
@@ -1297,6 +1328,9 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(
                     f"expected last_snapshot={snap.manifest_digest!r}, got {status.last_snapshot!r}"
                 )
+            if sb.resume(wait_ready=True) is not sb or sb.state == "stopped":
+                raise AssertionError(f"handle failed to resume in place: {sb!r}")
+            sb.pause()
             resumed = rvisor.Sandbox.resume(sb.id)
             if resumed.id != sb.id:
                 raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
@@ -1954,7 +1988,10 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def run_compute_tier(*, strict: bool) -> list[CaseResult]:
+_FUNCTION_CLEANUP_TIMEOUT_SECS = 10.0
+
+
+def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[CaseResult]:
     results: list[CaseResult] = []
     tag = secrets.token_hex(4)
 
@@ -2074,6 +2111,230 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
                             client.delete_function(fn_name)
                         except rvisor.RvisorError:
                             pass
+
+        def case_function_revisions_scale_status_and_conflict() -> str:
+            effective_spec = spec_digest or os.environ.get("RVISOR_SPEC_DIGEST")
+            if not effective_spec:
+                raise rvisor.UnsupportedOperationError(
+                    501,
+                    "no seeded cold-boot spec_digest available for function replica scaling",
+                )
+            fn_name = f"e2e-fn-rev-{tag}"
+            queue_id = 2000 + (int(tag, 16) % 100_000)
+            alt_queue_id = queue_id + 1
+            tid = 60000 + secrets.randbelow(30000)
+            with rvisor.Client() as admin_client:
+                try:
+                    tenant = admin_client.create_tenant(
+                        tid,
+                        name=f"e2e-fn-rev-{tag}",
+                        issue_key=True,
+                    )
+                except (rvisor.NotFoundError, rvisor.UnsupportedOperationError) as exc:
+                    raise rvisor.UnsupportedOperationError(
+                        501,
+                        f"control plane does not implement /v1/tenants for function revision test: {exc}",
+                    ) from exc
+                if not tenant.api_key:
+                    raise AssertionError(f"create_tenant({tid}, issue_key=True) returned no api_key")
+
+                with rvisor.connect(api_url, api_key=tenant.api_key) as tenant_client:
+                    created_ok = False
+                    deleted_ok = False
+                    created_tid = tenant.tenant_id
+                    body_exc: BaseException | None = None
+                    try:
+                        try:
+                            created = tenant_client.create_function(
+                                fn_name,
+                                queue_id,
+                                spec_digest=effective_spec,
+                                tier=rvisor.JobTier.SPOT,
+                                cpu_millis=500,
+                                memory_mib=256,
+                                target_concurrency=2,
+                                max_concurrency=4,
+                                min_replicas=0,
+                                max_replicas=4,
+                            )
+                        except rvisor.NotFoundError as exc:
+                            raise rvisor.UnsupportedOperationError(
+                                501,
+                                f"control plane does not implement /v1/functions (HTTP 404: {exc.message})",
+                            ) from exc
+                        created_ok = True
+                        created_tid = created.tenant_id
+                        if (
+                            created.tenant_id != tid
+                            or created.revision != 1
+                            or created.max_concurrency != 4
+                            or created.next_revision != 2
+                        ):
+                            raise AssertionError(
+                                f"unexpected created function revision fields: {created}"
+                            )
+
+                        now_ms = int(time.time() * 1000)
+                        up_sample = rvisor.FunctionQueueSample(
+                            queued=2,
+                            in_flight=0,
+                            oldest_queued_age_ms=50,
+                            sampled_at_unix_ms=now_ms,
+                        )
+                        try:
+                            scaled_up = admin_client.scale_internal_function(
+                                created.tenant_id,
+                                fn_name,
+                                created.revision,
+                                1,
+                                up_sample,
+                            )
+                        except rvisor.ApiError as exc:
+                            if exc.status in (403, 404, 503):
+                                raise rvisor.UnsupportedOperationError(
+                                    501,
+                                    f"/v1/internal/functions/scale unavailable (HTTP {exc.status}: {exc.message})",
+                                ) from exc
+                            raise
+                        if scaled_up.revision != 1 or scaled_up.desired != 1:
+                            raise AssertionError(f"unexpected scale-up response: {scaled_up}")
+
+                        deadline = time.monotonic() + 30.0
+                        ready_rev = None
+                        last_status = None
+                        while time.monotonic() < deadline:
+                            last_status = tenant_client.get_function_status(fn_name)
+                            rev_matches = [r for r in last_status.revisions if r.revision == 1]
+                            if rev_matches and rev_matches[0].ready == 1:
+                                ready_rev = rev_matches[0]
+                                break
+                            time.sleep(0.1)
+                        if ready_rev is None:
+                            raise AssertionError(
+                                f"function {fn_name} rev 1 did not reach ready=1 within 30s; last={last_status}"
+                            )
+                        if (
+                            not ready_rev.current
+                            or ready_rev.sample is None
+                            or ready_rev.sample.queued != 2
+                        ):
+                            raise AssertionError(
+                                f"unexpected revision status after scale-up: {ready_rev}"
+                            )
+
+                        # Patch with wrong expected_revision must raise RevisionConflictError carrying next_revision=2.
+                        try:
+                            tenant_client.update_function(
+                                fn_name,
+                                spec_digest=effective_spec,
+                                queue_object_id=alt_queue_id,
+                                expected_revision=99,
+                            )
+                        except rvisor.RevisionConflictError as exc:
+                            if exc.status != 409 or exc.next_revision != 2:
+                                raise AssertionError(
+                                    f"unexpected RevisionConflictError: status={exc.status}, next={exc.next_revision}"
+                                ) from exc
+                        else:
+                            raise AssertionError(
+                                "expected RevisionConflictError for wrong expected_revision=99"
+                            )
+
+                        down_sample = rvisor.FunctionQueueSample(
+                            queued=0,
+                            in_flight=0,
+                            oldest_queued_age_ms=0,
+                            sampled_at_unix_ms=int(time.time() * 1000),
+                        )
+                        scaled_down = admin_client.scale_internal_function(
+                            created.tenant_id,
+                            fn_name,
+                            created.revision,
+                            0,
+                            down_sample,
+                        )
+                        if scaled_down.desired != 0:
+                            raise AssertionError(f"unexpected scale-down response: {scaled_down}")
+
+                        deadline = time.monotonic() + 30.0
+                        zero_rev = None
+                        while time.monotonic() < deadline:
+                            last_status = tenant_client.get_function_status(fn_name)
+                            rev_matches = [r for r in last_status.revisions if r.revision == 1]
+                            if (
+                                rev_matches
+                                and rev_matches[0].desired == 0
+                                and rev_matches[0].starting == 0
+                                and rev_matches[0].ready == 0
+                                and rev_matches[0].stopping == 0
+                            ):
+                                zero_rev = rev_matches[0]
+                                break
+                            time.sleep(0.1)
+                        if zero_rev is None:
+                            raise AssertionError(
+                                f"function {fn_name} rev 1 did not drain to 0 within 30s; last={last_status}"
+                            )
+
+                        deleted = tenant_client.delete_function(fn_name)
+                        deleted_ok = True
+                        if not deleted.deleted or deleted.name != fn_name:
+                            raise AssertionError(f"unexpected delete_function response: {deleted}")
+
+                        try:
+                            tenant_client.get_function(fn_name)
+                        except rvisor.NotFoundError:
+                            pass
+                        else:
+                            raise AssertionError(f"deleted function {fn_name} still resolved on GET")
+
+                        return (
+                            f"tenant={tid}, name={fn_name}, scale=0->1(ready)->0, conflict_next=2, delete+404=ok"
+                        )
+                    except BaseException as exc:
+                        body_exc = exc
+                        raise
+                    finally:
+                        if created_ok and not deleted_ok:
+                            try:
+                                admin_client.scale_internal_function(
+                                    created_tid,
+                                    fn_name,
+                                    1,
+                                    0,
+                                    rvisor.FunctionQueueSample(
+                                        queued=0,
+                                        in_flight=0,
+                                        oldest_queued_age_ms=0,
+                                        sampled_at_unix_ms=int(time.time() * 1000),
+                                    ),
+                                )
+                            except rvisor.RvisorError:
+                                pass
+                            cleanup_deadline = time.monotonic() + _FUNCTION_CLEANUP_TIMEOUT_SECS
+                            last_del_err: Exception | None = None
+                            while True:
+                                try:
+                                    tenant_client.delete_function(fn_name)
+                                    deleted_ok = True
+                                    break
+                                except rvisor.NotFoundError:
+                                    deleted_ok = True
+                                    break
+                                except rvisor.RvisorError as exc:
+                                    last_del_err = exc
+                                    remaining = cleanup_deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        break
+                                    time.sleep(min(0.25, remaining))
+                            if not deleted_ok:
+                                detail = (
+                                    f"cleanup leaked function pool {fn_name} after "
+                                    f"{_FUNCTION_CLEANUP_TIMEOUT_SECS:g}s: {last_del_err}"
+                                )
+                                if body_exc is not None:
+                                    detail = f"{body_exc}; {detail}"
+                                raise AssertionError(detail) from body_exc
 
         def case_cron_triggers_control_plane_crud() -> str:
             cron_name = f"e2e-cron-{tag}"
@@ -2465,6 +2726,7 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
             ("bare_runtime_admin_only_enforcement", case_bare_runtime_admin_only_enforcement),
             ("snapshot_delete_endpoint_not_found_and_validation", case_snapshot_delete_endpoint_not_found_and_validation),
             ("functions_control_plane_crud", case_functions_control_plane_crud),
+            ("function_revisions_scale_status_and_conflict", case_function_revisions_scale_status_and_conflict),
             ("cron_triggers_control_plane_crud", case_cron_triggers_control_plane_crud),
         ]:
             results.append(_run_case("compute", name, fn, strict=strict))
@@ -2602,13 +2864,36 @@ def _ms_stats(vals: list[float]) -> dict[str, float]:
     return {"n": len(s), "min": round(s[0], 3), "p50": round(_percentile(s, 50), 3), "max": round(s[-1], 3)}
 
 
-_CLIENT_ENV_KEYS = ("RVISOR_API_URL", "RVISOR_API_KEY", "RVISOR_RPC_URL", "RVISOR_SPEC_DIGEST")
+_CLIENT_ENV_KEYS = (
+    "RVISOR_API_URL",
+    "RVISOR_API_KEY",
+    "RVISOR_RPC_URL",
+    "RVISOR_SPEC_DIGEST",
+    "RVISOR_SHELL_SPEC_DIGEST",
+    "RVISOR_UBUNTU_IMAGE_ID",
+)
 
 
 def _read_client_env(path: str) -> dict[str, str]:
     with open(path, "r", encoding="utf-8") as fh:
         pairs = [line.strip().partition("=") for line in fh]
     return {k: v for k, sep, v in pairs if sep and k in _CLIENT_ENV_KEYS and v}
+
+
+def _shell_spec_digest(
+    explicit: str | None,
+    local_stack: str | None,
+    client_env: Mapping[str, str],
+    environ: Mapping[str, str],
+) -> str | None:
+    return (
+        explicit
+        or local_stack
+        or client_env.get("RVISOR_SHELL_SPEC_DIGEST")
+        or client_env.get("RVISOR_SPEC_DIGEST")
+        or environ.get("RVISOR_SHELL_SPEC_DIGEST")
+        or environ.get("RVISOR_SPEC_DIGEST")
+    )
 
 
 def _unauthenticated_status(url: str) -> int:
@@ -3546,13 +3831,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--client-env",
         metavar="PATH",
-        help="The file `rvisor local up --client-env` wrote: RVISOR_API_URL, RVISOR_API_KEY, RVISOR_SPEC_DIGEST "
-        "(--api-url, --api-key-file and --spec-digest win over it)",
+        help="The file `rvisor local up --client-env` wrote: RVISOR_API_URL, RVISOR_API_KEY, RVISOR_RPC_URL, "
+        "RVISOR_SPEC_DIGEST and RVISOR_SHELL_SPEC_DIGEST (--api-url, --api-key-file, --rpc-url and --spec-digest "
+        "win over it)",
     )
     parser.add_argument(
         "--spec-digest",
         metavar="HEX",
-        help="Cold-boot spec of the guest that stack seeded (its RVISOR_SPEC_DIGEST; default: that env var)",
+        help="Cold-boot spec of the guest that stack seeded. The g1, remote and shell tiers use it, and it wins "
+        "over --client-env and the environment (default: RVISOR_SPEC_DIGEST from --client-env, then from the "
+        "environment; the shell tier tries RVISOR_SHELL_SPEC_DIGEST before RVISOR_SPEC_DIGEST in each)",
     )
     parser.add_argument(
         "--remote-iters",
@@ -3678,7 +3966,8 @@ def main(argv: list[str] | None = None) -> int:
                 if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers)
                 else None
             )
-            want_local_shell = bool(args.shell or args.ubuntu_tarball or ("shell" in tiers and args.local_mode != "sim"))
+            needs_guest_root = "shell" in tiers or ("m2" in tiers and args.worker != "null")
+            want_local_shell = bool(args.shell or args.ubuntu_tarball or (needs_guest_root and args.local_mode != "sim"))
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
@@ -3726,7 +4015,12 @@ def main(argv: list[str] | None = None) -> int:
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
         if "m2" in tiers:
-            all_results.extend(run_m2_tier(strict=args.strict))
+            ubuntu = bool(
+                (local_stack.ubuntu_image_id if local_stack else None)
+                or client_env.get("RVISOR_UBUNTU_IMAGE_ID")
+                or (not args.self_test and os.environ.get("RVISOR_UBUNTU_IMAGE_ID"))
+            )
+            all_results.extend(run_m2_tier(strict=args.strict, ubuntu=ubuntu))
         if "m3" in tiers:
             all_results.extend(run_m3_tier(strict=args.strict))
         if "m5" in tiers:
@@ -3736,7 +4030,7 @@ def main(argv: list[str] | None = None) -> int:
         if "data" in tiers:
             all_results.extend(run_data_tier(strict=args.strict))
         if "compute" in tiers:
-            all_results.extend(run_compute_tier(strict=args.strict))
+            all_results.extend(run_compute_tier(strict=args.strict, spec_digest=spec_digest))
         if "perf" in tiers:
             perf_res, scoreboard = run_perf_tier(
                 iterations=args.perf_iters,
@@ -3753,13 +4047,11 @@ def main(argv: list[str] | None = None) -> int:
             remote_res, remote_summary = run_remote_tier(guest=guest, iterations=args.remote_iters)
             all_results.extend(remote_res)
         if "shell" in tiers:
-            shell_spec_digest = (
-                args.spec_digest
-                or (local_stack.shell_spec_digest if local_stack is not None else None)
-                or client_env.get("RVISOR_SHELL_SPEC_DIGEST")
-                or client_env.get("RVISOR_SPEC_DIGEST")
-                or os.environ.get("RVISOR_SHELL_SPEC_DIGEST")
-                or os.environ.get("RVISOR_SPEC_DIGEST")
+            shell_spec_digest = _shell_spec_digest(
+                args.spec_digest,
+                local_stack.shell_spec_digest if local_stack is not None else None,
+                client_env,
+                os.environ,
             )
             shell_is_sim = bool(args.local_stack and args.local_mode == "sim")
             shell_res, shell_summary = run_shell_tier(

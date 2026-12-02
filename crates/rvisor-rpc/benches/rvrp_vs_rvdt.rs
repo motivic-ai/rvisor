@@ -3,7 +3,7 @@
 //! Same-run head-to-head benchmark comparing batched `Ring` (`RingAppend`/`RingFetch`)
 //! and `Queue` (`QueuePut`/`QueueGet`/`QueueAck`) traffic on:
 //!
-//! 1. **Baseline `RVDT` v1** — 24-byte LE header (`<4sHHHHQI`, `magic="RVDT"`) over
+//! 1. **Baseline `RVDT` 2** — 24-byte LE header (`<4sHHHHQI`, `magic="RVDT"`) over
 //!    persistent loopback TCP (`TCP_NODELAY`), exact payloads from `data_client.py`.
 //! 2. **Unified `RVRP` v2 (plaintext)** — 16-byte LE header (`FLAG_NO_META | FLAG_HALF_CLOSE`
 //!    on `OPEN`, `DATA | FLAG_HALF_CLOSE | FLAG_END_STREAM` on reply) over `RvrpServer` +
@@ -140,6 +140,7 @@ impl BenchDataEngine {
             }
             OP_QUEUE_PUT => {
                 let _obj_id = cur.read_u64()?;
+                let _max_wait_ms = cur.read_u64()?;
                 let count = cur.read_u32()? as usize;
                 let mut q = self.queue.lock().unwrap();
                 let first = q.next_seq;
@@ -214,7 +215,7 @@ impl RpcHandler for RvrpDataHandler {
 }
 
 // ============================================================================
-// Baseline RVDT v1 server & client (exact 24-byte `<4sHHHHQI` framing)
+// Baseline RVDT 2 server & client (exact 24-byte `<4sHHHHQI` framing)
 // ============================================================================
 
 fn rvdt_encode_header(opcode: u16, flags: u16, status: u16, stream_id: u64, plen: u32) -> [u8; 24] {
@@ -386,7 +387,15 @@ fn build_ring_fetch_payload(obj_id: u64, from_seq: u64, max_items: u32) -> Vec<u
 }
 
 fn build_queue_put_payload(obj_id: u64, batch: usize, item_bytes: usize) -> Vec<u8> {
-    build_ring_append_payload(obj_id, batch, item_bytes)
+    let mut wb = WireBuf::with_capacity(20 + batch * (4 + item_bytes));
+    wb.put_u64(obj_id);
+    wb.put_u64(0);
+    wb.put_u32(batch as u32);
+    let item = vec![0x5Au8; item_bytes];
+    for _ in 0..batch {
+        wb.put_bytes(&item);
+    }
+    wb.into_vec()
 }
 
 fn build_queue_get_payload(obj_id: u64, max_items: u32) -> Vec<u8> {
@@ -885,7 +894,7 @@ fn ephemeral_tls_pem() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
 fn main() {
     println!(
-        "=== rvisor-rpc same-run Ring/Queue framing benchmark (RVDT v1 vs unified RVRP v2) ==="
+        "=== rvisor-rpc same-run Ring/Queue framing benchmark (RVDT 2 vs unified RVRP v2) ==="
     );
     println!(
         "batch={BATCH_ITEMS} items x {ITEM_BYTES} B ({} KiB payload/batch), warmup={WARMUP_ITERS}, measured={MEASURED_ITERS}/trial, trials={TRIALS}",
@@ -903,7 +912,7 @@ fn main() {
     for trial in 1..=TRIALS {
         println!("--- Trial {trial}/{TRIALS} ---");
 
-        // 1. Baseline RVDT v1 (24B header, plaintext TCP)
+        // 1. Baseline RVDT 2 (24B header, plaintext TCP)
         let rvdt_srv = RvdtServer::start(BenchDataEngine::new());
         let mut rvdt_cli = RvdtClient::connect(rvdt_srv.addr);
         let (rvdt_ra, rvdt_rf) = run_ring_bench_rvdt(&mut rvdt_cli);

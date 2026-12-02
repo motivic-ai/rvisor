@@ -927,8 +927,8 @@ impl VolumeBackendHarness {
 
         assert_eq!(
             transport.handshake().expect("RVVM handshake"),
-            1,
-            "expected RVVM protocol v1"
+            rvisor_warden_volume::VOLUME_PROTO_VERSION,
+            "expected current RVVM protocol version"
         );
 
         let blobs = Arc::new(LocalDirBlobBridge { store });

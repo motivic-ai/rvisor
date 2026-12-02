@@ -2708,3 +2708,153 @@ fn add_custom_node_validates_kind_and_name_and_dispatches_file_ops() {
     fx.vfs.close(&fx.thread, &fx.fds, fd).expect("close");
     assert_eq!(ops_a.releases.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn ready_node_semantics_sink_and_snapshot_round_trip() {
+    use rvisor_kernel_fs::SeekFrom;
+    use rvisor_kernel_table::held_lock_count;
+    use rvisor_warden_guestfs::{GuestFsSnapshotState, GuestReadySink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReadySink {
+        calls: AtomicUsize,
+        locks_held_on_wake: AtomicUsize,
+    }
+
+    impl GuestReadySink for CountingReadySink {
+        fn on_ready(&self) {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.locks_held_on_wake
+                .store(held_lock_count(), Ordering::Release);
+        }
+    }
+
+    let fx = MountedGuestFs::new(GuestFsConfig::new(
+        JobId::new(1, 90),
+        "tpl",
+        "us-east",
+        JobTier::OnDemand,
+    ));
+
+    let sink = Arc::new(CountingReadySink {
+        calls: AtomicUsize::new(0),
+        locks_held_on_wake: AtomicUsize::new(usize::MAX),
+    });
+    assert!(!fx.guestfs.is_ready());
+    assert!(!fx.guestfs.set_ready_sink(Some(Arc::clone(&sink) as _)));
+
+    // Mode 0o666: readable and writable by non-root callers.
+    with_calling_uid(1000, || {
+        let fd = fx
+            .vfs
+            .open(
+                &fx.thread,
+                fx.ctx,
+                &fx.fds,
+                b"/run/rvisor/ready",
+                OpenFlags::RDWR,
+                0,
+            )
+            .expect("open /run/rvisor/ready");
+        let st = fx.vfs.fstat(&fx.thread, &fx.fds, fd).expect("fstat");
+        assert_eq!(st.mode & 0o777, 0o666);
+
+        let mut buf = [0u8; 16];
+        let n = fx.vfs.read(&fx.thread, &fx.fds, fd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"0\n");
+
+        // Invalid payloads return EINVAL and leave state unset.
+        for bad in [
+            b"".as_slice(),
+            b"\n",
+            b"0",
+            b"0\n",
+            b"2",
+            b"11",
+            b"1\n\n",
+            b" 1\n",
+            b"1 \n",
+            b"1\r\n",
+            b"true\n",
+            &[0xff],
+        ] {
+            assert_eq!(
+                fx.vfs.write(&fx.thread, &fx.fds, fd, bad),
+                Err(Errno::EINVAL),
+                "expected EINVAL for {bad:?}"
+            );
+        }
+        assert!(!fx.guestfs.is_ready());
+        assert_eq!(sink.calls.load(Ordering::Acquire), 0);
+
+        // Writing "1" declares readiness and fires the sink once outside locks.
+        assert_eq!(fx.vfs.write(&fx.thread, &fx.fds, fd, b"1"), Ok(1));
+        assert!(fx.guestfs.is_ready());
+        assert_eq!(sink.calls.load(Ordering::Acquire), 1);
+        assert_eq!(sink.locks_held_on_wake.load(Ordering::Acquire), 0);
+
+        // Re-reading at offset 0 returns "1\n".
+        fx.vfs
+            .lseek(&fx.thread, &fx.fds, fd, SeekFrom::Start(0))
+            .unwrap();
+        let n = fx.vfs.read(&fx.thread, &fx.fds, fd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"1\n");
+
+        // Second write with trailing newline is sticky and idempotent (no second wake).
+        assert_eq!(fx.vfs.write(&fx.thread, &fx.fds, fd, b"1\n"), Ok(2));
+        assert!(fx.guestfs.is_ready());
+        assert_eq!(sink.calls.load(Ordering::Acquire), 1);
+
+        // Invalid payload after ready still returns EINVAL without clearing state.
+        assert_eq!(
+            fx.vfs.write(&fx.thread, &fx.fds, fd, b"0\n"),
+            Err(Errno::EINVAL)
+        );
+        assert!(fx.guestfs.is_ready());
+
+        fx.vfs.close(&fx.thread, &fx.fds, fd).unwrap();
+    });
+
+    // Installing a sink after readiness was already declared reports `true`.
+    assert!(fx.guestfs.set_ready_sink(None));
+
+    // Export and restore into a fresh GuestFs preserves ready=true without firing its sink.
+    let exported = fx.guestfs.export_snapshot_state(Vec::new(), |_| None);
+    assert!(exported.ready);
+    assert!(!exported.is_empty());
+    let decoded = GuestFsSnapshotState::decode_bytes(&exported.encode_bytes()).unwrap();
+    assert!(decoded.ready);
+
+    let fx2 = MountedGuestFs::new(GuestFsConfig::new(
+        JobId::new(1, 91),
+        "tpl",
+        "us-east",
+        JobTier::OnDemand,
+    ));
+    let sink2 = Arc::new(CountingReadySink {
+        calls: AtomicUsize::new(0),
+        locks_held_on_wake: AtomicUsize::new(usize::MAX),
+    });
+    assert!(!fx2.guestfs.set_ready_sink(Some(Arc::clone(&sink2) as _)));
+    fx2.guestfs
+        .restore_snapshot_state(&decoded, &HashMap::new(), |_| None)
+        .unwrap();
+    assert!(fx2.guestfs.is_ready());
+    assert_eq!(sink2.calls.load(Ordering::Acquire), 0);
+
+    let fd2 = fx2
+        .vfs
+        .open(
+            &fx2.thread,
+            fx2.ctx,
+            &fx2.fds,
+            b"/run/rvisor/ready",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let mut buf = [0u8; 8];
+    let n = fx2.vfs.read(&fx2.thread, &fx2.fds, fd2, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"1\n");
+    fx2.vfs.close(&fx2.thread, &fx2.fds, fd2).unwrap();
+}

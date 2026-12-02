@@ -10,7 +10,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -98,6 +98,7 @@ impl TunnelMessageType {
 /// - bit 5 (`0x0020`): `EGRESS_OUTBOUND`
 /// - bit 6 (`0x0040`): `ENCRYPTED`
 /// - bit 7 (`0x0080`): `AUTHENTICATED`
+/// - bit 8 (`0x0100`): `EDGE_INGRESS`
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 pub struct TunnelFlags(pub u16);
@@ -123,6 +124,8 @@ impl TunnelFlags {
     /// Header + payload are authenticated with an appended 32-byte HMAC-SHA256 tag
     /// using the intra-region `tunnel_key`.
     pub const AUTHENTICATED: Self = Self(1 << 7);
+    /// Edge-initiated ingress packet (edge -> switch) or its reply (switch -> edge).
+    pub const EDGE_INGRESS: Self = Self(1 << 8);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -820,6 +823,11 @@ pub trait TunnelTransport: Send + Sync {
         None
     }
 
+    /// Socket to pass to a successor during live upgrade, if this transport owns one.
+    fn handover_socket(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
     /// Send the datagrams laid end to end in `buf` to `dst`, in order: each is `seg` bytes
     /// except the last, which may be shorter. At most [`MAX_GSO_SEGMENTS`] datagrams and
     /// [`MAX_GSO_BYTES`] bytes. Returns how many were sent; the default sends one at a time.
@@ -900,10 +908,40 @@ impl UdpTunnelTransport {
         send_bytes: usize,
     ) -> Result<Self, TunnelError> {
         let socket = UdpSocket::bind(addr)?;
-        socket.set_nonblocking(true)?;
-        let (effective_recv_buf, effective_send_buf) =
-            configure_udp_socket_buffers(&socket, recv_bytes, send_bytes);
+        let transport = Self::from_socket(socket)?;
+        if recv_bytes > 0 || send_bytes > 0 {
+            Ok(transport.with_socket_buffer_sizes(recv_bytes, send_bytes))
+        } else {
+            Ok(transport)
+        }
+    }
+
+    /// Wrap an already-bound UDP datagram [`UdpSocket`] without changing `SO_RCVBUF`/`SO_SNDBUF`,
+    /// reading the kernel's effective sizes instead (call [`Self::with_socket_buffer_sizes`]
+    /// afterwards if different sizes are wanted).
+    ///
+    /// The descriptor may share its open file description with a running switch (live-upgrade
+    /// prepare), so adopting it must not change that switch's socket buffers; non-blocking mode
+    /// is still set because the active side's socket is already non-blocking.
+    pub fn from_socket(socket: UdpSocket) -> Result<Self, TunnelError> {
+        let sock_ref = SockRef::from(&socket);
+        let sock_type = sock_ref.r#type()?;
+        if sock_type != socket2::Type::DGRAM {
+            return Err(TunnelError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tunnel socket must be a datagram socket (SOCK_DGRAM)",
+            )));
+        }
         let local_addr = socket.local_addr()?;
+        if local_addr.port() == 0 {
+            return Err(TunnelError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tunnel socket must be bound to a non-zero port",
+            )));
+        }
+        socket.set_nonblocking(true)?;
+        let effective_recv_buf = sock_ref.recv_buffer_size().unwrap_or(0);
+        let effective_send_buf = sock_ref.send_buffer_size().unwrap_or(0);
         let gso = AtomicBool::new(gso_supported(&socket));
         Ok(Self {
             socket,
@@ -984,6 +1022,10 @@ impl TunnelTransport for UdpTunnelTransport {
 
     fn recv_fd(&self) -> Option<RawFd> {
         Some(self.socket.as_raw_fd())
+    }
+
+    fn handover_socket(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.socket.as_fd())
     }
 
     fn send_segments(&self, dst: SocketAddr, buf: &[u8], seg: usize) -> usize {
@@ -1210,5 +1252,123 @@ mod tests {
         let (huge_recv, huge_send) = huge.effective_socket_buffer_sizes();
         assert!(huge_recv > 0);
         assert!(huge_send > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fd_is_nonblocking(fd: BorrowedFd<'_>) -> bool {
+        // O_NONBLOCK is 0o4000 on Linux x86_64 and aarch64 (asm-generic/fcntl.h).
+        const O_NONBLOCK: u64 = 0o4000;
+        let path = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
+        let contents = std::fs::read_to_string(&path).expect("read /proc/self/fdinfo");
+        let raw = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .expect("flags line in /proc/self/fdinfo")
+            .trim();
+        let flags = u64::from_str_radix(raw, 8).expect("octal flags in /proc/self/fdinfo");
+        (flags & O_NONBLOCK) != 0
+    }
+
+    fn assert_fd_nonblocking(fd: BorrowedFd<'_>, expected: bool, msg: &str) {
+        #[cfg(target_os = "linux")]
+        assert_eq!(fd_is_nonblocking(fd), expected, "{msg}");
+        #[cfg(not(target_os = "linux"))]
+        let _ = (fd, expected, msg);
+    }
+
+    #[test]
+    fn udp_tunnel_transport_from_socket_and_handover_socket() {
+        let raw = UdpSocket::bind("127.0.0.1:0").expect("bind raw UdpSocket");
+        let expected_addr = raw.local_addr().unwrap();
+        let (before_recv, before_send) = configure_udp_socket_buffers(&raw, 64 * 1024, 96 * 1024);
+        assert_fd_nonblocking(raw.as_fd(), false, "fresh UdpSocket must start blocking");
+        let transport = UdpTunnelTransport::from_socket(raw).expect("from_socket");
+        assert_eq!(transport.local_addr(), expected_addr);
+        let fd = transport.handover_socket().expect("handover_socket");
+        assert_fd_nonblocking(fd, true, "from_socket must set O_NONBLOCK");
+        let (eff_recv, eff_send) = transport.effective_socket_buffer_sizes();
+        assert!(eff_recv > 0);
+        assert!(eff_send > 0);
+        assert_eq!((eff_recv, eff_send), (before_recv, before_send));
+        assert_eq!(SockRef::from(&fd).recv_buffer_size().unwrap(), before_recv);
+        assert_eq!(SockRef::from(&fd).send_buffer_size().unwrap(), before_send);
+        let mut buf = [0u8; 64];
+        assert!(transport.try_recv_from(&mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn udp_tunnel_transport_from_socket_rejects_invalid_descriptors_without_mutating() {
+        // 1. Bound TCP listener (SOCK_STREAM, not SOCK_DGRAM).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TcpListener");
+        assert_fd_nonblocking(listener.as_fd(), false, "TcpListener must start blocking");
+        let tcp_dup = listener
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup TcpListener fd");
+        let err = UdpTunnelTransport::from_socket(UdpSocket::from(tcp_dup))
+            .err()
+            .expect("from_socket must reject SOCK_STREAM");
+        assert!(
+            matches!(err, TunnelError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput),
+            "expected InvalidInput for TCP listener, got {err:?}"
+        );
+        assert_fd_nonblocking(
+            listener.as_fd(),
+            false,
+            "rejected TcpListener must keep its blocking flag",
+        );
+
+        // 2. Unbound UDP socket (SOCK_DGRAM, local port 0).
+        let unbound = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .expect("create unbound UDP socket");
+        assert_fd_nonblocking(
+            unbound.as_fd(),
+            false,
+            "unbound UDP socket must start blocking",
+        );
+        let unbound_dup = unbound
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup unbound UDP fd");
+        let err = UdpTunnelTransport::from_socket(UdpSocket::from(unbound_dup))
+            .err()
+            .expect("from_socket must reject unbound UDP socket");
+        assert!(
+            matches!(err, TunnelError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput),
+            "expected InvalidInput for unbound UDP socket, got {err:?}"
+        );
+        assert_fd_nonblocking(
+            unbound.as_fd(),
+            false,
+            "rejected unbound UDP socket must keep its blocking flag",
+        );
+
+        // 3. Non-socket descriptor (pipe reader).
+        let (pipe_reader, _pipe_writer) = std::io::pipe().expect("create pipe");
+        assert_fd_nonblocking(
+            pipe_reader.as_fd(),
+            false,
+            "pipe reader must start blocking",
+        );
+        let pipe_dup = pipe_reader
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup pipe reader fd");
+        let err = UdpTunnelTransport::from_socket(UdpSocket::from(pipe_dup))
+            .err()
+            .expect("from_socket must reject non-socket pipe fd");
+        assert!(
+            matches!(err, TunnelError::Io(_)),
+            "expected Io error for pipe fd, got {err:?}"
+        );
+        assert_fd_nonblocking(
+            pipe_reader.as_fd(),
+            false,
+            "rejected pipe fd must keep its blocking flag",
+        );
     }
 }

@@ -1,0 +1,23 @@
+loadavg start: 6.64 6.71 4.40
+[run 10/11] pipe_test -> timed_out (pass=82 fail=0 skip=0 crash=1 not_run=77 25022ms)
+[run 11/11] wait_test -> timed_out (pass=25 fail=0 skip=0 crash=1 not_run=38 25018ms)
+[run 7/11] exec_test -> failed (pass=74 fail=4 skip=0 crash=0 not_run=0 925ms)
+[run 10/11] pipe_test -> timed_out (pass=82 fail=0 skip=0 crash=1 not_run=77 25023ms)
+[run 11/11] wait_test -> timed_out (pass=24 fail=0 skip=1 crash=1 not_run=38 25026ms)
+[run 4/11] stat_test -> failed (pass=47 fail=12 skip=0 crash=0 not_run=0 54ms)
+[run 7/11] exec_test -> failed (pass=56 fail=21 skip=1 crash=0 not_run=0 501ms)
+[run 9/11] fork_test -> failed (pass=21 fail=5 skip=0 crash=0 not_run=0 7103ms)
+[run 10/11] pipe_test -> timed_out (pass=82 fail=0 skip=0 crash=1 not_run=77 25025ms)
+[run 11/11] wait_test -> timed_out (pass=24 fail=0 skip=0 crash=1 not_run=39 25024ms)
+
+Conformance 3-Column Pass Rate (native | runsc | rvisor) [binary_version=v1]:
+  native  binaries=9/11 (81.8%) | subtests=369/521 (70.8%), not_run=115 | wall=25.05s [platform=host]
+  runsc   binaries=8/11 (72.7%) | subtests=396/521 (76.0%), not_run=115 | wall=25.11s [platform=systrap, runsc version release-20261123.2]
+  rvisor  binaries=6/11 (54.5%) | subtests=364/521 (69.9%), not_run=116 | wall=25.08s [platform=systrap, warden-mode=direct, rvisor-warden v1]
+  runsc   passes 365/369 (98.9%) of the subtests that pass natively
+  rvisor  passes 360/369 (97.6%) of the subtests that pass natively
+
+  Wrote 3-column JSON comparison to <out>/tier1.json
+  Wrote 3-column Markdown comparison to <out>/tier1.md
+exit=0
+loadavg end: 2.76 5.53 4.17

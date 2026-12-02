@@ -653,6 +653,52 @@ impl Client {
         }
     }
 
+    /// Create a sandbox and request its console on the same HTTP connection.
+    /// An older server, a pending job, or a busy relay may return a plain create response.
+    /// In that case the caller owns the returned job and can attach to it separately.
+    pub fn create_with_console(
+        &self,
+        req: &CreateSandboxRequest,
+        options: &AttachOptions,
+    ) -> Result<(JobId, Option<ConsoleSession>)> {
+        req.validate()?;
+        let request_id = req.request_id.unwrap_or_else(generate_request_id);
+        let key = encode_hex(&request_id);
+        let payload = req.to_json_value(request_id)?.to_json_string();
+        let path = format!(
+            "/v1/sandboxes?stream_shell=1&offset={}&kill_on_close={}",
+            options.offset,
+            u8::from(options.kill_on_close)
+        );
+        let headers = [
+            ("Upgrade", CONSOLE_PROTOCOL),
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", key.as_str()),
+        ];
+        match self.http()?.upgrade_request(
+            "POST",
+            &path,
+            CONSOLE_PROTOCOL,
+            &headers,
+            Some(payload.as_bytes()),
+        )? {
+            Ok((reader, response)) => {
+                let id =
+                    crate::types::parse_job_id(response.header("x-rvisor-job-id").ok_or_else(
+                        || Error::Protocol("console upgrade missing job ID".into()),
+                    )?)?;
+                Ok((
+                    id,
+                    Some(ConsoleSession::new(reader, options.heartbeat_timeout)?),
+                ))
+            }
+            Err(response) => {
+                ensure_success(&path, &response, &[200, 201])?;
+                Ok((parse_sandbox_response(&response)?.job_id, None))
+            }
+        }
+    }
+
     /// `GET /v1/sandboxes/<shard>:<sequence>/attach`, upgraded to `rvisor-console/1`.
     ///
     /// The session owns its own connection. A sandbox without a console or not yet placed
@@ -1599,6 +1645,14 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
             path: path.to_owned(),
             message,
         }),
+        409 if error_code.as_deref() == Some("revision_conflict") => {
+            let next_revision = extract_conflict_next_revision(&raw_body, &message);
+            Err(Error::RevisionConflict {
+                path: path.to_owned(),
+                message,
+                next_revision,
+            })
+        }
         501 => Err(Error::NotImplemented {
             path: path.to_owned(),
             message,
@@ -1610,6 +1664,38 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
             body: raw_body,
         }),
     }
+}
+
+fn extract_conflict_next_revision(body: &str, message: &str) -> Option<u64> {
+    if body.starts_with('{')
+        && let Ok(val) = parse_json(body)
+        && let Some(obj) = val.as_object()
+    {
+        for key in ["next_revision", "actual_revision", "revision"] {
+            if let Some(n) = obj.get(key).and_then(JsonValue::as_u64)
+                && n >= 1
+            {
+                return Some(n);
+            }
+        }
+    }
+    let marker = "next revision is ";
+    if let Some(idx) = message.find(marker) {
+        let rest = &message[idx + marker.len()..];
+        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let at_boundary = rest[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if end > 0
+            && at_boundary
+            && let Ok(n) = rest[..end].parse::<u64>()
+            && n >= 1
+        {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn extract_error_fields(body: &str, _content_type: Option<&str>) -> (Option<String>, String) {

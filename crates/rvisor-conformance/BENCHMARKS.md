@@ -2,6 +2,156 @@
 
 This file records reproducible harness measurements and three-column (`native` | `runsc` | `rvisor`) pass rates for `rvisor-conformance` per the repository's `Benchmarks` rule.
 
+## x86-64 Tier 0 / Tier 1 / Tier 2 / Tier 3 re-measurement (`main` `3e67bf19`)
+
+Two-run back-to-back 3-column baseline across all four curated presets (`g1-adjacent`, `vfs-proc`, `threads-readiness-pty`, and `tier3` / `net-sockets`) plus per-tier `triage` on `origin/main` `3e67bf19`. Same counting rule, staged guest root, gVisor test source (`bed29d1`), machine, and toolchains as `9e836b29` and `a0036747` below. Raw output is in [`benchmarks/x86_64-3e67bf19/`](benchmarks/x86_64-3e67bf19/): `repeat-<name>.out` (run 1), `<name>.out` (run 2), run 2's `g1.json`, `tier1.md`, `tier2.md`, `net-sockets.md`, and `triage-tier{1,2,3}.out`. Local paths in committed files are replaced with `<repo>`, `<out>`, and `<gvisor-checkout>`.
+
+### Environment
+
+- **Tree:** `origin/main` `3e67bf19` (200 syscalls registered in `rvisor-kernel-sys` for `x86_64`, up from 179 at `9e836b29`).
+- **gVisor test source commit:** `bed29d1` (44 preset test binaries + `helpers/` built statically and verified zero `PT_INTERP` / zero `PT_DYNAMIC`).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, 78 GiB RAM), Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM).
+- **Host load** (1-minute average from `/proc/loadavg`, start and end of each run, 32 threads): `0.88` to `8.05` across all 8 sweep runs (`2.51` to `4.58` during triage).
+- **Rust toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`.
+- **C++ toolchain (static test build):** `g++ 13.3.0`, `cmake 3.28.3`, `ninja 1.11.1`, `strace 6.8`. Pinned `abseil-cpp 20260817.0`, `googletest 1.18.0`.
+- **`runsc`:** `release-20261123.2`, `--platform=systrap`.
+- **`rvisor`:** `target/release/rvisor-warden` (`v1`), `--rvisor-platform systrap`, direct mode with staged guest root (`--rootfs`, no `--nic-socket`; `NetSubsystem` boots with loopback `lo` up).
+
+### Commands
+
+```sh
+cargo xtask fixtures --arch x86_64
+cargo build --release -p rvisor-conformance -p rvisor-warden
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset g1-adjacent --jobs 12
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset vfs-proc --jobs 12
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset threads-readiness-pty --jobs 12
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset tier3 --jobs 12
+
+# Run 1 (repeat-*.out) and Run 2 (*.out) back to back (each wrapped in timeout 300):
+target/release/rvisor-conformance run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --preset g1-adjacent --jobs 8 --timeout 60 --matrix-json <out>/g1.json
+target/release/rvisor-conformance run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --preset vfs-proc --jobs 8 --timeout 25 --matrix-json <out>/tier1.json --matrix-md <out>/tier1.md
+target/release/rvisor-conformance run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --preset threads-readiness-pty --jobs 8 --timeout 25 --matrix-json <out>/tier2.json --matrix-md <out>/tier2.md
+target/release/rvisor-conformance run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --preset tier3 --jobs 8 --timeout 25 --matrix-json <out>/net-sockets.json --matrix-md <out>/net-sockets.md
+
+# Per-tier work queues (Run 2 JSONs):
+target/release/rvisor-conformance triage --bins-dir target/conformance-bins/x86_64 --preset vfs-proc --rvisor-json <out>/tier1.json --jobs 8 --timeout 25 --top 40
+target/release/rvisor-conformance triage --bins-dir target/conformance-bins/x86_64 --preset threads-readiness-pty --rvisor-json <out>/tier2.json --jobs 8 --timeout 25 --top 40
+target/release/rvisor-conformance triage --bins-dir target/conformance-bins/x86_64 --preset tier3 --rvisor-json <out>/net-sockets.json --jobs 8 --timeout 25 --top 40
+```
+
+Every command exited `0`.
+
+### Three-column summary
+
+Passing binaries, passing cases of the listed total, `not_run`, wall time. Run 1 / run 2.
+
+| Suite / Preset | Timeout | Load (start, end) | native (`platform=host`) | runsc (`release-20261123.2`, `systrap`) | rvisor (`systrap`, direct, guest root) |
+|---|---:|---|---|---|---|
+| Tier 0 (`g1-adjacent`, 9 bins) | 60s | 6.08, 6.49 / 8.05, 6.64 | 9/9, 200/201, not_run 0, 21.02s / same (21.02s) | 9/9, 200/201, not_run 0, 21.12s / same (21.16s) | **7/9, 198/201**, not_run 0, 21.07s / same (21.06s) |
+| Tier 1 (`vfs-proc`, 11 bins) | 25s | 6.49, 6.52 / 6.64, 2.76 | 9/11, 369/521, not_run 115, 25.04s / same (25.05s) | 8/11, 396/521, not_run 115, 25.11s / same (25.11s) | **6/11, 353/521**, not_run 127, 25.08s / **6/11, 364/521**, not_run 116, 25.08s |
+| Tier 2 (`threads-readiness-pty`, 7 bins) | 25s | 6.52, 7.25 / 2.76, 0.88 | 4/7, 169/277, not_run 99, 25.02s / 4/7, 171/277, not_run 97, 25.03s | 4/7, 231/277, not_run 38, 25.02s / same (25.03s) | **4/7, 226/277**, not_run 38, 25.02s / same (25.03s) |
+| Tier 3 (`net-sockets`, 17 bins) | 25s | 7.25, 8.05 / 0.88, 2.51 | 14/17, 3,628/4,323, not_run 434, 37.22s / same (37.23s) | 8/17, 2,794/4,323, not_run 1,362, 39.31s / 8/17, 2,804/4,323, not_run 1,352, 39.26s | **6/17, 3,692/4,323**, not_run 349, 35.68s / **6/17, 3,693/4,323**, not_run 348, 35.68s |
+
+Of the cases that pass natively in the same run:
+
+| Suite | runsc | rvisor |
+|---|---|---|
+| Tier 0 | 200/200 (100.0%) / same | **198/200 (99.0%) / same** |
+| Tier 1 | 365/369 (98.9%) / same | **349/369 (94.6%) / 360/369 (97.6%)** |
+| Tier 2 | 167/169 (98.8%) / 168/171 (98.2%) | **168/169 (99.4%) / 169/171 (98.8%)** |
+| Tier 3 | 2,755/3,628 (75.9%) / 2,765/3,628 (76.2%) | **3,564/3,628 (98.2%) / 3,565/3,628 (98.3%)** |
+
+**2-run determinism / spread:**
+- **Tier 0:** Zero spread across Run 1 and Run 2 in all three columns.
+- **Tier 1:** Zero spread for `native` and `runsc`; `rvisor` moved by 11 cases (`353` -> `364`), entirely inside `wait_test` (`13` pass / `50 not_run` in Run 1 vs `24` pass / `39 not_run` in Run 2) which hits the 25s timeout in all three columns.
+- **Tier 2:** Zero spread for `runsc` and `rvisor`; `native` moved by 2 cases (`169` -> `171`: `futex_test` 29->30, `pty_test` 60->61 before the 25s timeout).
+- **Tier 3:** Zero spread for `native`; `runsc` moved by 10 cases (`2,794` -> `2,804`, timeout progress); `rvisor` moved by 1 case (`3,692` -> `3,693`: `socket_unix_dgram_local_test` 361->362 before the 25s timeout).
+
+### Per-binary breakdown (run 2)
+
+#### Tier 0 (`g1-adjacent`, 9 bins, 60s timeout)
+
+| Binary | Tier | native | runsc (`systrap`) | rvisor (`systrap`, direct) |
+|---|---|---|---|---|
+| `brk_test` | `g1-adjacent` | `passed` (1/1) | `passed` (1/1) | `passed` (1/1) |
+| `clock_getres_test` | `g1-adjacent` | `passed` (1/1) | `passed` (1/1) | `passed` (1/1) |
+| `clock_gettime_test` | `threaded` | `passed` (9/10, 1 skip) | `passed` (9/10, 1 skip) | `passed` (9/10, 1 skip) |
+| `clock_nanosleep_test` | `threaded` | `passed` (14/14) | `passed` (14/14) | `passed` (14/14) |
+| `mmap_test` | `g1-adjacent` | `passed` (119/119) | `passed` (119/119) | `failed` (118/119, 1 fail) |
+| `sigaction_test` | `g1-adjacent` | `passed` (7/7) | `passed` (7/7) | `passed` (7/7) |
+| `sigaltstack_test` | `threaded` | `passed` (5/5) | `passed` (5/5) | `passed` (5/5) |
+| `sigprocmask_test` | `g1-adjacent` | `passed` (8/8) | `passed` (8/8) | `passed` (8/8) |
+| `write_test` | `single-thread` | `passed` (36/36) | `passed` (36/36) | `failed` (35/36, 1 fail) |
+
+Only 2 failing cases remain in Tier 0 under `rvisor` (zero crashes, zero `not_run`): `MMapTest.ExceedLimitAS` in `mmap_test` and `WriteTest.WriteExceedsRLimit` in `write_test`.
+
+#### Tier 1 (`vfs-proc`, 11 bins, 25s timeout)
+
+| Binary | Tier | native | runsc (`systrap`) | rvisor (`systrap`, direct) |
+|---|---|---|---|---|
+| `dup_test` | `single-thread` | `passed` (10/11, 1 skip) | `passed` (11/11) | `passed` (11/11) |
+| `exec_test` | `threaded` | `passed` (60/78, 18 skip) | `failed` (74/78, 4 fail) | `failed` (56/78, 21 fail, 1 skip) |
+| `fork_test` | `threaded` | `passed` (25/26, 1 skip) | `passed` (26/26) | `failed` (21/26, 5 fail) |
+| `mkdir_test` | `single-thread` | `passed` (7/7) | `passed` (7/7) | `passed` (7/7) |
+| `open_test` | `threaded` | `passed` (41/41) | `passed` (41/41) | `passed` (41/41) |
+| `pipe_test` | `threaded` | `timed_out` (82/160, 1 crash, 77 not_run) | `timed_out` (82/160, 1 crash, 77 not_run) | `timed_out` (82/160, 1 crash, 77 not_run) |
+| `read_test` | `single-thread` | `passed` (8/8) | `passed` (8/8) | `passed` (8/8) |
+| `rename_test` | `threaded` | `passed` (41/44, 3 skip) | `passed` (43/44, 1 skip) | `passed` (44/44) |
+| `stat_test` | `single-thread` | `passed` (47/59, 12 skip) | `passed` (57/59, 2 skip) | `failed` (47/59, 12 fail) |
+| `unlink_test` | `single-thread` | `passed` (23/23) | `passed` (23/23) | `passed` (23/23) |
+| `wait_test` | `threaded` | `timed_out` (25/64, 1 crash, 38 not_run) | `timed_out` (24/64, 1 skip, 1 crash, 38 not_run) | `timed_out` (24/64, 1 crash, 39 not_run) |
+
+#### Tier 2 (`threads-readiness-pty`, 7 bins, 25s timeout)
+
+| Binary | Tier | native | runsc (`systrap`) | rvisor (`systrap`, direct) |
+|---|---|---|---|---|
+| `epoll_test` | `threaded` | `passed` (36/36) | `failed` (35/36, 1 fail) | `passed` (36/36) |
+| `eventfd_test` | `threaded` | `passed` (9/11, 2 skip) | `passed` (8/11, 3 skip) | `passed` (8/11, 3 skip) |
+| `futex_test` | `threaded` | `timed_out` (30/67, 1 crash, 36 not_run) | `timed_out` (29/67, 1 crash, 37 not_run) | `timed_out` (29/67, 1 crash, 37 not_run) |
+| `poll_test` | `threaded` | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) |
+| `ppoll_test` | `threaded` | `timed_out` (7/9, 1 crash, 1 not_run) | `timed_out` (7/9, 1 crash, 1 not_run) | `timed_out` (7/9, 1 crash, 1 not_run) |
+| `pty_test` | `threaded` | `timed_out` (61/126, 4 skip, 1 crash, 60 not_run) | `passed` (124/126, 2 skip) | `failed` (118/126, 6 fail, 2 skip) |
+| `tgkill_test` | `threaded` | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) |
+
+#### Tier 3 (`net-sockets`, 17 bins, 25s timeout)
+
+| Binary | Tier | native | runsc (`systrap`) | rvisor (`systrap`, direct) |
+|---|---|---|---|---|
+| `socket_blocking_local_test` | `threaded` | `passed` (18/18) | `passed` (18/18) | `passed` (18/18) |
+| `socket_capability_test` | `single-thread` | `passed` (1/2, 1 skip) | `passed` (2/2) | `failed` (0/2, 2 fail) |
+| `socket_domain_test` | `single-thread` | `passed` (612/636, 24 skip) | `failed` (588/636, 24 fail, 24 skip) | `failed` (588/636, 24 fail, 24 skip) |
+| `socket_ip_tcp_loopback_test` | `single-thread` | `passed` (306/318, 12 skip) | `failed` (294/318, 12 fail, 12 skip) | `failed` (294/318, 12 fail, 12 skip) |
+| `socket_ip_udp_loopback_test` | `single-thread` | `passed` (536/552, 16 skip) | `failed` (524/552, 12 fail, 16 skip) | `failed` (524/552, 12 fail, 16 skip) |
+| `socket_ipv4_udp_unbound_loopback_test` | `single-thread` | `timed_out` (48/92, 4 skip, 1 crash, 39 not_run) | `timed_out` (48/92, 4 skip, 1 crash, 39 not_run) | `timed_out` (48/92, 4 skip, 1 crash, 39 not_run) |
+| `socket_ipv6_udp_unbound_loopback_test` | `single-thread` | `passed` (4/4) | `passed` (4/4) | `passed` (4/4) |
+| `socket_netlink_route_test` | `single-thread` | `passed` (44/120, 76 skip) | `timed_out` (68/120, 2 fail, 1 skip, 1 crash, 48 not_run) | `failed` (57/120, 54 fail, 9 skip) |
+| `socket_netlink_uevent_test` | `single-thread` | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) |
+| `socket_non_stream_blocking_local_test` | `threaded` | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) |
+| `socket_test` | `single-thread` | `passed` (10/10) | `passed` (10/10) | `failed` (9/10, 1 fail) |
+| `socket_unix_dgram_local_test` | `threaded` | `timed_out` (362/672, 1 crash, 309 not_run) | `timed_out` (298/672, 24 fail, 1 crash, 349 not_run) | `timed_out` (362/672, 1 crash, 309 not_run) |
+| `socket_unix_pair_test` | `threaded` | `passed` (824/949, 125 skip) | `timed_out` (165/949, 24 skip, 1 crash, 759 not_run) | `failed` (849/949, 2 fail, 98 skip) |
+| `socket_unix_seqpacket_local_test` | `threaded` | `passed` (348/348) | `passed` (348/348) | `passed` (348/348) |
+| `socket_unix_stream_test` | `threaded` | `passed` (216/216) | `passed` (216/216) | `passed` (216/216) |
+| `tcp_socket_test` | `threaded` | `timed_out` (107/194, 1 crash, 86 not_run) | `timed_out` (36/194, 1 crash, 157 not_run) | `failed` (188/194, 4 fail, 2 skip) |
+| `udp_socket_test` | `threaded` | `passed` (164/164) | `failed` (157/164, 7 fail) | `failed` (160/164, 4 fail) |
+
+### Delta vs `9e836b29` (Tier 0 / Tier 1 / Tier 2) and `a0036747` (Tier 3)
+
+- **Tier 0 (`g1-adjacent`, vs `9e836b29`):** `rvisor` **+2 binaries, +101 cases** (`5/9, 97/201` -> **`7/9, 198/201`**; `97/200` -> **`198/200` (99.0%)** of native-passing; `not_run` `96` -> **`0`**). `clock_gettime_test` (0/10 crashed -> 9/10 passed) and `clock_nanosleep_test` (11/14 -> 14/14 passed) now pass; `mmap_test` jumped from 31/119 crashed to 118/119 (only `MMapTest.ExceedLimitAS` fails); `write_test` improved from 33/36 to 35/36 (only `WriteTest.WriteExceedsRLimit` fails).
+- **Tier 1 (`vfs-proc`, vs `9e836b29`):** `rvisor` **+5 binaries, +89 to +100 cases** (`1/11, 264/521` -> **`6/11, 353–364/521`**; `255/369` -> **`349–360/369` (94.6%–97.6%)** of native-passing; `not_run` `196` -> **`116–127`**). Five newly passing binaries: `dup_test` (10/11 -> 11/11), `mkdir_test` (3/7 crashed -> 7/7), `open_test` (31/41 crashed -> 41/41), `rename_test` (23/44 crashed -> 44/44), and `unlink_test` (4/23 crashed -> 23/23). Zero crashes remain in Tier 1 (`stat_test` 25->47, `exec_test` 41->56, `fork_test` 17->21).
+- **Tier 2 (`threads-readiness-pty`, vs `9e836b29`):** `rvisor` **+3 binaries, +200 cases** (`1/7, 26/277` -> **`4/7, 226/277`**; `26/167` -> **`168/169`–`169/171` (98.8%–99.4%)** of native-passing; `not_run` `71` -> **`38`**). Newly passing binaries: `epoll_test` (0/36 -> 36/36, beating `runsc`'s 35/36), `eventfd_test` (7/11 -> 8/11 passed), and `poll_test` (6/25 timed out -> 25/25). `pty_test` jumped from 2/126 to 118/126 (6 fail), `futex_test` from 2/67 crashed to 29/67 timed out (matching `runsc`), and `ppoll_test` from 6/9 to 7/9 timed out (matching `native` and `runsc`).
+- **Tier 3 (`net-sockets`, vs `a0036747`):** `rvisor` **+6 binaries, +2,690 to +2,691 cases** (`0/17, 1,002/4,323` -> **`6/17, 3,692–3,693/4,323`**; `1,002/3,628` (27.6%) -> **`3,564–3,565/3,628` (98.2%–98.3%)** of native-passing; `not_run` `2,526` -> **`348–349`**). Six newly passing binaries: `socket_blocking_local_test` (12/18 -> 18/18), `socket_ipv6_udp_unbound_loopback_test` (0/4 -> 4/4), `socket_netlink_uevent_test` (0/3 -> 3/3), `socket_non_stream_blocking_local_test` (17/25 -> 25/25), `socket_unix_seqpacket_local_test` (120/348 -> 348/348), and `socket_unix_stream_test` (108/216 -> 216/216). All 4 previously crashing binaries (`socket_domain_test`, `socket_ip_tcp_loopback_test`, `socket_ip_udp_loopback_test`, `socket_unix_pair_test`) now run to completion without crashing; `rvisor` now passes more total and native-passing Tier 3 subtests than `runsc` (`3,693` vs `2,804`, and `98.3%` vs `76.2%` of native-passing).
+
+### Updated triage summary (Run 2, vs 200 registered x86-64 syscalls)
+
+- **Tier 1 (`triage-tier1.out`, 5 non-passing binaries; 2 hit 25s timeout):** 3 binaries fail despite all natively used syscalls being registered (`exec_test`, `fork_test`, `stat_test`, `pipe_test`, `wait_test` — 2 missing syscalls remain: `memfd_create` (1 binary) and `restart_syscall` (1 binary)).
+- **Tier 2 (`triage-tier2.out`, 3 non-passing binaries; 3 hit 25s timeout):** **0 missing syscalls** (`sched_getparam`, `sched_getscheduler`, `epoll_create`, `capget`, `epoll_pwait2`, `signalfd4` from `9e836b29` are all now registered). All 3 remaining non-passing binaries (`pty_test`, `ppoll_test`, `futex_test`) fail or time out despite every natively used syscall being registered.
+- **Tier 3 (`triage-tier3.out`, 11 non-passing binaries; 3 hit 25s timeout):** **0 missing syscalls**. All 11 non-passing binaries fail or time out on semantic/behavioral gaps (e.g. `SetSocketRecvBufForceAboveMax`, `SO_TIMESTAMP` ioctl, `netlink_route` memberships/routes, `PeerCredAcrossPIDNamespace`, `SocketTest.UnixSocketStat`, `socket_capability_test`) rather than unregistered syscalls.
+
+### Not run here
+
+- `arm64`, bare-metal KVM (`--rvisor-platform kvm`), `ptrace` backend, `--warden-mode control-socket`, and the full 263-binary suite.
+
 ## x86-64 Tier 0 / Tier 1 / Tier 2 re-measurement (`main` `9e836b29`)
 
 Post-#430 (Ubuntu userland), #265 (sockets), and #515 (adaptive spin) two-run baseline for the three curated presets (`g1-adjacent`, `vfs-proc`, `threads-readiness-pty`). Same counting rule, staged guest root, gVisor test source (`bed29d1`), machine, and toolchains as `1b8be57` below. Raw output is in [`benchmarks/x86_64-9e836b29/`](benchmarks/x86_64-9e836b29/): `repeat-<name>.out` (run 1), `<name>.out` (run 2), run 2's `g1.json`, and `triage.out` (Tier 2). Local paths in committed files are replaced with `<repo>`, `<out>`, and `<gvisor-checkout>`.

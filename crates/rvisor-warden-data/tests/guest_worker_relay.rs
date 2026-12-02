@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 //! End-to-end integration tests and same-run benchmark for [`WorkerRelayDataFile`]:
-//! guest `/run/rvisor/data` (`RVDT` v1) bridged directly over `rvisor_ring::RingPair` shared
+//! guest `/run/rvisor/data` (`RVDT` v2) bridged directly over `rvisor_ring::RingPair` shared
 //! memory to `WorkerDataDaemon`.
 
 use std::fs;
@@ -324,13 +324,13 @@ impl Drop for UnixSandbox {
 }
 
 // ---------------------------------------------------------------------------
-// RVDT v1 wire helpers using `rvisor_infra_data` codecs directly
+// RVDT v2 wire helpers using `rvisor_infra_data` codecs directly
 // ---------------------------------------------------------------------------
 
 fn encode_raw_frame(opcode: u16, flags: u16, stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let hdr = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags,
         opcode,
         status: 0,
@@ -469,8 +469,17 @@ fn decode_ring_seek_resp(body: &[u8]) -> RingSeekResp {
 }
 
 fn encode_queue_put_payload(object_id: u64, items: &[&[u8]]) -> Vec<u8> {
+    encode_queue_put_payload_with_max_wait(object_id, 0, items)
+}
+
+fn encode_queue_put_payload_with_max_wait(
+    object_id: u64,
+    max_wait_ms: u64,
+    items: &[&[u8]],
+) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.write_u64(object_id);
+    w.write_u64(max_wait_ms);
     w.write_u32(items.len() as u32);
     for item in items {
         w.write_bytes(item);
@@ -566,11 +575,11 @@ fn two_sandboxes_exchange_ring_and_queue_over_ringpair_shm() {
         Opcode::Hello as u16,
         0,
         1,
-        &encode_hello_payload(1, 1, "sbx-a"),
+        &encode_hello_payload(2, 2, "sbx-a"),
     );
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
     let hello = decode_hello_resp(&body);
-    assert_eq!(hello.negotiated_ver, 1);
+    assert_eq!(hello.negotiated_ver, 2);
     assert_eq!(hello.server_id, 101);
     assert!(hello.max_frame_bytes > 0);
 
@@ -1104,8 +1113,8 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
 
     // Invalid UTF-8 in Hello client_name.
     let mut bad_utf8 = Vec::new();
-    bad_utf8.extend_from_slice(&1u16.to_le_bytes());
-    bad_utf8.extend_from_slice(&1u16.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u16.to_le_bytes());
     bad_utf8.extend_from_slice(&2u32.to_le_bytes());
     bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
     let (h, _) = sbx.call_raw(fd, Opcode::Hello as u16, 0, 301, &bad_utf8);
@@ -1115,7 +1124,7 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
     let fd_bad = sbx.open();
     let huge = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode: Opcode::Ping as u16,
         status: 0,
@@ -1196,8 +1205,8 @@ fn wire_compatibility_with_infra_data_codecs() {
     // Send frames built with `rvisor_infra_data::FrameHeader::request` and validate every reply
     // with `RawFrameHeader::validate(true)` + exact `BinReader::finish()`.
     let mut w = BinWriter::new();
-    w.write_u16(1);
-    w.write_u16(1);
+    w.write_u16(2);
+    w.write_u16(2);
     w.write_str("compat-client");
     let hdr = FrameHeader::request(Opcode::Hello, 0, 1, w.len() as u32);
     sbx.write_all(fd, &hdr.encode());
@@ -1258,7 +1267,7 @@ fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
     let fd_magic = sbx.open();
     let bad_magic = RawFrameHeader {
         magic: *b"NOPE",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode: Opcode::Ping as u16,
         status: 0,
@@ -1299,7 +1308,7 @@ fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
     let fd_huge = sbx.open();
     let huge = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode: Opcode::Ping as u16,
         status: 0,
@@ -1396,6 +1405,73 @@ fn queue_nack_rejects_flag_durable() {
     );
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
     assert_eq!(decode_u32_resp(&body), 1);
+}
+
+#[test]
+fn queue_put_rejects_nonzero_max_wait_ms_on_local_shm_path() {
+    let dir = TempDir::new("put-max-wait-shm");
+    let sock = dir.0.join("worker-data.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
+    let _handle = daemon.start_unix(&sock).expect("start_unix");
+
+    let sbx = RelaySandbox::new(&sock, 57, Some("max-wait-ns"));
+    let fd = sbx.open();
+
+    let q_req = CreateOrOpenReq::named(ObjectKind::Queue, "max-wait-ns", "jobs");
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        1,
+        &encode_create_payload(&q_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let queue_id = decode_create_resp(&body).object_id;
+
+    // Non-zero max_wait_ms on the worker-local shared-memory fast path must be refused.
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueuePut as u16,
+        0,
+        2,
+        &encode_queue_put_payload_with_max_wait(queue_id, 500, &[b"rejected"]),
+    );
+    assert_eq!(
+        hdr.validate(true).unwrap().status,
+        StatusCode::InvalidArgument
+    );
+
+    // Nothing was enqueued by the refused put.
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueGet as u16,
+        0,
+        3,
+        &encode_queue_get_payload(queue_id, "c1", 10, 0, 5_000, false),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert!(decode_queue_get_resp(&body).is_empty());
+
+    // max_wait_ms == 0 still succeeds on the same queue.
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueuePut as u16,
+        0,
+        4,
+        &encode_queue_put_payload_with_max_wait(queue_id, 0, &[b"accepted"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueGet as u16,
+        0,
+        5,
+        &encode_queue_get_payload(queue_id, "c1", 10, 0, 5_000, false),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let dels = decode_queue_get_resp(&body);
+    assert_eq!(dels.len(), 1);
+    assert_eq!(dels[0].payload, b"accepted");
 }
 
 // ---------------------------------------------------------------------------
@@ -1724,7 +1800,7 @@ fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
         Opcode::Hello as u16,
         0,
         1,
-        &encode_hello_payload(1, 1, "guest-p27"),
+        &encode_hello_payload(2, 2, "guest-p27"),
     );
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
 
@@ -2249,7 +2325,7 @@ fn worker_relay_data_file_max_conns_enforced_across_daemon_outage_and_restart() 
         Opcode::Hello as u16,
         0,
         10,
-        &encode_hello_payload(1, 1, "cap-test"),
+        &encode_hello_payload(2, 2, "cap-test"),
     );
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
     let hello = decode_hello_resp(&body);

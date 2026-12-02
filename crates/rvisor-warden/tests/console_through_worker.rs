@@ -154,6 +154,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
             argv: vec!["/bin/probe".into(), "noroot".into(), "stdin".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 

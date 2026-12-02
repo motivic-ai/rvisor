@@ -346,7 +346,16 @@ fn terminate_right_after_a_failing_create_ends_in_one_exit_record() {
             );
             thread::sleep(Duration::from_millis(20));
         }
-        assert_failed_exit_once(&wait_exited(&stack, &id));
+        // A terminate that beats `SpawnBatch` to the worker records a pre-spawn
+        // terminate tombstone (#522), so the worker refuses the late spawn with
+        // `RefusalReason::Tombstoned` and the scheduler commits `ExitReason::Killed`.
+        // If `SpawnBatch` arrives first, startup fails with `ExitReason::Failed`.
+        let exited = wait_exited(&stack, &id);
+        assert!(
+            exited.contains(r#""reason":"failed""#) || exited.contains(r#""reason":"killed""#),
+            "{exited}"
+        );
+        assert!(exited.contains(r#""exit_count":1"#), "{exited}");
     }
 }
 

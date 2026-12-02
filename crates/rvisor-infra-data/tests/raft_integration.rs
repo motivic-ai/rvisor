@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    BinReader, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient, DataError,
-    DataLog, DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
-    FLAG_STALE_OK, ListenEndpoint, LockMode, ManualClock, ObjectKind, Opcode, RaftDataLog,
-    RawFrameHeader,
+    BinReader, BinWriter, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient,
+    DataError, DataLog, DataRaftStateMachine, DataServer, DataServerHandle, DataService,
+    DataServiceConfig, FLAG_STALE_OK, ListenEndpoint, LockMode, ManualClock, ObjectKind, Opcode,
+    QueueStatsResp, RaftDataLog, RawFrameHeader,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, CommitReceipt, CommittedEntry, NodeId, RaftConfig, RaftError,
@@ -1009,7 +1009,7 @@ fn raft_3node_queue_oldest_age_restarts_when_a_follower_takes_over() {
     // The new leader builds its queue from the committed log when it takes over, so the age
     // starts again there: it under-reports the 7.3 s the message has really waited.
     let mut cli = cluster.replicas[&new_leader_id].client();
-    let st = cli.queue_stats(queue).expect("QueueStats on new leader");
+    let st = cli.queue_stats(queue).expect("QueueStatsV2 on new leader");
     assert_eq!((st.queued, st.oldest_queued_age), (2, Some(Duration::ZERO)));
     cluster.clock.advance_ms(400);
     assert_eq!(
@@ -3397,4 +3397,785 @@ fn raft_off_loop_async_snapshot_above_32mib_keeps_leader_responsive_under_concur
         tail_got[0].as_ref().map(|it| it.value.as_slice()),
         Some(tail_val.as_slice())
     );
+}
+
+fn decode_queue_stats_body(body: &[u8]) -> QueueStatsResp {
+    let mut r = BinReader::new(body);
+    let resp = QueueStatsResp {
+        queued: r.read_u64().unwrap(),
+        in_flight: r.read_u64().unwrap(),
+        total_enqueued: r.read_u64().unwrap(),
+        total_acked: r.read_u64().unwrap(),
+        total_redelivered: r.read_u64().unwrap(),
+        single_reader: r.read_u8().unwrap() != 0,
+        oldest_queued_age: r.read_opt_u64().unwrap().map(Duration::from_millis),
+        total_expired: r.read_u64().unwrap(),
+    };
+    r.finish().unwrap();
+    resp
+}
+
+fn stale_queue_stats(c: &mut DataClient, object_id: u64) -> QueueStatsResp {
+    let hdr = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: FLAG_STALE_OK,
+        opcode: Opcode::QueueStatsV2 as u16,
+        status: 0,
+        stream_id: 11,
+        payload_len: 8,
+    };
+    let mut raw = hdr.encode().to_vec();
+    raw.extend_from_slice(&object_id.to_le_bytes());
+    c.write_raw_bytes(&raw).expect("write stale QueueStatsV2");
+    let (resp_hdr, body) = c
+        .read_raw_unvalidated()
+        .expect("read stale QueueStatsV2")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, 0, "stale QueueStatsV2 failed");
+    decode_queue_stats_body(&body)
+}
+
+fn sm_queue_stats(sm: &DataRaftStateMachine, object_id: u64) -> QueueStatsResp {
+    let mut out = BinWriter::new();
+    let (res, _) = sm.service().dispatch_frame(
+        Opcode::QueueStatsV2,
+        0,
+        1,
+        object_id.to_le_bytes().to_vec(),
+        &mut out,
+    );
+    res.expect("state machine QueueStatsV2");
+    decode_queue_stats_body(out.as_slice())
+}
+
+#[test]
+fn raft_3node_queue_max_wait_failover_preserves_expiry_and_replicates_drops() {
+    let mut cluster =
+        RaftDataCluster::start_3node("queue-max-wait-failover", WalDurability::Fdatasync, 50_000);
+    let old_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+
+    let mut cli = cluster.replicas[&old_leader_id].client();
+    let queue = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "app", "mw"))
+        .unwrap()
+        .object_id;
+
+    // Put two messages with max_wait_ms = 1_000 (expire at 51_000) and one unlimited message.
+    cli.queue_put_batch_with_max_wait(
+        queue,
+        &[b"exp-1".as_slice(), b"exp-2".as_slice()],
+        1_000,
+        true,
+    )
+    .unwrap();
+    cli.queue_put_batch_with_max_wait(queue, &[b"keep".as_slice()], 0, true)
+        .unwrap();
+
+    // Advance 700 ms (before expiry at 51_000), then kill the leader.
+    cluster.clock.advance_ms(700);
+    let st = cli.queue_stats(queue).unwrap();
+    assert_eq!((st.queued, st.total_expired), (3, 0));
+
+    drop(cli);
+    cluster.kill_node(old_leader_id);
+    let new_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), Some(old_leader_id))
+        .expect("new leader elected");
+
+    let mut cli = cluster.replicas[&new_leader_id].client();
+    let st = cli.queue_stats(queue).unwrap();
+    assert_eq!((st.queued, st.total_expired), (3, 0));
+
+    // Advance only 300 ms more to reach the original 51_000 expiry (NOT restarted from 50_700!).
+    cluster.clock.advance_ms(300);
+    let st = cli.queue_stats(queue).unwrap();
+    assert_eq!((st.queued, st.total_expired), (1, 2));
+
+    // Wait for background tick on the leader to commit WAL_CMD_QUEUE_EXPIRE_SEQS BEFORE any
+    // durable get/put/ack could piggyback it, so the replicated state machine drops exp-1/exp-2
+    // strictly via tick_reaper while "keep" remains queued.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let sm_st = cluster.replicas[&new_leader_id]
+            .raft
+            .query_state(move |sm| sm_queue_stats(sm, queue))
+            .expect("query_state");
+        if sm_st.queued == 1 && sm_st.total_expired == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replicated state machine did not drop expired messages after tick: {sm_st:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Only "keep" is delivered; exp-1 and exp-2 are never delivered.
+    let got = cli.queue_get(queue, "c1", 10, 0, 500, true).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload, b"keep");
+
+    // Both leader and replicated state machine count each expired message once (no double count).
+    let st = cli.queue_stats(queue).unwrap();
+    assert_eq!((st.queued, st.total_acked, st.total_expired), (0, 1, 2));
+    let sm_final = cluster.replicas[&new_leader_id]
+        .raft
+        .query_state(move |sm| sm_queue_stats(sm, queue))
+        .expect("query_state final");
+    assert_eq!(
+        (
+            sm_final.queued,
+            sm_final.total_acked,
+            sm_final.total_expired
+        ),
+        (0, 1, 2)
+    );
+}
+
+#[test]
+fn raft_3node_queue_max_wait_uncommitted_local_expiry_on_leader_death_and_stale_follower() {
+    let mut cluster = RaftDataCluster::start_3node(
+        "queue-max-wait-uncommitted",
+        WalDurability::Fdatasync,
+        60_000,
+    );
+    let old_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+
+    let mut cli = cluster.replicas[&old_leader_id].client();
+    let queue = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "app", "mw-die"))
+        .unwrap()
+        .object_id;
+
+    cli.queue_put_batch_with_max_wait(queue, &[b"e1".as_slice(), b"e2".as_slice()], 500, true)
+        .unwrap();
+    cli.queue_put_batch_with_max_wait(queue, &[b"survive".as_slice()], 0, true)
+        .unwrap();
+    let put_commit = cluster.replicas[&old_leader_id].raft.commit_index();
+    cluster.wait_all_applied(put_commit, Duration::from_secs(5));
+
+    // Check follower FLAG_STALE_OK before expiry.
+    let followers: Vec<NodeId> = cluster
+        .replicas
+        .keys()
+        .copied()
+        .filter(|&id| id != old_leader_id)
+        .collect();
+    assert_eq!(followers.len(), 2);
+    {
+        let mut fcli = cluster.replicas[&followers[0]].client();
+        let fst = stale_queue_stats(&mut fcli, queue);
+        assert_eq!((fst.queued, fst.total_expired), (3, 0));
+    }
+
+    // Kill both followers so the old leader has no quorum and CANNOT commit any
+    // WAL_CMD_QUEUE_EXPIRE_SEQS record.
+    for &fid in &followers {
+        cluster.kill_node(fid);
+    }
+
+    // Advance past the 500 ms wait and expire e1/e2 locally on the old leader via FLAG_STALE_OK.
+    cluster.clock.set_ms(60_500);
+    let local_st = stale_queue_stats(&mut cli, queue);
+    assert_eq!((local_st.queued, local_st.total_expired), (1, 2));
+
+    // Confirm the replicated state machine STILL holds all 3 messages (expiry not committed).
+    let sm_before = cluster.replicas[&old_leader_id]
+        .raft
+        .query_state(move |sm| sm_queue_stats(sm, queue))
+        .expect("query_state before leader death");
+    assert_eq!((sm_before.queued, sm_before.total_expired), (3, 0));
+
+    // Kill the old leader before its expiry record can ever commit, and restart the two followers.
+    drop(cli);
+    cluster.kill_node(old_leader_id);
+    for &fid in &followers {
+        cluster.restart_node(fid);
+    }
+
+    let new_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), Some(old_leader_id))
+        .expect("new leader elected from restarted followers");
+    let survivor_follower_id = followers
+        .iter()
+        .copied()
+        .find(|&id| id != new_leader_id)
+        .unwrap();
+
+    // New leader restores e1/e2 with their original expire_at_ms (60_500), immediately treats
+    // them as expired, and counts each once (total_expired == 2).
+    let mut new_cli = cluster.replicas[&new_leader_id].client();
+    let st = new_cli.queue_stats(queue).unwrap();
+    assert_eq!((st.queued, st.total_expired), (1, 2));
+
+    // Wait for background tick on the new leader to replicate WAL_CMD_QUEUE_EXPIRE_SEQS to both
+    // the leader's and follower's state machines.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let l_sm = cluster.replicas[&new_leader_id]
+            .raft
+            .query_state(move |sm| sm_queue_stats(sm, queue))
+            .expect("leader query_state");
+        let f_sm = cluster.replicas[&survivor_follower_id]
+            .raft
+            .query_state(move |sm| sm_queue_stats(sm, queue))
+            .expect("follower query_state");
+        if l_sm.queued == 1
+            && l_sm.total_expired == 2
+            && f_sm.queued == 1
+            && f_sm.total_expired == 2
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "state machines did not converge after tick: leader={l_sm:?} follower={f_sm:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Neither leader nor FLAG_STALE_OK follower double-counts after the drop record commits.
+    let st_after = new_cli.queue_stats(queue).unwrap();
+    assert_eq!((st_after.queued, st_after.total_expired), (1, 2));
+    let mut fcli = cluster.replicas[&survivor_follower_id].client();
+    let fst_after = stale_queue_stats(&mut fcli, queue);
+    assert_eq!((fst_after.queued, fst_after.total_expired), (1, 2));
+
+    // Only "survive" is delivered.
+    let got = new_cli.queue_get(queue, "c1", 10, 0, 500, true).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload, b"survive");
+}
+
+#[test]
+fn raft_lock_wait_expiry_returns_lock_contended_and_proposal_timeout_returns_timeout() {
+    use rvisor_infra_data::{FLAG_DURABLE, StatusCode};
+
+    let mut cluster = RaftDataCluster::start_3node_configured(
+        "lock-wait-vs-propose-timeout",
+        WalDurability::InMemory,
+        10_000,
+        |rcfg| {
+            rcfg.default_timeout = Duration::from_millis(1000);
+            rcfg.check_quorum_timeout_ms = 10_000;
+        },
+    );
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("leader elected");
+    let mut cli = cluster.replicas[&leader_id].client();
+
+    let send_raw_lock_acquire = |c: &mut DataClient,
+                                 object_id: u64,
+                                 holder_id: &str,
+                                 mode: LockMode,
+                                 ttl_ms: u64,
+                                 wait_ms: u32|
+     -> (RawFrameHeader, Vec<u8>) {
+        let mut w = BinWriter::new();
+        w.write_u64(object_id);
+        w.write_str(holder_id);
+        w.write_u8(mode as u8);
+        w.write_u64(ttl_ms);
+        w.write_u32(wait_ms);
+        c.send_pipelined(Opcode::LockAcquire, FLAG_DURABLE, w.as_slice())
+            .expect("send raw LockAcquire");
+        c.flush().expect("flush raw LockAcquire");
+        c.read_raw_unvalidated()
+            .expect("read raw LockAcquire reply")
+            .expect("expected raw reply frame")
+    };
+
+    // 1. Wait expiry on 3-node Raft leader returns LockContended (status 7), and the original
+    //    holder keeps the lock afterwards (verified across Lock, RLock, and RWLock).
+    let lk = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            "raft-lock",
+            "excl",
+        ))
+        .unwrap();
+    let held = cli
+        .lock_acquire(lk.object_id, "holder-a", LockMode::Exclusive, 60_000, 0)
+        .unwrap();
+
+    let err = cli
+        .lock_acquire(lk.object_id, "holder-b", LockMode::Exclusive, 60_000, 35)
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::LockContended);
+    assert!(!err.outcome_unknown());
+    assert!(
+        matches!(
+            err,
+            DataError::LockContended { current_token, .. } if current_token == held.fencing_token
+        ),
+        "expected LockContended on Raft leader wait expiry, got {err:?}"
+    );
+    let (raw_hdr, _) = send_raw_lock_acquire(
+        &mut cli,
+        lk.object_id,
+        "holder-raw",
+        LockMode::Exclusive,
+        60_000,
+        25,
+    );
+    assert_eq!(raw_hdr.status, StatusCode::LockContended as u16);
+
+    // Original holder MUST still hold the lock cleanly.
+    let chk = cli
+        .lock_check(lk.object_id, "holder-a", held.fencing_token)
+        .expect("holder-a must still hold lock after waiter's wait expired");
+    assert_eq!(chk.fencing_token, held.fencing_token);
+
+    // RLock and RWLock wait expiry on Raft leader also return LockContended (status 7).
+    let rlk = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RLock,
+            "raft-lock",
+            "reent",
+        ))
+        .unwrap();
+    let r_held = cli
+        .lock_acquire(rlk.object_id, "r-a", LockMode::Reentrant, 60_000, 0)
+        .unwrap();
+    let r_err = cli
+        .lock_acquire(rlk.object_id, "r-b", LockMode::Reentrant, 60_000, 30)
+        .unwrap_err();
+    assert_eq!(r_err.status_code(), StatusCode::LockContended);
+    assert!(!r_err.outcome_unknown());
+    assert!(matches!(
+        r_err,
+        DataError::LockContended { current_token, .. } if current_token == r_held.fencing_token
+    ));
+
+    let rw = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RWLock,
+            "raft-lock",
+            "rw",
+        ))
+        .unwrap();
+    let rw_held = cli
+        .lock_acquire(rw.object_id, "reader-a", LockMode::Shared, 60_000, 0)
+        .unwrap();
+    let rw_err = cli
+        .lock_acquire(rw.object_id, "writer-b", LockMode::Exclusive, 60_000, 30)
+        .unwrap_err();
+    assert_eq!(rw_err.status_code(), StatusCode::LockContended);
+    assert!(!rw_err.outcome_unknown());
+    assert!(matches!(
+        rw_err,
+        DataError::LockContended { current_token, .. } if current_token == rw_held.fencing_token
+    ));
+
+    // Release Lock so it is uncontended before forcing a proposal timeout.
+    cli.lock_release(lk.object_id, "holder-a", held.fencing_token)
+        .unwrap();
+
+    // 2. Kill both followers so the leader loses quorum while still believing it leads
+    //    (check_quorum_timeout_ms = 10s >> default_timeout = 1s). An uncontended LockAcquire
+    //    now proposes to Raft and times out -> MUST return ambiguous status 16 (Timeout).
+    let followers: Vec<NodeId> = cluster
+        .replicas
+        .keys()
+        .copied()
+        .filter(|&id| id != leader_id)
+        .collect();
+    assert_eq!(followers.len(), 2);
+    for fid in followers {
+        cluster.kill_node(fid);
+    }
+
+    let prop_err = cli
+        .lock_acquire(lk.object_id, "holder-c", LockMode::Exclusive, 60_000, 0)
+        .unwrap_err();
+    assert_eq!(
+        prop_err.status_code(),
+        StatusCode::Timeout,
+        "expected status 16 (Timeout) on Raft proposal timeout, got {prop_err:?}"
+    );
+    assert!(prop_err.outcome_unknown());
+
+    let (raw_to_hdr, _) = send_raw_lock_acquire(
+        &mut cli,
+        lk.object_id,
+        "holder-d",
+        LockMode::Exclusive,
+        60_000,
+        0,
+    );
+    assert_eq!(
+        raw_to_hdr.status,
+        StatusCode::Timeout as u16,
+        "expected raw status 16 (Timeout) on Raft proposal timeout"
+    );
+}
+
+#[test]
+fn raft_3node_dict_scan_leader_follower_stale_and_no_log_append() {
+    let cluster = RaftDataCluster::start_3node("dict-scan", WalDurability::Fdatasync, 50_000);
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("initial leader");
+    let leader_addr = cluster.replicas[&leader_id].client_addr.clone();
+    let follower_id = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != leader_id)
+        .expect("follower");
+
+    let mut leader_cli = cluster.replicas[&leader_id].client();
+    let mut follower_cli = cluster.replicas[&follower_id].client();
+
+    let dict = leader_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "raft", "scan"))
+        .unwrap();
+    let mut expected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut to_delete: Vec<Vec<u8>> = Vec::new();
+    for i in 0..50u32 {
+        let prefix = if i % 2 == 0 { "a/" } else { "b/" };
+        let k = format!("{prefix}{i:03}").into_bytes();
+        let v = format!("raft-value-{i:03}-0123456789abcdef0123456789").into_bytes();
+        leader_cli
+            .dict_put(dict.object_id, &[(k.as_slice(), v.as_slice())], true)
+            .unwrap();
+        if i % 5 == 0 {
+            to_delete.push(k);
+        } else {
+            expected.push((k, v));
+        }
+    }
+    leader_cli
+        .dict_delete(dict.object_id, &to_delete, true)
+        .unwrap();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let commit_before = cluster.replicas[&leader_id].raft.commit_index();
+    let applied_before = cluster.replicas[&leader_id].raft.applied_index();
+    cluster.wait_all_applied(commit_before, Duration::from_secs(30));
+
+    // Helper to walk all pages on a given client.
+    let walk = |cli: &mut DataClient, stale_ok: bool| -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = cli
+                .dict_scan(dict.object_id, b"", after.as_deref(), 15, 20, stale_ok)
+                .expect("dict_scan");
+            assert_eq!(page.live_len, expected.len() as u64);
+            for e in &page.entries {
+                out.push((e.key.clone(), e.value_len, e.preview.clone()));
+            }
+            if page.done {
+                break;
+            }
+            after = Some(page.entries.last().unwrap().key.clone());
+        }
+        out
+    };
+
+    // 1. Leader serves non-stale DictScan.
+    let leader_rows = walk(&mut leader_cli, false);
+    assert_eq!(leader_rows.len(), expected.len());
+    for ((got_k, got_len, got_prev), (exp_k, exp_v)) in leader_rows.iter().zip(&expected) {
+        assert_eq!(got_k, exp_k);
+        assert_eq!(*got_len, exp_v.len() as u64);
+        assert_eq!(got_prev.as_slice(), &exp_v[..20]);
+    }
+
+    // 2. Follower rejects non-stale DictScan with NotLeader naming the leader.
+    let err = follower_cli
+        .dict_scan(dict.object_id, b"", None, 15, 20, false)
+        .unwrap_err();
+    assert!(
+        matches!(err, DataError::NotLeader { leader_addr: ref hint, .. } if hint == &leader_addr),
+        "expected NotLeader({leader_addr}) from follower, got {err:?}"
+    );
+
+    // 3. Follower answers DictScan under FLAG_STALE_OK.
+    let follower_rows = walk(&mut follower_cli, true);
+    assert_eq!(follower_rows, leader_rows);
+
+    // 4. Nothing was appended to the Raft log by any of the DictScan calls.
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.commit_index(),
+        commit_before,
+        "DictScan must not append to the Raft log"
+    );
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.applied_index(),
+        applied_before
+    );
+    for rep in cluster.replicas.values() {
+        assert_eq!(rep.raft.commit_index(), commit_before);
+        assert_eq!(rep.raft.applied_index(), applied_before);
+    }
+}
+
+#[test]
+fn raft_open_object_and_object_scan_read_routing_and_failover() {
+    let mut cluster = RaftDataCluster::start_3node("obj-scan", WalDurability::InMemory, 10_000);
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("initial leader");
+    let follower_id = cluster
+        .replicas
+        .keys()
+        .copied()
+        .find(|&id| id != leader_id)
+        .expect("follower");
+
+    let mut leader_cli = cluster.replicas[&leader_id].client();
+    let d1 = leader_cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "raft-ns",
+            "a-dict",
+        ))
+        .expect("create dict");
+    leader_cli
+        .dict_put(
+            d1.object_id,
+            &[(&b"k1"[..], &b"v1"[..]), (&b"k2"[..], &b"v2"[..])],
+            true,
+        )
+        .expect("dict_put");
+    let q1 = leader_cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "raft-ns",
+            "b-queue",
+        ))
+        .expect("create queue");
+    leader_cli
+        .queue_put_batch(q1.object_id, &[&b"m1"[..]], true)
+        .expect("queue_put");
+    let _c1 = leader_cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "raft-ns",
+            "c-ctr",
+        ))
+        .expect("create counter");
+
+    let idx_before_reads = cluster.replicas[&leader_id].raft.last_index();
+    cluster.wait_all_applied(idx_before_reads, Duration::from_secs(15));
+
+    // Leader answers both OpenObject and ObjectScan, and neither appends to the Raft log.
+    let opened = leader_cli
+        .open_object("raft-ns", "a-dict", Some(ObjectKind::Dict))
+        .expect("leader open_object");
+    assert!(!opened.created);
+    assert_eq!(opened.object_id, d1.object_id);
+
+    let scanned = leader_cli
+        .object_scan("raft-ns", None, "", None, 10)
+        .expect("leader object_scan");
+    assert!(scanned.done);
+    assert_eq!(scanned.entries.len(), 3);
+    assert_eq!(scanned.entries[0].name, "a-dict");
+    assert_eq!(scanned.entries[0].count, 2);
+    assert_eq!(scanned.entries[1].name, "b-queue");
+    assert_eq!(scanned.entries[1].count, 1);
+    assert_eq!(scanned.entries[2].name, "c-ctr");
+    assert_eq!(scanned.entries[2].count, 0);
+
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.last_index(),
+        idx_before_reads,
+        "OpenObject and ObjectScan must not append to the Raft log"
+    );
+
+    // Follower refuses both without FLAG_STALE_OK (NotLeader), and answers both with FLAG_STALE_OK.
+    let mut follower_cli = cluster.replicas[&follower_id].client();
+    assert!(matches!(
+        follower_cli.open_object("raft-ns", "a-dict", None),
+        Err(DataError::NotLeader { .. })
+    ));
+    assert!(matches!(
+        follower_cli.object_scan("raft-ns", None, "", None, 10),
+        Err(DataError::NotLeader { .. })
+    ));
+
+    let stale_open = follower_cli
+        .open_object_with_flags("raft-ns", "a-dict", None, FLAG_STALE_OK)
+        .expect("follower stale_ok open_object");
+    assert_eq!(stale_open, opened);
+    let stale_scan = follower_cli
+        .object_scan_with_flags("raft-ns", None, "", None, 10, FLAG_STALE_OK)
+        .expect("follower stale_ok object_scan");
+    assert_eq!(stale_scan, scanned);
+
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.last_index(),
+        idx_before_reads,
+        "stale reads must not append to the Raft log"
+    );
+
+    // Kill leader, elect a new leader, and verify both reads answer the same without appending.
+    drop(leader_cli);
+    drop(follower_cli);
+    cluster.kill_node(leader_id);
+    let new_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(30), Some(leader_id))
+        .expect("new leader after failover");
+    let mut new_leader_cli = cluster.replicas[&new_leader_id].client();
+    let idx_after_election = cluster.replicas[&new_leader_id].raft.last_index();
+
+    let after_open = new_leader_cli
+        .open_object("raft-ns", "a-dict", Some(ObjectKind::Dict))
+        .expect("new leader open_object");
+    assert_eq!(after_open, opened);
+    let after_scan = new_leader_cli
+        .object_scan("raft-ns", None, "", None, 10)
+        .expect("new leader object_scan");
+    assert_eq!(after_scan, scanned);
+
+    assert_eq!(
+        cluster.replicas[&new_leader_id].raft.last_index(),
+        idx_after_election,
+        "reads on new leader must not append to the Raft log"
+    );
+}
+
+#[test]
+fn raft_3node_queue_peek_leader_follower_stale_and_failover() {
+    use rvisor_infra_data::QueuePeekState;
+
+    let mut cluster =
+        RaftDataCluster::start_3node("queue-peek-raft", WalDurability::Fdatasync, 60_000);
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+    let follower_id = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != leader_id)
+        .expect("follower");
+
+    let mut leader_cli = cluster.replicas[&leader_id].client();
+    let q = leader_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "raft-peek", "q"))
+        .unwrap()
+        .object_id;
+
+    let payloads: Vec<Vec<u8>> = (0..12u32)
+        .map(|i| format!("raft-msg-{i:02}").into_bytes())
+        .collect();
+    leader_cli
+        .queue_put_batch_with_max_wait(q, &payloads, 0, true)
+        .unwrap();
+
+    // Claim 3 messages into in_flight on the leader (delivery state stays leader-only).
+    let deliveries = leader_cli
+        .queue_get(q, "raft-worker-1", 3, 0, 30_000, false)
+        .unwrap();
+    assert_eq!(deliveries.len(), 3);
+
+    let applied_before = cluster.replicas[&leader_id].raft.applied_index();
+    cluster.wait_all_applied(applied_before, Duration::from_secs(10));
+
+    // 1. Leader serves QueuePeek with live delivery state, matching QueueStatsV2.
+    let leader_stats = leader_cli.queue_stats(q).unwrap();
+    let mut after = None;
+    let mut leader_entries = Vec::new();
+    loop {
+        let page = leader_cli.queue_peek(q, after, 5, 64, false).unwrap();
+        assert_eq!(
+            (page.queued, page.in_flight),
+            (leader_stats.queued, leader_stats.in_flight)
+        );
+        if let Some(last) = page.entries.last() {
+            after = Some(last.seq);
+        }
+        leader_entries.extend(page.entries);
+        if page.done {
+            break;
+        }
+    }
+    assert_eq!(leader_entries.len(), 12);
+    for (i, e) in leader_entries.iter().enumerate() {
+        assert_eq!(e.seq, i as u64);
+        assert_eq!(e.preview, payloads[i]);
+        if i < 3 {
+            assert_eq!(e.state, QueuePeekState::InFlight);
+            assert_eq!(e.consumer_id, "raft-worker-1");
+            assert_eq!(e.attempts, 1);
+            assert!(e.visible_at_ms > 0);
+        } else {
+            assert_eq!(e.state, QueuePeekState::Waiting);
+            assert!(e.consumer_id.is_empty());
+            assert_eq!(e.attempts, 0);
+            assert_eq!(e.visible_at_ms, 0);
+        }
+    }
+
+    // 2. Follower refuses QueuePeek without FLAG_STALE_OK (NotLeader).
+    let mut follower_cli = cluster.replicas[&follower_id].client();
+    let err = follower_cli.queue_peek(q, None, 10, 64, false).unwrap_err();
+    assert!(
+        matches!(err, DataError::NotLeader { .. }),
+        "expected NotLeader from follower without FLAG_STALE_OK, got {err:?}"
+    );
+
+    // 3. Follower answers QueuePeek with FLAG_STALE_OK; because delivery state stays on the
+    //    leader, every committed message is reported as Waiting with attempts=0 and in_flight=0.
+    let stale_page = follower_cli.queue_peek(q, None, 50, 64, true).unwrap();
+    assert!(stale_page.done);
+    assert_eq!((stale_page.queued, stale_page.in_flight), (12, 0));
+    assert_eq!(stale_page.entries.len(), 12);
+    for (i, e) in stale_page.entries.iter().enumerate() {
+        assert_eq!(e.seq, i as u64);
+        assert_eq!(e.state, QueuePeekState::Waiting);
+        assert_eq!(e.attempts, 0);
+        assert_eq!(e.visible_at_ms, 0);
+        assert!(e.consumer_id.is_empty());
+        assert_eq!(e.preview, payloads[i]);
+    }
+
+    // 4. QueuePeek must not append anything to the Raft log on any node.
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.applied_index(),
+        applied_before,
+        "QueuePeek appended to leader Raft log"
+    );
+    assert_eq!(
+        cluster.replicas[&follower_id].raft.applied_index(),
+        applied_before,
+        "QueuePeek appended to follower Raft log"
+    );
+
+    // 5. Kill the leader and verify a full walk on the new leader returns all 12 messages cleanly.
+    drop(leader_cli);
+    drop(follower_cli);
+    cluster.kill_node(leader_id);
+    let new_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), Some(leader_id))
+        .expect("new leader elected");
+
+    let mut new_cli = cluster.replicas[&new_leader_id].client();
+    let mut after = None;
+    let mut failover_entries = Vec::new();
+    loop {
+        let page = new_cli.queue_peek(q, after, 4, 64, false).unwrap();
+        assert_eq!((page.queued, page.in_flight), (12, 0));
+        if let Some(last) = page.entries.last() {
+            after = Some(last.seq);
+        }
+        failover_entries.extend(page.entries);
+        if page.done {
+            break;
+        }
+    }
+    assert_eq!(failover_entries.len(), 12);
+    for (i, e) in failover_entries.iter().enumerate() {
+        assert_eq!(e.seq, i as u64);
+        assert_eq!(e.state, QueuePeekState::Waiting);
+        assert_eq!(e.preview, payloads[i]);
+    }
 }
