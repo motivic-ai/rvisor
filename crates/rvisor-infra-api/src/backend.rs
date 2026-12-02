@@ -20,7 +20,9 @@ use rvisor_infra_log::{
     CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
     MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
-use rvisor_protocol::{Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId};
+use rvisor_protocol::{
+    BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
+};
 
 use crate::router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, MultiShardBackend, MultiShardConfig, TenantQuotaMode,
@@ -265,15 +267,28 @@ impl LogBackend {
         &self,
         record: ExitRecord,
     ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        self.append_exit_with_result(record, None)
+    }
+
+    /// Commit an exit together with an optional result blob for `record.job_id` on its shard
+    /// under the shard's current leader term, re-reading the term once if it moved between the
+    /// ping and the append.
+    pub(crate) fn append_exit_with_result(
+        &self,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
         let mut last = None;
         for _ in 0..2 {
             let (_, term, _) = self.ping_shard(record.job_id.shard)?;
             let res = match &self.inner {
-                LogBackendInner::Remote(pool) => pool.execute(|c| c.append_exit(term, record))?,
-                LogBackendInner::Embedded(shared) => {
-                    shared.append_exit(term, record).map_err(|e| e.to_string())
+                LogBackendInner::Remote(pool) => {
+                    pool.execute(|c| c.append_exit_with_result(term, record, result))?
                 }
-                LogBackendInner::Multi(ms) => ms.append_exit(term, record)?,
+                LogBackendInner::Embedded(shared) => shared
+                    .append_exit_with_result(term, record, result)
+                    .map_err(|e| e.to_string()),
+                LogBackendInner::Multi(ms) => ms.append_exit_with_result(term, record, result)?,
             };
             match res {
                 Err(msg) if crate::router::is_transient_leader_error(&msg) => last = Some(msg),
