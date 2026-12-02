@@ -205,9 +205,10 @@ struct BatchLeaderGuard<'a> {
 }
 
 impl<'a> BatchLeaderGuard<'a> {
-    fn new(inner: &'a SharedInner, batch: &[(u64, WriteOp)]) -> Self {
+    fn new(inner: &'a SharedInner, leader_id: u64, batch: &[(u64, WriteOp)]) -> Self {
         let pending_ids = batch
             .iter()
+            .filter(|(id, _)| *id != leader_id)
             .map(|(id, op)| {
                 let kind = match op {
                     WriteOp::Create { .. } => PendingOpKind::Create,
@@ -360,6 +361,16 @@ impl SharedShardLog {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn completed_len(&self) -> usize {
+        self.inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .completed
+            .len()
+    }
+
     /// Signal shutdown so blocked long-poll waiters and idle RPC handlers wake promptly.
     pub fn signal_shutdown(&self) {
         let mut guard = self.lock_state();
@@ -430,7 +441,7 @@ impl SharedShardLog {
                 let batch = std::mem::take(&mut coord.queue);
                 drop(coord);
 
-                let mut guard = BatchLeaderGuard::new(&self.inner, &batch);
+                let mut guard = BatchLeaderGuard::new(&self.inner, my_id, &batch);
                 let results = self.execute_write_batch(batch);
 
                 let mut coord = self
@@ -2598,6 +2609,11 @@ mod group_commit_tests {
                 "expected Io error per item on leader panic, got {res:?}"
             );
         }
+        assert_eq!(
+            shared.completed_len(),
+            0,
+            "panicking leader must not leave an unreachable completed entry for its own id"
+        );
 
         for &job_id in group_a.iter().chain(group_b.iter()) {
             assert!(shared.query_job(job_id).placement.is_none());
