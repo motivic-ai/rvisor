@@ -973,18 +973,21 @@ fn read_record(raw: &[u8], offset: usize, crc_seed: u32) -> Option<(u64, &[u8], 
 }
 
 /// Decide what the bytes from `end` on are, given that they are not all zero and do not begin
-/// with a valid record. `group` is where the group of the last valid record starts.
+/// with a valid record.
 ///
 /// A group commit is written only after the one before it was synced, and the space after the
 /// records was zero. So a crash leaves at most one unfinished group there, with at least one
 /// sector of its first incomplete record still zero. Anything else is damage to records that
 /// were once durable.
-fn check_unfinished_group(
-    raw: &[u8],
-    end: usize,
-    group: usize,
-    crc_seed: u32,
-) -> Result<(), RaftError> {
+///
+/// A record of a later group names a group that starts after `end` and not after the record
+/// itself. Only a prefix that names such an offset is checksummed, so what a payload holds does
+/// not decide the outcome unless it names offsets of this file.
+///
+/// Damage to reserved space is judged by where it is: non-zero bytes where the next record's
+/// prefix would be are refused, and non-zero bytes further on, in a sector of their own, are
+/// cut off as a torn tail.
+fn check_unfinished_group(raw: &[u8], end: usize, crc_seed: u32) -> Result<(), RaftError> {
     let mut checksummed = 0usize;
     let mut from = end + 1;
     while let Some(found) = raw[from.min(raw.len())..]
@@ -992,23 +995,27 @@ fn check_unfinished_group(
         .position(|w| w == REC_MAGIC)
     {
         let at = from + found;
-        // Payload bytes that only look like records must not make recovery quadratic.
-        checksummed += record_end(raw, at).map_or(0, |e| e.min(raw.len()) - at);
+        from = at + 1;
+        let Some(record_end) = record_end(raw, at).filter(|&e| e <= raw.len()) else {
+            continue;
+        };
+        let group_start = u64::from_le_bytes(raw[at + 12..at + 20].try_into().unwrap());
+        if group_start <= end as u64 || group_start > at as u64 {
+            continue;
+        }
+        // Prefixes that pass must still not make recovery quadratic.
+        checksummed += record_end - at;
         if checksummed > 4 * raw.len() {
             return Err(RaftError::Corruption(format!(
                 "raft WAL tail after offset {end} holds too many record-like sequences"
             )));
         }
-        if let Some((group_start, _, _)) = read_record(raw, at, crc_seed)
-            && group_start != end as u64
-            && group_start != group as u64
-        {
+        if read_record(raw, at, crc_seed).is_some() {
             return Err(RaftError::Corruption(format!(
                 "corrupt raft WAL record at offset {end}: the group commit at offset \
                  {group_start} was written after it"
             )));
         }
-        from = at + 1;
     }
 
     let prefix_end = end + REC_PREFIX_LEN;
@@ -1193,7 +1200,7 @@ fn recover_existing_wal(
     let valid_len = offset as u64;
     let mut reserved_len = raw.len() as u64;
     if raw[offset..].iter().any(|&b| b != 0) {
-        check_unfinished_group(&raw, offset, group, crc_seed)?;
+        check_unfinished_group(&raw, offset, crc_seed)?;
         file.set_len(valid_len).map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
         reserved_len = valid_len;
@@ -2032,6 +2039,21 @@ mod tests {
         assert!(assert_interrupted_group_recovers(&groups, false) >= 4);
         // The same with the file still at its old length.
         assert!(assert_interrupted_group_recovers(&groups, true) >= 4);
+
+        // 32 + (20 + 22 + 4012) = 4086 bytes synced: the next group's first prefix straddles
+        // the old end of the file, and the extension did not reach the disk.
+        let groups: [&[usize]; 2] = [&[4012], &[100, 200]];
+        assert!(assert_interrupted_group_recovers(&groups, true) >= 2);
+        let (images, entries) = committed_images(&groups);
+        let mut image = images[2][..4096].to_vec();
+        assert_eq!(image[4086..4090], REC_MAGIC);
+        let (_dir, opened) = recover_image(&image);
+        assert_eq!(opened.unwrap().1.entries, entries[..1]);
+        // With the whole record inside the file, a mismatch in it is damage.
+        image.extend_from_slice(&images[2][4096..4096 + SECTOR]);
+        image[4086 + REC_PREFIX_LEN + 3] ^= 0x10;
+        let (_dir, opened) = recover_image(&image);
+        assert!(matches!(opened, Err(RaftError::Corruption(_))));
     }
 
     #[test]
@@ -2086,6 +2108,52 @@ mod tests {
                 matches!(opened, Err(RaftError::Corruption(_))),
                 "byte {at} of the final group's first record"
             );
+        }
+
+        // The group a record names is under its checksum: the second record of the group made
+        // to name itself, which the walk would accept as the start of a group, is refused.
+        let second = last_group + REC_PREFIX_LEN + 22 + 70;
+        let mut damaged = images[2].clone();
+        assert_eq!(damaged[second..second + 4], REC_MAGIC);
+        assert_eq!(
+            damaged[second + 12..second + 20],
+            (last_group as u64).to_le_bytes()
+        );
+        damaged[second + 12..second + 20].copy_from_slice(&(second as u64).to_le_bytes());
+        let (_dir, opened) = recover_image(&damaged);
+        assert!(matches!(opened, Err(RaftError::Corruption(_))));
+    }
+
+    #[test]
+    fn wal_refuses_a_valid_record_that_names_a_group_it_cannot_belong_to() {
+        let (images, _) = committed_images(&[&[60], &[70]]);
+        let image = &images[2];
+        let crc_seed = crc32_ieee(&image[24..32]);
+        let second = images[1].iter().rposition(|&b| b != 0).unwrap() + 1;
+        let end = image.iter().rposition(|&b| b != 0).unwrap() + 1;
+        let body = image[second + REC_PREFIX_LEN..end].to_vec();
+
+        for (names, refused) in [(second, false), (WAL_HEADER_LEN, false), (second - 1, true)] {
+            let ctx = GroupCtx {
+                crc_seed,
+                group_start: names as u64,
+            };
+            let mut rewritten = image[..second].to_vec();
+            push_framed_record(&mut rewritten, ctx, &body);
+            rewritten.extend_from_slice(&image[end..]);
+            assert_eq!(rewritten.len(), image.len());
+            let (_dir, opened) = recover_image(&rewritten);
+            match opened {
+                Err(RaftError::Corruption(msg)) if refused => assert_eq!(
+                    msg,
+                    format!(
+                        "raft WAL record at offset {second} names a group commit at offset {names}"
+                    )
+                ),
+                Ok((_, rec)) if !refused => assert_eq!(rec.entries.len(), 2),
+                Err(other) => panic!("names {names}: {other:?}"),
+                Ok(_) => panic!("names {names}: opened"),
+            }
         }
     }
 
@@ -2229,24 +2297,92 @@ mod tests {
         assert_eq!(rec.entries, entries);
     }
 
+    /// One synced group, then a group of two entries whose first sector never reached the
+    /// disk; the second entry's payload is `payload`. Returns the image and the synced entry.
+    fn torn_group_with_payload(payload: &[u8], growth: WalGrowth) -> (Vec<u8>, LogEntry) {
+        let dir = TempDir::new("torn-payload");
+        let path = dir.0.join(WAL_FILE_NAME);
+        let (mut wal, _) =
+            RaftWal::open_with_growth(&dir.0, WalDurability::Fdatasync, growth).unwrap();
+        let synced = group_of(1, &[40]);
+        wal.apply_persist_group(std::slice::from_ref(&synced))
+            .unwrap();
+        let end = fs::read(&path)
+            .unwrap()
+            .iter()
+            .rposition(|&b| b != 0)
+            .unwrap()
+            + 1;
+        let mut torn = group_of(2, &[2 * SECTOR]);
+        torn.entries.push(make_entry(3, 1, payload));
+        wal.apply_persist_group(&[torn]).unwrap();
+        let mut image = fs::read(&path).unwrap();
+        let first_sector = end.next_multiple_of(SECTOR);
+        image[end..first_sector + SECTOR].fill(0);
+        (image, synced.entries[0].clone())
+    }
+
+    fn record_like(body_len: u32, group_start: u64) -> [u8; REC_PREFIX_LEN] {
+        let mut prefix = [0u8; REC_PREFIX_LEN];
+        prefix[0..4].copy_from_slice(&REC_MAGIC);
+        prefix[4..8].copy_from_slice(&body_len.to_le_bytes());
+        prefix[12..20].copy_from_slice(&group_start.to_le_bytes());
+        prefix
+    }
+
     #[test]
-    fn wal_tail_scan_is_bounded_when_payload_bytes_look_like_records() {
-        // A torn group whose surviving sectors are packed with record prefixes that each claim
-        // a large body: the scan gives up instead of checksumming the tail once per prefix.
+    fn wal_torn_tail_recovers_whatever_a_payload_holds() {
+        let fits = record_like(900_000, 0);
+        let past_the_end = record_like(33_000_000, 0);
+        // Magic and length only, back to back: each one's group field is the next one's bytes.
+        let bare = |body_len: u32| [&REC_MAGIC[..], &body_len.to_le_bytes()[..]].concat();
+        let payloads: [Vec<u8>; 7] = [
+            vec![0xA5; 40],
+            bare(900_000).repeat(5),
+            bare(33_000_000).repeat(5),
+            fits.repeat(5),
+            past_the_end.repeat(5),
+            fits.repeat(2_000),
+            REC_MAGIC.repeat(10_000),
+        ];
+        for growth in [WalGrowth::DEFAULT, SMALL_EXTENT] {
+            for (i, payload) in payloads.iter().enumerate() {
+                let (image, synced) = torn_group_with_payload(payload, growth);
+                let dir = TempDir::new("torn-payload-open");
+                fs::write(dir.0.join(WAL_FILE_NAME), &image).unwrap();
+                let begun = std::time::Instant::now();
+                let (_, rec) = RaftWal::open_with_growth(&dir.0, WalDurability::Fdatasync, growth)
+                    .unwrap_or_else(|e| panic!("payload {i}: {e:?}"));
+                assert_eq!(rec.entries, [synced], "payload {i}");
+                assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+            }
+        }
+    }
+
+    #[test]
+    fn wal_tail_scan_is_bounded_when_prefixes_name_offsets_of_this_file() {
+        // A torn group whose surviving sectors are packed with prefixes that each claim a large
+        // body and name an offset a later group could start at: the scan gives up instead of
+        // checksumming the tail once per prefix.
         let (images, _) = committed_images(&[&[40]]);
         let mut image = images[1].clone();
         let end = image.iter().rposition(|&b| b != 0).unwrap() + 1;
         image.resize(1 << 20, 0);
-        let mut fake = [0u8; REC_PREFIX_LEN];
-        fake[0..4].copy_from_slice(&REC_MAGIC);
-        fake[4..8].copy_from_slice(&(900_000u32).to_le_bytes());
         let start = end.next_multiple_of(SECTOR) + SECTOR;
+        let fake = record_like(900_000, start as u64);
         for at in (start..100_000).step_by(REC_PREFIX_LEN) {
             image[at..at + REC_PREFIX_LEN].copy_from_slice(&fake);
         }
         let begun = std::time::Instant::now();
         let (_dir, opened) = recover_image(&image);
-        assert!(matches!(opened, Err(RaftError::Corruption(_))));
+        match opened {
+            Err(RaftError::Corruption(msg)) => assert_eq!(
+                msg,
+                format!("raft WAL tail after offset {end} holds too many record-like sequences")
+            ),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("opened"),
+        }
         assert!(begun.elapsed() < std::time::Duration::from_secs(20));
     }
 }

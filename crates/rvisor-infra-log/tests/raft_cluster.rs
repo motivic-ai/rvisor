@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -920,18 +920,29 @@ fn cluster_wal_crash_restart_recovery_and_torn_tail_truncation() {
     victim_node.kill();
     drop(victim_node);
 
-    // Inject a torn tail into victim's `raft.wal` to simulate a crash mid-write!
+    // Leave a group commit in victim's `raft.wal` as a crash mid-write does: its first sector
+    // on disk, the rest of the record still zero.
     let victim_dir = cluster.temp_dir.path().join(format!("node-{victim_id}"));
     let wal_path = victim_dir.join("raft.wal");
     {
+        let raw = fs::read(&wal_path).expect("read victim raft.wal");
+        let mut end = 32;
+        while raw.get(end..end + 4) == Some(&b"RREC"[..]) {
+            end += 20 + u32::from_le_bytes(raw[end + 4..end + 8].try_into().unwrap()) as usize;
+        }
+        assert!(end > 32 && raw[end..].iter().all(|&b| b == 0));
+        let mut torn = Vec::new();
+        torn.extend_from_slice(b"RREC");
+        torn.extend_from_slice(&2048u32.to_le_bytes());
+        torn.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        torn.extend_from_slice(&(end as u64).to_le_bytes());
+        torn.resize((end / 512 + 1) * 512 - end, 0xAA);
         let mut f = OpenOptions::new()
-            .append(true)
+            .write(true)
             .open(&wal_path)
             .expect("open victim raft.wal");
-        f.write_all(b"RREC").unwrap();
-        f.write_all(&256u32.to_le_bytes()).unwrap();
-        f.write_all(&0x1234_5678u32.to_le_bytes()).unwrap();
-        f.write_all(&[0xAA, 0xBB, 0xCC]).unwrap(); // truncated payload!
+        f.seek(SeekFrom::Start(end as u64)).unwrap();
+        f.write_all(&torn).unwrap();
         f.sync_all().unwrap();
     }
 
