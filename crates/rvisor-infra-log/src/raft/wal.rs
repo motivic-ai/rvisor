@@ -32,7 +32,7 @@ const SNAP_FILE_NAME: &str = "raft.snap";
 const SNAP_TMP_NAME: &str = "raft.snap.tmp";
 
 const WAL_MAGIC: [u8; 4] = *b"RVLW";
-const WAL_VERSION: u16 = 2;
+const WAL_VERSION: u16 = 3;
 /// Fixed 24-byte WAL file header:
 /// `magic[4] + version[2] + reserved[2] + base_index[8] + base_term[8]`.
 const WAL_HEADER_LEN: usize = 24;
@@ -45,7 +45,7 @@ const REC_KIND_ENTRY: u8 = 2;
 const REC_KIND_TRUNCATE: u8 = 3;
 
 const SNAP_MAGIC: [u8; 4] = *b"RVLS";
-const SNAP_VERSION: u16 = 2;
+const SNAP_VERSION: u16 = 3;
 const SNAP_HEADER_LEN: usize = 24; // magic[4] + ver[2] + res[2] + payload_len[8] + crc32[4] + res[4]
 
 /// Maximum size of a single WAL record body (32 MiB + record metadata headroom).
@@ -442,7 +442,7 @@ fn effective_snapshot_hard_state(snap: &Snapshot, hs: HardState) -> HardState {
     }
 }
 
-/// Stream-write a full `RVLS` v2 snapshot file (header + metadata + payload, with incremental
+/// Stream-write a full `RVLS` v3 snapshot file (header + metadata + payload, with incremental
 /// IEEE CRC-32 and optional `sync_all`) directly to `tmp_path`, without allocating a second
 /// copy of `snap.data`. Safe to call from a dedicated background snapshot thread.
 pub(crate) fn write_snapshot_streaming_to_path(
@@ -1081,7 +1081,7 @@ fn recover_existing_wal(
     Ok((file, valid_len, hard_state, entries, needs_rotation))
 }
 
-/// Build the 24-byte `RVLS` v2 header and small metadata prefix (`40 + cfg_len` bytes)
+/// Build the 24-byte `RVLS` v3 header and small metadata prefix (`40 + cfg_len` bytes)
 /// while computing the IEEE CRC-32 incrementally over `meta_prefix || snap.data` with
 /// zero copy of `snap.data`.
 fn prepare_snapshot_file_headers(
@@ -1649,8 +1649,8 @@ mod tests {
     }
 
     #[test]
-    fn wal_streaming_snapshot_write_matches_v2_binary_format() {
-        let dir = TempDir::new("stream-snap-v2");
+    fn wal_streaming_snapshot_write_matches_v3_binary_format() {
+        let dir = TempDir::new("stream-snap-v3");
         let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:9001".parse().unwrap())]);
         let payload: Vec<u8> = (0..262_144).map(|i| (i % 251) as u8).collect();
         let snap = Snapshot {
@@ -1680,7 +1680,7 @@ mod tests {
         let expected = encode_snapshot_file(&snap, hs).unwrap();
         assert_eq!(
             on_disk, expected,
-            "streaming write_snapshot_and_rotate must be byte-for-byte identical to RVLS v2 format"
+            "streaming write_snapshot_and_rotate must be byte-for-byte identical to RVLS v3 format"
         );
 
         let (_, rec) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
@@ -1700,5 +1700,80 @@ mod tests {
             !stale_tmp.exists(),
             "open_and_recover must remove leftover raft.snap.<idx>.<term>.<seq>.tmp files"
         );
+    }
+
+    #[test]
+    fn wal_refuses_version_2_wal_and_snapshot_at_open_naming_version_found() {
+        assert_eq!(WAL_VERSION, 3);
+        assert_eq!(SNAP_VERSION, 3);
+
+        // 1. Hand-crafted version 2 `RVLW` WAL header is refused at open and names version 2.
+        let wal_dir = TempDir::new("refuse-wal-v2");
+        let mut wal_hdr = [0u8; WAL_HEADER_LEN];
+        wal_hdr[0..4].copy_from_slice(&WAL_MAGIC);
+        wal_hdr[4..6].copy_from_slice(&2u16.to_le_bytes());
+        fs::write(wal_dir.0.join(WAL_FILE_NAME), wal_hdr).unwrap();
+
+        let err = match RaftWal::open_and_recover(&wal_dir.0, WalDurability::Fdatasync) {
+            Ok(_) => panic!("v2 WAL must be refused at open"),
+            Err(e) => e,
+        };
+        match err {
+            RaftError::Corruption(msg) => {
+                assert!(
+                    msg.contains('2'),
+                    "WAL version error must name version found (2), got: {msg}"
+                );
+            }
+            other => panic!("expected RaftError::Corruption for v2 WAL, got {other:?}"),
+        }
+
+        // 2. Hand-crafted version 2 `RVLS` snapshot header is refused at open and names version 2.
+        let snap_dir = TempDir::new("refuse-snap-v2");
+        let payload = [0u8; 40];
+        let crc = crc32_ieee(&payload);
+        let mut snap_file = Vec::with_capacity(SNAP_HEADER_LEN + payload.len());
+        snap_file.extend_from_slice(&SNAP_MAGIC);
+        snap_file.extend_from_slice(&2u16.to_le_bytes());
+        snap_file.extend_from_slice(&0u16.to_le_bytes());
+        snap_file.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        snap_file.extend_from_slice(&crc.to_le_bytes());
+        snap_file.extend_from_slice(&0u32.to_le_bytes());
+        snap_file.extend_from_slice(&payload);
+        fs::write(snap_dir.0.join(SNAP_FILE_NAME), &snap_file).unwrap();
+
+        let err = match RaftWal::open_and_recover(&snap_dir.0, WalDurability::Fdatasync) {
+            Ok(_) => panic!("v2 snapshot must be refused at open"),
+            Err(e) => e,
+        };
+        match err {
+            RaftError::Corruption(msg) => {
+                assert!(
+                    msg.contains('2'),
+                    "snapshot version error must name version found (2), got: {msg}"
+                );
+            }
+            other => panic!("expected RaftError::Corruption for v2 snapshot, got {other:?}"),
+        }
+
+        // 3. RaftNode::spawn surfaces both refusals as startup errors rather than empty state.
+        use crate::raft::node::{BoundRaftNode, NoopStateMachine, RaftConfig, RaftNode};
+        for dir in [&wal_dir.0, &snap_dir.0] {
+            let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+            let cfg = RaftConfig::new(
+                1,
+                ClusterConfig::voters_only(vec![(1, bound.addr)]),
+                WalDurability::Fdatasync,
+                Some(dir.clone()),
+            );
+            let spawn_err = match RaftNode::spawn(cfg, NoopStateMachine, Some(bound)) {
+                Ok(_) => panic!("RaftNode::spawn must refuse v2 state dir"),
+                Err(e) => e,
+            };
+            match spawn_err {
+                RaftError::Corruption(msg) => assert!(msg.contains('2'), "{msg}"),
+                other => panic!("expected RaftError::Corruption on spawn, got {other:?}"),
+            }
+        }
     }
 }
